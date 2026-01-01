@@ -875,12 +875,9 @@ fn count(calls: &Rc<RefCell<Vec<String>>>, name: &str) -> usize {
     calls.borrow().iter().filter(|c| *c == name).count()
 }
 
-// 缺口（需主控裁決，不改非測試碼）：第 10 步 inner.remove_all 已刪除 program copy 後，
-// recover 從第 3 步重跑 probe_surfaces，host.copy 對已不存在的路徑回 ENOENT，
-// 續跑以 FenceIneffective { surface: "unknown" } 停止，無法走完十七步。
-// 重現：取消 ignore 執行本測試，步驟 ④ 的 recover 回 3。①～③ 已通過。
+// 缺口：recover 完成第 17 步後 journal 的 run ID 與原始 run 不一致。
 #[test]
-#[ignore = "等待主控裁決：第 10 步部分刪除後 recover 重驗 probe_surfaces 對已刪除的 program copy 回 ENOENT"]
+#[ignore = "第 10 步故障後 recover 完成，但 journal run ID 改變"]
 fn rehearsal_step10_fault_then_recover() {
     use super::InstallerStepKind;
     let r = Rehearsal::new();

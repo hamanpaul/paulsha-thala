@@ -291,3 +291,50 @@ fn facts_block_and_restore() {
         ]
     );
 }
+
+#[test]
+fn not_found_units_require_inactive_and_no_wants() {
+    let mut inventory = sample();
+    inventory.entries.truncate(3);
+    inventory.content_checks.clear();
+    let mut facts = DisableFacts {
+        units: Default::default(),
+        copies: Default::default(),
+        processes: vec![],
+        content_hits: Default::default(),
+    };
+    for entry in &inventory.entries {
+        let unit = match &entry.kind {
+            DisableEntryKind::UserTimer { unit, .. }
+            | DisableEntryKind::UserService { unit, .. } => unit,
+            _ => unreachable!(),
+        };
+        facts.units.insert(
+            unit.clone(),
+            UnitFacts {
+                unit_file_state: "not-found".into(),
+                active_state: "inactive".into(),
+                wants_exists: Some(false),
+            },
+        );
+    }
+    assert!(evaluate_disable(&inventory, &facts)
+        .unwrap()
+        .entries
+        .iter()
+        .all(|(_, disabled)| *disabled));
+    for facts in facts.units.values_mut() {
+        facts.active_state = "active".into();
+    }
+    assert!(evaluate_disable(&inventory, &facts)
+        .unwrap()
+        .entries
+        .iter()
+        .all(|(_, disabled)| !*disabled));
+    for facts in facts.units.values_mut() {
+        facts.active_state = "inactive".into();
+        facts.wants_exists = Some(true);
+    }
+    let result = evaluate_disable(&inventory, &facts).unwrap();
+    assert!(!result.entries[0].1 && !result.entries[1].1 && result.entries[2].1);
+}

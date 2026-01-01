@@ -54,6 +54,8 @@ pub enum InstallerError {
     OutsideRoot,
 }
 
+/// cortex 固定盤點與清單契約（只含格式與驗證，無 I/O）。
+pub mod cortex_inventory;
 #[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/host.rs"]
 mod host;

@@ -2010,3 +2010,163 @@ fn quota_shrinks_slots_from_three_to_two_and_selection_moves_on() {
     );
     assert_eq!(ready_model(&narrow), Some(b));
 }
+
+// ---- 規格 D4、設計第 6 張驗收 2：經 derive_next_step 選模時，選中模型的排序依據與判斷候選 ----
+
+/// 選中的 build 模型，與它的紀錄中屬於排序依據的原因。
+fn selected_with_ordering_reasons(
+    facts: &thala_domain::facts::ClaimFacts,
+) -> (AgentModel, Vec<Kind>) {
+    use thala_domain::next_step::NextAction;
+    let step = derive(facts);
+    let selected = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from("build") => {
+                Some(job.agent_model.clone())
+            }
+            _ => None,
+        })
+        .expect("有 build 的 ReadyJob");
+    let trace = step
+        .selection_traces
+        .get(&StageId::from("build"))
+        .and_then(|trace| trace.scheduling.as_ref())
+        .expect("策略的選模紀錄");
+    let reasons = trace
+        .reasons
+        .iter()
+        .filter(|reason| reason.agent_model.as_ref() == Some(&selected))
+        .map(|reason| reason.kind)
+        .filter(|kind| {
+            matches!(
+                kind,
+                Kind::HigherRemainingFirst
+                    | Kind::StableTieBreak
+                    | Kind::LeastRecentlySelectedFirst
+                    | Kind::TierPreference
+            )
+        })
+        .collect();
+    (selected, reasons)
+}
+
+#[test]
+fn selected_model_has_exactly_one_ordering_reason() {
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+    use thala_domain::resource::SubscriptionReservationRecord;
+    let sonnet = model("claude", "claude-sonnet-5-5");
+    let terra = model("codex", "gpt-6.1-terra");
+    let haiku = model("claude", "claude-haiku-5-5");
+    let with = |allowed: Vec<AgentModel>, quotas: Vec<(AgentModel, u8)>| {
+        let mut facts = derived_facts();
+        facts.authorization.allowed_agent_models = allowed;
+        facts.resources.subscriptions = quotas
+            .into_iter()
+            .map(|(agent, remaining)| obs(agent, Some(remaining)))
+            .collect();
+        facts
+    };
+    // 剩餘比例較高者優先。
+    let facts = with(
+        vec![sonnet.clone(), terra.clone()],
+        vec![(sonnet.clone(), 60), (terra.clone(), 80)],
+    );
+    assert_eq!(
+        selected_with_ordering_reasons(&facts),
+        (terra.clone(), vec![Kind::HigherRemainingFirst])
+    );
+    // 完全同分：以模型識別排序。
+    let facts = with(
+        vec![terra.clone(), sonnet.clone()],
+        vec![(sonnet.clone(), 80), (terra.clone(), 80)],
+    );
+    assert_eq!(
+        selected_with_ordering_reasons(&facts),
+        (sonnet.clone(), vec![Kind::StableTieBreak])
+    );
+    // stable 策略：較久沒被選的優先（sonnet 的訂閱最近預留過）。
+    let mut facts = with(
+        vec![sonnet.clone(), terra.clone()],
+        vec![(sonnet.clone(), 80), (terra.clone(), 80)],
+    );
+    facts.scheduling.as_mut().unwrap().profile = ProfileNameKind::Stable;
+    facts.resources.subscription_reservations = vec![SubscriptionReservationRecord {
+        subscription: "claude".into(),
+        job: JobRef {
+            job: JobId::from("earlier"),
+            attempt: 1,
+        },
+        slot: true,
+        quota_pct: 0,
+        reserved_seq: Seq(5),
+        released_seq: Some(Seq(6)),
+    }];
+    assert_eq!(
+        selected_with_ordering_reasons(&facts),
+        (terra.clone(), vec![Kind::LeastRecentlySelectedFirst])
+    );
+    // tier 較前者優先（與授權順序無關）。
+    let facts = with(
+        vec![haiku.clone(), sonnet.clone()],
+        vec![(haiku, 80), (sonnet.clone(), 80)],
+    );
+    assert_eq!(
+        selected_with_ordering_reasons(&facts),
+        (sonnet, vec![Kind::TierPreference])
+    );
+}
+
+#[test]
+fn judgment_receives_only_the_two_subscriptions_when_api_pi_is_authorized() {
+    use std::cell::RefCell;
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::judgment::{JudgmentInput, JudgmentReply, JudgmentRequest};
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::{DeterministicFallback, JudgmentPort};
+    struct Recording(RefCell<Vec<Vec<AgentModel>>>);
+    impl JudgmentPort for Recording {
+        fn ask(&self, request: &JudgmentRequest) -> JudgmentReply {
+            if let JudgmentInput::AgentSelection { eligible, .. } = &request.input {
+                self.0.borrow_mut().push(eligible.clone());
+            }
+            DeterministicFallback.ask(request)
+        }
+    }
+    let sonnet = model("claude", "claude-sonnet-5-5");
+    let terra = model("codex", "gpt-6.1-terra");
+    let pi = model("pi", "claude-sonnet-5-5");
+    for policy in [false, true] {
+        let mut facts = derived_facts();
+        if !policy {
+            facts.scheduling = None;
+        }
+        facts.authorization.allowed_agent_models = vec![sonnet.clone(), terra.clone(), pi.clone()];
+        facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+        facts.resources.api_budget_remaining = Units(100);
+        facts.resources.provider_of_model.insert(
+            pi.clone(),
+            thala_domain::measurement::ProviderClassKind::Unclassified,
+        );
+        facts.resources.subscriptions =
+            vec![obs(sonnet.clone(), Some(80)), obs(terra.clone(), Some(80))];
+        let port = Recording(RefCell::new(Vec::new()));
+        let Derivation::Continue(_) = derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &port,
+        ) else {
+            panic!("意外結束")
+        };
+        let asked = port.0.into_inner();
+        assert_eq!(asked.len(), 1, "policy={policy}");
+        let mut candidates = asked[0].clone();
+        candidates.sort();
+        let mut expected = vec![sonnet.clone(), terra.clone()];
+        expected.sort();
+        assert_eq!(candidates, expected, "policy={policy}");
+    }
+}

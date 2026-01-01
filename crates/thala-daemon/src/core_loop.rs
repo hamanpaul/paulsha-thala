@@ -1188,6 +1188,9 @@ fn m5_shadow_after_dispatch() {}
 // capacity branch before subscription matching, so a subscription row has no
 // effect and throttled ones stay narrowed out of the candidate set. Nothing here
 // is persisted; it is only this derivation's copy.
+// 例外：被退回後的修復沿用產生 candidate 的模型（`repair_kept_model`）。該模型在還沒覆蓋冷卻的
+// 事實下能用、也還沒改派，而且正在冷卻時，直接走 `overlaid(true)` 等待；否則第一階段會把它當成
+// 5 小時用盡而改派。
 /// M5 出關 P10b（sol 審查 F）：仍在跑的 job 超過 job 逾時、kill 寬限之後再過這段時間仍未收取，
 /// 視為取消無法確認 process tree 結束或 harvest 持續失敗。
 const STALLED_RUNNING_JOB_GRACE_SECS: u64 = 900;
@@ -1415,13 +1418,17 @@ fn derive_core_step_for_tick_once(
             }
             overlaid
         };
-        let first = derive(&overlaid(false), git);
-        let needs_wait = matches!(&first, Derivation::Continue(step)
-        if step.actions().iter().any(|action| matches!(
-            action,
-            NextAction::Blocked { reason: BlockedReason::NoEligibleAgentModel }
-                | NextAction::AskMainAgent(_)
-        )));
+        let kept_cooling = matches!(derive(&available_facts, git), Derivation::Continue(step)
+            if thala_domain::next_step::repair_kept_model(&available_facts, &step)
+                .is_some_and(|model| overlays.iter().any(|(cooling, _, _)| *cooling == model)));
+        let first = derive(&overlaid(kept_cooling), git);
+        let needs_wait = !kept_cooling
+            && matches!(&first, Derivation::Continue(step)
+            if step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked { reason: BlockedReason::NoEligibleAgentModel }
+                    | NextAction::AskMainAgent(_)
+            )));
         if needs_wait {
             derive(&overlaid(true), git)
         } else {

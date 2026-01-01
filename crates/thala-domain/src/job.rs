@@ -498,6 +498,7 @@ pub enum Recovery {
 #[serde(rename_all = "snake_case")]
 pub enum WaitKind {
     RateLimit,
+    // 目前沒有失敗類別對應它：Capacity 失敗改為 Reassign；本機格數已滿的等待走 resource_capacity_wait。
     AgentCapacity,
 }
 
@@ -508,8 +509,8 @@ impl FailureClass {
             Self::WeeklyQuotaLow
             | Self::WeeklyQuotaExhausted
             | Self::ModelUnavailable
-            | Self::ModelMismatch => Recovery::Reassign,
-            Self::Capacity => Recovery::Wait(WaitKind::AgentCapacity),
+            | Self::ModelMismatch
+            | Self::Capacity => Recovery::Reassign,
             Self::Auth | Self::Sandbox | Self::ExecutorConfig => Recovery::Blocked,
             Self::Timeout | Self::ProcessCrash => Recovery::Retry,
             Self::ContractViolation
@@ -1608,7 +1609,7 @@ mod tests {
             (RateLimited, "wait"),
             (WeeklyQuotaLow, "reassign"),
             (WeeklyQuotaExhausted, "reassign"),
-            (Capacity, "wait"),
+            (Capacity, "reassign"),
             (Auth, "blocked"),
             (Sandbox, "blocked"),
             (ExecutorConfig, "blocked"),
@@ -1637,10 +1638,7 @@ mod tests {
             FailureClass::RateLimited.recovery(),
             Recovery::Wait(WaitKind::RateLimit)
         );
-        assert_eq!(
-            FailureClass::Capacity.recovery(),
-            Recovery::Wait(WaitKind::AgentCapacity)
-        );
+        assert_eq!(FailureClass::Capacity.recovery(), Recovery::Reassign);
     }
 
     #[test]

@@ -101,6 +101,7 @@ fn reassign_failures_count_toward_stage_limit() {
         FailureClass::WeeklyQuotaLow,
         FailureClass::WeeklyQuotaExhausted,
         FailureClass::ModelMismatch,
+        FailureClass::Capacity,
     ] {
         let facts = m2_failed_review(m2_review_case(), failure);
         let git = facts_git_for_test(&facts);
@@ -143,7 +144,6 @@ fn repeated_result_for_same_job_counts_once() {
 fn wait_and_blocked_failures_do_not_count() {
     for failure in [
         FailureClass::RateLimited,
-        FailureClass::Capacity,
         FailureClass::Auth,
         FailureClass::Sandbox,
         FailureClass::ExecutorConfig,
@@ -171,9 +171,6 @@ fn wait_and_blocked_failures_do_not_count() {
                     five_hour_observed_unix: None,
                 });
         }
-        if failure == FailureClass::Capacity {
-            facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
-        }
         let git = facts_git_for_test(&facts);
         let Derivation::Continue(step) =
             derive_next_step(&facts, &git, &thala_domain::ports::DeterministicFallback)
@@ -182,7 +179,6 @@ fn wait_and_blocked_failures_do_not_count() {
         };
         assert!(step.actions().iter().any(|action| match failure {
             FailureClass::RateLimited => matches!(action, NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })),
-            FailureClass::Capacity => matches!(action, NextAction::Waiting(WaitingCondition::AgentCapacity)),
             _ => matches!(action, NextAction::Blocked { reason: BlockedReason::JobRecoveryBlocked(class) } if *class == failure),
         }), "{failure:?}: {:?}", step.actions());
         assert!(!step.actions().iter().any(|action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))));

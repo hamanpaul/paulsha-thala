@@ -1782,6 +1782,8 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
     }
 
     let git_dir = repo.join(".git");
+    // 新的 repo 尚無 worktrees；daemon 的 UID 隔離要求此目錄存在。
+    fs::create_dir_all(git_dir.join("worktrees"))?;
     set_tree_owner_mode(&git_dir, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
     fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o711))
         .map_err(|error| root_mode_operation_error("chmod", &git_dir, error))?;

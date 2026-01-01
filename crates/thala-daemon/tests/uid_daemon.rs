@@ -580,6 +580,21 @@ fn m5_iso4_daemon_loop_keeps_unlaunched_hold_until_cleanup_succeeds() {
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "requires root and CI core persona UID 23003"]
+fn root_fixture_has_core_owned_git_layout() {
+    use std::os::unix::fs::MetadataExt;
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    for name in ["config", "refs", "worktrees", "hooks", "info", "logs"] {
+        let metadata =
+            fs::symlink_metadata(Path::new(&config.repo_dir).join(".git").join(name)).unwrap();
+        assert_eq!(metadata.uid(), common::TEST_CORE_UID, "{name}");
+        assert_eq!(metadata.mode() & 0o022, 0, "{name}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires root and CI core persona UID 23003"]
 fn s11_6_root_daemon_db_sidecars_owned_by_core_uid() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
     let config = common::daemon_config(&runtime).unwrap();

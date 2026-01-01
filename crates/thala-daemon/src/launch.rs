@@ -35,13 +35,13 @@ const CONTAINER_BUILDER_REPACK_HINT: &str =
 
 // R38: this transformation belongs to one job, not discovery or the shipped host table.
 fn job_permission_argv(
-    deployment: crate::config::DeploymentKind,
+    leased: bool,
     isolation: JobIsolation,
     harness: HarnessKind,
     argv: &[String],
 ) -> io::Result<Vec<String>> {
     let mut argv = argv.to_vec();
-    if deployment != crate::config::DeploymentKind::Container || harness != HarnessKind::Claude {
+    if !leased || harness != HarnessKind::Claude {
         return Ok(argv);
     }
     if isolation != JobIsolation::UidSeparated {
@@ -634,22 +634,29 @@ pub fn rediscover_ready_jobs(
     Ok(())
 }
 
+fn job_home_path(config: &crate::config::DaemonConfig, job: &Job, leased: bool) -> PathBuf {
+    let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+    if leased && job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+        Path::new(&config.paths.candidate_test_root)
+            .join(key)
+            .join("home")
+    } else {
+        Path::new(&config.paths.job_home_root).join(key)
+    }
+}
+
 fn isolate_unlaunched_preparation(
     connection: &Connection,
     config: &crate::config::DaemonConfig,
     job: &Job,
 ) -> io::Result<()> {
     let runtime_dir = runtime_directory(config, job);
-    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && config.deployment == crate::config::DeploymentKind::Container
-    {
-        Path::new(&config.paths.candidate_test_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-            .join("home")
-    } else {
-        Path::new(&config.paths.job_home_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-    };
+    // 補封存時沒有 isolation，依現役租約判斷既有路徑。
+    let job_home = job_home_path(
+        config,
+        job,
+        protect_unlaunched(connection, config, &job.r#ref)?,
+    );
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     isolate_unlaunched(
@@ -686,16 +693,7 @@ fn launch_one(
         return Ok(LaunchStep::Continue);
     }
     let runtime_dir = runtime_directory(config, job);
-    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && config.deployment == crate::config::DeploymentKind::Container
-    {
-        Path::new(&config.paths.candidate_test_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-            .join("home")
-    } else {
-        Path::new(&config.paths.job_home_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-    };
+    let job_home = job_home_path(config, job, isolation_halt_applies(config, isolation));
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     if path_exists_without_following(&job_home)? || path_exists_without_following(&skill_mount)? {
@@ -1150,19 +1148,10 @@ fn launch_one_inner(
     }
     let skill_list = skills.expect("successful launch recheck requires the pinned skill list");
     let runtime_dir = runtime_directory(config, job);
-    let job_home = if job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-        && config.deployment == crate::config::DeploymentKind::Container
-    {
-        Path::new(&config.paths.candidate_test_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-            .join("home")
-    } else {
-        Path::new(&config.paths.job_home_root)
-            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
-    };
+    let leased = isolation_halt_applies(config, isolation);
+    let job_home = job_home_path(config, job, leased);
     let skill_mount = Path::new(&config.paths.skill_mount_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
-    let leased = isolation_halt_applies(config, isolation);
     let owner = if leased {
         // Preparation remains inaccessible to every pool UID until the durable lease is known.
         Some(container_root_owner(0))
@@ -1199,7 +1188,7 @@ fn launch_one_inner(
     fs::create_dir_all(&config.paths.skill_mount_root)?;
     create_owned_directory(&runtime_dir, runtime_owner, true)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterRuntimeDirCreated);
-    if config.deployment == crate::config::DeploymentKind::Container && gate_job {
+    if leased && gate_job {
         fs::create_dir_all(&config.paths.candidate_test_root)?;
         create_owned_directory(
             job_home.parent().expect("candidate attempt parent"),
@@ -1478,7 +1467,7 @@ fn launch_one_inner(
                     worktree_path: worktree_path_text.clone(),
                     job_home: job_home_text.clone(),
                     argv: job_permission_argv(
-                        config.deployment,
+                        leased,
                         isolation,
                         table.harness,
                         &expand_provider_placeholder(
@@ -5599,6 +5588,47 @@ mod tests {
         config
     }
 
+    #[test]
+    fn candidate_home_and_local_environment_follow_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut job = sample_job();
+        let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            let config = test_config(temp.path(), deployment);
+            job.agent_model = AgentModel::local_gate();
+            let candidate = Path::new(&config.paths.candidate_test_root).join(&key);
+            assert_eq!(
+                super::job_home_path(&config, &job, true),
+                candidate.join("home")
+            );
+            assert_eq!(
+                super::job_home_path(&config, &job, false),
+                Path::new(&config.paths.job_home_root).join(&key)
+            );
+            if deployment == DeploymentKind::Local {
+                let home = candidate.join("home");
+                let env = super::local_job_environment(
+                    &config,
+                    &job.r#ref,
+                    home.to_str().unwrap(),
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(Path::new(&env["TMPDIR"]), candidate.join("tmp"));
+                assert_eq!(
+                    Path::new(&env["GIT_OBJECT_DIRECTORY"]),
+                    Path::new(&config.paths.attempt_objects_root).join(&key)
+                );
+            }
+            job.agent_model = sample_job().agent_model;
+            assert_eq!(
+                super::job_home_path(&config, &job, true),
+                Path::new(&config.paths.job_home_root).join(&key)
+            );
+        }
+    }
+
     fn codex_table() -> HarnessCommandTable {
         load_harness_command_table(format!("{}/harness/codex.json", env!("CARGO_MANIFEST_DIR")))
             .expect("shipped codex table")
@@ -7097,7 +7127,6 @@ mod tests {
 #[cfg(test)]
 mod job_permission_tests {
     use super::*;
-    use crate::config::DeploymentKind;
 
     #[test]
     fn m5_realrh_r38_permissions_are_container_job_scoped() {
@@ -7105,7 +7134,7 @@ mod job_permission_tests {
             serde_json::from_str(include_str!("../harness/claude.json")).unwrap();
         let original = table.launch_argv.clone();
         let container = job_permission_argv(
-            DeploymentKind::Container,
+            true,
             JobIsolation::UidSeparated,
             HarnessKind::Claude,
             &original,
@@ -7124,7 +7153,7 @@ mod job_permission_tests {
         );
         assert_eq!(
             job_permission_argv(
-                DeploymentKind::Local,
+                false,
                 JobIsolation::SameUidOptIn,
                 HarnessKind::Claude,
                 &original,
@@ -7134,7 +7163,7 @@ mod job_permission_tests {
         );
         assert!(
             job_permission_argv(
-                DeploymentKind::Container,
+                true,
                 JobIsolation::SameUidOptIn,
                 HarnessKind::Claude,
                 &original,
@@ -7145,6 +7174,36 @@ mod job_permission_tests {
     }
 
     #[test]
+    fn local_leased_claude_gets_permission_bypass() {
+        let original = vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()];
+        let result = job_permission_argv(
+            true,
+            JobIsolation::UidSeparated,
+            HarnessKind::Claude,
+            &original,
+        )
+        .unwrap();
+        assert_eq!(result, ["--permission-mode", "bypassPermissions"]);
+        for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+            assert_eq!(
+                job_permission_argv(false, isolation, HarnessKind::Claude, &original).unwrap(),
+                original
+            );
+        }
+        for harness in [HarnessKind::Codex, HarnessKind::Copilot, HarnessKind::Pi] {
+            for leased in [false, true] {
+                for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                    assert_eq!(
+                        job_permission_argv(leased, isolation, harness, &original).unwrap(),
+                        original
+                    );
+                }
+            }
+        }
+        assert_eq!(original, ["--permission-mode", "acceptEdits"]);
+    }
+
+    #[test]
     fn m5_realrh_r38_copilot_and_pi_keep_noninteractive_tools() {
         for source in [
             include_str!("../harness/copilot.json"),
@@ -7152,7 +7211,7 @@ mod job_permission_tests {
         ] {
             let table: crate::agents::HarnessCommandTable = serde_json::from_str(source).unwrap();
             let argv = job_permission_argv(
-                DeploymentKind::Container,
+                true,
                 JobIsolation::UidSeparated,
                 table.harness,
                 &table.launch_argv,

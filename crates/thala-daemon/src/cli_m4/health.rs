@@ -315,10 +315,7 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
             .map(|forge| forge.periodic_secs)
             .filter(|period| *period > 0),
         RefreshKind::DiskSample => Some(DISK_SAMPLE_PERIOD_SECS),
-        RefreshKind::DockerApiProbe
-            if config.deployment == crate::config::DeploymentKind::Container
-                || (config.seeds_builtin_release() && config.core_uid.is_none()) =>
-        {
+        RefreshKind::DockerApiProbe if config.seeds_builtin_release() => {
             Some(config.docker_probe_secs)
         }
         RefreshKind::DockerApiProbe => None,
@@ -469,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_local_docker_probe_freshness_depends_on_core_uid() {
+    fn managed_local_docker_probe_freshness_applies_to_both_core_uid_modes() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = config(directory.path());
         config.managed_release = true;
@@ -492,10 +489,11 @@ mod tests {
             last_error: None,
         })
         .collect();
-        assert!(!refresh_overdue(&config, &records, 130, 100));
-        assert!(refresh_overdue(&config, &records, 131, 100));
-        config.core_uid = Some((123, 123));
-        assert!(!refresh_overdue(&config, &records, 131, 100));
+        for core_uid in [None, Some((123, 123))] {
+            config.core_uid = core_uid;
+            assert!(!refresh_overdue(&config, &records, 130, 100));
+            assert!(refresh_overdue(&config, &records, 131, 100));
+        }
         config.core_uid = None;
         config.managed_release = false;
         assert!(!refresh_overdue(&config, &records, 131, 100));

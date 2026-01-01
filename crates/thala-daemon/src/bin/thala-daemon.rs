@@ -648,6 +648,41 @@ fn run_daemon() -> io::Result<()> {
     );
     wait_for_monitor(&config.paths.monitor_endpoint, &mut monitor)?;
 
+    #[cfg(unix)]
+    let mut consumer_monitor = if let Some(consumer) = &config.monitor_consumer {
+        let consumer_config = config.clone();
+        let consumer_stop = Arc::clone(&stop);
+        let consumer_record = consumer.clone();
+        let mut handle = Some(
+            thread::Builder::new()
+                .name("thala-monitor-consumer".to_owned())
+                .spawn(move || {
+                    thala_daemon::monitor::unix::serve_consumer(
+                        &consumer_record.endpoint,
+                        &consumer_config.paths.state_db,
+                        &consumer_config.paths.state_dir,
+                        &consumer_config.paths.runtime_root,
+                        consumer_config.core_uid,
+                        consumer_record.gid,
+                        consumer_stop,
+                    )
+                })?,
+        );
+        if let Err(error) = wait_for_monitor(&consumer.endpoint, &mut handle) {
+            stop.store(true, Ordering::Release);
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+            if let Some(handle) = monitor.take() {
+                let _ = handle.join();
+            }
+            return Err(error);
+        }
+        handle
+    } else {
+        None
+    };
+
     let mut core_lock_observation = None;
     let mut core = if thala_daemon::release::owns_core(&connection)? {
         None
@@ -922,6 +957,12 @@ fn run_daemon() -> io::Result<()> {
         monitor
             .join()
             .map_err(|_| io::Error::other("monitor thread panicked"))??;
+    }
+    #[cfg(unix)]
+    if let Some(consumer) = consumer_monitor.take() {
+        consumer
+            .join()
+            .map_err(|_| io::Error::other("consumer monitor thread panicked"))??;
     }
     Ok(())
 }

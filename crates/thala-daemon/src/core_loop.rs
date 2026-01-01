@@ -2040,9 +2040,13 @@ fn persist_terminal_view(
     }
     let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
     let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
-    view.rendered.actions.clear();
-    view.rendered.action_attempts.clear();
-    view.rendered.selection_traces.clear();
+    view.rendered = thala_domain::projection::NextStepView {
+        actions: Vec::new(),
+        action_attempts: Vec::new(),
+        selection_traces: std::collections::BTreeMap::new(),
+        blocked_reasons: None,
+        waiting_conditions: None,
+    };
     view.questions.clear();
     view.progress = thala_domain::projection::workflow_progress(&facts.workflow, &facts);
     view.closed = facts.claim.closure.is_some();
@@ -10359,6 +10363,54 @@ mod cleanup {
                     .unwrap();
                 assert_eq!(after.facts_seq, view.facts_seq);
                 assert_eq!(after.derived_unix, view.derived_unix);
+            }
+        }
+
+        #[test]
+        fn terminal_views_have_empty_rendered_state_across_ticks() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent+research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            let mut tips = TargetTipWatch::default();
+            let mut previous = Vec::new();
+            for tick in 0..2 {
+                run_tick(
+                    &connection,
+                    &config,
+                    "runtime",
+                    JobIsolation::UidSeparated,
+                    &mut fixture.cli,
+                    &mut tips,
+                )
+                .unwrap();
+                for (index, id) in [&facts.claim.id, &child].iter().enumerate() {
+                    let view = thala_store::facts::load_derived_view(&connection, id)
+                        .unwrap()
+                        .unwrap();
+                    let json = serde_json::to_value(&view).unwrap();
+                    assert!(view.closed);
+                    assert_eq!(json["rendered"]["actions"], serde_json::json!([]));
+                    assert!(json["rendered"].get("blocked_reasons").is_none());
+                    assert!(json["rendered"].get("waiting_conditions").is_none());
+                    assert_eq!(
+                        view.rendered,
+                        thala_domain::projection::NextStepView {
+                            actions: vec![],
+                            action_attempts: vec![],
+                            selection_traces: Default::default(),
+                            blocked_reasons: None,
+                            waiting_conditions: None,
+                        }
+                    );
+                    if tick == 0 {
+                        previous.push((view.facts_seq, view.derived_unix));
+                    } else {
+                        assert_eq!((view.facts_seq, view.derived_unix), previous[index]);
+                    }
+                }
             }
         }
 

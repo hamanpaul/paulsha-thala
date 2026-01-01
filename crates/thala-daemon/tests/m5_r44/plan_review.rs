@@ -1059,3 +1059,329 @@ fn sizing_question_does_not_change_unmarked_plan_review() {
         NextAction::AskMainAgent(thala_domain::next_step::Question::SplitPlan { .. })
     )));
 }
+
+#[test]
+fn d7_allowance_without_child_declaration_cannot_build() {
+    for require_review in [false, true] {
+        for declared in [false, true] {
+            let (mut repo, _, mut facts, mut plan, config) = fixture_with(true, |facts| {
+                facts.authorization.require_plan_review_on_risk = require_review;
+                facts.authorization.child_claim_allowance =
+                    Some(thala_domain::child_claim::ChildClaimAllowanceRecord {
+                        allowed_children: BTreeSet::new(),
+                        budget_units_per_child: Units(30),
+                        total_budget_units: Units(90),
+                        max_children: 4,
+                    });
+                if declared {
+                    let mut child_workflow = facts.workflow.clone();
+                    child_workflow.kind =
+                        thala_domain::workflow::WorkflowKind::MultiProducerIntegrate;
+                    facts
+                        .workflow
+                        .children
+                        .push(thala_domain::workflow::ChildClaimDeclaration {
+                            name: "research".into(),
+                            workflow: child_workflow.identity(),
+                            spec_template: "{}".into(),
+                        });
+                    facts.claim.workflow = facts.workflow.identity();
+                    facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+                }
+            });
+            plan.planning_risk.sizing_not_green = true;
+            facts.pending_results[0].outcome = JobOutcome::Completed {
+                payload: serde_json::to_value(&plan).unwrap(),
+            };
+            let connection =
+                thala_store::connection::open_path(&repo.dir.path().join("d7.db")).unwrap();
+            write_claim_facts_fixture(&connection, &facts).unwrap();
+            for _ in 0..2 {
+                tick(&mut repo, &connection, &facts, &config);
+            }
+            let loaded =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            assert_eq!(counts(&connection), (0, 0));
+            assert!(loaded.plan.is_none());
+            assert!(!loaded
+                .jobs
+                .iter()
+                .any(|j| matches!(j.persona, Persona::Builder | Persona::Reviewer)));
+            let planners: Vec<_> = loaded
+                .jobs
+                .iter()
+                .filter(|j| j.persona == Persona::Planner)
+                .collect();
+            if declared {
+                assert_eq!(planners.len(), 2);
+                assert_eq!(planners[1].r#ref.attempt, 2);
+                assert_eq!(planners[1].agent_model, planners[0].agent_model);
+                assert_eq!(planners[1].stage, planners[0].stage);
+                let Derivation::Continue(step) =
+                    derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+                else {
+                    panic!("open claim")
+                };
+                assert!(!step.actions().iter().any(|a| matches!(
+                    a,
+                    NextAction::AskMainAgent(
+                        thala_domain::next_step::Question::SplitPlan { .. }
+                            | thala_domain::next_step::Question::ApproveChildClaim(_)
+                    )
+                )));
+            } else {
+                assert_eq!(planners.len(), 1);
+                let Derivation::Continue(step) =
+                    derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+                else {
+                    panic!("open claim")
+                };
+                assert!(step.actions().iter().any(|a| matches!(
+                    a,
+                    NextAction::AskMainAgent(thala_domain::next_step::Question::SplitPlan { .. })
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn d7_allowance_without_declaration_answer_is_bound_to_digest() {
+    for require_review in [false, true] {
+        let (mut repo, _, mut facts, mut plan, config) = fixture_with(true, |facts| {
+            facts.authorization.require_plan_review_on_risk = require_review;
+            facts.authorization.child_claim_allowance =
+                Some(thala_domain::child_claim::ChildClaimAllowanceRecord {
+                    allowed_children: BTreeSet::new(),
+                    budget_units_per_child: Units(30),
+                    total_budget_units: Units(90),
+                    max_children: 4,
+                });
+        });
+        plan.planning_risk.sizing_not_green = true;
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        let question = step
+            .actions()
+            .iter()
+            .find_map(|a| match a {
+                NextAction::AskMainAgent(
+                    q @ thala_domain::next_step::Question::SplitPlan { .. },
+                ) => Some(q.clone()),
+                _ => None,
+            })
+            .expect("split question");
+        let kind = thala_domain::decision::decision_for_answer(
+            &question,
+            &thala_domain::decision::AnswerRecord::Approve,
+            &facts,
+        )
+        .unwrap();
+        facts.decisions.push(thala_domain::decision::Decision {
+            id: "d7-answer".into(),
+            claim: Some(facts.claim.id.clone()),
+            kind,
+            seq: Seq(200),
+        });
+        let connection =
+            thala_store::connection::open_path(&repo.dir.path().join("d7-answer.db")).unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        tick(&mut repo, &connection, &facts, &config);
+        if require_review {
+            assert_eq!(counts(&connection), (0, 0));
+            reviewer(&connection, &facts);
+        } else {
+            assert_eq!(counts(&connection), (1, 1));
+        }
+        plan.revision += 1;
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        assert!(step.actions().iter().any(|a| matches!(
+            a,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::SplitPlan { .. })
+        )));
+    }
+}
+
+fn d7_declared_fixture() -> (
+    RepoFixture,
+    StoreConnectionReceipt,
+    ClaimFacts,
+    Plan,
+    DaemonConfig,
+) {
+    fixture_with(true, |facts| {
+        facts.authorization.child_claim_allowance =
+            Some(thala_domain::child_claim::ChildClaimAllowanceRecord {
+                allowed_children: BTreeSet::new(),
+                budget_units_per_child: Units(30),
+                total_budget_units: Units(90),
+                max_children: 4,
+            });
+        let mut child = facts.workflow.clone();
+        child.kind = thala_domain::workflow::WorkflowKind::MultiProducerIntegrate;
+        facts
+            .workflow
+            .children
+            .push(thala_domain::workflow::ChildClaimDeclaration {
+                name: "research".into(),
+                workflow: child.identity(),
+                spec_template: "{}".into(),
+            });
+        facts.claim.workflow = facts.workflow.identity();
+        facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+    })
+}
+
+fn d7_harvest_replan(connection: &Connection, facts: &ClaimFacts, plan: &Plan) {
+    let job = thala_store::facts::load_jobs(connection, &facts.claim.id)
+        .unwrap()
+        .into_iter()
+        .find(|j| {
+            j.persona == Persona::Planner && j.r#ref.attempt == 2 && j.state == JobState::Ready
+        })
+        .unwrap();
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "r44-runtime".into(),
+        pid: 44,
+        process_start_time: 3,
+        process_group_id: 44,
+        nonce: "d7-replan".into(),
+    };
+    thala_store::write::launch_job(connection, &job.r#ref, &envelope, 100).unwrap();
+    let (_, result) = review_result(&job, serde_json::to_value(plan).unwrap());
+    let (settle, release) = crate::harvest::settlement_entries(connection, &job).unwrap();
+    thala_store::write::harvest_job_result(
+        connection,
+        &thala_store::write::HarvestRecord {
+            job: job.r#ref,
+            result,
+            isolation: JobIsolation::UidSeparated,
+            candidate: None,
+            evidence: None,
+            settle,
+            release,
+            quota: None,
+            quality: None,
+        },
+        101,
+    )
+    .unwrap();
+}
+
+#[test]
+fn d7_omitted_reference_exhausts_retries() {
+    let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+    assert_eq!(facts.authorization.retry_limit, 2);
+    plan.planning_risk.sizing_not_green = true;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let connection =
+        thala_store::connection::open_path(&repo.dir.path().join("d7-retry.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    plan.revision += 1;
+    d7_harvest_replan(&connection, &facts, &plan);
+    tick(&mut repo, &connection, &facts, &config);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let Derivation::Continue(step) =
+        derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("open claim")
+    };
+    assert!(
+        step.actions().iter().any(|a| matches!(
+            a,
+            NextAction::Blocked {
+                reason: BlockedReason::RetryExhausted(_)
+            } | NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(
+                BlockedReason::RetryExhausted(_)
+            ))
+        )),
+        "{:?}",
+        step.actions()
+    );
+    assert!(!loaded
+        .jobs
+        .iter()
+        .any(|j| j.persona == Persona::Planner && j.r#ref.attempt >= 3));
+    assert_eq!(counts(&connection), (0, 0));
+}
+
+#[test]
+fn d7_replan_with_child_reference_is_reviewed_and_adopted() {
+    let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+    plan.planning_risk.sizing_not_green = true;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let connection =
+        thala_store::connection::open_path(&repo.dir.path().join("d7-repaired.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    plan.revision += 1;
+    *plan.acceptance_mapping.values_mut().next().unwrap() =
+        thala_domain::plan::AcceptanceProducer::ChildClaim("research".into());
+    d7_harvest_replan(&connection, &facts, &plan);
+    tick(&mut repo, &connection, &facts, &config);
+    reviewer(&connection, &facts);
+    collect_review(&connection, &facts, &plan, "pass");
+    tick(&mut repo, &connection, &facts, &config);
+    assert_eq!(counts(&connection), (1, 1));
+    let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+    assert!(!jobs
+        .iter()
+        .any(|j| j.persona == Persona::Planner && j.r#ref.attempt >= 3));
+}
+
+#[test]
+fn d7_allowance_unmarked_plan_preserves_routing() {
+    for require_review in [false, true] {
+        let (mut repo, _, mut facts, plan, _) = d7_declared_fixture();
+        facts.authorization.require_plan_review_on_risk = require_review;
+        assert!(!plan.planning_risk.sizing_not_green);
+        let connection =
+            thala_store::connection::open_path(&repo.dir.path().join("d7-unmarked.db")).unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let config = super::tests::m4_fixture_config(&repo, &facts);
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        assert!(!step.actions().iter().any(|a| matches!(
+            a,
+            NextAction::AskMainAgent(
+                thala_domain::next_step::Question::SplitPlan { .. }
+                    | thala_domain::next_step::Question::ApproveChildClaim(_)
+            )
+        )));
+        tick(&mut repo, &connection, &facts, &config);
+        let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+        assert_eq!(
+            jobs.iter()
+                .filter(|j| j.persona == Persona::Planner)
+                .count(),
+            1
+        );
+        if require_review {
+            reviewer(&connection, &facts);
+            assert_eq!(counts(&connection), (0, 0));
+        } else {
+            assert_eq!(counts(&connection), (1, 1));
+        }
+    }
+}

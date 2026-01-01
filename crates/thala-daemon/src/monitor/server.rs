@@ -846,6 +846,28 @@ fn claim_status(
         .query_map([view.claim.as_ref()], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let lane = facts::load_claim_lane(connection, &view.claim)?;
+    let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
+        .query_row(
+        "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
+        [view.claim.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let closure = match (kind.as_deref(), payload.as_deref()) {
+        (None, None) => None,
+        (Some("done"), Some(payload)) => Some(serde_json::from_str(payload)?),
+        (Some("reject"), Some(payload)) => {
+            let payload: serde_json::Value = serde_json::from_str(payload)?;
+            Some(serde_json::from_value(
+                serde_json::json!({"reject": payload}),
+            )?)
+        }
+        _ => {
+            return Err(thala_store::connection::StoreError::InvalidData(
+                "結案資料不一致".into(),
+            ))
+        }
+    };
+    let closure_unix = closure.as_ref().and(closure_unix);
     Ok(ClaimStatusView {
         claim: view.claim,
         closed: view.closed,
@@ -868,6 +890,8 @@ fn claim_status(
         issue: view.issue,
         parent: view.parent,
         root: view.root,
+        closure,
+        closure_unix,
     })
 }
 

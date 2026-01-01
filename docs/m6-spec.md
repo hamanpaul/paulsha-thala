@@ -72,7 +72,7 @@
 
 | # | 條件 | 來源 | 證據 |
 |---|---|---|---|
-| X1 | C9 的十七步在真實 cortex 上依序完成 | §18 M6、C9、§19.1 | installer 的 journal：每一步的時間、結果、對應的 owner 簽核 |
+| X1 | C9 的十七步在真實 cortex 上依序完成 | §18 M6、C9、§19.1 | installer 的 journal：每一步的時間、結果、owner 對固定清單與開始時間的兩筆簽核 |
 | X2 | 存在任何未結案的 claim、job、git 操作或 writer 時，零破壞性刪除並停止 | §18 M6、§19.4 | 真實 adapter 以 cortex 的真實目錄結構 fixture 重跑 C9-R1、C9-R2 與既有 C9 測試 |
 | X3 | legacy 清理完成，復活途徑為零 | §18 M6 | 允許清單逐項不存在；各 repo 的 worktree metadata 與登記的 ref 已移除（§6.3）；WP-D1 列出的每一個其他使用者都已遷移，或其使用入口經 owner 核准退役且已移除，兩種情況都要有「不再依賴待刪項目」的證據；重新登入與重開機後沒有 cortex 程序 |
 | X4 | paulshaclaw 不依賴 cortex | §15.6 | §5.2 列出的每一個啟動入口，在沒有 cortex 套件的環境都能啟動並通過測試；每一個寫入入口都回停用訊息且沒有產生任何請求 |
@@ -118,7 +118,7 @@ B 動態調度 ─────────────────────�
 
 ### 1.5 操作與簽核規則
 
-- 停止、停用、刪除舊系統的每一步，以及正式環境的寫入，都要 owner 當批簽核。本規格階段只做唯讀盤點。
+- 依 owner 12-17 Q37、Q38，交接（舊系統 cortex 的停止、停用、刪除）只需 owner 簽核兩個點：最終固定清單（停用與刪除的每一項，含 Q27 的 retire-delivered 與掃描綁定）及交接日開始時間。之後由主 agent 與 installer 依固定清單、journal 與中止條件自動執行；掃描不為零、清單或部署身分漂移、journal 不符或發生隔離事故時停下等 owner。WP-D5 唯讀演練不需簽核。正式環境的建 image、drain／reopen、改 gate 定義（經 claim 合併）與一般維運寫入由主 agent 自決並事後回報；正式容器換版只請 owner 確認一次時間，換版前先通知 Serialwrap。隔離事故由 owner 裁決，合併到 main 只在 owner 明確指示時做。規格階段唯讀盤點時訂定的原簽核規則由本條取代。
 - thala repo 內的工作由 Thala 以 claim 執行，主 agent 審閱與核准。paulshaclaw 與交接日的操作由主 agent 執行。
 - 成果的整合、驗證、推送與開 PR 的規則見 §8A。文件與程式一起提交到整合分支。
 
@@ -482,7 +482,7 @@ gb10 實況（12-16）：psc launcher、cockpit、cost 自 12-14 起在 tmux 執
 | 12～15 | 安裝 Thala（直接部署）、初始化乾淨的 DB、doctor、正式 smoke claim。直接部署為非 root 同 UID（user unit），十七步全以 owner 帳號執行、不需 root；第 14 步 doctor 預期隔離模式為同 UID，owner 已接受的差異（同 UID 模式、Docker API 的 ack、consumer 可讀 DB）不算失敗，`doctor --strict` 只拒絕 error；第 15 步 smoke 使用 `same_uid_opt_in=true`。第 14 步的 doctor 之後、第 15 步之前，執行 §8 表中「安裝後驗證」欄的各項檢查 | 從 journal 續跑。**已建立的正式 DB 不得重新初始化**；安裝或安裝後驗證失敗時維持不開放送件，修正後續跑同一步 |
 | 16～17 | 開放送件、釋放鎖 | — |
 
-第 10 步之前，舊的 Thala 容器必須已依 §6.4 退役。每一步開始前要有 owner 對該步的簽核紀錄。交接後重開機驗證須確認 Thala 的 user unit 經 linger 自動起來，cortex 沒有起來。
+第 10 步之前，舊的 Thala 容器必須已依 §6.4 退役。journal 須先有 owner 對最終固定清單與交接開始時間的兩筆簽核（§1.5）。交接後重開機驗證須確認 Thala 的 user unit 經 linger 自動起來，cortex 沒有起來。
 
 ### 6.3 git 的清理契約
 
@@ -523,8 +523,8 @@ gb10 的舊 Thala 環境為容器 `thala-runtime`（`RestartPolicy=unless-stoppe
 | WP-D2 | 真實 cortex 的 legacy adapter；以真實目錄結構的 fixture 重跑 C9-R1、C9-R2 與既有的 C9 測試 | Thala |
 | WP-D3 | installer 接線：執行引擎可用、安裝目標支援直接部署、journal 續跑與「不重新初始化正式 DB」的測試 | Thala |
 | WP-D4 | 舊 Thala 環境的退役與保存（6.4）的命令與測試 | Thala |
-| WP-D5 | 唯讀演練：在真實環境只執行盤點與 scan，輸出報告，不做任何變更 | 主 agent，owner 簽核 |
-| WP-D6 | 交接日執行（6.2） | 主 agent，逐步簽核 |
+| WP-D5 | 唯讀演練：在真實環境只執行盤點與 scan，輸出報告，不做任何變更 | 主 agent（不需簽核） |
+| WP-D6 | 交接日執行（6.2） | 主 agent，owner 簽固定清單與開始時間（§1.5） |
 
 ## 7. 工作線 E：交接
 

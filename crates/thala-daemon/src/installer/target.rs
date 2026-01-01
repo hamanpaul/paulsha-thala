@@ -374,18 +374,36 @@ fn reap_descendants(child: &std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    // 由子程序寫檔，避免其他測試執行緒 fork 時繼承寫入描述元。
+    #[cfg(unix)]
+    fn write_executable_without_write_fd(path: &std::path::Path, content: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
+                "write-executable",
+            ])
+            .arg(path)
+            .arg(content)
+            .env_clear()
+            .status()
+            .expect("spawn executable writer");
+        assert!(status.success(), "write executable: {status}");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod executable");
+    }
 
     #[test]
     fn c9_ctl_target_done_reject_and_invalid_authority() {
         let root = tempfile::tempdir().unwrap();
         let ctl = root.path().join("ctl");
-        std::fs::write(
+        write_executable_without_write_fd(
             &ctl,
             "#!/bin/sh\nprintf 'OK\\n'\ncat \"${0%/*}/claims.json\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let target = CtlTarget {
             ctl,
             state: root.path().into(),
@@ -424,8 +442,7 @@ mod tests {
     fn c9_ctl_target_smoke_query_timeout_terminates_subprocess() {
         let root = tempfile::tempdir().unwrap();
         let ctl = root.path().join("ctl");
-        std::fs::write(&ctl, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&ctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable_without_write_fd(&ctl, "#!/bin/sh\nexec sleep 30\n");
         let target = CtlTarget {
             ctl,
             state: root.path().into(),

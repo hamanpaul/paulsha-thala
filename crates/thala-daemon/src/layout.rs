@@ -62,7 +62,8 @@ fn ensure_missing_with_root(config: &DaemonConfig, root: bool) -> io::Result<()>
 
 fn ensure_missing_with_owner(config: &DaemonConfig, owner: Option<(u32, u32)>) -> io::Result<()> {
     if let Some(core) = owner {
-        return ensure_managed_local_state(Path::new(&config.paths.state_dir), core);
+        ensure_managed_local_state(Path::new(&config.paths.state_dir), core)?;
+        return ensure_git_layout_with_objects(Path::new(&config.repo_dir), core, false);
     }
     if config.deployment != DeploymentKind::Container {
         return Ok(());
@@ -139,6 +140,14 @@ fn repair_root_owned_directory(path: &Path, core: (u32, u32), mode: u32) -> io::
 }
 
 fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
+    ensure_git_layout_with_objects(repo, core, true)
+}
+
+fn ensure_git_layout_with_objects(
+    repo: &Path,
+    core: (u32, u32),
+    shared_objects: bool,
+) -> io::Result<()> {
     let git_dir = repo.join(".git");
     match fs::symlink_metadata(&git_dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -164,7 +173,9 @@ fn ensure_git_layout(repo: &Path, core: (u32, u32)) -> io::Result<()> {
     }
 
     validate_git_layout(&git_dir, core, true)?;
-    ensure_shared_objects(&git_dir, core)?;
+    if shared_objects {
+        ensure_shared_objects(&git_dir, core)?;
+    }
     let worktrees = git_dir.join("worktrees");
     ensure_dir(&worktrees, Some(core), 0o755)?;
     let placeholder = worktrees.join(".keep");
@@ -646,13 +657,81 @@ fn layout_error(path: &Path, detail: &str) -> io::Error {
 #[cfg(all(test, unix))]
 mod tests {
     #[test]
+    fn managed_local_git_creates_worktrees_without_touching_objects() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = seeded_git_directory(&repo);
+        fs::remove_dir(git.join("worktrees")).unwrap();
+        let objects = git.join("objects");
+        fs::create_dir(&objects).unwrap();
+        let object = objects.join("object");
+        let loose = objects.join("loose");
+        fs::write(&object, b"object").unwrap();
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o777)).unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root.path(), root.path()),
+            "repo_dir": repo, "harness_tables": [], "persona_uids": {},
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600, "job_timeout_secs": {},
+            "gate_timeout_secs": 1, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+            "retention_secs": 1, "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local", "managed_release": true
+        })).unwrap();
+        config.paths.state_dir = state.to_string_lossy().into_owned();
+        super::ensure_missing_with_owner(&config, Some(owner())).unwrap();
+        assert_eq!(mode_of(&git.join("worktrees")), 0o755);
+        assert!(git.join("worktrees/.keep/locked").is_file());
+        assert_eq!(mode_of(&object), 0o644);
+        assert_eq!(mode_of(&loose), 0o777);
+    }
+
+    #[test]
+    fn managed_local_git_rejects_invalid_metadata_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let git = seeded_git_directory(root.path());
+        let refs = git.join("refs");
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o775)).unwrap();
+        let error = super::ensure_git_layout_with_objects(root.path(), owner(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refs") && error.contains("mode"));
+        assert_eq!(mode_of(&refs), 0o775);
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = git.join("config");
+        fs::remove_file(&config).unwrap();
+        fs::create_dir(&config).unwrap();
+        let error = super::ensure_git_layout_with_objects(root.path(), owner(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("config") && error.contains("regular file"));
+        assert!(fs::symlink_metadata(&config).unwrap().is_dir());
+        fs::remove_dir(&config).unwrap();
+        fs::write(&config, b"config").unwrap();
+        let wrong_owner = (owner().0.wrapping_add(1), owner().1);
+        let error = super::ensure_git_layout_with_objects(root.path(), wrong_owner, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(".git") && error.contains("owner"));
+        assert_eq!(fs::symlink_metadata(&git).unwrap().uid(), owner().0);
+    }
+
+    #[test]
     fn managed_local_state_leaves_repository_untouched() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let objects = root.path().join("repo/.git/objects");
         fs::create_dir(&state).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::create_dir_all(&objects).unwrap();
+        fs::create_dir(root.path().join("repo")).unwrap();
+        seeded_git_directory(&root.path().join("repo"));
+        fs::create_dir(&objects).unwrap();
         let object = objects.join("object");
         fs::write(&object, b"object").unwrap();
         let paths = [

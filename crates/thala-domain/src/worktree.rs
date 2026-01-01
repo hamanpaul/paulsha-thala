@@ -24,6 +24,15 @@ pub struct WorktreeIntent {
     pub temp_ref: Option<String>,
 }
 
+/// stage 的 worktree 是否建在 ship candidate 的合併樹上（有 temp_ref）。
+/// worktree 與 input_manifest 的 expected_build 共用此判斷（#110）。
+pub fn stage_checks_out_ship_tree(stage: &Stage) -> bool {
+    stage
+        .inputs
+        .iter()
+        .any(|input| matches!(input, StageInput::ShipCandidate))
+}
+
 pub fn worktree_intent_for(
     job: &JobRef,
     stage: &Stage,
@@ -48,10 +57,7 @@ pub fn worktree_intent_for(
         .into_owned();
     let branch = (stage.persona == Persona::Builder)
         .then(|| BranchName(format!("thala/{}/{}/{}", claim, stage.id, job.attempt)));
-    let temp_ref = stage
-        .inputs
-        .iter()
-        .any(|input| matches!(input, StageInput::ShipCandidate))
+    let temp_ref = stage_checks_out_ship_tree(stage)
         .then(|| ship_candidate.map(|candidate| format!("refs/thala/ship/{claim}/{candidate}")))
         .flatten();
     WorktreeIntent {

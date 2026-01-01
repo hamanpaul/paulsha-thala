@@ -7864,7 +7864,7 @@ fn input_manifest(
             })
             .map(|candidate| BuildId::of_candidate(&candidate.identity)),
         StageInput::ShipCandidate => reconciled.active_ship.as_ref().and_then(|ship| {
-            if ship.conflict.is_some() {
+            if ship.conflict.is_some() || !crate::worktree::stage_checks_out_ship_tree(stage) {
                 facts
                     .candidates
                     .iter()
@@ -10053,6 +10053,70 @@ mod wp5_domain_rule_tests {
                 CandidateIdentity::Blob { .. } => panic!("source candidate has Git identity"),
             })),
             "the conflict builder checks out the source candidate tree"
+        );
+    }
+
+    /// #110：target 已前進（ship 樹 ≠ source candidate 樹）、ship 無衝突時的 expected_build 判斷。
+    fn advanced_target_clean_ship_fixture() -> (ClaimFacts, Candidate, ShipCandidate) {
+        use crate::ship_candidate::{MergeStrategy, TargetTip};
+
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            source.id.clone(),
+            TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: facts.merge_queue.current_tip.clone(),
+            },
+            MergeStrategy::MergeCommit,
+            TreeId::from("issue110-advanced-merged-tree"),
+            None,
+            Seq(600),
+        );
+        facts.ship_candidates.push(ship.clone());
+        (facts, source, ship)
+    }
+
+    #[test]
+    fn issue110_integration_repair_builder_expects_source_candidate_tree() {
+        let (facts, source, ship) = advanced_target_clean_ship_fixture();
+        let reconciled = reconcile_from_facts(&facts);
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|s| &s.id),
+            Some(&ship.id)
+        );
+        let source_tree = match &source.identity {
+            CandidateIdentity::Git { tree, .. } => tree.clone(),
+            CandidateIdentity::Blob { .. } => panic!("source candidate has Git identity"),
+        };
+        assert_ne!(source_tree, ship.result_tree, "target advanced");
+        let plan = facts.plan.as_ref().unwrap();
+        let build_stage = builder_stage(plan).expect("fixture has a builder stage");
+        let manifest = input_manifest(&facts, build_stage, &StageInput::ShipCandidate, &reconciled)
+            .expect("repair builder manifest");
+        assert_eq!(
+            manifest.expected_build,
+            Some(BuildId::of_candidate(&source.identity)),
+            "repair builder worktree starts at the source candidate tree"
+        );
+        // wrapper 回報 of_integration_tree(launch_tree)；與 check_binding 的 BuildId 比對一致。
+        let actual = Some(BuildId::of_integration_tree(&source_tree));
+        assert_eq!(manifest.expected_build, actual);
+    }
+
+    #[test]
+    fn issue110_integration_gate_stage_still_expects_merged_tree() {
+        let (facts, _source, ship) = advanced_target_clean_ship_fixture();
+        let reconciled = reconcile_from_facts(&facts);
+        let plan = facts.plan.as_ref().unwrap();
+        let gate_stage = integration_stage_for_any(plan).expect("fixture has an integration stage");
+        let manifest = input_manifest(&facts, gate_stage, &StageInput::ShipCandidate, &reconciled)
+            .expect("integration gate manifest");
+        assert_eq!(
+            manifest.expected_build,
+            Some(BuildId::of_integration_tree(&ship.result_tree))
         );
     }
 

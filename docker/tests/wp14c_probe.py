@@ -476,6 +476,38 @@ def scan(final=False):
     return data
 
 
+def compare_host_output(raw, values):
+    """True when any known value occurs in the host bytes (byte-wise, no content kept)."""
+    return any(value and value in raw for value in values)
+
+
+def host_output_hit(stream):
+    """Scan-final host bytes from stdin: None when clean or empty, else one fixed item.
+
+    Input over SCAN_FINAL_STDIN_MAX, any read/compare failure and any accumulator
+    failure are incomplete (fail-closed). Only fixed codes or error classes leave here.
+    """
+    try:
+        limit = contract.SCAN_FINAL_STDIN_MAX
+        raw = stream.buffer.read(limit + 1)
+        if len(raw) > limit:
+            return {'path': '<host-output>', 'kind': 'incomplete', 'labels': [],
+                    'error': 'read:stdin_limit'}
+        if not raw:
+            return None
+        values = set(credential_values())
+        values.update(load_seen_values(SEEN_VALUES))
+        values.update(job_home_values(('/state', '/claim')))
+        if compare_host_output(raw, sorted(values)):
+            return {'path': '<host-output>', 'kind': 'value', 'labels': []}
+        return None
+    except SeenValuesError as error:
+        return {'path': '<host-output>', 'kind': 'incomplete', 'labels': [], 'error': str(error)}
+    except Exception:
+        return {'path': '<host-output>', 'kind': 'incomplete', 'labels': [],
+                'error': 'read:host_compare'}
+
+
 def events(path):
     result = []
     if path.is_file():
@@ -749,6 +781,10 @@ def main(argv=None):
                 data = observe()
             elif action == 'scan-final':
                 data = scan(final=True)
+                host_hit = host_output_hit(sys.stdin)
+                if host_hit is not None:
+                    data['scan_clean'] = False
+                    data.setdefault('scan_hits', []).append(host_hit)
             else:
                 data = scan()
             rendered = json.dumps(data, sort_keys=True)

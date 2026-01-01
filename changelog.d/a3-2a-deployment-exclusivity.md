@@ -1,1 +1,1 @@
-- thala-daemon 新增無 I/O 的 `deployment` 模組（A3-2a）：輸入候選 UID 範圍與五類盤點結果，判定專屬、碰撞或專屬性未證明；尚未被任何程式呼叫。
+- thala-daemon 新增無 I/O 的 `deployment` 模組（A3-2a）：輸入候選 UID 範圍與五類盤點結果，判定專屬、碰撞或專屬性未證明。

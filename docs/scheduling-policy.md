@@ -8,7 +8,7 @@
 - `subscriptions`：`max_used_pct`（1..=100）與依序比對的 `concurrency_rules`（`remaining_gte_pct`／`expires_within_secs` 至少一個，`slots`>0）。
 - `digest`：canonical JSON 的 SHA-256，同內容同 digest。
 
-**範例值未核定**：三個 profile 的偏好、守門線與動態格數 owner 尚未核定，`config/scheduling.json` 只是範例，不得作為正式環境預設。
+**核定範圍**：`config/scheduling.json` 的 `owner-2026-12-07-r1` 由 owner 2026-12-07 核定，包含各模型的 tier 與角色（tier3 只當 planner、reviewer）、三個 profile 的偏好、預設的 `balanced`、守門線（claude 85，codex、copilot、agy 90）與並行格數；角色下限是 2026-12-05 的裁決。核定的是數值，不代表已在正式環境啟用。owner 2026-12-12 把 claude 的週額度守門線改為 95%，這個檔案還沒有改；啟用策略前要先做成新的 revision。
 
 ## 目前行為
 
@@ -71,6 +71,17 @@
 2. `capability_tiers`：在設定的 tier 表加入該模型與 tier。檢查：`thala scheduling validate --file <策略檔>` 沒有 `models[N].tier` 問題（設定有 `capability_tiers` 時，策略 tier 必須與該表相同）。
 3. 策略：在新 revision 的 `models` 與（新 harness 時的）`subscriptions` 加入。檢查：`thala scheduling validate --file <策略檔>` 通過後，執行 `thala scheduling apply --file <策略檔> --profile <profile> --expected-active-seq <序號|none> --reason <原因>`，再以 `thala scheduling show` 看到新 revision。
 4. 授權：最後才修訂授權，讓需要的 claim 納入該模型：`thala submit --file <Authorization JSON 檔> --revise-authorization <claim>`。`--file` 是完整的 Authorization JSON（不是 SubmitRecord），其 `version` 必須高於該 claim 目前的授權版本。檢查：命令回傳的 `authorization_version` 是新版本（`thala status` 的輸出不含授權模型清單）；之後該 claim 的 job 以 `thala inspect --claim <claim> <job>@<attempt>` 看派工選模紀錄，確認可選到它，以該紀錄為準。
+
+### 新的 harness：先完成 adapter 與免費訊號測試
+
+新的 harness 要先改程式、合併並換版，才能做上面的步驟；完成前 `dispatch_enabled` 保持 `false`。路徑相對於 `crates/thala-daemon/`。
+
+1. adapter：在 `thala_domain::agent::HarnessKind` 加一項並補齊編譯錯誤，新增 `harness/<名稱>.json` 與 `src/agents/<名稱>.rs`。以字串比對的地方不會有編譯錯誤，用 `git grep -n '"agy"' -- crates docker` 逐一檢查。
+2. 失敗標記：以去識別的真實輸出測試額度用盡、限流、認證失敗的分類與恢復方式，比照 `tests/agy_quota_markers.rs`。沒有對應標記的失敗是 `unknown`，不會改派。
+3. 實際模型：adapter 要能從 harness 的輸出讀到實際執行的模型；讀不到時，完成的 job 會判為 contract violation（`tests/c5.rs`）。
+4. 免費訊號：只能用有證據證明不呼叫模型的命令或端點，登記在 `src/agents/mod.rs` 的 `known_free_command_argv`，只改 JSON 會被拒絕。測試比照 `tests/m6_agy_quota.rs`、`tests/m6_copilot_quota.rs`：有效輸入得到數值與重置時間；缺欄位、無效、沒有登入、逾時都是未知；間隔內不重複查詢。沒有免費訊號就不宣告 `free_quota`。
+5. 額度與限流的範圍：同訂閱的模型共用額度時，加入 `thala-domain` 的 `SHARED_QUOTA_HARNESSES`（`resource.rs`）；限流要停用整個訂閱時，加入 `provider_of`（`measurement.rs`），否則只停回報的那個模型。
+6. 檢查：`cargo test -p thala-daemon --features test-support --test discovery --test trust --test c5` 通過，其中 `s11_12_zero_paid_calls_argv_subset_of_command_table` 要包含新的 harness，證明盤點沒有付費呼叫。
 
 
 ## 暫時授權

@@ -1,1 +1,1 @@
-- Local 租約回收先檢查身分、部署 cgroup 與外部程序，尚未接線時保留租約並回報 doctor。
+- Local 租約回收先檢查身分、部署 cgroup 與外部程序，條件不符時保留租約並回報 doctor。

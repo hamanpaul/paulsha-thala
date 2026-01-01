@@ -1,0 +1,3 @@
+- 文件補記（只加文字，不改程式行為）：`docs/m6-spec.md` 升為 r19，併入 owner 2026-12-23 裁決 Q41、Q44、Q45 與 Q53、Q54 的例外，新增 §4.5 現行行為補記；`docs/m6-design/wp-b0-dynamic-scheduling.md` 新增 §13 實作與設計的差異；`docs/scheduling-policy.md` 改記策略數字的核定範圍，並新增「新的 harness」的步驟。
+- `thala-usage` 固定副本的 SKILL.md 補記同 UID 模式採信 `ship_required` gate 證據的條件，canonical-skills.json 的 digest 與 source_version 同步更新。
+- 舊 changelog 片段刪除已不符現況的敘述（store 拒收到期授權、各項已接線的說明、策略數字的舊說明等）。

@@ -1055,11 +1055,13 @@ pub fn doctor_entry() -> Option<thala_domain::projection::DoctorEntry> {
     let config = ACTIVE_CONFIG.get()?;
     #[cfg(target_os = "linux")]
     {
-        if matches!(
-            managed_probe_identity(config, crate::platform::unix::is_root()),
-            Ok(ProbeIdentity::Daemon | ProbeIdentity::Uid(_, _))
-        ) {
+        if let Ok(identity @ (ProbeIdentity::Daemon | ProbeIdentity::Uid(_, _))) =
+            managed_probe_identity(config, crate::platform::unix::is_root())
+        {
             let state = PROBE_STATE.get()?.lock().ok()?;
+            if matches!(identity, ProbeIdentity::Daemon) && config.docker_api_reachable_ack {
+                return managed_local_accepted_doctor(&state);
+            }
             return managed_local_doctor(&state, config.docker_api_reachable_ack);
         }
     }
@@ -1262,6 +1264,31 @@ where
     write_failure(connection, state, ack)
 }
 
+// owner 2026-12-16 Q31：accepted: 僅適用同 UID 受管 Local；Container 依 M4 D-12 維持 error。
+#[cfg(target_os = "linux")]
+fn managed_local_accepted_doctor(
+    state: &ProbeState,
+) -> Option<thala_domain::projection::DoctorEntry> {
+    if state.managed_write_failure {
+        return Some(thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::DockerApiReachable,
+            claim: None,
+            job: None,
+            detail: "error: Docker API risk explicitly acknowledged; dispatch gate write failed; retry next tick".into(),
+        });
+    }
+    let reason = state
+        .last_failure
+        .as_deref()
+        .or_else(|| (state.reachable == Some(true)).then_some("Docker API reachable"))?;
+    Some(thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::DockerApiReachable,
+        claim: None,
+        job: None,
+        detail: format!("accepted: docker_api_reachable_ack; owner accepted that agent jobs can obtain host root-equivalent privileges through Docker; launch not stopped ({reason})"),
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn managed_local_doctor(
     state: &ProbeState,
@@ -1460,6 +1487,33 @@ mod tests {
     /// 釋放關掉另一個測試仍在斷言的 socket（P10a）。
     #[cfg(target_os = "linux")]
     static HELD_SOCKETS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn managed_local_same_uid_ack_is_accepted() {
+        let mut state = ProbeState {
+            reachable: Some(true),
+            ..ProbeState::default()
+        };
+        let detail = managed_local_accepted_doctor(&state).unwrap().detail;
+        assert!(detail.starts_with("accepted:") && detail.contains("docker_api_reachable_ack"));
+        state.last_failure = Some("synthetic failure".into());
+        assert!(managed_local_accepted_doctor(&state)
+            .unwrap()
+            .detail
+            .contains("synthetic failure"));
+        state.managed_write_failure = true;
+        let detail = managed_local_accepted_doctor(&state).unwrap().detail;
+        assert!(
+            detail.starts_with("error:")
+                && detail.contains("acknowledged")
+                && detail.contains("write failed")
+        );
+        state.managed_write_failure = false;
+        state.last_failure = None;
+        state.reachable = Some(false);
+        assert!(managed_local_accepted_doctor(&state).is_none());
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

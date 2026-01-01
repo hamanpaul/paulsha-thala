@@ -797,3 +797,37 @@ fn m5_p8a_r84_model_egress_suspect_does_not_fail_doctor_strict_or_exit_gate() {
     );
     assert_eq!(exit_gate(), json!("pass"));
 }
+
+#[cfg(unix)]
+#[test]
+fn accepted_docker_api_remains_visible_and_strict_passes() {
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+    let runtime = TestRuntime::new().unwrap();
+    let config = cli::config(&runtime).unwrap();
+    common::initialize_test_store(&config).unwrap();
+    let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let entry = DoctorEntry {
+        kind: DoctorKind::DockerApiReachable,
+        claim: None,
+        job: None,
+        detail: "accepted: docker_api_reachable_ack".into(),
+    };
+    std::fs::write(&path, serde_json::to_vec(&[&entry]).unwrap()).unwrap();
+    let output = cli::run(&runtime, &config, &["doctor", "--strict", "--json"]).unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("accepted: docker_api_reachable_ack"));
+    let output = cli::run(&runtime, &config, &["doctor", "--text"]).unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("owner 已接受："));
+    let error = DoctorEntry {
+        detail: "error: synthetic".into(),
+        ..entry.clone()
+    };
+    std::fs::write(&path, serde_json::to_vec(&[entry, error]).unwrap()).unwrap();
+    assert_eq!(
+        cli::run(&runtime, &config, &["doctor", "--strict", "--json"])
+            .unwrap()
+            .status
+            .code(),
+        Some(3)
+    );
+}

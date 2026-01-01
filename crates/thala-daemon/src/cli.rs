@@ -2234,6 +2234,9 @@ fn launch_refusal_label(refusal: thala_domain::job::LaunchRefusal) -> &'static s
 }
 
 fn doctor_detail_text(detail: &str) -> String {
+    if let Some(rest) = detail.strip_prefix("accepted:") {
+        return format!("owner 已接受：{rest}");
+    }
     match detail {
         "Launched job process tree cannot be determined safely" => {
             "無法安全判定已啟動 job 的程序樹狀態".to_owned()

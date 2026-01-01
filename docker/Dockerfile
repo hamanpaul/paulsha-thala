@@ -9,6 +9,7 @@ ARG RUST_VERSION=1.96.1
 ARG RUST_DIGEST=sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
 ARG NODE_VERSION=22.20.0
 ARG NODE_LINUX_X64_SHA256=00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc
+ARG NODE_LINUX_ARM64_SHA256=06907b9c088ce62305bc1530e5c1ae1510245114645768f7750c349c5b6fe667
 ARG CODEX_VERSION=0.162.1
 ARG CLAUDE_VERSION=2.1.300
 ARG AGY_VERSION=1.4.3
@@ -16,6 +17,7 @@ ARG PI_VERSION=1.3.0
 ARG COPILOT_VERSION=1.0.92
 ARG GH_VERSION=2.101.0
 ARG GH_LINUX_AMD64_SHA256=9bca2d1c16825f109907a23307628a2f0698fbf99662b73a5cf0b020293072b8
+ARG GH_LINUX_ARM64_SHA256=b57e8063f18862647c9d22727c32e9da1b963f8bf9db648fe123a6975695640f
 ARG GIT_MIN_VERSION=2.38
 ARG THALA_BUILD_SOURCE_TREE=unknown
 ARG THALA_FAKE_HARNESSES=0
@@ -64,10 +66,12 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
 RUN cargo build --release --locked -p thala-testkit --bin thala-m5-fake-freeze --bin thala-m5-t0-fixture
 
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
+ARG TARGETARCH
 ARG UBUNTU_SNAPSHOT
 ARG CA_CERTIFICATES_VERSION
 ARG NODE_VERSION
 ARG NODE_LINUX_X64_SHA256
+ARG NODE_LINUX_ARM64_SHA256
 ARG RUST_VERSION
 ARG CODEX_VERSION
 ARG CLAUDE_VERSION
@@ -90,14 +94,15 @@ ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/
 # request, including the CA package, then uses the pinned Ubuntu snapshot.
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 RUN set -eux; \
-    sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
+    sed -i "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|http://ports.ubuntu.com/ubuntu-ports/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g; s|https://ports.ubuntu.com/ubuntu-ports/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" /etc/apt/sources.list.d/ubuntu.sources; \
     printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99snapshot; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "ca-certificates=${CA_CERTIFICATES_VERSION}" coreutils curl gcc git libc-bin libc6-dev passwd pkg-config procps python3 rsync tini util-linux xz-utils; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/node /opt/rust /opt/thala/bin /opt/harness/bin /opt/harness/libexec /usr/share/thala/harness /etc/thala /state /git /claim /releases /skills /run/thala /run/thala-cred-src; \
-    curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" --output /tmp/node.tar.xz; \
-    printf '%s  %s\n' "$NODE_LINUX_X64_SHA256" /tmp/node.tar.xz | sha256sum --check --status; \
+    case "$TARGETARCH" in amd64) node_arch=x64; node_sha="$NODE_LINUX_X64_SHA256" ;; arm64) node_arch=arm64; node_sha="$NODE_LINUX_ARM64_SHA256" ;; *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac; \
+    curl --fail --location --silent --show-error "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" --output /tmp/node.tar.xz; \
+    printf '%s  %s\n' "$node_sha" /tmp/node.tar.xz | sha256sum --check --status; \
     tar -xJf /tmp/node.tar.xz --strip-components=1 -C /opt/node; \
     rm /tmp/node.tar.xz; \
     ln -s /opt/node/bin/node /usr/bin/node; \
@@ -230,22 +235,27 @@ RUN set -eux; \
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]
 
 FROM runtime-base AS real-harness
+ARG TARGETARCH
 RUN mkdir -p /opt/harness && printf '{"private":true}\n' > /opt/harness/package.json
 # pi is a physical wrapper (not an npm .bin symlink): it hands the granted key file to pi.
 COPY --chmod=0555 docker/harness/pi-wrapper.sh /opt/harness/bin/pi
 COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot
-RUN cd /opt/harness && npm install --no-save --no-audit --no-fund @openai/codex@latest @anthropic-ai/claude-code@latest @anthropic-ai/claude-code-linux-x64@latest @earendil-works/pi-coding-agent@latest @github/copilot@latest @github/copilot-linux-x64@latest && \
+RUN case "$TARGETARCH" in amd64) npm_arch=x64 ;; arm64) npm_arch=arm64 ;; *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac && \
+    cd /opt/harness && npm install --no-save --no-audit --no-fund @openai/codex@latest @anthropic-ai/claude-code@latest @anthropic-ai/claude-code-linux-${npm_arch}@latest @earendil-works/pi-coding-agent@latest @github/copilot@latest @github/copilot-linux-${npm_arch}@latest && \
     ln -sf ../node_modules/.bin/codex /opt/harness/bin/codex && \
     ln -sf ../node_modules/.bin/claude /opt/harness/bin/claude
 
 FROM runtime-base AS real-tools
+ARG TARGETARCH
 ARG GH_VERSION
 ARG GH_LINUX_AMD64_SHA256
+ARG GH_LINUX_ARM64_SHA256
 COPY --from=thala-vendor / /tmp/thala-vendor/
 RUN set -eux; \
-    curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" --output /tmp/gh.tar.gz; \
-    printf '%s  %s\n' "$GH_LINUX_AMD64_SHA256" /tmp/gh.tar.gz | sha256sum --check --status; \
-    tar -xzf /tmp/gh.tar.gz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
+    case "$TARGETARCH" in amd64) gh_arch=amd64; gh_sha="$GH_LINUX_AMD64_SHA256" ;; arm64) gh_arch=arm64; gh_sha="$GH_LINUX_ARM64_SHA256" ;; *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac; \
+    curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.tar.gz" --output /tmp/gh.tar.gz; \
+    printf '%s  %s\n' "$gh_sha" /tmp/gh.tar.gz | sha256sum --check --status; \
+    tar -xzf /tmp/gh.tar.gz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_${gh_arch}/bin/gh"; \
     rm /tmp/gh.tar.gz; \
     chmod 0555 /usr/local/bin/gh; \
     mkdir -p /opt/harness-extra; \

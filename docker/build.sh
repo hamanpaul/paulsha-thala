@@ -89,6 +89,12 @@ if [[ "$target" == prod && "$source_tree" == unknown ]]; then
   exit 3
 fi
 
+case "$(uname -m)" in
+  x86_64) platform=linux/amd64 ;;
+  aarch64) platform=linux/arm64 ;;
+  *) echo "unsupported host architecture: $(uname -m)" >&2; exit 2 ;;
+esac
+
 build_args=(
   --build-arg "UBUNTU_VERSION=$UBUNTU_VERSION"
   --build-arg "UBUNTU_DIGEST=$UBUNTU_DIGEST"
@@ -99,6 +105,7 @@ build_args=(
   --build-arg "RUST_DIGEST=$RUST_DIGEST"
   --build-arg "NODE_VERSION=$NODE_VERSION"
   --build-arg "NODE_LINUX_X64_SHA256=$NODE_LINUX_X64_SHA256"
+  --build-arg "NODE_LINUX_ARM64_SHA256=$NODE_LINUX_ARM64_SHA256"
   --build-arg "CODEX_VERSION=$CODEX_VERSION"
   --build-arg "CLAUDE_VERSION=$CLAUDE_VERSION"
   --build-arg "AGY_VERSION=$AGY_VERSION"
@@ -106,6 +113,7 @@ build_args=(
   --build-arg "COPILOT_VERSION=$COPILOT_VERSION"
   --build-arg "GH_VERSION=$GH_VERSION"
   --build-arg "GH_LINUX_AMD64_SHA256=$GH_LINUX_AMD64_SHA256"
+  --build-arg "GH_LINUX_ARM64_SHA256=$GH_LINUX_ARM64_SHA256"
   --build-arg "GIT_MIN_VERSION=$GIT_MIN_VERSION"
   --build-arg "THALA_BUILD_SOURCE_TREE=$source_tree"
   --build-arg "THALA_FAKE_HARNESSES=$([[ "$target" == prod ]] && printf 0 || printf 1)"
@@ -121,5 +129,5 @@ if [[ "$target" == prod ]]; then
   build_args+=(--no-cache-filter real-harness)
 fi
 
-docker build --platform linux/amd64 --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
+docker build --platform "$platform" --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
   "${build_args[@]}" "$repo_root"

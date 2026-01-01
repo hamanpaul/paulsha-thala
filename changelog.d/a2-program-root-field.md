@@ -1,0 +1,1 @@
+- `paths.program_root`（Thala 程式根目錄）新增為設定欄位：產生器由 `--program-prefix` 推導（`<prefix>/thala`），serde 預設 `/opt/thala`，舊設定檔缺欄照常載入；本次不改任何使用端（A2-2 後續由 A2-3 改接）。

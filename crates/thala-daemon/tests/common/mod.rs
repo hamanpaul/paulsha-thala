@@ -1139,6 +1139,7 @@ impl TestRuntime {
             attempt_objects_root: "/claim/attempt-objects".into(),
             release_probe_root: "/claim/release-probe".into(),
             import_quarantine_root: "/git/.thala-import".into(),
+            program_root: "/opt/thala".into(),
         };
 
         if root_mode {

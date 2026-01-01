@@ -376,6 +376,7 @@ def main() -> int:
             "attempt_objects_root": f"{root}/claim/attempt-objects",
             "release_probe_root": f"{root}/claim/release-probe",
             "import_quarantine_root": f"{root}/git/.thala-import",
+            "program_root": f"{prog}/thala",
         },
         "repo_dir": f"{root}/git/repo",
         "harness_tables": harness_tables,

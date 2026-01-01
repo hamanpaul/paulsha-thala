@@ -612,6 +612,7 @@
     "job_home_root": "/claim/job-homes",
     "job_tmp_root": "/claim/tmp",
     "monitor_endpoint": "/state/monitor.sock",
+    "program_root": "/opt/thala",
     "release_probe_root": "/claim/release-probe",
     "release_root": "/releases",
     "runtime_root": "/claim/runtime",

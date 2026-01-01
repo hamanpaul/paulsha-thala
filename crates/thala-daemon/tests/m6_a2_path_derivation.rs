@@ -49,18 +49,26 @@ fn non_default_prefixes_move_every_derived_path() {
     let mut data_paths: Vec<String> = config["paths"]
         .as_object()
         .unwrap()
-        .values()
-        .map(|v| v.as_str().unwrap().to_string())
+        .iter()
+        .filter(|(k, _)| k.as_str() != "program_root")
+        .map(|(_, v)| v.as_str().unwrap().to_string())
         .collect();
     data_paths.push(config["repo_dir"].as_str().unwrap().to_string());
     assert!(data_paths.len() >= 20);
     for path in &data_paths {
         assert!(path.starts_with(&format!("{data}/")), "{path}");
     }
-    let mut program_paths = vec![config["inherited_env"]["RUSTUP_HOME"]
-        .as_str()
-        .unwrap()
-        .to_string()];
+    assert_eq!(config["paths"]["program_root"], format!("{program}/thala"));
+    let mut program_paths = vec![
+        config["paths"]["program_root"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        config["inherited_env"]["RUSTUP_HOME"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
     for name in ["cargo", "rustc", "node"] {
         program_paths.push(
             config["toolchain_executables"][name]
@@ -80,4 +88,8 @@ fn non_default_prefixes_move_every_derived_path() {
         assert!(entry.starts_with(&format!("{program}/")), "{entry}");
     }
     assert!(!path_env.contains("/opt/"));
+    assert!(
+        !config.to_string().contains("/opt/"),
+        "整份輸出殘留預設程式根目錄"
+    );
 }

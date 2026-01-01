@@ -119,7 +119,8 @@ fn verify_builtin_release_includes_isolation_probe() {
 
     let core_path = bin_dir.join("thala-core");
     let fake_core = format!(
-        "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":6,\"daemon_protocol\":{DAEMON_PROTOCOL},\"monitor_wire\":{MONITOR_WIRE},\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"release\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}}'\n"
+        "#!/bin/sh\nif [ \"$1\" = --release-manifest ]; then printf '%s\\n' '{{\"schema_version\":{},\"daemon_protocol\":{DAEMON_PROTOCOL},\"monitor_wire\":{MONITOR_WIRE},\"envelope_format\":1,\"terminal_contract\":1,\"stage_contract\":1}}'; exit 0; fi\nprintf '%s\\n' '{{\"build_flavor\":\"{}\",\"source_tree\":\"1234567890abcdef1234567890abcdef12345678\"}}'\n",
+        thala_store::migrate::MIGRATIONS.last().unwrap().0 + u32::from(cfg!(feature = "test-support")), if cfg!(feature = "test-support") { "test_support" } else { "release" }
     );
     fs::write(&core_path, &fake_core).expect("write fake thala-core");
     #[cfg(unix)]
@@ -129,6 +130,11 @@ fn verify_builtin_release_includes_isolation_probe() {
             .expect("chmod fake core");
     }
 
+    fs::copy(
+        env!("CARGO_BIN_EXE_thala-daemon"),
+        bin_dir.join("thala-daemon"),
+    )
+    .unwrap();
     let probe_src = Path::new(env!("CARGO_BIN_EXE_thala-isolation-probe"));
     let probe_dst = bin_dir.join("thala-isolation-probe");
     fs::copy(probe_src, &probe_dst).expect("copy thala-isolation-probe to mock bin");
@@ -170,10 +176,20 @@ fn verify_builtin_release_includes_isolation_probe() {
         manifest["schema_version"], real_schema,
         "內建 release 的 schema_version 必須等於 MIGRATIONS 的最新版本"
     );
-    assert!(
-        generator.contains(&format!("SCHEMA_VERSION = {real_schema}\n")),
-        "產生器的 SCHEMA_VERSION 要跟 thala_store::migrate::MIGRATIONS 同步"
-    );
+    assert!(!generator.contains("SCHEMA_VERSION"));
+    for line in generator
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+    {
+        for name in ["schema_version", "migration_target"] {
+            if let Some((_, value)) = line.split_once(&format!("{name}=")) {
+                assert!(
+                    !value.trim_start().starts_with(|c: char| c.is_ascii_digit()),
+                    "schema 版本不得寫死：{line}"
+                );
+            }
+        }
+    }
     // 協定常數是 image 建置常數（M4 spec 4.6／9.2），腳本內的字面值要與 Rust 端同步。
     // 把 MONITOR_WIRE 暫改成 4 時，此斷言會失敗。
     assert!(
@@ -202,6 +218,11 @@ fn verify_builtin_release_includes_isolation_probe() {
         )
         .expect("chmod fake core");
     }
+    fs::copy(
+        env!("CARGO_BIN_EXE_thala-daemon"),
+        test_support_bin.join("thala-daemon"),
+    )
+    .unwrap();
     fs::write(
         test_support_root.path().join("harness-versions.json"),
         b"{}",
@@ -302,6 +323,11 @@ assert image_build_id == expected_build_id, f'build_id mismatch: {image_build_id
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&core_path_neg, fs::Permissions::from_mode(0o555)).unwrap();
     }
+    fs::copy(
+        env!("CARGO_BIN_EXE_thala-daemon"),
+        bin_dir_neg.join("thala-daemon"),
+    )
+    .unwrap();
     fs::write(root_neg.join("harness-versions.json"), b"{}").unwrap();
 
     let py_output_neg = Command::new("python3")
@@ -1094,5 +1120,85 @@ fn m5_p6_claude_managed_settings_disable_nonessential_traffic() {
                 "unexpected command on managed settings: {command}"
             );
         }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn builtin_schema_follows_daemon_contract() {
+    use std::os::unix::fs::PermissionsExt;
+    let content = fs::read_to_string(dockerfile_path()).unwrap();
+    let generator = content
+        .split_once("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n")
+        .unwrap()
+        .1
+        .split_once("\nPY")
+        .unwrap()
+        .0;
+    for target in [8, 9] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        for (name, body) in [("thala-core", format!("if [ \"$1\" = --release-manifest ]; then echo '{{\"schema_version\":{target}}}'; else echo '{{\"build_flavor\":\"release\",\"source_tree\":\"unknown\"}}'; fi")), ("thala-daemon", format!("echo '{{\"schema_contract\":{{\"range\":{{\"readable_min\":1,\"readable_max\":{target},\"writable_min\":1,\"writable_max\":{target},\"migrates_to\":null}},\"migration_target\":{target}}}}}'"))] {
+            let path = root.join("bin").join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("harness-versions.json"), "{}").unwrap();
+        let output = Command::new("python3")
+            .args(["-c", generator])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("builtin-release/manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["schema_version"], target);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn builtin_schema_rejects_invalid_contracts_and_core() {
+    use std::os::unix::fs::PermissionsExt;
+    let content = fs::read_to_string(dockerfile_path()).unwrap();
+    let generator = content
+        .split_once("cat > /usr/local/libexec/thala-builtin-release.py <<'PY'\n")
+        .unwrap()
+        .1
+        .split_once("\nPY")
+        .unwrap()
+        .0;
+    let valid = r#"{"schema_contract":{"range":{"readable_min":5,"readable_max":7,"writable_min":5,"writable_max":7,"migrates_to":null},"migration_target":6}}"#;
+    let outside = valid.replace("\"migration_target\":6", "\"migration_target\":8");
+    for (contract, flavor, core, reason) in [
+        ("{}", "release", 6, "schema_contract"),
+        ("not json", "release", 6, "schema_contract"),
+        (outside.as_str(), "release", 6, "writable"),
+        (valid, "release", 7, "不符"),
+        (valid, "test_support", 5, "低於"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        for (name, body) in [("thala-core", format!("if [ \"$1\" = --release-manifest ]; then echo '{{\"schema_version\":{core}}}'; else echo '{{\"build_flavor\":\"{flavor}\",\"source_tree\":\"unknown\"}}'; fi")), ("thala-daemon", format!("printf '%s\\n' '{contract}'"))] {
+            let path = root.join("bin").join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(root.join("harness-versions.json"), "{}").unwrap();
+        let output = Command::new("python3")
+            .args(["-c", generator])
+            .arg(root)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        assert!(!root.join("builtin-release").exists());
     }
 }

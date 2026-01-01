@@ -740,6 +740,9 @@ docker() {
                 binary = root / 'bin/thala-core'
                 binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":3,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{\"build_flavor\":\"release\",\"source_tree\":\"' + revision + '\"}\'\n')
                 binary.chmod(0o555)
+                daemon = root / 'bin/thala-daemon'
+                daemon.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}\'\n')
+                daemon.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
                 with patch('sys.argv', ['generator', directory]):
                     exec(compile(generator, 'image-metadata-generator', 'exec'), {})
@@ -917,6 +920,9 @@ docker() {
                 binary = root / 'bin/thala-core'
                 binary.write_text('#!/bin/sh\nif [ "$1" = --release-manifest ]; then printf \'%s\\n\' \'{"schema_version":6,"daemon_protocol":1,"monitor_wire":3,"envelope_format":1,"terminal_contract":1,"stage_contract":1}\'; exit 0; fi\nprintf \'%s\\n\' \'{"build_flavor":"' + flavor + '","source_tree":"unknown"}\'\n')
                 binary.chmod(0o555)
+                daemon = root / 'bin/thala-daemon'
+                daemon.write_text('#!/bin/sh\nprintf \'%s\\n\' \'{"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}\'\n')
+                daemon.chmod(0o555)
                 (root / 'harness-versions.json').write_text('{}')
                 with patch('sys.argv', ['generator', directory]):
                     exec(compile(generator, 'image-metadata-generator', 'exec'), {})

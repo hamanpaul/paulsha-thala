@@ -142,15 +142,30 @@ import sys
 root = pathlib.Path(sys.argv[1])
 binary = root / 'bin/thala-core'
 info = json.loads(subprocess.check_output([str(binary), '--build-info']))
-# 內建 release 的 schema 必須等於一般初始化（thala_store MIGRATIONS）建出的 DB 版本，daemon 才判 HotSwitch。
-# test-support 的 thala-core 自報值另含 fixture 7，不能直接沿用；m5_dockerfile_lint 會比對本常數與 MIGRATIONS。
-# M4 時寫成常數 5、M5 加 0006 後漏改，容器 daemon 因而判 SchemaOlderThanDb 拒絕啟動。
-SCHEMA_VERSION = 6
+# 正式 migration 目標由同一 image 的 daemon 契約提供。
+try:
+    contract = json.loads(subprocess.check_output([str(root / 'bin/thala-daemon'), '--build-info']))['schema_contract']
+    schema_range = contract['range']
+    target = contract['migration_target']
+    fields = ('readable_min', 'readable_max', 'writable_min', 'writable_max', 'migrates_to')
+    if not isinstance(contract, dict) or set(contract) != {'range', 'migration_target'} or not isinstance(schema_range, dict) or set(schema_range) != set(fields):
+        raise ValueError('schema_contract 欄位格式錯誤')
+    if type(target) is not int or any(type(schema_range[k]) is not int for k in fields[:-1]) or (schema_range['migrates_to'] is not None and type(schema_range['migrates_to']) is not int):
+        raise ValueError('schema_contract 版本格式錯誤')
+    versions = [target] + [schema_range[k] for k in fields if schema_range[k] is not None]
+    if any(value < 0 or value > (1 << 32) - 1 for value in versions):
+        raise ValueError('schema_contract 版本超出 u32 範圍')
+    if schema_range['readable_min'] > schema_range['readable_max'] or schema_range['writable_min'] > schema_range['writable_max']:
+        raise ValueError('schema_contract 範圍格式錯誤')
+    if not schema_range['writable_min'] <= target <= schema_range['writable_max']:
+        raise ValueError('migration_target 不在 writable 範圍內')
+except (KeyError, TypeError, ValueError, subprocess.CalledProcessError, OSError) as error:
+    raise SystemExit(f'thala-daemon schema_contract 無效：{error}')
 released = json.loads(subprocess.check_output([str(binary), '--release-manifest']))
-if info['build_flavor'] == 'release' and released['schema_version'] != SCHEMA_VERSION:
-    raise SystemExit(f"builtin release SCHEMA_VERSION={SCHEMA_VERSION} 與 thala-core --release-manifest 的 {released['schema_version']} 不符")
-if released['schema_version'] < SCHEMA_VERSION:
-    raise SystemExit(f"thala-core --release-manifest schema {released['schema_version']} 低於 SCHEMA_VERSION={SCHEMA_VERSION}")
+if info['build_flavor'] == 'release' and released['schema_version'] != target:
+    raise SystemExit(f"thala-core schema {released['schema_version']} 與 migration_target {target} 不符")
+if released['schema_version'] < target:
+    raise SystemExit(f"thala-core schema {released['schema_version']} 低於 migration_target {target}")
 digest = hashlib.sha256(binary.read_bytes()).hexdigest()
 source = info['source_tree']
 # M2 BuildId::of_candidate(Git { tree, .. }) hashes canonical JSON ["git-tree", tree].
@@ -164,7 +179,7 @@ else:
 # M4 spec sections 4.6/9.2: daemon protocol is the Core protocol (1), independently
 # of the CLI/monitor SUPPORTED_PROTOCOL (2). These are image build constants.
 manifest = dict(format_version=1, release=digest[:16], source_tree=source_tree,
-                binary_sha256=digest, schema_version=SCHEMA_VERSION, daemon_protocol=1,
+                binary_sha256=digest, schema_version=target, daemon_protocol=1,
                 monitor_wire=3, envelope_format=1, terminal_contract=1,
                 stage_contract=1, build_flavor=info['build_flavor'])
 for key in ('daemon_protocol', 'monitor_wire', 'envelope_format', 'terminal_contract', 'stage_contract'):

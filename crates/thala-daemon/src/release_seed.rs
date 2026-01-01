@@ -581,6 +581,9 @@ mod tests {
             )
             .unwrap();
             fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+            let daemon = root.join("bin/thala-daemon");
+            fs::write(&daemon, "#!/bin/sh\nprintf '%s\\n' '{\"schema_contract\":{\"range\":{\"readable_min\":5,\"readable_max\":6,\"writable_min\":5,\"writable_max\":6,\"migrates_to\":null},\"migration_target\":6}}'\n").unwrap();
+            fs::set_permissions(&daemon, fs::Permissions::from_mode(0o555)).unwrap();
             fs::write(root.join("harness-versions.json"), b"{}").unwrap();
             let output = std::process::Command::new("python3")
                 .args(["-c", generator])

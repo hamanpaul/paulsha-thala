@@ -282,6 +282,7 @@ pub(crate) mod tests {
                 same_uid_opt_in: false,
                 measurement_freeze: None,
                 child_claim_allowance: None,
+                expiry: None,
             },
             authorization_latest_version: 1,
             latest_authorization: None,

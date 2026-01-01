@@ -2299,6 +2299,10 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    // 尚未實作到期還原交易，避免暫時授權永久生效；交易完成時移除此檢查。
+    if authorization.expiry.is_some() {
+        return Err(m5::refused("到期還原尚未支援"));
+    }
     m5::require_measurement_authorization(tx, authorization)?;
     // §11.2 第 5a 點（D7）：有 spawn 列的子 claim 新版本不得比父授權重推結果寬。
     m5::require_spawned_child_authorization_within_tx(tx, claim, authorization)?;

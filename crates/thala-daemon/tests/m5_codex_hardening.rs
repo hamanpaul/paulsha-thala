@@ -42,7 +42,10 @@ fn m5_cdx2_config_keys_match_spike_findings_plugin_and_mcp_disabled() {
     let file = &codex.config_files[0];
     assert_eq!(file.path, "config.toml");
     assert_eq!(file.env_pointer.as_deref(), Some("CODEX_HOME"));
-    assert_eq!(file.deployments, vec![DeploymentKind::Container]);
+    assert_eq!(
+        file.deployments,
+        vec![DeploymentKind::Local, DeploymentKind::Container]
+    );
     assert_eq!(file.contents, CODEX_HOME_TEMPLATE);
     for assignment in ["plugins = false", "remote_plugin = false", "apps = false"] {
         assert!(
@@ -473,7 +476,7 @@ fn m5_local_deployment_codex_config_unchanged() {
         "Local deployment codex argv must not contain --disable: {argv:?}"
     );
 
-    // (2) call write_job_config_files -> Ok(None), config_root_for does not exist
+    // (2) 出貨表允許 Local 物化設定檔
     let job = JobRef {
         job: thala_domain::ids::JobId::from("local-codex-job"),
         attempt: 1,
@@ -488,11 +491,15 @@ fn m5_local_deployment_codex_config_unchanged() {
         None,
     )
     .expect("write_job_config_files must succeed");
-    assert_eq!(written, None, "Local deployment must write no config files");
-    let root = thala_daemon::harness_config::config_root_for(&config, &job);
-    assert!(
-        !root.exists(),
-        "config_root_for location must not exist for Local deployment"
+    let root =
+        std::path::absolute(thala_daemon::harness_config::config_root_for(&config, &job)).unwrap();
+    assert_eq!(
+        written,
+        Some(("CODEX_HOME".into(), root.display().to_string()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("config.toml")).unwrap(),
+        codex_table.config_files[0].contents
     );
 
     // (3) Local launch test flow: launch.json env must not contain CODEX_HOME

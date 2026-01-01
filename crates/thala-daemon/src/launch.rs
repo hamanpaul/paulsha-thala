@@ -1726,6 +1726,7 @@ fn launch_one_inner(
         hook_table,
         job,
         &job_home,
+        leased,
         config_lease,
         &mut launch.env,
     ) {
@@ -2332,12 +2333,11 @@ pub(crate) fn m5_config_probe_hook(
     table: Option<&crate::agents::HarnessCommandTable>,
     job: &Job,
     job_home: &Path,
+    leased: bool,
     lease: Option<(u32, u32)>,
     env: &mut BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, DoctorEntry> {
-    if config.deployment != crate::config::DeploymentKind::Container
-        || job.agent_model == thala_domain::authorization::AgentModel::local_gate()
-    {
+    if !leased || job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
         return Ok(None);
     }
     let Some(table) = table else {
@@ -5863,8 +5863,9 @@ mod tests {
         fs::write(&root, preexisting_root).unwrap();
 
         let mut env = BTreeMap::from([("HOME".to_owned(), job_home.display().to_string())]);
-        let entry = m5_config_probe_hook(&config, Some(&table), &job, &job_home, None, &mut env)
-            .expect_err("preexisting file at config_root_for must refuse launch");
+        let entry =
+            m5_config_probe_hook(&config, Some(&table), &job, &job_home, true, None, &mut env)
+                .expect_err("preexisting file at config_root_for must refuse launch");
 
         assert_eq!(entry.kind, DoctorKind::HarnessConfigWriteFailed);
         assert_eq!(entry.claim.as_ref(), Some(&job.claim));
@@ -5882,8 +5883,9 @@ mod tests {
         let preexisting_toml = "preexisting-config-toml-must-stay\n";
         fs::write(&config_file, preexisting_toml).unwrap();
 
-        let entry = m5_config_probe_hook(&config, Some(&table), &job, &job_home, None, &mut env)
-            .expect_err("preexisting config.toml under config_root_for must refuse launch");
+        let entry =
+            m5_config_probe_hook(&config, Some(&table), &job, &job_home, true, None, &mut env)
+                .expect_err("preexisting config.toml under config_root_for must refuse launch");
 
         assert_eq!(entry.kind, DoctorKind::HarnessConfigWriteFailed);
         assert_eq!(entry.claim.as_ref(), Some(&job.claim));
@@ -6100,6 +6102,7 @@ mod tests {
     fn local_uid_lease_launch_paths() {
         use crate::platform::{LaunchError, ProcessTreePort};
         use std::cell::RefCell;
+        use std::path::PathBuf;
         use std::process::Child;
         use std::time::Duration;
         use thala_domain::agent::HarnessKind;
@@ -6112,7 +6115,13 @@ mod tests {
         };
         use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
-        struct Capture(RefCell<Option<LaunchRecord>>);
+        struct Capture(
+            RefCell<Option<LaunchRecord>>,
+            PathBuf,
+            PathBuf,
+            String,
+            bool,
+        );
         impl ProcessTreePort for Capture {
             fn spawn_wrapper(
                 &self,
@@ -6120,6 +6129,22 @@ mod tests {
                 _: &str,
                 launch: &LaunchRecord,
             ) -> Result<Child, LaunchError> {
+                if self.4 {
+                    assert_eq!(
+                        launch.env.get("CODEX_HOME").map(Path::new),
+                        Some(self.1.as_path())
+                    );
+                    assert_eq!(
+                        fs::read_to_string(self.1.join("config.toml")).unwrap(),
+                        self.3
+                    );
+                    assert_eq!(
+                        fs::read_link(self.1.join("auth.json")).unwrap(),
+                        self.2.join(".codex/auth.json")
+                    );
+                } else {
+                    assert!(!launch.env.contains_key("CODEX_HOME"));
+                }
                 *self.0.borrow_mut() = Some(launch.clone());
                 Err(LaunchError::Spawn("synthetic".into()))
             }
@@ -6247,7 +6272,13 @@ mod tests {
 
             let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
             let _lease_guard = super::override_local_uid_lease_for_test(Some(true));
-            let process_tree = Capture(RefCell::new(None));
+            let process_tree = Capture(
+                RefCell::new(None),
+                std::path::absolute(config_root_for(&config, &job.r#ref)).unwrap(),
+                std::path::absolute(super::job_home_path(&config, &job, expected == 1)).unwrap(),
+                table.config_files[0].contents.clone(),
+                expected == 1,
+            );
             let mut wrappers = Vec::new();
             let mut doctor = Vec::new();
             let _result = super::launch_one_inner(
@@ -7043,7 +7074,7 @@ mod tests {
     }
 
     #[test]
-    fn m5_config_probe_hook_injects_codex_home_for_container_only() {
+    fn m5_config_probe_hook_injects_codex_home_for_leased_jobs() {
         let temp = tempfile::tempdir().unwrap();
         let container_config =
             test_config(&temp.path().join("container"), DeploymentKind::Container);
@@ -7059,6 +7090,7 @@ mod tests {
             Some(&table),
             &job,
             &job_home,
+            true,
             None,
             &mut container_env,
         )
@@ -7089,6 +7121,7 @@ mod tests {
             Some(&table),
             &job,
             &local_home,
+            false,
             None,
             &mut local_env,
         )
@@ -7100,6 +7133,47 @@ mod tests {
         assert!(!Path::new(&local_config.paths.runtime_root)
             .join("harness-config")
             .exists());
+
+        let local_root = m5_config_probe_hook(
+            &local_config,
+            Some(&table),
+            &job,
+            &local_home,
+            true,
+            None,
+            &mut local_env,
+        )
+        .unwrap()
+        .unwrap();
+        let expected_local =
+            std::path::absolute(config_root_for(&local_config, &job.r#ref)).unwrap();
+        assert_eq!(local_root, expected_local);
+        assert_eq!(
+            local_env.get("CODEX_HOME").map(Path::new),
+            Some(expected_local.as_path())
+        );
+        assert_eq!(
+            fs::read_to_string(local_root.join("config.toml")).unwrap(),
+            table.config_files[0].contents
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(local_root.join("config.toml"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert_eq!(
+                fs::read_link(local_root.join("auth.json")).unwrap(),
+                std::path::absolute(&local_home)
+                    .unwrap()
+                    .join(".codex/auth.json")
+            );
+        }
 
         // 容器部署下非 Harness（local_gate）也不寫設定檔、不注入 CODEX_HOME。
         let mut gate_job = sample_job();
@@ -7114,6 +7188,7 @@ mod tests {
             Some(&table),
             &gate_job,
             &job_home,
+            true,
             None,
             &mut gate_env,
         )
@@ -7121,6 +7196,20 @@ mod tests {
         assert!(gate_result.is_none());
         assert!(gate_env.is_empty());
         assert!(!config_root_for(&container_config, &gate_job.r#ref).exists());
+        let mut local_gate_env = BTreeMap::new();
+        assert!(m5_config_probe_hook(
+            &local_config,
+            Some(&table),
+            &gate_job,
+            &local_home,
+            true,
+            None,
+            &mut local_gate_env
+        )
+        .unwrap()
+        .is_none());
+        assert!(local_gate_env.is_empty());
+        assert!(!config_root_for(&local_config, &gate_job.r#ref).exists());
     }
 }
 

@@ -211,7 +211,9 @@ fn c6_malformed_snapshot_is_not_persisted_and_projection_survives() {
         .expect("allow isolated corruption in the temporary test database");
     connection
         .execute(
-            "UPDATE snapshots SET body_json = '{' WHERE snapshot_id = ?1",
+            // 讀取只解析每個 kind 最後採用的列（#105）；Core 之後會追加較新的 skill_list，
+            // 故把壞列的 observed_seq 拉到遠大於序號計數器，確保它仍是最新一列。
+            "UPDATE snapshots SET body_json = '{', observed_seq = 1099511627776 WHERE snapshot_id = ?1",
             [&corrupted_snapshot],
         )
         .expect("corrupt the newer global snapshot body");
@@ -587,7 +589,9 @@ fn c6_malformed_global_snapshot_quarantined_all_claims_keep_next_step() {
         .expect("allow isolated corruption in the temporary test database");
     connection
         .execute(
-            "UPDATE snapshots SET body_json = '{' WHERE snapshot_id = ?1",
+            // 讀取只解析每個 kind 最後採用的列（#105）；Core 之後會追加較新的 skill_list，
+            // 故把壞列的 observed_seq 拉到遠大於序號計數器，確保它仍是最新一列。
+            "UPDATE snapshots SET body_json = '{', observed_seq = 1099511627776 WHERE snapshot_id = ?1",
             [&corrupted_snapshot],
         )
         .expect("corrupt one snapshot shared by both claims");

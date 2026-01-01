@@ -2559,35 +2559,42 @@ fn load_latest_snapshots(
     claim: &Claim,
     git_operations: &[GitOperation],
 ) -> Result<BTreeMap<SnapshotKind, Snapshot>, StoreError> {
+    // 每個 kind 只取最後會被採用的那一列（#105）：依 (observed_seq, snapshot_id) 由大到小走訪，
+    // 遇到第一列屬於該 claim 者即停止；多數 kind 一律屬於，只會讀取並解析一列。
+    // 走 snapshots_kind_seq(kind, observed_seq DESC) 索引，成本不隨 snapshot 總數成長。
+    let mut kinds_statement = connection.prepare("SELECT DISTINCT kind FROM snapshots")?;
+    let kind_names = kinds_statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut statement = connection.prepare(
-        "SELECT snapshot_id, kind, body_json FROM snapshots s
-         WHERE NOT EXISTS (
+        "SELECT snapshot_id, body_json FROM snapshots s
+         WHERE kind = ?1 AND NOT EXISTS (
            SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
          )
-         ORDER BY observed_seq, snapshot_id",
+         ORDER BY observed_seq DESC, snapshot_id DESC",
     )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
     let mut snapshots = BTreeMap::new();
-    for row in rows {
-        let (id, kind, body_json) = row?;
-        let kind: SnapshotKind = decode(&format!("\"{kind}\"")).map_err(|error| {
-            StoreError::InvalidData(format!("snapshot {id} kind 錯誤：{error}"))
+    for kind_name in kind_names {
+        let kind: SnapshotKind = decode(&format!("\"{kind_name}\"")).map_err(|error| {
+            StoreError::InvalidData(format!("snapshot kind {kind_name} 錯誤：{error}"))
         })?;
-        let body: SnapshotBody = decode(&body_json).map_err(|error| {
-            StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
-        })?;
-        if !snapshot_belongs_to_claim(kind, &body, claim, git_operations) {
-            continue;
+        let mut rows = statement.query([kind_name.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let body_json: String = row.get(1)?;
+            let body: SnapshotBody = decode(&body_json).map_err(|error| {
+                StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
+            })?;
+            if !snapshot_belongs_to_claim(kind, &body, claim, git_operations) {
+                continue;
+            }
+            let snapshot =
+                load_snapshot(connection, &SnapshotId::from(id.clone())).map_err(|error| {
+                    StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}"))
+                })?;
+            snapshots.insert(snapshot.kind, snapshot);
+            break;
         }
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
-            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
-        snapshots.insert(snapshot.kind, snapshot);
     }
     Ok(snapshots)
 }

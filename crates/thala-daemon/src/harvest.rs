@@ -45,6 +45,17 @@ use crate::platform::ProcessTreePort;
 const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
 const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
+fn core_reads_worktree(
+    connection: &Connection,
+    deployment: crate::config::DeploymentKind,
+    job: &thala_domain::job::JobRef,
+) -> io::Result<bool> {
+    if deployment == crate::config::DeploymentKind::Container {
+        return Ok(false);
+    }
+    Ok(crate::uid_lease::active_lease_identity(connection, job)?.is_none())
+}
+
 pub(crate) fn harvest_ready_jobs(
     connection: &Connection,
     config: &DaemonConfig,
@@ -219,8 +230,8 @@ fn harvest_job_with_throttle_fence(
     }
     // §13.4 agent 結束後檢查點（WP8-4）：程序樹已確認結束，且早於任何讀取 worktree 的 harvest 步驟。
     // 寫入失敗只記 stderr：缺列由 BeforeHarvest 判定 fail-closed（§6.6 第 6 點）。
-    // 容器部署：Core 非 root，不讀 worktree；AgentExited 摘要由 root daemon 在程序樹結束點寫入。
-    let core_reads_worktree = config.deployment != crate::config::DeploymentKind::Container;
+    // 容器或持有租約時，摘要由 root daemon 寫入。
+    let core_reads_worktree = core_reads_worktree(connection, config.deployment, &job.r#ref)?;
     if let Some(worktree) = launch
         .worktree_path
         .as_deref()
@@ -431,7 +442,7 @@ fn harvest_job_with_throttle_fence(
     }
     // §13.4 harvest 讀 worktree 前一刻（WP8-4）：BeforeHarvest 摘要與 WorktreeChanged 判定。
     // store 寫入失敗（含自動介入列）回傳 Err，harvest 下一輪重試，不在未判定時放行讀取。
-    // 容器部署只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
+    // 容器或持有租約時只讀 root daemon 寫入的 AgentExited／BeforeHarvest 兩列；BeforeHarvest 尚未寫入時
     // 本輪提前返回稍後重試（比照 processes_cleared 為 false）。
     if launch.worktree_path.is_some() {
         let verdicts = if core_reads_worktree {
@@ -5940,6 +5951,509 @@ mod tests {
         include!("../tests/common/m4_wp7.rs");
 
         #[test]
+        fn local_leased_harvest_waits_for_root_digest() {
+            let (root, connection, config, job, mut launch) = fixture("codex");
+            let worktree = root.path().join("worktree");
+            fs::create_dir(&worktree).unwrap();
+            launch.worktree_path = Some(worktree.display().to_string());
+            crate::envelope_io::write_json_atomic(
+                root.path().join("job-wp7-collect@1/launch.json"),
+                &launch,
+            )
+            .unwrap();
+            connection.execute(
+                "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)",
+                [job.r#ref.job.as_ref()],
+            ).unwrap();
+            thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref).unwrap();
+            let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+            let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+            harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000).unwrap();
+            assert_eq!(
+                thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref).unwrap(),
+                Some(1)
+            );
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM worktree_digests WHERE checkpoint = 'agent_exited'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            let collected: i64 = connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1",
+                    [job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(collected, 0);
+        }
+
+        #[test]
+        fn local_harvest_digest_responses_and_unleased_path() {
+            for (leased, changed) in [(true, false), (true, true), (false, false)] {
+                let (root, connection, config, job, mut launch) = fixture("codex");
+                let worktree = root.path().join("worktree");
+                fs::create_dir_all(worktree.join(".git")).unwrap();
+                fs::write(worktree.join(".git/HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+                fs::write(worktree.join("output"), b"result").unwrap();
+                launch.worktree_path = Some(worktree.display().to_string());
+                let dir = root.path().join("job-wp7-collect@1");
+                crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let mut terminal: TerminalRecord =
+                    crate::envelope_io::read_json(dir.join("terminal.json")).unwrap();
+                terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                    head_branch: None,
+                    head_commit: None,
+                    head_descends_from_launch: true,
+                    registered_branch: None,
+                    worktrees_after: BTreeSet::new(),
+                    seed_digests_after: BTreeMap::new(),
+                });
+                crate::envelope_io::write_json_atomic(dir.join("terminal.json"), &terminal)
+                    .unwrap();
+                if leased {
+                    connection.execute(
+                        "INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)",
+                        [job.r#ref.job.as_ref()],
+                    ).unwrap();
+                    thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref)
+                        .unwrap();
+                    crate::worktree_digest::record_checkpoint(
+                        &connection,
+                        &job.r#ref,
+                        thala_domain::intervention::JobCheckpointKind::AgentExited,
+                        &worktree,
+                        root.path(),
+                        2999,
+                    )
+                    .unwrap();
+                }
+                let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+                let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000)
+                    .unwrap();
+                let request =
+                    thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref)
+                        .unwrap();
+                if leased {
+                    assert_eq!(request, Some(1));
+                    assert!(
+                        thala_store::facts::load_job_results(&connection, &job.claim)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    if changed {
+                        fs::write(worktree.join("output"), b"changed").unwrap();
+                    }
+                    crate::worktree_digest::answer_harvest_request(
+                        &connection,
+                        &job.r#ref,
+                        1,
+                        Ok(&worktree),
+                        root.path(),
+                        3001,
+                    )
+                    .unwrap();
+                    harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3002)
+                        .unwrap();
+                } else {
+                    assert_eq!(request, None);
+                    let count: i64 = connection.query_row(
+                        "SELECT count(*) FROM worktree_digests WHERE checkpoint IN ('agent_exited', 'before_harvest')",
+                        [], |row| row.get(0)).unwrap();
+                    assert_eq!(count, 2);
+                }
+                let results =
+                    thala_store::facts::load_job_results(&connection, &job.claim).unwrap();
+                let result = results
+                    .iter()
+                    .find(|result| result.binding.job == job.r#ref)
+                    .unwrap();
+                if changed {
+                    assert!(matches!(
+                        result.outcome,
+                        JobOutcome::Failed(FailureClass::Sandbox)
+                    ));
+                    let detections: i64 = connection
+                        .query_row("SELECT count(*) FROM interventions", [], |row| row.get(0))
+                        .unwrap();
+                    assert_eq!(detections, 1);
+                } else {
+                    assert!(
+                        matches!(result.outcome, JobOutcome::Completed { .. }),
+                        "{:?}",
+                        result.outcome
+                    );
+                }
+            }
+        }
+
+        fn fixture_builder(
+            harness: &str,
+        ) -> (
+            tempfile::TempDir,
+            thala_store::connection::StoreConnectionReceipt,
+            DaemonConfig,
+            Job,
+            LaunchRecord,
+        ) {
+            let root = tempfile::tempdir().unwrap();
+            let git_config = root.path().join("gitconfig");
+            fs::write(&git_config, b"").unwrap();
+            assert!(std::process::Command::new("git")
+                .env_clear()
+                .env("HOME", root.path())
+                .env("GIT_CONFIG_GLOBAL", git_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(root.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success());
+            let connection =
+                thala_store::connection::open_path(&root.path().join("state.db")).unwrap();
+            let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("wp7-harvest").build();
+            let model = AgentModel {
+                harness: harness.into(),
+                model: "m".into(),
+            };
+            facts.authorization.allowed_agent_models.push(model.clone());
+            facts.authorization.max_concurrent_jobs_per_subscription = 3;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.api_fallback =
+                thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+            thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+            let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+        "paths": { "state_dir": root.path(), "state_db": root.path().join("state.db"),
+            "runtime_root":root.path(),"worktree_root":root.path(),"isolation_root":root.path(),
+            "job_home_root":root.path(),"skill_mount_root":root.path(),"skills_root":root.path(),
+            "skill_cache_root":root.path(),"credential_source_home":root.path(),"monitor_endpoint":root.path().join("monitor.sock") },
+        "repo_dir":root.path(),"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,
+        "discovery_concurrency":1,"launch_quota_max_age_secs":3600,"job_timeout_secs":{},"gate_timeout_secs":1,
+        "straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":8,
+        "job_git_identity":["test","test@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}
+    })).unwrap();
+            let budget = Budget::new(
+                BudgetId::from("wp7-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap();
+            write::insert_budget(&connection, &budget).unwrap();
+            if harness == "pi" {
+                write::insert_budget(
+                    &connection,
+                    &Budget::new(
+                        BudgetId::from("api:pi:p:v1"),
+                        BudgetScope::Api,
+                        BudgetOwner::Api {
+                            provider: "pi:p".into(),
+                        },
+                        Units(200),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            } else {
+                write::insert_snapshot(
+                    &connection,
+                    &thala_domain::snapshot::Snapshot::new(
+                        SnapshotKind::Quota,
+                        Seq(1),
+                        SnapshotBody::Quota(quota_base(harness)),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.persona == Persona::Builder)
+                .unwrap();
+            let mut job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("wp7-builder"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: stage.persona,
+                agent_model: model.clone(),
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                    child_inputs: BTreeMap::new(),
+                },
+                reservation: ReservationId::from("wp7-reserve"),
+                generation: 0,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            let ledger = |id: &str, kind| LedgerEntry {
+                id: LedgerEntryId::from(id),
+                budget: budget.id.clone(),
+                reservation: job.reservation.clone(),
+                kind,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(0),
+            };
+            let record = DispatchRecord {
+                job: job.clone(),
+                estimate: ledger("wp7-estimate", LedgerKind::Estimate),
+                reserve: ledger("wp7-reserve", LedgerKind::Reserve),
+            };
+            let trace = thala_domain::resource::fallback_trace(
+                std::slice::from_ref(&model),
+                &thala_domain::resource::ResourceFacts {
+                    subscriptions: vec![],
+                    api_budget_remaining: Units(200),
+                    running_jobs_global: 0,
+                    running_jobs_per_subscription: BTreeMap::new(),
+                    workspace_capacity: 8,
+                    subscription_reservations: vec![],
+                    concurrency_limits: None,
+                    running_jobs_per_provider: Default::default(),
+                    provider_of_model: Default::default(),
+                    capability_tiers: None,
+                    reviewer_tier_rule: Default::default(),
+                    reservation_quota_pct: Default::default(),
+                },
+                thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions,
+                Units(100),
+            );
+            assert_eq!(
+                write::dispatch_job_with_api_budget_and_trace(
+                    &connection,
+                    &record,
+                    8,
+                    1000,
+                    (harness == "pi").then_some("p"),
+                    (harness == "pi").then_some(Units(100)),
+                    Some(&trace),
+                    &pi_provider_mapping(&record.job.agent_model),
+                )
+                .unwrap(),
+                write::DispatchOutcome::Dispatched
+            );
+            let envelope = RuntimeEnvelope {
+                runtime_instance_id: "wp7-runtime".into(),
+                pid: 99999999,
+                process_start_time: 1,
+                process_group_id: 99999999,
+                nonce: "wp7-nonce".into(),
+            };
+            connection.execute(
+                "UPDATE jobs SET state = 'launched', runtime_instance_id = ?1, pid = ?2, process_start_time = ?3, process_group_id = ?4, nonce = ?5, launched_unix = 1000 WHERE job_id = ?6 AND attempt = ?7",
+                rusqlite::params![envelope.runtime_instance_id, envelope.pid, envelope.process_start_time, envelope.process_group_id, envelope.nonce, job.r#ref.job.as_ref(), job.r#ref.attempt],
+            ).unwrap();
+            connection.execute("INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq) VALUES (?1, ?2, 'wp7-runtime', 'daemon', 'tree_exited', 1000)", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt]).unwrap();
+            job.state = JobState::Launched(envelope.clone());
+            job.last_runtime_envelope = Some(envelope.clone());
+            let home = root.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let launch = LaunchRecord {
+                format_version: 1,
+                job: job.r#ref.clone(),
+                claim: job.claim.clone(),
+                stage: job.stage.clone(),
+                persona: job.persona,
+                kind: LaunchKind::Harness,
+                agent_model: model,
+                shell: Shell::Bash,
+                shell_program: "bash".into(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                skill_list_digest: job.input.skill_list_digest,
+                materialized_skills: vec![],
+                skill_mount: home.to_string_lossy().into(),
+                runtime_instance_id: envelope.runtime_instance_id.clone(),
+                nonce: envelope.nonce.clone(),
+                isolation: JobIsolation::UidSeparated,
+                worktree_path: None,
+                job_home: home.to_string_lossy().into(),
+                argv: vec![],
+                env: BTreeMap::new(),
+                uid_gid: None,
+                timeout_secs: 60,
+                launch_commit: None,
+                worktrees_before: BTreeSet::new(),
+                seed_digests: BTreeMap::new(),
+                checkout_baseline_digest: None,
+                build_input: None,
+            };
+            let runtime = RuntimeRecord {
+                format_version: 1,
+                job: job.r#ref.clone(),
+                envelope: envelope.clone(),
+                resolved_agent_model: job.agent_model.clone(),
+                process_tree: ProcessTreeRef::ProcessGroup {
+                    pgid: envelope.process_group_id,
+                },
+                isolation: JobIsolation::UidSeparated,
+                launched_unix: 1000,
+            };
+            let dir = root.path().join("job-wp7-builder@1");
+            fs::create_dir_all(&dir).unwrap();
+            crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+            crate::envelope_io::write_json_atomic(dir.join("runtime.json"), &runtime).unwrap();
+            (root, connection, config, job, launch)
+        }
+
+        #[test]
+        fn local_builder_harvest_uses_root_digest() {
+            use thala_domain::ids::CommitId;
+            for changed in [false, true] {
+                let (root, connection, mut config, job, mut launch) = fixture_builder("codex");
+                let run_git = |path: &Path, args: &[&str]| {
+                    let output = std::process::Command::new("git")
+                        .env_remove("GIT_OBJECT_DIRECTORY")
+                        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                        .env("HOME", root.path())
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", root.path().join("gitconfig"))
+                        .arg("-C")
+                        .arg(path)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+                };
+                run_git(
+                    root.path(),
+                    &["config", "user.email", "test@example.invalid"],
+                );
+                run_git(root.path(), &["config", "user.name", "test"]);
+                fs::write(root.path().join("seed"), b"seed").unwrap();
+                run_git(root.path(), &["add", "seed"]);
+                run_git(root.path(), &["commit", "-qm", "seed"]);
+                let base = run_git(root.path(), &["rev-parse", "HEAD"]);
+                let worktree = root.path().join("worktree");
+                run_git(
+                    root.path(),
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        worktree.to_str().unwrap(),
+                        "HEAD",
+                    ],
+                );
+                fs::write(worktree.join("output"), b"result").unwrap();
+                run_git(&worktree, &["add", "output"]);
+                run_git(&worktree, &["commit", "-qm", "result"]);
+                let head = run_git(&worktree, &["rev-parse", "HEAD"]);
+                launch.persona = Persona::Builder;
+                launch.worktree_path = Some(worktree.display().to_string());
+                launch.launch_commit = Some(CommitId::from(base));
+                config.paths.import_quarantine_root =
+                    root.path().join("quarantine").display().to_string();
+                connection.execute("INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, created_seq) VALUES ('local-builder@1', ?1, ?2, ?3, ?4, 'thala/local-builder', 1001)", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt, job.claim.as_ref(), worktree.display().to_string()]).unwrap();
+                connection.execute("INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('local-builder@1', 1001, 'intended')", []).unwrap();
+                let dir = root.path().join("job-wp7-builder@1");
+                crate::envelope_io::write_json_atomic(dir.join("launch.json"), &launch).unwrap();
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let mut terminal: TerminalRecord =
+                    crate::envelope_io::read_json(dir.join("terminal.json")).unwrap();
+                terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+                    head_branch: None,
+                    head_commit: Some(CommitId::from(head)),
+                    head_descends_from_launch: true,
+                    registered_branch: None,
+                    worktrees_after: BTreeSet::new(),
+                    seed_digests_after: BTreeMap::new(),
+                });
+                crate::envelope_io::write_json_atomic(dir.join("terminal.json"), &terminal)
+                    .unwrap();
+                connection.execute("INSERT INTO uid_leases(lease_id, pool, uid, gid, job_id, attempt, leased_seq) VALUES ('local-test:1', 'builder', 39999, 39999, ?1, 1, 4)", [job.r#ref.job.as_ref()]).unwrap();
+                thala_store::write::mark_uid_processes_cleared(&connection, &job.r#ref).unwrap();
+                crate::worktree_digest::record_checkpoint(
+                    &connection,
+                    &job.r#ref,
+                    thala_domain::intervention::JobCheckpointKind::AgentExited,
+                    &worktree,
+                    root.path(),
+                    2999,
+                )
+                .unwrap();
+                let git = thala_git::cli::GitCli::open(root.path()).unwrap();
+                let process = crate::platform::unix::process_tree_port(BTreeMap::new());
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3000)
+                    .unwrap();
+                assert_eq!(
+                    thala_store::facts::latest_harvest_digest_request(&connection, &job.r#ref)
+                        .unwrap(),
+                    Some(1)
+                );
+                assert!(
+                    thala_store::facts::load_job_results(&connection, &job.claim)
+                        .unwrap()
+                        .is_empty()
+                );
+                if changed {
+                    fs::write(worktree.join("output"), b"changed").unwrap();
+                }
+                crate::worktree_digest::answer_harvest_request(
+                    &connection,
+                    &job.r#ref,
+                    1,
+                    Ok(&worktree),
+                    root.path(),
+                    3001,
+                )
+                .unwrap();
+                harvest_ready_jobs(&connection, &config, "wp7-runtime", &git, &process, 3002)
+                    .unwrap();
+                let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+                let result = facts
+                    .pending_results
+                    .iter()
+                    .find(|result| result.binding.job == job.r#ref)
+                    .unwrap();
+                if changed {
+                    assert!(matches!(
+                        result.outcome,
+                        JobOutcome::Failed(FailureClass::Sandbox)
+                    ));
+                    assert!(facts.candidates.is_empty());
+                } else {
+                    assert!(
+                        matches!(result.outcome, JobOutcome::Completed { .. }),
+                        "{:?}",
+                        result.outcome
+                    );
+                    assert!(facts
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.accepted.is_some()));
+                }
+            }
+        }
+
+        #[test]
         fn s11_6_unreadable_stdout_is_diagnosed_once_without_blocking_harvest() {
             let (root, connection, config, job, _) = fixture("codex");
             let stdout = root.path().join("job-wp7-collect@1/stdout.log");
@@ -7661,6 +8175,41 @@ pub(crate) mod m5_probe_harvest {
                 )
                 .expect("seed");
             connection
+        }
+
+        #[test]
+        fn local_lease_controls_core_worktree_access() {
+            use crate::config::DeploymentKind;
+            let connection = seeded_connection();
+            let leased = job_of("job-1");
+            let absent = job_of("absent");
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Container,
+                &leased
+            )
+            .unwrap());
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Container,
+                &absent
+            )
+            .unwrap());
+            assert!(!super::super::core_reads_worktree(
+                &connection,
+                DeploymentKind::Local,
+                &leased
+            )
+            .unwrap());
+            assert!(
+                super::super::core_reads_worktree(&connection, DeploymentKind::Local, &absent)
+                    .unwrap()
+            );
+            connection.execute_batch("DROP TABLE uid_leases").unwrap();
+            assert!(
+                super::super::core_reads_worktree(&connection, DeploymentKind::Local, &leased)
+                    .is_err()
+            );
         }
 
         fn probe_row(

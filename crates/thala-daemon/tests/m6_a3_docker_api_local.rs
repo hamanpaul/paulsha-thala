@@ -1,0 +1,121 @@
+//! 驗證受管 Local 啟動時的 Docker API 探測。
+#![cfg(all(target_os = "linux", feature = "test-support"))]
+mod common;
+
+use sha2::{Digest as _, Sha256};
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use thala_domain::{
+    digest::Digest,
+    ids::BuildId,
+    release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord},
+};
+
+#[test]
+fn managed_local_probes_daemon_identity() {
+    if thala_daemon::platform::unix::is_root() {
+        return;
+    }
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    config.core_uid = None;
+    config.persona_uids.clear();
+    let program = runtime.root.path().join("program");
+    let releases = runtime.root.path().join("releases");
+    config.paths.program_root = program.to_string_lossy().into_owned();
+    config.paths.release_root = releases.to_string_lossy().into_owned();
+    fs::create_dir_all(&releases).unwrap();
+    fs::create_dir_all(program.join("bin")).unwrap();
+    fs::create_dir_all(program.join("builtin-release")).unwrap();
+    let binary = fs::read(env!("CARGO_BIN_EXE_thala-core")).unwrap();
+    let sha = Digest(Sha256::digest(&binary).into());
+    fs::write(program.join("bin/thala-core"), binary).unwrap();
+    fs::set_permissions(
+        program.join("bin/thala-core"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let manifest = ReleaseManifestRecord {
+        format_version: 1,
+        release: ReleaseId(sha.to_string()[..16].into()),
+        source_tree: Some(BuildId(Digest([7; 32]))),
+        binary_sha256: sha,
+        schema_version: 6,
+        daemon_protocol: 1,
+        monitor_wire: 3,
+        envelope_format: 1,
+        terminal_contract: 1,
+        stage_contract: 1,
+        build_flavor: BuildFlavorKind::Release,
+    };
+    fs::write(
+        program.join("builtin-release/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        program.join("builtin-release/image-build-id"),
+        Digest([7; 32]).to_string(),
+    )
+    .unwrap();
+    let config_path = runtime.root.path().join("daemon.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let socket = runtime.root.path().join("docker-fixture.sock");
+    let unix = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let ipv4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ipv6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let cases = [
+        serde_json::json!({"unix": [socket], "tcp": []}),
+        serde_json::json!({"unix": [], "tcp": [ipv4.local_addr().unwrap().to_string()]}),
+        serde_json::json!({"unix": [], "tcp": [ipv6.local_addr().unwrap().to_string()]}),
+        serde_json::json!({"unix": [runtime.root.path().join("absent.sock")], "tcp": []}),
+    ];
+    for (index, targets) in cases.iter().enumerate() {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+        command
+            .arg("--config")
+            .arg(&config_path)
+            .env_clear()
+            .envs(&config.inherited_env)
+            .env("THALA_TEST_DOCKER_PROBE_TARGETS", targets.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        for table in &config.harness_tables {
+            command.env(
+                &table.executable_env,
+                &config.harness_executables[&table.harness],
+            );
+        }
+        let child = common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap();
+        let mut daemon =
+            common::daemon::DaemonProcess::new(child, Path::new(&config.paths.state_dir));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                let stderr = common::daemon::stderr_text(&daemon);
+                assert!(
+                    index < 3 && !status.success() && stderr.contains("Docker API reachable"),
+                    "{status}: {stderr}"
+                );
+                break;
+            }
+            if index == 3
+                && Path::new(&config.paths.state_dir)
+                    .join("core-runtime.json")
+                    .exists()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "daemon 啟動逾時");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    drop(unix);
+}

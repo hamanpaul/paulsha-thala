@@ -72,7 +72,7 @@ pub enum InstallerError {
     OutsideRoot,
 }
 
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod cortex;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_tests.rs"]
@@ -86,7 +86,7 @@ mod cortex_disable_tests;
 // 停用操作使用與 rooted 相同的條件編譯。
 
 /// cortex 停用操作編排。
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod cortex_disable_exec;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_disable_exec_tests.rs"]
@@ -98,7 +98,7 @@ pub mod cortex_effects;
 mod cortex_effects_tests;
 /// cortex Git 清理清單與判定（純函式）。
 pub mod cortex_git;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod cortex_git_exec;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_git_exec_tests.rs"]
@@ -110,7 +110,7 @@ mod cortex_git_tests;
 pub mod cortex_inventory;
 /// cortex 移除計畫與判定（純函式）。
 pub mod cortex_removal;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod cortex_removal_exec;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/cortex_removal_exec_tests.rs"]
@@ -135,33 +135,33 @@ pub mod retire;
 #[cfg(test)]
 #[path = "installer/retire_tests.rs"]
 mod retire_tests;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod retire_exec;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/retire_exec_tests.rs"]
 mod retire_exec_tests;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 mod retire_ports;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/retire_ports_tests.rs"]
 mod retire_ports_tests;
 #[rustfmt::skip]
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 mod replacement_journal;
 #[rustfmt::skip]
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/replacement_journal_tests.rs"]
 mod replacement_journal_tests;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 #[path = "installer/host.rs"]
 mod host;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub use host::run_cli;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fake_legacy;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fixture_cli;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod direct_target;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/direct_target_tests.rs"]
@@ -169,9 +169,9 @@ mod direct_target_tests;
 #[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/fixture.rs"]
 mod fixture;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 mod rooted;
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 pub mod smoke_submit;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/smoke_submit_tests.rs"]
@@ -197,7 +197,10 @@ mod host_cortex_tests;
 #[path = "installer/host_resume_tests.rs"]
 mod host_resume_tests;
 
-#[cfg(all(unix, not(feature = "test-support")))]
+#[cfg(all(
+    unix,
+    not(any(feature = "test-support", feature = "replacement-install"))
+))]
 /// Release builds physically contain no legacy adapter or installer I/O engine.
 pub fn run_cli(
     arguments: Vec<std::ffi::OsString>,

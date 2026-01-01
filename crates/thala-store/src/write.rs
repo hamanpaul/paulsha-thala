@@ -4442,22 +4442,32 @@ fn dispatch_capacity_ok_with_slot_cap_tx(
     .is_none()
 }
 
-/// 該 job 自己的模型的額度觀測（經 `merge_quota_windows`，不扣預留）；沒有觀測回 None。
+/// 該 job 共用後的額度觀測（經 `merge_quota_windows`，不扣預留）。
 fn merged_observation_tx(
     tx: &Transaction<'_>,
     job: &Job,
     now_unix: u64,
     weekly_quota_ttl_secs: u64,
-) -> Result<Option<thala_domain::resource::SubscriptionAvailability>, StoreError> {
-    let (_, quotas) = crate::facts::load_runtime_agent_observations(tx)?;
-    Ok(quotas
+) -> Result<thala_domain::resource::SubscriptionAvailability, StoreError> {
+    let (_, mut quotas) = crate::facts::load_runtime_agent_observations(tx)?;
+    if !quotas.iter().any(|quota| {
+        quota.subscription == job.agent_model.harness && quota.agent_model == job.agent_model
+    }) {
+        quotas.push(absent_observation(job));
+    }
+    thala_domain::resource::share_subscription_quota(&mut quotas);
+    let quota = quotas
         .iter()
         .find(|quota| {
             quota.subscription == job.agent_model.harness && quota.agent_model == job.agent_model
         })
-        .map(|quota| {
-            thala_domain::resource::merge_quota_windows(quota, &[], now_unix, weekly_quota_ttl_secs)
-        }))
+        .expect("job 的觀測已存在");
+    Ok(thala_domain::resource::merge_quota_windows(
+        quota,
+        &[],
+        now_unix,
+        weekly_quota_ttl_secs,
+    ))
 }
 
 fn absent_observation(job: &Job) -> thala_domain::resource::SubscriptionAvailability {
@@ -4492,7 +4502,7 @@ fn subscription_slot_cap_tx(
     Ok(thala_domain::scheduling::subscription_slot_cap(
         &activation.version.policy,
         &job.agent_model.harness,
-        observed.as_ref(),
+        Some(&observed),
         now_unix,
     ))
 }
@@ -4534,8 +4544,7 @@ fn subscription_reservation_for_job(
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
 
-    let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?
-        .unwrap_or_else(|| absent_observation(job));
+    let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?;
     let quota_pct = configured_quota_pct
         .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));
     let mut demand = thala_domain::resource::QuotaDemandFacts::new(quota_pct);

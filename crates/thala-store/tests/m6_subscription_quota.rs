@@ -95,7 +95,7 @@ fn stored_quota_is_projected_and_expires_without_jobs() {
     let expected = vec![
         view("agy", Some("d"), None, None),
         view("claude", Some("a"), Some(63), Some(1000)),
-        view("claude", Some("b"), None, None),
+        view("claude", Some("b"), Some(63), Some(1000)),
         view("codex", Some("c"), Some(5), Some(1000)),
         view("copilot", None, None, None),
     ];
@@ -107,6 +107,7 @@ fn stored_quota_is_projected_and_expires_without_jobs() {
     assert!(current.agents.iter().any(|a| a.agent_model.harness == "pi"));
     let mut expired = expected;
     expired[1].weekly_remaining_pct = None;
+    expired[2].weekly_remaining_pct = None;
     assert_eq!(
         load_runtime_status(&connection, 22_600)
             .unwrap()

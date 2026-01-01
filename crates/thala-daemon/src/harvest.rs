@@ -3368,6 +3368,13 @@ fn codex_windows_from_limits(
     limits: &serde_json::Value,
     observed_unix: u64,
 ) -> Vec<QuotaWindowRecord> {
+    if limits
+        .get("limit_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| id != "codex")
+    {
+        return Vec::new();
+    }
     let mut records = Vec::new();
     for key in ["primary", "secondary"] {
         let Some(window) = limits.get(key).filter(|value| value.is_object()) else {
@@ -6154,6 +6161,23 @@ mod tests {
     }
 
     #[test]
+    fn shared_quota_codex_limit_id_filters_other_limits() {
+        let samples = d3_fixture("codex");
+        let mut limits = samples["rate_limits_variants"][0].clone();
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        limits["limit_id"] = serde_json::Value::Null;
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        limits.as_object_mut().unwrap().remove("limit_id");
+        assert_eq!(codex_windows_from_limits(&limits, 100).len(), 1);
+        for id in ["premium", "other"] {
+            limits["limit_id"] = serde_json::json!(id);
+            assert!(codex_windows_from_limits(&limits, 100).is_empty());
+        }
+        let stdout = serde_json::json!({"type":"rate_limit_event", "rate_limit_info":{"unifiedWindows":{"other":{"utilization":1.0}}}}).to_string();
+        assert!(quota_windows_from_stdout("claude", stdout.as_bytes(), 100).is_empty());
+    }
+
+    #[test]
     fn d3_claude_fixture_event_parses_real_values_unchanged() {
         use thala_domain::resource::merge_quota_windows;
         let samples = d3_fixture("claude");
@@ -6732,6 +6756,70 @@ mod tests {
     #[cfg(unix)]
     mod wp7_collection {
         include!("../tests/common/m4_wp7.rs");
+
+        #[test]
+        fn shared_quota_harvest_uses_other_models_observation() {
+            for harness in ["claude", "agy"] {
+                let (root, connection, config, job, launch) = fixture(harness);
+                let mut other = quota_base(harness);
+                other.agent_model.model = "other".into();
+                other.weekly_remaining_pct = Some(65);
+                other.weekly_reset_unix = Some(100000);
+                other.observed_unix = Some(2000);
+                other.weekly_observed_unix = Some(2000);
+                thala_store::write::insert_snapshot(
+                    &connection,
+                    &thala_domain::snapshot::Snapshot::new(
+                        SnapshotKind::Quota,
+                        Seq(2000),
+                        SnapshotBody::Quota(other),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let dir = root.path().join("job-wp7-collect@1");
+                forward_wrapper_quota(&dir, &launch, 1000);
+                let samples: serde_json::Value = serde_json::from_str(include_str!(
+                    "../tests/fixtures/m4_wp7/claude-stream-samples.json"
+                ))
+                .unwrap();
+                let mut event = samples["events"][0]["event"].clone();
+                event["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"] =
+                    0.95.into();
+                event["rate_limit_info"]["unifiedWindows"]["seven_day"]["resetsAt"] = 100000.into();
+                fs::write(dir.join("stdout.log"), serde_json::to_vec(&event).unwrap()).unwrap();
+                collect(&connection, &config, &job, 4000);
+                let facts = thala_store::facts::load_claim_facts_with_runtime(
+                    &connection,
+                    &job.claim,
+                    "wp7-runtime",
+                    4000,
+                )
+                .unwrap();
+                let rows: Vec<_> = facts
+                    .resources
+                    .subscriptions
+                    .iter()
+                    .filter(|r| r.subscription == harness)
+                    .collect();
+                let other = rows
+                    .iter()
+                    .find(|r| r.agent_model.model == "other")
+                    .unwrap();
+                assert_eq!(
+                    other.weekly_remaining_pct,
+                    Some(if harness == "claude" { 5 } else { 65 })
+                );
+                if harness == "claude" {
+                    let current = rows
+                        .iter()
+                        .find(|r| r.agent_model == job.agent_model)
+                        .unwrap();
+                    assert_eq!(current.weekly_remaining_pct, Some(5));
+                    assert_eq!(current.weekly_observed_unix, Some(2000));
+                }
+            }
+        }
 
         #[test]
         fn local_leased_harvest_waits_for_root_digest() {

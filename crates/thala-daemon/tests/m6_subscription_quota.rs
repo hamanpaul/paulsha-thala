@@ -159,7 +159,7 @@ fn cli_reports_quotas_online_and_degraded() {
             if args.contains(&"--text") {
                 for fragment in [
                     "週額度 claude/known：剩餘 63%",
-                    "週額度 claude/expired：未知（觀測已過期）",
+                    "週額度 claude/expired：剩餘 63%",
                     "週額度 agy/model：未知（尚未觀測）",
                     "週額度 copilot：未知（尚未觀測）",
                 ] {

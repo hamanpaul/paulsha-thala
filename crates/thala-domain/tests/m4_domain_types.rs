@@ -449,6 +449,7 @@ fn resources(subscriptions: Vec<SubscriptionAvailability>, api_remaining: u64) -
         provider_of_model: Default::default(),
         capability_tiers: None,
         reviewer_tier_rule: Default::default(),
+        reservation_quota_pct: Default::default(),
     }
 }
 
@@ -691,8 +692,17 @@ fn subscription_reservation_reports_slot_and_weekly_quota_limits() {
     let quota = [reservation("s1", 3, false)];
     assert_eq!(
         subscription_reservation_ok("s1", &quota, &observed, 4, 3),
-        Err(SubscriptionReservationError::QuotaReservedBelowThreshold {
+        Err(SubscriptionReservationError::QuotaRefused {
             subscription: "s1".into(),
+            refusal: thala_domain::resource::QuotaRefusalReason {
+                kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
+                remaining_pct: 15,
+                reserved_pct: 3,
+                quota_pct: 3,
+                max_used_pct: None,
+                remaining_after_pct: 9,
+                used_after_pct: 91,
+            },
         })
     );
 }
@@ -791,8 +801,8 @@ fn fallback_trace_treats_missing_snapshots_as_available_and_waiting_as_a_stop() 
         ApiFallback::AllowedAfterSubscriptions,
         Units(100),
     );
-    assert_eq!(trace.selected, Some(codex));
-    assert!(!trace.entered_api);
+    assert_eq!(trace.selected, Some(pi));
+    assert!(trace.entered_api);
 }
 
 #[test]

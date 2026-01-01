@@ -1159,8 +1159,8 @@ fn s12_4_freshness_class_correctness_requires_recheck() {
     // by re-deriving the resource decision from updated facts in the cases below.
 
     let (mut weekly, first, second, _) = resource_race_facts();
-    weekly.resources.subscriptions[0].weekly_remaining_pct = Some(12);
-    let quota_12 = Snapshot::new(
+    weekly.resources.subscriptions[0].weekly_remaining_pct = Some(16);
+    let quota_16 = Snapshot::new(
         SnapshotKind::Quota,
         Seq(weekly.observed_seq.0),
         SnapshotBody::Quota(weekly.resources.subscriptions[0].clone()),
@@ -1174,7 +1174,7 @@ fn s12_4_freshness_class_correctness_requires_recheck() {
         SnapshotBody::Quota(weekly.resources.subscriptions[0].clone()),
     )
     .unwrap();
-    assert_ne!(quota_12.id, quota_8.id);
+    assert_ne!(quota_16.id, quota_8.id);
     assert!(thala_domain::job::LaunchRecheck {
         job_current: true,
         authorization_applies: true,

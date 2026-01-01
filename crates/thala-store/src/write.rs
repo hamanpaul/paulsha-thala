@@ -4097,17 +4097,14 @@ fn subscription_reservation_for_job(
             weekly_observed_unix: None,
             five_hour_observed_unix: None,
         });
-    let quota_pct = configured_quota_pct.unwrap_or(match job.persona {
-        thala_domain::persona::Persona::Planner => 2,
-        thala_domain::persona::Persona::Builder => 5,
-        thala_domain::persona::Persona::Reviewer => 3,
-    });
-    match thala_domain::resource::subscription_reservation_ok(
+    let quota_pct = configured_quota_pct
+        .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));
+    match thala_domain::resource::subscription_reservation_check(
         &subscription,
         &active,
         &observed,
         per_subscription_limit,
-        quota_pct,
+        &thala_domain::resource::QuotaDemandFacts::new(quota_pct),
     ) {
         Ok(()) => Ok(Ok((subscription, quota_pct))),
         Err(error) => Ok(Err(subscription_refusal_text(
@@ -4141,20 +4138,23 @@ fn subscription_refusal_text(
             "訂閱 {subscription} 並行 slot 已滿：進行中 {} 個、上限 {limit}",
             open(subscription).iter().filter(|r| r.slot).count()
         ),
-        SubscriptionReservationError::QuotaReservedBelowThreshold { subscription } => {
-            let reserved: u16 = open(subscription)
-                .iter()
-                .map(|reservation| u16::from(reservation.quota_pct))
-                .sum();
-            let remaining = observed
-                .weekly_remaining_pct
-                .map_or_else(|| "未知".to_owned(), |pct| format!("{pct}%"));
+        SubscriptionReservationError::QuotaRefused {
+            subscription,
+            refusal,
+        } => {
             let at = |value: Option<u64>| value.map_or_else(|| "無".to_owned(), |v| v.to_string());
+            let headline = match refusal.kind {
+                thala_domain::resource::QuotaRefusalKind::BelowReserveFloor => "週額度低於保留門檻",
+                thala_domain::resource::QuotaRefusalKind::GuardLineReached => "週用量達到守門線",
+            };
             format!(
-                "訂閱 {subscription} 週額度低於保留門檻（{}）：觀測剩餘 {remaining}、進行中預留 {reserved}%、\
-                 本 job 預留 {quota_pct}%，扣除後低於 10%；快照到期 unix {}、週重置 unix {}；\
+                "訂閱 {subscription} {headline}（{}）：觀測剩餘 {}%、進行中預留 {}%、\
+                 本 job 預留 {}%，{refusal}；快照到期 unix {}、週重置 unix {}；\
                  預留釋放、額度觀測更新、快照到期或週重置後重新判定",
                 observed.agent_model.model,
+                refusal.remaining_pct,
+                refusal.reserved_pct,
+                quota_pct,
                 at(observed.valid_until_unix),
                 at(observed.weekly_reset_unix),
             )
@@ -10062,8 +10062,17 @@ mod r102_fix_f21_refusal_tests {
     #[test]
     fn weekly_threshold_refusal_names_subscription_remaining_threshold_and_times() {
         let text = subscription_refusal_text(
-            &SubscriptionReservationError::QuotaReservedBelowThreshold {
+            &SubscriptionReservationError::QuotaRefused {
                 subscription: "claude".into(),
+                refusal: thala_domain::resource::QuotaRefusalReason {
+                    kind: thala_domain::resource::QuotaRefusalKind::BelowReserveFloor,
+                    remaining_pct: 11,
+                    reserved_pct: 5,
+                    quota_pct: 3,
+                    max_used_pct: None,
+                    remaining_after_pct: 3,
+                    used_after_pct: 97,
+                },
             },
             &[
                 reservation("open", 5, None),

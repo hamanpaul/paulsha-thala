@@ -1,0 +1,265 @@
+use super::host::{atomic_json, checked_path, io_error, nonce, target::CtlTarget};
+use super::smoke_submit::prepare_smoke_submit;
+use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct DirectDeploymentRecord {
+    version: u32,
+    instance: String,
+    unit: String,
+    config: String,
+    host_root: String,
+    run_dir: String,
+    runtimes: String,
+    state_dir: String,
+    state_db: String,
+    mode: String,
+}
+
+pub struct DirectTargetRecord {
+    ctl: CtlTarget,
+    state: PathBuf,
+    repo_id: String,
+    record: DirectDeploymentRecord,
+}
+
+pub use DirectTargetRecord as DirectTarget;
+
+impl DirectTargetRecord {
+    pub fn from_environment(
+        state: &Path,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<Self, InstallerError> {
+        let fail = || InstallerError::Adapter("直接部署設定不符".into());
+        let env_path = Path::new(environment.get("THALA_HOST_ENV").ok_or_else(fail)?);
+        checked_path(env_path).map_err(|_| fail())?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(env_path)
+            .map_err(|_| fail())?;
+        let meta = file.metadata().map_err(|_| fail())?;
+        if !meta.is_file()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != crate::platform::unix::current_uid_gid().0
+        {
+            return Err(fail());
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(|_| fail())?;
+        if text.contains('\r') {
+            return Err(fail());
+        }
+        let mut values = BTreeMap::new();
+        for line in text.lines() {
+            let (key, value) = line.split_once('=').ok_or_else(fail)?;
+            if values.insert(key, value).is_some() {
+                return Err(fail());
+            }
+        }
+        let keys = [
+            "THALA_DEPLOYMENT",
+            "THALA_HOST_ROOT",
+            "THALA_DIRECT_CONFIG",
+            "THALA_DIRECT_UNIT",
+            "THALA_DIRECT_RUN_DIR",
+            "THALA_DIRECT_RUNTIMES",
+        ];
+        if values.len() != keys.len()
+            || keys.iter().any(|k| !values.contains_key(k))
+            || values["THALA_DEPLOYMENT"] != "direct"
+        {
+            return Err(fail());
+        }
+        for key in [
+            "THALA_HOST_ROOT",
+            "THALA_DIRECT_CONFIG",
+            "THALA_DIRECT_RUN_DIR",
+            "THALA_DIRECT_RUNTIMES",
+        ] {
+            checked_path(Path::new(values[key])).map_err(|_| fail())?;
+            let value = values[key];
+            if value.len() < 2
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._@+-".contains(&b))
+            {
+                return Err(fail());
+            }
+        }
+        let unit = values["THALA_DIRECT_UNIT"];
+        let instance = unit
+            .strip_prefix("thala-")
+            .and_then(|s| s.strip_suffix(".service"))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 32
+                    && (s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            .ok_or_else(fail)?;
+        let config_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(values["THALA_DIRECT_CONFIG"])
+            .map_err(|_| fail())?;
+        let meta = config_file.metadata().map_err(|_| fail())?;
+        if !meta.is_file()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != crate::platform::unix::current_uid_gid().0
+        {
+            return Err(fail());
+        }
+        let config: serde_json::Value = serde_json::from_reader(config_file).map_err(|_| fail())?;
+        if config
+            .get("same_uid_execution_enabled")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+        {
+            return Err(InstallerError::Adapter("UID 隔離的直接部署屬 M7".into()));
+        }
+        let get = |v: Option<&serde_json::Value>| -> Result<String, InstallerError> {
+            Ok(v.and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(fail)?
+                .to_string())
+        };
+        let repo_id = get(config.get("repo_id"))?;
+        let state_dir = get(config.pointer("/paths/state_dir"))?;
+        let state_db = get(config.pointer("/paths/state_db"))?;
+        checked_path(Path::new(&state_dir)).map_err(|_| fail())?;
+        checked_path(Path::new(&state_db)).map_err(|_| fail())?;
+        let record = DirectDeploymentRecord {
+            version: 1,
+            instance: instance.into(),
+            unit: unit.into(),
+            config: values["THALA_DIRECT_CONFIG"].into(),
+            host_root: values["THALA_HOST_ROOT"].into(),
+            run_dir: values["THALA_DIRECT_RUN_DIR"].into(),
+            runtimes: values["THALA_DIRECT_RUNTIMES"].into(),
+            state_dir,
+            state_db,
+            mode: "same-uid".into(),
+        };
+        let mut ctl = CtlTarget::from_environment(state, environment)?;
+        ctl.environment.insert(
+            "THALA_HOST_ENV".into(),
+            env_path.to_string_lossy().into_owned(),
+        );
+        if let Some(image) = environment.get("THALA_IMAGE") {
+            ctl.environment.insert("THALA_IMAGE".into(), image.clone());
+        }
+        Ok(Self {
+            ctl,
+            state: state.into(),
+            repo_id,
+            record,
+        })
+    }
+    pub fn require_contract(&self) -> Result<(), InstallerError> {
+        self.ctl.require_contract()
+    }
+    pub(super) fn deployment_identity(&self) -> Result<String, InstallerError> {
+        let mismatch = || InstallerError::Adapter("部署身分不符".into());
+        let root = Path::new(&self.record.host_root);
+        let path = root.join("deployment.json");
+        checked_path(&path).map_err(|_| mismatch())?;
+        if !path.exists() {
+            let temporary = root.join(format!(".deployment-{}.json", nonce()));
+            atomic_json(&temporary, &self.record)?;
+            let result = fs::hard_link(&temporary, &path);
+            let _ = fs::remove_file(&temporary);
+            if let Err(e) = result {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(io_error(e));
+                }
+            }
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|_| mismatch())?;
+        let meta = file.metadata().map_err(|_| mismatch())?;
+        if !meta.is_file() || meta.mode() & 0o7777 != 0o600 {
+            return Err(mismatch());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|_| mismatch())?;
+        let record: DirectDeploymentRecord =
+            serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+        if record != self.record {
+            return Err(mismatch());
+        }
+        Ok(format!("{:x}", Sha256::digest(&bytes)))
+    }
+    fn submit(
+        &self,
+        progress: &InstallProgressRecord,
+        timeout: Option<Duration>,
+    ) -> Result<(), InstallerError> {
+        let id = progress
+            .smoke_claim
+            .as_ref()
+            .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
+        let prepared = prepare_smoke_submit(&self.state, &self.repo_id, id.as_ref(), true)?;
+        let path = prepared.path.to_str().ok_or(InstallerError::OutsideRoot)?;
+        let args = ["exec", "submit", "--smoke", "--file", path];
+        if let Some(timeout) = timeout {
+            self.ctl.command_timeout(&args, timeout)?;
+        } else {
+            self.ctl.command(&args)?;
+        }
+        Ok(())
+    }
+}
+impl InstallTargetPort for DirectTargetRecord {
+    fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        self.deployment_identity()?;
+        self.ctl.install(p)
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        self.ctl.seed_repo()
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        self.ctl.initialize_clean_state()
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        self.ctl.doctor_clean()
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        self.ctl.health()
+    }
+    fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        self.submit(p, None)
+    }
+    fn submit_smoke_timeout(
+        &self,
+        p: &InstallProgressRecord,
+        t: Duration,
+    ) -> Result<(), InstallerError> {
+        self.submit(p, Some(t))
+    }
+    fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.ctl.smoke_done(p)
+    }
+    fn smoke_done_timeout(
+        &self,
+        p: &InstallProgressRecord,
+        t: Duration,
+    ) -> Result<bool, InstallerError> {
+        self.ctl.smoke_done_timeout(p, t)
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        self.ctl.enable_intake()
+    }
+}

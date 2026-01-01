@@ -89,6 +89,11 @@ pub use host::run_fake_legacy;
 #[cfg(all(unix, feature = "test-support"))]
 pub use host::run_fixture_cli;
 #[cfg(all(unix, feature = "test-support"))]
+pub mod direct_target;
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/direct_target_tests.rs"]
+mod direct_target_tests;
+#[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/fixture.rs"]
 mod fixture;
 #[cfg(all(unix, feature = "test-support"))]

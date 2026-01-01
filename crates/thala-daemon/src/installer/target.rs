@@ -6,6 +6,7 @@ use std::process::Command;
 pub(crate) struct CtlTarget {
     ctl: PathBuf,
     state: PathBuf,
+    pub(in crate::installer) environment: BTreeMap<String, String>,
 }
 impl CtlTarget {
     pub(crate) fn from_environment(
@@ -24,9 +25,10 @@ impl CtlTarget {
         Ok(Self {
             ctl,
             state: state.into(),
+            environment: BTreeMap::new(),
         })
     }
-    pub(super) fn require_contract(&self) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn require_contract(&self) -> Result<(), InstallerError> {
         let volume = self.help(&["volume-key", "--help"])?;
         if !volume.contains("volume_set=") {
             return Err(InstallerError::Adapter(
@@ -44,6 +46,7 @@ impl CtlTarget {
     fn spawn(&self, args: &[&str]) -> Result<std::process::Output, InstallerError> {
         Command::new(&self.ctl)
             .args(args)
+            .envs(&self.environment)
             .output()
             .map_err(|error| InstallerError::Adapter(format!("thala-ctl：{error}")))
     }
@@ -55,6 +58,7 @@ impl CtlTarget {
         let mut command = Command::new(&self.ctl);
         command
             .args(args)
+            .envs(&self.environment)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
@@ -143,7 +147,7 @@ impl CtlTarget {
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Ok(text)
     }
-    fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
+    pub(in crate::installer) fn command(&self, args: &[&str]) -> Result<String, InstallerError> {
         let output = self.spawn(args)?;
         if !output.status.success() {
             return Err(InstallerError::Adapter(format!(
@@ -155,7 +159,11 @@ impl CtlTarget {
         }
         String::from_utf8(output.stdout).map_err(|error| InstallerError::Adapter(error.to_string()))
     }
-    fn command_timeout(&self, args: &[&str], timeout: Duration) -> Result<String, InstallerError> {
+    pub(in crate::installer) fn command_timeout(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<String, InstallerError> {
         let output = self.spawn_timeout(args, timeout)?;
         if !output.status.success() {
             return Err(InstallerError::Adapter(format!(
@@ -407,6 +415,7 @@ mod tests {
         let target = CtlTarget {
             ctl,
             state: root.path().into(),
+            environment: BTreeMap::new(),
         };
         let progress = InstallProgressRecord {
             installer_run_label: "run".into(),
@@ -446,6 +455,7 @@ mod tests {
         let target = CtlTarget {
             ctl,
             state: root.path().into(),
+            environment: BTreeMap::new(),
         };
         let progress = InstallProgressRecord {
             installer_run_label: "run".into(),

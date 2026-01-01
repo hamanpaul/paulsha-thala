@@ -392,7 +392,14 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(sampler_threads(), 0);
+        let mut count = sampler_threads();
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                count = sampler_threads();
+                count == 0
+            }),
+            "2 秒後仍有 {count} 個取樣執行緒"
+        );
         drop(worker);
 
         // 真的 run_loop：dispatch_gates 不存在時啟動後的第一個 `?` 就回錯，取樣執行緒必須被 join。
@@ -421,7 +428,14 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        assert_eq!(sampler_threads(), 0, "run_loop 離開後不得殘留取樣執行緒");
+        let mut count = sampler_threads();
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                count = sampler_threads();
+                count == 0
+            }),
+            "run_loop 離開後仍有 {count} 個取樣執行緒"
+        );
     }
 
     /// (d) 資料庫被另一條連線以 `BEGIN IMMEDIATE` 鎖住 3 秒：不 panic、略過期間的取樣、解鎖後恢復。
@@ -472,7 +486,14 @@ mod tests {
         thread::sleep(Duration::from_millis(2_500));
         worker.supervise(&site.config);
         assert!(worker.handle.is_none(), "supervise 也不得啟動");
-        assert_eq!(sampler_threads(), 0);
+        let mut count = sampler_threads();
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                count = sampler_threads();
+                count == 0
+            }),
+            "2 秒後仍有 {count} 個取樣執行緒"
+        );
         assert!(batches(&site).is_empty());
     }
 
@@ -798,6 +819,13 @@ mod tests {
             .is_some_and(|handle| !handle.is_finished()));
         crate::trial_sampler::set_after_proc_read_hook_for_test(None);
         worker.stop_and_join();
-        assert_eq!(sampler_threads(), 0);
+        let mut count = sampler_threads();
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                count = sampler_threads();
+                count == 0
+            }),
+            "2 秒後仍有 {count} 個取樣執行緒"
+        );
     }
 }

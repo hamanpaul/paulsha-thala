@@ -94,13 +94,103 @@ pub(crate) fn harvest_ready_jobs(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannerPlanErrorCode {
+    PayloadMissing,
+    PayloadNotObject,
+    PlanParseFailed,
+    PlanClaimMismatch,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannerPlanError {
+    pub(crate) job: thala_domain::job::JobRef,
+    pub(crate) code: PlannerPlanErrorCode,
+}
+
+impl std::fmt::Display for PlannerPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.code {
+            PlannerPlanErrorCode::PayloadMissing => "payload_missing",
+            PlannerPlanErrorCode::PayloadNotObject => "payload_not_object",
+            PlannerPlanErrorCode::PlanParseFailed => "plan_parse_failed",
+            PlannerPlanErrorCode::PlanClaimMismatch => "plan_claim_mismatch",
+        };
+        write!(
+            f,
+            "planner job {}@{}: {reason}",
+            self.job.job, self.job.attempt
+        )
+    }
+}
+
+impl std::error::Error for PlannerPlanError {}
+
+impl From<PlannerPlanError> for io::Error {
+    fn from(error: PlannerPlanError) -> Self {
+        io::Error::new(io::ErrorKind::InvalidData, error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlannerAdoptionCause {
+    Parse,
+    Validation,
+    Adoption,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannerAdoptionFailure {
+    pub(crate) job: Option<thala_domain::job::JobRef>,
+    pub(crate) cause: PlannerAdoptionCause,
+    pub(crate) detail: io::Error,
+}
+
+impl std::fmt::Display for PlannerAdoptionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 保留分類與 job，供後續投影使用；此處維持既有文字。
+        let _ = (&self.job, self.cause);
+        self.detail.fmt(f)
+    }
+}
+
+impl std::error::Error for PlannerAdoptionFailure {}
+
+impl From<PlannerAdoptionFailure> for io::Error {
+    fn from(error: PlannerAdoptionFailure) -> Self {
+        error.detail
+    }
+}
+
+impl From<PlannerPlanError> for PlannerAdoptionFailure {
+    fn from(error: PlannerPlanError) -> Self {
+        let cause = match error.code {
+            PlannerPlanErrorCode::PayloadMissing
+            | PlannerPlanErrorCode::PayloadNotObject
+            | PlannerPlanErrorCode::PlanParseFailed => PlannerAdoptionCause::Parse,
+            PlannerPlanErrorCode::PlanClaimMismatch => PlannerAdoptionCause::Validation,
+        };
+        Self {
+            job: Some(error.job.clone()),
+            cause,
+            detail: error.into(),
+        }
+    }
+}
+
 /// Replay planner adoption after a harvest committed but a later plan write was interrupted.
 pub(crate) fn resume_planner_adoptions(
     connection: &Connection,
     git: &thala_git::cli::GitCli,
     claim: &thala_domain::ids::ClaimId,
-) -> io::Result<bool> {
-    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
+) -> Result<bool, PlannerAdoptionFailure> {
+    let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(|error| {
+        PlannerAdoptionFailure {
+            job: None,
+            cause: PlannerAdoptionCause::Adoption,
+            detail: store_error(error),
+        }
+    })?;
     let mut changed = false;
     for job in &facts.jobs {
         if job.persona != thala_domain::persona::Persona::Planner
@@ -122,7 +212,13 @@ pub(crate) fn resume_planner_adoptions(
             continue;
         };
         // A pending review is a normal state. Only real content conflicts fail.
-        changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(store_error)?;
+        changed |= adopt_planner_plan(connection, &facts, plan, git).map_err(|error| {
+            PlannerAdoptionFailure {
+                job: Some(job.r#ref.clone()),
+                cause: PlannerAdoptionCause::Adoption,
+                detail: store_error(error),
+            }
+        })?;
     }
     Ok(changed)
 }
@@ -1197,7 +1293,7 @@ fn planner_plan_output(
     claim: &thala_domain::ids::ClaimId,
     job: &Job,
     result: &JobResult,
-) -> io::Result<Option<Plan>> {
+) -> Result<Option<Plan>, PlannerPlanError> {
     if job.persona != thala_domain::persona::Persona::Planner
         || !matches!(
             thala_domain::agent::harvest_acceptance(job, result),
@@ -1212,25 +1308,20 @@ fn planner_plan_output(
     // Never include payload bytes or serde's error text: either may contain
     // credentials from an untrusted harness. Keep collection/settlement intact;
     // the caller reports this error only after the harvest has committed.
-    let invalid = |reason| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "planner job {}@{}: {reason}",
-                job.r#ref.job, job.r#ref.attempt
-            ),
-        )
+    let invalid = |code| PlannerPlanError {
+        job: job.r#ref.clone(),
+        code,
     };
     if payload.is_null() {
-        return Err(invalid("payload_missing"));
+        return Err(invalid(PlannerPlanErrorCode::PayloadMissing));
     }
     if !payload.is_object() {
-        return Err(invalid("payload_not_object"));
+        return Err(invalid(PlannerPlanErrorCode::PayloadNotObject));
     }
     let plan = serde_json::from_value::<Plan>(payload.clone())
-        .map_err(|_| invalid("plan_parse_failed"))?;
+        .map_err(|_| invalid(PlannerPlanErrorCode::PlanParseFailed))?;
     if &plan.claim != claim || plan.claim != job.claim {
-        return Err(invalid("plan_claim_mismatch"));
+        return Err(invalid(PlannerPlanErrorCode::PlanClaimMismatch));
     }
     Ok(Some(plan))
 }
@@ -3444,6 +3535,70 @@ mod tests {
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
 
+    #[test]
+    fn planner_failure_codes_preserve_messages_and_io_kind() {
+        let job = JobRef {
+            job: JobId::from("planner"),
+            attempt: 2,
+        };
+        for (code, cause, reason) in [
+            (
+                PlannerPlanErrorCode::PayloadMissing,
+                PlannerAdoptionCause::Parse,
+                "payload_missing",
+            ),
+            (
+                PlannerPlanErrorCode::PayloadNotObject,
+                PlannerAdoptionCause::Parse,
+                "payload_not_object",
+            ),
+            (
+                PlannerPlanErrorCode::PlanParseFailed,
+                PlannerAdoptionCause::Parse,
+                "plan_parse_failed",
+            ),
+            (
+                PlannerPlanErrorCode::PlanClaimMismatch,
+                PlannerAdoptionCause::Validation,
+                "plan_claim_mismatch",
+            ),
+        ] {
+            let error = PlannerPlanError {
+                job: job.clone(),
+                code,
+            };
+            let expected = format!("planner job planner@2: {reason}");
+            assert_eq!(error.to_string(), expected);
+            let failure: PlannerAdoptionFailure = error.into();
+            assert_eq!(failure.cause, cause);
+            assert_eq!(failure.job, Some(job.clone()));
+            let io_error: io::Error = failure.into();
+            assert_eq!(io_error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(io_error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn planner_facts_failure_has_no_job() {
+        let connection = Connection::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("init")
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let git = thala_git::cli::GitCli::open(dir.path()).unwrap();
+        let failure =
+            resume_planner_adoptions(&connection, &git, &ClaimId::from("missing")).unwrap_err();
+        assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
+        assert_eq!(failure.job, None);
+        let message = failure.to_string();
+        let error: io::Error = failure.into();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), message);
+    }
+
     fn m5_t0_pfix_worktree_observation_fixture() -> (Connection, LaunchRecord) {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("
@@ -4975,6 +5130,176 @@ mod tests {
             merge_base, base,
             "the next Core resync uses the retained candidate's B base"
         );
+    }
+
+    #[test]
+    fn planner_adoption_failure_identifies_job_and_output_codes() {
+        use std::process::Command;
+        use thala_domain::ids::{BranchName, CommitId, JobId, PlanId, ReservationId, Seq, StageId};
+        use thala_domain::job::{
+            InputManifest, Job, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+            Shell,
+        };
+        use thala_domain::persona::Persona;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "WP10 test"]);
+        git(&["config", "user.email", "wp10@example.invalid"]);
+        fs::write(repo.path().join("README.md"), "fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "fixture"]);
+        git(&["branch", "-M", "main"]);
+        let target = CommitId::from(git(&["rev-parse", "HEAD"]));
+        let git_cli = thala_git::cli::GitCli::open(repo.path()).unwrap();
+
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts.claim.target_branch = BranchName::from("main");
+        facts.merge_queue.current_tip = target.clone();
+        for gate in &facts.gates {
+            facts.gate_sources.insert(gate.identity(), target.clone());
+        }
+        let model = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .find(|model| model.harness == "codex")
+            .unwrap()
+            .clone();
+        let original_plan = facts.plan.as_ref().unwrap().clone();
+        let mut output_plan = original_plan.clone();
+        output_plan.id = PlanId::from("wp10-resume-plan");
+        output_plan.revision = 2;
+        let job_ref = JobRef {
+            job: JobId::from("wp10-resume-planner"),
+            attempt: 1,
+        };
+        let runtime_envelope = RuntimeEnvelope {
+            runtime_instance_id: "ri-wp10-planner-resume".into(),
+            pid: 10,
+            process_start_time: 20,
+            process_group_id: 10,
+            nonce: "planner-resume-nonce".into(),
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: StageId::from("planning"),
+            persona: Persona::Planner,
+            agent_model: model.clone(),
+            shell: Shell::Bash,
+            stage_contract_digest: Digest::of(&"planner-contract"),
+            input: InputManifest {
+                skill_list_digest: original_plan.skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+                child_inputs: BTreeMap::new(),
+            },
+            reservation: ReservationId::from("wp10-resume-reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: Some(runtime_envelope),
+            current: true,
+        };
+        facts.jobs.push(job.clone());
+        facts.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: job_ref,
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "ri-wp10-planner-resume".into(),
+                resolved_agent_model: model,
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::to_value(&output_plan).unwrap(),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(facts.observed_seq.0.saturating_add(10)),
+            terminal_exit: Some(0),
+        });
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let persisted = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let persisted_job = persisted
+            .jobs
+            .iter()
+            .find(|persisted_job| persisted_job.r#ref.job.as_ref() == "wp10-resume-planner")
+            .unwrap();
+        let persisted_result = persisted
+            .pending_results
+            .iter()
+            .find(|result| result.binding.job == persisted_job.r#ref)
+            .unwrap();
+        assert!(
+            planner_plan_output(&persisted.claim.id, persisted_job, persisted_result)
+                .unwrap()
+                .is_some()
+        );
+        connection
+            .execute_batch(
+                "CREATE TRIGGER interrupt_wp10_planner_decision
+                 BEFORE INSERT ON decisions
+                 WHEN NEW.decision_id LIKE 'core-plan-%'
+                 BEGIN SELECT RAISE(FAIL, 'injected planner interruption'); END;",
+            )
+            .unwrap();
+
+        let failure = resume_planner_adoptions(&connection, &git_cli, &facts.claim.id).unwrap_err();
+        assert_eq!(failure.cause, PlannerAdoptionCause::Adoption);
+        assert_eq!(failure.job, Some(persisted_job.r#ref.clone()));
+        let message = failure.to_string();
+        let error: io::Error = failure.into();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), message);
+
+        for (payload, expected) in [
+            (
+                serde_json::Value::Null,
+                PlannerPlanErrorCode::PayloadMissing,
+            ),
+            (
+                serde_json::json!([]),
+                PlannerPlanErrorCode::PayloadNotObject,
+            ),
+            (serde_json::json!({}), PlannerPlanErrorCode::PlanParseFailed),
+            (
+                {
+                    let mut plan = output_plan.clone();
+                    plan.claim = ClaimId::from("other");
+                    serde_json::to_value(plan).unwrap()
+                },
+                PlannerPlanErrorCode::PlanClaimMismatch,
+            ),
+        ] {
+            let mut result = persisted_result.clone();
+            result.outcome = JobOutcome::Completed { payload };
+            let error = planner_plan_output(&facts.claim.id, persisted_job, &result).unwrap_err();
+            assert_eq!(error.code, expected);
+            let message = error.to_string();
+            let io_error: io::Error = error.into();
+            assert_eq!(io_error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(io_error.to_string(), message);
+        }
     }
 
     #[test]

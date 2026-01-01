@@ -604,6 +604,8 @@ fn codex_discovery(model: &str) -> thala_domain::agent::DiscoveryRecord {
 #[cfg(target_os = "linux")]
 fn tier_trace_for_claim_stage(
     connection: &thala_store::connection::Connection,
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
     claim_id: &str,
     stage_id: &str,
     revision: &str,
@@ -653,7 +655,7 @@ fn tier_trace_for_claim_stage(
         assert!(
             Instant::now() < deadline,
             "tier trace for claim {claim_id} stage {stage_id} revision {revision} was not recorded; {}",
-            job_debug_report(connection, claim_id)
+            job_debug_report(connection, claim_id, runtime, daemon)
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -810,9 +812,12 @@ fn s16_tier_trace_recorded_in_selection_trace() {
         None
     );
 
-    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
+    let mut daemon = spawn_daemon_with_core_stderr(&runtime, &config)
+        .expect("start real daemon with Core stderr log");
     let (job_ref, trace) = tier_trace_for_claim_stage(
         &connection,
+        &runtime,
+        &daemon,
         "claim-tier-trace",
         "build",
         "fixture-tier-selection",
@@ -886,6 +891,8 @@ fn s16_tier_trace_recorded_in_selection_trace() {
     // Inspecting its dispatched reviewer job verifies that a useful tier verdict is rendered.
     let (review_ref, review_trace) = tier_trace_for_claim_stage(
         &connection,
+        &runtime,
+        &daemon,
         "claim-tier-trace",
         "review",
         "fixture-tier-selection",
@@ -999,7 +1006,8 @@ fn s16_tier_trace_not_loaded_shows_not_loaded_in_inspect() {
 
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
     // 空 revision 的 tier trace（builder stage）會以「tier 表未載入」顯示。
-    let (job_id, attempt) = tier_trace_recorded(&connection, "");
+    let (job_id, attempt) =
+        tier_trace_recorded(&connection, &runtime, &daemon, "claim-tier-counter", "");
     let job_ref = thala_domain::job::JobRef {
         job: thala_domain::ids::JobId::from(job_id),
         attempt,
@@ -1043,6 +1051,9 @@ fn s16_tier_trace_not_loaded_shows_not_loaded_in_inspect() {
 #[cfg(target_os = "linux")]
 fn tier_trace_recorded(
     connection: &thala_store::connection::Connection,
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
+    claim_id: &str,
     revision: &str,
 ) -> (String, u32) {
     use thala_domain::resource::FallbackTrace;
@@ -1077,7 +1088,7 @@ fn tier_trace_recorded(
         assert!(
             std::time::Instant::now() < deadline,
             "selection trace for revision {revision} never recorded; {debug}",
-            debug = job_debug_report(connection, "claim-tier-trace")
+            debug = job_debug_report(connection, claim_id, runtime, daemon)
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -1177,7 +1188,7 @@ fn m5_tier_trace_absent_when_rule_disabled_end_to_end() {
         assert!(
             std::time::Instant::now() < deadline,
             "selection trace never recorded; jobs: {}",
-            job_debug_report(&connection, job.claim.as_ref())
+            job_debug_report(&connection, job.claim.as_ref(), &runtime, &daemon)
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -1186,9 +1197,235 @@ fn m5_tier_trace_absent_when_rule_disabled_end_to_end() {
     let _ = daemon.wait();
 }
 
+/// 診斷契約：terminal job 無 candidate 時仍要保留結束原因、launch 拒絕與程序 stderr。
+/// 只使用暫存資料庫與合成文字，不需要啟動 daemon、Core 或真實 harness。
+#[cfg(target_os = "linux")]
+#[test]
+fn s16_tier_trace_diagnostic_reports_terminal_job_without_candidate() {
+    use thala_domain::job::{
+        FailureClass, JobOutcome, JobResult, JobResultBinding, JobState, LaunchRefusal,
+        RuntimeEnvelope,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let connection =
+        thala_store::connection::open_path(&directory.path().join("state.db")).unwrap();
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.jobs.clear();
+    facts.pending_results.clear();
+    let mut job = common::worktree::job(None);
+    job.claim = facts.claim.id.clone();
+    job.input.skill_list_digest = facts.plan.as_ref().unwrap().skill_list_digest;
+    job.r#ref.job = "job-terminal-without-candidate".into();
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "runtime-tier-diagnostic".into(),
+        pid: 100,
+        process_start_time: 101,
+        process_group_id: 102,
+        nonce: "nonce-tier-diagnostic".into(),
+    };
+    job.state = JobState::Terminal { collected: true };
+    job.last_runtime_envelope = Some(runtime.clone());
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(FailureClass::OutputInvalid),
+        used_skills: Vec::new(),
+        result_seq: thala_domain::ids::Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(17),
+    };
+    facts.jobs.push(job.clone());
+    facts.pending_results.push(result);
+    facts.observed_seq = thala_domain::ids::Seq(facts.observed_seq.0 + 1);
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    thala_store::write::record_launch_refusals(
+        &connection,
+        &job.r#ref,
+        &[LaunchRefusal::AgentModelIneligible],
+    )
+    .unwrap();
+
+    let report = job_debug_report_with_logs(
+        &connection,
+        facts.claim.id.as_ref(),
+        "daemon safe line\ntoken=fixture-secret",
+        &format!(
+            "Core failed to open {}\nprivate home hint /home/fixture/.cache\nCore safe tail",
+            directory.path().join("state.db").display()
+        ),
+        &[directory.path()],
+    );
+
+    assert!(
+        report.contains("job-terminal-without-candidate@1/terminal"),
+        "{report}"
+    );
+    assert!(
+        report.contains("result=failed/reason=output_invalid"),
+        "{report}"
+    );
+    assert!(report.contains("terminal_exit=17"), "{report}");
+    assert!(
+        report.contains("launch_refused=true/reasons=[agent_model_ineligible]"),
+        "{report}"
+    );
+    assert!(report.contains("candidates=0"), "{report}");
+    assert!(
+        report.contains("daemon stderr tail:\ndaemon safe line"),
+        "{report}"
+    );
+    assert!(report.contains("Core stderr tail:"), "{report}");
+    assert!(report.contains("Core safe tail"), "{report}");
+    assert!(!report.contains("fixture-secret"), "{report}");
+    assert!(!report.contains("/home/fixture"), "{report}");
+    assert!(
+        !report.contains(&directory.path().display().to_string()),
+        "{report}"
+    );
+
+    // Missing Core logs must not prevent the remaining diagnostics from being assembled.
+    let missing_core_log = directory.path().join("missing-core.log");
+    let missing_core_stderr = read_core_stderr(&missing_core_log);
+    let missing_core_report = job_debug_report_with_logs(
+        &connection,
+        facts.claim.id.as_ref(),
+        "daemon diagnostic tail",
+        &missing_core_stderr,
+        &[directory.path()],
+    );
+    assert!(
+        missing_core_report.contains("result=failed/reason=output_invalid"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("launch_refused=true/reasons=[agent_model_ineligible]"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("daemon stderr tail:\ndaemon diagnostic tail"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("Core stderr tail:"),
+        "{missing_core_report}"
+    );
+    assert!(
+        missing_core_report.contains("Core stderr 不可讀取"),
+        "{missing_core_report}"
+    );
+
+    // Scrub complete stderr lines before truncating the diagnostic tail. If the
+    // tail starts inside a sensitive line, the marker can otherwise be cut off.
+    let long_sensitive_line = format!("token={}\nfinal safe line", "x".repeat(5000));
+    let scrubbed_tail = diagnostic_tail(&scrub_diagnostic(&long_sensitive_line, &[]));
+    assert!(
+        !scrubbed_tail.contains(&"x".repeat(32)),
+        "sensitive value leaked from a truncated line: {scrubbed_tail}"
+    );
+    assert!(
+        scrubbed_tail.ends_with("final safe line"),
+        "{scrubbed_tail}"
+    );
+
+    let long_private_path = format!(
+        "{} {} suffix\nfinal safe line",
+        "p".repeat(5000),
+        directory.path().display()
+    );
+    let scrubbed_path_tail =
+        diagnostic_tail(&scrub_diagnostic(&long_private_path, &[directory.path()]));
+    assert!(
+        !scrubbed_path_tail.contains(&directory.path().display().to_string()),
+        "private path leaked from a truncated line: {scrubbed_path_tail}"
+    );
+}
+
 /// Job/dispatch diagnostics for failure messages (Linux fixture only).
 #[cfg(target_os = "linux")]
-fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: &str) -> String {
+fn job_debug_report(
+    connection: &thala_store::connection::Connection,
+    claim_id: &str,
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
+) -> String {
+    let daemon_stderr = common::daemon::stderr_text(daemon);
+    let core_log = Path::new(&runtime.paths.state_dir).join("core.log");
+    let core_stderr = read_core_stderr(&core_log);
+    job_debug_report_with_logs(
+        connection,
+        claim_id,
+        &daemon_stderr,
+        &core_stderr,
+        &[
+            runtime.root.path(),
+            Path::new(&runtime.paths.state_dir),
+            Path::new(&runtime.paths.runtime_root),
+            &runtime.repo_dir,
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_core_stderr(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| format!("<Core stderr 不可讀取：{error}>"))
+}
+
+/// 啟動此測試專用 daemon 時安裝 stderr tee，Core 才會把實際 stderr 寫入 state_dir/core.log。
+#[cfg(target_os = "linux")]
+fn spawn_daemon_with_core_stderr(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+) -> std::io::Result<common::daemon::DaemonProcess> {
+    use std::process::{Command, Stdio};
+
+    common::initialize_test_store(config)?;
+    let config_path = runtime.root.path().join("tier-trace-daemon-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(config)?)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+    command
+        .args(["--config", &config_path.to_string_lossy()])
+        .args([
+            "--log-file",
+            &Path::new(&config.paths.state_dir)
+                .join("daemon.log")
+                .to_string_lossy(),
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("THALA_RUNTIME_INSTANCE_ID", "ri-wp7-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    common::add_git_to_command_path(&mut command);
+    for table in &config.harness_tables {
+        let executable = config
+            .harness_executables
+            .get(&table.harness)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "fake harness is unresolved")
+            })?;
+        command.env(&table.executable_env, executable);
+    }
+    let child = common::daemon::spawn_with_stderr_log(&mut command, runtime)?;
+    Ok(common::daemon::DaemonProcess::new(
+        child,
+        Path::new(&config.paths.state_dir),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn job_debug_report_with_logs(
+    connection: &thala_store::connection::Connection,
+    claim_id: &str,
+    daemon_stderr: &str,
+    core_stderr: &str,
+    private_roots: &[&Path],
+) -> String {
     let mut out = String::new();
     let plan_adopted: i64 = connection
         .query_row(
@@ -1198,26 +1435,64 @@ fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: 
         )
         .unwrap_or(0);
     out.push_str(&format!("plans_adopted={plan_adopted} "));
-    let states: Vec<String> = connection
-        .prepare("SELECT job_id || '@' || attempt, state, is_current, stage_id FROM jobs WHERE claim_id = ?1")
+    let jobs: Vec<String> = connection
+        .prepare(
+            "SELECT j.job_id, j.attempt, j.state, j.terminal_collected, j.is_current, j.stage_id,
+                    r.outcome, r.failure_class, r.terminal_exit, l.refusals_json
+             FROM jobs AS j
+             LEFT JOIN job_results AS r USING(job_id, attempt)
+             LEFT JOIN launch_refusals AS l USING(job_id, attempt)
+             WHERE j.claim_id = ?1
+             ORDER BY j.created_seq, j.job_id, j.attempt",
+        )
         .unwrap()
         .query_map([claim_id], |row| {
+            let outcome: Option<String> = row.get(6)?;
+            let failure: Option<String> = row.get(7)?;
+            let terminal_exit: Option<i64> = row.get(8)?;
+            let refusal_json: Option<String> = row.get(9)?;
+            let result = outcome.as_deref().map_or_else(
+                || "result=missing/reason=-/terminal_exit=-".to_owned(),
+                |kind| {
+                    format!(
+                        "result={kind}/reason={}/terminal_exit={}",
+                        failure.as_deref().unwrap_or("-"),
+                        terminal_exit
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_owned())
+                    )
+                },
+            );
+            let launch = refusal_json.as_deref().map_or_else(
+                || "launch_refused=false/reasons=[]".to_owned(),
+                |json| {
+                    let reasons = serde_json::from_str::<Vec<String>>(json)
+                        .map(|values| values.join(","))
+                        .unwrap_or_else(|_| "unreadable".to_owned());
+                    format!("launch_refused=true/reasons=[{reasons}]")
+                },
+            );
             Ok(format!(
-                "{}/{}/current={}/stage={}",
+                "{}@{}/{}/terminal_collected={}/current={}/stage={} {result} {launch}",
                 row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    out.push_str(&format!("jobs={states:?} "));
+    out.push_str(&format!("jobs={jobs:?} "));
     let traces: i64 = connection
-        .query_row("SELECT count(*) FROM job_selection_traces", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM job_selection_traces AS trace
+             JOIN jobs USING(job_id, attempt) WHERE jobs.claim_id = ?1",
+            [claim_id],
+            |row| row.get(0),
+        )
         .unwrap_or(0);
     out.push_str(&format!("trace_rows={traces} "));
     let operations: Option<String> = connection
@@ -1244,10 +1519,71 @@ fn job_debug_report(connection: &thala_store::connection::Connection, claim_id: 
         .unwrap_or(-1);
     out.push_str(&format!("candidates={candidates} "));
     out.push_str(&format!(
-        "git_operations=[{}] view={view}",
-        operations.unwrap_or_default()
+        "git_operations=[{}] view={view}\ndaemon stderr tail:\n{}\nCore stderr tail:\n{}",
+        operations.unwrap_or_default(),
+        diagnostic_tail(&scrub_diagnostic(daemon_stderr, private_roots)),
+        diagnostic_tail(&scrub_diagnostic(core_stderr, private_roots)),
     ));
-    out
+    scrub_diagnostic(&out, private_roots)
+}
+
+#[cfg(target_os = "linux")]
+fn diagnostic_tail(text: &str) -> String {
+    let mut start = text.len().saturating_sub(4096);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn scrub_diagnostic(text: &str, private_roots: &[&Path]) -> String {
+    text.lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "token",
+                "api_key",
+                "api-key",
+                "access_key",
+                "secret",
+                "password",
+                "authorization",
+                "cookie",
+                "bearer",
+                "credential",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+            {
+                return "<含憑證或祕密的診斷行已遮蔽>".to_owned();
+            }
+            let mut scrubbed = line.to_owned();
+            let mut roots: Vec<String> = private_roots
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+            for root in roots {
+                scrubbed = scrubbed.replace(&root, "<暫存路徑>");
+            }
+            scrubbed
+                .split_whitespace()
+                .map(|word| {
+                    if ["/home/", "/root/", "/Users/", "\\Users\\"]
+                        .iter()
+                        .any(|prefix| word.contains(prefix))
+                    {
+                        "<家目錄路徑已遮蔽>"
+                    } else {
+                        word
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// WP12-10（規格 §10.1 第 1 點、m5-owner-63）：容器預設設定帶 owner 定案的 tier 表與
@@ -1487,6 +1823,8 @@ fn s16_copilot_outage_does_not_record_intervention() {
     let mut daemon = common::daemon::spawn_daemon(&runtime, &config).expect("start real daemon");
     let (job_ref, trace) = tier_trace_for_claim_stage(
         &connection,
+        &runtime,
+        &daemon,
         "claim-tier-copilot-outage",
         "build",
         "fixture-tier-selection",
@@ -1516,7 +1854,7 @@ fn s16_copilot_outage_does_not_record_intervention() {
     assert!(
         load_interventions(&connection).unwrap().is_empty(),
         "copilot outage must not record an intervention after raw dispatch; {report}",
-        report = job_debug_report(&connection, "claim-tier-copilot-outage")
+        report = job_debug_report(&connection, "claim-tier-copilot-outage", &runtime, &daemon)
     );
 
     let _ = daemon.kill();

@@ -1,0 +1,1 @@
+- thala-init 可由環境變數 THALA_RUN_DIR 與 THALA_DAEMON_BIN 指定 run 目錄與 daemon 執行檔；THALA_RUN_DIR 有非空值時一併轉發給 daemon。未注入時行為不變。

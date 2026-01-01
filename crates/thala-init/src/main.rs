@@ -127,14 +127,44 @@ mod linux {
         }
     }
 
-    pub fn run() -> io::Result<()> {
-        let run_dir = std::path::Path::new(INIT_DIR);
+    /// init 使用的四個路徑。
+    #[derive(Debug, PartialEq, Eq)]
+    struct InitPaths {
+        run_dir: std::path::PathBuf,
+        daemon_path: std::path::PathBuf,
+        default_config: std::path::PathBuf,
+        image_default_config: std::path::PathBuf,
+    }
+
+    /// 純函式：THALA_RUN_DIR、THALA_DAEMON_BIN 有非空值時採用，否則用預設值。
+    fn resolve_init_paths(run_dir: Option<OsString>, daemon_bin: Option<OsString>) -> InitPaths {
+        let pick = |value: Option<OsString>, default: &str| {
+            std::path::PathBuf::from(
+                value
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| OsString::from(default)),
+            )
+        };
+        InitPaths {
+            run_dir: pick(run_dir, INIT_DIR),
+            daemon_path: pick(daemon_bin, DAEMON_PATH),
+            default_config: std::path::PathBuf::from(DEFAULT_CONFIG_PATH),
+            image_default_config: std::path::PathBuf::from(IMAGE_DEFAULT_CONFIG_PATH),
+        }
+    }
+
+    fn init_paths_from_env() -> InitPaths {
+        resolve_init_paths(
+            std::env::var_os("THALA_RUN_DIR"),
+            std::env::var_os("THALA_DAEMON_BIN"),
+        )
+    }
+
+    fn prepare_run_dir(run_dir: &std::path::Path) -> io::Result<HealthState> {
         fs::create_dir_all(run_dir)?;
         let runtime_instance_id = new_runtime_instance_id()?;
         write_atomic(&run_dir.join("instance-id"), runtime_instance_id.as_bytes())?;
-        install_signal_handlers()?;
-
-        let mut health = HealthState {
+        let health = HealthState {
             runtime_instance_id,
             state: "running",
             daemon_starts: 0,
@@ -142,14 +172,21 @@ mod linux {
             last_exit: None,
         };
         write_health(run_dir, &health)?;
-        supervise(run_dir, &mut health)
+        Ok(health)
     }
 
-    fn supervise(run_dir: &std::path::Path, health: &mut HealthState) -> io::Result<()> {
+    pub fn run() -> io::Result<()> {
+        let paths = init_paths_from_env();
+        let mut health = prepare_run_dir(&paths.run_dir)?;
+        install_signal_handlers()?;
+        supervise(&paths, &mut health)
+    }
+
+    fn supervise(paths: &InitPaths, health: &mut HealthState) -> io::Result<()> {
         supervise_with(
-            run_dir,
+            &paths.run_dir,
             health,
-            std::path::Path::new(DAEMON_PATH),
+            &paths.daemon_path,
             std::env::var_os("THALA_CONFIG"),
             SupervisorPolicy::runtime(),
             take_signal_action,
@@ -335,6 +372,7 @@ mod linux {
             "THALA_CLAUDE_BIN",
             "THALA_AGY_BIN",
             "THALA_PI_BIN",
+            "THALA_RUN_DIR",
         ] {
             if let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) {
                 command.env(name, value);
@@ -1187,6 +1225,115 @@ mod linux {
             .unwrap();
             assert!(child.wait().unwrap().success());
 
+            fs::remove_dir_all(run_dir).unwrap();
+        }
+
+        struct RunDirEnvGuard(Option<OsString>);
+        impl Drop for RunDirEnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("THALA_RUN_DIR", value),
+                    None => std::env::remove_var("THALA_RUN_DIR"),
+                }
+            }
+        }
+
+        /// 以注入設定啟動探針假 daemon，回傳 (run 目錄中記到的 THALA_CONFIG, THALA_RUN_DIR)。
+        fn run_probe(run_dir: &std::path::Path, run_dir_env: Option<&str>) -> (String, String) {
+            let _guard = RunDirEnvGuard(std::env::var_os("THALA_RUN_DIR"));
+            match run_dir_env {
+                Some(value) => std::env::set_var("THALA_RUN_DIR", value),
+                None => std::env::remove_var("THALA_RUN_DIR"),
+            }
+            fs::create_dir_all(run_dir).unwrap();
+            let script = fixture_daemon(run_dir, "fake-daemon-a2-2-probe.sh");
+            // run 目錄與 daemon 執行檔都走注入解析，實際啟動只用解析結果。
+            let paths = resolve_init_paths(Some(run_dir.into()), Some(script.clone().into()));
+            assert_eq!(paths.run_dir, run_dir);
+            assert_eq!(paths.daemon_path, script);
+            let mut health = prepare_run_dir(&paths.run_dir).unwrap();
+            let (signal_tx, signal_rx) = mpsc::channel();
+            let supervisor = thread::spawn(move || {
+                supervise_with(
+                    &paths.run_dir,
+                    &mut health,
+                    &paths.daemon_path,
+                    Some(OsString::from("/synthetic-etc/injected.json")),
+                    SupervisorPolicy::for_test(),
+                    move || signal_rx.try_recv().ok(),
+                )
+            });
+            assert!(
+                wait_for_health(&run_dir.join("daemon-ready"), |text| text == "ready"),
+                "probe daemon did not start"
+            );
+            signal_tx.send(WaitAction::Terminate).unwrap();
+            supervisor.join().unwrap().unwrap();
+            (
+                fs::read_to_string(run_dir.join("seen-config")).unwrap(),
+                fs::read_to_string(run_dir.join("seen-run-dir")).unwrap(),
+            )
+        }
+
+        #[test]
+        fn a2_2_defaults_when_nothing_injected() {
+            let expected = InitPaths {
+                run_dir: "/run/thala".into(),
+                daemon_path: "/opt/thala/bin/thala-daemon".into(),
+                default_config: "/etc/thala/daemon.json".into(),
+                image_default_config: "/opt/thala/daemon.default.json".into(),
+            };
+            assert_eq!(resolve_init_paths(None, None), expected);
+            assert_eq!(
+                resolve_init_paths(Some(OsString::new()), Some(OsString::new())),
+                expected
+            );
+        }
+
+        #[test]
+        fn a2_2_injected_values_are_used() {
+            let paths = resolve_init_paths(
+                Some(OsString::from("/synthetic-run/x")),
+                Some(OsString::from("/synthetic-bin/d")),
+            );
+            assert_eq!(paths.run_dir, std::path::PathBuf::from("/synthetic-run/x"));
+            assert_eq!(
+                paths.daemon_path,
+                std::path::PathBuf::from("/synthetic-bin/d")
+            );
+        }
+
+        #[test]
+        fn a2_2_injected_run_dir_and_daemon_bin_drive_init() {
+            let _environment_lock = environment_lock();
+            let base = temp_dir("a2-2-inject");
+            let run_dir = base.join("run");
+            let paths = resolve_init_paths(Some(run_dir.clone().into()), None);
+            assert_eq!(paths.run_dir, run_dir);
+            let value = run_dir.to_str().unwrap().to_owned();
+            let (config, seen_run_dir) = {
+                fs::create_dir_all(&run_dir).unwrap();
+                run_probe(&run_dir, Some(&value))
+            };
+            assert_eq!(config, "/synthetic-etc/injected.json");
+            assert_eq!(seen_run_dir, value);
+            let id = fs::read_to_string(run_dir.join("instance-id")).unwrap();
+            let health = fs::read_to_string(run_dir.join("init-health.json")).unwrap();
+            assert!(!id.is_empty());
+            assert!(health.contains(&id), "{health}");
+            fs::remove_dir_all(base).unwrap();
+        }
+
+        #[test]
+        fn a2_2_run_dir_not_forwarded_when_not_injected() {
+            let _environment_lock = environment_lock();
+            let run_dir = temp_dir("a2-2-plain");
+            let (_, seen_run_dir) = run_probe(&run_dir, None);
+            assert_eq!(seen_run_dir, "unset");
+            fs::remove_dir_all(run_dir).unwrap();
+            let run_dir = temp_dir("a2-2-empty");
+            let (_, seen_run_dir) = run_probe(&run_dir, Some(""));
+            assert_eq!(seen_run_dir, "unset");
             fs::remove_dir_all(run_dir).unwrap();
         }
 

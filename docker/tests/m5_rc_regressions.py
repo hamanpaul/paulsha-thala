@@ -1501,6 +1501,7 @@ elif args[0]=='inspect':
         print('sha256:' + ('9' if os.environ.get('PIN_FAULT')=='runtime-id' else '1') * 64); sys.exit(0)
     print('true' if 'Running' in fmt else 'run' if 'installer-run' in fmt else 'runtime')
 elif args[0]=='volume': print('run')
+elif args[0]=='run' and '--entrypoint' in args and args[args.index('--entrypoint')+1]=='/opt/thala/bin/thala-daemon' and '--build-info' in args: print('{"daemon_protocol":1,"monitor_wire":1,"schema_contract":{"range":{"readable_min":1,"readable_max":9,"writable_min":1,"writable_max":9},"migration_target":9}}')
 elif args[0]=='run': print('{}')
 ''')
                     docker.chmod(0o755)

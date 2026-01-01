@@ -657,3 +657,330 @@ fn reselect_before_launch_pending_wins_over_late_marking() {
     assert_eq!(is_current(&conn, "old"), 1);
     assert_eq!(open_reservations(&conn, "old"), 1);
 }
+
+// ---- 沒有後繼的重選也核對準備序號 ----
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Policy,
+    Authorization,
+}
+
+const CHANGES: [Change; 2] = [Change::Policy, Change::Authorization];
+
+/// 變更前先保存要切換的策略版本；競爭中只啟用。
+fn stage_change(conn: &Connection, change: Change) {
+    if matches!(change, Change::Policy) {
+        write::record_scheduling_policy_version(conn, &policy("second"), 300).unwrap();
+    }
+}
+
+fn apply_change(conn: &Connection, facts: &ClaimFacts, change: Change, active: Seq) {
+    match change {
+        Change::Policy => {
+            let outcome = write::activate_scheduling_policy(
+                conn,
+                "second",
+                ProfileNameKind::Fast,
+                Some(active),
+                &NonEmptyString::new("測試").unwrap(),
+                301,
+            )
+            .unwrap();
+            assert!(matches!(outcome, SchedulingEventOutcome::Inserted(_)));
+        }
+        Change::Authorization => {
+            let mut next = facts.authorization.clone();
+            next.version += 1;
+            write::insert_authorization_version(conn, &facts.claim.id, next.version, &next)
+                .unwrap();
+        }
+    }
+}
+
+/// 變更後重新準備用的序號。
+fn prep_now(conn: &Connection, facts: &ClaimFacts) -> DispatchPreparationRecord {
+    DispatchPreparationRecord {
+        policy_activated_seq: thala_store::facts::load_active_scheduling_policy(conn)
+            .unwrap()
+            .map(|active| active.activated_seq),
+        authorization_latest_seq: thala_store::facts::load_claim_facts(conn, &facts.claim.id)
+            .unwrap()
+            .authorization_latest_seq,
+    }
+}
+
+fn other_tables(conn: &Connection) -> Vec<i64> {
+    [
+        "SELECT count(*) FROM notifications",
+        "SELECT ifnull(max(recorded_seq),0) FROM scheduling_events",
+        "SELECT ifnull(max(seq),0) FROM budget_ledger",
+    ]
+    .map(|sql| count(conn, sql))
+    .to_vec()
+}
+
+fn waiting_events(
+    conn: &Connection,
+    facts: &ClaimFacts,
+) -> Vec<thala_domain::scheduling::SchedulingEventRecord> {
+    thala_store::facts::load_scheduling_events(conn, None, Some(&facts.claim.id))
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.intent.kind == SchedulingEventKind::SelectionWaiting)
+        .collect()
+}
+
+fn assert_consistent(conn: &Connection, context: &str) {
+    assert!(
+        thala_store::facts::witness_check(conn).unwrap().is_empty(),
+        "{context}"
+    );
+    assert!(
+        thala_store::facts::mutation_audit_findings(conn)
+            .unwrap()
+            .is_empty(),
+        "{context}"
+    );
+}
+
+#[test]
+fn stale_preparation_without_successor_writes_nothing_then_reprepared_applies() {
+    for change in CHANGES {
+        // 沒有後繼
+        let (conn, facts, budget, old, active) = reserved_then_policy_switched(5, 90);
+        stage_change(&conn, change);
+        let stale = prep(active);
+        apply_change(&conn, &facts, change, active);
+        let before = dump(&conn);
+        let others = other_tables(&conn);
+        let facts_seq_before = thala_store::facts::load_claim_facts(&conn, &facts.claim.id)
+            .unwrap()
+            .authorization_latest_seq;
+        assert_eq!(
+            reselect(&conn, &old.job.r#ref, None, None, &stale),
+            ReselectOutcome::Stale,
+            "{change:?}"
+        );
+        assert_eq!(dump(&conn), before, "{change:?}");
+        assert_eq!(other_tables(&conn), others, "{change:?}");
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&conn, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_seq,
+            facts_seq_before
+        );
+        assert_eq!(is_current(&conn, "old"), 1);
+        assert_eq!(open_reservations(&conn, "old"), 1);
+        assert_consistent(&conn, "stale");
+        // 重新準備後沒有後繼：Waiting(None)，事件記變更後的值
+        let fresh = prep_now(&conn, &facts);
+        assert_eq!(
+            reselect(&conn, &old.job.r#ref, None, None, &fresh),
+            ReselectOutcome::Waiting(None)
+        );
+        let waiting = waiting_events(&conn, &facts);
+        assert_eq!(waiting.len(), 1, "{change:?}");
+        let latest = thala_store::facts::load_claim_facts(&conn, &facts.claim.id).unwrap();
+        let digest = thala_store::facts::load_active_scheduling_policy(&conn)
+            .unwrap()
+            .unwrap()
+            .version
+            .policy_digest;
+        assert_eq!(waiting[0].intent.policy_digest, Some(digest));
+        assert_eq!(
+            waiting[0].intent.authorization_version,
+            Some(latest.authorization_latest_version)
+        );
+        assert_eq!(open_reservations(&conn, "old"), 0);
+        let _ = budget;
+    }
+}
+
+#[test]
+fn stale_preparation_with_successor_is_reprepared_into_reselected() {
+    for change in CHANGES {
+        let (conn, facts, budget, old, active) = reserved_then_policy_switched(5, 90);
+        stage_change(&conn, change);
+        apply_change(&conn, &facts, change, active);
+        let new = dispatch_record(&facts, &budget, "new", 2);
+        let before = dump(&conn);
+        assert_eq!(
+            reselect(&conn, &old.job.r#ref, Some(&new), None, &prep(active)),
+            ReselectOutcome::Stale
+        );
+        assert_eq!(dump(&conn), before, "{change:?}");
+        let fresh = prep_now(&conn, &facts);
+        assert_eq!(
+            reselect(&conn, &old.job.r#ref, Some(&new), None, &fresh),
+            ReselectOutcome::Reselected(new.job.r#ref.clone())
+        );
+        assert_eq!(events(&conn, "reselected"), 1, "{change:?}");
+        assert_eq!(events(&conn, "selection_waiting"), 0, "{change:?}");
+    }
+}
+
+#[test]
+fn without_successor_after_policy_deactivated_is_stale_and_launch_still_allowed() {
+    let (conn, _facts, _budget, old, active) = reserved_then_policy_switched(5, 90);
+    let outcome = write::deactivate_scheduling_policy(
+        &conn,
+        active,
+        &NonEmptyString::new("測試").unwrap(),
+        400,
+    )
+    .unwrap();
+    assert!(matches!(outcome, SchedulingEventOutcome::Inserted(_)));
+    let before = dump(&conn);
+    assert_eq!(
+        reselect(&conn, &old.job.r#ref, None, None, &prep(active)),
+        ReselectOutcome::Stale
+    );
+    assert_eq!(dump(&conn), before);
+    assert!(write::begin_launch(&conn, &old.job.r#ref, JobIsolation::UidSeparated).unwrap());
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Schedule {
+    ChangeFirst,
+    ReselectFirst,
+    Together,
+}
+
+#[test]
+fn change_and_reselect_without_successor_race_is_serialized() {
+    for change in CHANGES {
+        for (round, schedule) in [
+            Schedule::ChangeFirst,
+            Schedule::ReselectFirst,
+            Schedule::Together,
+            Schedule::Together,
+            Schedule::Together,
+            Schedule::Together,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            let conn = open_path(&path).unwrap();
+            let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m3().build();
+            facts.authorization.max_concurrent_jobs_global = 5;
+            facts.authorization.max_concurrent_jobs_per_subscription = 5;
+            write_claim_facts_fixture(&conn, &facts).unwrap();
+            let budget = Budget::new(
+                thala_domain::ids::BudgetId::from("wp4-budget"),
+                thala_domain::budget::BudgetScope::Claim,
+                thala_domain::budget::BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap();
+            write::insert_budget(&conn, &budget).unwrap();
+            observe(&conn, 90);
+            let old = dispatch_record(&facts, &budget, "old", 1);
+            assert_eq!(
+                dispatch(&conn, &old, None, &NONE).outcome,
+                DispatchOutcome::Dispatched
+            );
+            let active = activate(&conn, "switched", None, 100);
+            stage_change(&conn, change);
+            let before_digest = thala_store::facts::load_active_scheduling_policy(&conn)
+                .unwrap()
+                .unwrap()
+                .version
+                .policy_digest;
+            let stale = prep(active);
+            let context = format!("{change:?} {schedule:?} round {round}");
+
+            let changer = {
+                let (path, facts) = (path.clone(), facts.clone());
+                move |barrier: Option<Arc<Barrier>>| {
+                    let conn = open_path(&path).unwrap();
+                    if let Some(barrier) = barrier {
+                        barrier.wait();
+                    }
+                    apply_change(&conn, &facts, change, active);
+                }
+            };
+            let reselector = {
+                let (path, job) = (path.clone(), old.job.r#ref.clone());
+                move |barrier: Option<Arc<Barrier>>| {
+                    let conn = open_path(&path).unwrap();
+                    if let Some(barrier) = barrier {
+                        barrier.wait();
+                    }
+                    reselect(&conn, &job, None, None, &stale)
+                }
+            };
+            let outcome = match schedule {
+                Schedule::ChangeFirst => {
+                    changer(None);
+                    reselector(None)
+                }
+                Schedule::ReselectFirst => {
+                    let outcome = reselector(None);
+                    changer(None);
+                    outcome
+                }
+                Schedule::Together => {
+                    let barrier = Arc::new(Barrier::new(2));
+                    let change_thread = {
+                        let barrier = barrier.clone();
+                        std::thread::spawn(move || changer(Some(barrier)))
+                    };
+                    let reselect_thread = {
+                        let barrier = barrier.clone();
+                        std::thread::spawn(move || reselector(Some(barrier)))
+                    };
+                    change_thread.join().unwrap();
+                    reselect_thread.join().unwrap()
+                }
+            };
+            let waiting = waiting_events(&conn, &facts);
+            match outcome {
+                ReselectOutcome::Waiting(None) => {
+                    assert!(!matches!(schedule, Schedule::ChangeFirst), "{context}");
+                    assert_eq!(open_reservations(&conn, "old"), 0, "{context}");
+                    assert_eq!(waiting.len(), 1, "{context}");
+                    // 事件記的是變更前的策略與授權版本
+                    assert_eq!(
+                        waiting[0].intent.policy_digest,
+                        Some(before_digest),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        waiting[0].intent.authorization_version,
+                        Some(facts.authorization.version),
+                        "{context}"
+                    );
+                }
+                ReselectOutcome::Stale => {
+                    assert!(!matches!(schedule, Schedule::ReselectFirst), "{context}");
+                    assert_eq!(is_current(&conn, "old"), 1, "{context}");
+                    assert_eq!(open_reservations(&conn, "old"), 1, "{context}");
+                    assert!(waiting.is_empty(), "{context}");
+                    let fresh = prep_now(&conn, &facts);
+                    assert_eq!(
+                        reselect(&conn, &old.job.r#ref, None, None, &fresh),
+                        ReselectOutcome::Waiting(None),
+                        "{context}"
+                    );
+                    let waiting = waiting_events(&conn, &facts);
+                    assert_eq!(waiting.len(), 1, "{context}");
+                    let latest =
+                        thala_store::facts::load_claim_facts(&conn, &facts.claim.id).unwrap();
+                    assert_eq!(
+                        waiting[0].intent.authorization_version,
+                        Some(latest.authorization_latest_version),
+                        "{context}"
+                    );
+                    if matches!(change, Change::Policy) {
+                        assert_ne!(waiting[0].intent.policy_digest, Some(before_digest));
+                    }
+                }
+                other => panic!("{context}: 未預期的結果 {other:?}"),
+            }
+            assert_consistent(&conn, &context);
+        }
+    }
+}

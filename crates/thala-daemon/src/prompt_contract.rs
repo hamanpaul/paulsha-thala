@@ -118,8 +118,8 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
             _ => None,
         })
         .expect("launch recheck requires skill-list snapshot");
-    let needs_ship = facts
-        .authorization
+    let authorization = thala_domain::child_claim::effective_authorization(facts);
+    let needs_ship = authorization
         .allowed_git_operations
         .contains(&GitOperationKind::Merge)
         || stages
@@ -136,7 +136,7 @@ pub(super) fn planner_skeleton(facts: &ClaimFacts) -> Plan {
         (GitOperationKind::Merge, true),
     ]
     .into_iter()
-    .filter(|(op, needed)| *needed && facts.authorization.allowed_git_operations.contains(op))
+    .filter(|(op, needed)| *needed && authorization.allowed_git_operations.contains(op))
     .map(|(op, _)| op)
     .collect();
     let prior = thala_domain::next_step::plan_review::latest_output(facts)
@@ -565,8 +565,8 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
                 "spec": facts.latest_spec.as_ref().unwrap_or(&facts.spec),
                 "workflow": facts.workflow,
                 "gates": facts.gates,
-                "allowed_git_operations": facts.authorization.allowed_git_operations,
-                "require_plan_review_on_risk": facts.authorization.require_plan_review_on_risk,
+                "allowed_git_operations": thala_domain::child_claim::effective_authorization(facts).allowed_git_operations,
+                "require_plan_review_on_risk": thala_domain::child_claim::effective_authorization(facts).require_plan_review_on_risk,
             })).expect("facts serialize"));
             prompt.push_str("\n預填 Plan JSON；完成規劃後將整個 object 寫入 payload 檔：\n<!-- plan-json -->\n");
             prompt.push_str(&serde_json::to_string_pretty(&planner_skeleton(facts)).expect("Plan serializes"));
@@ -677,6 +677,67 @@ mod tests {
                 .contains(&GitOperationKind::CreateCandidateRef),
             "prompt must never grant an unauthorized operation"
         );
+    }
+
+    #[test]
+    fn planner_prompt_uses_latest_authorization() {
+        use std::collections::BTreeSet;
+        use thala_domain::git_operation::GitOperationKind::{
+            CreateCandidateRef, FormShipCandidate, Merge,
+        };
+        let cases: [(&[_], &[_], bool, bool); 2] = [
+            (
+                &[Merge, FormShipCandidate, CreateCandidateRef],
+                &[CreateCandidateRef],
+                true,
+                false,
+            ),
+            (
+                &[CreateCandidateRef],
+                &[Merge, FormShipCandidate, CreateCandidateRef],
+                false,
+                true,
+            ),
+        ];
+        for (v1_ops, v2_ops, v1_review, v2_review) in cases {
+            let mut facts = ClaimFactsBuilder::development_m3().build();
+            for gate in &mut facts.gates {
+                gate.ship_required = false;
+            }
+            facts.authorization.allowed_git_operations = v1_ops.iter().copied().collect();
+            facts.authorization.require_plan_review_on_risk = v1_review;
+            let mut v2 = facts.authorization.clone();
+            v2.version += 1;
+            v2.allowed_git_operations = v2_ops.iter().copied().collect();
+            v2.require_plan_review_on_risk = v2_review;
+            facts.authorization_latest_version = v2.version;
+            facts.latest_authorization = Some(v2.clone());
+
+            let skeleton = super::planner_skeleton(&facts);
+            let expected: BTreeSet<_> = v2_ops.iter().copied().collect();
+            let actual: BTreeSet<_> = skeleton
+                .required_closing_operations
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(actual, expected);
+
+            let mut stage = facts.plan.as_ref().unwrap().stages[0].clone();
+            stage.persona = Persona::Planner;
+            let mut prompt = String::new();
+            super::append(&mut prompt, &facts, &stage);
+            let json = prompt
+                .split("只讀；不得改 spec／workflow／授權）：\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\n預填 Plan JSON").next())
+                .expect("prompt carries claim facts JSON");
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                value["allowed_git_operations"],
+                serde_json::to_value(&v2.allowed_git_operations).unwrap()
+            );
+            assert_eq!(value["require_plan_review_on_risk"], v2_review);
+        }
     }
 
     #[test]

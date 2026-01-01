@@ -319,6 +319,7 @@ fn replay_reselect(event: SchedulingEventIntent) -> Result<ReselectOutcome, Stor
 /// 舊 job 必須是 current Ready、沒有 launch pending，且 `ready_reselect_reason` 為 Some，否則回
 /// `Stale` 且不寫任何列。後繼為 None 代表本輪沒有可派的 ReadyJob。派工被拒或沒有後繼時，只提交
 /// 釋放與 SelectionWaiting 事件。同一舊 JobRef 重送時回傳已記錄的結果，不再派工。
+/// 不論有沒有後繼，準備時的策略與授權序號都必須仍是最新，否則回 `Stale` 且不寫任何列。
 #[allow(clippy::too_many_arguments)]
 pub fn reselect_ready_job(
     connection: &rusqlite::Connection,
@@ -367,9 +368,10 @@ pub fn reselect_ready_job(
                     "重選後繼不屬於舊 job 的 claim".into(),
                 ));
             }
-            if preparation_is_stale_tx(tx, preparation, facts.authorization_latest_seq)? {
-                return Ok(ReselectOutcome::Stale);
-            }
+        }
+        // 沒有後繼也是依準備時的策略與授權推導出的結論，同樣必須核對。
+        if preparation_is_stale_tx(tx, preparation, facts.authorization_latest_seq)? {
+            return Ok(ReselectOutcome::Stale);
         }
         supersede_ready_job_tx(tx, old, now)?;
 

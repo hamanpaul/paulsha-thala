@@ -1496,3 +1496,65 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         step.actions()
     );
 }
+
+/// v1 是送件版本，v2 是修訂版本；回傳載入後的 facts。
+fn load_with_revision(
+    v1: impl FnOnce(&mut thala_domain::authorization::Authorization),
+    v2: impl FnOnce(&mut thala_domain::authorization::Authorization),
+) -> thala_domain::facts::ClaimFacts {
+    let mut facts = ClaimFactsBuilder::t0();
+    v1(&mut facts.authorization);
+    let intent = WorktreeIntent {
+        id: WorktreeId("active-worktree".into()),
+        job: facts.jobs[0].r#ref.clone(),
+        claim: facts.claim.id.clone(),
+        path: "test-worktrees/active".into(),
+        branch: None,
+        temp_ref: None,
+    };
+    facts.worktrees.push(WorktreeRecord {
+        intent,
+        events: vec![
+            (Seq(1), WorktreeEvent::Intended),
+            (Seq(2), WorktreeEvent::Created),
+        ],
+    });
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut next = facts.authorization.clone();
+    next.version += 1;
+    v2(&mut next);
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        next.version,
+        &next,
+    )
+    .unwrap();
+    load_claim_facts(&connection, &facts.claim.id).unwrap()
+}
+
+#[test]
+fn resource_limits_use_latest_authorization() {
+    let loaded = load_with_revision(
+        |a| a.max_concurrent_jobs_global = 1,
+        |a| a.max_concurrent_jobs_global = 4,
+    );
+    assert_eq!(loaded.resources.workspace_capacity, 3);
+    let loaded = load_with_revision(
+        |a| a.max_concurrent_jobs_global = 4,
+        |a| a.max_concurrent_jobs_global = 1,
+    );
+    assert_eq!(loaded.resources.workspace_capacity, 0);
+
+    let loaded = load_with_revision(
+        |a| a.blocked_ask_after_secs = Some(60),
+        |a| a.blocked_ask_after_secs = None,
+    );
+    assert!(loaded.blocked_deadline_passed);
+    let loaded = load_with_revision(
+        |a| a.blocked_ask_after_secs = None,
+        |a| a.blocked_ask_after_secs = Some(60),
+    );
+    assert!(!loaded.blocked_deadline_passed);
+}

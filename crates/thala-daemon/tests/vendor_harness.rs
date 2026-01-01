@@ -39,6 +39,13 @@ impl BuildScriptFixture {
         for name in ["build.sh", "versions.env"] {
             std::fs::copy(repo_root().join("docker").join(name), docker_dir.join(name)).unwrap();
         }
+        let contract = repo.join("scripts/container/thala-ctl.d");
+        std::fs::create_dir_all(&contract).unwrap();
+        std::fs::copy(
+            repo_root().join("scripts/container/thala-ctl.d/image-contract.py"),
+            contract.join("image-contract.py"),
+        )
+        .unwrap();
         let git = |args: &[&str]| {
             let output = Command::new("git")
                 .env("HOME", temp.path())
@@ -63,6 +70,9 @@ impl BuildScriptFixture {
         std::fs::write(
             &docker,
             r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in type=local,dest=*) dest="${arg#type=local,dest=}"; printf '%s\n' '{"daemon_protocol":1,"monitor_wire":3,"schema_contract":{"range":{"readable_min":5,"readable_max":6,"writable_min":5,"writable_max":6,"migrates_to":null},"migration_target":6}}' > "$dest/build-info.json"; exit 0;; esac
+done
 printf '%s\n' "$@" > "$VENDOR_TEST_DOCKER_ARGS"
 for argument in "$@"; do
   case "$argument" in

@@ -1,0 +1,1 @@
+- 容器建置由即將封裝的 daemon build-info 產生契約 label。

@@ -65,6 +65,16 @@ RUN THALA_BUILD_SOURCE_TREE="$THALA_BUILD_SOURCE_TREE" cargo build --release --l
 # M5 fake-mode freeze generator (WP17); copied into ci-test only.
 RUN cargo build --release --locked -p thala-testkit --bin thala-m5-fake-freeze --bin thala-m5-t0-fixture
 
+FROM builder AS release-info-source
+RUN /workspace/target/release/thala-daemon --build-info > /build-info.json
+FROM scratch AS release-build-info
+COPY --from=release-info-source /build-info.json /build-info.json
+
+FROM test-builder AS test-info-source
+RUN /workspace/target/test-support/release/thala-daemon --build-info > /build-info.json
+FROM scratch AS test-build-info
+COPY --from=test-info-source /build-info.json /build-info.json
+
 FROM ubuntu:${UBUNTU_VERSION}@${UBUNTU_DIGEST} AS runtime-base
 ARG TARGETARCH
 ARG UBUNTU_SNAPSHOT
@@ -83,10 +93,7 @@ ARG GIT_MIN_VERSION
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
 LABEL thala.flavor="unset" \
-      thala.daemon-protocol="2" \
-      thala.schema-range="5..=5" \
-      thala.control-evidence="m5-control-2" \
-      thala.monitor-wire="2"
+      thala.control-evidence="m5-control-2"
 ENV PATH=/opt/harness/bin:/opt/node/bin:/opt/rust/cargo/bin:/opt/thala/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_HOME=/opt/rust/rustup \
     CARGO_HOME=/opt/rust/cargo

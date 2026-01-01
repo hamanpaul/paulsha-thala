@@ -739,7 +739,8 @@ fn process_claim(
             match closed {
                 Ok(()) => {
                     if matches!(closure, thala_domain::closure::Closure::Done(_)) {
-                        persist_parent_close_view_after_retry(connection, claim, now)?;
+                        persist_closed_view(connection, claim, now);
+                        persist_cascaded_child_closed_views(connection, &facts, now);
                     }
                 }
                 Err(error) if matches!(closure, thala_domain::closure::Closure::Done(_)) => {
@@ -1979,23 +1980,45 @@ fn persist_parent_done_cascade_failure_view(
     Ok(())
 }
 
-/// A successful retry closes the claim before ordinary `Continue` projection runs. Refresh only
-/// the prior cascade-failure view so it cannot remain visible for a now-closed claim.
-fn persist_parent_close_view_after_retry(
+/// Writes the terminal view of a claim that was just closed by `Done`. The closure is already
+/// committed, so a failed view write is only logged and never rolls back the closure or stops
+/// the rest of the tick.
+fn persist_closed_view(connection: &Connection, claim: &thala_domain::ids::ClaimId, now: u64) {
+    if let Err(error) = write_closed_view(connection, claim, now) {
+        eprintln!("claim {claim}：結案終局 view 寫入失敗：{error}");
+    }
+}
+
+/// Children closed by the parent's cascade never pass through their own `Close` branch, so they
+/// get the same terminal view here. A child whose view is already closed keeps its existing view.
+fn persist_cascaded_child_closed_views(connection: &Connection, facts: &ClaimFacts, now: u64) {
+    for spawn in &facts.child_spawns {
+        let child = &spawn.child;
+        let closed_view = match thala_store::facts::load_derived_view(connection, child) {
+            Ok(view) => view.is_some_and(|view| view.closed),
+            Err(error) => {
+                eprintln!("claim {child}：結案終局 view 讀取失敗：{error}");
+                continue;
+            }
+        };
+        if closed_view {
+            continue;
+        }
+        match thala_store::facts::load_claim_facts(connection, child) {
+            Ok(child_facts) if child_facts.claim.closure.is_some() => {
+                persist_closed_view(connection, child, now);
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("claim {child}：結案終局 view 讀取失敗：{error}"),
+        }
+    }
+}
+
+fn write_closed_view(
     connection: &Connection,
     claim: &thala_domain::ids::ClaimId,
     now: u64,
 ) -> io::Result<()> {
-    let prior = thala_store::facts::load_derived_view(connection, claim).map_err(store_error)?;
-    let Some(prior) = prior else { return Ok(()) };
-    if !prior
-        .rendered
-        .actions
-        .iter()
-        .any(|action| action.starts_with("目前受阻：父 claim 結案級聯失敗："))
-    {
-        return Ok(());
-    }
     let facts = thala_store::facts::load_claim_facts(connection, claim).map_err(store_error)?;
     let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
     view.rendered.actions.clear();
@@ -10605,6 +10628,114 @@ mod cleanup {
                 .iter()
                 .any(|action| action.contains("級聯失敗")));
             assert!(recovered.closed);
+        }
+
+        #[test]
+        fn m5_closed_views_are_terminal_for_parent_done_and_cascaded_child() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent+research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let parent_after =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let child_after = thala_store::facts::load_claim_facts(&connection, &child).unwrap();
+            assert!(matches!(parent_after.claim.closure, Some(Closure::Done(_))));
+            assert!(child_after.claim.closure.is_some());
+
+            let parent_view = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .expect("parent close must persist a terminal view");
+            assert!(parent_view.closed);
+            assert!(parent_view.rendered.actions.is_empty());
+            assert!(parent_view.questions.is_empty());
+            let child_view = thala_store::facts::load_derived_view(&connection, &child)
+                .unwrap()
+                .expect("cascaded child close must persist a terminal view");
+            assert!(child_view.closed);
+            assert!(child_view.rendered.actions.is_empty());
+            assert!(child_view.questions.is_empty());
+
+            let open = thala_store::facts::load_open_claims(&connection).unwrap();
+            assert!(!open.iter().any(|claim| claim.id == facts.claim.id));
+            assert!(!open.iter().any(|claim| claim.id == child));
+
+            tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let parent_again = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .unwrap();
+            let child_again = thala_store::facts::load_derived_view(&connection, &child)
+                .unwrap()
+                .unwrap();
+            assert_eq!(parent_again.facts_seq, parent_view.facts_seq);
+            assert_eq!(parent_again.derived_unix, parent_view.derived_unix);
+            assert_eq!(child_again.facts_seq, child_view.facts_seq);
+            assert_eq!(child_again.derived_unix, child_view.derived_unix);
+        }
+
+        #[test]
+        fn m5_closed_view_write_failure_keeps_closure_and_tick_progress() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let child = ClaimId::from("wp16-parent+research");
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            connection
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_parent_closed_view_insert
+                     BEFORE INSERT ON derived_views
+                     WHEN NEW.claim_id = 'wp16-parent'
+                     BEGIN SELECT RAISE(ABORT, 'injected closed view failure'); END;
+                     CREATE TEMP TRIGGER fail_parent_closed_view_update
+                     BEFORE UPDATE ON derived_views
+                     WHEN NEW.claim_id = 'wp16-parent'
+                     BEGIN SELECT RAISE(ABORT, 'injected closed view failure'); END;",
+                )
+                .unwrap();
+
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .expect("a failed terminal view write must not fail the tick");
+            let parent_after =
+                thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+            let child_after = thala_store::facts::load_claim_facts(&connection, &child).unwrap();
+            assert!(matches!(parent_after.claim.closure, Some(Closure::Done(_))));
+            assert!(child_after.claim.closure.is_some());
+            assert!(
+                thala_store::facts::load_derived_view(&connection, &child)
+                    .unwrap()
+                    .is_some_and(|view| view.closed),
+                "the same tick must still write the terminal view of the other claim"
+            );
         }
 
         #[test]

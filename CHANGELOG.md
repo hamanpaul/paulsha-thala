@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Core 以 `Done` 結案的 claim，以及父 claim 結案級聯結案的子 claim，現在會寫入終局 derived view（`closed=true`、`rendered.actions` 與 `questions` 清空）；`status` 對 `closed=true` 的投影不再回報 `view_stale=true`，consumer 可分辨「尚未更新」與「已結案」。終局 view 寫入失敗只記錄，不回滾結案、不中止同一 tick 的其他 claim（closed-view-terminal）。
+
 - `thala-daemon` CLI 的 `--file` / `--answer` 共用讀取路徑先檢查解析後目標是否為一般檔、是否超過 4 MiB 上限，拒絕 FIFO、字元裝置與 symlink 指向的非一般檔，並保持原有 `輸入檔案過大或不是一般檔`、`輸入檔案無法讀取`、`輸入 JSON 格式錯誤` 識別；有效 JSON 一般檔與 symlink 仍可成功提交（cli-json-input-limit）。
 
 - image-builtin 升級的 promotion 不再把 `from` 記成與 `to` 相同：`from` 依序取 symlink 指向且不等於 `to` 的 release，否則取 DB 推導的 current（同樣不等於 `to`），兩者都不成立時為 `None`；`Promote` 請求的 `from` 行為不變（image-builtin-promotion-from）。

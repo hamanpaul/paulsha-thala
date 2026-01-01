@@ -323,7 +323,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
     #[cfg(windows)]
     thala_daemon::platform::windows::install_daemon_shutdown_handler(&ready_cleanup_path)?;
-    let (trust_mode, isolation_ready) = trust_mode(&config);
+    let (trust_mode, isolation_ready) = trust_mode(&config)?;
     if trust_mode == TrustMode::Observe {
         eprintln!("{} warn 多 UID 未啟用，未派工", unix_now());
     }
@@ -1408,20 +1408,44 @@ fn process_identity_alive(identity: &ProcessIdentity) -> bool {
     process_start_time(identity.pid).is_ok_and(|start| start == identity.process_start_time)
 }
 
-fn trust_mode(config: &DaemonConfig) -> (TrustMode, bool) {
+fn uid_isolation_ready(config: &DaemonConfig) -> bool {
     #[cfg(target_os = "linux")]
-    if thala_daemon::platform::unix::is_root()
-        && config.core_uid.is_some()
-        && !config.persona_uids.is_empty()
-        && root_git_layout_valid(config)
     {
-        return (TrustMode::UidSeparated, true);
+        thala_daemon::platform::unix::is_root()
+            && config.core_uid.is_some()
+            && !config.persona_uids.is_empty()
+            && root_git_layout_valid(config)
     }
-    if config.same_uid_execution_enabled {
-        (TrustMode::SameUidOptIn, true)
-    } else {
-        (TrustMode::Observe, false)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        false
     }
+}
+
+/// 信任模式。Container 部署的 UID 隔離不成立時不得退為同 UID（設計 §3.1、D-8），
+/// 即使 `same_uid_execution_enabled=true` 也拒絕啟動。
+fn trust_mode(config: &DaemonConfig) -> io::Result<(TrustMode, bool)> {
+    resolve_trust_mode(config, uid_isolation_ready(config))
+}
+
+fn resolve_trust_mode(
+    config: &DaemonConfig,
+    isolation_ready: bool,
+) -> io::Result<(TrustMode, bool)> {
+    if isolation_ready {
+        return Ok((TrustMode::UidSeparated, true));
+    }
+    if !config.same_uid_execution_enabled {
+        return Ok((TrustMode::Observe, false));
+    }
+    if config.deployment == thala_daemon::config::DeploymentKind::Container {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "容器部署的 UID 隔離條件不足（需 root、core_uid、persona_uids 與合格的 git 布局），拒絕啟動且不退為同 UID",
+        ));
+    }
+    Ok((TrustMode::SameUidOptIn, true))
 }
 
 #[cfg(target_os = "linux")]
@@ -4336,6 +4360,53 @@ esac
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn m6_a3_3_container_never_falls_back_to_same_uid() {
+        use thala_daemon::config::DeploymentKind::{Container, Local};
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let config_for = |deployment: &str, same_uid: bool| -> thala_daemon::config::DaemonConfig {
+            serde_json::from_value(
+                serde_json::json!({"paths": paths, "repo_dir": directory.path(),
+                "harness_tables": [], "persona_uids": {}, "core_uid": null,
+                "same_uid_execution_enabled": same_uid,
+                "discovery_concurrency": 1, "launch_quota_max_age_secs": 1,
+                "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+                "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+                "worktree_capacity": 1, "job_git_identity": ["Test", "test@example.invalid"],
+                "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+                "deployment": deployment}),
+            )
+            .unwrap()
+        };
+        // Container 且隔離不成立：same_uid=true 也拒絕，不退為同 UID。
+        let container = config_for("container", true);
+        assert_eq!(container.deployment, Container);
+        let error = super::resolve_trust_mode(&container, false).unwrap_err();
+        assert!(error.to_string().contains("不退為同 UID"), "{error}");
+        // Container 且隔離成立：行為不變。
+        assert_eq!(
+            super::resolve_trust_mode(&container, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        // Container 未啟用同 UID：維持 Observe。
+        assert_eq!(
+            super::resolve_trust_mode(&config_for("container", false), false).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
+        // Local：行為不變。
+        let local = config_for("local", true);
+        assert_eq!(local.deployment, Local);
+        assert_eq!(
+            super::resolve_trust_mode(&local, false).unwrap(),
+            (super::TrustMode::SameUidOptIn, true)
+        );
+        assert_eq!(
+            super::resolve_trust_mode(&config_for("local", false), false).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
     }
 
     #[test]

@@ -368,6 +368,42 @@ thala_ctl_control_evidence_compatible() {
   [[ "$1" == m5-control-2 ]] || { printf 'REFUSED image 不支援 m5-control-2 證據契約\n' >&2; return 3; }
 }
 
+# 唯讀核對 image label 與 daemon 自報的契約；舊版例外只適用指定的 previous_image。
+thala_ctl_verify_image_contract() {
+  local image="$1" previous="${2:-}" labels info details legacy
+  if ! labels="$(docker image inspect --format '{{json .Config.Labels}}' "$image" 2>/dev/null)"; then
+    printf 'FAILED 無法讀取 image label\n' >&2; return 4
+  fi
+  if ! info="$(docker run --rm --network none --read-only --entrypoint /opt/thala/bin/thala-daemon "$image" --build-info 2>/dev/null)"; then
+    printf 'FAILED 無法讀取 image binary 契約\n' >&2; return 4
+  fi
+  if [[ -n "$previous" && "$image" == "$previous" ]] && legacy="$(python3 -I -c '
+import json, sys
+try:
+    info = json.loads(sys.argv[1])
+    if not isinstance(info, dict) or "daemon_protocol" in info or "monitor_wire" in info:
+        sys.exit(1)
+    try:
+        labels = json.loads(sys.argv[2])
+    except ValueError:
+        labels = None
+    if not isinstance(labels, dict):
+        labels = {}
+    print(" ".join(f"{key}={json.dumps(labels.get(key), ensure_ascii=True)}" for key in
+                   ("thala.daemon-protocol", "thala.monitor-wire", "thala.schema-range")))
+except (ValueError, TypeError):
+    sys.exit(1)
+' "$info" "$labels")"; then
+    printf 'WARN image %s 是 a3label-a2 之前建的舊版 image；binary 未自報協定版本，未核對協定 label：%s\n' "$image" "$legacy" >&2
+    return 0
+  fi
+  if details="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/image-contract.py" verify "$labels" "$info" 2>&1)"; then
+    return 0
+  fi
+  printf 'REFUSED image 契約不符，未停止容器\n%s\n' "$details" >&2
+  return 3
+}
+
 # R101-F15d：upgrade-image／rollback-image 的 host 端操作紀錄（替換容器前寫入，整個操作成功才移除）。
 thala_ctl_image_op_file() { printf '%s\n' "$THALA_HOST_ROOT/audit/image-op-pending.json"; }
 thala_ctl_image_op() {

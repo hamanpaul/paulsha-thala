@@ -6,8 +6,8 @@ THALA_CTL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=thala-ctl.d/common.sh
 . "$THALA_CTL_DIR/thala-ctl.d/common.sh"
 for thala_ctl_file in "$THALA_CTL_DIR"/thala-ctl.d/*.sh; do
-  if [[ "${thala_ctl_file##*/}" == "direct.sh" ]]; then
-    thala_ctl_base="direct.sh"
+  if [[ "${thala_ctl_file##*/}" == "direct.sh" || "${thala_ctl_file##*/}" == "upgrade-runtime.sh" ]]; then
+    thala_ctl_base="${thala_ctl_file##*/}"
   else
     thala_ctl_base="$(basename "$thala_ctl_file")"
   fi
@@ -171,7 +171,11 @@ case "${1:-}" in
         fi ;;
       *) thala_ctl_image_result "$thala_ctl_status" 'image 命令結束' "$thala_ctl_output" "$thala_ctl_stderr" ;;
     esac
-    thala_ctl_append_stderr
+    if [[ "${1:-}" == upgrade-runtime ]]; then
+      [[ -z "$thala_ctl_stderr" ]] || printf '%s\n' "$thala_ctl_stderr" >&2
+    else
+      thala_ctl_append_stderr
+    fi
     exit "$thala_ctl_status"
     ;;
 esac

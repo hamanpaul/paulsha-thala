@@ -93,7 +93,11 @@ pub(super) fn resolve(
         ])
         .current_dir(worktree);
     configure_command(&mut metadata, launch, config, required_env)?;
-    container_cargo_environment(&mut metadata, config.deployment, false);
+    container_cargo_environment(
+        &mut metadata,
+        crate::wrapper::uses_attempt_object_context(launch, config.deployment),
+        false,
+    );
     let (exit, timeout, bytes, _) = run_capture(
         metadata,
         launch,
@@ -315,7 +319,11 @@ mod tests {
                         core.join(".git/objects"),
                     );
                 }
-                container_cargo_environment(&mut command, deployment, test);
+                container_cargo_environment(
+                    &mut command,
+                    deployment == crate::config::DeploymentKind::Container,
+                    test,
+                );
                 command.output().unwrap()
             };
             assert!(git(&core, &["init", "-q"], false, false).status.success());
@@ -383,13 +391,7 @@ mod tests {
 
     #[test]
     fn m5_realrh_r39_container_build_and_test_environment_only() {
-        use crate::config::DeploymentKind;
-        for (deployment, test) in [
-            (DeploymentKind::Container, false),
-            (DeploymentKind::Container, true),
-            (DeploymentKind::Local, true),
-            (DeploymentKind::Local, false),
-        ] {
+        for (uid_isolated, test) in [(true, false), (true, true), (false, true), (false, false)] {
             let mut command = Command::new("cargo");
             command
                 .env("GIT_OBJECT_DIRECTORY", "attempt")
@@ -397,9 +399,9 @@ mod tests {
                 .env("CARGO_INCREMENTAL", "1")
                 .env("CARGO_PROFILE_DEV_DEBUG", "2")
                 .env("CARGO_PROFILE_TEST_DEBUG", "2");
-            container_cargo_environment(&mut command, deployment, test);
+            container_cargo_environment(&mut command, uid_isolated, test);
             let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
-            let container = deployment == DeploymentKind::Container;
+
             for key in [
                 "CARGO_INCREMENTAL",
                 "CARGO_PROFILE_DEV_DEBUG",
@@ -407,7 +409,7 @@ mod tests {
             ] {
                 assert_eq!(
                     env[std::ffi::OsStr::new(key)],
-                    Some(std::ffi::OsStr::new(if container {
+                    Some(std::ffi::OsStr::new(if uid_isolated {
                         "0"
                     } else if key == "CARGO_INCREMENTAL" {
                         "1"

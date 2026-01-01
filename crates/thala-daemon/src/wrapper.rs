@@ -916,13 +916,16 @@ fn configure_child(
 ) -> io::Result<()> {
     let cwd = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
     command.current_dir(cwd);
-    // P12（R96）：Container 部署的 agent job 與沒有 runner 的 shell gate 套用 CargoTest gate
-    // 同一組 cargo 環境（R39(1)），降低 job 執行中 target 的峰值；非 Container 為空、行為不變。
+    // agent job 與沒有 runner 的 shell gate 共用 CargoTest gate 的併行上限；
+    // UID 隔離時另關閉 incremental 與 debug，降低 target 峰值。
     configure_job_environment(
         command,
         launch,
         config,
-        &crate::gate_runner::container_cargo_pairs(config.deployment),
+        &crate::gate_runner::container_cargo_pairs(uses_attempt_object_context(
+            launch,
+            config.deployment,
+        )),
     )?;
     let _ = runtime_dir;
     Ok(())
@@ -2865,7 +2868,7 @@ mod m5_exit_p12_tests {
     use thala_domain::job::{JobIsolation, JobRef, LaunchKind, LaunchRecord, Shell};
     use thala_domain::persona::Persona;
 
-    use crate::config::{DaemonConfig, DeploymentKind};
+    use crate::config::DaemonConfig;
     use crate::gate_runner::container_cargo_pairs;
 
     const CARGO_KEYS: [&str; 3] = [
@@ -2978,7 +2981,10 @@ mod m5_exit_p12_tests {
             crate::launch::container_job_environment(&config, &job, &home, 24000),
             Some((24000, 24000)),
         );
-        let pairs = container_cargo_pairs(DeploymentKind::Container);
+        let pairs = container_cargo_pairs(super::uses_attempt_object_context(
+            &launch,
+            config.deployment,
+        ));
         let mut expected_pairs = CARGO_KEYS.map(|key| (key, "0")).to_vec();
         expected_pairs.extend(PARALLEL_KEYS.map(|key| (key, "8")));
         assert_eq!(
@@ -3050,41 +3056,59 @@ mod m5_exit_p12_tests {
     }
 
     #[test]
-    fn m5_exit_p12_local_agent_environment_unchanged() {
+    fn m5_exit_p12_local_agent_environment_by_isolation() {
         let root = tempfile::tempdir().unwrap();
         let config = p12_config(root.path(), "local");
-        assert_eq!(config.deployment, DeploymentKind::Local);
-        let pairs = container_cargo_pairs(DeploymentKind::Local);
-        // Local 只加兩個併行鍵（A3-13(a)），不加 incremental 與 debug 設定。
-        assert_eq!(
-            pairs
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect::<Vec<_>>(),
-            PARALLEL_KEYS.map(|key| (key, "8")).to_vec()
-        );
-
-        let mut launch = p12_harness_launch(root.path(), BTreeMap::new(), None);
-        for key in PARALLEL_KEYS {
-            launch.env.insert(key.to_owned(), "16".to_owned());
+        for (uid, leased) in [
+            (None, false),
+            (Some((24000, 24000)), true),
+            (Some((24000, 24000)), false),
+        ] {
+            let mut launch = p12_harness_launch(root.path(), BTreeMap::new(), uid);
+            launch.env.insert("CARGO_INCREMENTAL".into(), "1".into());
+            for key in PARALLEL_KEYS {
+                launch.env.insert(key.into(), "16".into());
+            }
+            if leased {
+                launch
+                    .env
+                    .insert("GIT_OBJECT_DIRECTORY".into(), "objects".into());
+            }
+            let pairs = container_cargo_pairs(super::uses_attempt_object_context(
+                &launch,
+                config.deployment,
+            ));
+            let mut expected = if leased {
+                CARGO_KEYS.map(|key| (key, "0")).to_vec()
+            } else {
+                Vec::new()
+            };
+            expected.extend(PARALLEL_KEYS.map(|key| (key, "8")));
+            assert_eq!(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let env = super::job_environment_values(&launch, &config, &pairs).unwrap();
+            assert_eq!(
+                env.get("CARGO_INCREMENTAL").map(String::as_str),
+                Some(if leased { "0" } else { "1" })
+            );
+            for key in &CARGO_KEYS[1..] {
+                assert_eq!(
+                    env.get(*key).map(String::as_str),
+                    if leased { Some("0") } else { None }
+                );
+            }
+            for key in PARALLEL_KEYS {
+                assert_eq!(env.get(key).map(String::as_str), Some("8"));
+            }
+            assert_eq!(
+                env.get("CARGO_TARGET_DIR"),
+                Some(&root.path().join("work/target").display().to_string())
+            );
         }
-        let with_pairs = super::job_environment_values(&launch, &config, &pairs).unwrap();
-        for key in PARALLEL_KEYS {
-            assert_eq!(with_pairs.get(key).map(String::as_str), Some("8"), "{key}");
-        }
-        for key in CARGO_KEYS {
-            assert!(!with_pairs.contains_key(key), "{key}");
-        }
-        assert_eq!(
-            with_pairs.get("CARGO_TARGET_DIR").map(String::as_str),
-            Some(
-                root.path()
-                    .join("work")
-                    .join("target")
-                    .display()
-                    .to_string()
-                    .as_str()
-            )
-        );
     }
 }

@@ -38,7 +38,7 @@ A1 依本次主 agent 指示，將限制的強制程度交 owner 裁決。數字
 | 現有 UID 隔離判斷要求 root、Core UID、persona UID 與合格的 Git 布局。 | `D/bin/thala-daemon.rs:1411–1445` | 擴充啟動檢查，沿用既有隔離模式。 |
 | 條件不足時，現有程式依設定選擇同 UID 或觀察模式。 | `D/bin/thala-daemon.rs:1420–1424` | 安裝器提供完整同 UID 設定，保留 claim 授權檢查。 |
 | UID 租約與憑證授予目前受容器部署分支限制。 | `D/uid_lease.rs:48–50、139–160`；`D/cred_grant.rs:18–25、83–85、175–177` | 改由實際隔離模式決定。 |
-| wrapper 與 CargoTest gate 已有共用 Cargo 環境入口。 | `D/wrapper.rs:911–925`；`D/gate_runner.rs:517–533` | 擴為兩種部署共用，依 §5.4 裁決驗收。 |
+| wrapper 與 CargoTest gate 已有共用 Cargo 環境入口。 | `D/wrapper.rs:911–925`；`D/gate_runner.rs:517–533` | 擴為兩種部署共用；併行上限兩種部署都套用，incremental 與 debug 關閉只套用 UID 隔離，依 §5.4 裁決驗收。 |
 | 已有設定產生器與逐 job harness 設定物化。 | `docker/generate-default-config.py:223–243、350–401`；`D/harness_config.rs:116–140` | 擴充既有入口，不新增平行設定系統。 |
 | 操作入口以 Docker 為前提。 | `scripts/container/thala-ctl:20–24、38–95` | 保留單一入口，抽出部署相關操作。 |
 
@@ -435,7 +435,7 @@ harness、Node、Rust、vendor 與 daemon 一律隨整體 runtime 更新。
 |---|---|
 | wrapper 已將共用 Cargo 環境交給 job 子程序。 | `D/wrapper.rs:911–939`。 |
 | 環境組裝最後合併 runner 提供的額外值。 | `D/wrapper.rs:1033–1139`。 |
-| 共用 Cargo 環境目前只有 incremental 與 debug 設定，且只套用 Container。 | `D/gate_runner.rs:517–533`。 |
+| 共用 Cargo 環境目前只有 incremental 與 debug 設定，且只套用 Container。（設計定稿時的現況；A3-13(a) 後併行上限兩種部署共用，incremental 與 debug 關閉依 owner 2026-12-16 裁決只套用 UID 隔離。） | `D/gate_runner.rs:517–533`。 |
 | CargoTest 的併行參數目前只檢查正整數。 | `D/gate_runner.rs:401–404、465–477`。 |
 | Unix 入口建立 wrapper 的 session，沒有逐 job CPU 配額接線。 | `D/platform/unix.rs:1049–1082`。 |
 | Docker 啟動腳本提供整個容器的 PID 與記憶體限制，沒有逐 job CPU 配額。 | `CTL/common.sh:84–108`。 |
@@ -450,7 +450,7 @@ Docker 自身的容器 cgroup 與本設計的 systemd 服務 cgroup 可作部署
 
 做法如下：
 
-1. 將共用建置環境擴為兩種部署使用，保留原有 incremental 與 debug 設定。
+1. 將共用建置環境擴為兩種部署使用；原有 incremental 與 debug 關閉設定只套用 UID 隔離（Container，或持有租約的 Local），Local 同 UID 與 Windows Local 保留 incremental 與 debuginfo（owner 2026-12-16 裁決）。
 2. 在環境合併完成後固定 `CARGO_BUILD_JOBS=8` 與 `RUST_TEST_THREADS=8`。
 3. 可信 CargoTest gate 的編譯與測試併行參數：缺少時補入 8；顯式指定 1～8 時保留原值；超過 8 時在驗證時拒絕。沿用既有的參數解析。
 4. agent 自行執行命令時繼承這組環境。
@@ -709,7 +709,7 @@ DNS 與刷新測試先沿用可注入時間與探針結果，涵蓋首次失敗�
 | `wrapper.rs:1308–1316、1576–1580` 的 object context | UID 隔離才有 | 沿用逐 attempt identity。 |
 | `worktree.rs:1067–1073、1098–1105` 的 Git 權限 | UID 隔離才有 | 共用 objects 只有 Core 可寫。 |
 | `harvest.rs:223–227、481–489` | UID 隔離才有 | daemon 留摘要，缺證據不能成功收取。 |
-| `gate_runner.rs:523–548、993` | 兩者皆有／UID 隔離才有 | Cargo 設定共用，回收依實際模式。 |
+| `gate_runner.rs:523–548、993` | 兩者皆有／UID 隔離才有 | 併行上限共用；incremental 與 debug 關閉及回收依實際模式（UID 隔離才有）。 |
 | `schedule.rs:60、80、255、457` | 兩者皆有 | 來源變更、移除及刷新結果一致。 |
 | `discovery.rs:190–207`、`cli.rs:1792` | 兩者皆有／UID 隔離才有 | 認證共用，降權盤點依實際模式。 |
 | `harness_config.rs:62–68` 的 readiness | 兩者皆有 | 分辨實際缺少的驗收，保留 active freeze 的專屬限制。 |

@@ -561,6 +561,34 @@ pub struct ClosureView {
     pub root: ClaimId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceMetricView {
+    pub numerator: u64,
+    pub denominator: u64,
+    pub missing: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPerformanceView {
+    pub harness: String,
+    pub model: String,
+    pub planner_progress: PerformanceMetricView,
+    pub builder_progress: PerformanceMetricView,
+    pub reviewer_progress: PerformanceMetricView,
+    pub first_gate_pass: PerformanceMetricView,
+    pub review_findings: PerformanceMetricView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerformanceSummaryView {
+    pub as_of_seq: Seq,
+    pub unattributed_candidates: u64,
+    pub models: Vec<ModelPerformanceView>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimStatusView {

@@ -1369,3 +1369,54 @@ fn wp13_quality_must_bind_the_same_reviewer_evidence_or_nothing_is_written() {
         0
     );
 }
+
+#[test]
+fn harvest_updates_builder_performance() {
+    let (connection, facts, mut record) = launched_job();
+    let before = thala_store::facts::load_model_performance(&connection).unwrap();
+    assert_eq!(before.models[0].builder_progress.missing, 1);
+    record.candidate = Some(Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: TreeId::from("performance-tree"),
+            base: CommitId::from("performance-base"),
+            work_diff: WorkDiffId::from("performance-diff"),
+        },
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(record.job.clone()),
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(record.job.clone()),
+                None,
+                Seq(1),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .unwrap(),
+        ),
+    ));
+    assert_eq!(
+        harvest_job_result(&connection, &record, 20).unwrap(),
+        HarvestOutcome::Collected(ResultAcceptance::Applied)
+    );
+    let after = thala_store::facts::load_model_performance(&connection).unwrap();
+    let model = &after.models[0];
+    assert_eq!(
+        (
+            model.builder_progress.numerator,
+            model.builder_progress.denominator,
+            model.builder_progress.missing
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!(model.first_gate_pass.missing, 1);
+    assert_eq!(model.review_findings.missing, 1);
+}

@@ -9,6 +9,7 @@ use crate::config::DaemonConfig;
 
 mod daily;
 mod scheduling;
+mod scheduling_performance;
 
 /// M6 新增的頂層子命令。
 #[derive(Debug, clap::Subcommand)]

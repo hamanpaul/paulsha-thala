@@ -59,6 +59,8 @@ mod daily;
 pub use daily::*;
 pub(crate) mod m5;
 pub use m5::*;
+mod performance;
+pub use performance::*;
 mod scheduling;
 pub use scheduling::*;
 

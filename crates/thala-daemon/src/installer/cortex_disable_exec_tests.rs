@@ -1127,3 +1127,23 @@ fn system_content_check_rejects_symlink_components() {
     assert!(host.content_hits("~/link/check", &forbidden).is_err());
     assert!(host.content_hits("~/file-link", &forbidden).is_err());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_unit_load_state_accepts_empty_file_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("systemctl");
+    std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=not-found\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut host = SystemHostOpsPort::new(&script, temp.path(), vec![]);
+    assert_eq!(
+        host.unit("fixture.service", None)
+            .unwrap()
+            .facts
+            .unit_file_state,
+        "not-found"
+    );
+    std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=loaded\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
+    assert!(host.unit("fixture.service", None).is_err());
+}

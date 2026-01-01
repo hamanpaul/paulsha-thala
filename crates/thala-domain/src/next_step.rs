@@ -8016,6 +8016,170 @@ fn api_lane_pi(
         .cloned()
 }
 
+/// 策略啟用時，依授權順序計算訂閱候選；呼叫端決定何時採用結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulingCandidateRecord {
+    pub agent_model: AgentModel,
+    pub eligible: bool,
+    pub availability: AvailabilityDecision,
+    pub reasons: Vec<crate::scheduling::SelectionReasonRecord>,
+    pub diagnostic: Option<String>,
+}
+
+/// 回傳授權候選及策略中未授權模型的紀錄；沒有啟用策略時回傳 None。
+pub fn scheduling_candidates(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    persona: Persona,
+    reason: &ProduceReason,
+) -> Option<(
+    Vec<SchedulingCandidateRecord>,
+    Vec<crate::scheduling::SelectionReasonRecord>,
+)> {
+    use crate::resource::{QuotaGateOutcome, QuotaRefusalKind};
+    use crate::scheduling::{
+        policy_eligibility, SelectionReasonKind as Kind, SelectionReasonRecord,
+    };
+    let scheduling = facts.scheduling.as_ref()?;
+    let reconciled = reconcile_from_facts(facts);
+    let previous = match reason {
+        ProduceReason::Reassign => facts
+            .jobs
+            .iter()
+            .filter(|job| job.stage == stage.id)
+            .max_by_key(|job| job.r#ref.attempt)
+            .map(|job| &job.agent_model),
+        ProduceReason::SemanticRepair { failed_attempt } => facts
+            .jobs
+            .iter()
+            .find(|job| &job.r#ref == failed_attempt)
+            .map(|job| &job.agent_model),
+        _ => None,
+    };
+    let mut candidates = Vec::new();
+    for model in facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .filter(|model| model.harness != "pi")
+    {
+        let subscription = facts
+            .resources
+            .subscriptions
+            .iter()
+            .find(|s| s.agent_model == *model);
+        let mut reasons = Vec::new();
+        let mut add = |kind, detail| {
+            reasons.push(SelectionReasonRecord {
+                agent_model: Some(model.clone()),
+                subscription: subscription.map(|s| s.subscription.clone()),
+                kind,
+                detail,
+            })
+        };
+        if crate::agent::harness_owner_disabled(facts, &model.harness) {
+            add(Kind::OwnerDisabled, None);
+        }
+        if matches!(reason, ProduceReason::Reassign) && previous == Some(model) {
+            add(Kind::ReassignExcludesPrevious, None);
+        }
+        if matches!(reason, ProduceReason::SemanticRepair { .. })
+            && previous.is_some_and(|m| m != model)
+        {
+            add(Kind::SemanticRepairKeepsModel, None);
+        }
+        if let Err(kinds) = policy_eligibility(scheduling, persona, model) {
+            for kind in kinds {
+                add(kind, None);
+            }
+        }
+        if let Some(why) =
+            m5_tier_exclusion(facts, reconciled.current_source.as_ref(), stage, model)
+        {
+            let kind = match why {
+                TIER_NO_HEADROOM => Kind::ReviewerHeadroomMissing,
+                TIER_REVIEWER_NOT_HIGHER => Kind::ReviewerNotHigher,
+                TIER_UNKNOWN => Kind::TierUnknown,
+                _ => Kind::NotIndependent,
+            };
+            add(kind, None);
+        } else if !model_independent(facts, &reconciled, stage, model) {
+            add(Kind::NotIndependent, None);
+        }
+        if scheduling
+            .dispatch_disabled_harnesses
+            .contains(&model.harness)
+        {
+            add(Kind::DispatchDisabled, None);
+        }
+        let (availability, diagnostic) = if let Some(subscription) = subscription {
+            let mut demand = stage_quota_demand(facts, &stage.id, persona);
+            demand.max_used_pct = scheduling.guard_line(&subscription.subscription);
+            let (decision, gate) = crate::resource::decide_availability_with_quota_gate(
+                subscription,
+                &facts.resources.subscription_reservations,
+                &demand,
+            );
+            match (&decision, gate) {
+                (AvailabilityDecision::AvailableQuotaUnknown, _) => {
+                    add(Kind::QuotaUnknownGuardNotEvaluated, None)
+                }
+                (AvailabilityDecision::SkipToNext, QuotaGateOutcome::Refused(refusal)) => {
+                    let kind = match refusal.kind {
+                        QuotaRefusalKind::BelowReserveFloor => Kind::ReserveFloorRefused,
+                        QuotaRefusalKind::GuardLineReached => Kind::GuardLineReached,
+                    };
+                    add(kind, Some(refusal.to_string()));
+                }
+                (AvailabilityDecision::SkipToNext, _) => add(Kind::WeeklyQuotaLow, None),
+                (AvailabilityDecision::TemporarilyUnavailable, _) => {
+                    add(Kind::FiveHourExhausted, None)
+                }
+                (AvailabilityDecision::UnavailableDoctor, _) => {
+                    add(Kind::SubscriptionDoctorUnavailable, None)
+                }
+                (AvailabilityDecision::WaitingOnly { .. }, _) => add(Kind::RateLimited, None),
+                _ => {}
+            }
+            (decision, None)
+        } else {
+            (
+                AvailabilityDecision::Available,
+                Some("resource snapshot unavailable; treating agent as available".into()),
+            )
+        };
+        let eligible = reasons
+            .iter()
+            .all(|r| r.kind == Kind::QuotaUnknownGuardNotEvaluated);
+        candidates.push(SchedulingCandidateRecord {
+            agent_model: model.clone(),
+            eligible,
+            availability,
+            reasons,
+            diagnostic,
+        });
+    }
+    let unauthorized = scheduling
+        .policy
+        .models
+        .iter()
+        .filter(|entry| {
+            entry.personas.contains(&persona)
+                && !facts
+                    .authorization
+                    .allowed_agent_models
+                    .contains(&entry.agent_model)
+        })
+        .map(|entry| SelectionReasonRecord {
+            agent_model: Some(entry.agent_model.clone()),
+            subscription: None,
+            kind: Kind::NotAuthorized,
+            detail: None,
+        })
+        .collect();
+    Some((candidates, unauthorized))
+}
+
 fn model_independent(
     facts: &ClaimFacts,
     reconciled: &Reconciled,

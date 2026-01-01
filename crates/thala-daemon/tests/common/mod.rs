@@ -1431,6 +1431,8 @@ pub(super) fn daemon_config(
         credential_poll_secs: 30,
         discovery_uid: None,
         forge_uid: None,
+        judgment_uid: None,
+        judgment_proxy_uid: None,
         api_budget_limits: BTreeMap::new(),
         docker_api_reachable_ack: false,
         docker_probe_secs: 300,

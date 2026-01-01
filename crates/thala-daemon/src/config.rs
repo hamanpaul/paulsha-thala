@@ -158,6 +158,12 @@ pub struct DaemonConfig {
     pub discovery_uid: Option<(u32, u32)>,
     #[serde(default)]
     pub forge_uid: Option<(u32, u32)>,
+    /// 判斷服務（judgment）UID／GID；缺欄位的處理見 [`resolve_judgment_uids`]。
+    #[serde(default)]
+    pub judgment_uid: Option<(u32, u32)>,
+    /// 判斷代理（judgment-proxy）UID／GID；缺欄位的處理見 [`resolve_judgment_uids`]。
+    #[serde(default)]
+    pub judgment_proxy_uid: Option<(u32, u32)>,
     #[serde(default)]
     pub api_budget_limits: BTreeMap<String, Units>,
     #[serde(default)]
@@ -323,6 +329,113 @@ fn default_credential_poll_secs() -> u64 {
 fn default_docker_probe_secs() -> u64 {
     300
 }
+/// 容器 image 內的判斷服務帳號（`docker/uids.env`；單元測試核對產生器輸出）。
+pub const CONTAINER_JUDGMENT_UID: (u32, u32) = (23_013, 23_013);
+const CONTAINER_JUDGMENT_PROXY_UID: (u32, u32) = (23_014, 23_014);
+
+/// 判斷服務與代理實際使用的帳號。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgmentUidRecord {
+    pub judgment: (u32, u32),
+    pub proxy: (u32, u32),
+}
+
+/// 判斷服務 UID 的決定規則（設計 A3-1 ①）：設定值優先；缺欄位時 Container 採容器值，
+/// Local 以 root 執行（需要降權）明確失敗，Local 非 root 沿用本程序 UID／GID。
+pub fn resolve_judgment_uids(
+    deployment: DeploymentKind,
+    is_root: bool,
+    judgment_uid: Option<(u32, u32)>,
+    judgment_proxy_uid: Option<(u32, u32)>,
+    process_uid: (u32, u32),
+) -> Result<JudgmentUidRecord, String> {
+    let pick = |value: Option<(u32, u32)>, container: (u32, u32), name: &str| match value {
+        Some(value) => Ok(value),
+        None => match deployment {
+            DeploymentKind::Container => Ok(container),
+            DeploymentKind::Local if is_root => {
+                Err(format!("Local 部署以 root 執行時設定缺少 {name}"))
+            }
+            DeploymentKind::Local => Ok(process_uid),
+        },
+    };
+    Ok(JudgmentUidRecord {
+        judgment: pick(judgment_uid, CONTAINER_JUDGMENT_UID, "judgment_uid")?,
+        proxy: pick(
+            judgment_proxy_uid,
+            CONTAINER_JUDGMENT_PROXY_UID,
+            "judgment_proxy_uid",
+        )?,
+    })
+}
+
+impl DaemonConfig {
+    /// 以目前程序身分決定判斷服務 UID（見 [`resolve_judgment_uids`]）。
+    pub fn judgment_uids(&self) -> Result<JudgmentUidRecord, String> {
+        #[cfg(unix)]
+        let (root, process) = (
+            crate::platform::unix::is_root(),
+            crate::platform::unix::current_uid_gid(),
+        );
+        #[cfg(not(unix))]
+        let (root, process) = (false, (0, 0));
+        resolve_judgment_uids(
+            self.deployment,
+            root,
+            self.judgment_uid,
+            self.judgment_proxy_uid,
+            process,
+        )
+    }
+
+    /// 判斷服務 UID／GID（只取設定明列值，Container 缺欄位補容器值；不含本程序 UID）。
+    pub fn configured_judgment_uid(&self) -> Option<(u32, u32)> {
+        self.judgment_uid
+            .or((self.deployment == DeploymentKind::Container).then_some(CONTAINER_JUDGMENT_UID))
+    }
+
+    /// 外連判定用的判斷服務 UID；未設定時用不可能存在的 UID，避免誤對到 root。
+    pub fn egress_judgment_uid(&self) -> u32 {
+        self.configured_judgment_uid()
+            .map_or(u32::MAX, |(uid, _)| uid)
+    }
+
+    /// 判斷代理 UID／GID（規則同 [`Self::configured_judgment_uid`]）。
+    pub fn configured_judgment_proxy_uid(&self) -> Option<(u32, u32)> {
+        self.judgment_proxy_uid
+            .or((self.deployment == DeploymentKind::Container)
+                .then_some(CONTAINER_JUDGMENT_PROXY_UID))
+    }
+
+    /// 外連歸因用的服務 UID 集合：discovery、forge、release-probe、judgment、judgment-proxy 的設定值。
+    pub fn service_uid_set(&self) -> std::collections::BTreeSet<u32> {
+        [
+            self.discovery_uid,
+            self.forge_uid,
+            self.release_probe_uid,
+            self.configured_judgment_uid(),
+            self.configured_judgment_proxy_uid(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(uid, _)| uid)
+        .collect()
+    }
+}
+
+/// 容器預設的服務 UID 集合（無設定檔可讀的離線報告路徑使用）。
+pub fn container_default_service_uids() -> std::collections::BTreeSet<u32> {
+    [
+        23_010,
+        23_011,
+        23_012,
+        CONTAINER_JUDGMENT_UID.0,
+        CONTAINER_JUDGMENT_PROXY_UID.0,
+    ]
+    .into_iter()
+    .collect()
+}
+
 fn default_release_probe_uid() -> Option<(u32, u32)> {
     Some((23012, 23012))
 }
@@ -1354,5 +1467,71 @@ mod tests {
         let mut config = config_with_tiers(None);
         config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn m6_a3_resolve_judgment_uids_by_deployment_and_privilege() {
+        use super::{
+            resolve_judgment_uids,
+            DeploymentKind::{Container, Local},
+        };
+        let process = (1000, 1000);
+        let judgment = Some((31_001, 31_001));
+        let proxy = Some((31_002, 31_002));
+        // Container 缺欄位：容器值。
+        let uids = resolve_judgment_uids(Container, true, None, None, process).unwrap();
+        assert_eq!(
+            (uids.judgment, uids.proxy),
+            ((23_013, 23_013), (23_014, 23_014))
+        );
+        // Local＋root 缺欄位：明確失敗並指出欄位。
+        let error = resolve_judgment_uids(Local, true, None, proxy, process).unwrap_err();
+        assert!(error.contains("judgment_uid"), "{error}");
+        let error = resolve_judgment_uids(Local, true, judgment, None, process).unwrap_err();
+        assert!(error.contains("judgment_proxy_uid"), "{error}");
+        // Local＋非 root 缺欄位：沿用本程序 UID。
+        let uids = resolve_judgment_uids(Local, false, None, None, process).unwrap();
+        assert_eq!((uids.judgment, uids.proxy), (process, process));
+        // 有設定值：各使用端都拿到設定值。
+        for (deployment, root) in [(Container, true), (Local, true), (Local, false)] {
+            let uids = resolve_judgment_uids(deployment, root, judgment, proxy, process).unwrap();
+            assert_eq!((Some(uids.judgment), Some(uids.proxy)), (judgment, proxy));
+        }
+    }
+
+    #[test]
+    fn m6_a3_service_uid_set_uses_configured_values() {
+        let mut config = valid_config();
+        config.discovery_uid = Some((31_000, 31_000));
+        config.forge_uid = None;
+        config.release_probe_uid = Some((31_003, 31_003));
+        config.judgment_uid = Some((31_001, 31_001));
+        config.judgment_proxy_uid = Some((31_002, 31_002));
+        config.deployment = super::DeploymentKind::Local;
+        let expected: std::collections::BTreeSet<u32> =
+            [31_000, 31_001, 31_002, 31_003].into_iter().collect();
+        assert_eq!(config.service_uid_set(), expected);
+        // Local 缺欄位不補容器值；Container 缺欄位補容器值。
+        config.judgment_uid = None;
+        config.judgment_proxy_uid = None;
+        assert!(!config.service_uid_set().contains(&23_013));
+        config.deployment = super::DeploymentKind::Container;
+        assert!(config
+            .service_uid_set()
+            .is_superset(&[23_013, 23_014].into()));
+    }
+
+    #[test]
+    fn m6_a3_egress_judgment_uid_follows_config_for_report_paths() {
+        // finalize、evidence-draft 與 egress 摘要共用這個 UID，三者才會算出相同判定。
+        let mut config = valid_config();
+        config.deployment = super::DeploymentKind::Local;
+        config.judgment_uid = None;
+        assert_eq!(config.egress_judgment_uid(), u32::MAX);
+        config.judgment_uid = Some((31_001, 31_001));
+        assert_eq!(config.egress_judgment_uid(), 31_001);
+        config.judgment_uid = None;
+        config.deployment = super::DeploymentKind::Container;
+        assert_eq!(config.egress_judgment_uid(), 23_013);
     }
 }

@@ -25,8 +25,6 @@ use thala_domain::ids::Seq;
 const QUESTION_REVISION: &str = "m5-q-1";
 const MAX_OUTBOUND_BYTES: usize = 8 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
-const JUDGMENT_UID: u32 = 23_013;
-const JUDGMENT_GID: u32 = 23_013;
 const JUDGMENT_BODY_DIR: &str = "/run/thala/judgment";
 const JUDGMENT_KEY_RELATIVE_PATH: &str = "jev/key";
 const JUDGMENT_CURL_PATH: &str = "curl";
@@ -120,7 +118,8 @@ impl JevJudgmentPort {
         Self {
             record,
             proxy_port: config.judgment_proxy_port,
-            uid: Some((JUDGMENT_UID, JUDGMENT_GID)),
+            // 無法決定（Local＋root 缺欄位）時 runtime 啟動代理前就已明確失敗，不會走到這個 port。
+            uid: config.judgment_uids().ok().map(|uids| uids.judgment),
             body_dir: body_dir_for(config),
             key_path: key_path_for(config),
             curl_path: PathBuf::from(JUDGMENT_CURL_PATH),

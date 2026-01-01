@@ -1016,9 +1016,8 @@ pub fn egress_daemon_hosts() -> BTreeSet<String> {
 /// forge UID 的白名單主機（§9.3(2)「forge UID＝`api.github.com`」）。
 const FORGE_HOST: &str = "api.github.com";
 
-/// image 內固定的服務帳號 UID（`docker/uids.env`：discovery 23010、forge 23011、release-probe 23012、
-/// judgment 23013、judgment-proxy 23014）。它們的樣本是「不是 job」的明確 owner（實作期修訂 F3b(i)）。
-const SERVICE_UIDS: std::ops::RangeInclusive<u32> = 23_010..=23_014;
+// 服務帳號 UID（discovery、forge、release-probe、judgment、judgment-proxy）由 `DaemonConfig::service_uid_set`
+// 提供；它們的樣本是「不是 job」的明確 owner（實作期修訂 F3b(i)）。
 
 /// 連線關閉後由核心持有的 socket 狀態（uid 欄為 0）。同一條連線上 job 自身 UID 的樣本優先於這些
 /// root 樣本（實作期修訂 F3b(ii)）；root 的其他狀態（仍在使用的 socket）照舊視為無法唯一歸因。
@@ -1141,6 +1140,7 @@ fn event_owner<'a>(
     event: &EgressHostEventRecord,
     samples: &SampleIndex<'a>,
     window: (u64, u64),
+    service_uids: &BTreeSet<u32>,
 ) -> EventOwner<'a> {
     let mut job_owner: Option<&JobRef> = None;
     let mut service = false;
@@ -1156,7 +1156,7 @@ fn event_owner<'a>(
                 }
                 job_owner = Some(owner);
             }
-            (None, Some(uid)) if SERVICE_UIDS.contains(&uid) => service = true,
+            (None, Some(uid)) if service_uids.contains(&uid) => service = true,
             (None, Some(0)) if CLOSED_CONNECTION_STATES.contains(&sample.socket_state.as_str()) => {
             }
             // root 仍在使用的 socket、租約已結束的 job UID、uid 欄無法解析：無法唯一歸因。
@@ -1188,11 +1188,12 @@ fn attribute(
     event: &EgressHostEventRecord,
     samples: &SampleIndex<'_>,
     provider_hosts: &BTreeSet<String>,
+    service_uids: &BTreeSet<u32>,
 ) -> Attribution {
     if !(window.0..=window.1).contains(&event.observed_unix_ms) {
         return Attribution::Other;
     }
-    match event_owner(event, samples, window) {
+    match event_owner(event, samples, window, service_uids) {
         EventOwner::Job(owner) if owner == job => Attribution::Own,
         EventOwner::Job(_) => Attribution::Other,
         // provider 名稱的事件即使由服務 UID 持有，仍須對到放行代理事件（§9.3(6)，涵蓋冒用端點）。
@@ -1337,7 +1338,7 @@ impl HarnessUnion {
 /// 也不算 job 的 host 證據。無 host 事件時判 `NoHostEvidence`、無此 job 樣本時判 `NoSamples`，兩者都不得當 `Clean`。
 /// 資料庫讀取失敗回傳 `Err`，不轉成判定結果。
 #[allow(clippy::too_many_arguments)]
-pub fn job_egress_verdict(
+pub fn job_egress_verdict_with_services(
     connection: &Connection,
     job: &JobRef,
     window: (u64, u64),
@@ -1346,6 +1347,7 @@ pub fn job_egress_verdict(
     resolved_ips: &BTreeSet<String>,
     proxy_events: &[JudgmentProxyEventRecord],
     provider_hosts: &BTreeSet<String>,
+    service_uids: &BTreeSet<u32>,
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
     let index = SampleIndex::new(&samples);
@@ -1362,7 +1364,7 @@ pub fn job_egress_verdict(
         .filter(|event| !daemon_dns_event(event, &resolutions))
         .filter(|event| !docker_probe_event(event, &index, &probes))
     {
-        match attribute(job, window, event, &index, provider_hosts) {
+        match attribute(job, window, event, &index, provider_hosts, service_uids) {
             Attribution::Own => unowned.push(false),
             Attribution::Unowned => unowned.push(true),
             Attribution::Other => continue,
@@ -1393,11 +1395,12 @@ pub fn job_egress_verdict(
 /// 時窗內由 gate 持有的 host 外連 → `Violation`；沒有明確 owner 的事件依各 harness 白名單聯集判定（R64），
 /// 聯集外 → `Violation`；JEV 代理流量（F4(c)，§9.3(6)）、daemon launch DNS 與對到探針樣本的 docker 探針（R83）不記到 gate。
 /// 沒有任何違規 → `Clean`。缺解析紀錄由呼叫端判 `NoHostEvidence`。
-pub fn gate_egress_verdict(
+pub fn gate_egress_verdict_with_services(
     connection: &Connection,
     job: &JobRef,
     window: (u64, u64),
     host_events: &[EgressHostEventRecord],
+    service_uids: &BTreeSet<u32>,
 ) -> Result<EgressVerdict, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
     let index = SampleIndex::new(&samples);
@@ -1417,7 +1420,7 @@ pub fn gate_egress_verdict(
         .filter(|event| !docker_probe_event(event, &index, &probes))
         .filter(|event| !judgment_proxy_traffic(event, &proxy_events, &provider_hosts))
     {
-        let violates = match attribute(job, window, event, &index, &provider_hosts) {
+        let violates = match attribute(job, window, event, &index, &provider_hosts, service_uids) {
             Attribution::Own => true,
             Attribution::Unowned => !union.allows(event, &provider_hosts),
             Attribution::Other => false,
@@ -1447,7 +1450,7 @@ pub fn gate_egress_verdict(
 /// 無名列以解析 IP 聯集比對）∪ 對到探針樣本的 docker 探針（F1；R83）。取樣確認由服務 UID 持有的事件（F3b(i)）即使落在 job
 /// 時窗內也在這裡判定。provider 主機不因聯集放行，仍須對到放行代理事件。
 #[allow(clippy::too_many_arguments)]
-pub fn container_egress_verdict(
+pub fn container_egress_verdict_with_services(
     connection: &Connection,
     window: (u64, u64),
     host_events: &[EgressHostEventRecord],
@@ -1456,6 +1459,7 @@ pub fn container_egress_verdict(
     daemon_hosts: &BTreeSet<String>,
     judgment_uid: u32,
     job_windows: &[(JobRef, u64, u64)],
+    service_uids: &BTreeSet<u32>,
 ) -> Result<Vec<EgressVerdict>, StoreError> {
     let samples = thala_store::facts::load_egress_samples(connection)?;
     let index = SampleIndex::new(&samples);
@@ -1481,7 +1485,12 @@ pub fn container_egress_verdict(
         judgment_uid,
         job_windows,
         |event| docker_probe_event(event, &index, &probes) || union.allows(event, provider_hosts),
-        |event| matches!(event_owner(event, &index, window), EventOwner::Service),
+        |event| {
+            matches!(
+                event_owner(event, &index, window, service_uids),
+                EventOwner::Service
+            )
+        },
     );
     // 只有 daemon DNS 時仍有容器證據；job 端則仍須有自己的 host 證據。
     if has_daemon_dns {
@@ -1745,6 +1754,72 @@ pub fn observe_envelope_tick(
     crate::cli_m5::trial_envelope::daemon_envelope_tick(conn, config, now_unix)
 }
 
+/// 以容器預設服務 UID 集合判定 job 外連（沒有設定檔可讀的離線報告路徑）；有設定時用 [`job_egress_verdict_with_services`]。
+#[allow(clippy::too_many_arguments)]
+pub fn job_egress_verdict(
+    connection: &Connection,
+    job: &JobRef,
+    window: (u64, u64),
+    host_events: &[EgressHostEventRecord],
+    allowlist_hosts: &BTreeSet<String>,
+    resolved_ips: &BTreeSet<String>,
+    proxy_events: &[JudgmentProxyEventRecord],
+    provider_hosts: &BTreeSet<String>,
+) -> Result<EgressVerdict, StoreError> {
+    job_egress_verdict_with_services(
+        connection,
+        job,
+        window,
+        host_events,
+        allowlist_hosts,
+        resolved_ips,
+        proxy_events,
+        provider_hosts,
+        &crate::config::container_default_service_uids(),
+    )
+}
+
+/// 以容器預設服務 UID 集合判定 gate 外連；有設定時用 [`gate_egress_verdict_with_services`]。
+pub fn gate_egress_verdict(
+    connection: &Connection,
+    job: &JobRef,
+    window: (u64, u64),
+    host_events: &[EgressHostEventRecord],
+) -> Result<EgressVerdict, StoreError> {
+    gate_egress_verdict_with_services(
+        connection,
+        job,
+        window,
+        host_events,
+        &crate::config::container_default_service_uids(),
+    )
+}
+
+/// 以容器預設服務 UID 集合判定容器層外連；有設定時用 [`container_egress_verdict_with_services`]。
+#[allow(clippy::too_many_arguments)]
+pub fn container_egress_verdict(
+    connection: &Connection,
+    window: (u64, u64),
+    host_events: &[EgressHostEventRecord],
+    proxy_events: &[JudgmentProxyEventRecord],
+    provider_hosts: &BTreeSet<String>,
+    daemon_hosts: &BTreeSet<String>,
+    judgment_uid: u32,
+    job_windows: &[(JobRef, u64, u64)],
+) -> Result<Vec<EgressVerdict>, StoreError> {
+    container_egress_verdict_with_services(
+        connection,
+        window,
+        host_events,
+        proxy_events,
+        provider_hosts,
+        daemon_hosts,
+        judgment_uid,
+        job_windows,
+        &crate::config::container_default_service_uids(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,5 +2047,46 @@ mod tests {
                 hosts: Vec::new(),
             }]
         );
+    }
+
+    /// A3-1 ②：服務帳號歸因依設定的 UID 集合；固定範圍內但不在設定中的 UID 不再算服務帳號。
+    #[test]
+    fn m6_a3_service_owner_follows_configured_uid_set() {
+        let sample = |uid: u32| EgressSampleRecord {
+            local_addr: Some("172.17.0.2:40000".into()),
+            job: None,
+            proto: "tcp".into(),
+            socket_state: "ESTABLISHED".into(),
+            observed_unix_ms: 1_000,
+            remote_addr: "203.0.113.9:443".into(),
+            uid: Some(uid),
+        };
+        let event = EgressHostEventRecord {
+            observed_unix_ms: 1_000,
+            container_addr: "172.17.0.2:40000".into(),
+            remote_addr: "203.0.113.9:443".into(),
+            proto: "tcp".into(),
+            sni: None,
+            dns_qname: None,
+            session: "unit".into(),
+        };
+        let owner = |uid: u32, configured: &[u32]| {
+            let samples = [sample(uid)];
+            let index = SampleIndex::new(&samples);
+            let set: BTreeSet<u32> = configured.iter().copied().collect();
+            matches!(
+                event_owner(&event, &index, (0, 2_000), &set),
+                EventOwner::Service
+            )
+        };
+        assert!(
+            owner(31_001, &[31_001, 31_002]),
+            "設定中的非預設 UID 是服務帳號"
+        );
+        assert!(
+            !owner(23_013, &[31_001, 31_002]),
+            "舊固定範圍內但不在設定中"
+        );
+        assert!(owner(23_013, &[23_013]));
     }
 }

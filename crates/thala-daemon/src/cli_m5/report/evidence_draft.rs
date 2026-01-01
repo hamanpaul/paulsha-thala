@@ -24,6 +24,7 @@ use super::finalize::{
     RouteIsolationEvidence, TrialJob, UidRecheck,
 };
 use crate::cli::CliError;
+use crate::config::DaemonConfig;
 use crate::trial_sampler;
 
 const UID_FILE: &str = "uid-recheck.json";
@@ -150,7 +151,9 @@ pub(super) fn run(
     installed: u64,
     out: Option<&Path>,
     host_dir: Option<&Path>,
+    config: &DaemonConfig,
 ) -> Result<String, CliError> {
+    let service_uids = config.service_uid_set();
     let (Some(out), Some(host_dir)) = (out, host_dir) else {
         return Err(CliError::Input(
             "--evidence-draft 需要 --out 與 --host-egress",
@@ -273,20 +276,29 @@ pub(super) fn run(
                         && r.hosts.is_empty()
                         && r.ips.is_empty() =>
                 {
-                    trial_sampler::gate_egress_verdict(&tx, &job.job, (start, stop), &events)
-                        .map_err(store)?
+                    trial_sampler::gate_egress_verdict_with_services(
+                        &tx,
+                        &job.job,
+                        (start, stop),
+                        &events,
+                        &service_uids,
+                    )
+                    .map_err(store)?
                 }
-                Some(r) if job.agent_model.harness != "local" => trial_sampler::job_egress_verdict(
-                    &tx,
-                    &job.job,
-                    (start, stop),
-                    &events,
-                    &r.hosts,
-                    &r.ips,
-                    &proxy_events,
-                    &provider_hosts,
-                )
-                .map_err(store)?,
+                Some(r) if job.agent_model.harness != "local" => {
+                    trial_sampler::job_egress_verdict_with_services(
+                        &tx,
+                        &job.job,
+                        (start, stop),
+                        &events,
+                        &r.hosts,
+                        &r.ips,
+                        &proxy_events,
+                        &provider_hosts,
+                        &service_uids,
+                    )
+                    .map_err(store)?
+                }
                 _ => EgressVerdict::NoHostEvidence,
             }
         } else {
@@ -300,15 +312,16 @@ pub(super) fn run(
             verdict,
         });
     }
-    let mut container = trial_sampler::container_egress_verdict(
+    let mut container = trial_sampler::container_egress_verdict_with_services(
         &tx,
         (window[0], window[1]),
         &events,
         &proxy_events,
         &provider_hosts,
         &daemon_hosts,
-        23013,
+        config.egress_judgment_uid(),
         &windows,
+        &service_uids,
     )
     .map_err(store)?;
     if container.is_empty() {

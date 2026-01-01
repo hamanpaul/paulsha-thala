@@ -341,6 +341,9 @@ impl Site {
         git_output(&runtime, &["update-ref", "refs/heads/m5-trial", &base]);
         git_output(&runtime, &["update-ref", "refs/heads/m5-inject", &base]);
         config.capability_tiers = Some(thala_testkit::m5_input::legacy_trial().tier_set);
+        // 判斷服務 UID 改由設定提供：與容器預設一致，讓第 17 項的繞過取樣有可比對的 UID。
+        config.judgment_uid = Some((23_013, 23_013));
+        config.judgment_proxy_uid = Some((23_014, 23_014));
         for table in &mut config.harness_tables {
             if matches!(
                 table.harness,

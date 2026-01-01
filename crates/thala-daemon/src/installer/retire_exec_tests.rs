@@ -29,6 +29,10 @@ struct Host {
     volumes: Vec<String>,
     removed: bool,
     fail_volume: bool,
+    initially_open: bool,
+    original_policy: Option<String>,
+    keep_stopped: bool,
+    fail_restore_consumers: bool,
     events: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
 }
 impl Host {
@@ -54,7 +58,7 @@ impl RetireHostPort for Host {
     fn facts(&mut self) -> Result<RetireFactsRecord, String> {
         self.call("facts");
         Ok(RetireFactsRecord {
-            intake_closed: Some(true),
+            intake_closed: Some(!self.initially_open || self.calls.iter().any(|c| c == "close")),
             open_claims: Some(u64::from(self.bad_facts)),
             active_attempts: Some(0),
             unreconciled_git_operations: Some(0),
@@ -114,7 +118,27 @@ impl RetireHostPort for Host {
         Ok((!self.removed).then_some(self.running))
     }
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
-        Ok((!self.removed).then(|| "no".into()))
+        Ok((!self.removed).then(|| self.original_policy.clone().unwrap_or_else(|| "no".into())))
+    }
+    fn restore_restart_policy(&mut self, policy: &str) -> Result<(), String> {
+        self.call(&format!("restore:{policy}"));
+        Ok(())
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        self.call("start");
+        self.running = !self.keep_stopped;
+        Ok(())
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        self.call("restore_consumers");
+        if self.fail_restore_consumers {
+            return Err("中斷".into());
+        }
+        Ok(())
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        self.call("reopen");
+        Ok(())
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.call("switch");
@@ -157,8 +181,8 @@ fn normal_and_blocked_flows() {
     assert_eq!(
         host.calls,
         [
-            "close", "facts", "preserve", "claims", "read:c0", "restart", "stop", "running",
-            "switch"
+            "facts", "close", "facts", "preserve", "claims", "read:c0", "restart", "stop",
+            "running", "switch"
         ]
     );
     assert_eq!(
@@ -357,7 +381,9 @@ fn persistent_journal_resumes_readback() {
                 .unwrap();
             let operation = events
                 .iter()
-                .position(|e| e.starts_with(&format!("host:{operation}")))
+                .enumerate()
+                .find(|(i, e)| *i > intent && e.starts_with(&format!("host:{operation}")))
+                .map(|(i, _)| i)
                 .unwrap();
             let result = events
                 .iter()
@@ -375,10 +401,12 @@ fn persistent_journal_resumes_readback() {
                 .map(|i| i.key.step.as_str())
                 .collect::<Vec<_>>(),
             [
+                "intake_original",
                 "close_writes",
                 "confirm_zeros",
                 "preserve",
                 "readback",
+                "restart_original",
                 "disable_restart",
                 "stop_container",
                 "confirm_stopped",
@@ -387,7 +415,7 @@ fn persistent_journal_resumes_readback() {
                 "remove_volumes"
             ]
         );
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 12);
         assert!(items
             .iter()
             .all(|i| i.key.scope == InstallerItemScopeKind::Retire
@@ -420,4 +448,101 @@ fn empty_saved_ship_samples_are_rejected() {
     host.calls.clear();
     assert!(retire_before_irreversible(&mut host, &mut tampered, &plan, "seed", 3).is_err());
     assert!(host.calls.is_empty());
+}
+
+#[test]
+fn restore_rejects_irreversible_intent() {
+    let plan = retire_plan("container", &[]).unwrap();
+    let mut host = Host::default();
+    let mut journal = RetireMemoryJournalRecord::default();
+    journal.record_intent("remove_container").unwrap();
+    assert!(retire_restore(&mut host, &mut journal, &plan).is_err());
+    assert!(host.calls.is_empty());
+}
+
+#[test]
+fn restore_order_and_resume() {
+    let plan = retire_plan("container", &[]).unwrap();
+    let mut host = Host {
+        original_policy: Some("unless-stopped".into()),
+        initially_open: true,
+        ..Default::default()
+    };
+    let mut journal = RetireMemoryJournalRecord::default();
+    retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 0).unwrap();
+    host.calls.clear();
+    host.fail_restore_consumers = true;
+    assert!(retire_restore(&mut host, &mut journal, &plan).is_err());
+    assert_eq!(
+        host.calls,
+        [
+            "restore:unless-stopped",
+            "start",
+            "running",
+            "restore_consumers"
+        ]
+    );
+    host.calls.clear();
+    host.fail_restore_consumers = false;
+    retire_restore(&mut host, &mut journal, &plan).unwrap();
+    assert_eq!(host.calls, ["restore_consumers", "reopen"]);
+    assert!(retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 0).is_err());
+}
+
+#[test]
+fn restore_checks_running_and_preserves_closed_intake() {
+    let plan = retire_plan("container", &[]).unwrap();
+    let mut host = Host {
+        keep_stopped: true,
+        ..Default::default()
+    };
+    let mut journal = RetireMemoryJournalRecord::default();
+    retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 0).unwrap();
+    host.calls.clear();
+    assert!(retire_restore(&mut host, &mut journal, &plan).is_err());
+    assert_eq!(host.calls, ["restore:no", "start", "running"]);
+    host.keep_stopped = false;
+    host.calls.clear();
+    retire_restore(&mut host, &mut journal, &plan).unwrap();
+    assert_eq!(host.calls, ["start", "running", "restore_consumers"]);
+}
+
+#[test]
+fn restore_only_restart_when_stop_has_not_started() {
+    let plan = retire_plan("container", &[]).unwrap();
+    let mut host = Host::default();
+    let mut journal = RetireMemoryJournalRecord::default();
+    journal.record_intent("restart_original").unwrap();
+    journal
+        .record_result(
+            "restart_original",
+            serde_json::json!({"policy":"unless-stopped"}),
+        )
+        .unwrap();
+    journal.record_intent("disable_restart").unwrap();
+    retire_restore(&mut host, &mut journal, &plan).unwrap();
+    assert_eq!(host.calls, ["restore:unless-stopped"]);
+}
+
+#[test]
+fn original_values_are_kept_across_resume() {
+    let plan = retire_plan("container", &[]).unwrap();
+    let mut host = Host {
+        initially_open: true,
+        original_policy: Some("unless-stopped".into()),
+        fail_after: Some(1),
+        claims: claims(),
+        ..Default::default()
+    };
+    let mut journal = RetireMemoryJournalRecord::default();
+    assert!(retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 1).is_err());
+    let original = journal.result("intake_original").unwrap();
+    host.fail_after = None;
+    retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 1).unwrap();
+    let restart = journal.result("restart_original").unwrap();
+    host.initially_open = false;
+    host.original_policy = Some("no".into());
+    retire_before_irreversible(&mut host, &mut journal, &plan, "seed", 1).unwrap();
+    assert_eq!(journal.result("intake_original").unwrap(), original);
+    assert_eq!(journal.result("restart_original").unwrap(), restart);
 }

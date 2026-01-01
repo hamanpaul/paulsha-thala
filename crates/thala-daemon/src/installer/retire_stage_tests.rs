@@ -130,6 +130,7 @@ struct Host {
     volumes: Vec<String>,
     removed: bool,
     fail_volume: bool,
+    fail_restore: bool,
     events: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
 }
 impl Host {
@@ -217,6 +218,26 @@ impl RetireHostPort for Host {
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
         Ok((!self.removed).then(|| "no".into()))
     }
+    fn restore_restart_policy(&mut self, _: &str) -> Result<(), String> {
+        self.call("restore_restart");
+        if self.fail_restore {
+            return Err("中斷".into());
+        }
+        Ok(())
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        self.call("start");
+        self.running = true;
+        Ok(())
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        self.call("restore_consumers");
+        Ok(())
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        self.call("reopen");
+        Ok(())
+    }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.call("switch");
         Ok(())
@@ -260,7 +281,7 @@ impl LegacyAdapterPort for Inner {
         }
     }
     fn shutdown_acknowledged(&self, _: u64) -> Result<bool, InstallerError> {
-        Ok(true)
+        Ok(!self.events.borrow().iter().any(|e| e == "stop_after_four"))
     }
     fn authority_scan(
         &self,
@@ -351,12 +372,12 @@ fn stage_orders_operations_and_recovers_partial_removal() {
     adapter.inner.fail_stop = false;
     adapter.reenable_entrypoints().unwrap();
     adapter.stop_and_disable().unwrap();
-    assert!(adapter.reenable_entrypoints().is_err());
     assert!(!adapter.verify_absent().unwrap());
     assert_eq!(
         &events.borrow()[2..],
         &[
             "inner:stop",
+            "host:facts",
             "host:close",
             "host:facts",
             "host:preserve",
@@ -371,6 +392,7 @@ fn stage_orders_operations_and_recovers_partial_removal() {
     assert!(adapter.remove_all().is_err());
     adapter.port.borrow_mut().fail_volume = false;
     adapter.remove_all().unwrap();
+    assert!(adapter.reenable_entrypoints().is_err());
     let log = events.borrow();
     assert_eq!(
         log.iter().filter(|s| *s == "host:remove_container").count(),
@@ -465,6 +487,18 @@ impl RetireHostPort for SharedHost {
     }
     fn restart_policy(&mut self) -> Result<Option<String>, String> {
         self.0.borrow_mut().restart_policy()
+    }
+    fn restore_restart_policy(&mut self, p: &str) -> Result<(), String> {
+        self.0.borrow_mut().restore_restart_policy(p)
+    }
+    fn start_container(&mut self) -> Result<(), String> {
+        self.0.borrow_mut().start_container()
+    }
+    fn restore_consumers(&mut self) -> Result<(), String> {
+        self.0.borrow_mut().restore_consumers()
+    }
+    fn reopen_intake(&mut self) -> Result<(), String> {
+        self.0.borrow_mut().reopen_intake()
     }
     fn switch_consumers(&mut self) -> Result<(), String> {
         self.0.borrow_mut().switch_consumers()
@@ -569,7 +603,7 @@ fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
         .iter()
         .filter(|i| i.key.scope == InstallerItemScopeKind::Retire)
         .collect();
-    assert_eq!(retire.len(), 10);
+    assert_eq!(retire.len(), 12);
     assert!(retire
         .iter()
         .filter(|i| i.key.step != "remove_volumes")
@@ -590,7 +624,7 @@ fn dispatch_retire_journal_survives_engine_saves_and_recovery() {
             .iter()
             .filter(|i| i.key.scope == InstallerItemScopeKind::Retire && i.observation.is_some())
             .count(),
-        10
+        12
     );
     let log = events.borrow();
     for event in ["host:close", "host:preserve", "host:remove_container"] {
@@ -619,4 +653,136 @@ fn stage_recovery_does_not_repeat_completed_preservation() {
         assert_eq!(log.iter().filter(|s| *s == event).count(), 1, "{event}");
     }
     assert!(!log.iter().any(|s| s.contains("remove")));
+}
+
+#[test]
+fn stage_restores_before_reenabling_and_stops_on_failure() {
+    for fail in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Rc::new(RefCell::new(vec![]));
+        let adapter = stage(&dir.path().join("journal.json"), events.clone());
+        adapter.stop_and_disable().unwrap();
+        adapter.port.borrow_mut().fail_restore = fail;
+        events.borrow_mut().clear();
+        let result = adapter.reenable_entrypoints();
+        assert_eq!(result.is_err(), fail);
+        let log = events.borrow();
+        if fail {
+            assert_eq!(&*log, &["host:restore_restart"]);
+        } else {
+            assert_eq!(
+                &*log,
+                &[
+                    "host:restore_restart",
+                    "host:start",
+                    "host:running",
+                    "host:restore_consumers",
+                    "inner:reenable"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn dispatch_abort_restores_before_reenabling() {
+    for fail in [false, true] {
+        use super::cortex::CortexInstallConfigRecord;
+        use thala_domain::replacement_fence::{InstallerRunRecord, OwnerSignoffRecord};
+        let dir = tempfile::tempdir().unwrap();
+        let mut value = config();
+        value["adapter"]["home"] = json!(dir.path().join("resident"));
+        let state = dir
+            .path()
+            .join("resident/.local/state/thala-installer/test");
+        std::fs::create_dir_all(&state).unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (_, digest) = read_cortex_config(&config_path).unwrap();
+        super::host::atomic_json(
+            &state.join("signoffs.json"),
+            &vec![
+                OwnerSignoffRecord::FixedList {
+                    fixed_list_sha256: digest,
+                    recorded_unix: 0,
+                },
+                OwnerSignoffRecord::StartTime {
+                    start_unix: 0,
+                    recorded_unix: 0,
+                },
+            ],
+        )
+        .unwrap();
+        let machine = dir.path().join("machine-id");
+        std::fs::write(&machine, "test-host\n").unwrap();
+        let env = [("THALA_DEPLOYMENT".into(), "direct".into())]
+            .into_iter()
+            .collect();
+        let events = Rc::new(RefCell::new(vec!["stop_after_four".into()]));
+        let port = Rc::new(RefCell::new(Host {
+            events: Some(events.clone()),
+            bad_facts: false,
+            volumes: vec!["old".into()],
+            ..Host::default()
+        }));
+        let factory = |config: CortexInstallConfigRecord,
+                       journal: &std::path::Path|
+         -> Box<dyn LegacyAdapterPort> {
+            Box::new(super::retire_stage::RetiringLegacy {
+                inner: Inner {
+                    events: events.clone(),
+                    fail_stop: false,
+                },
+                port: RefCell::new(SharedHost(port.clone())),
+                journal: RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+                    journal.into(),
+                )),
+                plan: retire_plan(&config.retire.container, &config.retire.volumes).unwrap(),
+                fixed_volumes: config.retire.volumes,
+                seed: config.instance,
+                sample_count: config.readback_samples,
+            })
+        };
+        let dispatch = |recover, abort| {
+            super::host::dispatch_cortex(
+                &state,
+                &env,
+                dir.path(),
+                &config_path,
+                recover,
+                false,
+                abort,
+                Some(&SuccessfulTarget),
+                &machine,
+                42,
+                &factory,
+            )
+        };
+        assert_ne!(dispatch(false, false).unwrap(), 0);
+        let stopped: InstallerRunRecord =
+            super::host::read_json(&state.join("journal.json")).unwrap();
+        assert!(!stopped.deletion_started);
+        assert!(events.borrow().iter().any(|e| e == "host:switch"));
+        events.borrow_mut().clear();
+        port.borrow_mut().fail_restore = fail;
+        let result = dispatch(false, true);
+        assert_eq!(result.is_err(), fail);
+        let run: InstallerRunRecord = super::host::read_json(&state.join("journal.json")).unwrap();
+        assert_eq!(run.aborted, !fail);
+        let log = events.borrow();
+        if fail {
+            assert_eq!(&*log, &["host:restore_restart"]);
+        } else {
+            assert_eq!(
+                &*log,
+                &[
+                    "host:restore_restart",
+                    "host:start",
+                    "host:running",
+                    "host:restore_consumers",
+                    "inner:reenable"
+                ]
+            );
+        }
+    }
 }

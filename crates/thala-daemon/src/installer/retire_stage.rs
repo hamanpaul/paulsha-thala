@@ -1,7 +1,8 @@
 //! 將舊 Thala 退役接入 Cortex 交接。
 use super::retire::{RetireStepKind, RetireStepRecord};
 use super::retire_exec::{
-    retire_before_irreversible, retire_irreversible, step_name, RetireHostPort, RetireJournalPort,
+    retire_before_irreversible, retire_irreversible, retire_restore, step_name, RetireHostPort,
+    RetireJournalPort,
 };
 use super::{InstallerError, LegacyAdapterPort};
 use std::cell::RefCell;
@@ -81,16 +82,16 @@ impl<L: LegacyAdapterPort, P: RetireHostPort, J: RetireJournalPort> LegacyAdapte
         Ok(!existing.iter().any(|v| self.fixed_volumes.contains(v)))
     }
     fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
-        let journal = self.journal.borrow();
+        let mut journal = self.journal.borrow_mut();
+        let mut started = false;
         for step in &self.plan {
-            if journal
+            started |= journal
                 .intent(step_name(step.kind))
-                .map_err(InstallerError::Adapter)?
-            {
-                return Err(InstallerError::Adapter(
-                    "舊 Thala 退役已開始，恢復由 D1-10 之三b 實作".into(),
-                ));
-            }
+                .map_err(InstallerError::Adapter)?;
+        }
+        if started {
+            retire_restore(&mut *self.port.borrow_mut(), &mut *journal, &self.plan)
+                .map_err(InstallerError::Adapter)?;
         }
         self.inner.reenable_entrypoints()
     }

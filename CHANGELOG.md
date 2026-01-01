@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- `thala-daemon` CLI 的 `--file` / `--answer` 共用讀取路徑先檢查解析後目標是否為一般檔、是否超過 4 MiB 上限，拒絕 FIFO、字元裝置與 symlink 指向的非一般檔，並保持原有 `輸入檔案過大或不是一般檔`、`輸入檔案無法讀取`、`輸入 JSON 格式錯誤` 識別；有效 JSON 一般檔與 symlink 仍可成功提交（cli-json-input-limit）。
+
 - image-builtin 升級的 promotion 不再把 `from` 記成與 `to` 相同：`from` 依序取 symlink 指向且不等於 `to` 的 release，否則取 DB 推導的 current（同樣不等於 `to`），兩者都不成立時為 `None`；`Promote` 請求的 `from` 行為不變（image-builtin-promotion-from）。
 
 - CLI 設定載入失敗時，首行與退出碼 4 不變，第二行新增 `診斷：` 分類（讀取／解析／驗證），不輸出設定內容或 OS 錯誤全文（config-load-diagnostic）。

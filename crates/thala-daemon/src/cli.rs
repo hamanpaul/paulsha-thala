@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2378,7 +2378,19 @@ mod cc1d_claim_id_tests {
 }
 
 fn read_json_file(path: &Path) -> Result<serde_json::Value, CliError> {
-    let bytes = fs::read(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    let metadata = fs::metadata(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    if !metadata.is_file() || metadata.len() > crate::envelope_io::MAX_ENVELOPE_BYTES as u64 {
+        return Err(CliError::Input("輸入檔案過大或不是一般檔"));
+    }
+    let file = fs::File::open(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    let mut reader = file.take((crate::envelope_io::MAX_ENVELOPE_BYTES as u64) + 1);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    if bytes.len() > crate::envelope_io::MAX_ENVELOPE_BYTES {
+        return Err(CliError::Input("輸入檔案過大或不是一般檔"));
+    }
     serde_json::from_slice(&bytes).map_err(|_| CliError::Input("輸入 JSON 格式錯誤"))
 }
 
@@ -2419,6 +2431,323 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod read_json_file_input_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn test_runtime(root: &Path) -> (PathBuf, DaemonConfig, PathBuf) {
+        let paths = crate::config::runtime_paths_from(root, root);
+        fs::create_dir_all(&paths.state_dir).unwrap();
+        let db_path = PathBuf::from(&paths.state_db);
+        thala_store::connection::open_path(&db_path).unwrap();
+        let config: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths,
+            "repo_dir": root,
+            "harness_tables": [],
+            "deployment": "container",
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 60,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 3600,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 2,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "repo_id": "repo-one"
+        }))
+        .unwrap();
+        let config_path = root.join("daemon.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        (config_path, config, db_path)
+    }
+
+    fn count_rows(db: &Path, sql: &str) -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn run_cli_assert_rejected(config_path: &Path, args: Vec<OsString>, state_db: &Path) {
+        let before_claims = count_rows(state_db, "SELECT count(*) FROM claims");
+        let before_decisions = count_rows(state_db, "SELECT count(*) FROM decisions");
+
+        let (tx, rx) = mpsc::channel();
+        let config = config_path.to_owned();
+        let handle = thread::spawn(move || {
+            let mut stdout = Cursor::new(Vec::new());
+            let mut stderr = Cursor::new(Vec::new());
+            let code = run_with_output(
+                args,
+                Some(config.into_os_string()),
+                BTreeMap::new(),
+                &mut stdout,
+                &mut stderr,
+            );
+            tx.send((
+                code,
+                String::from_utf8(stdout.into_inner()).unwrap(),
+                String::from_utf8(stderr.into_inner()).unwrap(),
+            ))
+            .unwrap();
+        });
+        let (code, stdout, stderr) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("invalid file input should fail within 1s without blocking");
+        handle.join().unwrap();
+
+        assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+        assert!(
+            stderr.contains("輸入檔案過大或不是一般檔"),
+            "stderr={stderr}"
+        );
+        assert!(stdout.is_empty(), "stdout={stdout}");
+        assert_eq!(
+            count_rows(state_db, "SELECT count(*) FROM claims"),
+            before_claims
+        );
+        assert_eq!(
+            count_rows(state_db, "SELECT count(*) FROM decisions"),
+            before_decisions
+        );
+    }
+
+    #[test]
+    fn read_json_file_rejects_large_regular_files_across_submit_and_decide_paths() {
+        let directory = tempfile::tempdir().expect("temporary runtime directory");
+        let (config_path, _config, state_db) = test_runtime(directory.path());
+        let oversized = directory.path().join("oversized.json");
+        let mut oversized_file = fs::File::create(&oversized).unwrap();
+        oversized_file
+            .write_all(&vec![b'x'; crate::envelope_io::MAX_ENVELOPE_BYTES + 1])
+            .unwrap();
+
+        let commands = vec![
+            vec![
+                OsString::from("submit"),
+                OsString::from("--file"),
+                oversized.as_os_str().to_owned(),
+            ],
+            vec![
+                OsString::from("submit"),
+                OsString::from("--revise-spec"),
+                OsString::from("claim-1"),
+                OsString::from("--file"),
+                oversized.as_os_str().to_owned(),
+            ],
+            vec![
+                OsString::from("submit"),
+                OsString::from("--revise-authorization"),
+                OsString::from("claim-1"),
+                OsString::from("--file"),
+                oversized.as_os_str().to_owned(),
+            ],
+            vec![
+                OsString::from("decide"),
+                OsString::from("--claim"),
+                OsString::from("claim-1"),
+                OsString::from("--question"),
+                OsString::from("0"),
+                OsString::from("--answer"),
+                oversized.as_os_str().to_owned(),
+            ],
+        ];
+
+        for mut args in commands {
+            args.insert(0, OsString::from("--config"));
+            args.insert(1, config_path.as_os_str().to_owned());
+            run_cli_assert_rejected(&config_path, args, &state_db);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_json_file_rejects_fifo_and_device_inputs_before_db_writes() {
+        let directory = tempfile::tempdir().expect("temporary runtime directory");
+        let (config_path, _config, state_db) = test_runtime(directory.path());
+
+        let fifo = directory.path().join("bad.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should be available for temp FIFO tests");
+        assert!(status.success(), "mkfifo failed for temp FIFO tests");
+        let fifo_link = directory.path().join("bad-link");
+        std::os::unix::fs::symlink(&fifo, fifo_link.as_path()).unwrap();
+
+        let device = PathBuf::from("/dev/null");
+        let reject_paths = vec![fifo.clone(), device.clone(), fifo_link.clone()];
+
+        for path in reject_paths {
+            for command in [
+                vec![
+                    OsString::from("submit"),
+                    OsString::from("--file"),
+                    path.as_os_str().to_owned(),
+                ],
+                vec![
+                    OsString::from("submit"),
+                    OsString::from("--revise-spec"),
+                    OsString::from("claim-1"),
+                    OsString::from("--file"),
+                    path.as_os_str().to_owned(),
+                ],
+                vec![
+                    OsString::from("submit"),
+                    OsString::from("--revise-authorization"),
+                    OsString::from("claim-1"),
+                    OsString::from("--file"),
+                    path.as_os_str().to_owned(),
+                ],
+                vec![
+                    OsString::from("decide"),
+                    OsString::from("--claim"),
+                    OsString::from("claim-1"),
+                    OsString::from("--question"),
+                    OsString::from("0"),
+                    OsString::from("--answer"),
+                    path.as_os_str().to_owned(),
+                ],
+            ] {
+                let mut args = command;
+                args.insert(0, OsString::from("--config"));
+                args.insert(1, config_path.as_os_str().to_owned());
+                run_cli_assert_rejected(&config_path, args, &state_db);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_json_file_accepts_symlink_and_regular_submit_files() {
+        let directory = tempfile::tempdir().expect("temporary runtime directory");
+        let (config_path, config, state_db) = test_runtime(directory.path());
+
+        let mut plain_record = builtin_smoke_record(&config, "claim-file-plain").unwrap();
+        plain_record.spec.id = SpecId::from("spec-plain-record");
+        plain_record.budget.id = BudgetId::from("budget-plain-record");
+        let plain = directory.path().join("plain-submit.json");
+        fs::write(&plain, serde_json::to_vec(&plain_record).unwrap()).unwrap();
+
+        let mut symlink_record = builtin_smoke_record(&config, "claim-file-symlink").unwrap();
+        symlink_record.spec.id = SpecId::from("spec-symlink-record");
+        symlink_record.budget.id = BudgetId::from("budget-symlink-record");
+        let link = directory.path().join("plain-submit-link.json");
+        fs::write(&link, serde_json::to_vec(&symlink_record).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&link, directory.path().join("symlink-submit.json")).unwrap();
+
+        for (path, expected_claim) in [
+            (plain.clone(), "claim-file-plain"),
+            (
+                directory.path().join("symlink-submit.json"),
+                "claim-file-symlink",
+            ),
+        ] {
+            let before = count_rows(&state_db, "SELECT count(*) FROM claims");
+            let (tx, rx) = mpsc::channel();
+            let args = vec![
+                OsString::from("--config"),
+                config_path.as_os_str().to_owned(),
+                OsString::from("submit"),
+                OsString::from("--file"),
+                path.as_os_str().to_owned(),
+            ];
+            let config = config_path.to_owned();
+            let handle = thread::spawn(move || {
+                let mut stdout = Cursor::new(Vec::new());
+                let mut stderr = Cursor::new(Vec::new());
+                let code = run_with_output(
+                    args,
+                    Some(config.into_os_string()),
+                    BTreeMap::new(),
+                    &mut stdout,
+                    &mut stderr,
+                );
+                tx.send((
+                    code,
+                    String::from_utf8(stdout.into_inner()).unwrap(),
+                    String::from_utf8(stderr.into_inner()).unwrap(),
+                ))
+                .unwrap();
+            });
+            let (code, stdout, stderr) = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("valid submit should finish within a realistic timeout");
+            handle.join().unwrap();
+            assert_eq!(
+                code, 0,
+                "stdout={stdout}\nstderr={stderr}\nclaim={expected_claim}"
+            );
+            assert_eq!(
+                count_rows(&state_db, "SELECT count(*) FROM claims"),
+                before + 1
+            );
+        }
+    }
+
+    #[test]
+    fn read_json_file_reports_missing_paths_as_unreadable() {
+        let directory = tempfile::tempdir().expect("temporary runtime directory");
+        let (config_path, _config, state_db) = test_runtime(directory.path());
+        let missing = directory.path().join("missing.json");
+        let args = vec![
+            OsString::from("--config"),
+            config_path.as_os_str().to_owned(),
+            OsString::from("submit"),
+            OsString::from("--file"),
+            missing.as_os_str().to_owned(),
+        ];
+
+        let before_claims = count_rows(&state_db, "SELECT count(*) FROM claims");
+        let before_decisions = count_rows(&state_db, "SELECT count(*) FROM decisions");
+        let (tx, rx) = mpsc::channel();
+        let config = config_path.to_owned();
+        let handle = thread::spawn(move || {
+            let mut stdout = Cursor::new(Vec::new());
+            let mut stderr = Cursor::new(Vec::new());
+            let code = run_with_output(
+                args,
+                Some(config.into_os_string()),
+                BTreeMap::new(),
+                &mut stdout,
+                &mut stderr,
+            );
+            tx.send((
+                code,
+                String::from_utf8(stdout.into_inner()).unwrap(),
+                String::from_utf8(stderr.into_inner()).unwrap(),
+            ))
+            .unwrap();
+        });
+        let (code, stdout, stderr) = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("missing file should be rejected promptly");
+        handle.join().unwrap();
+        assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+        assert!(stderr.contains("輸入檔案無法讀取"), "stderr={stderr}");
+        assert_eq!(
+            count_rows(&state_db, "SELECT count(*) FROM claims"),
+            before_claims
+        );
+        assert_eq!(
+            count_rows(&state_db, "SELECT count(*) FROM decisions"),
+            before_decisions
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1476,6 +1476,15 @@ fn resolve_trust_mode(
     is_root: bool,
 ) -> io::Result<(TrustMode, bool)> {
     if isolation_ready {
+        if config.deployment == thala_daemon::config::DeploymentKind::Local
+            && config.seeds_builtin_release()
+            && !config.uid_pools.values().any(|pool| !pool.is_empty())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "受管 Local 的 UID 隔離需要逐 job 租約，uid_pools 不可全部為空；請由非 root 帳號以同 UID 設定啟動",
+            ));
+        }
         return Ok((TrustMode::UidSeparated, true));
     }
     if !config.same_uid_execution_enabled {
@@ -4480,6 +4489,69 @@ esac
         );
         assert_eq!(
             super::resolve_trust_mode(&config_for("local", false), false, false).unwrap(),
+            (super::TrustMode::Observe, false)
+        );
+    }
+
+    #[test]
+    fn managed_local_uid_isolation_requires_a_lease_pool() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let base = serde_json::json!({
+            "paths": paths, "repo_dir": directory.path(), "harness_tables": [],
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": true,
+            "discovery_concurrency": 1, "launch_quota_max_age_secs": 1,
+            "job_timeout_secs": {}, "gate_timeout_secs": 1, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 1, "tick_interval_ms": 10,
+            "worktree_capacity": 1, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "managed_release": true, "uid_pools": {}
+        });
+        let config_for = |value| -> thala_daemon::config::DaemonConfig {
+            serde_json::from_value(value).unwrap()
+        };
+        for pools in [
+            serde_json::json!({}),
+            serde_json::json!({"builder": [], "reviewer": []}),
+        ] {
+            let mut value = base.clone();
+            value["uid_pools"] = pools;
+            let error = super::resolve_trust_mode(&config_for(value), true, true).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            for expected in ["uid_pools", "受管", "逐 job 租約", "非 root", "同 UID"] {
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+        }
+        let mut value = base.clone();
+        value["uid_pools"] = serde_json::json!({"builder": [[24000, 24000]], "reviewer": []});
+        assert_eq!(
+            super::resolve_trust_mode(&config_for(value), true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let mut value = base.clone();
+        value.as_object_mut().unwrap().remove("managed_release");
+        assert_eq!(
+            super::resolve_trust_mode(&config_for(value), true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let mut value = base.clone();
+        value["deployment"] = serde_json::json!("container");
+        assert_eq!(
+            super::resolve_trust_mode(&config_for(value), true, true).unwrap(),
+            (super::TrustMode::UidSeparated, true)
+        );
+        let config = config_for(base);
+        assert_eq!(
+            super::resolve_trust_mode(&config, false, false).unwrap(),
+            (super::TrustMode::SameUidOptIn, true)
+        );
+        let error = super::resolve_trust_mode(&config, false, true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("同 UID 模式不得以 root 執行"));
+        let mut config = config;
+        config.same_uid_execution_enabled = false;
+        assert_eq!(
+            super::resolve_trust_mode(&config, false, true).unwrap(),
             (super::TrustMode::Observe, false)
         );
     }

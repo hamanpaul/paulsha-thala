@@ -153,6 +153,9 @@ mod managed_probe {
 
 static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
 
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+static MANAGED_PROBE_TARGETS: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+
 /// docker API 探針一輪的期限（毫秒）。外連判定以它界定探針 DNS 時窗的長度（R83）。
 pub(crate) const DOCKER_PROBE_DEADLINE_MS: u64 = 3_000;
 
@@ -374,9 +377,9 @@ fn managed_local_needs_probe(deployment: DeploymentKind, managed: bool, root: bo
 }
 
 #[cfg(target_os = "linux")]
-fn managed_local_probe(
+fn managed_local_targets(
     #[cfg(feature = "test-support")] override_targets: Option<std::ffi::OsString>,
-) -> io::Result<bool> {
+) -> io::Result<managed_probe::Targets> {
     const ROOTLESS_SOCKET_ROOT: &str = "/run/user";
     #[cfg(feature = "test-support")]
     let targets = {
@@ -397,6 +400,17 @@ fn managed_local_probe(
     };
     #[cfg(not(feature = "test-support"))]
     let targets = managed_probe::production_targets(std::path::Path::new(ROOTLESS_SOCKET_ROOT))?;
+    Ok(targets)
+}
+
+#[cfg(target_os = "linux")]
+fn managed_local_probe(
+    #[cfg(feature = "test-support")] override_targets: Option<std::ffi::OsString>,
+) -> io::Result<bool> {
+    let targets = managed_local_targets(
+        #[cfg(feature = "test-support")]
+        override_targets,
+    )?;
     let mut parked = Vec::new();
     let result = managed_probe::probe(&targets, Instant::now() + PROBE_DEADLINE, &mut |sample| {
         parked.push(sample.clone());
@@ -422,6 +436,8 @@ pub fn preflight(
             is_managed(config),
             crate::platform::unix::is_root(),
         ) {
+            #[cfg(feature = "test-support")]
+            let _ = MANAGED_PROBE_TARGETS.set(override_targets.clone());
             let result = run_bounded_probe(
                 move || {
                     managed_local_probe(
@@ -480,6 +496,43 @@ pub fn probe_tick(connection: &Connection) -> io::Result<()> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = config;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(config) = ACTIVE_CONFIG.get().filter(|config| {
+        managed_local_needs_probe(
+            config.deployment,
+            is_managed(config),
+            crate::platform::unix::is_root(),
+        )
+    }) {
+        let result = (|| {
+            let probe_state =
+                PROBE_STATE.get_or_init(|| std::sync::Mutex::new(ProbeState::default()));
+            let mut state = probe_state
+                .lock()
+                .map_err(|_| io::Error::other("Docker API probe state lock is poisoned"))?;
+            let state_db = std::path::PathBuf::from(&config.paths.state_db);
+            managed_local_tick(
+                connection,
+                config.docker_probe_secs,
+                config.docker_api_reachable_ack,
+                &mut state,
+                move || {
+                    let targets = managed_local_targets(
+                        #[cfg(feature = "test-support")]
+                        MANAGED_PROBE_TARGETS.get().cloned().flatten(),
+                    )?;
+                    managed_probe::probe(
+                        &targets,
+                        Instant::now() + PROBE_DEADLINE,
+                        &mut store_recorder(&state_db),
+                    )
+                },
+            )
+        })();
+        if let Err(error) = result {
+            eprintln!("Docker API probe failed: {error}");
         }
     }
     if let Err(error) = flush_probe_evidence(connection, &PROBE_EVIDENCE) {
@@ -854,6 +907,17 @@ static PROBE_STATE: OnceLock<std::sync::Mutex<ProbeState>> = OnceLock::new();
 /// The current in-process Docker API doctor item for the daemon loop to merge into its list.
 pub fn doctor_entry() -> Option<thala_domain::projection::DoctorEntry> {
     let config = ACTIVE_CONFIG.get()?;
+    #[cfg(target_os = "linux")]
+    {
+        if managed_local_needs_probe(
+            config.deployment,
+            is_managed(config),
+            crate::platform::unix::is_root(),
+        ) {
+            let state = PROBE_STATE.get()?.lock().ok()?;
+            return managed_local_doctor(&state, config.docker_api_reachable_ack);
+        }
+    }
     if config.deployment != DeploymentKind::Container {
         return None;
     }
@@ -980,9 +1044,7 @@ where
     Ok(gate_value)
 }
 
-// 由後續 a3dockergate-b 接線。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 fn managed_local_tick<F>(
     connection: &Connection,
     seconds: u64,
@@ -1055,9 +1117,7 @@ where
     write_failure(connection, state, ack)
 }
 
-// 由後續 a3dockergate-b 接線。
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 fn managed_local_doctor(
     state: &ProbeState,
     ack: bool,

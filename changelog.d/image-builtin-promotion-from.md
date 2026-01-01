@@ -1,0 +1,1 @@
+- image-builtin 升級的 promotion 不再把 `from` 記成與 `to` 相同：`from` 依序取 symlink 指向且不等於 `to` 的 release，否則取 DB 推導的 current（同樣不等於 `to`），兩者都不成立時為 `None`；`Promote` 請求的 `from` 行為不變（image-builtin-promotion-from）。

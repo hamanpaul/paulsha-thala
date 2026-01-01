@@ -1051,11 +1051,11 @@ fn advance(
 }
 fn create_promotion(
     connection: &Connection,
-    config: &DaemonConfig,
     id: PromotionId,
     to: ReleaseId,
     digest: Digest,
     origin: String,
+    from: impl FnOnce() -> io::Result<Option<ReleaseId>>,
 ) -> io::Result<ReleasePromotionRecord> {
     if let Some(existing) = facts::load_release_promotions(connection)
         .map_err(store)?
@@ -1066,7 +1066,7 @@ fn create_promotion(
     }
     let record = ReleasePromotionRecord {
         id,
-        from: current(config)?,
+        from: from()?,
         to,
         approved_sha256: digest,
         origin,
@@ -1078,6 +1078,22 @@ fn create_promotion(
         updated_seq: Seq(0),
     };
     write::insert_release_promotion(connection, &record).map_err(store)
+}
+
+/// image-builtin promotion 的 from（owner R82）：symlink 指向的 release 不等於 to 時取它；
+/// 否則取 DB 推導的 current（同樣不得等於 to）；兩者都不成立時為 None，永不寫出 from=to。
+fn image_builtin_from(
+    connection: &Connection,
+    config: &DaemonConfig,
+    to: &ReleaseId,
+) -> io::Result<Option<ReleaseId>> {
+    if let Some(selected) = current(config)?.filter(|id| id != to) {
+        return Ok(Some(selected));
+    }
+    let recorded = crate::monitor::m4::release::load(connection)
+        .map_err(store)?
+        .current;
+    Ok(recorded.filter(|id| id != to))
 }
 
 pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()> {
@@ -1146,11 +1162,11 @@ fn consider_image(
     if active_promotion(connection)?.is_none() {
         create_promotion(
             connection,
-            config,
             PromotionId(format!("image-{}-{}", image.0, random()?)),
             builtin.release.clone(),
             builtin.binary_sha256,
             "image-builtin".to_owned(),
+            || image_builtin_from(connection, config, &builtin.release),
         )?;
     }
     Ok(())
@@ -1188,11 +1204,11 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                 }
                 let p = create_promotion(
                     connection,
-                    config,
                     PromotionId(format!("promotion-{}", request.requested_seq.0)),
                     m.release,
                     approved,
                     request.origin.clone(),
+                    || current(config),
                 )?;
                 let actual = match manifest(config, &id) {
                     Ok(m) => m,
@@ -1291,11 +1307,11 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                 }
                 let p = create_promotion(
                     connection,
-                    config,
                     PromotionId(format!("promotion-{}", request.requested_seq.0)),
                     previous,
                     m.binary_sha256,
                     request.origin.clone(),
+                    || current(config),
                 )?;
                 Ok(p.id.0)
             }
@@ -2807,6 +2823,186 @@ mod tests {
         assert!(open_source(root, &root.join("safe/core")).is_ok());
         fs::hard_link(root.join("safe/core"), root.join("hard")).unwrap();
         assert!(open_source(root, &root.join("safe/core")).is_err());
+    }
+
+    #[cfg(unix)]
+    fn image_from_manifest(id: &str) -> ReleaseManifestRecord {
+        ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId(id.into()),
+            source_tree: Some(BuildId(Digest::of(b"source"))),
+            binary_sha256: Digest::of(id.as_bytes()),
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        }
+    }
+
+    #[cfg(unix)]
+    fn image_from_config(root: &Path) -> DaemonConfig {
+        let root = root.to_str().unwrap();
+        let mut config = fixture_config(root);
+        config.paths.release_root = format!("{root}/releases");
+        fs::create_dir_all(&config.paths.release_root).unwrap();
+        config
+    }
+
+    #[cfg(unix)]
+    fn point_release_current(config: &DaemonConfig, id: &str) {
+        let link = Path::new(&config.paths.release_root).join("current");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(format!("build-{id}"), link).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn image_builtin_promotions(connection: &Connection) -> Vec<ReleasePromotionRecord> {
+        facts::load_release_promotions(connection)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.origin == "image-builtin")
+            .collect()
+    }
+
+    #[cfg(unix)]
+    const RELEASE_A: &str = "aaaaaaaaaaaaaaaa";
+    #[cfg(unix)]
+    const RELEASE_B: &str = "bbbbbbbbbbbbbbbb";
+    #[cfg(unix)]
+    const RELEASE_C: &str = "cccccccccccccccc";
+
+    #[cfg(unix)]
+    #[test]
+    fn image_builtin_from_uses_db_current_when_symlink_targets_to() {
+        // issue 情境：DB current=A（最後 adoption），symlink 指 B（== to）→ from=A。
+        let directory = tempfile::tempdir().unwrap();
+        let config = image_from_config(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let (a, b) = (
+            image_from_manifest(RELEASE_A),
+            image_from_manifest(RELEASE_B),
+        );
+        write::record_release_manifest(&connection, &a).unwrap();
+        write::record_release_manifest(&connection, &b).unwrap();
+        let image_a = BuildId(Digest::of(b"image-a"));
+        let image_b = BuildId(Digest::of(b"image-b"));
+        write::record_image_adoption(&connection, &image_a, &a.release, None).unwrap();
+        point_release_current(&config, RELEASE_B);
+
+        consider_image(&connection, &config, &b, image_b).unwrap();
+
+        let promotions = image_builtin_promotions(&connection);
+        assert_eq!(promotions.len(), 1);
+        assert_eq!(promotions[0].from, Some(ReleaseId(RELEASE_A.into())));
+        assert_eq!(promotions[0].to, ReleaseId(RELEASE_B.into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_builtin_from_prefers_symlink_over_db_current() {
+        // symlink 指 C（≠ to）時取 symlink，不看 DB current（A）。
+        let directory = tempfile::tempdir().unwrap();
+        let config = image_from_config(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let (a, b) = (
+            image_from_manifest(RELEASE_A),
+            image_from_manifest(RELEASE_B),
+        );
+        write::record_release_manifest(&connection, &a).unwrap();
+        write::record_release_manifest(&connection, &b).unwrap();
+        let image_a = BuildId(Digest::of(b"image-a"));
+        let image_b = BuildId(Digest::of(b"image-b"));
+        write::record_image_adoption(&connection, &image_a, &a.release, None).unwrap();
+        point_release_current(&config, RELEASE_C);
+
+        consider_image(&connection, &config, &b, image_b).unwrap();
+
+        let promotions = image_builtin_promotions(&connection);
+        assert_eq!(promotions.len(), 1);
+        assert_eq!(promotions[0].from, Some(ReleaseId(RELEASE_C.into())));
+        assert_eq!(promotions[0].to, ReleaseId(RELEASE_B.into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_builtin_from_takes_symlink_when_db_is_empty() {
+        // DB 沒有 promotion 與 adoption：symlink 指 A（≠ to）→ from=A。
+        let directory = tempfile::tempdir().unwrap();
+        let config = image_from_config(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let b = image_from_manifest(RELEASE_B);
+        write::record_release_manifest(&connection, &b).unwrap();
+        point_release_current(&config, RELEASE_A);
+
+        consider_image(&connection, &config, &b, BuildId(Digest::of(b"image-b"))).unwrap();
+
+        let promotions = image_builtin_promotions(&connection);
+        assert_eq!(promotions.len(), 1);
+        assert_eq!(promotions[0].from, Some(ReleaseId(RELEASE_A.into())));
+        assert_eq!(promotions[0].to, ReleaseId(RELEASE_B.into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_builtin_seed_with_symlink_at_to_records_adoption_without_promotion() {
+        // DB 空白且 symlink 已指 builtin：維持 seed 分支，只寫 adoption，不建 promotion。
+        let directory = tempfile::tempdir().unwrap();
+        let config = image_from_config(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let b = image_from_manifest(RELEASE_B);
+        write::record_release_manifest(&connection, &b).unwrap();
+        point_release_current(&config, RELEASE_B);
+        let image_b = BuildId(Digest::of(b"image-b"));
+
+        consider_image(&connection, &config, &b, image_b).unwrap();
+
+        assert!(image_builtin_promotions(&connection).is_empty());
+        let adoptions = facts::load_image_adoptions(&connection).unwrap();
+        assert_eq!(adoptions.len(), 1);
+        assert_eq!(adoptions[0].2, ReleaseId(RELEASE_B.into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_builtin_from_is_none_when_symlink_and_db_both_equal_to() {
+        // symlink＝to 且 DB current＝to（healthy 的 to=B）→ from=None，不寫 from=to。
+        let directory = tempfile::tempdir().unwrap();
+        let config = image_from_config(directory.path());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let (a, b) = (
+            image_from_manifest(RELEASE_A),
+            image_from_manifest(RELEASE_B),
+        );
+        write::record_release_manifest(&connection, &a).unwrap();
+        write::record_release_manifest(&connection, &b).unwrap();
+        let image_a = BuildId(Digest::of(b"image-a"));
+        let image_b = BuildId(Digest::of(b"image-b"));
+        write::record_image_adoption(&connection, &image_a, &a.release, None).unwrap();
+        switched_promotion(
+            &connection,
+            &config,
+            "promotion-healthy",
+            RELEASE_A,
+            RELEASE_B,
+            "healthy-backup",
+        );
+        connection
+            .execute(
+                "UPDATE release_promotions SET state = 'healthy' WHERE promotion_id = ?1",
+                ["promotion-healthy"],
+            )
+            .unwrap();
+        point_release_current(&config, RELEASE_B);
+
+        consider_image(&connection, &config, &b, image_b).unwrap();
+
+        let promotions = image_builtin_promotions(&connection);
+        assert_eq!(promotions.len(), 1);
+        assert_eq!(promotions[0].from, None);
+        assert_eq!(promotions[0].to, ReleaseId(RELEASE_B.into()));
     }
 
     fn fixture_config(root: &str) -> DaemonConfig {

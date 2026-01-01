@@ -1,0 +1,1 @@
+- `thala-ctl restore-backup` 的首行結論改寫入 stdout，不再落到 stderr 而只剩通用的「安全檢查拒絕」或「命令失敗」：非法檔名為 `FAILED`（退出碼 2）、容器仍在執行與缺 `THALA_IMAGE` 為 `REFUSED`（退出碼 3）、還原失敗為 `FAILED`（退出碼 4），docker run 的內層輸出維持縮排接在結論之後。

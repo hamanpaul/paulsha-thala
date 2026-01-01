@@ -221,6 +221,9 @@ esac
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // 夾具各自持有 object 目錄；外層 harness 的共享 object 設定會讓本機 clone 誤判非 repo。
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .output()
             .unwrap();
         assert!(

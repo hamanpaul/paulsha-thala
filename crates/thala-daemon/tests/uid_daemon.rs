@@ -590,11 +590,17 @@ fn root_fixture_has_core_owned_git_layout() {
         assert_eq!(metadata.uid(), common::TEST_CORE_UID, "{name}");
         assert_eq!(metadata.mode() & 0o022, 0, "{name}");
     }
-    let status = std::process::Command::new("git")
+    let output = std::process::Command::new("git")
+        .arg("-c")
+        .arg(format!("safe.directory={}", config.repo_dir))
         .args(["-C", &config.repo_dir, "worktree", "prune"])
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     for name in ["config", "refs", "worktrees", "hooks", "info", "logs"] {
         let metadata =
             fs::symlink_metadata(Path::new(&config.repo_dir).join(".git").join(name)).unwrap();

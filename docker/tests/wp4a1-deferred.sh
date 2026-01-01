@@ -736,7 +736,8 @@ assert pathlib.Path('/proc', sys.argv[1], 'stat').exists(), ready
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
     stream.settimeout(5)
     stream.connect(ready['monitor_endpoint'])
-    stream.sendall(b'{"protocol":2,"query":{"query":"runtime_status"}}\n')
+    wire = json.loads(pathlib.Path('/opt/thala/builtin-release/manifest.json').read_text())['monitor_wire']
+    stream.sendall(json.dumps({'protocol': wire, 'query': {'query': 'runtime_status'}}).encode() + b'\n')
     with stream.makefile('rb') as reply:
         status = json.loads(reply.readline())['runtime_status']
 instance = status['runtime_instance_id']

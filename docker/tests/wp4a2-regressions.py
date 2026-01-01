@@ -845,7 +845,9 @@ process_snapshot() {
             db.execute('INSERT INTO runtime_instances VALUES(?, ?, ?, 1)', (instance, 'injected', epoch))
             db.commit()
             db.close()
-            source = source.replace('/state/', directory + '/').replace('/run/thala/', directory + '/')
+            (root / 'manifest.json').write_text(json.dumps({'monitor_wire': 41}))
+            source = (source.replace('/state/', directory + '/').replace('/run/thala/', directory + '/')
+                      .replace('/opt/thala/builtin-release/', directory + '/'))
             for runtime in (instance, 'ri-ignored-injection'):
                 with self.subTest(runtime=runtime):
                     reply = json.dumps({'runtime_status': {'runtime_instance_id': runtime}}).encode() + b'\n'
@@ -856,6 +858,8 @@ process_snapshot() {
                         if runtime == instance:
                             exec(compile(source, 'runtime-instance-verifier', 'exec'), {})
                             self.assertEqual(output.getvalue().strip(), instance)
+                            sent = stream.sendall.call_args.args[0]
+                            self.assertEqual(json.loads(sent), {'protocol': 41, 'query': {'query': 'runtime_status'}})
                         else:
                             with self.assertRaises(AssertionError):
                                 exec(compile(source, 'runtime-instance-verifier', 'exec'), {})

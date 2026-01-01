@@ -105,7 +105,15 @@ case "$2" in
     else
       printf 'UnitFileState=disabled\nActiveState=inactive\nMainPID=0\n'
     fi ;;
-  disable) : > "${0%/*}/service-disabled" ;;
+  disable)
+    # late-work 內的檔案在第一次 disable 時才出現在 coordinator，
+    # 模擬第一次掃描之後、入口停用之前建立的新工作。
+    if [ -d "${0%/*}/late-work" ]; then
+      for late in "${0%/*}"/late-work/*; do
+        [ -e "$late" ] && mv -f "$late" "${0%/*}/resident/coordinator/"
+      done
+    fi
+    : > "${0%/*}/service-disabled" ;;
   enable) rm -f "${0%/*}/service-disabled" ;;
   start) : ;;
   *) exit 1 ;;
@@ -1085,6 +1093,119 @@ fn rehearsal_step9_stop_then_abort() {
     assert_eq!(fs::read_to_string(&log_path).unwrap(), log);
     assert_eq!(snapshot(&watched), before);
     assert!(r.journal().aborted);
+}
+
+/// C9-R1（驗收 (b)）：第一次掃描之後、入口停用之前出現新工作，
+/// 第二次掃描必須看見並停止，且不刪除任何東西。
+#[test]
+fn rehearsal_c9_r1_new_work_after_first_scan_stops_without_deletion() {
+    use super::{InstallerStepKind, InstallerStopReason};
+    use serde_json::{json, Value};
+
+    let workflow = json!({
+        "run_id": "late-run", "work_id": "w", "repo": "r", "claim_key": "claim:v1:x",
+        "workspace_root": "/srv/demo", "combo": "feature-oneshot",
+        "current_phase": "build", "steps": [], "issue_refs": [], "openspec_refs": [],
+        "pr_refs": [], "attempts": {}, "evidence_refs": [], "facets": [],
+        "gate_status": "pending", "created_at": "t", "updated_at": "t",
+        "status": "ongoing"
+    });
+    let jobs_doc = |jobs: Vec<Value>, workflows: Vec<Value>| {
+        json!({"schema_version": 2, "jobs": jobs, "slices": [], "workflows": workflows,
+               "legacy_records": {}})
+        .to_string()
+    };
+    let journal_doc = json!({
+        "schema": "cortex-delivery-journal/v1",
+        "runs": {"late-run": {
+            "run_id": "late-run", "claim_key": "k", "snapshot_hash": "h",
+            "source_revisions": {}, "provider_revision": "p", "authority_digest": "d",
+            "workflow_step_ids": [], "ship": {"phase": "pushed"}
+        }}
+    })
+    .to_string();
+    let scenarios = [
+        (
+            "jobs.json",
+            jobs_doc(vec![], vec![workflow]),
+            InstallerStopReason::NonTerminalClaims,
+            (1, 0, 0),
+        ),
+        (
+            "jobs.json",
+            jobs_doc(
+                vec![json!({"job_id": "late-job", "status": "running"})],
+                vec![],
+            ),
+            InstallerStopReason::ActiveAttempts,
+            (0, 1, 0),
+        ),
+        (
+            "delivery-journal.json",
+            journal_doc,
+            InstallerStopReason::PendingEffects,
+            (0, 0, 1),
+        ),
+    ];
+    for (file, content, reason, post) in scenarios {
+        let r = Rehearsal::new();
+        let f = &r.f;
+        let calls: Rc<RefCell<Vec<String>>> = Rc::default();
+        let fault = Rc::new(Cell::new(false));
+        let late_dir = r.dir.path().join("late-work");
+        fs::create_dir_all(&late_dir).unwrap();
+        fs::write(late_dir.join(file), &content).unwrap();
+        let mut watched: Vec<PathBuf> = f.roots.to_vec();
+        watched.extend(outside_paths(f));
+        watched.push(f.repo.join(".git/refs/heads/listed"));
+        watched.push(f.repo.join(".git/worktrees/listed-worktree"));
+        let watched: Vec<&Path> = watched.iter().map(PathBuf::as_path).collect();
+        let before = snapshot(&watched);
+
+        let stopped = r.dispatch(false, false, &calls, &fault);
+        assert_eq!(stopped.unwrap(), 3, "{reason:?}");
+        let run = r.journal();
+        assert_eq!(run.stopped, Some(reason.clone()));
+        assert_eq!(run.step, InstallerStepKind::StopIfAnyFailed, "{reason:?}");
+        assert!(!run.deletion_started, "{reason:?}");
+        let shape = |scan: &super::LegacyScanRecord| {
+            (
+                scan.non_terminal_claims.len(),
+                scan.active_attempts,
+                scan.pending_effects,
+            )
+        };
+        assert_eq!(
+            shape(run.first_scan.as_ref().unwrap()),
+            (0, 0, 0),
+            "{reason:?}"
+        );
+        assert_eq!(
+            shape(run.post_shutdown_scan.as_ref().unwrap()),
+            post,
+            "{reason:?}"
+        );
+        assert!(
+            calls.borrow().iter().all(|c| !c.starts_with("remove_")),
+            "{:?}",
+            calls.borrow()
+        );
+        assert_eq!(
+            fs::read_to_string(f.home.join("coordinator").join(file)).unwrap(),
+            content
+        );
+
+        assert_eq!(
+            r.dispatch(false, true, &calls, &fault).unwrap(),
+            0,
+            "{reason:?}"
+        );
+        assert_eq!(snapshot(&watched), before, "{reason:?}");
+        assert_eq!(
+            fs::read_to_string(f.home.join("coordinator").join(file)).unwrap(),
+            content
+        );
+    }
 }
 
 /// 結束時一定 kill 並回收測試自己 spawn 的程序。

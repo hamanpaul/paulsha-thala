@@ -31,7 +31,7 @@ fn count(connection: &rusqlite::Connection, sql: &str) -> i64 {
     connection.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
-/// 讀五張表的全部欄位，並先檢查驗收 (e) 的預留、帳本與稽核不變式。
+/// 讀九張表與兩種 snapshot 的全部欄位，並先檢查驗收 (e) 的預留、帳本與稽核不變式。
 fn snapshot(connection: &rusqlite::Connection) -> Tables {
     for audit in thala_store::facts::load_reservation_audit(connection, now_unix()).unwrap() {
         assert!(audit.double_settled.is_empty());
@@ -44,41 +44,26 @@ fn snapshot(connection: &rusqlite::Connection) -> Tables {
     assert!(thala_store::facts::mutation_audit_findings(connection)
         .unwrap()
         .is_empty());
-    // 每個 current job：恰好一筆未釋放的訂閱預留、一筆 reserve，沒有 settle 與 release。
-    assert_eq!(
-        count(
-            connection,
-            "SELECT count(*) FROM jobs j WHERE j.is_current = 1 AND (
-             (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 1 OR
-             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'reserve') != 1 OR
-             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind IN ('settle', 'release')) != 0)"
-        ),
-        0,
-        "current job 的預留不符"
-    );
-    // 每個被取代的 job：恰好一筆 release，訂閱預留（若有）都已釋放。
-    assert_eq!(
-        count(
-            connection,
-            "SELECT count(*) FROM jobs j WHERE j.is_current = 0 AND (
-             (SELECT count(*) FROM budget_ledger l WHERE l.reservation_id = j.reservation_id AND l.kind = 'release') != 1 OR
-             (SELECT count(*) FROM subscription_reservations s WHERE s.job_id = j.job_id AND s.attempt = j.attempt AND s.released_seq IS NULL) != 0)"
-        ),
-        0,
-        "被取代 job 的釋放不符"
-    );
+    check_every_job(connection);
     [
         "jobs",
         "budget_ledger",
         "subscription_reservations",
         "job_selection_traces",
         "scheduling_events",
+        "job_results",
+        "job_result_clock",
+        "job_usage",
+        "candidates",
     ]
     .iter()
-    .map(|table| {
-        let mut statement = connection
-            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
-            .unwrap();
+    .map(|table| format!("SELECT * FROM {table} ORDER BY rowid"))
+    .chain(std::iter::once(
+        "SELECT * FROM snapshots WHERE kind IN ('quota', 'agent_capability') ORDER BY rowid"
+            .to_owned(),
+    ))
+    .map(|sql| {
+        let mut statement = connection.prepare(&sql).unwrap();
         let columns = statement.column_count();
         statement
             .query_map([], |row| {
@@ -91,6 +76,86 @@ fn snapshot(connection: &rusqlite::Connection) -> Tables {
             .unwrap()
     })
     .collect()
+}
+
+/// 逐一檢查全部 job 的帳本、訂閱預留、結果、用量與終態時間列數（驗收 (a)）。
+fn check_every_job(connection: &rusqlite::Connection) {
+    let jobs = connection
+        .prepare("SELECT job_id, attempt, is_current, reservation_id, agent_harness FROM jobs")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)? == 1,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    for (job, attempt, current, reservation, harness) in jobs {
+        let ledger = |kind: &str| {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = ?2",
+                    rusqlite::params![reservation, kind],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let per_job = |table: &str| {
+            connection
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE job_id = ?1 AND attempt = ?2"),
+                    rusqlite::params![job, attempt],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let held = per_job("subscription_reservations");
+        let unreleased: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM subscription_reservations WHERE job_id = ?1 AND attempt = ?2 AND released_seq IS NULL",
+                rusqlite::params![job, attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let subscription = i64::from(harness != "local");
+        let label = format!("job {job}@{attempt} current={current}");
+        let counts = [
+            ledger("reserve"),
+            ledger("settle"),
+            ledger("release"),
+            per_job("job_results"),
+            per_job("job_usage"),
+            per_job("job_result_clock"),
+            held,
+            unreleased,
+        ];
+        if counts[3] > 0 {
+            // 已收取：各一筆，訂閱預留已釋放。
+            assert_eq!(
+                counts,
+                [1, 1, 1, 1, 1, 1, subscription, 0],
+                "{label} 已收取"
+            );
+        } else if current {
+            assert_eq!(
+                counts,
+                [1, 0, 0, 0, 0, 0, subscription, subscription],
+                "{label} 未收取"
+            );
+        } else {
+            assert_eq!(counts[2], 1, "{label} 被取代須恰好一筆 release");
+            assert_eq!(
+                (counts[3], counts[4], counts[5], counts[7]),
+                (0, 0, 0, 0),
+                "{label} 被取代"
+            );
+        }
+    }
 }
 
 /// 單一 job 在四張表的所有列（帳本以該 job 的 reservation_id 取）。
@@ -315,6 +380,10 @@ fn adopt_plan(connection: &rusqlite::Connection, claim: &thala_domain::ids::Clai
 
 /// 以內建的 scheduling.json 為底，只保留 `keep` 內 harness 的模型，改 revision 後以 stable 啟用。
 fn set_policy(env: &mut Env, revision: &str, keep: &[&str]) {
+    set_policy_profile(env, revision, keep, ProfileNameKind::Stable);
+}
+
+fn set_policy_profile(env: &mut Env, revision: &str, keep: &[&str], profile: ProfileNameKind) {
     let mut policy =
         SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
     policy.revision = revision.into();
@@ -329,7 +398,7 @@ fn set_policy(env: &mut Env, revision: &str, keep: &[&str]) {
     thala_store::write::activate_scheduling_policy(
         &env.connection,
         &policy.revision,
-        ProfileNameKind::Stable,
+        profile,
         previous,
         &NonEmptyString::new("測試").unwrap(),
         now,
@@ -359,22 +428,6 @@ fn dispatch_crash_keeps_rotation_and_frozen_binding() {
         "輪替偏向別人後，已預留的 job 仍須凍結"
     );
     let all = current_jobs(&env.connection);
-    for r in env
-        .connection
-        .prepare("SELECT kind, claim_id, detail_json FROM scheduling_events")
-        .unwrap()
-        .query_map([], |r| {
-            Ok(format!(
-                "{:?} {:?} {:?}",
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?
-            ))
-        })
-        .unwrap()
-    {
-        eprintln!("EV {}", r.unwrap());
-    }
     assert_eq!(
         all.iter().map(|job| job.2.as_str()).collect::<Vec<_>>(),
         ["claude", "codex", "claude"]
@@ -512,4 +565,476 @@ fn launch_pending_binding_survives_policy_switch() {
     let settled = snapshot(&env.connection);
     restart(&env.runtime, &env.config);
     assert_eq!(snapshot(&env.connection), settled);
+}
+
+// ---- 收取（harvest）交易前後中止的恢復測試（設計 §12.4 第 6 點）----
+
+const WEEK: u64 = 3 * 24 * 3600;
+
+fn reset_unix() -> u64 {
+    now_unix() + WEEK
+}
+
+/// 寫入 claude 週剩餘 80、codex 40 的 Quota snapshot，讓 balanced 策略讓每張 claim 都先選 claude。
+fn seed_quota(env: &Env, reset: u64) {
+    for (harness, model, remaining) in [("claude", CLAUDE_MODEL, 80), ("codex", CODEX_MODEL, 40)] {
+        let now = now_unix();
+        thala_store::write::insert_snapshot_if_changed(
+            &env.connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(thala_domain::resource::SubscriptionAvailability {
+                subscription: harness.into(),
+                agent_model: AgentModel {
+                    harness: harness.into(),
+                    model: model.into(),
+                },
+                weekly_remaining_pct: Some(remaining),
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: Some(reset),
+                five_hour_reset_unix: None,
+                observed_unix: Some(now),
+                valid_until_unix: Some(reset),
+                weekly_observed_unix: Some(now),
+                five_hour_observed_unix: None,
+            }),
+            now,
+        )
+        .unwrap();
+    }
+}
+
+/// 每個 harness 最新的 Quota snapshot。
+fn latest_quota(
+    connection: &rusqlite::Connection,
+    harness: &str,
+) -> thala_domain::resource::SubscriptionAvailability {
+    let mut statement = connection
+        .prepare("SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC, rowid DESC")
+        .unwrap();
+    let bodies = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    bodies
+        .iter()
+        .filter_map(
+            |body| match serde_json::from_str::<SnapshotBody>(body).unwrap() {
+                SnapshotBody::Quota(quota) => Some(quota),
+                _ => None,
+            },
+        )
+        .find(|quota| quota.agent_model.harness == harness)
+        .expect("有該 harness 的 Quota snapshot")
+}
+
+fn success_scenario() -> serde_json::Value {
+    let stdout = [
+        serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.55,"resetsAt":now_unix() + WEEK}}}}),
+        serde_json::json!({"type":"result","total_cost_usd":0.0123,"usage":{"input_tokens":1234,"output_tokens":567,"cache_read_input_tokens":89,"cache_creation_input_tokens":21}}),
+    ]
+    .iter()
+    .map(|line| line.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    serde_json::json!({
+        "paid_call": false, "model": CLAUDE_MODEL, "harness_from_executable": true,
+        "claude_assistant_identity": true, "payload": {}, "stdout": stdout,
+        "write_file": "m6-output.txt", "write_content": "m6 candidate\n",
+        "git_actions": [["add", "m6-output.txt"], ["commit", "-m", "m6 candidate"]],
+    })
+}
+
+fn failure_scenario(stderr: &str) -> serde_json::Value {
+    serde_json::json!({
+        "paid_call": false, "model": CLAUDE_MODEL, "harness_from_executable": true,
+        "claude_assistant_identity": true, "stderr": stderr, "exit_code": 1,
+    })
+}
+
+/// 把假 claude harness 接進設定；不設 THALA_FAKE_AS，才會用正式的 claude 標記表。
+fn install_fake_claude(env: &mut Env, scenario: &serde_json::Value) {
+    let path = env.runtime.write_scenario(scenario).unwrap();
+    let mut vars = env.runtime.fake_harness_env("claude", &path).unwrap();
+    vars.retain(|(key, _)| key != "THALA_FAKE_AS");
+    common::launch::add_fake_harness_environment(&mut env.config, vars);
+    env.config.inherited_env.remove("THALA_FAKE_AS");
+}
+
+/// 啟動指定 claim 的 current claude job 並等 wrapper 結束，得到已結束、尚未收取的 job。
+fn finish_job(env: &Env, job_id: &str) {
+    let claim = current_jobs(&env.connection)
+        .into_iter()
+        .find(|job| job.1 == job_id)
+        .unwrap()
+        .0;
+    let facts =
+        thala_store::facts::load_claim_facts(&env.connection, &claim.as_str().into()).unwrap();
+    let job = facts
+        .jobs
+        .iter()
+        .find(|job| job.current && job.r#ref.job.as_ref() == job_id)
+        .unwrap();
+    for mut wrapper in
+        common::core_loop::launch_fake_ready_job(&env.config, &env.connection, INSTANCE, job)
+            .unwrap()
+    {
+        assert!(wrapper.wait().unwrap().success());
+    }
+}
+
+/// 以 balanced 策略與 claude／codex 額度，讓 `claims` 張 claim 各預留一個 claude job（每張各中止一次）。
+/// 第一個 job 派出後立刻以假 harness 啟動並等 wrapper 結束（已結束、尚未收取），其餘只預留。
+fn reserve_claude(
+    claims: usize,
+    scenario: &serde_json::Value,
+) -> (Env, Vec<(String, String, String)>) {
+    let mut env = setup(claims);
+    set_policy_profile(
+        &mut env,
+        "recovery-balanced",
+        &["claude", "codex"],
+        ProfileNameKind::Balanced,
+    );
+    seed_quota(&env, reset_unix());
+    install_fake_claude(&mut env, scenario);
+    for round in 1..=claims {
+        crash(&env.runtime, &mut env.config, "core_dispatch_after_commit");
+        let reserved = current_jobs(&env.connection);
+        assert_eq!(reserved.len(), round);
+        assert!(reserved.iter().all(|job| job.2 == "claude"));
+        if round == 1 {
+            finish_job(&env, &reserved[0].1);
+        }
+    }
+    let jobs = current_jobs(&env.connection);
+    (env, jobs)
+}
+
+fn harvested(connection: &rusqlite::Connection, job_id: &str) -> bool {
+    count(
+        connection,
+        &format!("SELECT count(*) FROM job_results WHERE job_id = '{job_id}'"),
+    ) > 0
+}
+
+/// 單一 job 在結果、用量、終態時間、帳本、訂閱預留與 candidate 的列內容。
+fn harvest_rows(connection: &rusqlite::Connection, job_id: &str) -> Vec<Vec<String>> {
+    let queries = [
+        "SELECT * FROM job_results WHERE job_id = ?1",
+        "SELECT * FROM job_usage WHERE job_id = ?1",
+        "SELECT * FROM job_result_clock WHERE job_id = ?1",
+        "SELECT * FROM subscription_reservations WHERE job_id = ?1",
+        "SELECT l.* FROM budget_ledger l WHERE l.reservation_id IN (SELECT reservation_id FROM jobs WHERE job_id = ?1)",
+        "SELECT candidate_id, kind, tree_id, base_commit, work_diff_id, lineage_json, created_seq FROM candidates WHERE accepted_job_id = ?1 OR claim_id IN (SELECT claim_id FROM jobs WHERE job_id = ?1)",
+    ];
+    let mut rows = Vec::new();
+    for sql in queries {
+        let mut statement = connection.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        rows.extend(
+            statement
+                .query_map([job_id], |row| {
+                    (0..columns)
+                        .map(|i| Ok(format!("{:?}", row.get_ref(i)?)))
+                        .collect()
+                })
+                .unwrap()
+                .collect::<Result<Vec<Vec<String>>, _>>()
+                .unwrap(),
+        );
+    }
+    rows
+}
+
+fn derive(
+    env: &Env,
+    claim: &str,
+) -> (
+    thala_domain::facts::ClaimFacts,
+    thala_domain::next_step::NextStep,
+) {
+    let facts = thala_store::facts::load_claim_facts(&env.connection, &claim.into()).unwrap();
+    let git = thala_git::cli::GitCli::open(&env.runtime.repo_dir).unwrap();
+    match thala_domain::next_step::derive_next_step(
+        &facts,
+        &git,
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => (facts, step),
+        other => panic!("claim 不應關閉：{other:?}"),
+    }
+}
+
+fn daily(
+    connection: &rusqlite::Connection,
+    seq: thala_domain::ids::Seq,
+) -> thala_domain::projection::DailySummaryView {
+    // 固定的右界，讓不同時間點的查詢可以逐值比較。
+    thala_store::facts::load_daily_summary(connection, 0, 4_000_000_000, seq).unwrap()
+}
+
+/// 該 job 已收取的 attempt。
+fn harvested_attempt(connection: &rusqlite::Connection, job_id: &str) -> u32 {
+    connection
+        .query_row(
+            "SELECT attempt FROM job_results WHERE job_id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// 提交前中止必須完全回滾；提交後中止時該 job 已收取。回傳（兩次中止當時的序號，提交後 snapshot）。
+fn crash_both_points(
+    env: &mut Env,
+    job_id: &str,
+) -> ((thala_domain::ids::Seq, thala_domain::ids::Seq), Tables) {
+    let before = snapshot(&env.connection);
+    assert!(!harvested(&env.connection, job_id));
+    crash(&env.runtime, &mut env.config, "core_harvest_before_commit");
+    assert_eq!(snapshot(&env.connection), before, "提交前中止必須完全回滾");
+    let before_seq = thala_store::facts::load_current_facts_seq(&env.connection).unwrap();
+    crash(&env.runtime, &mut env.config, "core_harvest_after_commit");
+    assert!(
+        harvested(&env.connection, job_id),
+        "提交後中止：該 job 已收取"
+    );
+    let committed = snapshot(&env.connection);
+    let after_seq = thala_store::facts::load_current_facts_seq(&env.connection).unwrap();
+    ((before_seq, after_seq), committed)
+}
+
+fn restart_twice(env: &Env, committed: &Tables) -> Tables {
+    restart(&env.runtime, &env.config);
+    let settled = snapshot(&env.connection);
+    assert_ne!(&settled, committed, "重啟後 Core 應處理收取的後續");
+    restart(&env.runtime, &env.config);
+    assert_eq!(snapshot(&env.connection), settled, "再次重啟資料不得改變");
+    settled
+}
+
+#[test]
+fn harvest_crash_collects_success_once() {
+    let (mut env, jobs) = reserve_claude(1, &success_scenario());
+    let job_id = jobs[0].1.clone();
+    let reset = latest_quota(&env.connection, "claude").weekly_reset_unix;
+    let ((before_seq, seq), committed) = crash_both_points(&mut env, &job_id);
+    let quota = latest_quota(&env.connection, "claude");
+    assert_eq!(
+        (quota.weekly_remaining_pct, quota.weekly_reset_unix),
+        (Some(45), reset)
+    );
+    let rows = harvest_rows(&env.connection, &job_id);
+    let at_crash = daily(&env.connection, seq);
+    assert_eq!(at_crash.usage.len(), 1, "提交後中止時用量已有一筆");
+    let early = daily(&env.connection, before_seq);
+    assert!(early.usage.is_empty(), "提交前中止時沒有用量");
+
+    restart_twice(&env, &committed);
+    assert_eq!(
+        harvest_rows(&env.connection, &job_id),
+        rows,
+        "收取內容重啟前後相同"
+    );
+    assert_eq!(daily(&env.connection, seq), at_crash);
+    assert_eq!(daily(&env.connection, before_seq), early);
+    let quota = latest_quota(&env.connection, "claude");
+    assert_eq!(
+        (quota.weekly_remaining_pct, quota.weekly_reset_unix),
+        (Some(45), reset)
+    );
+    let accepted = count(
+        &env.connection,
+        "SELECT count(*) FROM candidates WHERE accepted_seq IS NOT NULL",
+    );
+    assert_eq!(accepted, 1, "恰好一個 accepted candidate");
+    assert_eq!(
+        count(
+            &env.connection,
+            "SELECT count(DISTINCT job_id) FROM jobs WHERE stage_id != 'build'"
+        ),
+        1,
+        "build 以外恰好一個 job"
+    );
+    assert_eq!(
+        count(
+            &env.connection,
+            "SELECT count(*) FROM jobs WHERE stage_id != 'build' AND agent_harness = 'local'"
+        ),
+        1,
+        "那個 job 是單元 gate"
+    );
+    let latest = thala_store::facts::load_current_facts_seq(&env.connection).unwrap();
+    let summary = daily(&env.connection, latest);
+    assert_eq!(summary.usage.len(), 1);
+    let usage = &summary.usage[0];
+    assert_eq!(
+        (
+            usage.harness.as_str(),
+            usage.attempts,
+            usage.unobserved_attempts
+        ),
+        ("claude", 1, 0)
+    );
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens
+        ),
+        (Some(1234), Some(567), Some(89), Some(21))
+    );
+    assert!(
+        summary.api_spend.is_empty(),
+        "訂閱的 total_cost_usd 不算 API 花費"
+    );
+    let performance = thala_store::facts::load_model_performance(&env.connection).unwrap();
+    assert_eq!(performance.models.len(), 1);
+    let progress = &performance.models[0].builder_progress;
+    assert_eq!(
+        (progress.numerator, progress.denominator, progress.missing),
+        (1, 1, 0)
+    );
+}
+
+#[test]
+fn harvest_crash_after_quota_exhaustion_reassigns_once() {
+    let (mut env, jobs) = reserve_claude(1, &failure_scenario("weekly quota exhausted"));
+    let reset = latest_quota(&env.connection, "claude").weekly_reset_unix;
+    let (claim, job_id) = (jobs[0].0.clone(), jobs[0].1.clone());
+    let (_, committed) = crash_both_points(&mut env, &job_id);
+    let quota = latest_quota(&env.connection, "claude");
+    assert_eq!(
+        (quota.weekly_remaining_pct, quota.weekly_reset_unix),
+        (Some(0), reset)
+    );
+    restart_twice(&env, &committed);
+    let quota = latest_quota(&env.connection, "claude");
+    assert_eq!(
+        (quota.weekly_remaining_pct, quota.weekly_reset_unix),
+        (Some(0), reset)
+    );
+    let (facts, step) = derive(&env, &claim);
+    let stage = facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref.job.as_ref() == job_id)
+        .unwrap()
+        .stage
+        .clone();
+    assert_eq!(step.trace.reconciled.retry_counts.get(&stage), Some(&1));
+    let failed_attempt = harvested_attempt(&env.connection, &job_id);
+    let successors: Vec<_> = facts
+        .jobs
+        .iter()
+        .filter(|job| job.r#ref.job.as_ref() == job_id && job.r#ref.attempt > failed_attempt)
+        .collect();
+    assert_eq!(successors.len(), 1);
+    let successor = successors[0];
+    assert_eq!(successor.agent_model.harness, "codex");
+    assert!(successor.current);
+    assert!(matches!(
+        successor.state,
+        thala_domain::job::JobState::Ready
+    ));
+    let trace = thala_store::facts::load_job_selection_trace(&env.connection, &successor.r#ref)
+        .unwrap()
+        .expect("有選模紀錄");
+    assert_eq!(
+        trace.reason,
+        Some(thala_domain::next_step::ProduceReason::Reassign)
+    );
+}
+
+#[test]
+fn harvest_crash_after_auth_failure_stops_the_subscription_once() {
+    let (mut env, jobs) = reserve_claude(2, &failure_scenario("authentication required"));
+    let (failed_claim, failed_job) = (jobs[0].0.clone(), jobs[0].1.clone());
+    let other_job = jobs[1].1.clone();
+    let (_, committed) = crash_both_points(&mut env, &failed_job);
+    let login_required = |env: &Env| {
+        count(
+            &env.connection,
+            "SELECT count(*) FROM snapshots WHERE kind = 'agent_capability' AND body_json LIKE '%login_required%'",
+        )
+    };
+    assert_eq!(login_required(&env), 1);
+    restart_twice(&env, &committed);
+    assert_eq!(login_required(&env), 1);
+    let doctor = common::cli::run(&env.runtime, &env.config, &["doctor", "--json"]).unwrap();
+    let stdout = String::from_utf8(doctor.stdout).unwrap();
+    assert_eq!(
+        stdout.matches("claude：真實 job 認證失敗").count(),
+        1,
+        "{stdout}"
+    );
+
+    let (_, step) = derive(&env, &failed_claim);
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    thala_domain::job::FailureClass::Auth
+                )
+            }
+        )),
+        "{:?}",
+        step.actions()
+    );
+    let failed_attempt = harvested_attempt(&env.connection, &failed_job);
+    let attempts = |job_id: &str| -> Vec<(u32, bool, String)> {
+        env.connection
+            .prepare("SELECT attempt, is_current, agent_harness FROM jobs WHERE job_id = ?1 ORDER BY attempt")
+            .unwrap()
+            .query_map([job_id], |row| {
+                Ok((row.get(0)?, row.get::<_, i64>(1)? == 1, row.get(2)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        attempts(&failed_job),
+        [(failed_attempt, true, "claude".to_owned())],
+        "失敗的 job 沒有後繼"
+    );
+    let other = attempts(&other_job);
+    assert_eq!(other.len(), 2, "{other:?}");
+    assert_eq!(
+        (other[0].1, other[0].2.as_str()),
+        (false, "claude"),
+        "原本的 claude job 被取代"
+    );
+    assert_eq!(
+        (other[1].1, other[1].2.as_str()),
+        (true, "codex"),
+        "恰好一個 codex 後繼"
+    );
+    let successor_ref = thala_domain::job::JobRef {
+        job: other_job.as_str().into(),
+        attempt: other[1].0,
+    };
+    let successors = [successor_ref];
+    let trace = thala_store::facts::load_job_selection_trace(&env.connection, &successors[0])
+        .unwrap()
+        .unwrap();
+    let scheduling = trace.scheduling.expect("有排程選模紀錄");
+    assert!(
+        scheduling.reasons.iter().any(|reason| {
+            reason.kind
+                == thala_domain::scheduling::SelectionReasonKind::SubscriptionDoctorUnavailable
+                && reason
+                    .agent_model
+                    .as_ref()
+                    .is_some_and(|model| model.harness == "claude")
+        }),
+        "{:?}",
+        scheduling.reasons
+    );
 }

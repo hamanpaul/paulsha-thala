@@ -716,6 +716,7 @@ fn harvest_job_with_throttle_fence(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestAfterCommit);
     if let Some(path) = planner_diagnostic {
         eprintln!(
             "planner 輸出無效：job {} attempt {} path {}",

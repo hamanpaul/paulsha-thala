@@ -6053,6 +6053,26 @@ pub fn supersede_ready_job(
     immediate(connection, |tx| supersede_ready_job_tx(tx, job, now_unix))
 }
 
+/// 僅在 job 仍為目前的 Ready job 時執行 supersede；過期 facts 回傳 false。
+pub fn supersede_ready_job_if_current(
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    now_unix: u64,
+) -> Result<bool, StoreError> {
+    immediate(connection, |tx| {
+        let current_ready: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND state = 'ready' AND is_current = 1)",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )?;
+        if !current_ready {
+            return Ok(false);
+        }
+        supersede_ready_job_tx(tx, job, now_unix)?;
+        Ok(true)
+    })
+}
+
 /// Persist one usage row per attempt. Replaying identical usage is idempotent; conflicting
 /// values for the same attempt are rejected without replacing the original observation.
 #[allow(clippy::type_complexity)]

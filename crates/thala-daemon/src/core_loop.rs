@@ -653,6 +653,40 @@ fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
     started.elapsed()
 }
 
+#[cfg(feature = "test-support")]
+type BeforeSupersedeHook = Box<dyn FnOnce(&Connection, &thala_domain::job::JobRef)>;
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BEFORE_SUPERSEDE: std::cell::RefCell<Option<BeforeSupersedeHook>> = std::cell::RefCell::new(None);
+}
+
+/// 測試用入口：在 Core 準備 supersede 前執行一次注入的狀態變更。
+#[cfg(feature = "test-support")]
+pub fn process_claim_with_supersede_hook_for_test(
+    connection: &Connection,
+    config: &DaemonConfig,
+    git: &mut GitCli,
+    claim: &thala_domain::ids::ClaimId,
+    now: u64,
+    hook: impl FnOnce(&Connection, &thala_domain::job::JobRef) + 'static,
+) -> io::Result<()> {
+    BEFORE_SUPERSEDE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let result = process_claim(
+        connection,
+        config,
+        "test-runtime",
+        JobIsolation::SameUidOptIn,
+        git,
+        claim,
+        now,
+    );
+    BEFORE_SUPERSEDE.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    result
+}
+
 fn process_claim(
     connection: &Connection,
     config: &DaemonConfig,
@@ -823,7 +857,18 @@ fn process_claim(
     }
     let reconciled = thala_domain::job::reconcile_pending_ready(&facts, &actions, &binding_actions);
     for old in &reconciled.supersede {
-        thala_store::write::supersede_ready_job(connection, old, now).map_err(store_error)?;
+        #[cfg(feature = "test-support")]
+        BEFORE_SUPERSEDE.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(connection, old);
+            }
+        });
+        if !thala_store::write::supersede_ready_job_if_current(connection, old, now)
+            .map_err(store_error)?
+        {
+            // facts 已過期；下一輪重新推導，不能用舊結果派工。
+            return Ok(());
+        }
     }
     // A kept pending Ready row already is the job for its stage. Its effective ReadyJob only
     // carries the row's binding for the view, so dispatching it would add a second Ready row.

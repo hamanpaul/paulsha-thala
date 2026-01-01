@@ -1077,6 +1077,12 @@ fn doctor(connection: &Connection) -> MonitorReply {
                 Ok(entries) => view.entries.extend(entries),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             }
+            match facts::load_runtime_agent_observations(connection) {
+                Ok((records, _)) => view
+                    .entries
+                    .extend(thala_domain::agent::login_required_doctor_entries(&records)),
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            }
             super::m4::disk::augment_doctor(&mut view);
             MonitorReply::Doctor(view)
         }
@@ -1221,6 +1227,54 @@ mod tests {
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn doctor_reports_only_real_job_login_failure() {
+        use thala_domain::agent::{
+            DiscoveryRecord, HarnessKind, LoginState, SkillSupport, UnavailableReasonKind,
+        };
+        use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+        let (root, database, _, _) = fixture();
+        let mut record = DiscoveryRecord {
+            harness: HarnessKind::Codex,
+            cli_present: true,
+            version: Some("1".into()),
+            available_models: vec![],
+            login: LoginState::LoggedOut,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: Default::default(),
+            observed_unix: 1,
+            login_failure_valid_until_unix: None,
+            unavailable_reason: Some(UnavailableReasonKind::LoginRequired),
+        };
+        for expected in [true, false] {
+            thala_store::write::insert_snapshot_if_changed(
+                &database,
+                SnapshotKind::AgentCapability,
+                SnapshotBody::AgentCapability {
+                    available: vec![],
+                    discovered: vec![record.clone()],
+                },
+                1,
+            )
+            .unwrap();
+            let MonitorReply::Doctor(view) =
+                super::query(&database, &MonitorQuery::Doctor, root.path(), root.path())
+            else {
+                panic!("doctor 查詢失敗")
+            };
+            assert_eq!(
+                view.entries
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::AgentUnavailable
+                        && entry.detail.contains("真實 job 認證失敗")),
+                expected
+            );
+            record.unavailable_reason = None;
+            record.login_failure_valid_until_unix = Some(3600);
+        }
     }
 
     #[test]

@@ -1533,6 +1533,18 @@ mod local_root {
         );
     }
 
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與 Core；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_builder_lease_roundtrip() {
+        require_deployment_cgroup();
+        let _guard = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+        super::m4_wp8::builder_roundtrip_deployment(
+            "valid",
+            thala_daemon::config::DeploymentKind::Local,
+        );
+    }
+
     #[test]
     #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
     fn local_straggler_killed_then_lease_released() {
@@ -2963,6 +2975,66 @@ print(shm)
         job
     }
 
+    struct LeaseCheckingTree<'a> {
+        inner: common::launch::TestProcessTree,
+        connection: &'a StoreConnectionReceipt,
+        job: &'a JobRef,
+        local: bool,
+        checked: std::cell::Cell<bool>,
+    }
+
+    impl thala_daemon::platform::ProcessTreePort for LeaseCheckingTree<'_> {
+        fn spawn_wrapper(
+            &self,
+            launch_path: &str,
+            config_path: &str,
+            launch: &thala_domain::job::LaunchRecord,
+        ) -> Result<std::process::Child, thala_daemon::platform::LaunchError> {
+            if self.local {
+                let leases = thala_store::facts::load_uid_leases(self.connection, false).unwrap();
+                let lease = leases.iter().find(|lease| lease.job == *self.job).unwrap();
+                assert_eq!(lease.pool, UidPoolKind::Builder);
+                let recorded: thala_domain::job::LaunchRecord =
+                    thala_daemon::envelope_io::read_json(launch_path).unwrap();
+                assert_eq!(recorded.uid_gid, Some((lease.uid, lease.gid)));
+                assert_eq!(launch.uid_gid, recorded.uid_gid);
+                self.checked.set(true);
+            }
+            self.inner.spawn_wrapper(launch_path, config_path, launch)
+        }
+
+        fn probe(
+            &self,
+            runtime: &thala_domain::job::RuntimeRecord,
+        ) -> thala_domain::job::ProcessFacts {
+            self.inner.probe(runtime)
+        }
+
+        fn nonce_process_exists(
+            &self,
+            nonce: &str,
+            launch: &thala_domain::job::LaunchRecord,
+        ) -> Option<bool> {
+            self.inner.nonce_process_exists(nonce, launch)
+        }
+
+        fn kill_tree(
+            &self,
+            runtime: &thala_domain::job::RuntimeRecord,
+            grace_secs: u64,
+        ) -> Result<(), thala_daemon::platform::LaunchError> {
+            self.inner.kill_tree(runtime, grace_secs)
+        }
+
+        fn kill_by_nonce(
+            &self,
+            launch: &thala_domain::job::LaunchRecord,
+            grace_secs: u64,
+        ) -> Result<(), thala_daemon::platform::LaunchError> {
+            self.inner.kill_by_nonce(launch, grace_secs)
+        }
+    }
+
     fn builder_roundtrip(
         case: &str,
     ) -> (
@@ -2971,8 +3043,52 @@ print(shm)
         StoreConnectionReceipt,
         thala_domain::ids::CommitId,
     ) {
+        builder_roundtrip_deployment(case, DeploymentKind::Container)
+    }
+
+    pub(super) fn builder_roundtrip_deployment(
+        case: &str,
+        deployment: DeploymentKind,
+    ) -> (
+        common::TestRuntime,
+        DaemonConfig,
+        StoreConnectionReceipt,
+        thala_domain::ids::CommitId,
+    ) {
         use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
-        let (runtime, mut config, connection) = setup();
+        let (runtime, mut config, connection) = setup_deployment(deployment);
+        let local = deployment == DeploymentKind::Local;
+        let shared_objects = runtime.repo_dir.join(".git/objects");
+        fn nodes(root: &Path) -> Vec<(std::path::PathBuf, u32, u32)> {
+            fn walk(root: &Path, path: &Path, result: &mut Vec<(std::path::PathBuf, u32, u32)>) {
+                let meta = fs::symlink_metadata(path).unwrap();
+                result.push((
+                    path.strip_prefix(root).unwrap().to_owned(),
+                    meta.uid(),
+                    meta.mode(),
+                ));
+                if meta.is_dir() {
+                    for entry in fs::read_dir(path).unwrap() {
+                        walk(root, &entry.unwrap().path(), result);
+                    }
+                }
+            }
+            let mut result = Vec::new();
+            walk(root, root, &mut result);
+            result.sort();
+            result
+        }
+        let before_objects = nodes(&shared_objects);
+        let source_marker =
+            Path::new(&config.paths.credential_source_home).join(".codex/auth.json");
+        if local {
+            fs::create_dir_all(source_marker.parent().unwrap()).unwrap();
+            fs::write(&source_marker, b"source-fixture").unwrap();
+            let cache = Path::new(&config.paths.credential_cache_dir).join(".codex/auth.json");
+            fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            fs::write(cache, b"grant-fixture").unwrap();
+        }
+
         let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
         let head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
         let mut facts = builder_claim_facts("wp8-builder", &head);
@@ -3133,17 +3249,27 @@ print(shm)
         } else {
             common::launch::TestProcessTree::new()
         };
+        let process_tree = LeaseCheckingTree {
+            inner: process_tree,
+            connection: &connection,
+            job: &job.r#ref,
+            local,
+            checked: std::cell::Cell::new(false),
+        };
         thala_daemon::launch::launch_ready_jobs(
             &config,
             &connection,
             "wp8-runtime",
             Some(JobIsolation::UidSeparated),
-            &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
             &mut doctor,
             &mut wrappers,
             &process_tree,
         )
         .unwrap();
+        if local {
+            assert!(process_tree.checked.get());
+        }
         if let Some(attacker) = attacker {
             let output = attacker.wait_with_output().unwrap();
             assert!(output.status.success());
@@ -3160,6 +3286,25 @@ print(shm)
             );
         }
         assert_eq!(wrappers.len(), 1, "{doctor:?}");
+        if local {
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            let lease = leases.iter().find(|lease| lease.job == job.r#ref).unwrap();
+            assert_eq!(lease.pool, UidPoolKind::Builder);
+            let directory = Path::new(&config.paths.runtime_root)
+                .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let launch: thala_domain::job::LaunchRecord =
+                thala_daemon::envelope_io::read_json(directory.join("launch.json")).unwrap();
+            assert_eq!(launch.uid_gid, Some((lease.uid, lease.gid)));
+            let credential = Path::new(&launch.job_home).join(".codex/auth.json");
+            assert!(fs::read(credential).unwrap() == b"grant-fixture");
+            let grants =
+                thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
+            assert_eq!(grants.len(), 1);
+            assert_eq!(
+                grants[0].state,
+                thala_domain::job::CredentialGrantStateKind::Materialized
+            );
+        }
         if case == "spawn-fail" {
             let grants =
                 thala_store::facts::load_credential_grants(&connection, Some(&job.r#ref)).unwrap();
@@ -3432,6 +3577,12 @@ print(shm)
             .split_whitespace()
             .skip(1)
             .all(|value| value == uid.to_string()));
+        if local {
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            let lease = leases.iter().find(|lease| lease.job == job.r#ref).unwrap();
+            assert_eq!(uid, lease.uid);
+            assert_eq!(nodes(&shared_objects), before_objects);
+        }
         let check = terminal.workspace_check.unwrap();
         assert!(
             check.head_descends_from_launch,
@@ -3439,6 +3590,12 @@ print(shm)
             common::wp7::runtime_directory_diagnostic(&directory)
         );
         let commit = check.head_commit.unwrap();
+        if local {
+            let id = commit.as_ref();
+            let attempt = Path::new(&config.paths.attempt_objects_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            assert!(attempt.join(&id[..2]).join(&id[2..]).is_file());
+        }
         assert!(
             !git.commit_object_exists(&commit).unwrap(),
             "new commit must remain private before harvest"
@@ -3538,6 +3695,49 @@ print(shm)
             SnapshotBody::GitTargetTip(_)
         ));
         thala_daemon::uid_lease::tick(&connection, &config).unwrap();
+        if local {
+            assert!(!Path::new(&launch.job_home).exists());
+            assert!(!Path::new(&config.paths.job_tmp_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+                .exists());
+            assert!(thala_store::facts::load_uid_leases(&connection, false)
+                .unwrap()
+                .iter()
+                .all(|lease| lease.job != job.r#ref));
+            let mut next_facts = builder_claim_facts("wp8-next-local", &head);
+            let next = common::wp7::install_ready_builder_claim(
+                &connection,
+                &mut next_facts,
+                "wp8-next-local-job",
+                "wp8-next-local-reservation",
+                "wp8-next-local-budget",
+                head.clone(),
+                discovery.clone(),
+                4,
+                None,
+            )
+            .unwrap();
+            let mut next_wrappers = Vec::new();
+            thala_daemon::launch::launch_ready_jobs(
+                &config,
+                &connection,
+                "wp8-runtime",
+                Some(JobIsolation::UidSeparated),
+                &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+                &mut doctor,
+                &mut next_wrappers,
+                &common::launch::TestProcessTree::new(),
+            )
+            .unwrap();
+            assert_eq!(next_wrappers.len(), 1, "{doctor:?}");
+            let leases = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+            assert!(leases.iter().any(|lease| lease.job == next.r#ref
+                && lease.pool == UidPoolKind::Builder
+                && lease.uid == uid));
+            for child in next_wrappers {
+                common::wait_for_child(child, Duration::from_secs(30)).unwrap();
+            }
+        }
         assert!(
             !Path::new(&config.paths.attempt_objects_root)
                 .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))

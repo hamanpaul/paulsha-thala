@@ -159,7 +159,7 @@
     23011,
     23011
   ],
-  "gate_timeout_secs": 3600,
+  "gate_timeout_secs": 7200,
   "harness_executables": {},
   "harness_tables": [
     {

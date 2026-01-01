@@ -1447,6 +1447,7 @@ fn s15_events_page_gapless_rule() {
         kind: NotificationKind::NextStepChanged,
         facts_seq: Seq(cursor as u64),
         created_at_core: Some(cursor as u64),
+        job: None,
     };
     assert!(events_page_is_gapless(
         MonitorCursor(10),

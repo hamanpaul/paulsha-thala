@@ -799,6 +799,8 @@ pub struct NotificationRecord {
     pub kind: NotificationKind,
     pub facts_seq: Seq,
     pub created_at_core: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

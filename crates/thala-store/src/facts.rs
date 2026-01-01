@@ -1969,11 +1969,21 @@ pub fn events_after(
         }
     }
 
+    // 收取交易只寫一筆 job_results，並在同一交易寫入通知；通知仍是提示，並非 authority。
     let mut statement = connection
         .prepare(
-            "SELECT notification_seq, event_id, claim_id, kind, cursor_seq, created_at_core
-             FROM notifications WHERE notification_seq > ?1
-             ORDER BY notification_seq LIMIT ?2",
+            "SELECT n.notification_seq, n.event_id, n.claim_id, n.kind, n.cursor_seq, n.created_at_core,
+                    r.job_id, r.attempt
+             FROM notifications n
+             LEFT JOIN job_results r ON r.rowid = (
+                 SELECT jr.rowid FROM job_results jr
+                 JOIN jobs j ON j.job_id = jr.job_id AND j.attempt = jr.attempt
+                 WHERE n.kind = 'job_terminal_collected' AND j.claim_id = n.claim_id
+                   AND jr.result_seq <= n.cursor_seq
+                 ORDER BY jr.result_seq DESC LIMIT 1
+             )
+             WHERE n.notification_seq > ?1
+             ORDER BY n.notification_seq LIMIT ?2",
         )
         .map_err(|_| MonitorError::Malformed)?;
     let rows = statement
@@ -1985,12 +1995,14 @@ pub fn events_after(
                 row.get::<_, String>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<u32>>(7)?,
             ))
         })
         .map_err(|_| MonitorError::Malformed)?;
     let mut events = Vec::new();
     for row in rows {
-        let (cursor, event_id, claim, kind, facts_seq, created_at_core) =
+        let (cursor, event_id, claim, kind, facts_seq, created_at_core, job_id, attempt) =
             row.map_err(|_| MonitorError::Malformed)?;
         let kind: NotificationKind = serde_json::from_value(serde_json::Value::String(kind))
             .map_err(|_| MonitorError::Malformed)?;
@@ -2016,6 +2028,10 @@ pub fn events_after(
             kind,
             facts_seq,
             created_at_core,
+            job: job_id.zip(attempt).map(|(job, attempt)| JobRef {
+                job: JobId::from(job),
+                attempt,
+            }),
         });
     }
     let next = events.last().map_or(after, |event| event.cursor);

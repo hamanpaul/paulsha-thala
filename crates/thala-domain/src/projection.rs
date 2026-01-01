@@ -589,6 +589,8 @@ pub struct RuntimeStatusView {
     /// M5 §8.4：每 repo 目前 launched 且未收取的 builder／reviewer job 數。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub active_jobs_per_repo: std::collections::BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

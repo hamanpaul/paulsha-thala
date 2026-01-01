@@ -2112,6 +2112,12 @@ pub fn load_runtime_status(
         forge: None,
         active_claims_per_repo,
         active_jobs_per_repo,
+        db_identity: load_volume_identity(connection)?.map(|(key, created)| {
+            let digest =
+                thala_domain::digest::Digest::of(&("thala-db-identity-v1", key.0, created))
+                    .to_string();
+            digest[..32].to_owned()
+        }),
     })
 }
 

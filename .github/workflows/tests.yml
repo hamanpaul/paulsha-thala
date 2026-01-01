@@ -75,6 +75,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: linux 後續測試步驟條件檢查
+        run: python3 scripts/tests/check_linux_test_workflow.py
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -97,6 +99,7 @@ jobs:
           fi
           echo "Executed platform tests: $count"
       - name: root-mode uid tests
+        if: ${{ !cancelled() }}
         # One test at a time with a per-executable timeout, so a hung test is named in its log.
         timeout-minutes: 60
         shell: bash
@@ -221,6 +224,7 @@ jobs:
           fi
           echo "Executed root-mode tests: $uid_count+$uid_daemon_count+$trust_count+$worktree_count+$skills_count+$monitor_count+$cred_grant_count=$((uid_count + uid_daemon_count + trust_count + worktree_count + skills_count + monitor_count + cred_grant_count)) (matches --ignored --list)"
       - name: crash points compile out without test-support
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           cargo build -p thala-daemon --release --target-dir target/no-test-support
@@ -228,6 +232,7 @@ jobs:
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_enabled_aborts_child_process -- --exact
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_uses_snake_case_wire_name -- --exact
       - name: free Linux build artifacts before the Windows cross-checks
+        if: ${{ !cancelled() }}
         # Linux 測試已跑完；cross-check 用獨立的 target/x86_64-pc-windows-gnu，刪掉 host 的 debug 產物避免 runner 磁碟耗盡。
         run: |
           df -h /
@@ -235,14 +240,19 @@ jobs:
           rm -rf target/debug target/no-test-support
           df -h /
       - name: windows cross-check
+        if: ${{ !cancelled() }}
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
       - name: daemon test-support Windows cross-check
+        if: ${{ !cancelled() }}
         run: cargo check -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu
       - name: windows-target clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings
       - name: daemon test-support Windows-target clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu -- -D warnings
       - name: thala-domain 禁字依賴檢查
+        if: ${{ !cancelled() }}
         run: |
           domain_tree=$(cargo tree -p thala-domain -e normal --target all) || exit $?
           if grep -E "rusqlite|tokio|rand|chrono|thala-git|thala-store|thala-daemon" <<<"$domain_tree"; then
@@ -255,6 +265,7 @@ jobs:
             exit 1
           fi
       - name: thala-daemon production tree 不啟用 fixtures
+        if: ${{ !cancelled() }}
         run: |
           daemon_tree=$(cargo tree -p thala-daemon -e normal,features --target all) || exit $?
           if grep -F 'thala-store feature "fixtures"' <<<"$daemon_tree"; then

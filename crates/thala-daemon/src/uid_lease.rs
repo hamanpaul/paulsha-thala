@@ -834,6 +834,78 @@ impl UnlaunchedCleanup for RootUnlaunchedCleanup<'_> {
     }
 }
 
+/// Local 未啟動清理由 a3localincident-b2 接線。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+struct LocalUnlaunchedCleanup<'a, F> {
+    connection: &'a Connection,
+    config: &'a DaemonConfig,
+    proc_root: &'a Path,
+    signal: F,
+}
+
+#[cfg(target_os = "linux")]
+impl<F> UnlaunchedCleanup for LocalUnlaunchedCleanup<'_, F>
+where
+    F: FnMut(&Path, u32, &Path, &direct_process::Process) -> io::Result<()>,
+{
+    fn run(
+        &mut self,
+        step: UnlaunchedCleanupStep,
+        attempt: &UnlaunchedIncidentAttempt,
+    ) -> io::Result<()> {
+        use direct_process::{classify_processes_at, deployment_cgroup_at, ProcessClass};
+        if step != UnlaunchedCleanupStep::StopUidProcesses {
+            return RootUnlaunchedCleanup {
+                connection: self.connection,
+                config: self.config,
+            }
+            .run(step, attempt);
+        }
+        let group = deployment_cgroup_at(self.proc_root)
+            .ok_or_else(|| io::Error::other("無法取得部署 cgroup"))?;
+        let Some(lease) = &attempt.lease else {
+            return Ok(());
+        };
+        if !lease_identity_safe(self.config, lease.uid, lease.gid) {
+            return Err(io::Error::other("租約 UID 與受保護身分重疊，拒絕清理"));
+        }
+        let processes = classify_processes_at(self.proc_root, lease.uid, &group)?;
+        if let Some(process) = processes.iter().find(|p| p.class == ProcessClass::Outside) {
+            return Err(io::Error::other(format!("部署外程序 PID {}", process.pid)));
+        }
+        for process in processes.iter().filter(|p| p.class == ProcessClass::Inside) {
+            (self.signal)(self.proc_root, lease.uid, &group, process)?;
+        }
+        let remaining = classify_processes_at(self.proc_root, lease.uid, &group)?;
+        if remaining.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "UID {} 仍有程序：{:?}",
+                lease.uid,
+                remaining.iter().map(|p| p.pid).collect::<Vec<_>>()
+            )))
+        }
+    }
+}
+
+/// 非 Linux 無法驗證部署 cgroup；由 a3localincident-b2 接線。
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+struct LocalUnlaunchedCleanup;
+
+#[cfg(not(target_os = "linux"))]
+impl UnlaunchedCleanup for LocalUnlaunchedCleanup {
+    fn run(
+        &mut self,
+        _step: UnlaunchedCleanupStep,
+        _attempt: &UnlaunchedIncidentAttempt,
+    ) -> io::Result<()> {
+        Err(io::Error::other("無法取得部署 cgroup"))
+    }
+}
+
 /// 確認沒有 spawn：仍為 Ready、runtime 欄位全 NULL、沒有 launch 中登記與程序樹退出列，且 launch 準備已整份
 /// 封存（runtime 目錄、HOME、skill mount，local gate 另含 candidate-test 目錄都不在原位；封存由 launch 或
 /// rediscover 完成，封存未完成前不刪任何東西，以免事故證據被當成可寫目錄清掉）。
@@ -4884,6 +4956,85 @@ mod tests {
             now: u64,
         ) -> Vec<DoctorEntry> {
             clean_unlaunched_incidents(connection, cleanup, now).unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_unlaunched_cleanup_scopes_signals_and_delegates() {
+            let dir = tempfile::tempdir().unwrap();
+            let proc_root = dir.path().join("proc");
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            let config = config_at(dir.path());
+            let connection = thala_store::connection::open_in_memory().unwrap();
+            let job = seed_unlaunched(&connection);
+            let attempt = UnlaunchedIncidentAttempt {
+                job,
+                claim: ClaimId::from("claim-1"),
+                pending: vec![],
+                detected_unix: 0,
+                local_gate: false,
+                lease: Some(
+                    thala_store::facts::load_uid_leases(&connection, false)
+                        .unwrap()
+                        .remove(0),
+                ),
+            };
+            let sent = std::cell::RefCell::new(Vec::new());
+            let signal = |root: &Path, uid, group: &Path, process: &direct_process::Process| {
+                direct_process::signal_checked_at(root, uid, group, process, Ok, |pid| {
+                    sent.borrow_mut().push(pid);
+                    Ok(())
+                })
+            };
+            let mut local = LocalUnlaunchedCleanup {
+                connection: &connection,
+                config: &config,
+                proc_root: &proc_root,
+                signal,
+            };
+            let step = UnlaunchedCleanupStep::StopUidProcesses;
+            assert!(local.run(step, &attempt).is_ok());
+            let pid = proc_root.join("123");
+            fs::create_dir(&pid).unwrap();
+            fs::write(
+                pid.join("status"),
+                "State: S\nUid: 39999 39999 39999 39999\n",
+            )
+            .unwrap();
+            fs::write(
+                pid.join("stat"),
+                format!("123 (test) S {} 10", vec!["0"; 18].join(" ")),
+            )
+            .unwrap();
+            fs::write(pid.join("cgroup"), "0::/service/job").unwrap();
+            assert!(local.run(step, &attempt).is_err());
+            assert_eq!(*sent.borrow(), vec![123]);
+            sent.borrow_mut().clear();
+            fs::write(pid.join("cgroup"), "0::/foreign").unwrap();
+            let error = local.run(step, &attempt).unwrap_err().to_string();
+            assert!(error.contains("部署外程序") && error.contains("123"));
+            assert!(sent.borrow().is_empty());
+            fs::write(proc_root.join("self/cgroup"), "0::/").unwrap();
+            assert!(local.run(step, &attempt).is_err());
+            assert!(sent.borrow().is_empty());
+            fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+            fs::remove_dir_all(pid).unwrap();
+            assert!(local.run(step, &attempt).is_ok());
+            let mut root = RootUnlaunchedCleanup {
+                connection: &connection,
+                config: &config,
+            };
+            for step in [
+                UnlaunchedCleanupStep::ConfirmNeverSpawned,
+                UnlaunchedCleanupStep::RevokeCredentials,
+                UnlaunchedCleanupStep::RestoreWorktreeIdentity,
+                UnlaunchedCleanupStep::RemoveWritablePaths,
+            ] {
+                let a = root.run(step, &attempt).map_err(|e| e.to_string());
+                let b = local.run(step, &attempt).map_err(|e| e.to_string());
+                assert_eq!(a, b, "{step:?}");
+            }
         }
 
         #[test]

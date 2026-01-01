@@ -2299,7 +2299,7 @@ fn insert_authorization_version_tx(
     authorization
         .validate()
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    // 還原交易與取消判定已完成，尚缺啟動中 attempt 的處理；完成前拒絕帶到期條件的授權。
+    // 還原、取消判定、重選與啟動都已完成，尚缺送件與修訂時的檢查；完成前拒絕帶到期條件的授權。
     if authorization.expiry.is_some() {
         return Err(m5::refused("到期還原尚未支援"));
     }
@@ -4863,6 +4863,37 @@ pub fn begin_launch_in(
     begin_launch_tx(tx, job, isolation)
 }
 
+/// 啟動資格的授權面：claim 未結案、最新授權未到期、同 UID 已授權；
+/// 有還原紀錄（authorization_revisions 非空）時，另要求最新授權允許該 job 的模型。
+/// 沒有還原紀錄時不看模型名單（既有行為，名單外模型的既有測試仍可啟動）。
+fn launch_authorized(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &JobRef,
+    isolation: JobIsolation,
+    now_unix: u64,
+) -> bool {
+    let latest = facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization);
+    if facts.claim.closure.is_some()
+        || latest.expired_at(now_unix)
+        || (isolation == JobIsolation::SameUidOptIn && !latest.same_uid_opt_in)
+    {
+        return false;
+    }
+    if facts.authorization_revisions.is_empty() {
+        return true;
+    }
+    facts
+        .jobs
+        .iter()
+        .find(|candidate| candidate.r#ref == *job)
+        .is_some_and(|candidate| {
+            thala_domain::agent::authorization_permits(latest, candidate, isolation)
+        })
+}
+
 fn begin_launch_tx(
     tx: &Transaction<'_>,
     job: &JobRef,
@@ -4913,14 +4944,7 @@ fn begin_launch_tx(
         }
     }
 
-    if facts.claim.closure.is_some()
-        || (isolation == JobIsolation::SameUidOptIn
-            && !facts
-                .latest_authorization
-                .as_ref()
-                .unwrap_or(&facts.authorization)
-                .same_uid_opt_in)
-    {
+    if !launch_authorized(&facts, job, isolation, current_unix_seconds()) {
         return Ok(false);
     }
     // 預留後策略或授權已變動：不取得啟動資格，由 Core 下一輪重選。
@@ -5032,14 +5056,7 @@ fn begin_launch_with_uid_pool_tx(
         }
     }
 
-    if facts.claim.closure.is_some()
-        || (isolation == JobIsolation::SameUidOptIn
-            && !facts
-                .latest_authorization
-                .as_ref()
-                .unwrap_or(&facts.authorization)
-                .same_uid_opt_in)
-    {
+    if !launch_authorized(&facts, job, isolation, current_unix_seconds()) {
         return Ok(false);
     }
     // 預留後策略或授權已變動：不取得啟動資格，由 Core 下一輪重選（local gate 不受影響）。

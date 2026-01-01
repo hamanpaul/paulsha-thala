@@ -1,7 +1,9 @@
 //! M6 b0authexpc：授權到期還原後，取消判定依預留時凍結的版本與明確修訂決定。
 use std::collections::BTreeSet;
-use thala_domain::agent::cancel_targets;
-use thala_domain::authorization::{AgentModel, Authorization};
+use thala_domain::agent::{cancel_targets, launch_recheck_for, launching_frozen_revision};
+use thala_domain::authorization::{
+    AgentModel, Authorization, AuthorizationExpiryRecord, AuthorizationRestoreKind,
+};
 use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
 use thala_domain::digest::Digest;
 use thala_domain::facts::{
@@ -342,4 +344,184 @@ fn other_reasons_are_unchanged() {
         JobIsolation::UidSeparated
     )
     .is_empty());
+}
+
+// ---- b0authexpd：啟動中的 job 凍結版本與到期複查 ----
+
+fn vrev(
+    version: u32,
+    seq: u64,
+    source: Source,
+    models: &[&str],
+    same_uid: bool,
+) -> AuthorizationRevisionRecord {
+    let mut authorization = auth(models, true, same_uid);
+    authorization.version = version;
+    AuthorizationRevisionRecord {
+        seq: Seq(seq),
+        source,
+        authorization,
+    }
+}
+
+/// 預留與啟動的 job 用 B，launch pending；最新版本由最後一筆紀錄決定。
+fn launching_facts(revisions: Vec<AuthorizationRevisionRecord>) -> ClaimFacts {
+    let latest = revisions.last().map(|r| r.authorization.clone());
+    let mut facts = facts_with(
+        latest.clone().unwrap_or_else(|| auth(&["a"], true, true)),
+        revisions,
+        true,
+    );
+    facts.authorization_latest_version = latest.map_or(1, |a| a.version);
+    facts.jobs[0].state = JobState::Ready;
+    let job_ref = facts.jobs[0].r#ref.clone();
+    facts.launch_pending_jobs.insert(job_ref);
+    facts
+}
+
+fn frozen_version(facts: &ClaimFacts, iso: JobIsolation) -> Option<u32> {
+    launching_frozen_revision(facts, &facts.jobs[0], iso).map(|r| r.authorization.version)
+}
+
+const UID: JobIsolation = JobIsolation::UidSeparated;
+
+#[test]
+fn frozen_revision_is_the_reservation_version_after_restore() {
+    let base = vec![
+        vrev(1, 5, Source::Explicit, &["a"], true),
+        vrev(2, 6, Source::Explicit, &["a"], true),
+        vrev(3, 8, Source::Explicit, &["a", "b"], true),
+    ];
+    // 預留在 v3（序號 8 之後，RESERVED=10）→ 還原 v4。
+    let mut revisions = base.clone();
+    revisions.push(vrev(4, 20, Source::Automatic, &["a"], true));
+    assert_eq!(
+        frozen_version(&launching_facts(revisions.clone()), UID),
+        Some(3)
+    );
+    // 其後再有一個 Automatic 版本，仍是 v3。
+    revisions.push(vrev(5, 30, Source::Automatic, &["a"], true));
+    assert_eq!(
+        frozen_version(&launching_facts(revisions.clone()), UID),
+        Some(3)
+    );
+    // 還原後明確修訂 {A}：不含 B → None，之後再還原仍是 None。
+    revisions.push(vrev(6, 40, Source::Explicit, &["a"], true));
+    assert_eq!(
+        frozen_version(&launching_facts(revisions.clone()), UID),
+        None
+    );
+    revisions.push(vrev(7, 50, Source::Automatic, &["a"], true));
+    assert_eq!(frozen_version(&launching_facts(revisions), UID), None);
+    // 預留後明確修訂仍含 B，再還原：回該明確版本。
+    let mut revisions = base;
+    revisions.push(vrev(4, 15, Source::Explicit, &["a", "b"], true));
+    revisions.push(vrev(5, 20, Source::Automatic, &["a"], true));
+    assert_eq!(frozen_version(&launching_facts(revisions), UID), Some(4));
+}
+
+#[test]
+fn frozen_revision_follows_the_parent_revision_for_child_claims() {
+    let with_b = vec![
+        vrev(1, 5, Source::Explicit, &["a", "b"], true),
+        vrev(2, 6, Source::Parent, &["a", "b"], true),
+        vrev(3, 20, Source::Automatic, &["a"], true),
+    ];
+    assert_eq!(frozen_version(&launching_facts(with_b), UID), Some(1));
+    let without_b = vec![
+        vrev(1, 5, Source::Explicit, &["a", "b"], true),
+        vrev(2, 6, Source::Parent, &["a"], true),
+        vrev(3, 20, Source::Automatic, &["a"], true),
+    ];
+    assert_eq!(frozen_version(&launching_facts(without_b), UID), None);
+}
+
+#[test]
+fn frozen_revision_checks_same_uid_opt_in_of_the_frozen_version() {
+    let revisions = |frozen_opt_in: bool, restored_opt_in: bool| {
+        vec![
+            vrev(1, 5, Source::Explicit, &["a", "b"], frozen_opt_in),
+            vrev(2, 20, Source::Automatic, &["a", "b"], restored_opt_in),
+        ]
+    };
+    let same_uid = JobIsolation::SameUidOptIn;
+    assert_eq!(
+        frozen_version(&launching_facts(revisions(true, false)), same_uid),
+        Some(1)
+    );
+    assert_eq!(
+        frozen_version(&launching_facts(revisions(false, true)), same_uid),
+        None
+    );
+}
+
+#[test]
+fn frozen_revision_is_none_without_launch_pending_or_basis() {
+    let revisions = vec![
+        vrev(1, 5, Source::Explicit, &["a", "b"], true),
+        vrev(2, 20, Source::Automatic, &["a"], true),
+    ];
+    assert_eq!(
+        frozen_version(&launching_facts(revisions.clone()), UID),
+        Some(1)
+    );
+
+    let mut no_pending = launching_facts(revisions.clone());
+    no_pending.launch_pending_jobs.clear();
+    assert_eq!(frozen_version(&no_pending, UID), None);
+
+    let mut not_current = launching_facts(revisions.clone());
+    not_current.jobs[0].current = false;
+    assert_eq!(frozen_version(&not_current, UID), None);
+
+    let mut launched = launching_facts(revisions.clone());
+    launched.jobs[0].state = running_job("b", model("b")).state;
+    assert_eq!(frozen_version(&launched, UID), None);
+
+    let mut empty = launching_facts(revisions.clone());
+    empty.authorization_revisions.clear();
+    assert_eq!(frozen_version(&empty, UID), None);
+
+    let mut no_reserve = launching_facts(revisions);
+    no_reserve.ledger.clear();
+    assert_eq!(frozen_version(&no_reserve, UID), None);
+}
+
+#[test]
+fn authorization_expiry_stops_launch_recheck() {
+    const EXPIRES: u64 = 1_000;
+    for restore in [
+        AuthorizationRestoreKind::Version(1),
+        AuthorizationRestoreKind::WithParent,
+    ] {
+        for gate in [false, true] {
+            let mut latest = auth(&["b"], true, true);
+            latest.version = 2;
+            latest.expiry = Some(AuthorizationExpiryRecord {
+                expires_at_unix: EXPIRES,
+                restore,
+            });
+            let mut facts = facts_with(latest, Vec::new(), true);
+            facts.jobs[0].state = JobState::Ready;
+            if gate {
+                facts.jobs[0].agent_model = AgentModel::local_gate();
+            }
+            let applies = |now| {
+                launch_recheck_for(
+                    &facts.jobs[0],
+                    &facts,
+                    true,
+                    true,
+                    thala_domain::agent::SkillSupport::Unknown,
+                    UID,
+                    true,
+                    true,
+                    now,
+                )
+                .authorization_applies
+            };
+            assert!(applies(EXPIRES - 1), "{restore:?} gate={gate}");
+            assert!(!applies(EXPIRES), "{restore:?} gate={gate}");
+        }
+    }
 }

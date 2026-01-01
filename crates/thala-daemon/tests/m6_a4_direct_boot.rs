@@ -26,7 +26,7 @@ fn boot_fixture() -> Fixture {
     let f = Fixture::new();
     let p = f.tmp.path();
     fs::create_dir(p.join("C")).unwrap();
-    fs::write(p.join("C/daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}/S/state","credential_source_dir":"{0}/S/credentials","state_db":"{0}/S/state/state.db","runtime_root":"{0}/S/claim/runtime","release_root":"{0}/S/releases"}},"repo_dir":"{0}/S/git/repo","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
+    fs::write(p.join("C/daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}/S/state","credential_source_dir":"{0}/S/credential-source","state_db":"{0}/S/state/state.db","runtime_root":"{0}/S/claim/runtime","release_root":"{0}/S/releases"}},"repo_dir":"{0}/S/git/repo","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
     fs::set_permissions(p.join("C/daemon.json"), fs::Permissions::from_mode(0o600)).unwrap();
     executable(
         &p.join("fakebin/findmnt"),
@@ -61,7 +61,7 @@ else: (r/'current').symlink_to(b)
             r#"import pathlib, sys
 p = pathlib.Path({0:?})
 with (p/'events').open('a') as f: print('unit-script', *sys.argv[1:], file=f)
-assert (p/'S/state/backups').is_dir() and (p/'S/credentials').is_dir()
+assert (p/'S/state/backups').is_dir() and (p/'S/credential-source').is_dir()
 if (p/'fail-unit').exists(): sys.exit(1)
 (p/'installed').touch()
 "#,
@@ -113,7 +113,7 @@ fn fresh_bootstrap_sequence_and_idempotence() {
     for d in [
         "S/state",
         "S/state/backups",
-        "S/credentials",
+        "S/credential-source",
         "S/claim/runtime",
         "S/releases",
         "S/git/repo",
@@ -226,5 +226,37 @@ exec /usr/bin/python3 "$@"
         assert!(output(&o).contains("REFUSED"), "{}", output(&o));
         assert!(!events(&f).contains("unit-script"));
         assert!(!events(&f).contains("systemctl --user start"));
+    }
+}
+
+#[test]
+fn fresh_bootstrap_creates_private_intermediate_directories() {
+    for existing_root in [false, true] {
+        let f = boot_fixture();
+        let root = f.tmp.path();
+        if existing_root {
+            fs::create_dir(root.join("S")).unwrap();
+            fs::set_permissions(root.join("S"), fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        executable(
+            &root.join("fakebin/python3"),
+            "#!/bin/sh\numask 022\nexec /usr/bin/python3 \"$@\"\n",
+        );
+        let o = boot_run(&f, &["up", "--fresh"], true);
+        assert!(o.status.success(), "{}", output(&o));
+        for (path, expected) in [
+            ("S", if existing_root { 0o750 } else { 0o700 }),
+            ("S/git", 0o700),
+            ("S/claim", 0o700),
+            ("S/state", 0o700),
+            ("S/state/backups", 0o700),
+            ("S/credential-source", 0o700),
+            ("S/git/repo", 0o700),
+            ("S/claim/runtime", 0o700),
+            ("S/releases", 0o700),
+        ] {
+            let mode = fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, expected, "{path}");
+        }
     }
 }

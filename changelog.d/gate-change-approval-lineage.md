@@ -1,0 +1,1 @@
+- 修正：gate 變更核准在重用 lineage 祖先證據時，改以目前驗收 subject 的 candidate 查詢，父核准不再放行子 candidate。

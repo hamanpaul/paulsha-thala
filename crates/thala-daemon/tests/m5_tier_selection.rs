@@ -1615,27 +1615,35 @@ fn m5_container_default_config_has_owner_tier_table() {
         ReviewerTierRuleKind::ReviewerAboveBuilder
     );
 
-    let entry = |harness: &str, model: &str, tier| ModelCapabilityRecord {
-        agent_model: AgentModel {
-            harness: harness.into(),
-            model: model.into(),
-        },
-        tier,
-        evidence_source: CapabilityEvidenceKind::OwnerAssignment,
-        evidence_revision: "m5-owner-63".into(),
+    // tier 表由 config/scheduling.json（owner-2026-12-07-r1）推導；不在此寫死第二份名單。
+    let policy: serde_json::Value =
+        serde_json::from_str(include_str!("../../../config/scheduling.json")).unwrap();
+    let tier_of = |t: &str| match t {
+        "tier1" => CapabilityTierKind::Tier1,
+        "tier2" => CapabilityTierKind::Tier2,
+        "tier3" => CapabilityTierKind::Tier3,
+        other => panic!("unexpected tier {other}"),
     };
     let expected = CapabilityTierSetRecord {
-        revision: "m5-owner-63".into(),
-        entries: vec![
-            entry("claude", "claude-haiku-5-5", CapabilityTierKind::Tier1),
-            entry("copilot", "mai-code-1.1-flash", CapabilityTierKind::Tier1),
-            entry("pi", "gemini-4-argon", CapabilityTierKind::Tier2),
-            entry("claude", "claude-sonnet-5-5", CapabilityTierKind::Tier3),
-        ],
+        revision: policy["revision"].as_str().unwrap().into(),
+        entries: policy["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| ModelCapabilityRecord {
+                agent_model: AgentModel {
+                    harness: m["agent_model"]["harness"].as_str().unwrap().into(),
+                    model: m["agent_model"]["model"].as_str().unwrap().into(),
+                },
+                tier: tier_of(m["tier"].as_str().unwrap()),
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: m["evidence_revision"].as_str().unwrap().into(),
+            })
+            .collect(),
     };
+    assert_eq!(expected.revision, "owner-2026-12-07-r1");
     let set = config.capability_tiers.clone().expect("tier table present");
     assert_eq!(set, expected);
-    assert!(!set.entries.iter().any(|e| e.agent_model.harness == "codex"));
 
     let am = |h: &str, m: &str| AgentModel {
         harness: h.into(),
@@ -1643,12 +1651,12 @@ fn m5_container_default_config_has_owner_tier_table() {
     };
     let builders = [
         am("claude", "claude-haiku-5-5"),
-        am("copilot", "mai-code-1.1-flash"),
-        am("pi", "gemini-4-argon"),
+        am("copilot", "mai-code-2"),
+        am("agy", "gemini-4-neon-high"),
     ];
     let reviewers = [
-        am("pi", "gemini-4-argon"),
-        am("claude", "claude-sonnet-5-5"),
+        am("agy", "gemini-4-neon-high"),
+        am("claude", "claude-opus-5-5"),
     ];
     let rule = config.reviewer_tier_rule;
     assert!(tier_coverage_gaps(
@@ -1660,19 +1668,19 @@ fn m5_container_default_config_has_owner_tier_table() {
     )
     .is_empty());
 
-    // 反例：缺 sonnet 時 argon 沒有更高一級的 reviewer。
-    let mut without_sonnet = set.clone();
-    without_sonnet
+    // 反例：缺 tier3 時 neon（tier2）沒有更高一級的 reviewer。
+    let mut without_tier3 = set.clone();
+    without_tier3
         .entries
-        .retain(|e| e.agent_model.model != "claude-sonnet-5-5");
+        .retain(|e| e.tier != CapabilityTierKind::Tier3);
     let gaps = tier_coverage_gaps(
         rule,
-        &without_sonnet,
+        &without_tier3,
         &builders,
-        &[am("pi", "gemini-4-argon")],
+        &[am("agy", "gemini-4-neon-high")],
         &IndependenceRequirement::DifferentHarness,
     );
-    assert!(gaps.contains(&am("pi", "gemini-4-argon")), "{gaps:?}");
+    assert!(gaps.contains(&am("agy", "gemini-4-neon-high")), "{gaps:?}");
 }
 
 /// F-TIER10（Linux）：copilot 不可用、raw 照走時不寫介入紀錄。

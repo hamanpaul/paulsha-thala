@@ -71,11 +71,12 @@ def configure(path, harness_dir, root, other_harness, allowlist):
     for row in config["harness_tables"]:
         row["dispatch_enabled"] = row["harness"] in selected
     tiers = config["capability_tiers"]
-    if not any(row["agent_model"] == {"harness": "codex", "model": MODELS["codex"]}
-               for row in tiers["entries"]):
-        tiers["entries"].append({"agent_model": {"harness": "codex", "model": MODELS["codex"]},
-                                 "tier": "tier1", "evidence_source": "owner_assignment",
-                                 "evidence_revision": "m5-owner-69"})
+    # codex RC 驗收固定以 luna＝tier1、m5-owner-69 為準；預設 tier 由策略推導，故一律覆寫該條目。
+    codex_luna = {"harness": "codex", "model": MODELS["codex"]}
+    tiers["entries"] = [row for row in tiers["entries"] if row["agent_model"] != codex_luna]
+    tiers["entries"].append({"agent_model": codex_luna, "tier": "tier1",
+                             "evidence_source": "owner_assignment",
+                             "evidence_revision": "m5-owner-69"})
     tiers["revision"] = "m5-owner-69"
     config.update(repo_id="repo", discovery_interval_secs=600, credential_poll_secs=2,
                   skill_scan_interval_secs=2, job_timeout_secs={"planner": 180, "builder": 180, "reviewer": 180})

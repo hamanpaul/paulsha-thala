@@ -26,18 +26,32 @@ U64_MAX = 0xFFFFFFFFFFFFFFFF
 CODEX_CONTAINER_SANDBOX = "danger-full-access"
 
 
-# m5-owner-63/-69: Tier3 remains reviewer-only. Codex luna is Tier2 only after
-# WP18 RC acceptance is registered (replaces m5-owner-62 exclusion).
-TIER_TABLE_REVISION = "m5-owner-63"
-CODEX_TIER_TABLE_REVISION = "m5-owner-69"
+SCHEDULING_POLICY_NAME = "scheduling.json"
 
 
-def tier_entry(harness, model, tier, revision=TIER_TABLE_REVISION):
+def default_scheduling_policy_path():
+    """倉庫內為 ../config/scheduling.json；image 內與腳本同目錄。"""
+    here = pathlib.Path(__file__).resolve().parent
+    for candidate in (here.parent / "config" / SCHEDULING_POLICY_NAME, here / SCHEDULING_POLICY_NAME):
+        if candidate.is_file():
+            return candidate
+    return here.parent / "config" / SCHEDULING_POLICY_NAME
+
+
+def derive_capability_tiers(path):
+    """tier 與角色只以 scheduling.json 為準；預設 capability_tiers 由其 models 推導。"""
+    policy = json.loads(path.read_text(encoding="utf-8"))
     return {
-        "agent_model": {"harness": harness, "model": model},
-        "tier": tier,
-        "evidence_source": "owner_assignment",
-        "evidence_revision": revision,
+        "revision": policy["revision"],
+        "entries": [
+            {
+                "agent_model": dict(m["agent_model"]),
+                "tier": m["tier"],
+                "evidence_source": m["evidence_source"],
+                "evidence_revision": m["evidence_revision"],
+            }
+            for m in policy["models"]
+        ],
     }
 
 
@@ -227,6 +241,7 @@ def main() -> int:
     parser.add_argument("--measurement-input", type=pathlib.Path, help="typed frozen measurement input")
     parser.add_argument("--measurement-policy", type=pathlib.Path, help="complete non-secret API profiles and budgets")
     parser.add_argument("--codex-acceptance", type=pathlib.Path)
+    parser.add_argument("--scheduling-policy", type=pathlib.Path, default=default_scheduling_policy_path(), help="預設 capability_tiers 的推導來源")
     parser.add_argument("--copilot-enable", action="store_true", help=COPILOT_ENABLE_HELP)
     parser.add_argument("--pi-enable", action="store_true", help=PI_ENABLE_HELP)
     parser.add_argument("--egress-allowlist", type=pathlib.Path, metavar="FILE")
@@ -466,15 +481,7 @@ def main() -> int:
         "judgment_proxy_port": 39443,
         "shadow_queue_capacity": 1024,
         "reviewer_tier_rule": "reviewer_above_builder",
-        "capability_tiers": {
-            "revision": CODEX_TIER_TABLE_REVISION if codex_accepted else TIER_TABLE_REVISION,
-            "entries": [
-                tier_entry("claude", "claude-haiku-5-5", "tier1"),
-                tier_entry("copilot", "mai-code-1.1-flash", "tier1"),
-                tier_entry("pi", "gemini-4-argon", "tier2"),
-                tier_entry("claude", "claude-sonnet-5-5", "tier3"),
-            ] + ([tier_entry("codex", "gpt-6-luna", "tier1", CODEX_TIER_TABLE_REVISION)] if codex_accepted else []),
-        },
+        "capability_tiers": derive_capability_tiers(args.scheduling_policy),
         "repo_id": args.repo_id,
         "discovery_interval_secs": 600,
         "skill_scan_interval_secs": 60,

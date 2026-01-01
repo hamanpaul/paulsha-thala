@@ -31,8 +31,8 @@ fn digest_is_deterministic_and_field_sensitive() {
     let edits: Vec<Edit> = vec![
         Box::new(|v| v["revision"] = "x".into()),
         Box::new(|v| v["active_profile"] = "fast".into()),
-        Box::new(|v| v["models"][0]["tier"] = "tier3".into()),
-        Box::new(|v| v["subscriptions"]["example-subscription"]["max_used_pct"] = 80.into()),
+        Box::new(|v| v["models"][0]["tier"] = "tier2".into()),
+        Box::new(|v| v["subscriptions"]["claude"]["max_used_pct"] = 80.into()),
         Box::new(|v| {
             v["profiles"]["fast"]["same_tier_order"] = "least_recently_selected_first".into()
         }),
@@ -83,14 +83,11 @@ fn invalid_inputs_are_rejected() {
         ),
         (
             "bad pct",
-            Box::new(|v| v["subscriptions"]["example-subscription"]["max_used_pct"] = 101.into()),
+            Box::new(|v| v["subscriptions"]["claude"]["max_used_pct"] = 101.into()),
         ),
         (
             "zero slots",
-            Box::new(|v| {
-                v["subscriptions"]["example-subscription"]["concurrency_rules"][0]["slots"] =
-                    0.into()
-            }),
+            Box::new(|v| v["subscriptions"]["claude"]["concurrency_rules"][0]["slots"] = 0.into()),
         ),
         (
             "unknown profile",

@@ -146,23 +146,33 @@ pub struct WorktreeCondition {
     pub not_referenced: bool,
 }
 
+fn superseded_unlaunched(facts: &ClaimFacts, job: &crate::job::Job) -> bool {
+    !job.current
+        && matches!(job.state, crate::job::JobState::Ready)
+        && job.last_runtime_envelope.is_none()
+        && !facts.launch_pending_jobs.contains(&job.r#ref)
+}
+
 /// Derive whether a registered worktree can be removed from the current claim facts.
 pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> WorktreeCondition {
     let job = facts.jobs.iter().find(|job| job.r#ref == record.intent.job);
-    let process_exited = job
-        .and_then(|job| job.last_runtime_envelope.as_ref())
-        .is_some_and(|envelope| {
+    let unlaunched = job.is_some_and(|job| superseded_unlaunched(facts, job));
+    let process_exited = unlaunched
+        || job
+            .and_then(|job| job.last_runtime_envelope.as_ref())
+            .is_some_and(|envelope| {
+                matches!(
+                    crate::job::liveness(envelope, &facts.current_runtime_instance_id),
+                    crate::job::Liveness::Impossible(_)
+                )
+            });
+    let terminal_collected = unlaunched
+        || job.is_some_and(|job| {
             matches!(
-                crate::job::liveness(envelope, &facts.current_runtime_instance_id),
-                crate::job::Liveness::Impossible(_)
+                &job.state,
+                crate::job::JobState::Terminal { collected: true }
             )
         });
-    let terminal_collected = job.is_some_and(|job| {
-        matches!(
-            &job.state,
-            crate::job::JobState::Terminal { collected: true }
-        )
-    });
 
     let outputs = facts
         .candidates
@@ -182,7 +192,8 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
                 if job == &record.intent.job
         )
     });
-    let output_preserved = if job.map_or(true, |job| job.persona != Persona::Builder) {
+    let output_preserved = if unlaunched || job.map_or(true, |job| job.persona != Persona::Builder)
+    {
         true
     } else if outputs.is_empty() {
         has_not_retained_decision

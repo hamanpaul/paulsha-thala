@@ -481,6 +481,7 @@ fn authority_scan_refuses_unknown_registry_and_counts_ongoing() {
     a.config.authority_roots.push(CortexAuthorityRef {
         coordinator,
         control: ControlRef::Dir(control),
+        owner_rulings: Vec::new(),
     });
     a.config.absent_roots.push(dir.path().join("unexpected"));
     let scan = a.authority_scan().unwrap();

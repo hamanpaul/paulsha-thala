@@ -619,6 +619,7 @@ fn cortex_recover_retains_disable_journal_from_injected_ports() {
     config.adapter.authority_roots = vec![CortexAuthorityRef {
         coordinator,
         control: ControlRef::None,
+        owner_rulings: Vec::new(),
     }];
     config.adapter.disable_inventory.entries = serde_json::from_value(serde_json::json!([{
         "id":"copy", "entrypoint":{"block_method":"mode","applicable_identities":"user","verify_method":"import"},
@@ -852,6 +853,7 @@ fn cortex_injected_ports_complete_formal_replacement() {
     config.adapter.authority_roots = vec![CortexAuthorityRef {
         coordinator,
         control: ControlRef::None,
+        owner_rulings: Vec::new(),
     }];
     config.adapter.disable_inventory.entries = serde_json::from_value(serde_json::json!([{
         "id":"copy", "entrypoint":{"block_method":"mode","applicable_identities":"user","verify_method":"import"},

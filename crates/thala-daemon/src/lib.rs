@@ -10,6 +10,7 @@ pub mod crash_point;
 pub mod cred;
 pub mod cred_grant;
 pub mod db;
+pub mod deployment;
 pub mod discovery;
 pub mod disk;
 pub mod envelope_io;

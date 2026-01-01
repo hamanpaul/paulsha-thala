@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -107,7 +108,26 @@ def export(args):
             for source, dest in [('/opt/thala', 'thala'), ('/opt/harness', 'harness'), ('/opt/node', 'node'), ('/opt/rust', 'rust'), ('/usr/bin/tini', 'bin/tini')]:
                 target = staging / dest
                 target.parent.mkdir(parents=True, exist_ok=True)
-                command([args.docker, 'cp', f'{container}:{source}', str(target)])
+                with tempfile.TemporaryFile() as errors:
+                    copy = subprocess.Popen(
+                        [args.docker, 'cp', f'{container}:{source}', '-'],
+                        stdout=subprocess.PIPE, stderr=errors)
+                    try:
+                        unpack = subprocess.run(
+                            ['tar', '-x', '--delay-directory-restore', '--no-same-owner',
+                             '-C', str(target.parent)],
+                            stdin=copy.stdout, stderr=subprocess.PIPE)
+                        copy.stdout.close()
+                        copy.wait()
+                    finally:
+                        copy.stdout.close()
+                        if copy.poll() is None:
+                            copy.terminate()
+                        copy.wait()
+                    errors.seek(0)
+                    copy_error = errors.read().decode(errors='replace')
+                    if copy.returncode or unpack.returncode:
+                        raise ValueError(f'docker cp／tar 失敗：{copy_error} {unpack.stderr.decode(errors="replace")}')
         finally:
             if container:
                 command([args.docker, 'rm', container])
@@ -171,7 +191,14 @@ def switch(args):
     print(previous)
 
 
+def interrupted(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise InterruptedError(f'收到終止訊號 {signum}')
+
+
 def main():
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='action', required=True)
     exp = sub.add_parser('export')

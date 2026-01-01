@@ -304,7 +304,8 @@ def main() -> int:
     for identity in args.owner_git_identity:
         if re.fullmatch(r"[^@\s]+@[^@\s]+", identity) is None:
             parser.error("invalid --owner-git-identity (expected an email address)")
-    if args.repo_id != "" and re.fullmatch(r"[A-Za-z0-9_.-]+", args.repo_id) is None:
+    if args.repo_id != "" and (re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?", args.repo_id) is None
+                               or any(part in (".", "..") for part in args.repo_id.split("/"))):
         parser.error("invalid --repo-id")
     judgment_monthly_cap = 0
     if args.jev_monthly_cap is not None:

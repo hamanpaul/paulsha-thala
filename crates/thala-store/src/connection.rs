@@ -99,6 +99,10 @@ pub enum StoreError {
         ready_seq: u64,
         actual_head: Option<(String, u64)>,
     },
+    /// 等待 SQLite 寫鎖逾時：`stalled` 為 true 表示無進度期限先到（其他連線一段時間沒有提交），
+    /// false 表示單次等待的總上限先到。CLI 會提示稍後重試。
+    #[error("等待寫鎖逾時：waited={waited_ms}ms stalled={stalled}")]
+    WriteLockTimeout { waited_ms: u64, stalled: bool },
 }
 
 /// SQLite 連線與維護共享鎖的生命週期憑據。

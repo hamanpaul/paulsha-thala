@@ -986,4 +986,18 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn write_lock_timeout_is_not_a_storage_fault_class() {
+        // 寫鎖等待逾時是暫時性競爭，不是儲存故障；不得讓 launch 退避或暫停。
+        let timeout = StoreError::WriteLockTimeout {
+            waited_ms: 50,
+            stalled: true,
+        };
+        assert_eq!(classify_store(&timeout), None);
+        assert_eq!(
+            classify_store(&timeout),
+            classify_store(&StoreError::IntakeClosed)
+        );
+    }
 }

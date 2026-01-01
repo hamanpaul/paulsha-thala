@@ -856,11 +856,9 @@ fn retry_immediate<T>(
     loop {
         let deadline = stall_deadline.min(hard_deadline);
         let now = Instant::now();
-        if now >= deadline {
-            if let Some(error) = last_busy.take() {
-                connection.busy_timeout(configured_timeout)?;
-                return Err(StoreError::Sqlite(error));
-            }
+        if now >= deadline && last_busy.take().is_some() {
+            connection.busy_timeout(configured_timeout)?;
+            return Err(write_lock_timeout(started, stall_deadline, hard_deadline));
         }
 
         let remaining = deadline.saturating_duration_since(now);
@@ -890,7 +888,7 @@ fn retry_immediate<T>(
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     connection.busy_timeout(configured_timeout)?;
-                    return Err(StoreError::Sqlite(error));
+                    return Err(write_lock_timeout(started, stall_deadline, hard_deadline));
                 }
                 last_busy = Some(error);
                 on_busy();
@@ -901,6 +899,18 @@ fn retry_immediate<T>(
                 return Err(error.into());
             }
         }
+    }
+}
+
+/// 寫鎖等待到期的錯誤：無進度期限不晚於總上限時判為 stalled（卡死），否則為總上限先到。
+fn write_lock_timeout(
+    started: Instant,
+    stall_deadline: Instant,
+    hard_deadline: Instant,
+) -> StoreError {
+    StoreError::WriteLockTimeout {
+        waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        stalled: stall_deadline <= hard_deadline,
     }
 }
 
@@ -915,7 +925,12 @@ impl StoreError {
     /// SQLite 寫鎖競爭（BUSY／LOCKED）：已在 busy_timeout 內重試仍取不到鎖的暫時性錯誤，
     /// 不代表資料無法讀取或驗證（R105-F6；與寫入路徑的 busy 重試同一判定）。
     pub fn is_busy_or_locked(&self) -> bool {
-        matches!(self, Self::Sqlite(error) if is_busy_or_locked(error))
+        match self {
+            Self::Sqlite(error) => is_busy_or_locked(error),
+            // 寫鎖等待逾時仍是寫鎖競爭，與 BUSY／LOCKED 同樣視為暫時性（R105-F6）。
+            Self::WriteLockTimeout { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -971,20 +986,14 @@ mod immediate_retry_tests {
             },
         );
 
-        let error = result.expect_err("writer deadline should return the SQLite busy error");
+        let error = result.expect_err("writer deadline should return the write-lock timeout");
         assert!(
             !operation_ran.get(),
             "transaction body must not run without a lock"
         );
         assert!(matches!(
             error,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
-                    ..
-                },
-                _
-            ))
+            StoreError::WriteLockTimeout { stalled: true, .. }
         ));
         holder
             .execute_batch("ROLLBACK")
@@ -1193,13 +1202,7 @@ mod immediate_retry_tests {
             result.expect_err("the total wait is capped even while other connections commit");
         assert!(matches!(
             error,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
-                    ..
-                },
-                _
-            ))
+            StoreError::WriteLockTimeout { stalled: false, .. }
         ));
         assert!(
             elapsed < Duration::from_secs(10),
@@ -10093,5 +10096,82 @@ mod r102_fix_f21_refusal_tests {
             !text.contains("週額度"),
             "slot 拒絕不得混入週額度字樣：{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod write_lock_timeout_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// 在暫存資料庫上以另一連線持有寫鎖，讓等待者以給定的無進度期限與總上限逾時。
+    /// 回傳 (waited_ms, stalled)。
+    fn wait_for_held_lock(stall: Duration, max_wait: Duration) -> (u64, bool) {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("write-lock-timeout.db");
+        drop(crate::connection::open_path(&path).expect("create state database"));
+        let holder = crate::connection::open_path(&path).expect("open lock holder");
+        let writer = crate::connection::open_path(&path).expect("open writer");
+        writer
+            .busy_timeout(Duration::from_millis(5))
+            .expect("set short SQLite busy timeout");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the SQLite write lock");
+
+        let result = immediate_with_retry_timeout(&writer, stall, max_wait, |_| Ok(()));
+
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("release the SQLite write lock");
+        match result {
+            Err(StoreError::WriteLockTimeout { waited_ms, stalled }) => (waited_ms, stalled),
+            other => panic!("expected WriteLockTimeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stall_deadline_before_total_cap_reports_stalled() {
+        let (waited_ms, stalled) =
+            wait_for_held_lock(Duration::from_millis(50), Duration::from_millis(200));
+        assert!(
+            stalled,
+            "the 50ms no-progress deadline expires before the 200ms cap"
+        );
+        assert!(
+            waited_ms >= 50,
+            "waited {waited_ms}ms, expected at least the stall deadline"
+        );
+        assert!(
+            waited_ms < 200,
+            "waited {waited_ms}ms, the total cap must not be reached"
+        );
+    }
+
+    #[test]
+    fn total_cap_before_stall_deadline_reports_not_stalled() {
+        let (waited_ms, stalled) =
+            wait_for_held_lock(Duration::from_millis(200), Duration::from_millis(50));
+        assert!(
+            !stalled,
+            "the 50ms total cap expires before the 200ms no-progress deadline"
+        );
+        assert!(
+            waited_ms >= 50,
+            "waited {waited_ms}ms, expected at least the total cap"
+        );
+        assert!(
+            waited_ms < 200,
+            "waited {waited_ms}ms, the stall deadline must not be reached"
+        );
+    }
+
+    #[test]
+    fn write_lock_timeout_stays_classified_as_busy_or_locked() {
+        assert!(StoreError::WriteLockTimeout {
+            waited_ms: 50,
+            stalled: false,
+        }
+        .is_busy_or_locked());
     }
 }

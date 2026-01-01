@@ -426,7 +426,10 @@ fn s17c_9_hot_release_0005_to_0006_with_backup() {
     };
     let receipt = open_for_migration(&path, Some("promotion-test"), None)
         .expect("Switched promotion may run the real 0006 migration");
-    assert_eq!(user_version(&receipt), 6);
+    assert_eq!(
+        user_version(&receipt),
+        i64::from(MIGRATIONS.last().unwrap().0)
+    );
     assert_eq!(
         count(&receipt, "SELECT count(*) FROM claims"),
         claims_before
@@ -494,9 +497,9 @@ fn s17c_9_restore_backup_after_0006() {
     assert!(matches!(
         open_checked(&path, &V5_RANGE, true),
         Err(StoreError::SchemaNewerThanBinary {
-            db: 6,
+            db,
             max_known: 5
-        })
+        }) if db == MIGRATIONS.last().unwrap().0
     ));
     for suffix in ["-wal", "-shm"] {
         let _ = fs::remove_file(format!("{}{suffix}", path.display()));
@@ -512,7 +515,7 @@ fn s17c_9_restore_backup_after_0006() {
 fn s17c_9_m4_binary_refuses_v6_db() {
     let dir = tempdir().unwrap();
     let path = db_path(dir.path());
-    maintenance_database(&path, MIGRATIONS);
+    maintenance_database(&path, &MIGRATIONS[..6]);
     for want_write in [false, true] {
         let error = open_checked(&path, &V5_RANGE, want_write).expect_err("v6 DB must be TooNew");
         assert!(matches!(
@@ -550,7 +553,7 @@ fn s17c_9_m4_binary_refuses_v6_db() {
 fn s17c_9_v5_rows_without_clock_excluded_from_cohort() {
     // WP2 半邊：升級後舊 claim 無 claim_clock、無凍結、無授權凍結綁定；報表端排除由 WP6 負責。
     let mut conn = v5_database_with_rows();
-    migrate(&mut conn).unwrap();
+    migrate_with(&mut conn, &MIGRATIONS[..6], None).unwrap();
     assert_eq!(user_version(&conn), 6);
     assert_eq!(count(&conn, "SELECT count(*) FROM claims"), 2);
     assert_eq!(count(&conn, "SELECT count(*) FROM claim_clock"), 0);
@@ -648,7 +651,7 @@ fn s17c_9_m1_to_m4_suites_green_on_v6_schema() {
     // M1～M4 全部 store／daemon 測試都在 `MIGRATIONS`（含 0006）上執行；這裡斷言前提成立：
     // 新建 DB 即 v6，0006 在既有表上新增 74 個觸發器，且稽核觸發器不留列。
     let conn = open_in_memory().unwrap();
-    assert_eq!(user_version(&conn), 6);
+    assert_eq!(user_version(&conn), i64::from(MIGRATIONS.last().unwrap().0));
     let existing: BTreeSet<String> = {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_with(&mut c, &MIGRATIONS[..5], None).unwrap();
@@ -694,7 +697,7 @@ fn m5_wit5_migration_0006_baseline_counts() {
         ((*t).to_owned(), (n, max - n))
     })
     .collect();
-    migrate(&mut conn).unwrap();
+    migrate_with(&mut conn, &MIGRATIONS[..6], None).unwrap();
     assert_eq!(
         count(&conn, "SELECT count(*) FROM state_witness"),
         80,
@@ -1596,7 +1599,7 @@ fn m5_wit8_direct_replace_append_only_detected_rowid_gap() {
 fn m5_chd2_and_audit_baseline_is_before_first_audit_trigger() {
     // 基線在稽核觸發器之前：0006 本身不留任何 mutation_audit 列。
     let mut conn = v5_database_with_rows();
-    migrate(&mut conn).unwrap();
+    migrate_with(&mut conn, &MIGRATIONS[..6], None).unwrap();
     assert_eq!(audit_rows(&conn), 0);
     let baseline = M6_SQL.find("INSERT INTO state_witness").unwrap();
     let first_audit = M6_SQL.find("_mutation_audit_insert AFTER INSERT").unwrap();

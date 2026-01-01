@@ -42,7 +42,7 @@ pub struct CortexScanError {
     pub reason: String,
 }
 
-fn err<T>(path: &Path, reason: impl Into<String>) -> Result<T, CortexScanError> {
+pub(super) fn err<T>(path: &Path, reason: impl Into<String>) -> Result<T, CortexScanError> {
     Err(CortexScanError {
         path: path.to_path_buf(),
         reason: reason.into(),

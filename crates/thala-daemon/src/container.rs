@@ -25,6 +25,108 @@ use std::time::Instant;
 #[path = "platform/unix_probe_socket.rs"]
 mod probe_socket;
 
+#[cfg(target_os = "linux")]
+#[path = "platform/unix_socket_connect.rs"]
+mod unix_socket_connect;
+
+/// 受管部署沿用 release 的唯一判定。
+#[allow(dead_code)]
+pub(crate) fn is_managed(config: &DaemonConfig) -> bool {
+    config.seeds_builtin_release()
+}
+
+// 由後續 a3dockerwire 接線。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod managed_probe {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddr};
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct Targets {
+        pub unix: Vec<PathBuf>,
+        pub tcp: Vec<SocketAddr>,
+    }
+
+    pub(super) fn production_targets(root: &Path) -> io::Result<Targets> {
+        let mut unix = vec![
+            PathBuf::from("/var/run/docker.sock"),
+            PathBuf::from("/run/docker.sock"),
+        ];
+        match std::fs::read_dir(root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_type()?.is_dir() {
+                        unix.push(entry.path().join("docker.sock"));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let tcp = [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]
+        .into_iter()
+        .flat_map(|ip| {
+            thala_domain::trial::DOCKER_API_PORTS
+                .into_iter()
+                .map(move |port| SocketAddr::new(ip, port))
+        })
+        .collect();
+        Ok(Targets { unix, tcp })
+    }
+
+    pub(super) fn probe(
+        targets: &Targets,
+        deadline: Instant,
+        record: &mut ProbeRecorder<'_>,
+    ) -> io::Result<bool> {
+        probe_with_unix(targets, deadline, record, &mut unix_socket_connect::connect)
+    }
+
+    pub(super) fn probe_with_unix(
+        targets: &Targets,
+        deadline: Instant,
+        record: &mut ProbeRecorder<'_>,
+        connect: &mut dyn FnMut(&Path, Instant) -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        for path in &targets.unix {
+            if connect(path, deadline)? {
+                return Ok(true);
+            }
+        }
+        for addr in &targets.tcp {
+            if tcp_targets_reachable_on(&[addr.ip()], &[addr.port()], deadline, record)? {
+                return Ok(true);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Docker API probe timed out",
+            ));
+        }
+        Ok(false)
+    }
+
+    pub(super) fn startup_decision(
+        root: bool,
+        result: Option<io::Result<bool>>,
+        ack: bool,
+    ) -> io::Result<()> {
+        if root {
+            return Ok(());
+        }
+        match result.ok_or_else(|| io::Error::other("Docker API probe result missing"))?? {
+            true if !ack => Err(io::Error::other("Docker API reachable")),
+            _ => Ok(()),
+        }
+    }
+}
+
 static ACTIVE_CONFIG: OnceLock<DaemonConfig> = OnceLock::new();
 
 /// docker API 探針一輪的期限（毫秒）。外連判定以它界定探針 DNS 時窗的長度（R83）。
@@ -1504,5 +1606,220 @@ mod tests {
         );
         assert!(!unreachable.unwrap(), "路由回報不可達才算不可達");
         assert_eq!(recorded, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod managed_probe_tests {
+    use super::managed_probe::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn unavailable_socket_and_startup_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            unix: vec![dir.path().join("missing")],
+            tcp: vec![],
+        };
+        let result = probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(()),
+        );
+        assert!(!result.as_ref().unwrap());
+        assert!(startup_decision(false, Some(result), false).is_ok());
+        assert!(startup_decision(false, Some(Ok(true)), false).is_err());
+        assert!(startupup_error_with_ack());
+    }
+
+    fn startupup_error_with_ack() -> bool {
+        startup_decision(false, Some(Err(std::io::Error::other("failed"))), true).is_err()
+    }
+    #[test]
+    fn unix_listeners_and_rootless_targets() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("users");
+        std::fs::create_dir_all(root.join("1")).unwrap();
+        std::fs::create_dir_all(root.join("2")).unwrap();
+        let path = root.join("2/docker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let targets = production_targets(&root).unwrap();
+        assert_eq!(targets.unix.len(), 4);
+        assert_eq!(targets.tcp.len(), 4);
+        let selected = Targets {
+            unix: targets.unix[2..].to_vec(),
+            tcp: vec![],
+        };
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        assert!(probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
+        drop(listener);
+        assert!(!probe(&selected, deadline(), &mut |_| Ok(())).unwrap());
+        assert_eq!(
+            production_targets(&dir.path().join("missing"))
+                .unwrap()
+                .unix
+                .len(),
+            2
+        );
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(production_targets(&file).is_err());
+    }
+
+    #[test]
+    fn tcp_loopback_and_record_failure() {
+        use std::net::TcpListener;
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(address).expect("IPv4 與 IPv6 loopback 必須可用");
+            listener.set_nonblocking(true).unwrap();
+            let target = listener.local_addr().unwrap();
+            let targets = Targets {
+                unix: vec![],
+                tcp: vec![target],
+            };
+            let deadline = || Instant::now() + Duration::from_secs(1);
+            assert!(
+                probe(&targets, deadline(), &mut |_| Err(std::io::Error::other(
+                    "record failed"
+                )))
+                .is_err()
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert!(probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
+            drop(listener);
+            assert!(!probe(&targets, deadline(), &mut |_| Ok(())).unwrap());
+        }
+    }
+
+    #[test]
+    fn decision_and_deadline_fail_closed() {
+        assert!(startup_decision(true, None, false).is_ok());
+        assert!(startup_decision(false, Some(Ok(true)), true).is_ok());
+        assert!(startup_decision(false, None, true).is_err());
+        let targets = Targets {
+            unix: vec![std::path::PathBuf::from("/nonexistent/synthetic.sock")],
+            tcp: vec![],
+        };
+        let result = probe(&targets, Instant::now(), &mut |_| Ok(()));
+        assert_eq!(
+            result.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(startup_decision(false, Some(result), true).is_err());
+    }
+
+    #[test]
+    fn socket_permissions_are_checked_as_non_root() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        if super::daemon_uid() == Some(0) {
+            eprintln!("root 身分略過 mode 000 socket 測試");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("socket");
+        let _listener = UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let targets = Targets {
+            unix: vec![path],
+            tcp: vec![],
+        };
+        assert!(!probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(())
+        )
+        .unwrap());
+    }
+    #[test]
+    fn managed_config_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut config: super::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": {"state_dir":path,"state_db":path,"runtime_root":path,"worktree_root":path,
+                "isolation_root":path,"job_home_root":path,"skill_mount_root":path,"skills_root":path,
+                "skill_cache_root":path,"credential_source_home":path,"monitor_endpoint":path},
+            "repo_dir":path,"harness_tables":[],"persona_uids":{},"core_uid":null,
+            "same_uid_execution_enabled":false,"discovery_concurrency":1,"launch_quota_max_age_secs":0,
+            "job_timeout_secs":{},"gate_timeout_secs":0,"straggler_grace_secs":0,"kill_grace_secs":0,
+            "retention_secs":0,"tick_interval_ms":1,"worktree_capacity":1,
+            "job_git_identity":["Test","test@example.invalid"],"powershell_bin":"pwsh",
+            "inherited_env":{},"toolchain_executables":{}
+        })).unwrap();
+        config.deployment = super::DeploymentKind::Local;
+        assert!(!super::is_managed(&config));
+        config.managed_release = true;
+        assert!(super::is_managed(&config));
+        config.managed_release = false;
+        config.deployment = super::DeploymentKind::Container;
+        assert!(super::is_managed(&config));
+    }
+
+    #[test]
+    fn injected_unix_connect_errors_and_blocked_poll_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            unix: vec![dir.path().join("socket")],
+            tcp: vec![],
+        };
+        for errno in [libc::EAGAIN, libc::EIO] {
+            let result = probe_with_unix(
+                &targets,
+                Instant::now() + Duration::from_secs(1),
+                &mut |_| Ok(()),
+                &mut |path, deadline| {
+                    super::unix_socket_connect::connect_with(
+                        path,
+                        deadline,
+                        &mut || Err(std::io::Error::from_raw_os_error(errno)),
+                        &mut |_| unreachable!(),
+                    )
+                },
+            );
+            assert_eq!(result.as_ref().unwrap_err().raw_os_error(), Some(errno));
+            assert!(startup_decision(false, Some(result), true).is_err());
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(40);
+        let result = probe_with_unix(
+            &targets,
+            deadline,
+            &mut |_| Ok(()),
+            &mut |path, deadline| {
+                super::unix_socket_connect::connect_with(
+                    path,
+                    deadline,
+                    &mut || Err(std::io::Error::from_raw_os_error(libc::EINPROGRESS)),
+                    &mut |timeout| {
+                        std::thread::sleep(timeout);
+                        Ok(false)
+                    },
+                )
+            },
+        );
+        assert_eq!(
+            result.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(startup_decision(false, Some(result), true).is_err());
+    }
+
+    #[test]
+    fn unexpected_unix_error_is_not_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = Targets {
+            unix: vec![dir.path().join("x".repeat(200))],
+            tcp: vec![],
+        };
+        assert!(probe(
+            &targets,
+            Instant::now() + Duration::from_secs(1),
+            &mut |_| Ok(())
+        )
+        .is_err());
     }
 }

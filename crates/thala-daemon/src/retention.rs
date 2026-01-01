@@ -507,11 +507,22 @@ fn in_progress(state: PromotionStateKind) -> bool {
 /// `/state/backups` 的共用保留判定（retention 與 release 的 retain_backups 共用）：只看 `*.sqlite`
 /// 一般檔（`symlink_metadata`，不跟隨連結，讀不到 metadata 的略過），超過 `backup_keep` 份時由舊到新
 /// 逐一交給 `delete`，直到剩 `backup_keep` 份；進行中 promotion 引用的備份不交出（§9.5）。
-/// `delete` 回傳 true 表示該檔已刪（計入剩餘數）；目錄不存在視為沒有備份。
+/// `delete` 回報該檔的處理結果（[`BackupOutcome`]）：已刪與判定選中但呼叫端不刪都計入剩餘數（走訪在與
+/// retention 相同的位置停止），刪除失敗不計；目錄不存在視為沒有備份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupOutcome {
+    /// 已刪除。
+    Deleted,
+    /// 判定選中但呼叫端不刪（例如沒有 promotion 紀錄）；仍算已處理。
+    Declined,
+    /// 刪除失敗；不計入剩餘數。
+    Failed,
+}
+
 pub(crate) fn prune_backups(
     connection: &rusqlite::Connection,
     config: &crate::config::DaemonConfig,
-    mut delete: impl FnMut(&Path) -> bool,
+    mut delete: impl FnMut(&Path) -> BackupOutcome,
 ) -> io::Result<()> {
     let directory = Path::new(&config.paths.state_dir).join("backups");
     let entries = match fs::read_dir(&directory) {
@@ -556,7 +567,7 @@ pub(crate) fn prune_backups(
         {
             continue;
         }
-        if delete(&path) {
+        if delete(&path) != BackupOutcome::Failed {
             remaining -= 1;
         }
     }
@@ -570,10 +581,10 @@ fn backups(pass: &mut Pass<'_, '_>) {
     let mut failed = Vec::new();
     let result = prune_backups(connection, config, |path| {
         match (pass.remove)(Category::Backup, path) {
-            Ok(()) => true,
+            Ok(()) => BackupOutcome::Deleted,
             Err(error) => {
                 failed.push((path.to_path_buf(), error));
-                false
+                BackupOutcome::Failed
             }
         }
     });
@@ -1736,6 +1747,121 @@ mod tests {
             })
             .count();
         assert_eq!(remaining, 3);
+    }
+
+    /// 在 `fixture` 的 backups 目錄放 `layout`（檔名、第幾天、有無 promotion 紀錄），回傳各檔路徑。
+    #[cfg(unix)]
+    fn seed_backups(fixture: &Fixture, layout: &[(&str, u64, bool)]) -> Vec<PathBuf> {
+        let backups = fixture.root.join("state/backups");
+        fs::create_dir_all(&backups).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(100 * DAY);
+        let mut paths = Vec::new();
+        for (index, (name, day, recorded)) in layout.iter().enumerate() {
+            let path = backups.join(name);
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(base + Duration::from_secs(day * DAY))
+                .unwrap();
+            if *recorded {
+                promotion(
+                    fixture,
+                    &format!("seed-{index}"),
+                    Some("build-a"),
+                    "build-b",
+                    "healthy",
+                    Some(&format!("backups/{name}")),
+                );
+            }
+            paths.push(path);
+        }
+        paths
+    }
+
+    #[cfg(unix)]
+    fn backup_fixture(keep: u32, layout: &[(&str, u64, bool)]) -> (Fixture, Vec<PathBuf>) {
+        let mut fixture = Fixture::new();
+        fixture.config.backup_keep = keep;
+        release_fixture(&fixture, &["build-a", "build-b"]);
+        std::os::unix::fs::symlink("build-b", fixture.root.join("releases/current")).unwrap();
+        let paths = seed_backups(&fixture, layout);
+        (fixture, paths)
+    }
+
+    /// 等價性：migration 路徑（release::retain_backups）刪除的集合 = retention backups pass 會刪的集合
+    /// 中有 promotion 紀錄的部分；各用一份獨立目錄。
+    #[cfg(unix)]
+    #[test]
+    fn migration_backup_deletion_equals_recorded_part_of_retention_judgment() {
+        type Layout<'a> = Vec<(&'a str, u64, bool)>;
+        let cases: Vec<(u32, Layout)> = vec![
+            // orphan 最舊：保存 2，retention 只選 orphan。
+            (
+                2,
+                vec![
+                    ("orphan.sqlite", 0, false),
+                    ("r1.sqlite", 1, true),
+                    ("r2.sqlite", 2, true),
+                ],
+            ),
+            // 選中的檔同時含無紀錄與有紀錄。
+            (
+                1,
+                vec![
+                    ("o1.sqlite", 0, false),
+                    ("r1.sqlite", 1, true),
+                    ("o2.sqlite", 2, false),
+                    ("r2.sqlite", 3, true),
+                    ("r3.sqlite", 4, true),
+                ],
+            ),
+            // 無紀錄的檔夾在中間與最新。
+            (
+                2,
+                vec![
+                    ("r1.sqlite", 0, true),
+                    ("o1.sqlite", 1, false),
+                    ("r2.sqlite", 2, true),
+                    ("r3.sqlite", 3, true),
+                    ("o2.sqlite", 4, false),
+                ],
+            ),
+            // 保存數 0。
+            (
+                0,
+                vec![
+                    ("o1.sqlite", 0, false),
+                    ("r1.sqlite", 1, true),
+                    ("r2.sqlite", 2, true),
+                ],
+            ),
+            // 數量未超過保存數：什麼都不刪。
+            (5, vec![("o1.sqlite", 0, false), ("r1.sqlite", 1, true)]),
+        ];
+        for (keep, layout) in cases {
+            let names = |dir: &Path| -> BTreeSet<String> {
+                fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            };
+            let (migration, _) = backup_fixture(keep, &layout);
+            let (judged, _) = backup_fixture(keep, &layout);
+            let before = names(&migration.root.join("state/backups"));
+            crate::release::retain_backups(&migration.connection, &migration.config).unwrap();
+            let deleted: BTreeSet<String> = before
+                .difference(&names(&migration.root.join("state/backups")))
+                .cloned()
+                .collect();
+            let (failures, removed) = judged.run(unix_now());
+            assert!(failures.is_empty(), "{failures:?}");
+            let expected: BTreeSet<String> = removed
+                .iter()
+                .filter(|(category, _)| *category == Category::Backup)
+                .map(|(_, path)| path.file_name().unwrap().to_string_lossy().into_owned())
+                .filter(|name| layout.iter().any(|(n, _, recorded)| n == name && *recorded))
+                .collect();
+            assert_eq!(deleted, expected, "keep={keep} layout={layout:?}");
+        }
     }
 
     #[test]

@@ -885,6 +885,102 @@ mod lifecycle {
         assert_eq!(fs::read(&outside).unwrap(), b"outside");
     }
 
+    /// 跑一次實際 migration 流程（到 retain_backups），回傳結束後 backups 目錄中預先放入的檔名集合。
+    /// `layout` 為（檔名、第幾天、有無 promotion 紀錄）；本次 promotion 自己的備份最新且進行中。
+    fn migrate_with_backups(
+        keep: u32,
+        layout: &[(&str, u64, bool)],
+    ) -> std::collections::BTreeSet<String> {
+        use std::time::SystemTime;
+        let mut f = Fixture::new();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let isolated = super::common::daemon_config(&runtime).unwrap();
+        f.config.repo_dir = isolated.repo_dir;
+        f.config.inherited_env = isolated.inherited_env;
+        f.config.release_health_secs = 120;
+        f.config.backup_keep = keep;
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("healthy7");
+        let backups = Path::new(&f.config.paths.state_dir).join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(100 * 86_400);
+        for (i, (name, day, recorded)) in layout.iter().enumerate() {
+            let path = backups.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(day * 86_400))
+                .unwrap();
+            if *recorded {
+                f.connection
+                    .as_ref()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO release_promotions(promotion_id, from_release, to_release,
+                           approved_sha256, origin, state, backup_path, requested_seq, updated_seq)
+                         VALUES (?1, NULL, ?2, ?3, 'operator', 'healthy', ?4, 0, 0)",
+                        rusqlite::params![
+                            format!("seed-{i}"),
+                            old.release.0,
+                            thala_domain::digest::Digest::of("approved").to_string(),
+                            format!("backups/{name}"),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "release",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        f.drive(PromotionStateKind::Healthy);
+        layout
+            .iter()
+            .filter(|(name, _, _)| backups.join(name).exists())
+            .map(|(name, _, _)| (*name).to_owned())
+            .collect()
+    }
+
+    /// 沒有紀錄且最舊的 sqlite 檔算已處理：retention 判定會保留的真實備份全部保留。
+    #[test]
+    fn migration_retain_backups_orphan_consumes_keep_budget() {
+        let left = migrate_with_backups(
+            3,
+            &[
+                ("orphan.sqlite", 0, false),
+                ("r1.sqlite", 1, true),
+                ("r2.sqlite", 2, true),
+            ],
+        );
+        let all = ["orphan.sqlite", "r1.sqlite", "r2.sqlite"].map(str::to_owned);
+        assert_eq!(left, all.into_iter().collect(), "orphan、R1、R2 都保留");
+    }
+
+    /// 判定選中的檔同時含無紀錄與有紀錄：只刪有紀錄的，且停在 retention 相同的位置。
+    #[test]
+    fn migration_retain_backups_mixed_selection_deletes_only_recorded() {
+        let left = migrate_with_backups(
+            2,
+            &[
+                ("o1.sqlite", 0, false),
+                ("r1.sqlite", 1, true),
+                ("o2.sqlite", 2, false),
+                ("r2.sqlite", 3, true),
+            ],
+        );
+        let expected = ["o1.sqlite", "o2.sqlite", "r2.sqlite"].map(str::to_owned);
+        assert_eq!(left, expected.into_iter().collect());
+    }
+
     #[test]
     fn c8_d3_committed_migration_unhealthy_core_restores_backup_bytes() {
         let mut f = Fixture::new();

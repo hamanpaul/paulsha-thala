@@ -2112,8 +2112,9 @@ fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
     Ok(())
 }
 /// 與 retention 共用 [`crate::retention::prune_backups`] 的判定（不自行列舉 backups 目錄），
-/// 再只刪檔名出現在任何 promotion 紀錄 `backup_path` 的項目，操作者放的其他檔一律保留。
-fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+/// 判定選中的檔只刪檔名出現在任何 promotion 紀錄 `backup_path` 者；沒有紀錄的檔保留但仍算已處理
+/// （走訪與 retention 在相同位置停止，不多刪較新的備份）。
+pub(crate) fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
     let recorded = facts::load_release_promotions(connection)
         .map_err(store)?
         .into_iter()
@@ -2121,15 +2122,19 @@ fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<
         .filter_map(|p| Path::new(&p).file_name().map(|n| n.to_owned()))
         .collect::<BTreeSet<_>>();
     let mut failure = None;
+    use crate::retention::BackupOutcome;
     crate::retention::prune_backups(connection, config, |path| {
-        if failure.is_some() || !path.file_name().is_some_and(|n| recorded.contains(n)) {
-            return false;
+        if failure.is_some() {
+            return BackupOutcome::Failed;
+        }
+        if !path.file_name().is_some_and(|n| recorded.contains(n)) {
+            return BackupOutcome::Declined;
         }
         match fs::remove_file(path) {
-            Ok(()) => true,
+            Ok(()) => BackupOutcome::Deleted,
             Err(error) => {
                 failure = Some(error);
-                false
+                BackupOutcome::Failed
             }
         }
     })?;

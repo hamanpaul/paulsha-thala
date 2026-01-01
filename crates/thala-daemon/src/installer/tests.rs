@@ -160,11 +160,13 @@ fn engine<'a>(state: &Path, legacy: &'a dyn LegacyAdapterPort, target: &'a Targe
     Engine {
         state: state.into(),
         formal: None,
-        legacy_root: state.parent().unwrap().join("legacy"),
-        legacy_identity: super::rooted::Root::open(&state.parent().unwrap().join("legacy"))
-            .unwrap()
-            .identity(&state.parent().unwrap().join("legacy"))
-            .unwrap(),
+        legacy_root: Some(state.parent().unwrap().join("legacy")),
+        legacy_identity: Some(
+            super::rooted::Root::open(&state.parent().unwrap().join("legacy"))
+                .unwrap()
+                .identity(&state.parent().unwrap().join("legacy"))
+                .unwrap(),
+        ),
         legacy,
         target,
         sleep: fast_sleep,
@@ -965,7 +967,8 @@ fn c9_completed_journal_skips_root_verification_and_does_not_fence() {
     let dispatched = super::host::dispatch(
         Command::Resume {
             recover: true,
-            legacy_root: other.clone(),
+            legacy_root: Some(other.clone()),
+            config: None,
         },
         &state,
         &BTreeMap::new(),
@@ -1021,12 +1024,14 @@ fn c9_resume_and_abort_refuse_a_different_legacy_root() {
         let env = BTreeMap::new();
         let command = if abort {
             Command::Abort {
-                legacy_root: other.clone(),
+                legacy_root: Some(other.clone()),
+                config: None,
             }
         } else {
             Command::Resume {
                 recover: true,
-                legacy_root: other.clone(),
+                legacy_root: Some(other.clone()),
+                config: None,
             }
         };
         assert!(matches!(
@@ -1141,7 +1146,8 @@ fn c9_ctl_target_refuses_before_any_legacy_side_effect_when_contract_is_missing(
     let result = super::host::dispatch(
         Command::Run {
             legacy: "fixture".into(),
-            legacy_root: root.clone(),
+            legacy_root: Some(root.clone()),
+            config: None,
             dry_run: false,
         },
         &state,
@@ -1196,12 +1202,14 @@ fn c9_terminal_dispatch_does_not_require_existing_legacy_root() {
         fs::remove_dir_all(&root).unwrap();
         let command = if aborted {
             Command::Abort {
-                legacy_root: root.clone(),
+                legacy_root: Some(root.clone()),
+                config: None,
             }
         } else {
             Command::Resume {
                 recover: true,
-                legacy_root: root.clone(),
+                legacy_root: Some(root.clone()),
+                config: None,
             }
         };
         let result = super::host::dispatch(command, &state, &BTreeMap::new(), dir.path());
@@ -1399,7 +1407,8 @@ fn direct_dispatch_rejects_invalid_environment_before_install_but_dry_run_works(
     );
     let command = |dry_run| Command::Run {
         legacy: "fixture".into(),
-        legacy_root: root.clone(),
+        legacy_root: Some(root.clone()),
+        config: None,
         dry_run,
     };
     assert!(super::host::dispatch(command(false), &state, &env, dir.path()).is_err());
@@ -1434,7 +1443,8 @@ fn dry_run_accepts_existing_direct_journal() {
     assert!(super::host::dispatch(
         Command::Run {
             legacy: "fixture".into(),
-            legacy_root: root,
+            legacy_root: Some(root),
+            config: None,
             dry_run: true
         },
         &state,
@@ -1575,7 +1585,8 @@ fn resume_rejects_direct_journal_with_container_target() {
     let error = super::host::dispatch(
         Command::Run {
             legacy: "fixture".into(),
-            legacy_root: root,
+            legacy_root: Some(root),
+            config: None,
             dry_run: false,
         },
         &state,

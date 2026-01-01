@@ -65,8 +65,8 @@ fn engine<'a>(
     Engine {
         state: state.into(),
         formal: Some(binding(state)),
-        legacy_root: root.into(),
-        legacy_identity: legacy.identity(root).unwrap(),
+        legacy_root: Some(root.into()),
+        legacy_identity: Some(legacy.identity(root).unwrap()),
         legacy,
         target,
         sleep: |_| {},

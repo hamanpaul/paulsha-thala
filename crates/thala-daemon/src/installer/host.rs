@@ -55,6 +55,10 @@ pub(super) fn checked_path(path: &Path) -> Result<PathBuf, InstallerError> {
     Ok(path)
 }
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, InstallerError> {
+    let bytes = read_json_bytes(path)?;
+    serde_json::from_slice(&bytes).map_err(io_error)
+}
+fn read_json_bytes(path: &Path) -> Result<Vec<u8>, InstallerError> {
     checked_path(path)?;
     let mut file = OpenOptions::new()
         .read(true)
@@ -66,7 +70,90 @@ pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Installer
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(io_error)?;
-    serde_json::from_slice(&bytes).map_err(io_error)
+    Ok(bytes)
+}
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(super) fn read_cortex_config(
+    path: &Path,
+) -> Result<(super::cortex::CortexInstallConfigRecord, String), InstallerError> {
+    use sha2::{Digest, Sha256};
+    let bytes = read_json_bytes(path)?;
+    let config = serde_json::from_slice(&bytes).map_err(io_error)?;
+    Ok((config, format!("{:x}", Sha256::digest(&bytes))))
+}
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(super) fn cortex_binding(
+    fixed_list_sha256: String,
+    source_tree: &str,
+    machine_id: &Path,
+    owner_uid: u32,
+    home: &Path,
+    instance: &str,
+    deployment_sha256: String,
+) -> Result<InstallerBindingRecord, InstallerError> {
+    let mut components = Path::new(instance).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(io_error("instance 必須是單一目錄名稱"));
+    }
+    checked_path(home)?;
+    let host_id = fs::read_to_string(machine_id).map_err(io_error)?;
+    let host_id = host_id.trim();
+    if host_id.is_empty() {
+        return Err(io_error("machine-id 不可為空"));
+    }
+    let state_dir = home.join(".local/state/thala-installer").join(instance);
+    let path_string = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| io_error("路徑不是 UTF-8"))
+    };
+    Ok(InstallerBindingRecord {
+        adapter_kind: "cortex".into(),
+        fixed_list_sha256,
+        source_tree: source_tree.into(),
+        host_id: host_id.into(),
+        owner_uid,
+        home: path_string(home)?,
+        state_dir: path_string(&state_dir)?,
+        deployment_sha256,
+    })
+}
+#[cfg(feature = "test-support")]
+#[allow(dead_code)]
+pub(super) fn system_cortex_legacy(
+    config: super::cortex::CortexInstallConfigRecord,
+    journal: &Path,
+) -> super::cortex::CortexLegacy<
+    super::cortex_disable_exec::SystemHostOpsPort,
+    super::cortex_writers::SystemProbePort,
+    super::replacement_journal::FileReplacementJournal,
+    super::cortex_git_exec::CommandGitPort,
+    super::cortex_removal_exec::GitTrackedFilesPort,
+    super::replacement_journal::FileReplacementJournal,
+> {
+    use std::cell::RefCell;
+    let host = super::cortex_disable_exec::SystemHostOpsPort::new(
+        config.systemctl,
+        config.adapter.home.clone(),
+        config.copy_roots,
+    );
+    super::cortex::CortexLegacy {
+        config: config.adapter,
+        host: RefCell::new(host),
+        writer: super::cortex_writers::SystemProbePort,
+        journal: RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+            journal.to_path_buf(),
+        )),
+        git: super::cortex_git_exec::CommandGitPort,
+        tracked: super::cortex_removal_exec::GitTrackedFilesPort,
+        removal_journal: RefCell::new(super::replacement_journal::FileReplacementJournal::new(
+            journal.to_path_buf(),
+        )),
+    }
 }
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), InstallerError> {
     checked_path(path)?;
@@ -172,8 +259,8 @@ fn monotonic_now() -> Duration {
 pub(super) struct Engine<'a> {
     pub(super) state: PathBuf,
     pub(super) formal: Option<InstallerBindingRecord>,
-    pub(super) legacy_root: PathBuf,
-    pub(super) legacy_identity: thala_domain::replacement_fence::InstallerTargetRecord,
+    pub(super) legacy_root: Option<PathBuf>,
+    pub(super) legacy_identity: Option<thala_domain::replacement_fence::InstallerTargetRecord>,
     pub(super) legacy: &'a dyn LegacyAdapterPort,
     pub(super) target: &'a dyn InstallTargetPort,
     pub(super) sleep: fn(Duration),
@@ -287,17 +374,26 @@ impl Engine<'_> {
             }
         }
         let replacement = if let Some(binding) = &self.formal {
-            let path = self.state.join("signoffs.json");
-            let signoffs = if path.try_exists().map_err(io_error)? {
-                read_json(&path)?
+            let value = if let Some(mut previous) = prior
+                .as_ref()
+                .filter(|run| recover && !run.aborted)
+                .and_then(|run| run.replacement.clone())
+            {
+                previous.resume_removal = false;
+                previous
             } else {
-                Vec::new()
-            };
-            let value = InstallerReplacementRecord {
-                binding: binding.clone(),
-                items: Vec::new(),
-                signoffs,
-                resume_removal: false,
+                let path = self.state.join("signoffs.json");
+                let signoffs = if path.try_exists().map_err(io_error)? {
+                    read_json(&path)?
+                } else {
+                    Vec::new()
+                };
+                InstallerReplacementRecord {
+                    binding: binding.clone(),
+                    items: Vec::new(),
+                    signoffs,
+                    resume_removal: false,
+                }
             };
             value.validate().map_err(io_error)?;
             value.judge_signoffs(unix_now() as i64).map_err(io_error)?;
@@ -663,9 +759,13 @@ impl Engine<'_> {
     pub(super) fn current_target(
         &self,
     ) -> Result<thala_domain::replacement_fence::InstallerTargetRecord, InstallerError> {
-        let root = fs::canonicalize(checked_path(&self.legacy_root)?).map_err(io_error)?;
+        let root = self
+            .legacy_root
+            .as_ref()
+            .ok_or_else(|| io_error("缺少 fixture 根目錄"))?;
+        let root = fs::canonicalize(checked_path(root)?).map_err(io_error)?;
         let current = super::rooted::Root::open(&root)?.identity(&root)?;
-        if current != self.legacy_identity {
+        if Some(&current) != self.legacy_identity.as_ref() {
             return Err(InstallerError::Journal("legacy 根目錄已被替換".into()));
         }
         Ok(current)
@@ -750,7 +850,7 @@ pub(super) fn observe_restart(
 }
 
 #[derive(Parser)]
-#[command(name = "thala-installer", about = "C9 host installer（M4 僅 fixture）")]
+#[command(name = "thala-installer", about = "C9 host installer")]
 pub(super) struct Cli {
     #[arg(long)]
     list_adapters: bool,
@@ -760,22 +860,40 @@ pub(super) struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Command {
     Run {
-        #[arg(long)]
+        #[arg(long, value_parser = ["fixture", "cortex"])]
         legacy: String,
-        #[arg(long)]
-        legacy_root: PathBuf,
+        #[arg(long, required_if_eq("legacy", "fixture"), conflicts_with = "config")]
+        legacy_root: Option<PathBuf>,
+        #[arg(
+            long,
+            required_if_eq("legacy", "cortex"),
+            conflicts_with = "legacy_root"
+        )]
+        config: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
     },
     Resume {
         #[arg(long, required = true)]
         recover: bool,
-        #[arg(long)]
-        legacy_root: PathBuf,
+        #[arg(long, required_unless_present = "config", conflicts_with = "config")]
+        legacy_root: Option<PathBuf>,
+        #[arg(
+            long,
+            required_unless_present = "legacy_root",
+            conflicts_with = "legacy_root"
+        )]
+        config: Option<PathBuf>,
     },
     Abort {
-        #[arg(long)]
-        legacy_root: PathBuf,
+        #[arg(long, required_unless_present = "config", conflicts_with = "config")]
+        legacy_root: Option<PathBuf>,
+        #[arg(
+            long,
+            required_unless_present = "legacy_root",
+            conflicts_with = "legacy_root"
+        )]
+        config: Option<PathBuf>,
     },
     Signoff {
         #[arg(long, conflicts_with = "start_unix", required_unless_present = "start_unix", value_parser = parse_digest)]
@@ -936,22 +1054,76 @@ fn dispatch_with_target(
     }
     #[cfg(feature = "test-support")]
     {
+        let cortex = match &command {
+            Command::Run {
+                legacy,
+                config,
+                dry_run,
+                ..
+            } if legacy == "cortex" => Some((config.as_ref(), false, *dry_run, false)),
+            Command::Resume {
+                config: Some(config),
+                recover,
+                ..
+            } => Some((Some(config), *recover, false, false)),
+            Command::Abort {
+                config: Some(config),
+                ..
+            } => Some((Some(config), false, false, true)),
+            _ => None,
+        };
+        if let Some((config, recover, dry, abort)) = cortex {
+            let config = config.ok_or_else(|| io_error("缺少 config"))?;
+            return dispatch_cortex(
+                state,
+                environment,
+                current_dir,
+                config,
+                recover,
+                dry,
+                abort,
+                target_override,
+                Path::new("/etc/machine-id"),
+                crate::platform::unix::current_uid_gid().0,
+                &|config, journal| Box::new(system_cortex_legacy(config, journal)),
+            );
+        }
         let (root, recover, dry, abort) = match command {
             Command::Run {
                 legacy,
                 legacy_root,
+                config: _,
                 dry_run,
             } => {
                 if legacy != "fixture" {
                     return Err(InstallerError::Adapter("M4 只接受 fixture".into()));
                 }
-                (legacy_root, false, dry_run, false)
+                (
+                    legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                    false,
+                    dry_run,
+                    false,
+                )
             }
             Command::Resume {
                 recover,
                 legacy_root,
-            } => (legacy_root, recover, false, false),
-            Command::Abort { legacy_root } => (legacy_root, false, false, true),
+                config: _,
+            } => (
+                legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                recover,
+                false,
+                false,
+            ),
+            Command::Abort {
+                legacy_root,
+                config: _,
+            } => (
+                legacy_root.ok_or_else(|| io_error("缺少 legacy-root"))?,
+                false,
+                false,
+                true,
+            ),
             Command::Status | Command::Signoff { .. } => unreachable!(),
         };
         let root = if root.is_absolute() {
@@ -1002,8 +1174,8 @@ fn dispatch_with_target(
             let mut engine = Engine {
                 state: state.clone(),
                 formal: None,
-                legacy_identity: legacy.identity(&root)?,
-                legacy_root: root,
+                legacy_identity: Some(legacy.identity(&root)?),
+                legacy_root: Some(root),
                 legacy: &legacy,
                 target: selected,
                 sleep: std::thread::sleep,
@@ -1064,6 +1236,91 @@ fn dispatch_with_target(
             "M4 無正式 legacy adapter（M6）".into(),
         ))
     }
+}
+
+#[cfg(feature = "test-support")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_cortex(
+    state: &Path,
+    environment: &BTreeMap<String, String>,
+    current_dir: &Path,
+    config_path: &Path,
+    recover: bool,
+    dry: bool,
+    abort: bool,
+    target_override: Option<&dyn InstallTargetPort>,
+    machine_id: &Path,
+    owner_uid: u32,
+    factory: &dyn Fn(super::cortex::CortexInstallConfigRecord, &Path) -> Box<dyn LegacyAdapterPort>,
+) -> Result<u8, InstallerError> {
+    if environment.get("THALA_DEPLOYMENT").map(String::as_str) != Some("direct") {
+        return Err(io_error("cortex 必須使用 direct 部署"));
+    }
+    let config_path = if config_path.is_absolute() {
+        config_path.to_path_buf()
+    } else {
+        current_dir.join(config_path)
+    };
+    let (config, digest) = read_cortex_config(&config_path)?;
+    let state = checked_path(state)?;
+    let direct = if target_override.is_none() {
+        Some(super::direct_target::DirectTarget::from_environment(
+            &state,
+            environment,
+        )?)
+    } else {
+        None
+    };
+    let target: &dyn InstallTargetPort = match target_override {
+        Some(target) => target,
+        None => direct.as_ref().unwrap(),
+    };
+    let deployment = target
+        .deployment_identity()?
+        .ok_or_else(|| io_error("缺少部署身分"))?;
+    let binding = cortex_binding(
+        digest,
+        option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown"),
+        machine_id,
+        owner_uid,
+        &config.adapter.home,
+        &config.instance,
+        deployment,
+    )?;
+    with_state_lock(&state, |_| {
+        let legacy = factory(config, &state.join("journal.json"));
+        let mut engine = Engine {
+            state: state.clone(),
+            formal: Some(binding),
+            legacy_root: None,
+            legacy_identity: None,
+            legacy: legacy.as_ref(),
+            target,
+            sleep: std::thread::sleep,
+            now: monotonic_now,
+            kill_seq: environment
+                .get("THALA_INSTALLER_KILL_SEQ")
+                .and_then(|s| s.parse().ok()),
+            kill_point: environment.get("THALA_INSTALLER_KILL_POINT").cloned(),
+            out: Box::new(io::stdout()),
+        };
+        engine.verify_state()?;
+        if let Some(direct) = &direct {
+            if !dry && !abort {
+                direct.require_contract()?;
+            }
+        }
+        let run = if abort {
+            engine.abort_locked()?
+        } else {
+            engine.execute_locked(recover, dry)?
+        };
+        Ok(if run.stopped.is_some() && !run.aborted {
+            3
+        } else {
+            0
+        })
+    })
 }
 
 #[cfg(feature = "test-support")]

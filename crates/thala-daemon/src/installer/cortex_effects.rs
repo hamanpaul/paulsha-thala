@@ -43,7 +43,7 @@ const SPEC_FIELDS: &[&str] = &[
 const TRANSACTION_DIRS: &[&str] = &["planning-transactions", "workflow-report-transactions"];
 
 /// control 目錄的宣告。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ControlRef {
     /// 呼叫端明確宣告此根沒有 control 目錄。
     None,

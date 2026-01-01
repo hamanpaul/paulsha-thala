@@ -112,3 +112,85 @@ impl RemovalJournalPort for ReplacementJournal<'_> {
         self.write_result(&self.key(id, removal_step(action)), "completed".into())
     }
 }
+
+/// 從同一份持久 journal 讀取與更新操作紀錄。
+pub(crate) struct FileReplacementJournal {
+    path: std::path::PathBuf,
+}
+
+impl FileReplacementJournal {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn with_journal<T>(
+        &self,
+        scope: InstallerItemScopeKind,
+        operation: impl FnOnce(&mut ReplacementJournal<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut run = super::host::read_json(&self.path).map_err(|e| e.to_string())?;
+        let mut persist = |run: &InstallerRunRecord| {
+            super::host::atomic_json(&self.path, run).map_err(|e| e.to_string())
+        };
+        let mut journal = ReplacementJournal::new(&mut run, scope, &mut persist)?;
+        operation(&mut journal)
+    }
+
+    fn removal_scope(id: &str) -> InstallerItemScopeKind {
+        if id.starts_with("git:") {
+            InstallerItemScopeKind::Git
+        } else {
+            InstallerItemScopeKind::Removal
+        }
+    }
+}
+
+impl DisableJournalPort for FileReplacementJournal {
+    fn record_intent(
+        &mut self,
+        id: &str,
+        step: &str,
+        original: DisableOriginalRecord,
+    ) -> Result<(), String> {
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::record_intent(journal, id, step, original)
+        })
+    }
+    fn record_result(&mut self, id: &str, step: &str, observation: String) -> Result<(), String> {
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::record_result(journal, id, step, observation)
+        })
+    }
+    fn completed(&self, id: &str, step: &str) -> Result<bool, String> {
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::completed(journal, id, step)
+        })
+    }
+    fn original(&self, id: &str, step: &str) -> Result<Option<DisableOriginalRecord>, String> {
+        self.with_journal(InstallerItemScopeKind::Disable, |journal| {
+            DisableJournalPort::original(journal, id, step)
+        })
+    }
+}
+impl RemovalJournalPort for FileReplacementJournal {
+    fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::intent(journal, id, action)
+        })
+    }
+    fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::completed(journal, id, action)
+        })
+    }
+    fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::record_intent(journal, id, action)
+        })
+    }
+    fn record_completed(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+        self.with_journal(Self::removal_scope(id), |journal| {
+            RemovalJournalPort::record_completed(journal, id, action)
+        })
+    }
+}

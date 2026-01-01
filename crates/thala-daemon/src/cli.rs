@@ -207,6 +207,8 @@ enum Commands {
     M4(crate::cli_m4::M4Command),
     #[command(flatten)]
     M5(crate::cli_m5::M5Command),
+    #[command(flatten)]
+    M6(crate::cli_m6::M6Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -535,6 +537,7 @@ fn handle_command(
         }
         Commands::M4(command) => command.run(config, environment),
         Commands::M5(command) => command.run(config, environment),
+        Commands::M6(command) => command.run(config, environment),
         Commands::Refresh {
             agents,
             skills,

@@ -3,6 +3,7 @@ pub mod cancel;
 pub mod cli;
 pub mod cli_m4;
 pub mod cli_m5;
+pub mod cli_m6;
 pub mod config;
 pub mod container;
 pub mod core_loop;

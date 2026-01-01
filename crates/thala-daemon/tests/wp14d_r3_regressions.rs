@@ -416,6 +416,7 @@ mod installer {
         CLOCK.set(Duration::ZERO);
         let mut engine = Engine {
             state: state.clone(),
+            formal: None,
             legacy_identity: rooted::Root::open(&legacy_root)
                 .unwrap()
                 .identity(&legacy_root)

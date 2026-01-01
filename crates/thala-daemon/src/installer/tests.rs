@@ -159,6 +159,7 @@ fn engine<'a>(state: &Path, legacy: &'a dyn LegacyAdapterPort, target: &'a Targe
     target.journal.replace(Some(state.join("journal.json")));
     Engine {
         state: state.into(),
+        formal: None,
         legacy_root: state.parent().unwrap().join("legacy"),
         legacy_identity: super::rooted::Root::open(&state.parent().unwrap().join("legacy"))
             .unwrap()

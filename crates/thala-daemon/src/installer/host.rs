@@ -11,8 +11,9 @@ pub(super) use std::path::{Path, PathBuf};
 pub(super) use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(super) use thala_domain::ids::ClaimId;
 pub(super) use thala_domain::replacement_fence::{
-    installer_next, InstallerLockRecord, InstallerRunId, InstallerRunRecord, InstallerStepEvent,
-    InstallerStepKind, InstallerStopReason, ReplacementFence,
+    installer_next, InstallerBindingRecord, InstallerLockRecord, InstallerReplacementRecord,
+    InstallerRunId, InstallerRunRecord, InstallerStepEvent, InstallerStepKind, InstallerStopReason,
+    OwnerSignoffRecord, ReplacementFence,
 };
 
 pub(super) fn io_error(error: impl std::fmt::Display) -> InstallerError {
@@ -170,6 +171,7 @@ fn monotonic_now() -> Duration {
 
 pub(super) struct Engine<'a> {
     pub(super) state: PathBuf,
+    pub(super) formal: Option<InstallerBindingRecord>,
     pub(super) legacy_root: PathBuf,
     pub(super) legacy_identity: thala_domain::replacement_fence::InstallerTargetRecord,
     pub(super) legacy: &'a dyn LegacyAdapterPort,
@@ -190,6 +192,15 @@ impl Engine<'_> {
         }
     }
     pub(super) fn save(&self, run: &mut InstallerRunRecord) -> Result<(), InstallerError> {
+        let path = self.state.join("journal.json");
+        if run.replacement.is_some() && path.try_exists().map_err(io_error)? {
+            let disk: InstallerRunRecord = read_json(&path)?;
+            if disk.id == run.id {
+                if let (Some(current), Some(saved)) = (&mut run.replacement, disk.replacement) {
+                    current.items = saved.items;
+                }
+            }
+        }
         run.journal_seq = run
             .journal_seq
             .checked_add(1)
@@ -254,6 +265,7 @@ impl Engine<'_> {
         recover: bool,
         dry_run: bool,
     ) -> Result<InstallerRunRecord, InstallerError> {
+        self.verify_state()?;
         let state = self.state.clone();
         with_state_lock(&state, |_| self.execute_locked(recover, dry_run))
     }
@@ -262,9 +274,34 @@ impl Engine<'_> {
         recover: bool,
         dry_run: bool,
     ) -> Result<InstallerRunRecord, InstallerError> {
+        self.verify_state()?;
         let journal = self.state.join("journal.json");
         let prior = if journal.try_exists().map_err(io_error)? {
             Some(read_json::<InstallerRunRecord>(&journal)?)
+        } else {
+            None
+        };
+        if self.formal.is_some() {
+            if let Some(prior) = &prior {
+                self.verify_target(prior)?;
+            }
+        }
+        let replacement = if let Some(binding) = &self.formal {
+            let path = self.state.join("signoffs.json");
+            let signoffs = if path.try_exists().map_err(io_error)? {
+                read_json(&path)?
+            } else {
+                Vec::new()
+            };
+            let value = InstallerReplacementRecord {
+                binding: binding.clone(),
+                items: Vec::new(),
+                signoffs,
+                resume_removal: false,
+            };
+            value.validate().map_err(io_error)?;
+            value.judge_signoffs(unix_now() as i64).map_err(io_error)?;
+            Some(value)
         } else {
             None
         };
@@ -302,6 +339,7 @@ impl Engine<'_> {
                 return Ok(refused);
             }
             let mut next = fresh_run();
+            next.replacement = replacement.clone();
             next.target = prior.target;
             next.recovered_from = Some(prior.id);
             next.deletion_started = prior.deletion_started;
@@ -332,7 +370,11 @@ impl Engine<'_> {
         } else {
             fresh_run()
         };
-        run.target = Some(self.current_target()?);
+        if self.formal.is_some() {
+            run.replacement = replacement;
+        } else {
+            run.target = Some(self.current_target()?);
+        }
         self.save(&mut run)?;
         self.write_lock_record(&run)?;
         self.drive(run)
@@ -369,7 +411,10 @@ impl Engine<'_> {
         &mut self,
         mut run: InstallerRunRecord,
     ) -> Result<InstallerRunRecord, InstallerError> {
-        if run.step == InstallerStepKind::AcquireLock && run.target.is_none() {
+        if self.formal.is_none()
+            && run.step == InstallerStepKind::AcquireLock
+            && run.target.is_none()
+        {
             run.target = Some(self.current_target()?);
         }
         self.verify_target(&run)?;
@@ -625,7 +670,24 @@ impl Engine<'_> {
         }
         Ok(current)
     }
+    fn verify_state(&self) -> Result<(), InstallerError> {
+        if let Some(binding) = &self.formal {
+            let state = fs::canonicalize(checked_path(&self.state)?).map_err(io_error)?;
+            let expected =
+                fs::canonicalize(checked_path(Path::new(&binding.state_dir))?).map_err(io_error)?;
+            if state != expected {
+                return Err(io_error("state 路徑與綁定不符"));
+            }
+        }
+        Ok(())
+    }
     fn verify_target(&self, run: &InstallerRunRecord) -> Result<(), InstallerError> {
+        if let Some(binding) = &self.formal {
+            if run.replacement.as_ref().map(|r| &r.binding) != Some(binding) {
+                return Err(io_error("正式綁定不符"));
+            }
+            return Ok(());
+        }
         if run.target.as_ref() != Some(&self.current_target()?) {
             return Err(InstallerError::Journal(
                 "legacy adapter fixture 的根目錄身分與原 run 不符或未記錄".into(),
@@ -635,10 +697,14 @@ impl Engine<'_> {
     }
     #[cfg(test)]
     pub(super) fn abort(&self) -> Result<InstallerRunRecord, InstallerError> {
+        self.verify_state()?;
         with_state_lock(&self.state, |_| self.abort_locked())
     }
     fn abort_locked(&self) -> Result<InstallerRunRecord, InstallerError> {
         let mut run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        if self.formal.is_some() {
+            self.verify_target(&run)?;
+        }
         if !journal_binds_root(&run) {
             if run.aborted {
                 return Ok(run);
@@ -685,7 +751,7 @@ pub(super) fn observe_restart(
 
 #[derive(Parser)]
 #[command(name = "thala-installer", about = "C9 host installer（M4 僅 fixture）")]
-struct Cli {
+pub(super) struct Cli {
     #[arg(long)]
     list_adapters: bool,
     #[command(subcommand)]
@@ -711,7 +777,28 @@ pub(super) enum Command {
         #[arg(long)]
         legacy_root: PathBuf,
     },
+    Signoff {
+        #[arg(long, conflicts_with = "start_unix", required_unless_present = "start_unix", value_parser = parse_digest)]
+        fixed_list_sha256: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "fixed_list_sha256",
+            required_unless_present = "fixed_list_sha256"
+        )]
+        start_unix: Option<i64>,
+    },
     Status,
+}
+fn parse_digest(value: &str) -> Result<String, String> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("digest 必須為 64 位小寫 hex".into())
+    }
 }
 
 /// Entry point shared by the host executable and its process fixtures.
@@ -813,6 +900,40 @@ fn dispatch_with_target(
         println!("{}", serde_json::to_string_pretty(&run).map_err(io_error)?);
         return Ok(0);
     }
+    if let Command::Signoff {
+        fixed_list_sha256,
+        start_unix,
+    } = command
+    {
+        return with_state_lock(state, |_| {
+            let path = state.join("signoffs.json");
+            let mut signoffs: Vec<OwnerSignoffRecord> = if path.try_exists().map_err(io_error)? {
+                read_json(&path)?
+            } else {
+                Vec::new()
+            };
+            let recorded_unix = unix_now() as i64;
+            let signoff = match (fixed_list_sha256, start_unix) {
+                (Some(fixed_list_sha256), None) => OwnerSignoffRecord::FixedList {
+                    fixed_list_sha256: parse_digest(&fixed_list_sha256).map_err(io_error)?,
+                    recorded_unix,
+                },
+                (None, Some(start_unix)) => OwnerSignoffRecord::StartTime {
+                    start_unix,
+                    recorded_unix,
+                },
+                _ => return Err(io_error("簽核參數須恰好一個")),
+            };
+            if signoffs.iter().any(|existing| {
+                std::mem::discriminant(existing) == std::mem::discriminant(&signoff)
+            }) {
+                return Err(io_error("同種簽核已存在"));
+            }
+            signoffs.push(signoff);
+            atomic_json(&path, &signoffs)?;
+            Ok(0)
+        });
+    }
     #[cfg(feature = "test-support")]
     {
         let (root, recover, dry, abort) = match command {
@@ -831,7 +952,7 @@ fn dispatch_with_target(
                 legacy_root,
             } => (legacy_root, recover, false, false),
             Command::Abort { legacy_root } => (legacy_root, false, false, true),
-            Command::Status => unreachable!(),
+            Command::Status | Command::Signoff { .. } => unreachable!(),
         };
         let root = if root.is_absolute() {
             root
@@ -880,6 +1001,7 @@ fn dispatch_with_target(
             });
             let mut engine = Engine {
                 state: state.clone(),
+                formal: None,
                 legacy_identity: legacy.identity(&root)?,
                 legacy_root: root,
                 legacy: &legacy,

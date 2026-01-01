@@ -122,6 +122,10 @@ thala_ctl_mount_args() {
 }
 
 thala_ctl_container_running() {
+  if thala_ctl_is_direct; then
+    thala_ctl_direct_systemctl is-active --quiet "$THALA_DIRECT_UNIT"
+    return $?
+  fi
   local state
   state="$(docker inspect --format '{{.State.Running}}' "$THALA_CONTAINER" 2>/dev/null || true)"
   [[ "$state" == "true" ]]
@@ -161,6 +165,7 @@ thala_ctl_caller_stdin_required() {
 thala_ctl_exec_user() {
   local user="$1" status=0
   shift
+  if thala_ctl_is_direct && [[ "$user" != thala-core ]]; then return 4; fi
   local -a command_args=("$@")
   local -a exec_env=()
   if [[ -n "${THALA_OP_ID:-}" ]]; then
@@ -183,6 +188,20 @@ thala_ctl_exec_user() {
     if thala_ctl_caller_stdin_required "${command_args[@]}"; then
       exec_env+=(-i)
     fi
+  fi
+  if thala_ctl_is_direct; then
+    local program_root
+    program_root="$(thala_ctl_config_value paths.program_root)" || { exec {ops_fd}<&-; return 4; }
+    local -a direct_env=("THALA_CONFIG=$THALA_DIRECT_CONFIG" "THALA_RUN_DIR=$THALA_DIRECT_RUN_DIR" "PATH=$THALA_DIRECT_RUNTIMES/current/thala/bin:/usr/local/bin:/usr/bin:/bin" "LANG=C.UTF-8" "HOME=${HOME:-}" "USER=${USER:-}")
+    [[ -z "${THALA_OP_ID:-}" ]] || direct_env+=("THALA_OP_ID=$THALA_OP_ID")
+    if thala_ctl_ops_stdin_required "$@"; then direct_env+=("THALA_OPS_LOG="); fi
+    if thala_ctl_ops_stdin_required "$@" || thala_ctl_caller_stdin_required "$@"; then
+      env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" <&"$ops_fd" || status=$?
+    else
+      env -i "${direct_env[@]}" "$program_root/bin/thala" "${command_args[@]}" </dev/null || status=$?
+    fi
+    exec {ops_fd}<&-
+    case "$status" in 0|1|2|3|4|5) return "$status";; *) return 4;; esac
   fi
   docker exec "${exec_env[@]}" --user "$user" "$THALA_CONTAINER" sh -c '
     if [ -f /etc/thala/daemon.json ]; then
@@ -244,6 +263,14 @@ if ! declare -F thala_disk_free_bytes >/dev/null 2>&1; then
     local target="$1"
     if [[ -n "${THALA_TEST_FREE_BYTES:-}" ]]; then
       printf '%s\n' "$THALA_TEST_FREE_BYTES"
+      return 0
+    fi
+
+    if thala_ctl_is_direct; then
+      local direct_out
+      direct_out="$(df -B1 --output=avail -- "$target" 2>/dev/null | awk 'NR==2 { print $1 }')" || true
+      [[ "$direct_out" =~ ^[0-9]+$ ]] || thala_ctl_failed "無法取得路徑可用空間：$target"
+      printf '%s\n' "$direct_out"
       return 0
     fi
 
@@ -339,12 +366,26 @@ thala_ctl_disk_paths() {
     printf '%s\n' $THALA_HOST_DISK_PATHS
     return 0
   fi
+  if thala_ctl_is_direct; then
+    local key path mount
+    local -a mounts=()
+    for key in paths.state_dir repo_dir paths.runtime_root paths.release_root; do
+      path="$(thala_ctl_config_value "$key")" || return 1
+      [[ -n "$path" ]] || return 1
+      mount="$(findmnt -n -o TARGET -T "$path")" || return 1
+      [[ -n "$mount" ]] || return 1
+      mounts+=("$mount")
+    done
+    printf '%s\n' "${mounts[@]}" | awk '!seen[$0]++'
+    return
+  fi
   findmnt -n -t 9p -o TARGET 2>/dev/null || true
   docker info --format '{{.DockerRootDir}}' 2>/dev/null || true
 }
 
 thala_ctl_ack_docker_api() {
-  local config="${THALA_HOST_ROOT:-}/config/daemon.json"
+  local config
+  config="$(thala_ctl_config_path)"
   [[ -f "$config" ]] || { printf 'false\n'; return 0; }
   python3 - "$config" <<'PY'
 import json, sys

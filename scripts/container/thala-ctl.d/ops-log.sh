@@ -177,6 +177,19 @@ thala_ctl_ops_receipt_capable() {
 # 只在能力握手成功之後才呼叫，所以容器不在或舊 release 的既有路徑不會多出 inspect。
 thala_ctl_ops_receipt_host_root_matches() {
   local expected actual
+  if thala_ctl_is_direct; then
+    local environment
+    environment="$(thala_ctl_direct_systemctl show -p Environment "$THALA_DIRECT_UNIT" 2>/dev/null)" || return 1
+    actual="$(python3 -I -c 'import shlex,sys
+for item in shlex.split(sys.argv[1].removeprefix("Environment=")):
+ if item.startswith("THALA_CONFIG="):
+  print(item[len("THALA_CONFIG="):]); break' "$environment")" || return 1
+    [[ -n "$actual" ]] || return 1
+    actual="$(realpath -e -- "$actual" 2>/dev/null)" || return 1
+    expected="$(realpath -e -- "$THALA_DIRECT_CONFIG" 2>/dev/null)" || return 1
+    [[ "$actual" == "$expected" ]]
+    return $?
+  fi
   expected="${THALA_HOST_ROOT%/}/config"
   actual="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/etc/thala"}}{{.Source}}{{end}}{{end}}' "${THALA_CONTAINER:-thala-runtime}" 2>/dev/null)" || return 1
   actual="${actual%/}"

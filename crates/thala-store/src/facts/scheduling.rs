@@ -174,3 +174,42 @@ pub fn load_scheduling_events(
     }
     Ok(events)
 }
+
+/// 依 claim 與版本列出到期且尚未處理的授權。
+pub fn load_due_authorization_expiries(
+    conn: &Connection,
+    now_unix: u64,
+) -> Result<Vec<(ClaimId, u32)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT a.claim_id, a.version, a.content_json FROM authorization a
+         JOIN claims c ON c.claim_id = a.claim_id
+         WHERE c.closure_kind IS NULL AND NOT EXISTS (
+           SELECT 1 FROM scheduling_events e WHERE e.claim_id = a.claim_id
+             AND e.kind IN ('authorization_restored', 'authorization_restore_skipped')
+             AND json_extract(e.detail_json, '$.expired_version') = a.version)
+         ORDER BY a.claim_id, a.version",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut due = Vec::new();
+    for row in rows {
+        let (claim, version, content) = row?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        let expiry = &value["expiry"];
+        if expiry["restore"]["version"].as_u64().is_some()
+            && expiry["expires_at_unix"]
+                .as_u64()
+                .is_some_and(|time| time <= now_unix)
+        {
+            due.push((ClaimId::from(claim), version));
+        }
+    }
+    Ok(due)
+}

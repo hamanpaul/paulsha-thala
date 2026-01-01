@@ -383,6 +383,21 @@ fn run_tick(
     )
 }
 
+fn restore_expired_authorizations(connection: &Connection, now: u64) -> io::Result<()> {
+    let due = thala_store::facts::load_due_authorization_expiries(connection, now)
+        .map_err(store_error)?;
+    for (claim, version) in due {
+        match thala_store::write::restore_expired_authorization(connection, &claim, version, now) {
+            Ok(_) | Err(thala_store::connection::StoreError::ReleaseSwitchInProgress) => {}
+            Err(error) => eprintln!(
+                "還原 claim {} 的授權版本 {} 失敗：{}",
+                claim, version, error
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn run_tick_with_timing(
     connection: &Connection,
     config: &DaemonConfig,
@@ -398,6 +413,7 @@ fn run_tick_with_timing(
     // Elapsed cooling can cross the trial threshold without a new terminal.
     // Reconcile persisted history before processing any claim this tick.
     crate::harvest::suspend_after_throttle(connection, config, now).map_err(store_error)?;
+    restore_expired_authorizations(connection, now)?;
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     // A claim that closed no longer needs its unreadable-tip state; dropping it here keeps the
     // set bounded by open claims and lets a reopened-then-unreadable claim print again.
@@ -12477,5 +12493,82 @@ mod reselect_tests {
         .unwrap();
         assert_eq!(outcome, thala_store::write::ReselectOutcome::Waiting(None));
         assert_eq!(job_rows(&connection), vec![(old_ref.job.to_string(), 1, 0)]);
+    }
+}
+
+#[cfg(test)]
+mod authorization_restore_tests {
+    use super::tests::{m4_fixture_config, m4_ship_fixture};
+    use super::*;
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_testkit::builders::write_expiring_authorization_fixture;
+
+    #[test]
+    fn tick_restores_before_deriving_and_retries_after_release_switch() {
+        let (mut fixture, connection, facts, _) = m4_ship_fixture();
+        let config = m4_fixture_config(&fixture, &facts);
+        let mut authorization = facts.authorization.clone();
+        authorization.version = 2;
+        authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 4_000_000_000,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+        let mut tick = || {
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut TargetTipWatch::default(),
+            )
+            .unwrap()
+        };
+        tick();
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_version,
+            2
+        );
+        authorization.version = 3;
+        authorization.expiry.as_mut().unwrap().expires_at_unix = 1;
+        write_expiring_authorization_fixture(&connection, &facts.claim.id, &authorization).unwrap();
+        crate::gates::set_gate(&connection, "ReleaseSwitch", true).unwrap();
+        tick();
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_version,
+            3
+        );
+        crate::gates::set_gate(&connection, "ReleaseSwitch", false).unwrap();
+        tick();
+        assert_eq!(
+            thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+                .unwrap()
+                .authorization_latest_version,
+            4
+        );
+        let (event_seq, count): (u64, u64) = connection.query_row("SELECT max(recorded_seq), count(*) FROM scheduling_events WHERE kind='authorization_restored'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(count, 1);
+        let derived_seq: u64 = connection
+            .query_row(
+                "SELECT facts_seq FROM derived_views WHERE claim_id=?1",
+                [facts.claim.id.as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(derived_seq >= event_seq);
+        tick();
+        let count: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM scheduling_events WHERE kind='authorization_restored'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

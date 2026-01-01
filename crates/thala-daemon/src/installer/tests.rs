@@ -1757,3 +1757,5 @@ fn direct_12a_recovery_persists_identity_once_and_rejects_change() {
         Some("db-one")
     );
 }
+
+include!("../../tests/support/c9_direct_smoke_idempotent.rs");

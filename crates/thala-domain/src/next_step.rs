@@ -5701,6 +5701,31 @@ pub(crate) fn apply_authorization(
                         }
                     }
                 }
+                // 只因訂閱／provider 滿格而沒有可用候選：等待 AgentCapacity（選中後由 resource_capacity_wait
+                // 回等待），不得變成 NoEligibleAgentModel，也不得進入 API。SemanticRepair 的原模型同理。
+                if eligible.is_empty()
+                    && !local_gate_stage
+                    && reason != ProduceReason::AlreadyRunning
+                {
+                    if let Some((mut candidates, _)) = scheduling_candidates(
+                        facts,
+                        &stage_definition,
+                        stage_definition.persona,
+                        &reason,
+                    ) {
+                        sort_scheduling_candidates(
+                            facts,
+                            &stage_definition,
+                            stage_definition.persona,
+                            &reason,
+                            &mut candidates,
+                        );
+                        if let Some(full) = candidates.iter().find(|c| slot_full_only(c)) {
+                            eligible = vec![full.agent_model.clone()];
+                            waiting_candidate = true;
+                        }
+                    }
+                }
                 // A valid SemanticRepair may reuse the exact model from its referenced failed
                 // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
@@ -6218,9 +6243,11 @@ pub(crate) fn schedule_resources(
                         let persona = stage_persona(facts, &stage);
                         let stage_definition = plan_review::stage_definition(facts, &stage)
                             .unwrap_or_else(|| bootstrap_stage(stage.clone()));
-                        if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
-                            removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
-                        } else if let Some(alternative) = if policy.is_some() {
+                        let mut alternative_slots_full = false;
+                        let alternative = if matches!(&reason, ProduceReason::SemanticRepair { .. })
+                        {
+                            None
+                        } else if policy.is_some() {
                             scheduling_candidates(facts, &stage_definition, persona, &reason)
                                 .and_then(|(mut candidates, _)| {
                                     sort_scheduling_candidates(
@@ -6230,14 +6257,26 @@ pub(crate) fn schedule_resources(
                                         &reason,
                                         &mut candidates,
                                     );
-                                    candidates.into_iter().find(|candidate| {
-                                        candidate.agent_model != agent_model && candidate.eligible
-                                    })
+                                    let found = candidates
+                                        .iter()
+                                        .find(|candidate| {
+                                            candidate.agent_model != agent_model
+                                                && candidate.eligible
+                                        })
+                                        .map(|candidate| candidate.agent_model.clone());
+                                    alternative_slots_full = found.is_none()
+                                        && candidates.iter().any(|candidate| {
+                                            candidate.agent_model != agent_model
+                                                && slot_full_only(candidate)
+                                        });
+                                    found
                                 })
-                                .map(|candidate| candidate.agent_model)
                         } else {
                             next_available_model(facts, &agent_model, &stage_definition, persona)
-                        } {
+                        };
+                        if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
+                            removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
+                        } else if let Some(alternative) = alternative {
                             if let Some(waiting) =
                                 resource_capacity_wait(facts, &alternative, &mut diagnostics)
                             {
@@ -6253,6 +6292,9 @@ pub(crate) fn schedule_resources(
                                     estimated_units,
                                 }));
                             }
+                        } else if alternative_slots_full {
+                            // 其他候選只因訂閱滿格而被排除：等待容量，不進 API。
+                            waits.push(WaitingCondition::AgentCapacity);
                         } else if facts.authorization.api_fallback
                             == ApiFallback::AllowedAfterSubscriptions
                             && facts.resources.api_budget_remaining.0 > 0
@@ -7813,6 +7855,15 @@ fn m5_actual_limit_hook(
         Some(model.harness.as_str()),
         provider,
     );
+    let per_subscription = per_subscription.map(|limit| {
+        let cap = facts
+            .resources
+            .policy_slot_caps
+            .iter()
+            .find(|(candidate, _)| candidate == model)
+            .map(|(_, slots)| *slots);
+        crate::scheduling::cap_subscription_limit(limit, cap)
+    });
     (global, per_subscription, provider.zip(per_provider))
 }
 
@@ -8716,6 +8767,49 @@ pub fn scheduling_candidates(
                 Some("resource snapshot unavailable; treating agent as available".into()),
             )
         };
+        // 全域與 worktree 還有容量時才看訂閱／provider 滿格；上限與計數同 resource_capacity_wait。
+        if reasons.iter().all(|r| {
+            matches!(
+                r.kind,
+                Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+            )
+        }) && scheduling_capacity_open(facts, model)
+        {
+            let (_, per_subscription, per_provider) = m5_actual_limit_hook(facts, model);
+            let subscription_name = subscription.map(|s| s.subscription.clone());
+            if let Some(limit) = per_subscription {
+                let used = facts
+                    .resources
+                    .running_jobs_per_subscription
+                    .get(&model.harness)
+                    .copied()
+                    .unwrap_or(0);
+                if used >= limit {
+                    reasons.push(SelectionReasonRecord {
+                        agent_model: Some(model.clone()),
+                        subscription: subscription_name.clone(),
+                        kind: Kind::SubscriptionSlotsFull,
+                        detail: Some(format!("進行中 {used}、上限 {limit}")),
+                    });
+                }
+            }
+            if let Some((provider, limit)) = per_provider {
+                let used = facts
+                    .resources
+                    .running_jobs_per_provider
+                    .get(&provider)
+                    .copied()
+                    .unwrap_or(0);
+                if used >= limit {
+                    reasons.push(SelectionReasonRecord {
+                        agent_model: Some(model.clone()),
+                        subscription: subscription_name,
+                        kind: Kind::ProviderCapacityFull,
+                        detail: Some(format!("進行中 {used}、上限 {limit}")),
+                    });
+                }
+            }
+        }
         let eligible = reasons
             .iter()
             .all(|r| r.kind == Kind::QuotaUnknownGuardNotEvaluated);
@@ -8748,6 +8842,31 @@ pub fn scheduling_candidates(
     Some((candidates, unauthorized))
 }
 
+/// 全域與 worktree 還有容量（與 `resource_capacity_wait` 同一來源）；已滿時維持等待，不看訂閱滿格。
+fn scheduling_capacity_open(facts: &ClaimFacts, model: &AgentModel) -> bool {
+    let (global, _, _) = m5_actual_limit_hook(facts, model);
+    facts.resources.running_jobs_global < global && facts.resources.workspace_capacity != 0
+}
+
+/// 其餘條件都合格、只因訂閱或 provider 滿格而被排除的候選。
+fn slot_full_only(candidate: &SchedulingCandidateRecord) -> bool {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    candidate.reasons.iter().any(|r| {
+        matches!(
+            r.kind,
+            Kind::SubscriptionSlotsFull | Kind::ProviderCapacityFull
+        )
+    }) && candidate.reasons.iter().all(|r| {
+        matches!(
+            r.kind,
+            Kind::QuotaUnknownGuardNotEvaluated
+                | Kind::RateLimited
+                | Kind::SubscriptionSlotsFull
+                | Kind::ProviderCapacityFull
+        )
+    })
+}
+
 fn sort_scheduling_candidates(
     facts: &ClaimFacts,
     stage: &Stage,
@@ -8766,7 +8885,10 @@ fn sort_scheduling_candidates(
                 candidate.reasons.iter().all(|reason| {
                     matches!(
                         reason.kind,
-                        Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+                        Kind::QuotaUnknownGuardNotEvaluated
+                            | Kind::RateLimited
+                            | Kind::SubscriptionSlotsFull
+                            | Kind::ProviderCapacityFull
                     )
                 })
             })
@@ -8811,6 +8933,8 @@ fn scheduling_exclusion_description(kind: crate::scheduling::SelectionReasonKind
         Kind::ReserveFloorRefused => "預留額度不足",
         Kind::GuardLineReached => "已達守門線",
         Kind::RateLimited => "速率限制",
+        Kind::SubscriptionSlotsFull => "訂閱並行格數已滿",
+        Kind::ProviderCapacityFull => "provider 並行上限已滿",
         _ => "不符合策略",
     }
 }

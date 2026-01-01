@@ -359,6 +359,63 @@ pub fn concurrency_slots(
     }
     ConcurrencySlotOutcome::Fixed
 }
+/// 啟用策略對單一訂閱的並行格數上限（設計 §3.3）。Core 與 store 派工交易共用本函式。
+/// `observed` 為經 `merge_quota_windows` 的額度觀測，取週剩餘與週重置時間（不扣預留）；
+/// 策略沒列該訂閱、無規則符合或所需值未知（Fixed）時回 None，沿用既有上限。
+pub fn subscription_slot_cap(
+    policy: &SchedulingPolicyRecord,
+    subscription: &str,
+    observed: Option<&crate::resource::SubscriptionAvailability>,
+    now_unix: u64,
+) -> Option<u32> {
+    let rules = &policy.subscriptions.get(subscription)?.concurrency_rules;
+    match concurrency_slots(
+        rules,
+        observed.and_then(|o| o.weekly_remaining_pct),
+        observed.and_then(|o| o.weekly_reset_unix),
+        now_unix,
+    ) {
+        ConcurrencySlotOutcome::Matched { slots, .. } => Some(slots),
+        ConcurrencySlotOutcome::Fixed => None,
+    }
+}
+
+/// 策略格數只能縮小既有上限，不能放大。
+pub fn cap_subscription_limit(existing: u32, cap: Option<u32>) -> u32 {
+    cap.map_or(existing, |cap| existing.min(cap))
+}
+
+/// 把各訂閱的策略格數併入 concurrency_limits（取 min）；沒有格數時原樣回傳。
+/// 沒有既有 record 時建立不限全域與預設的 record，只帶有策略格數的訂閱。
+pub fn fold_slot_caps(
+    limits: Option<&crate::resource::ConcurrencyLimitRecord>,
+    caps: &BTreeMap<String, u32>,
+) -> Option<crate::resource::ConcurrencyLimitRecord> {
+    if caps.is_empty() {
+        return limits.cloned();
+    }
+    let mut folded = limits
+        .cloned()
+        .unwrap_or_else(|| crate::resource::ConcurrencyLimitRecord {
+            global: u32::MAX,
+            default_per_subscription: u32::MAX,
+            per_subscription: BTreeMap::new(),
+            per_provider: BTreeMap::new(),
+        });
+    for (subscription, cap) in caps {
+        let existing = folded
+            .per_subscription
+            .get(subscription)
+            .copied()
+            .unwrap_or(folded.default_per_subscription);
+        folded.per_subscription.insert(
+            subscription.clone(),
+            cap_subscription_limit(existing, Some(*cap)),
+        );
+    }
+    Some(folded)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateOrderRecord {

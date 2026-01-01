@@ -3799,9 +3799,17 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         let provider = class.provider();
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner
             && thala_domain::next_step::plan_review::plan_for_job(&facts, &record.job).is_none();
+        // 啟用策略的分級格數：與 Core 共用 domain 函式，只縮小、不放大；兩處訂閱格數檢查用同一上限。
+        let slot_cap = if harness.is_some() && !is_pi {
+            subscription_slot_cap_tx(tx, &record.job, now, weekly_quota_ttl_secs)?
+        } else {
+            None
+        };
         let (_, per_subscription_limit, _) =
             m5_actual_limit(&facts, configured_limits, harness, provider);
-        if !dispatch_capacity_ok_tx(
+        let per_subscription_limit = per_subscription_limit
+            .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
+        if !dispatch_capacity_ok_with_slot_cap_tx(
             &usage,
             &facts,
             configured_limits,
@@ -3809,6 +3817,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             provider,
             needs_worktree,
             worktree_capacity,
+            slot_cap,
         ) {
             return Ok(DispatchOutcome::CapacityFull);
         }
@@ -4115,6 +4124,7 @@ fn m5_fold_limits(
 
 /// 派工交易的容量判定（§8.2 第 3 點，三處判定之一）：實際上限與 `dispatch_capacity_within` 同一路徑，
 /// 含 per_provider（以該 job 的 provider 計數）。
+#[cfg(test)]
 fn dispatch_capacity_ok_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,
@@ -4124,8 +4134,34 @@ fn dispatch_capacity_ok_tx(
     needs_worktree: bool,
     worktree_capacity: u32,
 ) -> bool {
+    dispatch_capacity_ok_with_slot_cap_tx(
+        usage,
+        facts,
+        configured,
+        harness,
+        provider,
+        needs_worktree,
+        worktree_capacity,
+        None,
+    )
+}
+
+/// 同 `dispatch_capacity_ok_tx`，另套用啟用策略的分級格數（只縮小每訂閱上限）。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_capacity_ok_with_slot_cap_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+    slot_cap: Option<u32>,
+) -> bool {
     let (global, per_subscription, per_provider) =
         m5_actual_limit(facts, configured, harness, provider);
+    let per_subscription = per_subscription
+        .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
     thala_domain::measurement::dispatch_capacity_within(
         usage,
         harness,
@@ -4136,6 +4172,61 @@ fn dispatch_capacity_ok_tx(
         per_provider,
         worktree_capacity,
     )
+}
+
+/// 該 job 自己的模型的額度觀測（經 `merge_quota_windows`，不扣預留）；沒有觀測回 None。
+fn merged_observation_tx(
+    tx: &Transaction<'_>,
+    job: &Job,
+    now_unix: u64,
+    weekly_quota_ttl_secs: u64,
+) -> Result<Option<thala_domain::resource::SubscriptionAvailability>, StoreError> {
+    let (_, quotas) = crate::facts::load_runtime_agent_observations(tx)?;
+    Ok(quotas
+        .iter()
+        .find(|quota| {
+            quota.subscription == job.agent_model.harness && quota.agent_model == job.agent_model
+        })
+        .map(|quota| {
+            thala_domain::resource::merge_quota_windows(quota, &[], now_unix, weekly_quota_ttl_secs)
+        }))
+}
+
+fn absent_observation(job: &Job) -> thala_domain::resource::SubscriptionAvailability {
+    thala_domain::resource::SubscriptionAvailability {
+        subscription: job.agent_model.harness.clone(),
+        agent_model: job.agent_model.clone(),
+        weekly_remaining_pct: None,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
+        weekly_observed_unix: None,
+        five_hour_observed_unix: None,
+    }
+}
+
+/// 啟用策略對該 job 訂閱的並行格數上限；沒有啟用策略或策略沒列該訂閱時為 None。
+fn subscription_slot_cap_tx(
+    tx: &Transaction<'_>,
+    job: &Job,
+    now_unix: u64,
+    weekly_quota_ttl_secs: u64,
+) -> Result<Option<u32>, StoreError> {
+    let Some(activation) = crate::facts::load_active_scheduling_policy(tx)? else {
+        return Ok(None);
+    };
+    let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?;
+    Ok(thala_domain::scheduling::subscription_slot_cap(
+        &activation.version.policy,
+        &job.agent_model.harness,
+        observed.as_ref(),
+        now_unix,
+    ))
 }
 
 fn subscription_reservation_for_job(
@@ -4172,28 +4263,8 @@ fn subscription_reservation_for_job(
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
 
-    let (_, quotas) = crate::facts::load_runtime_agent_observations(tx)?;
-    let observed = quotas
-        .iter()
-        .find(|quota| quota.subscription == subscription && quota.agent_model == job.agent_model)
-        .map(|quota| {
-            thala_domain::resource::merge_quota_windows(quota, &[], now_unix, weekly_quota_ttl_secs)
-        })
-        .unwrap_or_else(|| thala_domain::resource::SubscriptionAvailability {
-            subscription: subscription.clone(),
-            agent_model: job.agent_model.clone(),
-            weekly_remaining_pct: None,
-            five_hour_exhausted: false,
-            rate_limited_retry_after_secs: None,
-            credential_ok: true,
-            cli_present: true,
-            weekly_reset_unix: None,
-            five_hour_reset_unix: None,
-            observed_unix: None,
-            valid_until_unix: None,
-            weekly_observed_unix: None,
-            five_hour_observed_unix: None,
-        });
+    let observed = merged_observation_tx(tx, job, now_unix, weekly_quota_ttl_secs)?
+        .unwrap_or_else(|| absent_observation(job));
     let quota_pct = configured_quota_pct
         .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));
     let mut demand = thala_domain::resource::QuotaDemandFacts::new(quota_pct);

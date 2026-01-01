@@ -1691,3 +1691,281 @@ fn api_skips_unsupported_pi_and_selects_later_supported_pi() {
         .any(|reason| reason.agent_model.as_ref() == Some(&unsupported)
             && reason.kind == Kind::AdapterUnsupported)));
 }
+
+// ---- b0slotfull：訂閱滿格改派 ----
+
+fn limit_facts() -> thala_domain::facts::ClaimFacts {
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    let mut facts = derived_facts();
+    facts.authorization.max_concurrent_jobs_global = 10;
+    facts.authorization.max_concurrent_jobs_per_subscription = 10;
+    facts.resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+        global: 5,
+        default_per_subscription: 2,
+        per_subscription: Default::default(),
+        per_provider: Default::default(),
+    });
+    facts
+}
+
+fn ready_model(step: &thala_domain::next_step::NextStep) -> Option<AgentModel> {
+    use thala_domain::next_step::NextAction;
+    step.actions().iter().find_map(|a| match a {
+        NextAction::ReadyJob(job) => Some(job.agent_model.clone()),
+        _ => None,
+    })
+}
+
+fn waits_agent_capacity(step: &thala_domain::next_step::NextStep) -> bool {
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    step.actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::Waiting(WaitingCondition::AgentCapacity)))
+}
+
+fn slot_full_reason(
+    step: &thala_domain::next_step::NextStep,
+    model: &AgentModel,
+    kind: Kind,
+) -> Option<String> {
+    step.selection_traces
+        .values()
+        .filter_map(|t| t.scheduling.as_ref())
+        .flat_map(|s| s.reasons.iter())
+        .find(|r| r.agent_model.as_ref() == Some(model) && r.kind == kind)
+        .map(|r| r.detail.clone().unwrap_or_default())
+}
+
+#[test]
+fn slot_full_reassigns_to_available_subscription_and_records_reason() {
+    let mut facts = limit_facts();
+    let a = model("claude", "claude-sonnet-5-5");
+    let b = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    facts.resources.subscriptions = vec![obs(a.clone(), Some(80)), obs(b.clone(), Some(80))];
+    facts.resources.running_jobs_global = 2;
+    facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+    let step = derive(&facts);
+    assert_eq!(ready_model(&step), Some(b.clone()));
+    assert_eq!(
+        slot_full_reason(&step, &a, Kind::SubscriptionSlotsFull).as_deref(),
+        Some("進行中 2、上限 2")
+    );
+    // 選模紀錄序列化往返。
+    let trace = step
+        .selection_traces
+        .values()
+        .find_map(|t| t.scheduling.clone())
+        .unwrap();
+    let json = serde_json::to_string(&trace).unwrap();
+    assert_eq!(
+        serde_json::from_str::<thala_domain::scheduling::SchedulingSelectionTrace>(&json).unwrap(),
+        trace
+    );
+}
+
+#[test]
+fn all_subscriptions_full_wait_and_never_enter_api() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::{BlockedReason, NextAction};
+    let mut facts = limit_facts();
+    let a = model("claude", "claude-sonnet-5-5");
+    let b = model("codex", "gpt-6.1-terra");
+    let pi = model("pi", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone(), pi.clone()];
+    facts.resources.provider_of_model.insert(
+        pi.clone(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    facts.resources.subscriptions = vec![obs(a.clone(), Some(80)), obs(b.clone(), Some(80))];
+    facts.resources.running_jobs_global = 4;
+    facts.resources.running_jobs_per_subscription =
+        [("claude".to_owned(), 2), ("codex".to_owned(), 2)].into();
+    let step = derive(&facts);
+    assert!(waits_agent_capacity(&step), "{:?}", step.actions());
+    assert!(ready_model(&step).is_none());
+    assert!(!step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Blocked {
+            reason: BlockedReason::NoEligibleAgentModel,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn global_or_workspace_full_waits_without_slot_reasons() {
+    let a = model("claude", "claude-sonnet-5-5");
+    let b = model("codex", "gpt-6.1-terra");
+    for global_full in [true, false] {
+        let mut facts = limit_facts();
+        facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+        facts.resources.subscriptions = vec![obs(a.clone(), Some(80)), obs(b.clone(), Some(80))];
+        facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+        if global_full {
+            facts.resources.running_jobs_global = 5;
+        } else {
+            facts.resources.workspace_capacity = 0;
+        }
+        let step = derive(&facts);
+        if global_full {
+            assert!(waits_agent_capacity(&step), "{:?}", step.actions());
+        }
+        assert!(ready_model(&step).is_none(), "{:?}", step.actions());
+        assert!(step
+            .selection_traces
+            .values()
+            .filter_map(|t| t.scheduling.as_ref())
+            .flat_map(|s| s.reasons.iter())
+            .all(|r| r.kind != Kind::SubscriptionSlotsFull));
+    }
+}
+
+#[test]
+fn semantic_repair_and_unknown_retry_wait_on_full_original_model() {
+    use thala_domain::job::FailureClass;
+    let previous = model("claude", "claude-sonnet-5-5");
+    for failure in [FailureClass::OutputInvalid, FailureClass::Unknown] {
+        let mut facts = failed_review_facts(previous.clone(), failure);
+        facts.resources.concurrency_limits = limit_facts().resources.concurrency_limits;
+        facts.authorization.max_concurrent_jobs_global = 10;
+        facts.authorization.max_concurrent_jobs_per_subscription = 10;
+        facts.resources.subscriptions = vec![
+            obs(previous.clone(), Some(80)),
+            obs(model("codex", "gpt-6.1-terra"), Some(80)),
+        ];
+        facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+        let step = derive(&facts);
+        assert!(waits_agent_capacity(&step), "{:?}", step.actions());
+        assert!(ready_model(&step).is_none());
+    }
+}
+
+#[test]
+fn slot_full_with_other_candidate_quota_low_waits_not_no_eligible() {
+    use thala_domain::next_step::{BlockedReason, NextAction};
+    let mut facts = limit_facts();
+    let a = model("claude", "claude-sonnet-5-5");
+    let b = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    facts.resources.subscriptions = vec![obs(a, Some(80)), obs(b, Some(5))];
+    facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+    let step = derive(&facts);
+    assert!(waits_agent_capacity(&step), "{:?}", step.actions());
+    assert!(!step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Blocked {
+            reason: BlockedReason::NoEligibleAgentModel,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn reviewer_slot_full_keeps_tier_and_independence_reasons() {
+    let mut facts = limit_facts();
+    let full = model("claude", "claude-sonnet-5-5");
+    let weak = model("claude-b", "claude-haiku-5-5");
+    let open = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![full.clone(), weak, open.clone()];
+    facts.resources.subscriptions = vec![obs(full.clone(), Some(80)), obs(open.clone(), Some(80))];
+    facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+    let s = stage(Persona::Reviewer);
+    let candidates = scheduling_candidates(&facts, &s, s.persona, &ProduceReason::Initial)
+        .unwrap()
+        .0;
+    let find = |m: &AgentModel| candidates.iter().find(|c| &c.agent_model == m).unwrap();
+    assert!(!find(&full).eligible);
+    assert!(find(&full)
+        .reasons
+        .iter()
+        .any(|r| r.kind == Kind::SubscriptionSlotsFull));
+    assert!(find(&open).eligible);
+    // 已被其他條件排除的候選不加滿格原因。
+    assert!(candidates
+        .iter()
+        .filter(|c| !c.eligible && c.agent_model != full)
+        .all(|c| c
+            .reasons
+            .iter()
+            .all(|r| r.kind != Kind::SubscriptionSlotsFull)));
+}
+
+#[test]
+fn without_policy_full_subscription_still_waits_as_before() {
+    let mut facts = limit_facts();
+    let a = model("claude", "claude-sonnet-5-5");
+    let b = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![a.clone()];
+    facts.scheduling = None;
+    facts.resources.subscriptions = vec![obs(a, Some(80)), obs(b, Some(80))];
+    facts.resources.running_jobs_per_subscription = [("claude".to_owned(), 2)].into();
+    let step = derive(&facts);
+    assert!(waits_agent_capacity(&step), "{:?}", step.actions());
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|t| t.scheduling.is_none()));
+}
+
+#[test]
+fn quota_shrinks_slots_from_three_to_two_and_selection_moves_on() {
+    use thala_domain::resource::ConcurrencyLimitRecord;
+    use thala_domain::scheduling::{
+        cap_subscription_limit, subscription_slot_cap, ConcurrencyRuleRecord,
+    };
+    let mut facts = limit_facts();
+    let a = model("claude", "claude-sonnet-5-5");
+    let b = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    facts.resources.concurrency_limits = Some(ConcurrencyLimitRecord {
+        global: 5,
+        default_per_subscription: 3,
+        per_subscription: Default::default(),
+        per_provider: Default::default(),
+    });
+    let mut policy = facts.scheduling.as_ref().unwrap().policy.clone();
+    policy.subscriptions.insert(
+        "claude".into(),
+        thala_domain::scheduling::SubscriptionPolicyRecord {
+            max_used_pct: None,
+            concurrency_rules: vec![
+                ConcurrencyRuleRecord {
+                    remaining_gte_pct: Some(50),
+                    expires_within_secs: None,
+                    slots: 3,
+                },
+                ConcurrencyRuleRecord {
+                    remaining_gte_pct: Some(0),
+                    expires_within_secs: None,
+                    slots: 2,
+                },
+            ],
+        },
+    );
+    facts.resources.running_jobs_global = 4;
+    facts.resources.running_jobs_per_subscription =
+        [("claude".to_owned(), 2), ("codex".to_owned(), 2)].into();
+    let mut available = [obs(a.clone(), Some(60)), obs(b.clone(), Some(80))];
+    let mut step_for = |remaining: u8| {
+        available[0].weekly_remaining_pct = Some(remaining);
+        let cap = subscription_slot_cap(&policy, "claude", Some(&available[0]), 1_000);
+        let mut f = facts.clone();
+        f.resources.subscriptions = available.to_vec();
+        f.resources.policy_slot_caps = cap.map(|c| (a.clone(), c)).into_iter().collect();
+        // 只有 claude 被策略縮小；codex 維持 3 格（2 進行中仍有空）。
+        assert_eq!(cap_subscription_limit(3, cap), cap.unwrap_or(3));
+        derive(&f)
+    };
+    let wide = step_for(60);
+    assert!(slot_full_reason(&wide, &a, Kind::SubscriptionSlotsFull).is_none());
+    let narrow = step_for(30);
+    assert_eq!(
+        slot_full_reason(&narrow, &a, Kind::SubscriptionSlotsFull).as_deref(),
+        Some("進行中 2、上限 2")
+    );
+    assert_eq!(ready_model(&narrow), Some(b));
+}

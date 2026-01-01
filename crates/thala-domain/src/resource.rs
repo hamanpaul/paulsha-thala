@@ -172,6 +172,9 @@ pub struct ResourceFacts {
     /// 選模與交易預留都從同一份設定取 Q，避免兩端結論不一致。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reservation_quota_pct: BTreeMap<crate::persona::Persona, u8>,
+    /// 啟用策略時各候選模型（以該模型自己的額度觀測）算出的並行格數；只縮小每訂閱上限。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_slot_caps: Vec<(AgentModel, u32)>,
 }
 
 impl ResourceFacts {

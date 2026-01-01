@@ -50,3 +50,28 @@ gate 變更的核准不取代最終核准：`FinalApproval` 的流程沒有改�
 但核准查詢一律使用「目前驗收／詢問所綁定的 subject 的 source candidate」
 （`gate_implementation_diagnostic_for` 的 `approval_subject`）。因此祖先的核准不會放行子 candidate，
 子 candidate 自己的核准則能解除子的詢問。
+
+## 合併完成後只認已釘選的 gate
+
+合併完成後（最後一筆 merge 操作屬於本 claim 與其 ship candidate，且對帳結果為 `Done` 或
+`ReceiptMissingRecovered`），`derive_next_step` 推導結案所用的 `facts.gates` 與 `gate_sources`
+只保留 plan 的 `gate_pins` 已釘選的 gate（以 `GateIdentity` 比對）。
+
+原因：合併會把本 claim 修改的 gate 定義帶進受管分支，下一輪推導讀到的定義就多了合併後才存在的
+ship-required gate，或多了已釘選 gate 的新 revision。plan 不可能涵蓋它們，
+`validate_plan_against_gates` 因而回 `ShipGateNotPinned`、`ShipGateWithoutCriterion` 或
+`GatePinDowngradeUnflagged`，plan 變成 `PlanInvalid`、驗收退回 0，已合併的 claim 無法結案，
+也沒有合法的補救動作。合併前的檢查已經確認過 plan 涵蓋當時所有 ship-required gate，合併後再檢查只會誤擋。
+
+不變的部分：
+- 合併尚未完成（含 `Pending`、`NotInHistory`、`TreeMismatch`、`StrategyMismatch`）時完全不過濾；
+  合併前 plan 未涵蓋新的 ship-required gate 仍是 `PlanInvalid`，不得合併。
+- 屬於其他 claim 的合併操作不觸發過濾。
+- 驗收、證據、最終核准、合併收據與 `required_closing_operations` 照舊檢查，全部成立才結案。
+- 只由事實推導的路徑（`git` 為 `None`，例如終局畫面投影 `workflow_progress`，經
+  `evaluate_criteria_for_progress` 直接呼叫 `check_definitions`）無法驗證合併，改以事實判定：
+  最後一筆 merge 操作屬於本 claim 與其 ship candidate，且結果已記錄為成功（含收據遺失而帶 git 時屬 `ReceiptMissingRecovered` 的情形；結果尚未記錄或失敗不算），即套用同一個釘選過濾，
+  使投影的驗收數與 `derive_next_step` 的結案一致；結果尚未記錄（合併前）時不過濾。
+  收據內的 `tree` 與 ship candidate 的 `result_tree`、`strategy_used` 與 ship candidate 的 strategy 不符
+  （對應 `TreeMismatch`、`StrategyMismatch`），或操作的 strategy 與 ship candidate 不同時，視為合併未完成而不過濾；
+  收據遺失時無從比對，只認成功結果。

@@ -2265,6 +2265,12 @@ pub fn derive_next_step(
     let mut current_facts = facts.clone();
     current_facts.merge_queue.current_tip = live_tip.clone();
     let reconciled = reconcile(&current_facts, git);
+    // 合併完成後的結案推導只認 plan 已釘選的 gate：合併後才進入受管分支的新 ship-required gate
+    // 或已釘選 gate 的新 revision，不得讓已合併的 claim 變成 PlanInvalid（見 docs/gate-change-approval.md）。
+    // facts-only 的畫面投影（evaluate_criteria_for_progress）另以收據事實套用同一規則。
+    if merge_completed_for_claim(&current_facts, &reconciled) {
+        retain_pinned_gates(&mut current_facts);
+    }
     let definitions = check_definitions(&current_facts, &reconciled, Some(git));
     let (criteria, mut diagnostics) =
         evaluate_criteria_with_diagnostics(&current_facts, &reconciled, &definitions);
@@ -2398,6 +2404,75 @@ pub fn derive_next_step(
         step.selection_traces = selection_traces;
     }
     derivation
+}
+
+/// 本 claim 的合併已完成：最後一筆 merge 操作屬於本 claim 與其 ship candidate，且 reconcile 為
+/// Done 或 ReceiptMissingRecovered。TreeMismatch、StrategyMismatch、NotInHistory、Pending 都不算。
+fn merge_completed_for_claim(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
+    if !matches!(
+        reconciled.merge_reconciliation,
+        Some(
+            MergeReconciliation::Done { .. } | MergeReconciliation::ReceiptMissingRecovered { .. }
+        )
+    ) {
+        return false;
+    }
+    merge_operation_for(facts).is_some_and(|operation| {
+        operation.claim == facts.claim.id
+            && operation.ship_candidate.as_ref().is_some_and(|id| {
+                facts
+                    .ship_candidates
+                    .iter()
+                    .any(|ship| &ship.id == id && ship.claim == facts.claim.id)
+            })
+    })
+}
+
+/// facts-only 版本（無 git）：最後一筆 merge 操作屬於本 claim 與其 ship candidate，且已成功並留有收據。
+/// 無法比對 tree／strategy，只認收據這項可確認的事實；帶 git 的推導仍以 reconcile 為準。
+fn merge_receipt_recorded_for_claim(facts: &ClaimFacts) -> bool {
+    merge_operation_for(facts).is_some_and(|operation| {
+        let Some(GitOperationResult::Succeeded { receipt, .. }) = operation.result.as_ref() else {
+            return false;
+        };
+        if operation.claim != facts.claim.id {
+            return false;
+        }
+        let Some(ship) = operation.ship_candidate.as_ref().and_then(|id| {
+            facts
+                .ship_candidates
+                .iter()
+                .find(|ship| &ship.id == id && ship.claim == facts.claim.id)
+        }) else {
+            return false;
+        };
+        // 可由事實判定的結果不符（tree／strategy）與 reconcile 的 TreeMismatch、StrategyMismatch、
+        // NotInHistory 一致，不算已完成；收據遺失時無從比對，維持只認成功結果。
+        if operation.strategy.unwrap_or(ship.strategy) != ship.strategy {
+            return false;
+        }
+        receipt.as_ref().map_or(true, |receipt| {
+            receipt.tree == ship.result_tree && receipt.strategy_used == ship.strategy
+        })
+    })
+}
+
+/// gates 與 gate_sources 只保留 plan.gate_pins 已釘選的 gate（以 GateIdentity 比對）。
+fn retain_pinned_gates(facts: &mut ClaimFacts) {
+    let pinned = facts
+        .plan
+        .as_ref()
+        .map(|plan| {
+            plan.gate_pins
+                .iter()
+                .map(GatePin::identity)
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    facts.gates.retain(|gate| pinned.contains(&gate.identity()));
+    facts
+        .gate_sources
+        .retain(|identity, _| pinned.contains(identity));
 }
 
 // ISO-3：未裁決的隔離事故是 stop-the-line。開放 claim 整張受阻，不跑 producer、授權、排程與 close
@@ -3036,6 +3111,16 @@ pub(crate) fn evaluate_criteria_for_progress(
     facts: &ClaimFacts,
 ) -> Vec<AcceptanceCriterionEvaluation> {
     let reconciled = reconcile_from_facts(facts);
+    // 與 derive_next_step 的結案推導一致：本 claim 合併收據已記錄時只認已釘選的 gate，
+    // 否則終局投影會因合併後才出現的 gate 讓驗收顯示 0 項成立。
+    let mut filtered;
+    let facts = if merge_receipt_recorded_for_claim(facts) {
+        filtered = facts.clone();
+        retain_pinned_gates(&mut filtered);
+        &filtered
+    } else {
+        facts
+    };
     let definitions = check_definitions(facts, &reconciled, None);
     evaluate_criteria(facts, &reconciled, &definitions)
 }

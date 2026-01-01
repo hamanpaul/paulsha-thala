@@ -4196,12 +4196,15 @@ fn subscription_reservation_for_job(
         });
     let quota_pct = configured_quota_pct
         .unwrap_or_else(|| thala_domain::resource::default_reservation_quota_pct(job.persona));
+    let mut demand = thala_domain::resource::QuotaDemandFacts::new(quota_pct);
+    demand.max_used_pct = crate::facts::load_active_scheduling_policy(tx)?
+        .and_then(|activation| activation.version.policy.guard_line(&subscription));
     match thala_domain::resource::subscription_reservation_check(
         &subscription,
         &active,
         &observed,
         per_subscription_limit,
-        &thala_domain::resource::QuotaDemandFacts::new(quota_pct),
+        &demand,
     ) {
         Ok(()) => Ok(Ok((subscription, quota_pct))),
         Err(error) => Ok(Err(subscription_refusal_text(

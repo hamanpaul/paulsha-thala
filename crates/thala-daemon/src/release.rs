@@ -3160,7 +3160,10 @@ mod tests {
         drop(lock);
         let connection = thala_store::connection::open_read_only(&db)
             .expect("finished restore must release its lock before reopening the DB");
-        assert_eq!(counts(&connection).unwrap().0, 6);
+        assert_eq!(
+            counts(&connection).unwrap().0,
+            thala_store::migrate::MIGRATIONS.last().unwrap().0
+        );
         drop(inherited);
     }
 

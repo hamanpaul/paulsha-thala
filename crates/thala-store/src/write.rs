@@ -9479,6 +9479,10 @@ mod release_promotion_backup_tests {
         ReleasePromotionRecord,
     };
 
+    fn current_schema() -> u32 {
+        crate::migrate::MIGRATIONS.last().unwrap().0
+    }
+
     fn database() -> rusqlite::Connection {
         crate::connection::open_in_memory().unwrap()
     }
@@ -9542,9 +9546,9 @@ mod release_promotion_backup_tests {
     #[test]
     fn same_schema_switch_does_not_require_backup() {
         let connection = database();
-        release(&connection, "from-5", 6);
-        release(&connection, "to-5", 6);
-        release(&connection, "first-5", 6);
+        release(&connection, "from-5", current_schema());
+        release(&connection, "to-5", current_schema());
+        release(&connection, "first-5", current_schema());
         let promotion = insert_release_promotion(
             &connection,
             &requested("same-schema", Some("from-5"), "to-5"),
@@ -9581,9 +9585,9 @@ mod release_promotion_backup_tests {
     #[test]
     fn migration_switch_without_backup_is_rejected_and_keeps_sequence() {
         let connection = database();
-        release(&connection, "from-5", 6);
-        release(&connection, "to-6", 7);
-        release(&connection, "ahead-6", 7);
+        release(&connection, "from-5", current_schema());
+        release(&connection, "to-6", current_schema() + 1);
+        release(&connection, "ahead-6", current_schema() + 1);
         let migration = insert_release_promotion(
             &connection,
             &requested("needs-backup", Some("from-5"), "to-6"),
@@ -9639,8 +9643,8 @@ mod release_promotion_backup_tests {
     fn healthy_promotion_preserves_upgrade_drain_but_closes_other_origins() {
         for origin in ["upgrade", "operator", "release", "down", "test"] {
             let connection = database();
-            release(&connection, "from-5", 6);
-            release(&connection, "to-5", 6);
+            release(&connection, "from-5", current_schema());
+            release(&connection, "to-5", current_schema());
             let promotion = insert_release_promotion(
                 &connection,
                 &requested("healthy-drain", Some("from-5"), "to-5"),
@@ -9700,8 +9704,8 @@ mod release_promotion_backup_tests {
         origin: &str,
         envelope_marker: bool,
     ) {
-        release(connection, &format!("{id}-from"), 6);
-        release(connection, &format!("{id}-to"), 6);
+        release(connection, &format!("{id}-from"), current_schema());
+        release(connection, &format!("{id}-to"), current_schema());
         let promotion = insert_release_promotion(
             connection,
             &requested(id, Some(&format!("{id}-from")), &format!("{id}-to")),
@@ -9798,8 +9802,8 @@ mod release_promotion_backup_tests {
     #[test]
     fn r101_f3_release_drain_with_envelope_intake_gate_survives_healthy() {
         let connection = database();
-        release(&connection, "f3-in-from", 6);
-        release(&connection, "f3-in-to", 6);
+        release(&connection, "f3-in-from", current_schema());
+        release(&connection, "f3-in-to", current_schema());
         let promotion = insert_release_promotion(
             &connection,
             &requested("f3-intake", Some("f3-in-from"), "f3-in-to"),
@@ -9834,8 +9838,8 @@ mod release_promotion_backup_tests {
     #[test]
     fn terminal_gate_close_notifies_once_and_replay_is_idempotent() {
         let connection = database();
-        release(&connection, "from-5", 6);
-        release(&connection, "to-5", 6);
+        release(&connection, "from-5", current_schema());
+        release(&connection, "to-5", current_schema());
         let image = "ab".repeat(32);
         let promotion = ReleasePromotionRecord {
             id: PromotionId(format!("image-{image}-once")),

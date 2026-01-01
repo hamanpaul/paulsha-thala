@@ -15,6 +15,54 @@ use thala_domain::job::LaunchRecord;
 
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
 
+/// Copilot 的免費額度查詢端點。
+pub const COPILOT_QUOTA_URL: &str = "https://api.github.com/copilot_internal/user";
+
+/// 額度查詢使用的 curl 執行檔：toolchain 有 curl 項目就用它，否則用系統預設。
+pub(crate) fn quota_curl(toolchain_executables: &BTreeMap<String, String>) -> &str {
+    toolchain_executables
+        .get("curl")
+        .map(String::as_str)
+        .unwrap_or("/usr/bin/curl")
+}
+
+/// 從免費查詢回應取得帳號的長視窗觀測。
+pub fn parse_free_quota(
+    response: &[u8],
+    observed_unix: u64,
+) -> Vec<thala_domain::resource::QuotaWindowRecord> {
+    use thala_domain::resource::{QuotaSourceKind, QuotaWindowKind, QuotaWindowRecord};
+    let parsed = (|| {
+        let value: serde_json::Value = serde_json::from_slice(response).ok()?;
+        let premium = value.pointer("/quota_snapshots/premium_interactions")?;
+        let remaining = premium.get("percent_remaining")?.as_f64()?;
+        if remaining > 100.0 {
+            return None;
+        }
+        let used_pct = if premium
+            .get("unlimited")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            0
+        } else {
+            100 - remaining.max(0.0).floor() as u8
+        };
+        let resets_at_unix = value
+            .get("quota_reset_date_utc")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::harvest::utc_timestamp);
+        Some(QuotaWindowRecord {
+            window: QuotaWindowKind::Weekly,
+            used_pct: Some(used_pct),
+            resets_at_unix,
+            source: QuotaSourceKind::FreeCommand,
+            observed_unix,
+        })
+    })();
+    parsed.into_iter().collect()
+}
+
 /// 出貨表 `identity_pointer` 預設為 null（不可觀測 → dispatch_enabled=false）。
 /// 若在測試或未來啟用中覆寫為真 CLI 指標，預設以 `assistant.message` 的 `/data/model` 解析。
 pub const COPILOT_IDENTITY_POINTER: &str = "assistant.message:/data/model";
@@ -292,6 +340,41 @@ mod tests {
     };
 
     use super::{observed_model_from_event, COPILOT_IDENTITY_POINTER};
+
+    #[test]
+    fn free_quota_parses_only_premium_remaining() {
+        use thala_domain::resource::{QuotaSourceKind, QuotaWindowKind};
+        let fixture = include_bytes!("../../tests/fixtures/copilot-quota-user.json");
+        let mut value: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        let check = |value: &serde_json::Value| {
+            super::parse_free_quota(&serde_json::to_vec(value).unwrap(), 42)
+        };
+        let result = check(&value);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].used_pct, Some(100));
+        assert_eq!(result[0].resets_at_unix, Some(1798761600));
+        assert_eq!(result[0].window, QuotaWindowKind::Weekly);
+        assert_eq!(result[0].source, QuotaSourceKind::FreeCommand);
+        for (remaining, used) in [(47.5, 53), (9.9, 91), (10.0, 90), (100.0, 0), (-5.7, 100)] {
+            value["quota_snapshots"]["premium_interactions"]["percent_remaining"] =
+                remaining.into();
+            assert_eq!(check(&value)[0].used_pct, Some(used));
+        }
+        value["quota_snapshots"]["premium_interactions"]["unlimited"] = true.into();
+        assert_eq!(check(&value)[0].used_pct, Some(0));
+        for invalid in [serde_json::Value::Null, "bad".into(), 100.5.into()] {
+            value["quota_snapshots"]["premium_interactions"]["percent_remaining"] = invalid;
+            assert!(check(&value).is_empty());
+        }
+        for text in ["", "<html>", "{}"] {
+            assert!(super::parse_free_quota(text.as_bytes(), 42).is_empty());
+        }
+        value = serde_json::from_slice(fixture).unwrap();
+        for invalid in [serde_json::Value::Null, "2027-01-01".into()] {
+            value["quota_reset_date_utc"] = invalid;
+            assert_eq!(check(&value)[0].resets_at_unix, None);
+        }
+    }
 
     struct VersionRunner {
         calls: Mutex<Vec<Vec<String>>>,

@@ -193,6 +193,7 @@ COPILOT_ENABLE_HELP = (
     "F-COP8 通過後 T1 凍結才可用 route_version=full。未給則維持出貨表停派。"
     "discovery 回 owner_disabled 時 eligibility 與 launch recheck 仍拒派（F-COP2）。"
     "出貨表本身不變。"
+    "啟用時宣告 Copilot 免費額度查詢端點。"
 )
 
 PI_ENABLE_HELP = (
@@ -209,7 +210,8 @@ def container_harness_table(table, codex_accepted=False, copilot_enabled=False, 
         if not copilot_enabled:
             return table
         pointer = table.get("identity_pointer") or COPILOT_IDENTITY_POINTER
-        return {**table, "dispatch_enabled": True, "identity_pointer": pointer}
+        commands = {**table["commands"], "free_quota": ["https://api.github.com/copilot_internal/user"]}
+        return {**table, "dispatch_enabled": True, "identity_pointer": pointer, "commands": commands}
     if harness == "pi":
         return {**table, "dispatch_enabled": True} if pi_enabled else table
     if harness != "codex":

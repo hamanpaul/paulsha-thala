@@ -2543,6 +2543,7 @@ fn drain_discovery(
         }
     }
     while let Some(mut record) = completed.front().cloned() {
+        let free_windows = thala_daemon::discovery::free_quota_windows(&record);
         if connection
             .path()
             .is_some_and(|path| thala_daemon::release::maintenance_requested(Path::new(path)))
@@ -2604,6 +2605,14 @@ fn drain_discovery(
         }
         durable.insert(harness, merged);
         let error = errors.values().next().map(String::as_str);
+        thala_store::write::record_free_quota_windows(
+            connection,
+            &record,
+            &free_windows,
+            unix_now(),
+            21600,
+        )
+        .map_err(store_io)?;
         persist_discovery(
             &durable,
             connection,
@@ -3445,6 +3454,120 @@ mod tests {
             "credential_poll_secs": 1, "discovery_interval_secs": 600
         }))
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_quota_drain_persists_observations_and_preserves_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+        use thala_domain::agent::HarnessCommandKind;
+        use thala_domain::resource::AvailabilityDecision;
+        let _guard = DISCOVERY_SCHEDULE_TEST_LOCK.lock().unwrap();
+        for initially_successful in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let mut config = periodic_config(root);
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            let mut table = thala_daemon::agents::load_harness_command_table(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/harness/copilot.json"
+            ))
+            .unwrap();
+            table.commands.insert(
+                HarnessCommandKind::FreeQuota,
+                vec![thala_daemon::agents::copilot::COPILOT_QUOTA_URL.into()],
+            );
+            config.harness_tables = vec![table];
+            let source = std::path::Path::new(&config.paths.credential_source_dir).join("copilot");
+            fs::create_dir_all(&source).unwrap();
+            fs::write(source.join("token"), "synthetic-token").unwrap();
+            thala_daemon::cred::sync_config(&config).unwrap();
+            let copilot = root.join("copilot-cli");
+            fs::write(&copilot, "#!/bin/sh\necho 'copilot 1.0'\n").unwrap();
+            fs::set_permissions(&copilot, fs::Permissions::from_mode(0o755)).unwrap();
+            config
+                .harness_executables
+                .insert(HarnessKind::Copilot, copilot.to_string_lossy().into_owned());
+            let curl = root.join("curl-fake");
+            config
+                .toolchain_executables
+                .insert("curl".into(), curl.to_string_lossy().into_owned());
+            let response = root.join("response");
+            fs::write(
+                &response,
+                include_str!("../../tests/fixtures/copilot-quota-user.json")
+                    .replace("2027-01-01", "2099-01-01"),
+            )
+            .unwrap();
+            let connection = thala_store::connection::open_path(&root.join("state.db")).unwrap();
+            let mut records = BTreeMap::new();
+            let mut pending = BTreeSet::new();
+            let mut errors = BTreeMap::new();
+            let mut completed = std::collections::VecDeque::new();
+            for round in 0..2 {
+                let success = initially_successful && round == 0;
+                fs::write(
+                    &curl,
+                    if success {
+                        format!("#!/bin/sh\ncat '{}'\n", response.display())
+                    } else {
+                        "#!/bin/sh\nexit 22\n".into()
+                    },
+                )
+                .unwrap();
+                fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+                config.paths.job_tmp_root = root
+                    .join(format!("tmp-{round}"))
+                    .to_string_lossy()
+                    .into_owned();
+                let mut receivers =
+                    vec![
+                        super::queue_daemon_discovery(&config, config.harness_tables.clone())
+                            .unwrap(),
+                    ];
+                thala_daemon::schedule::discovery_queued(HarnessKind::Copilot);
+                pending.insert(HarnessKind::Copilot);
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !pending.is_empty() {
+                    super::drain_discovery(
+                        &mut receivers,
+                        &mut completed,
+                        &mut pending,
+                        &mut records,
+                        &mut errors,
+                        &connection,
+                        &config,
+                        None,
+                    )
+                    .unwrap();
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(errors.is_empty());
+                let status =
+                    thala_store::facts::load_runtime_status(&connection, super::unix_now())
+                        .unwrap();
+                let agents: Vec<_> = status
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.subscription == "copilot")
+                    .collect();
+                assert_eq!(agents.len(), 2);
+                for agent in agents {
+                    assert_eq!(
+                        agent.decision,
+                        if initially_successful {
+                            AvailabilityDecision::SkipToNext
+                        } else {
+                            AvailabilityDecision::AvailableQuotaUnknown
+                        }
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

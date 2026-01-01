@@ -1728,7 +1728,7 @@ fn load_runtime_discoveries(
     Ok(discoveries)
 }
 
-fn harness_name(harness: HarnessKind) -> &'static str {
+pub(crate) fn harness_name(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::Codex => "codex",
         HarnessKind::Claude => "claude",

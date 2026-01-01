@@ -9625,6 +9625,73 @@ pub fn insert_snapshot_if_changed(
     })
 }
 
+/// 將免費額度觀測套用到盤點中的每個模型。
+pub fn record_free_quota_windows(
+    connection: &rusqlite::Connection,
+    discovery: &thala_domain::agent::DiscoveryRecord,
+    windows: &[thala_domain::resource::QuotaWindowRecord],
+    now_unix: u64,
+    ttl: u64,
+) -> Result<(), StoreError> {
+    if windows.is_empty() {
+        return Ok(());
+    }
+    immediate(connection, |tx| {
+        let harness = crate::facts::harness_name(discovery.harness);
+        for model in &discovery.available_models {
+            let body: Option<String> = tx.query_row(
+                "SELECT s.body_json FROM snapshots s WHERE s.kind = 'quota' AND s.body_json IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+                 AND json_extract(s.body_json, '$.quota.subscription') = ?1
+                 AND json_extract(s.body_json, '$.quota.agent_model.harness') = ?1
+                 AND json_extract(s.body_json, '$.quota.agent_model.model') = ?2
+                 ORDER BY s.observed_seq DESC LIMIT 1", params![harness, model], |row| row.get(0),
+            ).optional()?;
+            let previous = body
+                .map(|body| -> Result<SubscriptionAvailability, StoreError> {
+                    match serde_json::from_str::<SnapshotBody>(&body)
+                        .map_err(|error| StoreError::InvalidData(error.to_string()))?
+                    {
+                        SnapshotBody::Quota(quota) => Ok(quota),
+                        _ => Err(StoreError::InvalidData("額度快照格式錯誤".into())),
+                    }
+                })
+                .transpose()?;
+            let base = previous.clone().unwrap_or_else(|| {
+                thala_domain::agent::availability_inputs(discovery, harness, model, None)
+            });
+            let updated =
+                thala_domain::resource::merge_free_quota_windows(&base, windows, now_unix, ttl);
+            if let Some(old) = &previous {
+                let mut lhs = old.clone();
+                let mut rhs = updated.clone();
+                lhs.observed_unix = None;
+                rhs.observed_unix = None;
+                lhs.weekly_observed_unix = None;
+                rhs.weekly_observed_unix = None;
+                lhs.five_hour_observed_unix = None;
+                rhs.five_hour_observed_unix = None;
+                lhs.valid_until_unix = None;
+                rhs.valid_until_unix = None;
+                if lhs == rhs
+                    && old
+                        .valid_until_unix
+                        .is_some_and(|until| until > now_unix.saturating_add(ttl / 2))
+                {
+                    continue;
+                }
+            }
+            insert_snapshot_if_changed_tx(
+                tx,
+                thala_domain::snapshot::SnapshotKind::Quota,
+                SnapshotBody::Quota(updated),
+                now_unix,
+            )?;
+        }
+        Ok(())
+    })
+}
+
 /// Persist discovery and its optional quota observation as one atomic snapshot batch.
 pub fn persist_discovery_batch(
     connection: &rusqlite::Connection,

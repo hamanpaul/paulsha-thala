@@ -494,6 +494,8 @@ agy 與 copilot 需要新增已查證的免費來源與解析。目前：
 
 agy 的確切 argv、copilot 端點及格式仍為待查。本輪未執行網路或真實額度查詢，不以猜測格式完成 D3。
 
+Copilot 使用 `https://api.github.com/copilot_internal/user` 唯讀 GET；此請求不帶 prompt、不呼叫模型，依 M6 D3 使用免費訊號，Thala 的 token 是否獲端點接受尚未證實。回應的 `premium_interactions.unlimited` 與 `percent_remaining` 換算已用百分比，頂層 `quota_reset_date_utc` 提供重置時間；月額度記入週視窗，允許超用不代表免費額度可用。同一盤點暫存根目錄與 harness 的查詢至少間隔 300 秒，失敗亦計入。只有宣告 `free_quota` 才查詢；新容器設定使用 `--copilot-enable` 宣告，既有安裝需手動在 `daemon.json` 的 copilot 表加入 `free_quota`。agy 仍待接線。本段取代前文「白名單拒絕全部 FreeQuota」、「沒有轉成額度資料」及「端點及格式仍為待查」中關於 copilot 的部分。
+
 所有來源共用 `merge_quota_windows`：
 
 - 週剩餘低於 10%，reset 未到時不因 TTL 恢復。

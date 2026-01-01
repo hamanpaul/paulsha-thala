@@ -273,6 +273,27 @@ pub fn merge_quota_windows(
     merged
 }
 
+/// 合併免費額度時保留尚未到期的限流期限。
+pub fn merge_free_quota_windows(
+    previous: &SubscriptionAvailability,
+    windows: &[QuotaWindowRecord],
+    now_unix: u64,
+    weekly_ttl_secs: u64,
+) -> SubscriptionAvailability {
+    let mut merged = merge_quota_windows(previous, windows, now_unix, weekly_ttl_secs);
+    if previous.rate_limited_retry_after_secs.is_some() {
+        if previous
+            .valid_until_unix
+            .is_some_and(|until| now_unix < until)
+        {
+            merged.valid_until_unix = previous.valid_until_unix;
+        } else {
+            merged.rate_limited_retry_after_secs = None;
+        }
+    }
+    merged
+}
+
 fn weekly_expiry(
     remaining_pct: Option<u8>,
     resets_at_unix: Option<u64>,

@@ -1,5 +1,6 @@
 //! 調度策略版本與啟用狀態讀取。
 use super::*;
+use thala_domain::facts::{AuthorizationRevisionRecord, AuthorizationRevisionSourceKind};
 use thala_domain::ids::NonEmptyString;
 use thala_domain::scheduling::{
     ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
@@ -212,4 +213,109 @@ pub fn load_due_authorization_expiries(
         }
     }
     Ok(due)
+}
+
+/// 該 claim 的全部授權版本（seq、內容、是否由 Core 寫入）；Core 寫入指有 authorization_restored 事件，
+/// 或有 authorization_changed 決定（核准子 claim 時補 allowance）。
+fn load_claim_authorization_versions(
+    conn: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<(Seq, bool, thala_domain::authorization::Authorization)>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT a.created_seq, a.content_json,
+           EXISTS(SELECT 1 FROM scheduling_events e WHERE e.claim_id = a.claim_id
+                    AND e.kind = 'authorization_restored' AND e.authorization_version = a.version)
+           OR EXISTS(SELECT 1 FROM decisions d WHERE d.claim_id = a.claim_id
+                    AND d.kind = 'authorization_changed'
+                    AND json_extract(d.content_json, '$.authorization_changed.version') = a.version)
+         FROM authorization a WHERE a.claim_id = ?1 ORDER BY a.created_seq, a.version",
+    )?;
+    let rows = stmt.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })?;
+    let mut versions = Vec::new();
+    for row in rows {
+        let (seq, content, automatic) = row?;
+        let seq = u64::try_from(seq)
+            .map(Seq)
+            .map_err(|_| StoreError::InvalidData("authorization created_seq 超出範圍".into()))?;
+        let authorization = serde_json::from_str(&content)
+            .map_err(|e| StoreError::InvalidData(format!("authorization 內容無法解析：{e}")))?;
+        versions.push((seq, automatic, authorization));
+    }
+    Ok(versions)
+}
+
+/// 授權還原之後的版本來源（依 seq 排序）。沒有 scheduling_events 表（schema 低於 7）
+/// 或該 claim 沒有 authorization_restored 事件時為空清單。
+pub fn load_authorization_revisions(
+    conn: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<AuthorizationRevisionRecord>, StoreError> {
+    let has_events: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'scheduling_events')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_events {
+        return Ok(Vec::new());
+    }
+    let restored: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scheduling_events WHERE claim_id = ?1 AND kind = 'authorization_restored')",
+        [claim.as_ref()],
+        |row| row.get(0),
+    )?;
+    if !restored {
+        return Ok(Vec::new());
+    }
+    let own = load_claim_authorization_versions(conn, claim)?;
+    let mut records = Vec::new();
+    let spawn = super::m5::load_spawn_record(conn, claim)?;
+    let parent_versions = match (&spawn, own.first()) {
+        (Some(spawn), Some((first_seq, _, _))) => {
+            load_claim_authorization_versions(conn, &spawn.parent)?
+                .into_iter()
+                .filter(|(seq, automatic, _)| seq > first_seq && !automatic)
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
+    for (index, (seq, automatic, authorization)) in own.iter().enumerate() {
+        // 父版本收窄子版本：父版本 seq 介於前一個子版本與本版之間，且內容等於重推結果。
+        let narrowed = index > 0 && {
+            let (previous_seq, _, previous) = &own[index - 1];
+            parent_versions.iter().any(|(parent_seq, _, parent)| {
+                parent_seq > previous_seq && parent_seq < seq && {
+                    let mut derived =
+                        thala_domain::child_claim::rederive_child_authorization(parent, previous);
+                    derived.version = authorization.version;
+                    let mut before = previous.clone();
+                    before.version = authorization.version;
+                    derived == *authorization && derived != before
+                }
+            })
+        };
+        records.push(AuthorizationRevisionRecord {
+            seq: *seq,
+            source: if *automatic || narrowed {
+                AuthorizationRevisionSourceKind::Automatic
+            } else {
+                AuthorizationRevisionSourceKind::Explicit
+            },
+            authorization: authorization.clone(),
+        });
+    }
+    for (seq, _, authorization) in parent_versions {
+        records.push(AuthorizationRevisionRecord {
+            seq,
+            source: AuthorizationRevisionSourceKind::Parent,
+            authorization,
+        });
+    }
+    records.sort_by_key(|record| record.seq);
+    Ok(records)
 }

@@ -104,6 +104,30 @@ pub struct ClaimFacts {
     /// store 從 isolation_incident_resolutions 載入；withdraw 與未裁決事故不列入。
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub isolation_retried_attempts: BTreeSet<crate::job::JobRef>,
+    /// 授權還原之後的版本來源紀錄（依 seq 排序）；沒有還原事件時為空，不序列化。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_revisions: Vec<AuthorizationRevisionRecord>,
+}
+
+/// 授權版本的來源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizationRevisionSourceKind {
+    /// 本 claim 的明確版本。
+    Explicit,
+    /// Core 寫入的版本。
+    Automatic,
+    /// 父 claim 的明確修訂。
+    Parent,
+}
+
+/// 一份授權版本與其寫入序號、來源。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizationRevisionRecord {
+    pub seq: Seq,
+    pub source: AuthorizationRevisionSourceKind,
+    pub authorization: Authorization,
 }
 
 /// ISO-3：未裁決隔離事故的推導所需欄位（phase、reason、時間留在 store）。
@@ -246,6 +270,7 @@ pub(crate) mod tests {
             },
         };
         ClaimFacts {
+            authorization_revisions: Vec::new(),
             scheduling: None,
             claim: Claim {
                 id: id.clone(),

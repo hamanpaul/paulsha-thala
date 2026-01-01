@@ -615,13 +615,13 @@ D6 的恢復應綁定憑證更新。可沿用既有 fingerprint 與重新 discov
 
 不得讓自動還原覆蓋 owner 後來的授權。
 
-授權可選填 `expiry`，形狀為 `{"expires_at_unix":1800000000,"restore":{"version":1}}`；子授權的到期時間等於父授權，且 `restore` 為 `"with_parent"`。取消判定與啟動中 attempt 的處理完成前，store 拒絕帶有 `expiry` 的授權。
+授權可選填 `expiry`，形狀為 `{"expires_at_unix":1800000000,"restore":{"version":1}}`；子授權的到期時間等於父授權，且 `restore` 為 `"with_parent"`。啟動中 attempt 的處理完成前，store 拒絕帶有 `expiry` 的授權。
 
 每輪處理 claim 前查詢到期授權，並在 immediate 交易內重新確認到期與處理狀態。最新版本仍為到期版本時寫入還原版本，否則只記錄略過事件；重送不寫入。還原會在同一交易中收窄未結案子授權，並為父與各子版本記錄事件，再通知父 claim。事件記錄到期版本、還原來源或父 claim 與父版本，事件授權版本為寫入後生效的版本，時間使用本輪時間。
 
 事件的 reason 固定為 `authorization_expired`，input digest 由固定字串、事件所屬 claim 與其到期版本計算；job、successor、policy digest 與 profile 均為空。
 
-必須同時修改既有取消入口。目前 `cancel_targets` 直接用最新授權的 `cancel_running_on_tighten` 與模型名單，無法辨認自動到期。依據：[取消判定](crates/thala-domain/src/agent.rs:1033)、`crates/thala-daemon/src/core_loop.rs:489–535`。
+既有取消入口已依下列條件改寫（`cancel_targets`，授權收緊理由）：最新授權要求取消，而且預留時凍結的版本（或其後最近一次明確修訂）或最近的父版本也要求取消時才取消；版本來源由 store 載入的 `authorization_revisions` 提供，清單為空或找不到預留序號時只看最新授權。Core 寫入的版本（到期還原、核准子 claim 時補 allowance、父授權收窄子 claim）不算明確修訂；還原後 owner 寫入與還原版本相同的內容，即為明確撤銷，仍會取消。子授權永不放寬，還原後不再含暫時加入的模型，所以子 claim 另看父 claim 最近的明確修訂，直接修訂子 claim 仍是明確版本，不被父版本抵銷。
 
 處理規則：
 

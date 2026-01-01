@@ -2525,6 +2525,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     let unresolved_isolation_incidents =
         m5::load_claim_unresolved_isolation_incidents(connection, id)?;
     let isolation_retried_attempts = m5::load_claim_isolation_retried_attempts(connection, id)?;
+    let authorization_revisions = scheduling::load_authorization_revisions(connection, id)?;
     let gate_records = load_gate_records(connection)?;
     let gates = gate_records
         .iter()
@@ -2550,6 +2551,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
     let current_runtime_instance_id = String::new();
     Ok(ClaimFacts {
+        authorization_revisions,
         scheduling: None,
         claim,
         spec,

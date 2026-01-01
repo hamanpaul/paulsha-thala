@@ -605,6 +605,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         .collect();
     let authorization = authorization();
     ClaimFacts {
+        authorization_revisions: Vec::new(),
         scheduling: None,
         claim: Claim {
             id: claim_id.clone(),

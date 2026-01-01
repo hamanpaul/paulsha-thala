@@ -401,6 +401,19 @@ class ProdRerunTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             driver.check_results(changed)
 
+    def test_prod_versions_accept_new_release_and_verify_agy_digest(self):
+        driver = self.driver()
+        manifest = {name: name + ' 9.8.7' for name in ('codex', 'claude', 'agy', 'pi', 'copilot')}
+        digest = 'a' * 64
+        driver.check_versions(manifest, dict(manifest), {}, flavor='prod',
+                              agy_record=digest, agy_actual=digest)
+        with self.assertRaises(AssertionError):
+            driver.check_versions(manifest, dict(manifest, agy='agy 9.8.8'), {}, flavor='prod',
+                                  agy_record=digest, agy_actual=digest)
+        with self.assertRaises(AssertionError):
+            driver.check_versions(manifest, dict(manifest), {}, flavor='prod',
+                                  agy_record=digest, agy_actual='b' * 64)
+
     def test_img4_rejects_manifest_and_lockfile_drift(self):
         driver = self.driver()
         root = pathlib.Path(__file__).resolve().parents[2]
@@ -562,22 +575,16 @@ class ProdRerunTests(unittest.TestCase):
         import os
         import subprocess
         root = pathlib.Path(__file__).resolve().parents[2]
-        base_env = dict(os.environ, PATH='/usr/bin:/bin')
-        for bad_env, expected_msg in (
-            ({'THALA_AGY_URL': 'https://example.invalid/agy', 'THALA_AGY_SHA256': '',
-              'THALA_PI_URL': '', 'THALA_PI_SHA256': ''},
-             'prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither'),
-            ({'THALA_AGY_URL': '', 'THALA_AGY_SHA256': 'a' * 64,
-              'THALA_PI_URL': '', 'THALA_PI_SHA256': ''},
-             'prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither'),
-        ):
-            env = dict(base_env, **bad_env)
-            result = subprocess.run(
-                ['bash', str(root / 'docker/build.sh'), '--target', 'prod', '--tag', 'thala-test:reject'],
-                capture_output=True, text=True, env=env, cwd=str(root)
-            )
-            self.assertEqual(result.returncode, 1, f"expected exit 1 for {bad_env}, got {result.returncode}")
-            self.assertIn(expected_msg, result.stderr)
+        test_home = tempfile.TemporaryDirectory()
+        self.addCleanup(test_home.cleanup)
+        base_env = dict(os.environ, PATH='/usr/bin:/bin', HOME=test_home.name,
+                        XDG_CONFIG_HOME=test_home.name)
+        env = dict(base_env, THALA_AGY_FILE='')
+        result = subprocess.run(
+            ['bash', str(root / 'docker/build.sh'), '--target', 'prod', '--tag', 'thala-test:reject'],
+            capture_output=True, text=True, env=env, cwd=str(root))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('THALA_AGY_FILE is required', result.stderr)
         # m4-wp14-vendor-rulings: pi is installed from docker/harness/package-lock.json;
         # the retired URL inputs are refused outright instead of meaning "absent".
         for bad_env in ({'THALA_PI_URL': 'https://example.invalid/pi', 'THALA_PI_SHA256': ''},

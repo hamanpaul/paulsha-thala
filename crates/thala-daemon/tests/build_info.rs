@@ -107,10 +107,6 @@ fn s17c_1_versions_env_pins_requested_toolchain_and_harness_versions() {
             "NODE_LINUX_X64_SHA256",
             "00bbd05e306ea68b6e13e17360d0e2f680b493ef95f2fea1c4296ff7437530bc",
         ),
-        ("CODEX_VERSION", "0.162.1"),
-        ("CLAUDE_VERSION", "2.1.300"),
-        ("AGY_VERSION", "1.4.3"),
-        ("PI_VERSION", "1.3.0"),
         ("GH_VERSION", "2.101.0"),
         (
             "GH_LINUX_AMD64_SHA256",
@@ -255,11 +251,19 @@ fn s17c_1_fake_harness_wrappers_are_physical_and_keep_identity_without_ambient_e
         String::from_utf8_lossy(&generator.stderr)
     );
 
+    let versions = std::fs::read_to_string(root.join("docker/versions.env")).unwrap();
+    let values: std::collections::BTreeMap<_, _> = versions
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
     for (name, expected) in [
-        ("codex", "codex-cli 0.162.1"),
-        ("claude", "2.1.300 (Claude Code)"),
-        ("agy", "agy 1.4.3"),
-        ("pi", "pi 1.3.0"),
+        ("codex", format!("codex-cli {}", values["CODEX_VERSION"])),
+        (
+            "claude",
+            format!("{} (Claude Code)", values["CLAUDE_VERSION"]),
+        ),
+        ("agy", format!("agy {}", values["AGY_VERSION"])),
+        ("pi", format!("pi {}", values["PI_VERSION"])),
     ] {
         let path = bin_dir.join(name);
         let metadata = std::fs::symlink_metadata(&path).expect("generated harness wrapper");

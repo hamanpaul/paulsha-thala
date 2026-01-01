@@ -160,7 +160,9 @@ def inside_check(fixture):
                 key, value = line.split('=', 1)
                 locked_versions[key] = value
         check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()),
-                       absent=absent, locked_versions=locked_versions)
+                       absent=absent, locked_versions=locked_versions, flavor='prod',
+                       agy_record=Path('/opt/thala/agy.sha256').read_text().split()[0],
+                       agy_actual=__import__('hashlib').sha256(Path('/opt/harness/bin/agy').read_bytes()).hexdigest())
         print(json.dumps({'manifest': manifest, 'actual': actual, 'absent': sorted(absent)}, sort_keys=True))
     elif fixture == 'F-IMG5':
         status = Path('/proc/self/status').read_text()

@@ -25,6 +25,7 @@ def main() -> int:
     parser.add_argument("--versions-env", required=True, type=pathlib.Path)
     parser.add_argument("--bin-dir", required=True, type=pathlib.Path)
     parser.add_argument("--output", required=True, type=pathlib.Path)
+    parser.add_argument("--production", action="store_true")
     args = parser.parse_args()
     expected = read_env(args.versions_env)
     versions: dict[str, str] = {}
@@ -42,7 +43,7 @@ def main() -> int:
                 continue
             # agy is the only optional harness: O-02 vendor file absent (thala.harness-absent).
             # pi is installed from docker/harness/package-lock.json like codex and claude.
-            if name != "agy":
+            if name != "agy" or args.production:
                 raise SystemExit(f"required harness binary missing: {bin_path}")
             continue
         completed = subprocess.run(
@@ -60,7 +61,7 @@ def main() -> int:
                 f"{name} --version failed with exit {completed.returncode}: {output}"
             )
         locked_version = expected.get(variable)
-        if locked_version and locked_version not in output:
+        if not args.production and locked_version and locked_version not in output:
             raise SystemExit(
                 f"{name} --version did not report locked version {locked_version}: {output}"
             )

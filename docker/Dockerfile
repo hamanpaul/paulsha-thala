@@ -214,19 +214,17 @@ RUN set -eux; \
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 CMD ["/bin/sh", "-c", "if [ -f /etc/thala/daemon.json ]; then export THALA_CONFIG=/etc/thala/daemon.json; else export THALA_CONFIG=/opt/thala/daemon.default.json; fi; thala health --quiet; status=$?; case $status in 0|2) exit 0;; *) exit 1;; esac"]
 
 FROM runtime-base AS real-harness
-COPY docker/harness/package.json docker/harness/package-lock.json /opt/harness/
+RUN mkdir -p /opt/harness && printf '{"private":true}\n' > /opt/harness/package.json
 # pi is a physical wrapper (not an npm .bin symlink): it hands the granted key file to pi.
 COPY --chmod=0555 docker/harness/pi-wrapper.sh /opt/harness/bin/pi
 COPY --chmod=0555 docker/harness/copilot-wrapper.sh /opt/harness/bin/copilot
-RUN cd /opt/harness && npm ci --omit=optional --no-audit --no-fund && \
+RUN cd /opt/harness && npm install --no-save --no-audit --no-fund @openai/codex@latest @anthropic-ai/claude-code@latest @anthropic-ai/claude-code-linux-x64@latest @earendil-works/pi-coding-agent@latest @github/copilot@latest @github/copilot-linux-x64@latest && \
     ln -sf ../node_modules/.bin/codex /opt/harness/bin/codex && \
     ln -sf ../node_modules/.bin/claude /opt/harness/bin/claude
 
 FROM runtime-base AS real-tools
 ARG GH_VERSION
 ARG GH_LINUX_AMD64_SHA256
-ARG THALA_AGY_URL=
-ARG THALA_AGY_SHA256=
 COPY --from=thala-vendor / /tmp/thala-vendor/
 RUN set -eux; \
     curl --fail --location --silent --show-error "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" --output /tmp/gh.tar.gz; \
@@ -235,20 +233,8 @@ RUN set -eux; \
     rm /tmp/gh.tar.gz; \
     chmod 0555 /usr/local/bin/gh; \
     mkdir -p /opt/harness-extra; \
-    if [ -e /tmp/thala-vendor/agy ]; then \
-      test -z "$THALA_AGY_URL" && test -n "$THALA_AGY_SHA256" || { echo 'THALA_AGY_FILE requires THALA_AGY_SHA256 and excludes THALA_AGY_URL' >&2; exit 1; }; \
-      printf '%s  %s\n' "$THALA_AGY_SHA256" /tmp/thala-vendor/agy | sha256sum --check --status; \
-      install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy; \
-    else \
-      case "${THALA_AGY_URL:+url}:${THALA_AGY_SHA256:+sha}" in \
-        url:sha) \
-          curl --fail --location --silent --show-error "$THALA_AGY_URL" --output /opt/harness-extra/agy; \
-          printf '%s  %s\n' "$THALA_AGY_SHA256" /opt/harness-extra/agy | sha256sum --check --status; \
-          chmod 0555 /opt/harness-extra/agy ;; \
-        :) ;; \
-        *) echo 'prod requires both THALA_AGY_URL and THALA_AGY_SHA256, or neither' >&2; exit 1 ;; \
-      esac; \
-    fi; \
+    test -f /tmp/thala-vendor/agy; \
+    install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy; \
     rm -rf /tmp/thala-vendor
 
 FROM runtime-base AS prod
@@ -270,7 +256,8 @@ COPY --from=real-tools /usr/local/bin/gh /usr/local/bin/gh
 COPY --from=real-tools /opt/harness-extra/. /opt/harness/bin/
 RUN set -eux; \
     test -x /opt/thala/bin/thala-installer || { echo 'prod image requires thala-installer from WP12' >&2; exit 1; }; \
-    python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json; \
+    python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json --production; \
+    sha256sum /opt/harness/bin/agy > /opt/thala/agy.sha256; \
     python3 /usr/local/libexec/thala-builtin-release.py /opt/thala; \
     chmod 0555 /opt/thala/bin/* /opt/harness/bin/*; \
     chmod 0444 /opt/thala/harness-versions.json; \

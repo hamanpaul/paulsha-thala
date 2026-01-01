@@ -390,3 +390,36 @@ fn s11_12_copilot_owner_disabled_blocks_eligibility_with_dispatch_enabled() {
         "counterexample: enabled copilot with dispatch enabled must be eligible for gate jobs"
     );
 }
+
+#[test]
+fn discovery_records_each_actual_copilot_version() {
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    for version in ["copilot fixture 3.4.5", "copilot fixture 9.8.7"] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        let table = load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/copilot.json"
+        ))
+        .unwrap();
+        let mut environment = common::discovery::fake_discovery_environment(
+            &runtime,
+            &json!({"copilot_version": version}),
+        )
+        .unwrap();
+        environment.remove("THALA_FAKE_AS");
+        let receiver = thala_daemon::discovery::try_queue_discovery(
+            vec![table],
+            runtime.harness_executables.clone(),
+            environment,
+            runtime.paths.credential_source_home.clone(),
+            config.api_profiles,
+            runtime.paths.state_dir.clone(),
+            config.toolchain_executables,
+            1,
+        )
+        .unwrap();
+        let record = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(record.version.as_deref(), Some(version));
+    }
+}

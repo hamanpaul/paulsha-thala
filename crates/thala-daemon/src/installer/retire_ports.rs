@@ -1,0 +1,291 @@
+//! 退役時透過 Docker 操作舊環境。
+#![allow(dead_code)]
+use super::retire::*;
+use super::retire_exec::RetireHostPort;
+use crate::cli_m4::retire_inventory::RetireInventoryRecord;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConsumerLinkRecord {
+    pub path: PathBuf,
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RetireConfigRecord {
+    pub docker: PathBuf,
+    pub container: String,
+    pub volumes: Vec<String>,
+    pub exec_user: String,
+    pub daemon_config: String,
+    pub thala_cli: String,
+    pub core_bin: String,
+    pub repo_dir: String,
+    pub preserve_dir: PathBuf,
+    pub stop_timeout_secs: u64,
+    pub consumer_links: Vec<ConsumerLinkRecord>,
+}
+pub(crate) struct DockerRetireHostPort {
+    pub config: RetireConfigRecord,
+    pub environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+}
+impl DockerRetireHostPort {
+    fn docker(&self, kind: &str, args: &[&str]) -> Result<Option<String>, String> {
+        if !self.config.docker.is_absolute() || !self.config.preserve_dir.is_absolute() {
+            return Err("docker 與保存目錄必須為絕對路徑".into());
+        }
+        let mut cmd = Command::new(&self.config.docker);
+        cmd.args(args).env_clear();
+        for key in [
+            "PATH",
+            "HOME",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+        ] {
+            if let Some(value) = self.environment.get(std::ffi::OsStr::new(key)) {
+                cmd.env(key, value);
+            }
+        }
+        let output = cmd.output().map_err(|e| format!("docker {kind}: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if ["No such container", "No such object", "No such volume"]
+                .iter()
+                .any(|s| stderr.contains(s))
+            {
+                return Ok(None);
+            }
+            return Err(format!(
+                "docker {kind}: {}",
+                stderr.chars().take(512).collect::<String>()
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map(Some)
+            .map_err(|e| format!("docker {kind}: {e}"))
+    }
+    fn inventory(&self) -> Result<RetireInventoryRecord, String> {
+        let env = format!("THALA_CONFIG={}", self.config.daemon_config);
+        let out = self
+            .docker(
+                "retire-inventory",
+                &[
+                    "exec",
+                    "--user",
+                    &self.config.exec_user,
+                    "-e",
+                    &env,
+                    &self.config.container,
+                    &self.config.thala_cli,
+                    "admin",
+                    "retire-inventory",
+                ],
+            )?
+            .ok_or("inventory 容器不存在")?;
+        serde_json::from_str(&out).map_err(|e| format!("inventory 格式錯誤：{e}"))
+    }
+}
+impl RetireHostPort for DockerRetireHostPort {
+    fn close_intake(&mut self) -> Result<(), String> {
+        let env = format!("THALA_CONFIG={}", self.config.daemon_config);
+        self.docker(
+            "intake close",
+            &[
+                "exec",
+                "--user",
+                &self.config.exec_user,
+                "-e",
+                &env,
+                &self.config.container,
+                &self.config.thala_cli,
+                "intake",
+                "close",
+            ],
+        )?
+        .ok_or("容器不存在")?;
+        Ok(())
+    }
+    fn facts(&mut self) -> Result<RetireFactsRecord, String> {
+        let i = self.inventory()?;
+        Ok(RetireFactsRecord {
+            intake_closed: Some(i.intake_closed),
+            open_claims: Some(i.open_claims.len() as u64),
+            active_attempts: Some(i.active_attempts.len() as u64),
+            unreconciled_git_operations: Some(i.unreconciled_git_operations.len() as u64),
+            merge_queue_entries: Some(i.merge_queue_entries.len() as u64),
+        })
+    }
+    fn preserve(&mut self, _: i64) -> Result<PreservationManifestRecord, String> {
+        Err("保存與讀回由 d1retire-b2c 實作".into())
+    }
+    fn expected_refs(&mut self) -> Result<Vec<PreservedRefRecord>, String> {
+        let i = self.inventory()?;
+        let mut refs = Vec::new();
+        for name in i
+            .candidate_refs
+            .iter()
+            .filter(|r| r.live)
+            .map(|r| &r.ref_name)
+            .chain(i.ship_refs.iter().filter(|r| r.live).map(|r| &r.ref_name))
+        {
+            let git = i
+                .git_refs
+                .iter()
+                .find(|r| &r.ref_name == name)
+                .ok_or_else(|| format!("缺少 git ref：{name}"))?;
+            refs.push(PreservedRefRecord {
+                ref_name: name.clone(),
+                oid: git.oid.clone(),
+            });
+        }
+        refs.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
+        Ok(refs)
+    }
+    fn expected_evidence(&mut self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    fn min_retain_until_unix(&mut self) -> Result<i64, String> {
+        Ok(self.inventory()?.min_retain_until_unix.unwrap_or(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs() as i64,
+        ))
+    }
+    fn closed_claims(&mut self) -> Result<Vec<ReadbackCandidateRecord>, String> {
+        Ok(self
+            .inventory()?
+            .closed_claims
+            .into_iter()
+            .map(|c| ReadbackCandidateRecord {
+                claim_id: c.claim_id,
+                ship_ref: c.ship_ref,
+            })
+            .collect())
+    }
+    fn readback(
+        &mut self,
+        _: &ReadbackCandidateRecord,
+        _: &PreservationManifestRecord,
+    ) -> Result<ReadbackResultRecord, String> {
+        Err("保存與讀回由 d1retire-b2c 實作".into())
+    }
+    fn set_restart_no(&mut self) -> Result<(), String> {
+        self.docker(
+            "update",
+            &["update", "--restart=no", &self.config.container],
+        )?
+        .ok_or("容器不存在")?;
+        Ok(())
+    }
+    fn stop_container(&mut self) -> Result<(), String> {
+        self.docker(
+            "stop",
+            &[
+                "stop",
+                "--time",
+                &self.config.stop_timeout_secs.to_string(),
+                &self.config.container,
+            ],
+        )?
+        .ok_or("容器不存在")?;
+        Ok(())
+    }
+    fn container_running(&mut self) -> Result<Option<bool>, String> {
+        Ok(
+            match self.docker(
+                "inspect running",
+                &[
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}}",
+                    &self.config.container,
+                ],
+            )? {
+                None => Some(false),
+                Some(s) => match s.trim() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+            },
+        )
+    }
+    fn restart_policy(&mut self) -> Result<Option<String>, String> {
+        Ok(
+            match self.docker(
+                "inspect restart",
+                &[
+                    "inspect",
+                    "--format",
+                    "{{.HostConfig.RestartPolicy.Name}}",
+                    &self.config.container,
+                ],
+            )? {
+                None => Some("no".into()),
+                Some(s) => {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.into())
+                    }
+                }
+            },
+        )
+    }
+    fn switch_consumers(&mut self) -> Result<(), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for link in &self.config.consumer_links {
+            let target = std::fs::read_link(&link.path)
+                .map_err(|e| format!("讀取 consumer symlink 失敗：{e}"))?;
+            if target == link.to {
+                continue;
+            }
+            if target != link.from {
+                return Err("consumer symlink 目標不符".into());
+            }
+            let dir = link.path.parent().ok_or("consumer 路徑缺少目錄")?;
+            let tmp = loop {
+                let p = dir.join(format!(
+                    ".thala-retire-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::os::unix::fs::symlink(&link.to, &p) {
+                    Ok(()) => break p,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            if let Err(e) = std::fs::rename(&tmp, &link.path) {
+                let _ = std::fs::remove_file(tmp);
+                return Err(e.to_string());
+            }
+        }
+        Ok(())
+    }
+    fn remove_container(&mut self) -> Result<(), String> {
+        self.docker("rm", &["rm", &self.config.container])?;
+        Ok(())
+    }
+    fn existing_volumes(&mut self) -> Result<Vec<String>, String> {
+        Ok(self
+            .docker("volume ls", &["volume", "ls", "--format", "{{.Name}}"])?
+            .ok_or("volume 清單不存在")?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+    fn remove_volume(&mut self, name: &str) -> Result<(), String> {
+        self.docker("volume rm", &["volume", "rm", name])?;
+        Ok(())
+    }
+}

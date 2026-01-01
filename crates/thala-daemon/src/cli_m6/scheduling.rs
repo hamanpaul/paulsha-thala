@@ -1,4 +1,4 @@
-//! `thala scheduling validate|show|history|apply|deactivate`（設計 `docs/m6-design/wp-b0-dynamic-scheduling.md` §3.4）。
+//! `thala scheduling validate|show|history|apply|deactivate|daily`（設計 `docs/m6-design/wp-b0-dynamic-scheduling.md` §3.4）。
 //!
 //! validate、show、history 不寫入 DB；apply 先做全部驗證，通過後才開寫入連線。
 //! 本命令只提供操作入口，不自動啟用策略，也不讀 `DaemonConfig.scheduling_policy`。
@@ -40,6 +40,17 @@ enum ProfileArg {
 
 #[derive(Debug, Subcommand)]
 enum SchedulingCommand {
+    #[command(about = "查詢每日調度彙整")]
+    Daily {
+        #[arg(long)]
+        date: String,
+        #[arg(long, default_value = "+08:00", allow_hyphen_values = true)]
+        utc_offset: String,
+        #[arg(long)]
+        as_of_seq: Option<u64>,
+        #[command(flatten)]
+        output: Output,
+    },
     #[command(about = "驗證策略檔並與目前設定交叉驗證（不開資料庫）")]
     Validate {
         #[arg(long, help = "策略 JSON 檔")]
@@ -85,6 +96,12 @@ enum SchedulingCommand {
 
 pub(super) fn run(args: &SchedulingArgs, config: &DaemonConfig) -> Result<String, CliError> {
     match &args.command {
+        SchedulingCommand::Daily {
+            date,
+            utc_offset,
+            as_of_seq,
+            output,
+        } => super::daily::run(config, date, utc_offset, *as_of_seq, output.text),
         SchedulingCommand::Validate { file, output } => validate(config, file, output.text),
         SchedulingCommand::Show { output } => show(config, output.text),
         SchedulingCommand::History { limit, output } => history(config, *limit, output.text),
@@ -204,7 +221,7 @@ pub(super) fn cross_validate(
     report
 }
 
-fn open_read(
+pub(super) fn open_read(
     config: &DaemonConfig,
 ) -> Result<thala_store::connection::StoreConnectionReceipt, CliError> {
     thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
@@ -336,7 +353,7 @@ fn content_issues(policy: &SchedulingPolicyRecord) -> Vec<Finding> {
     issues
 }
 
-fn render(value: &Value, text: bool) -> Result<String, CliError> {
+pub(super) fn render(value: &Value, text: bool) -> Result<String, CliError> {
     if !text {
         return serde_json::to_string_pretty(value).map_err(|_| CliError::Io);
     }

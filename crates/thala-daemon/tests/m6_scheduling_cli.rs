@@ -651,3 +651,155 @@ fn deactivate_mismatch_exits_3_with_current_seq() {
     let (_, shown, _) = env.run(&["scheduling", "show"]);
     assert_eq!(shown["active"]["revision"], "rev-a");
 }
+
+#[test]
+fn daily_date_offsets_and_rejection() {
+    let env = Env::new();
+    let (code, view, stderr) = env.run(&["scheduling", "daily", "--date", "2026-12-23"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(view["start_unix"], 1797955200_i64);
+    assert_eq!(view["end_unix"], 1798041600_i64);
+    let (code, utc, _) = env.run(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--utc-offset",
+        "+00:00",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(utc["start_unix"], 1797984000_i64);
+    let (code, _, _) = env.run(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--utc-offset",
+        "-05:30",
+    ]);
+    assert_eq!(code, 0);
+    for args in [
+        vec!["scheduling", "daily"],
+        vec!["scheduling", "daily", "--date", "2026-02-29"],
+        vec!["scheduling", "daily", "--date", "2026-2-1"],
+        vec![
+            "scheduling",
+            "daily",
+            "--date",
+            "2026-12-23",
+            "--utc-offset",
+            "+14:01",
+        ],
+    ] {
+        assert_eq!(env.run(&args).0, 2, "{args:?}");
+    }
+    let (code, view, _) = env.run(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--as-of-seq",
+        "999999999",
+    ]);
+    assert_eq!(code, 3);
+    assert!(view["current_seq"].is_number());
+}
+
+#[test]
+fn daily_text_preserves_policy_null_and_rejects_bad_offsets() {
+    let env = Env::new();
+    let output = env.spawn(&["scheduling", "daily", "--date", "2026-12-23", "--text"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("policy_at_start=null"));
+    for offset in ["8", "+08:60", "-12:01"] {
+        assert_eq!(
+            env.run(&[
+                "scheduling",
+                "daily",
+                "--date",
+                "2026-12-23",
+                "--utc-offset",
+                offset
+            ])
+            .0,
+            2
+        );
+    }
+}
+
+fn daily_seed_attempt(env: &Env, name: &str, time: i64, seq: i64) {
+    let conn = thala_store::connection::open_path(state_db(&env.config)).unwrap();
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id='claim-1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !exists {
+        let source = include_str!("../../thala-store/tests/common/mod.rs");
+        let seed = source
+            .split("pub const BASE_SEED: &str = r#\"")
+            .nth(1)
+            .unwrap()
+            .split("\"#;")
+            .next()
+            .unwrap();
+        conn.execute_batch(seed).unwrap();
+    }
+    conn.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,state,created_seq) VALUES (?1,1,'claim-1','stage-1','builder','pi','model','bash','stage','manifest','{}','skills',?2,'ready',1)", rusqlite::params![name,format!("res-{name}")]).unwrap();
+    conn.execute(
+        "INSERT INTO job_result_clock(job_id,attempt,terminal_unix) VALUES (?1,1,?2)",
+        rusqlite::params![name, time],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO job_usage(job_id,attempt,agent_harness,agent_model,source,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,settled_units,overrun_units,cost_micros,recorded_seq) VALUES (?1,1,'pi','model','unobservable',0,0,0,0,5,1,NULL,?2)",rusqlite::params![name,seq]).unwrap();
+    conn.execute("INSERT INTO job_api_reservations(job_id,attempt,budget_id,reservation_id,profile) VALUES (?1,1,'b-1',?2,'api')",rusqlite::params![name,format!("api-{name}")]).unwrap();
+    conn.execute("UPDATE sequence SET next=?1 WHERE name='facts'", [seq + 1])
+        .unwrap();
+}
+
+#[test]
+fn daily_cli_filters_attempts_and_replays_at_fixed_sequence() {
+    let env = Env::new();
+    daily_seed_attempt(&env, "inside", 1797955200, 10);
+    daily_seed_attempt(&env, "outside", 1798041600, 11);
+    let before = env.counts();
+    let args = [
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--as-of-seq",
+        "11",
+    ];
+    let first = env.spawn(&args);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let value: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(value["usage"][0]["attempts"], 1);
+    assert_eq!(value["api_spend"][0]["cost_micros"], Value::Null);
+    let text = env.spawn(&[
+        "scheduling",
+        "daily",
+        "--date",
+        "2026-12-23",
+        "--as-of-seq",
+        "11",
+        "--text",
+    ]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("未知"));
+    assert!(text.contains("policy_at_start=null"));
+    assert_eq!(before, env.counts());
+    daily_seed_attempt(&env, "later", 1797955201, 12);
+    let second = env.spawn(&args);
+    assert!(second.status.success());
+    assert_eq!(first.stdout, second.stdout);
+}

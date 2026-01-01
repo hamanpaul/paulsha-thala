@@ -1599,3 +1599,69 @@ pub struct SubmitPlacementRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_inputs: Vec<ClaimId>, // A→B：已 done 的 coverage（research）claim
 }
+
+/// 指定日期與事實序號的每日彙整。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailySummaryView {
+    pub start_unix: i64,
+    pub end_unix: i64,
+    pub as_of_seq: Seq,
+    pub usage: Vec<DailyUsageView>,
+    pub api_spend: Vec<DailyApiSpendView>,
+    pub reassignments: DailyReassignmentView,
+    pub splits: DailySplitView,
+    pub policy_at_start: Option<DailyPolicyChangeView>,
+    pub policy_changes: Vec<DailyPolicyChangeView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyUsageView {
+    pub harness: String,
+    pub model: String,
+    pub attempts: u64,
+    pub unobserved_attempts: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyApiSpendView {
+    pub profile: String,
+    pub attempts: u64,
+    pub settled_kilo_tokens: u64,
+    pub overrun_kilo_tokens: u64,
+    pub cost_micros: Option<u64>,
+    pub cost_unknown_attempts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyReassignmentView {
+    pub after_failure: u64,
+    pub slots_full: u64,
+    pub reselected: u64,
+    pub reason_unknown_attempts: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailySplitView {
+    pub child_claims: u64,
+    pub parent_claims: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyPolicyChangeView {
+    pub kind: crate::scheduling::SchedulingEventKind,
+    pub revision: String,
+    pub policy_digest: Digest,
+    pub profile: crate::scheduling::ProfileNameKind,
+    pub recorded_seq: Seq,
+    pub recorded_unix: u64,
+}

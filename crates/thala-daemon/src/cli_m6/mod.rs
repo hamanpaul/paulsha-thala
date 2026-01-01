@@ -7,12 +7,13 @@ use std::collections::BTreeMap;
 use crate::cli::CliError;
 use crate::config::DaemonConfig;
 
+mod daily;
 mod scheduling;
 
 /// M6 新增的頂層子命令。
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum M6Command {
-    #[command(about = "調度策略：validate、show、history、apply")]
+    #[command(about = "調度策略：validate、show、history、apply、deactivate、daily")]
     Scheduling(scheduling::SchedulingArgs),
 }
 

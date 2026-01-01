@@ -1304,7 +1304,7 @@ fn parse_issue_body(body: &str) -> Result<ForgeIssueRecord, ForgeError> {
     })
 }
 
-fn rfc3339_utc_to_unix(text: &str) -> Option<u64> {
+pub(crate) fn rfc3339_utc_to_unix(text: &str) -> Option<u64> {
     if !text.is_ascii() || !text.ends_with('Z') {
         return None;
     }

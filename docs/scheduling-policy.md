@@ -16,7 +16,7 @@
 
 ## 操作
 
-五個命令都是頂層子命令，預設輸出單一 JSON 物件，`--text` 輸出固定文字。
+六個命令都是頂層子命令，預設輸出單一 JSON 物件，`--text` 輸出固定文字。
 
 - `thala scheduling validate --file <路徑>`：不開資料庫。依序解析、驗證，再與目前設定交叉驗證，全部問題一次列出（每筆含欄位路徑，例如 `models[3].agent_model`）。harness 的 `dispatch_enabled=false` 只列為警告。
 - `thala scheduling show`：唯讀。輸出目前啟用的 revision、`policy_digest`、profile、`activated_seq`、`previous_activated_seq`、`reason`；另輸出 `state_seq`：啟用與停用兩種事件中最大的序號，沒有任何事件時為 `null`（停用後 `active` 為 `null` 但 `state_seq` 仍有值）。沒有啟用策略時 `active` 為 `null`，退出碼 0。
@@ -24,7 +24,9 @@
 - `thala scheduling apply --file <路徑> --profile <fast|balanced|stable> --expected-active-seq <序號|none> --reason <文字>`：四個參數都必填。先做 validate 的全部驗證，失敗時不開寫入交易；通過後記錄策略版本並啟用。相同參數重送得到同一啟用序號並標示 `resent`。`--expected-active-seq` 與 `state_seq` 比較。
 - `thala scheduling deactivate --expected-active-seq <序號> --reason <文字>`：兩個參數都必填，序號必須是 `show` 目前的 `state_seq`。停用目前啟用的策略；相同請求重送得到同一序號並標示 `resent`。沒有啟用策略、序號不符或維護中時拒絕（退出碼 3），不寫入任何列。`history` 會列出 `policy_deactivated` 事件。
 
-退出碼：0 成功；2 用法錯誤（缺少參數、檔案無法讀取）；3 拒絕（驗證有問題、`--expected-active-seq` 與目前狀態序號（`state_seq`）不同並在訊息列出目前序號、維護中）；4 資料庫操作失敗。
+- `thala scheduling daily --date <YYYY-MM-DD> [--utc-offset <±HH:MM>] [--as-of-seq <序號>] [--json|--text]`：唯讀每日彙整；預設偏移為 `+08:00`。
+
+退出碼：0 成功；2 用法錯誤（缺少參數、日期或偏移無效、檔案無法讀取）；3 拒絕（驗證有問題、預期狀態序號不符、每日彙整截止序號大於目前序號或維護中）；4 資料庫操作失敗。
 
 ### 切換與退回
 
@@ -52,3 +54,16 @@
 2. `capability_tiers`：在設定的 tier 表加入該模型與 tier。檢查：`thala scheduling validate --file <策略檔>` 沒有 `models[N].tier` 問題（設定有 `capability_tiers` 時，策略 tier 必須與該表相同）。
 3. 策略：在新 revision 的 `models` 與（新 harness 時的）`subscriptions` 加入。檢查：`thala scheduling validate --file <策略檔>` 通過後，執行 `thala scheduling apply --file <策略檔> --profile <profile> --expected-active-seq <序號|none> --reason <原因>`，再以 `thala scheduling show` 看到新 revision。
 4. 授權：最後才修訂授權，讓需要的 claim 納入該模型：`thala submit --file <Authorization JSON 檔> --revise-authorization <claim>`。`--file` 是完整的 Authorization JSON（不是 SubmitRecord），其 `version` 必須高於該 claim 目前的授權版本。檢查：命令回傳的 `authorization_version` 是新版本（`thala status` 的輸出不含授權模型清單）；之後該 claim 的 job 以 `thala inspect --claim <claim> <job>@<attempt>` 看派工選模紀錄，確認可選到它，以該紀錄為準。
+
+
+## 每日彙整
+
+日期依指定 UTC 偏移換算為半開區間 `[start_unix, end_unix)`；偏移限 -12:00 至 +14:00。輸出 `as_of_seq` 是事實截止序號；重跑時將它傳給 `--as-of-seq`，同樣日期與偏移可得到相同結果。當天尚未結束時結果只包含截止序號以前的事實。
+
+當日 attempt 是有 `job_usage` 且終態時間落在區間內的 job；整個 attempt 算在結束當天，沒有終態時間的舊資料不屬於任何一天，本機 gate 不列入。用量依 harness（訂閱名稱）與 model 分組排序；不可觀測的 attempt 計入次數，但不加入 token 合計。全部不可觀測時 token 為 `null`，部分不可觀測時僅加總已觀測部分。
+
+API 花費僅含有 API reservation 的 agent job，按 profile 分組排序；settled 與 overrun 取自用量紀錄，不可觀測時 settled 是預留量。任一金額未知時整組金額為 `null`，並計算未知次數；沒有 API attempt 時為空陣列。不含 `judgment_provider_calls` 的判斷服務費用；claude 回報的金額是換算值而非實際支出，不列入；pi 目前不回報金額，因此花費未知。`null` 表示未知，不是 0；文字格式在用量及花費欄顯示「未知」。
+
+改派數字互相獨立且可能重疊：`after_failure` 是選模紀錄原因為 reassign 的當日 attempt；`slots_full` 是選模紀錄含 SubscriptionSlotsFull 或 ProviderCapacityFull 的當日 attempt，每次最多計一次，代表其他條件合格的候選滿格，不代表它原本排名第一；`reselected` 計算當日重選事件；`reason_unknown_attempts` 是沒有選模紀錄或原因的當日 attempt。選模紀錄無法解析會回錯誤。改派只依紀錄原因計算：限流或容量失敗後換模型，以及整合失敗交回 builder 的重做，其原因都不是 reassign，不計入 `after_failure`。
+
+拆分計算當日 child claim spawn 列數及不重複父 claim 數。策略只看啟用與停用事件，按序號排序；`policy_changes` 列出當日事件，`policy_at_start` 是日界線之前最後啟用的事件，若最後事件為停用或沒有事件則為 `null`。所有來源都受截止序號限制；選模紀錄與 API reservation 隨所屬 attempt 的用量序號截止。

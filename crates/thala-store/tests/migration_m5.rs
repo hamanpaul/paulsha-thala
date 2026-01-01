@@ -562,21 +562,23 @@ fn s17c_9_v5_rows_without_clock_excluded_from_cohort() {
 
 #[test]
 fn s17c_9_test_support_fixture_moved_to_v7() {
-    // 0006 為真 migration（版本 6）；test-support 的 release fixture 移到版本 7。
-    assert_eq!(MIGRATIONS.last().unwrap().0, 6);
+    let latest = MIGRATIONS.last().unwrap().0;
+    let fixture = latest + 1;
     let registered = registered_migrations();
-    let versions: Vec<u32> = registered.iter().map(|m| m.0).collect();
-    assert_eq!(
-        versions,
-        vec![1, 2, 3, 4, 5, 6, 7],
-        "fixture 版本 7 接在真 0006 之後"
-    );
-    assert_eq!(registered[5].1, M6_SQL, "版本 6 是真 0006");
-    assert!(registered[6].1.contains("VALUES (7,7,7)"));
-    // 真 0006 與 fixture 7 可依序套用（版本 6 不再撞號）。
+    assert_eq!(&registered[..MIGRATIONS.len()], MIGRATIONS);
+    assert_eq!(registered.len(), MIGRATIONS.len() + 1);
+    assert_eq!(registered.last().unwrap().0, fixture);
     let mut conn = Connection::open_in_memory().unwrap();
     migrate_with(&mut conn, &registered, None).unwrap();
-    assert_eq!(user_version(&conn), 7);
+    assert_eq!(user_version(&conn), i64::from(fixture));
+    let compat: (u32, u32, u32) = conn
+        .query_row(
+            "SELECT version, min_reader, min_writer FROM schema_compat WHERE version = ?1",
+            [fixture],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(compat, (fixture, fixture, fixture));
 }
 
 #[test]

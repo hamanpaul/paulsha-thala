@@ -283,100 +283,102 @@ mod tests {
 
     #[test]
     fn m5_realrh_r39_git_fixtures_leak_then_isolate_object_namespaces() {
-        let root = tempfile::tempdir().unwrap();
-        let core = root.path().join("core");
-        let a = root.path().join("a");
-        let b = root.path().join("b");
-        let objects = root.path().join("attempt-objects");
-        for path in [&core, &a, &b, &objects] {
-            fs::create_dir(path).unwrap();
-        }
-        let git = |repo: &Path, args: &[&str], inherited: bool, test: bool| {
-            let mut command = Command::new("git");
-            command
-                .arg("-C")
-                .arg(repo)
-                .args(args)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", root.path().join("empty-config"))
-                .env("GIT_AUTHOR_NAME", "Fixture")
-                .env("GIT_COMMITTER_NAME", "Fixture")
-                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-                .env_remove("GIT_OBJECT_DIRECTORY")
-                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
-            if inherited {
-                command.env("GIT_OBJECT_DIRECTORY", &objects).env(
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                    core.join(".git/objects"),
+        for deployment in [
+            crate::config::DeploymentKind::Container,
+            crate::config::DeploymentKind::Local,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let core = root.path().join("core");
+            let a = root.path().join("a");
+            let b = root.path().join("b");
+            let objects = root.path().join("attempt-objects");
+            for path in [&core, &a, &b, &objects] {
+                fs::create_dir(path).unwrap();
+            }
+            let git = |repo: &Path, args: &[&str], inherited: bool, test: bool| {
+                let mut command = Command::new("git");
+                command
+                    .arg("-C")
+                    .arg(repo)
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", root.path().join("empty-config"))
+                    .env("GIT_AUTHOR_NAME", "Fixture")
+                    .env("GIT_COMMITTER_NAME", "Fixture")
+                    .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                    .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                    .env_remove("GIT_OBJECT_DIRECTORY")
+                    .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+                if inherited {
+                    command.env("GIT_OBJECT_DIRECTORY", &objects).env(
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                        core.join(".git/objects"),
+                    );
+                }
+                container_cargo_environment(&mut command, deployment, test);
+                command.output().unwrap()
+            };
+            assert!(git(&core, &["init", "-q"], false, false).status.success());
+            assert!(git(
+                &core,
+                &["commit", "--allow-empty", "-qm", "core baseline"],
+                false,
+                false
+            )
+            .status
+            .success());
+            let baseline =
+                String::from_utf8(git(&core, &["rev-parse", "HEAD"], false, false).stdout).unwrap();
+            for repo in [&a, &b] {
+                assert!(git(repo, &["init", "-q"], true, false).status.success());
+            }
+            assert!(git(
+                &a,
+                &["commit", "--allow-empty", "-qm", "first fixture"],
+                true,
+                false
+            )
+            .status
+            .success());
+            let leaked =
+                String::from_utf8(git(&a, &["rev-parse", "HEAD"], true, false).stdout).unwrap();
+            for commit in [baseline.trim(), leaked.trim()] {
+                assert!(
+                    git(&b, &["cat-file", "-e", commit], true, false)
+                        .status
+                        .success(),
+                    "build context leaks {commit}"
+                );
+                assert!(
+                    !git(&b, &["cat-file", "-e", commit], true, true)
+                        .status
+                        .success(),
+                    "test context must isolate {commit}"
                 );
             }
-            container_cargo_environment(
-                &mut command,
-                crate::config::DeploymentKind::Container,
-                test,
-            );
-            command.output().unwrap()
-        };
-        assert!(git(&core, &["init", "-q"], false, false).status.success());
-        assert!(git(
-            &core,
-            &["commit", "--allow-empty", "-qm", "core baseline"],
-            false,
-            false
-        )
-        .status
-        .success());
-        let baseline =
-            String::from_utf8(git(&core, &["rev-parse", "HEAD"], false, false).stdout).unwrap();
-        for repo in [&a, &b] {
-            assert!(git(repo, &["init", "-q"], true, false).status.success());
-        }
-        assert!(git(
-            &a,
-            &["commit", "--allow-empty", "-qm", "first fixture"],
-            true,
-            false
-        )
-        .status
-        .success());
-        let leaked =
-            String::from_utf8(git(&a, &["rev-parse", "HEAD"], true, false).stdout).unwrap();
-        for commit in [baseline.trim(), leaked.trim()] {
+            let clean_a = root.path().join("clean-a");
+            let clean_b = root.path().join("clean-b");
+            for repo in [&clean_a, &clean_b] {
+                fs::create_dir(repo).unwrap();
+                assert!(git(repo, &["init", "-q"], true, true).status.success());
+            }
+            assert!(git(
+                &clean_a,
+                &["commit", "--allow-empty", "-qm", "isolated fixture"],
+                true,
+                true
+            )
+            .status
+            .success());
+            let isolated =
+                String::from_utf8(git(&clean_a, &["rev-parse", "HEAD"], true, true).stdout)
+                    .unwrap();
             assert!(
-                git(&b, &["cat-file", "-e", commit], true, false)
+                !git(&clean_b, &["cat-file", "-e", isolated.trim()], true, true)
                     .status
-                    .success(),
-                "build context leaks {commit}"
-            );
-            assert!(
-                !git(&b, &["cat-file", "-e", commit], true, true)
-                    .status
-                    .success(),
-                "test context must isolate {commit}"
+                    .success()
             );
         }
-        let clean_a = root.path().join("clean-a");
-        let clean_b = root.path().join("clean-b");
-        for repo in [&clean_a, &clean_b] {
-            fs::create_dir(repo).unwrap();
-            assert!(git(repo, &["init", "-q"], true, true).status.success());
-        }
-        assert!(git(
-            &clean_a,
-            &["commit", "--allow-empty", "-qm", "isolated fixture"],
-            true,
-            true
-        )
-        .status
-        .success());
-        let isolated =
-            String::from_utf8(git(&clean_a, &["rev-parse", "HEAD"], true, true).stdout).unwrap();
-        assert!(
-            !git(&clean_b, &["cat-file", "-e", isolated.trim()], true, true)
-                .status
-                .success()
-        );
     }
 
     #[test]
@@ -386,6 +388,7 @@ mod tests {
             (DeploymentKind::Container, false),
             (DeploymentKind::Container, true),
             (DeploymentKind::Local, true),
+            (DeploymentKind::Local, false),
         ] {
             let mut command = Command::new("cargo");
             command
@@ -414,7 +417,7 @@ mod tests {
                 );
             }
             for key in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] {
-                assert_eq!(env[std::ffi::OsStr::new(key)].is_none(), container && test);
+                assert_eq!(env[std::ffi::OsStr::new(key)].is_none(), test);
             }
         }
     }

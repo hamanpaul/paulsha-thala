@@ -108,29 +108,11 @@ pub fn open_or_init(
 fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let Some((uid, gid)) = initialization_owner(config)? else {
-            return Ok(());
-        };
-        let state = Path::new(&config.paths.state_dir);
-        let state_metadata = fs::symlink_metadata(state)?;
-        if !state_metadata.file_type().is_dir()
-            || (state_metadata.uid(), state_metadata.gid()) != (uid, gid)
-            || state_metadata.permissions().mode() & 0o7777 != 0o700
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "Core UID {uid}:{gid} requires state directory {} owned by Core with mode 0700",
-                    state.display()
-                ),
-            ));
-        }
-        verify_database_files(
-            Path::new(&config.paths.state_db),
-            (uid, gid),
+        verify_core_database_ownership_with_owner(
+            config,
             allow_missing,
-            config.deployment,
+            initialization_owner(config)?,
+            managed_local_uid(config)?.is_some(),
         )
     }
     #[cfg(not(unix))]
@@ -146,12 +128,80 @@ fn verify_core_database_ownership(config: &DaemonConfig, allow_missing: bool) ->
     }
 }
 
+#[cfg(all(test, unix))]
+fn verify_core_database_ownership_with_root(
+    config: &DaemonConfig,
+    allow_missing: bool,
+    root: bool,
+) -> io::Result<()> {
+    verify_core_database_ownership_with_owner(
+        config,
+        allow_missing,
+        core_init_owner(config, root)?,
+        managed_local_uid_with_root(config, root)?.is_some(),
+    )
+}
+
+#[cfg(unix)]
+fn verify_core_database_ownership_with_owner(
+    config: &DaemonConfig,
+    allow_missing: bool,
+    owner: Option<(u32, u32)>,
+    managed: bool,
+) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some((uid, gid)) = owner else {
+        return Ok(());
+    };
+    let state = Path::new(&config.paths.state_dir);
+    let state_metadata = fs::symlink_metadata(state)?;
+    if !state_metadata.file_type().is_dir()
+        || (state_metadata.uid(), state_metadata.gid()) != (uid, gid)
+        || state_metadata.permissions().mode() & 0o7777 != 0o700
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Core UID {uid}:{gid} requires state directory {} owned by Core with mode 0700",
+                state.display()
+            ),
+        ));
+    }
+    if managed {
+        verify_database_files_with_policy(
+            Path::new(&config.paths.state_db),
+            (uid, gid),
+            allow_missing,
+            config.deployment,
+            true,
+        )
+    } else {
+        verify_database_files(
+            Path::new(&config.paths.state_db),
+            (uid, gid),
+            allow_missing,
+            config.deployment,
+        )
+    }
+}
+
 #[cfg(unix)]
 fn verify_database_files(
     database: &Path,
     (uid, gid): (u32, u32),
     allow_missing: bool,
     deployment: DeploymentKind,
+) -> io::Result<()> {
+    verify_database_files_with_policy(database, (uid, gid), allow_missing, deployment, false)
+}
+
+#[cfg(unix)]
+fn verify_database_files_with_policy(
+    database: &Path,
+    (uid, gid): (u32, u32),
+    allow_missing: bool,
+    deployment: DeploymentKind,
+    managed: bool,
 ) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -194,7 +244,7 @@ fn verify_database_files(
         if suffix.is_empty() {
             database_exists = true;
             let mode = metadata.permissions().mode() & 0o7777;
-            if mode != 0o600 && deployment == DeploymentKind::Container {
+            if mode != 0o600 && (managed || deployment == DeploymentKind::Container) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("state database mode is {mode:04o}, expected 0600"),
@@ -206,7 +256,7 @@ fn verify_database_files(
                 "state database sidecar exists without state database",
             ));
         }
-        if deployment == DeploymentKind::Local {
+        if deployment == DeploymentKind::Local && !managed {
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1069,6 +1119,140 @@ mod tests {
             crate::volume::check_identity(&config).unwrap(),
             thala_domain::release::VolumeSetVerdict::Ready
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_database_preserves_files_and_rejects_invalid_entries() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let owner = crate::platform::unix::current_uid_gid();
+        let paths: Vec<_> = ["", "-wal", "-shm"]
+            .iter()
+            .map(|s| dir.path().join(format!("state.db{s}")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"synthetic").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let before: Vec<_> = paths
+            .iter()
+            .map(|p| std::fs::metadata(p).unwrap().ino())
+            .collect();
+        let check = || {
+            super::verify_database_files_with_policy(
+                &db,
+                owner,
+                false,
+                crate::config::DeploymentKind::Local,
+                true,
+            )
+        };
+        let error = check().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("0644") && error.to_string().contains("0600"));
+        for (path, inode) in paths.iter().zip(before) {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(
+                (
+                    metadata.mode() & 0o7777,
+                    metadata.ino(),
+                    metadata.uid(),
+                    metadata.gid()
+                ),
+                (0o644, inode, owner.0, owner.1)
+            );
+            assert_eq!(std::fs::read(path).unwrap(), b"synthetic");
+        }
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        check().unwrap();
+        for path in &paths[1..] {
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o644);
+        }
+        let before_owner_check: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = std::fs::metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        let error = super::verify_database_files_with_policy(
+            &db,
+            (owner.0.wrapping_add(1), owner.1),
+            false,
+            crate::config::DeploymentKind::Local,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        for (path, before) in paths.iter().zip(before_owner_check) {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert_eq!(
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                    std::fs::read(path).unwrap()
+                ),
+                before
+            );
+        }
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"target").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_file(&paths[1]).unwrap();
+        symlink(&target, &paths[1]).unwrap();
+        assert!(check().is_err());
+        assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o7777, 0o644);
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        std::fs::remove_file(&paths[1]).unwrap();
+        std::fs::create_dir(&paths[1]).unwrap();
+        assert!(check().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_database_owner_wiring() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = managed_fixture(Some(true), b"binary");
+        let mut config = fixture.config;
+        config.core_uid = Some(crate::platform::unix::current_uid_gid());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+        std::fs::set_permissions(
+            &config.paths.state_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let db = Path::new(&config.paths.state_db);
+        std::fs::write(db, b"synthetic").unwrap();
+        std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let inode = std::fs::metadata(db).unwrap().ino();
+        assert!(super::verify_core_database_ownership_with_root(&config, false, true).is_err());
+        assert_eq!(std::fs::metadata(db).unwrap().mode() & 0o7777, 0o644);
+        super::verify_core_database_ownership_with_root(&config, false, false).unwrap();
+        assert_eq!(std::fs::metadata(db).unwrap().mode() & 0o7777, 0o644);
+        config.managed_release = false;
+        super::verify_core_database_ownership_with_root(&config, false, true).unwrap();
+        assert_eq!(
+            (
+                std::fs::metadata(db).unwrap().mode() & 0o7777,
+                std::fs::metadata(db).unwrap().ino()
+            ),
+            (0o600, inode)
+        );
+        std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        config.deployment = crate::config::DeploymentKind::Container;
+        assert!(super::verify_core_database_ownership_with_root(&config, false, true).is_err());
     }
 
     #[cfg(unix)]

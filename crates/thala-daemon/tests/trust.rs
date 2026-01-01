@@ -2501,3 +2501,69 @@ fn managed_local_uid_git_layout_preserves_objects_and_rejects_replacements() {
         .file_type()
         .is_symlink());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root 與 CI 的 Core／persona 帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_local_uid_database_mode_rejects_without_modification() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    fs::set_permissions(runtime.root.path(), fs::Permissions::from_mode(0o711)).unwrap();
+    let state = Path::new(&runtime.paths.state_dir);
+    thala_daemon::platform::unix::set_owner(state, common::TEST_CORE_UID, common::TEST_CORE_GID)
+        .unwrap();
+    let metadata = fs::metadata(state).unwrap();
+    assert_eq!(
+        (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777),
+        (common::TEST_CORE_UID, common::TEST_CORE_GID, 0o700)
+    );
+    let database = PathBuf::from(&config.paths.state_db);
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+        move || {
+            thala_store::connection::open_path(&database)
+                .map(drop)
+                .map_err(std::io::Error::other)
+        },
+    )
+    .unwrap();
+    let db = Path::new(&config.paths.state_db);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let path = PathBuf::from(format!("{}{suffix}", db.display()));
+        if path.exists() {
+            let metadata = fs::metadata(path).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid()),
+                (common::TEST_CORE_UID, common::TEST_CORE_GID)
+            );
+        } else {
+            assert!(!suffix.is_empty());
+        }
+    }
+    fs::set_permissions(db, fs::Permissions::from_mode(0o644)).unwrap();
+    let before = fs::metadata(db).unwrap();
+    let run = |config: &thala_daemon::config::DaemonConfig| {
+        thala_daemon::db::open_or_init(
+            config,
+            Path::new("unused"),
+            &thala_domain::release::VolumeSetVerdict::Ready,
+            None,
+            &Default::default(),
+        )
+    };
+    let error = run(&config).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("0600"));
+    let after = fs::metadata(db).unwrap();
+    assert_eq!(
+        (before.mode(), before.uid(), before.gid(), before.ino()),
+        (after.mode(), after.uid(), after.gid(), after.ino())
+    );
+    config.managed_release = false;
+    run(&config).unwrap();
+    let after = fs::metadata(db).unwrap();
+    assert_eq!((after.mode() & 0o7777, after.ino()), (0o600, before.ino()));
+}

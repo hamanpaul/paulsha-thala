@@ -256,5 +256,75 @@ else: sys.exit(9)
                         for value in (name, 'wrong', labels[name]): self.assertIn(value, result.stderr)
 
 
+class UpgradeContractTests(unittest.TestCase):
+    def test_upgrade_contract_before_side_effects(self):
+        labels = {'org.opencontainers.image.revision': 'ab' * 20, 'thala.flavor': 'prod',
+                  'thala.daemon-protocol': '1', 'thala.monitor-wire': '3', 'thala.schema-range': '5..=6'}
+        cases = [('ok', 0), ('thala.daemon-protocol', 3), ('thala.monitor-wire', 3),
+                 ('thala.schema-range', 3), ('old', 3), ('missing', 3), ('run-fail', 4), ('force', 3)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            docker = root / 'docker'
+            docker.write_text(r"""#!/usr/bin/python3
+import json, os, pathlib, sys
+a = sys.argv[1:]; root = pathlib.Path(os.environ['THALA_HOST_ROOT'])
+with (root / 'calls').open('a') as f: f.write(json.dumps(['docker'] + a) + '\n')
+if a[0] == 'image':
+    print('m5-control-2' if 'thala.control-evidence' in ' '.join(a) else os.environ['LABELS'])
+elif a[0] == 'inspect': print('fixture-run' if 'installer-run' in ' '.join(a) else 'old:image')
+elif a[0] == 'run':
+    if '--build-info' in a:
+        if os.environ['MODE'] == 'run-fail': sys.exit(1)
+        print(os.environ['INFO'])
+    else: print('{}')
+elif a[0] == 'stop': (root / 'container').write_text('stopped')
+elif a[0] == 'rm': (root / 'container').write_text('removed')
+""")
+            docker.chmod(0o755)
+            ctl = root / 'ctl'
+            ctl.write_text(r"""#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ['THALA_HOST_ROOT']); a = sys.argv[1:]
+with (root / 'calls').open('a') as f: f.write(json.dumps(['ctl'] + a) + '\n')
+if a[0] == 'up': (root / 'container').write_text('replacement')
+print('OK')
+""")
+            ctl.chmod(0o755)
+            for mode, expected in cases:
+                with self.subTest(mode=mode):
+                    host = root / mode; host.mkdir()
+                    (host / 'container').write_text('original')
+                    current = labels.copy(); info = build_info()
+                    if mode in labels: current[mode] = {'thala.daemon-protocol': '2', 'thala.monitor-wire': '2', 'thala.schema-range': '5..=5'}[mode]
+                    if mode == 'force': current['thala.monitor-wire'] = '2'
+                    if mode == 'missing': del current['thala.monitor-wire']
+                    if mode == 'old':
+                        current.update({'thala.daemon-protocol': '2', 'thala.monitor-wire': '2', 'thala.schema-range': '5..=5'})
+                        info = {'build_flavor': 'prod', 'schema_contract': build_info()['schema_contract'], 'source_tree': 'ab' * 20}
+                        (host / 'image-upgrade.json').write_text(json.dumps({'previous_image': 'old:image'}))
+                    prior = (host / 'image-upgrade.json').read_bytes() if mode == 'old' else None
+                    env = dict(os.environ, HOME=str(root), THALA_HOST_ROOT=str(host), THALA_CTL=str(ctl),
+                               PATH=str(root) + ':/usr/bin:/bin', LABELS=json.dumps(current), INFO=json.dumps(info), MODE=mode)
+                    env.pop('THALA_HOST_ENV', None)
+                    args = ['bash', str(TOOL.with_name('upgrade-image.sh')), 'old:image']
+                    if mode == 'force': args.append('--force')
+                    result = subprocess.run(args, env=env, capture_output=True, text=True)
+                    self.assertTrue((host / 'calls').exists(), (result.stdout, result.stderr))
+                    calls = [json.loads(line) for line in (host / 'calls').read_text().splitlines()]
+                    self.assertEqual(result.returncode, expected, (result.stdout, result.stderr, calls))
+                    if expected == 0:
+                        self.assertTrue(any(c[:3] == ['ctl', 'exec', 'drain'] for c in calls))
+                        self.assertTrue(any(c[:2] == ['docker', 'stop'] for c in calls))
+                    else:
+                        for call in calls:
+                            self.assertFalse(call[1:2] in (['stop'], ['rm'], ['rename'], ['up']) or 'drain' in call or '--backup-to' in call or '/bin/cat' in call, call)
+                        self.assertEqual((host / 'container').read_text(), 'original')
+                        self.assertFalse((host / 'audit/image-op-pending.json').exists())
+                        if prior is None: self.assertFalse((host / 'image-upgrade.json').exists())
+                        else: self.assertEqual((host / 'image-upgrade.json').read_bytes(), prior)
+                        if mode in labels:
+                            for value in (mode, current[mode], labels[mode]): self.assertIn(value, result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -43,6 +43,7 @@ assert schema and int(schema[1]) <= int(schema[2]), 'schema range label 缺少�
 print('image labels=' + json.dumps(labels, sort_keys=True))
 PY_LABELS
 ) || { echo 'REFUSED 新 image 契約 label 不完整或無效'; return 3; }
+  thala_ctl_verify_image_contract "$image" || { rc=$?; return "$rc"; }
   old_versions=$(docker run --rm --network none --read-only --entrypoint /bin/cat "$previous" /opt/thala/harness-versions.json) || { echo 'FAILED 無法讀取前一 image harness 版本'; return 4; }
   new_versions=$(docker run --rm --network none --read-only --entrypoint /bin/cat "$image" /opt/thala/harness-versions.json) || { echo 'FAILED 無法讀取新 image harness 版本'; return 4; }
   versions=$(python3 - "$old_versions" "$new_versions" <<'PY_VERSIONS'

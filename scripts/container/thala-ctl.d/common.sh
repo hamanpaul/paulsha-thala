@@ -290,7 +290,8 @@ if ! declare -F thala_disk_free_bytes >/dev/null 2>&1; then
       fi
     fi
 
-    thala_ctl_failed "無法取得路徑可用空間：$target"
+    printf 'FAILED 無法取得路徑可用空間：%s\n' "$target"
+    return 4
   }
 fi
 

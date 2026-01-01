@@ -246,6 +246,67 @@ exec "$THALA_TEST_CTL" "$@"
     }
 }
 
+fn run_real_df(extra: &[(&str, &str)], args: &[&str]) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("docker");
+    fs::write(&stub, DOCKER_STUB).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = dir.path().join("host");
+    fs::create_dir_all(&host).unwrap();
+    let log = dir.path().join("docker.log");
+    let state = dir.path().join("docker-state");
+    fs::create_dir_all(&state).unwrap();
+    let existing = dir.path().join("disk-ok");
+    fs::create_dir_all(&existing).unwrap();
+    let missing = existing.join("missing-path");
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(r#"exec "$THALA_TEST_CTL" "$@""#)
+        .arg("thala-ctl")
+        .args(args)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
+        .env("THALA_TEST_CTL", ctl_path())
+        .env("THALA_HOST_ROOT", &host)
+        .env("THALA_IMAGE", "thala-test:local")
+        .env("THALA_CONTAINER", "thala-runtime")
+        .env("THALA_HOST_ROOT_FSTYPE", "ext4")
+        .env(
+            "THALA_HOST_DISK_PATHS",
+            format!("{} {}", existing.display(), missing.display()),
+        )
+        .env("THALA_HOST_DISK_CRITICAL_GIB", "1000000")
+        .env("THALA_HOST_DISK_HYSTERESIS_GIB", "20")
+        .env("DOCKER_LOG", &log)
+        .env("DOCKER_STATE_DIR", &state)
+        .env("DOCKER_CONTAINER_EXISTS", "1")
+        .env("DOCKER_RUNNING", "true")
+        .env(
+            "DOCKER_VOLUME_JSON",
+            r#"{"key":"vol-key","state":"complete"}"#,
+        )
+        .env(
+            "DOCKER_DRAIN_STATUS",
+            r#"{"active_jobs":0,"pending_git_operations":0,"gates":[]}"#,
+        )
+        .env("DOCKER_IMAGE_ID", "sha256:image")
+        .env("DOCKER_CONTAINER_IMAGE", "sha256:image");
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    Run {
+        code: output.status.code().unwrap_or(99),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        log: fs::read_to_string(&log).unwrap_or_default(),
+    }
+}
+
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or("")
 }
@@ -846,6 +907,103 @@ fn s17f_5_host_disk_guard_opens_and_closes_host_disk_gate() {
         recovered.log
     );
     // launch 半邊由 WP8_READY=1 的容器案例驗證，不以字串斷言計通過。
+}
+
+#[test]
+fn s17f_5_host_disk_guard_unknown_path_fails_before_low_watermark() {
+    let run = run_real_df(&[], &["disk-guard"]);
+    assert_verdict(&run, 4, "FAILED");
+    let missing = run
+        .stdout
+        .lines()
+        .next()
+        .unwrap_or("")
+        .strip_prefix("FAILED 無法取得路徑可用空間：")
+        .unwrap();
+    assert!(missing.starts_with("/"), "{}", run.stdout);
+    assert!(run.log.contains("drain --reason host-disk"), "{}", run.log);
+    assert!(!run.log.contains("drain --reopen"), "{}", run.log);
+    assert_eq!(
+        first_line(&run.stdout),
+        format!("FAILED 無法取得路徑可用空間：{missing}"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn s17f_5_host_disk_guard_unknown_path_keeps_gate_closed() {
+    let existing = tempfile::tempdir().unwrap();
+    let ok = existing.path().join("disk-ok");
+    fs::create_dir_all(&ok).unwrap();
+    let missing = ok.join("missing-path");
+    let run = run_real_df(
+        &[
+            (
+                "THALA_HOST_DISK_PATHS",
+                &format!("{} {}", missing.display(), ok.display()),
+            ),
+            ("THALA_HOST_DISK_CRITICAL_GIB", "0"),
+            ("THALA_HOST_DISK_HYSTERESIS_GIB", "0"),
+            (
+                "DOCKER_DRAIN_STATUS",
+                r#"{"active_jobs":0,"pending_git_operations":0,"gates":[{"reason":"host_disk_low","closed_seq":null}] }"#,
+            ),
+        ],
+        &["disk-guard"],
+    );
+    assert_verdict(&run, 4, "FAILED");
+    assert_eq!(
+        first_line(&run.stdout),
+        format!("FAILED 無法取得路徑可用空間：{}", missing.display()),
+        "{}",
+        run.stdout
+    );
+    assert!(run.log.contains("drain --reason host-disk"), "{}", run.log);
+    assert!(!run.log.contains("drain --reopen"), "{}", run.log);
+}
+
+#[test]
+fn s17f_5_ctl_doctor_unknown_path_lists_all_paths() {
+    let existing = tempfile::tempdir().unwrap();
+    let ok = existing.path().join("disk-ok");
+    fs::create_dir_all(&ok).unwrap();
+    let missing = ok.join("missing-path");
+    let run = run_real_df(
+        &[
+            (
+                "THALA_HOST_DISK_PATHS",
+                &format!("{} {}", missing.display(), ok.display()),
+            ),
+            ("THALA_HOST_DISK_CRITICAL_GIB", "0"),
+            ("THALA_HOST_DISK_HYSTERESIS_GIB", "0"),
+            (
+                "DOCKER_DRAIN_STATUS",
+                r#"{"active_jobs":0,"pending_git_operations":0,"gates":[{"reason":"host_disk_low","closed_seq":null}] }"#,
+            ),
+        ],
+        &["doctor"],
+    );
+    assert_verdict(&run, 4, "FAILED");
+    let lines: Vec<_> = run.stdout.lines().collect();
+    assert_eq!(
+        first_line(&run.stdout),
+        format!("FAILED 無法取得路徑可用空間：{}", missing.display()),
+        "{}",
+        run.stdout
+    );
+    assert!(lines.len() >= 3, "{}", run.stdout);
+    assert!(
+        lines[1].contains(&format!("path={} avail=unknown", missing.display())),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        lines[2].contains(&format!("path={} avail=", ok.display())),
+        "{}",
+        run.stdout
+    );
+    assert!(!lines[2].contains("avail=unknown"), "{}", run.stdout);
 }
 
 #[test]

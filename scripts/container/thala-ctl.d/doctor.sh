@@ -6,14 +6,39 @@ thala_ctl_doctor() {
   if (($# > 0)); then
     thala_ctl_usage "doctor 不接受參數"
   fi
-  thala_ctl_disk_guard_check
+  local guard_status=0
+  if thala_ctl_disk_guard_check; then
+    :
+  else
+    guard_status=$?
+    if (( guard_status != 4 )); then
+      return "$guard_status"
+    fi
+    local path free line lines="" first=1
+    while IFS= read -r path; do
+      [[ -n "$path" ]] || continue
+      if free="$(thala_disk_free_bytes "$path" 2>&1)"; then
+        printf -v line '  path=%s avail=%s' "$path" "$free"
+      else
+        printf -v line '  path=%s avail=unknown' "$path"
+      fi
+      if (( first )); then
+        lines="$line"
+        first=0
+      else
+        lines+=$'\n'"$line"
+      fi
+    done < <(thala_ctl_disk_paths)
+    printf '%s\n' "$lines"
+    return 4
+  fi
   local doctor_out="" status=0 df_out="" path free lines=""
   doctor_out="$(thala_ctl_exec_mapped doctor)" || status=$?
   if (( status != 0 )); then
     printf '%s\n' "$doctor_out"
-    exit "$status"
+    return "$status"
   fi
-  df_out="$(docker system df 2>&1)" || thala_ctl_failed "docker system df 失敗"
+  df_out="$(docker system df 2>&1)" || { printf 'FAILED docker system df 失敗\n'; return 4; }
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
     free="$(thala_disk_free_bytes "$path")"

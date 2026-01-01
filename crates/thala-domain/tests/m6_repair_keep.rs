@@ -1141,3 +1141,28 @@ fn conflict_without_resolution_and_child_output_use_ordinary_selection() {
         assert_eq!(only_ready(&child, &ctx).agent_model, other(), "{ctx}");
     }
 }
+
+// ---- (f) 改派後已預留的 job，自己的額度掉到預留下限以下 ----
+
+#[test]
+fn reserved_replacement_is_kept_when_its_own_quota_drops_below_the_floor() {
+    for scn in ALL {
+        let ctx = format!("{} 預留下限以下", ctx(scn, true));
+        let mut c = fixture(scn, true);
+        let pristine = c.facts.scheduling.clone();
+        m1_subscription(&mut c.facts).weekly_remaining_pct = Some(0);
+        assert_eq!(
+            trace_reason(&c.facts),
+            Some(ProduceReason::Reassign),
+            "{ctx}"
+        );
+        let (_, job) = ready_kept(&mut c, &other(), "moved", &ctx);
+        recover(&mut c.facts, &pristine);
+        for s in &mut c.facts.resources.subscriptions {
+            if s.agent_model == other() {
+                s.weekly_remaining_pct = Some(12);
+            }
+        }
+        assert_kept_both(&mut c.facts, &job, &format!("{ctx} 原模型恢復後"));
+    }
+}

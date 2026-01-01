@@ -249,7 +249,7 @@ unknown 明確沿用 `AvailableQuotaUnknown`：
 1. 依訂閱身分彙總，不依模型重複彙總。
 2. 每個開放預留只計一次。
 3. 新選模加入一次 `Q`。
-4. 檢查既有預留時，不再加入自己的 `Q`。
+4. 檢查既有預留時，不再加入自己的 `Q`。builder 的 reviewer 保留檢查（§4 第 2 步）也不計入該 builder job 自己的預留。
 5. 重選預覽先投影釋放指定舊 JobRef，再加入新需求。
 6. API 與 claim budget 沿用既有預留及釋放鏈。
 

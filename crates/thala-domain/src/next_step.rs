@@ -7497,7 +7497,7 @@ fn m5_tier_exclusion(
                             .contains(&reviewer.harness)
                 })
             })
-            .filter(|reviewer| m5_reviewer_model_available(facts, reviewer))
+            .filter(|reviewer| m5_reviewer_model_available(facts, &stage.id, reviewer))
             .cloned()
             .collect::<Vec<_>>();
         return if crate::capability::builder_keeps_reviewer_headroom(
@@ -7644,7 +7644,7 @@ fn m5_tier_selection_trace(
 /// 無訂閱紀錄者不會被記入 skipped，視為可用；pi 不走訂閱，依 API fallback 條件判定。
 fn m5_builder_currently_available(facts: &ClaimFacts, stage: &StageId, model: &AgentModel) -> bool {
     if model.harness == "pi" {
-        return m5_reviewer_model_available(facts, model);
+        return m5_reviewer_model_available(facts, stage, model);
     }
     match facts
         .resources
@@ -7696,13 +7696,14 @@ pub(crate) fn stage_quota_demand<'a>(
 }
 
 /// 與 fallback／交易預留共用的可用性：含既有預留與該 persona 的預留比例 Q 之週額度門檻。
+/// 既有預留不計入本 claim 在 `stage` 已預留、尚未啟動的 job 自己的預留，與該 stage 自己的額度判斷一致。
 fn subscription_gated_available(
     facts: &ClaimFacts,
+    stage: &StageId,
     subscription: &crate::resource::SubscriptionAvailability,
     persona: crate::persona::Persona,
 ) -> bool {
-    let mut demand =
-        crate::resource::QuotaDemandFacts::new(facts.resources.reservation_quota_pct_for(persona));
+    let mut demand = stage_quota_demand(facts, stage, persona);
     if let Some(policy) = &facts.scheduling {
         demand.max_used_pct = policy.guard_line(&subscription.subscription);
     }
@@ -7725,7 +7726,8 @@ fn subscription_gated_available(
 /// unavailable; treating agent as available」）及 `m5_builder_currently_available`（無快照
 /// 回 `true`）同語意。這樣 builder 在選模時才不會因 discovery 未落盤而誤判較高 tier reviewer
 /// 不可用、把合格 builder 跳過。
-fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
+/// 檢查既有預留時不計入 `stage` 內 builder job 自己的預留，否則預留會讓自己因缺少 reviewer 被取代。
+fn m5_reviewer_model_available(facts: &ClaimFacts, stage: &StageId, model: &AgentModel) -> bool {
     if crate::agent::harness_owner_disabled(facts, &model.harness) {
         return false;
     }
@@ -7740,9 +7742,12 @@ fn m5_reviewer_model_available(facts: &ClaimFacts, model: &AgentModel) -> bool {
         .find(|subscription| &subscription.agent_model == model)
     {
         None => true,
-        Some(subscription) => {
-            subscription_gated_available(facts, subscription, crate::persona::Persona::Reviewer)
-        }
+        Some(subscription) => subscription_gated_available(
+            facts,
+            stage,
+            subscription,
+            crate::persona::Persona::Reviewer,
+        ),
     }
 }
 
@@ -7893,6 +7898,7 @@ mod b4_fallback_quota_gate_tests {
         );
         assert!(!subscription_gated_available(
             &facts,
+            &"build".into(),
             &facts.resources.subscriptions[1],
             Persona::Builder
         ));
@@ -8513,7 +8519,14 @@ fn model_selection_reason(
                 && job.agent_model != AgentModel::local_gate()
                 && job.agent_model != origin_model
                 && crate::job::ready_reselect_reason(facts, job).is_none()
-                && repair_model_unusable(facts, stage, &job.agent_model).is_none()
+                && (repair_model_unusable(facts, stage, &job.agent_model).is_none()
+                    || frozen_ready_model(
+                        facts,
+                        stage,
+                        stage.persona,
+                        &ProduceReason::Reassign,
+                        Some(&origin_model),
+                    ) == Some(job.agent_model.clone()))
         })
         .min_by(|a, b| {
             a.r#ref

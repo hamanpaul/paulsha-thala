@@ -59,6 +59,12 @@ impl InstallTargetPort for Target {
     fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
         unreachable!()
     }
+    fn handoff_artifact(&self) -> Result<super::HandoffArtifactRecord, InstallerError> {
+        Ok(super::HandoffArtifactRecord {
+            image_digest: super::host_marker_tests::IMAGE.into(),
+            binary_digest: Some(super::host_marker_tests::BINARY.into()),
+        })
+    }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         unreachable!()
     }
@@ -414,6 +420,12 @@ impl InstallTargetPort for IdentityTarget {
     fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
         panic!("unexpected target call")
     }
+    fn handoff_artifact(&self) -> Result<super::HandoffArtifactRecord, InstallerError> {
+        Ok(super::HandoffArtifactRecord {
+            image_digest: super::host_marker_tests::IMAGE.into(),
+            binary_digest: Some(super::host_marker_tests::BINARY.into()),
+        })
+    }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         panic!("unexpected target call")
     }
@@ -676,6 +688,7 @@ fn cortex_recover_retains_disable_journal_from_injected_ports() {
                 removal_journal: RefCell::new(FileReplacementJournal::new(journal.into())),
             })
         };
+    super::host_marker_tests::write_evidence(&state);
     let dispatch = |recover| {
         host::dispatch_cortex(
             &state,
@@ -980,6 +993,7 @@ fn cortex_injected_ports_complete_formal_replacement() {
                 removal_journal: RefCell::new(FileReplacementJournal::new(journal.into())),
             })
         };
+    super::host_marker_tests::write_evidence(&state);
     let dispatch = |recover| {
         host::dispatch_cortex(
             &state,
@@ -1027,6 +1041,9 @@ fn cortex_injected_ports_complete_formal_replacement() {
 struct SuccessfulTarget;
 #[cfg(unix)]
 impl InstallTargetPort for SuccessfulTarget {
+    fn db_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("test-db".into()))
+    }
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
         Ok(Some("b".repeat(64)))
     }
@@ -1050,6 +1067,12 @@ impl InstallTargetPort for SuccessfulTarget {
     }
     fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
         Ok(true)
+    }
+    fn handoff_artifact(&self) -> Result<super::HandoffArtifactRecord, InstallerError> {
+        Ok(super::HandoffArtifactRecord {
+            image_digest: super::host_marker_tests::IMAGE.into(),
+            binary_digest: Some(super::host_marker_tests::BINARY.into()),
+        })
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         Ok(())

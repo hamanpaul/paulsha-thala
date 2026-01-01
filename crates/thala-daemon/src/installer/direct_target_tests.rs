@@ -44,6 +44,7 @@ fn progress() -> InstallProgressRecord {
         db_identity: None,
         smoke_submit_sha256: None,
         post_install: None,
+        handoff_marker_sha256: None,
     }
 }
 #[test]
@@ -420,4 +421,96 @@ fn direct_smoke_rejects_other_claims() {
     assert!(target
         .smoke_done_timeout(&progress(), std::time::Duration::from_secs(2))
         .is_err());
+}
+
+// ---- handoff_artifact（只讀取得交接產物身分）----
+
+mod handoff_artifact {
+    use super::super::host_marker_tests::{write_runtime_current, BINARY, IMAGE};
+    use super::*;
+
+    fn target(root: &Path, env: &BTreeMap<String, String>) -> DirectTarget {
+        DirectTarget::from_environment(root, env).unwrap()
+    }
+    fn fake_docker(root: &Path, env: &mut BTreeMap<String, String>, body: &str) {
+        let path = root.join("fake-docker");
+        super::super::test_exec::write_executable_without_write_fd(
+            &path,
+            &format!("#!/bin/sh\necho \"$*\" > \"${{0%/*}}/docker-args\"\n{body}\n"),
+        );
+        env.insert("THALA_DOCKER".into(), path.display().to_string());
+    }
+
+    #[test]
+    fn current_runtime_gives_image_and_binary_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let env = fixture(root);
+        write_runtime_current(&root.join("runtimes"), IMAGE, BINARY);
+        let artifact = target(root, &env).handoff_artifact().unwrap();
+        assert_eq!(artifact.image_digest, IMAGE);
+        assert_eq!(artifact.binary_digest.as_deref(), Some(BINARY));
+    }
+
+    #[test]
+    fn missing_current_uses_docker_image_inspect_of_thala_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut env = fixture(root);
+        env.insert("THALA_IMAGE".into(), "synthetic:image".into());
+        fake_docker(root, &mut env, &format!("echo sha256:{IMAGE}"));
+        let artifact = target(root, &env).handoff_artifact().unwrap();
+        assert_eq!(artifact.image_digest, IMAGE);
+        assert_eq!(artifact.binary_digest, None);
+        assert_eq!(
+            fs::read_to_string(root.join("docker-args")).unwrap().trim(),
+            "image inspect --format {{.Id}} synthetic:image"
+        );
+    }
+
+    #[test]
+    fn neither_current_nor_image_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let env = fixture(root);
+        assert!(target(root, &env).handoff_artifact().is_err());
+    }
+
+    #[test]
+    fn malformed_ids_and_non_regular_files_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let env = fixture(root);
+        let runtimes = root.join("runtimes");
+        for bad in [
+            "sha256:ABCDEF".to_owned(),
+            IMAGE.to_owned(),
+            format!("sha256:{}", IMAGE.to_uppercase().replace('1', "A")),
+            format!("sha256:{IMAGE}0"),
+        ] {
+            write_runtime_current(&runtimes, IMAGE, BINARY);
+            fs::write(
+                runtimes.join("build-1/export.json"),
+                serde_json::to_vec(&serde_json::json!({ "Id": bad })).unwrap(),
+            )
+            .unwrap();
+            assert!(target(root, &env).handoff_artifact().is_err(), "{bad}");
+        }
+        // export.json 必須是一般檔：symlink 被拒。
+        write_runtime_current(&runtimes, IMAGE, BINARY);
+        let export = runtimes.join("build-1/export.json");
+        let real = runtimes.join("real.json");
+        fs::rename(&export, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &export).unwrap();
+        assert!(target(root, &env).handoff_artifact().is_err());
+        // binary_sha256 格式錯誤。
+        write_runtime_current(&runtimes, IMAGE, "short");
+        assert!(target(root, &env).handoff_artifact().is_err());
+        // docker 回傳格式錯誤。
+        fs::remove_file(runtimes.join("current")).unwrap();
+        let mut env = env;
+        env.insert("THALA_IMAGE".into(), "synthetic:image".into());
+        fake_docker(root, &mut env, "echo not-an-id");
+        assert!(target(root, &env).handoff_artifact().is_err());
+    }
 }

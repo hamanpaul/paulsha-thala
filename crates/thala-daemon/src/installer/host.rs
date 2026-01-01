@@ -1,4 +1,3 @@
-#[allow(dead_code)]
 #[path = "handoff.rs"]
 pub(super) mod handoff;
 
@@ -367,6 +366,93 @@ impl Engine<'_> {
             std::process::abort();
         }
     }
+    /// 第 15 步在 smoke_done 落盤後的交接 marker（M6 §7.2）：核對條件、寫入一次、續跑不重寫。
+    fn handoff_marker_step(
+        &self,
+        run: &mut InstallerRunRecord,
+        binding: &InstallerBindingRecord,
+    ) -> Result<(), InstallerError> {
+        let fail = |detail: String| InstallerError::Adapter(format!("交接條件：{detail}"));
+        let mut progress = run
+            .install_progress
+            .clone()
+            .ok_or_else(|| InstallerError::Adapter("缺少 install progress".into()))?;
+        let mut unmet = Vec::new();
+        if progress
+            .post_install
+            .as_ref()
+            .and_then(|p| p.verified_unix)
+            .is_none()
+        {
+            unmet.push("X12 安裝後驗證尚未通過".to_owned());
+        }
+        if progress.db_identity.is_none() {
+            unmet.push("缺少 db_identity".to_owned());
+        }
+        let mut verified = None;
+        match self.target.handoff_artifact() {
+            Err(error) => unmet.push(format!("無法取得交接產物身分：{error}")),
+            Ok(artifact) => match handoff::verify_evidence(&self.state, &artifact.image_digest) {
+                Ok(evidence) => verified = Some((artifact, evidence)),
+                Err(errors) => unmet.extend(
+                    errors
+                        .iter()
+                        .map(|e| format!("{}：{}", e.condition, e.reason)),
+                ),
+            },
+        }
+        let (Some((artifact, evidence)), Some(db_identity)) =
+            (verified, progress.db_identity.clone())
+        else {
+            return Err(fail(format!("未滿足 {}", unmet.join("；"))));
+        };
+        if !unmet.is_empty() {
+            return Err(fail(format!("未滿足 {}", unmet.join("；"))));
+        }
+        let actual = handoff::marker_file_sha256(&self.state)
+            .map_err(|e| fail(format!("marker 無效：{e}")))?;
+        // journal 已有紀錄：檔案必須存在且 sha256 相符，不重寫。
+        if let Some(recorded) = &progress.handoff_marker_sha256 {
+            return match actual {
+                None => Err(fail("journal 已記錄 marker 但檔案不存在".into())),
+                Some(actual) if actual != *recorded => {
+                    Err(fail("marker 檔內容與 journal 記錄的 sha256 不符".into()))
+                }
+                Some(_) => Ok(()),
+            };
+        }
+        let expected = handoff::HandoffMarkerRecord::new(
+            progress.installer_run_label.clone(),
+            db_identity,
+            format!("{}+{}", env!("CARGO_PKG_VERSION"), binding.source_tree),
+            artifact.image_digest,
+            artifact.binary_digest,
+            evidence.evidence_manifest_sha256,
+        );
+        let recorded = match actual {
+            // 落盤後、記 journal 前中斷：逐欄核對後補記，不重寫。
+            Some(actual) => {
+                let marker = handoff::read_marker(&self.state)
+                    .map_err(|e| fail(format!("marker 無效：{e}")))?
+                    .ok_or_else(|| fail("marker 檔案消失".into()))?;
+                let fields = marker.mismatched_fields(&expected);
+                if !fields.is_empty() {
+                    return Err(fail(format!("既有 marker 欄位不符：{}", fields.join("、"))));
+                }
+                actual
+            }
+            None => {
+                self.crash("15_before_marker");
+                let sha = handoff::write_marker(&self.state, &expected)
+                    .map_err(|e| fail(format!("寫入 marker 失敗：{e}")))?;
+                self.crash("15_after_marker_before_journal");
+                sha
+            }
+        };
+        progress.handoff_marker_sha256 = Some(recorded);
+        run.install_progress = Some(progress);
+        self.save(run)
+    }
     pub(super) fn save(&self, run: &mut InstallerRunRecord) -> Result<(), InstallerError> {
         let path = self.state.join("journal.json");
         if run.replacement.is_some() && path.try_exists().map_err(io_error)? {
@@ -693,6 +779,7 @@ impl Engine<'_> {
                             db_identity: None,
                             smoke_submit_sha256: None,
                             post_install: None,
+                            handoff_marker_sha256: None,
                         });
                         self.save(&mut run)?;
                     }
@@ -846,6 +933,9 @@ impl Engine<'_> {
                         run.install_progress = Some(progress);
                         self.save(&mut run)?;
                     }
+                    if let Some(binding) = self.formal.clone() {
+                        self.handoff_marker_step(&mut run, &binding)?;
+                    }
                     E::StepSucceeded
                 }
                 S::EnableThala => {
@@ -870,6 +960,11 @@ impl Engine<'_> {
                     return Err(error);
                 }
                 let detail = match (&error, run.step) {
+                    (InstallerError::Adapter(detail), InstallerStepKind::ProductionSmoke)
+                        if detail.starts_with("交接條件：") =>
+                    {
+                        detail.clone()
+                    }
                     (InstallerError::Adapter(detail), InstallerStepKind::ProductionSmoke) => {
                         format!("Thala smoke：{detail}")
                     }
@@ -1700,6 +1795,38 @@ fn dispatch_cortex_inner(
         Some(target) => target,
         None => direct.as_ref().unwrap(),
     };
+    // 刪除前先核對交接證據（第 15 步已在刪除之後，屆時才發現缺漏只能停在半途）。
+    // 已開始刪除的 resume 與 abort 不受限，仍由第 15 步把關。
+    if !abort {
+        let journal = state.join("journal.json");
+        let deletion_started = recover
+            && !dry
+            && journal.try_exists().map_err(io_error)?
+            && read_json::<InstallerRunRecord>(&journal)
+                .map(|prior| prior.deletion_started && !prior.aborted)
+                .unwrap_or(false);
+        if !deletion_started {
+            let mut unmet = Vec::new();
+            match target.handoff_artifact() {
+                Err(error) => unmet.push(format!("無法取得交接產物身分：{error}")),
+                Ok(artifact) => {
+                    if let Err(errors) = handoff::verify_evidence(&state, &artifact.image_digest) {
+                        unmet.extend(
+                            errors
+                                .iter()
+                                .map(|e| format!("{}：{}", e.condition, e.reason)),
+                        );
+                    }
+                }
+            }
+            if !unmet.is_empty() {
+                return Err(InstallerError::Adapter(format!(
+                    "交接條件：刪除前核對未滿足 {}",
+                    unmet.join("；")
+                )));
+            }
+        }
+    }
     binding.deployment_sha256 = target
         .deployment_identity()?
         .ok_or_else(|| io_error("缺少部署身分"))?;

@@ -99,6 +99,9 @@ impl LegacyAdapterPort for Fake {
 
 struct OkTarget;
 impl InstallTargetPort for OkTarget {
+    fn db_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("test-db".into()))
+    }
     fn install(&self, _: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
         Ok(VolumeSetKey("test".into()))
     }
@@ -119,6 +122,12 @@ impl InstallTargetPort for OkTarget {
     }
     fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
         Ok(true)
+    }
+    fn handoff_artifact(&self) -> Result<super::HandoffArtifactRecord, InstallerError> {
+        Ok(super::HandoffArtifactRecord {
+            image_digest: super::host_marker_tests::IMAGE.into(),
+            binary_digest: Some(super::host_marker_tests::BINARY.into()),
+        })
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         Ok(())
@@ -198,6 +207,7 @@ fn formal_stopped_in_removal(temp: &Path, calls: &Calls) -> (PathBuf, Fake) {
         },
     ];
     atomic_json(&state.join("signoffs.json"), &signoffs).unwrap();
+    super::host_marker_tests::write_evidence(&state);
     let fake = Fake::new(calls);
     fake.fail_remove.set(true);
     let mut first = engine(&state, Some(binding(&state)), &fake, None);
@@ -606,6 +616,12 @@ impl InstallTargetPort for IdTarget {
     }
     fn smoke_done(&self, _: &InstallProgressRecord) -> Result<bool, InstallerError> {
         unreachable!()
+    }
+    fn handoff_artifact(&self) -> Result<super::HandoffArtifactRecord, InstallerError> {
+        Ok(super::HandoffArtifactRecord {
+            image_digest: super::host_marker_tests::IMAGE.into(),
+            binary_digest: Some(super::host_marker_tests::BINARY.into()),
+        })
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
         unreachable!()

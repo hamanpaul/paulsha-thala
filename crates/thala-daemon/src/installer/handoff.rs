@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
@@ -122,10 +122,150 @@ fn valid_utc_timestamp(value: &str) -> bool {
                 && ((month == 6 && day == 30) || (month == 12 && day == 31))))
 }
 
+impl HandoffMarkerRecord {
+    pub(in crate::installer) fn new(
+        installer_run_label: String,
+        db_identity: String,
+        thala_version: String,
+        image_digest: String,
+        binary_digest: Option<String>,
+        evidence_manifest_sha256: String,
+    ) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Self {
+            schema_version: 1,
+            written_at: utc_rfc3339(now),
+            installer_run_label,
+            db_identity,
+            thala_version,
+            image_digest: Some(image_digest),
+            binary_digest,
+            evidence_manifest_sha256,
+        }
+    }
+
+    /// 逐欄比對與本次預期值（不含 written_at）；回傳不符的欄位名稱。
+    pub(in crate::installer) fn mismatched_fields(&self, expected: &Self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.installer_run_label != expected.installer_run_label {
+            fields.push("installer_run_label");
+        }
+        if self.db_identity != expected.db_identity {
+            fields.push("db_identity");
+        }
+        if self.thala_version != expected.thala_version {
+            fields.push("thala_version");
+        }
+        if self.image_digest != expected.image_digest {
+            fields.push("image_digest");
+        }
+        if self.binary_digest != expected.binary_digest {
+            fields.push("binary_digest");
+        }
+        if self.evidence_manifest_sha256 != expected.evidence_manifest_sha256 {
+            fields.push("evidence_manifest_sha256");
+        }
+        fields
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1
+            || (self.image_digest.is_none() && self.binary_digest.is_none())
+            || !valid_utc_timestamp(&self.written_at)
+            || !valid_sha256(&self.evidence_manifest_sha256)
+            || self
+                .image_digest
+                .as_deref()
+                .is_some_and(|v| !valid_sha256(v))
+            || self
+                .binary_digest
+                .as_deref()
+                .is_some_and(|v| !valid_sha256(v))
+        {
+            return Err("marker 版本或 digest 無效".into());
+        }
+        Ok(())
+    }
+}
+
+/// Unix 秒轉 UTC RFC3339（`YYYY-MM-DDTHH:MM:SSZ`）。
+fn utc_rfc3339(unix: u64) -> String {
+    let days = (unix / 86400) as i64;
+    let rest = unix % 86400;
+    // civil-from-days（Howard Hinnant 演算法）。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+fn marker_path(state_dir: &Path) -> std::path::PathBuf {
+    state_dir.join("handoff-marker.json")
+}
+
+/// 以不可覆蓋的方式建立 marker：同目錄暫存檔（0600、create_new）→ 寫入並 fsync →
+/// hard_link 成 handoff-marker.json（目標已存在即失敗）→ 刪暫存檔 → fsync 目錄。
+/// 成功回傳 marker 檔原始位元組的 sha256。
+pub(in crate::installer) fn write_marker(
+    state_dir: &Path,
+    marker: &HandoffMarkerRecord,
+) -> Result<String, String> {
+    marker.validate()?;
+    let mut bytes = serde_json::to_vec_pretty(marker).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let target = marker_path(state_dir);
+    let temporary = state_dir.join(format!(".handoff-marker-{}.tmp", super::nonce()));
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&temporary, &target)
+    })();
+    let _ = fs::remove_file(&temporary);
+    result.map_err(|e| format!("marker 建立失敗：{e}"))?;
+    fs::File::open(state_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("marker 目錄 fsync 失敗：{e}"))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+/// marker 檔原始位元組的 sha256；不存在回 None，symlink 或非一般檔為錯誤。
+pub(in crate::installer) fn marker_file_sha256(state_dir: &Path) -> Result<Option<String>, String> {
+    let path = marker_path(state_dir);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err("marker 不可為 symlink".into()),
+        Ok(_) => {
+            let bytes = read_regular_file(&path).map_err(|e| e.to_string())?;
+            Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 pub(in crate::installer) fn read_marker(
     state_dir: &Path,
 ) -> Result<Option<HandoffMarkerRecord>, String> {
-    let path = state_dir.join("handoff-marker.json");
+    let path = marker_path(state_dir);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err("marker 不可為 symlink".into());
@@ -136,21 +276,7 @@ pub(in crate::installer) fn read_marker(
     }
     let bytes = read_regular_file(&path).map_err(|e| e.to_string())?;
     let marker: HandoffMarkerRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if marker.schema_version != 1
-        || (marker.image_digest.is_none() && marker.binary_digest.is_none())
-        || !valid_utc_timestamp(&marker.written_at)
-        || !valid_sha256(&marker.evidence_manifest_sha256)
-        || marker
-            .image_digest
-            .as_deref()
-            .is_some_and(|v| !valid_sha256(v))
-        || marker
-            .binary_digest
-            .as_deref()
-            .is_some_and(|v| !valid_sha256(v))
-    {
-        return Err("marker 版本或 digest 無效".into());
-    }
+    marker.validate()?;
     Ok(Some(marker))
 }
 

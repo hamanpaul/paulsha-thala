@@ -1,0 +1,1 @@
+- 派工交易新增 `dispatch_job_prepared`：在同一交易內核對 Core 推導時的策略啟用序號與授權序號，過期回 `CapacityFull`＋`PreparationStale` 且不寫入；`DispatchReportRecord` 以 `DispatchRefusalKind` 區分 CapacityFull 的拒絕原因；domain 新增 `dispatch_capacity_shortfall`。既有派工函式簽章不變，未啟用策略時行為不變。

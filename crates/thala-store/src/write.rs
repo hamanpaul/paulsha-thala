@@ -192,6 +192,50 @@ pub enum DispatchOutcome {
     BudgetExhausted,
 }
 
+/// 派工被拒（outcome 為 CapacityFull）時的可區分原因（M6 設計 §7.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRefusalKind {
+    LaunchGateClosed,
+    SlotUsageUnavailable,
+    ProviderUnclassified,
+    GlobalFull,
+    ProviderFull,
+    SubscriptionSlotsFull,
+    WorktreeFull,
+    QuotaRefused,
+    PreparationStale,
+}
+
+/// 派工結果加上拒絕原因；非 CapacityFull 的 outcome，refusal 為 None。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchReportRecord {
+    pub outcome: DispatchOutcome,
+    pub refusal: Option<DispatchRefusalKind>,
+}
+
+impl DispatchReportRecord {
+    fn of(outcome: DispatchOutcome) -> Self {
+        Self {
+            outcome,
+            refusal: None,
+        }
+    }
+
+    fn refused(kind: DispatchRefusalKind) -> Self {
+        Self {
+            outcome: DispatchOutcome::CapacityFull,
+            refusal: Some(kind),
+        }
+    }
+}
+
+/// Core 推導時看到的策略啟用序號與授權序號；派工交易內以同一來源重載並核對。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchPreparationRecord {
+    pub policy_activated_seq: Option<Seq>,
+    pub authorization_latest_seq: Option<Seq>,
+}
+
 /// Inputs for the job plus its Estimate and Reserve ledger transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchRecord {
@@ -3725,6 +3769,80 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         thala_domain::measurement::ProviderClassKind,
     >,
 ) -> Result<DispatchOutcome, StoreError> {
+    dispatch_job_impl(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        None,
+    )
+    .map(|report| report.outcome)
+}
+
+/// M6 派工：同一個交易內核對 Core 推導時的策略啟用序號與授權序號，過期回 `PreparationStale`。
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_job_prepared(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: &DispatchPreparationRecord,
+) -> Result<DispatchReportRecord, StoreError> {
+    dispatch_job_impl(
+        connection,
+        record,
+        worktree_capacity,
+        now,
+        api_profile,
+        api_reserve_per_job,
+        selection_trace,
+        quota_reservation_pct,
+        diagnostic,
+        weekly_quota_ttl_secs,
+        configured_limits,
+        provider_of_model,
+        Some(preparation),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_job_impl(
+    connection: &rusqlite::Connection,
+    record: &DispatchRecord,
+    worktree_capacity: u32,
+    now: u64,
+    api_profile: Option<&str>,
+    api_reserve_per_job: Option<thala_domain::budget::Units>,
+    selection_trace: Option<&thala_domain::resource::FallbackTrace>,
+    quota_reservation_pct: &std::collections::BTreeMap<thala_domain::persona::Persona, u8>,
+    diagnostic: Option<&DerivedViewRecord>,
+    weekly_quota_ttl_secs: u64,
+    configured_limits: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    provider_of_model: &BTreeMap<
+        thala_domain::authorization::AgentModel,
+        thala_domain::measurement::ProviderClassKind,
+    >,
+    preparation: Option<&DispatchPreparationRecord>,
+) -> Result<DispatchReportRecord, StoreError> {
     immediate(connection, |tx| {
         let existing_claim: Option<String> = tx
             .query_row(
@@ -3747,7 +3865,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             if let Some(trace) = selection_trace {
                 insert_job_selection_trace_tx(tx, &record.job.r#ref, trace)?;
             }
-            return Ok(DispatchOutcome::AlreadyDispatched);
+            return Ok(DispatchReportRecord::of(DispatchOutcome::AlreadyDispatched));
         }
         if record.job.state != thala_domain::job::JobState::Ready || !record.job.current {
             return Err(StoreError::InvalidData(
@@ -3756,13 +3874,15 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         }
 
         if !launch_gate_open_tx(tx)? {
-            return Ok(DispatchOutcome::CapacityFull);
+            return Ok(DispatchReportRecord::refused(
+                DispatchRefusalKind::LaunchGateClosed,
+            ));
         }
 
         let is_pi = record.job.agent_model.harness == "pi";
         if is_pi != api_profile.is_some() || is_pi != api_reserve_per_job.is_some() {
             return if is_pi {
-                Ok(DispatchOutcome::BudgetExhausted)
+                Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted))
             } else {
                 Err(StoreError::InvalidData(
                     "非 pi job 不可攜帶 API profile 預留".into(),
@@ -3774,18 +3894,33 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         if facts.claim.closure.is_some() {
             return Err(StoreError::InvalidData("已結案 claim 不可派工".into()));
         }
+        // 準備核對：只讀、在任何寫入之前；準備時與交易內都沒有啟用策略則略過。
+        if let Some(prepared) = preparation {
+            let active_seq = crate::facts::load_active_scheduling_policy(tx)?
+                .map(|activation| activation.activated_seq);
+            if (prepared.policy_activated_seq.is_some() || active_seq.is_some())
+                && (prepared.policy_activated_seq != active_seq
+                    || prepared.authorization_latest_seq != facts.authorization_latest_seq)
+            {
+                return Ok(DispatchReportRecord::refused(
+                    DispatchRefusalKind::PreparationStale,
+                ));
+            }
+        }
         if stage_process_unconfirmed_tx(
             tx,
             &record.job.claim,
             &record.job.stage,
             Some(&record.job.r#ref),
         )? {
-            return Ok(DispatchOutcome::StageOccupied);
+            return Ok(DispatchReportRecord::of(DispatchOutcome::StageOccupied));
         }
 
         let Some(usage) = crate::facts::load_slot_usage_with_providers(tx, provider_of_model)?
         else {
-            return Ok(DispatchOutcome::CapacityFull);
+            return Ok(DispatchReportRecord::refused(
+                DispatchRefusalKind::SlotUsageUnavailable,
+            ));
         };
         let harness = (record.job.agent_model
             != thala_domain::authorization::AgentModel::local_gate())
@@ -3794,7 +3929,9 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             &record.job.agent_model,
             provider_of_model,
         ) else {
-            return Ok(DispatchOutcome::CapacityFull);
+            return Ok(DispatchReportRecord::refused(
+                DispatchRefusalKind::ProviderUnclassified,
+            ));
         };
         let provider = class.provider();
         let needs_worktree = record.job.persona != thala_domain::persona::Persona::Planner
@@ -3809,7 +3946,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             m5_actual_limit(&facts, configured_limits, harness, provider);
         let per_subscription_limit = per_subscription_limit
             .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
-        if !dispatch_capacity_ok_with_slot_cap_tx(
+        if let Some(shortfall) = dispatch_capacity_shortfall_with_slot_cap_tx(
             &usage,
             &facts,
             configured_limits,
@@ -3819,7 +3956,13 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             worktree_capacity,
             slot_cap,
         ) {
-            return Ok(DispatchOutcome::CapacityFull);
+            use thala_domain::measurement::DispatchCapacityShortfallKind as Shortfall;
+            return Ok(DispatchReportRecord::refused(match shortfall {
+                Shortfall::Global => DispatchRefusalKind::GlobalFull,
+                Shortfall::Provider => DispatchRefusalKind::ProviderFull,
+                Shortfall::Subscription => DispatchRefusalKind::SubscriptionSlotsFull,
+                Shortfall::Worktree => DispatchRefusalKind::WorktreeFull,
+            }));
         }
 
         let subscription_reservation = if harness.is_some() && !is_pi {
@@ -3832,11 +3975,11 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
                 weekly_quota_ttl_secs,
             )? {
                 Ok(reservation) => reservation,
-                Err(refusal) => {
+                Err((kind, refusal)) => {
                     if let Some(diagnostic) = diagnostic {
                         persist_subscription_wait_tx(tx, diagnostic, &record.job, &refusal)?;
                     }
-                    return Ok(DispatchOutcome::CapacityFull);
+                    return Ok(DispatchReportRecord::refused(kind));
                 }
             };
             Some(reservation)
@@ -3847,10 +3990,10 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
         let api_budget = if let (Some(profile), Some(reserve)) = (api_profile, api_reserve_per_job)
         {
             let Some((budget, remaining)) = api_profile_budget_tx(tx, profile)? else {
-                return Ok(DispatchOutcome::BudgetExhausted);
+                return Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted));
             };
             if thala_domain::budget::pi_dispatchable_remaining(remaining, reserve).0 == 0 {
-                return Ok(DispatchOutcome::BudgetExhausted);
+                return Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted));
             }
             Some((budget, reserve))
         } else {
@@ -3870,7 +4013,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
                 current_facts_seq(tx)?,
                 now,
             )?;
-            return Ok(DispatchOutcome::BudgetExhausted);
+            return Ok(DispatchReportRecord::of(DispatchOutcome::BudgetExhausted));
         }
         insert_job_tx(tx, &record.job)?;
 
@@ -3982,7 +4125,7 @@ pub fn dispatch_job_with_reservations_and_trace_and_quota_ttl(
             current_facts_seq(tx)?,
             now,
         )?;
-        Ok(DispatchOutcome::Dispatched)
+        Ok(DispatchReportRecord::of(DispatchOutcome::Dispatched))
     })
 }
 
@@ -4148,6 +4291,34 @@ fn dispatch_capacity_ok_tx(
 
 /// 同 `dispatch_capacity_ok_tx`，另套用啟用策略的分級格數（只縮小每訂閱上限）。
 #[allow(clippy::too_many_arguments)]
+fn dispatch_capacity_shortfall_with_slot_cap_tx(
+    usage: &thala_domain::job::SlotUsage,
+    facts: &ClaimFacts,
+    configured: Option<&thala_domain::resource::ConcurrencyLimitRecord>,
+    harness: Option<&str>,
+    provider: Option<thala_domain::trial::ProviderKind>,
+    needs_worktree: bool,
+    worktree_capacity: u32,
+    slot_cap: Option<u32>,
+) -> Option<thala_domain::measurement::DispatchCapacityShortfallKind> {
+    let (global, per_subscription, per_provider) =
+        m5_actual_limit(facts, configured, harness, provider);
+    let per_subscription = per_subscription
+        .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
+    thala_domain::measurement::dispatch_capacity_shortfall(
+        usage,
+        harness,
+        provider,
+        needs_worktree,
+        global,
+        per_subscription,
+        per_provider,
+        worktree_capacity,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn dispatch_capacity_ok_with_slot_cap_tx(
     usage: &thala_domain::job::SlotUsage,
     facts: &ClaimFacts,
@@ -4158,20 +4329,17 @@ fn dispatch_capacity_ok_with_slot_cap_tx(
     worktree_capacity: u32,
     slot_cap: Option<u32>,
 ) -> bool {
-    let (global, per_subscription, per_provider) =
-        m5_actual_limit(facts, configured, harness, provider);
-    let per_subscription = per_subscription
-        .map(|limit| thala_domain::scheduling::cap_subscription_limit(limit, slot_cap));
-    thala_domain::measurement::dispatch_capacity_within(
+    dispatch_capacity_shortfall_with_slot_cap_tx(
         usage,
+        facts,
+        configured,
         harness,
         provider,
         needs_worktree,
-        global,
-        per_subscription,
-        per_provider,
         worktree_capacity,
+        slot_cap,
     )
+    .is_none()
 }
 
 /// 該 job 自己的模型的額度觀測（經 `merge_quota_windows`，不扣預留）；沒有觀測回 None。
@@ -4229,6 +4397,9 @@ fn subscription_slot_cap_tx(
     ))
 }
 
+/// 訂閱預留的結果：成功回（訂閱, 額度百分比），拒絕回（原因, 說明文字）。
+type SubscriptionReservationResult = Result<(String, u8), (DispatchRefusalKind, String)>;
+
 fn subscription_reservation_for_job(
     tx: &Transaction<'_>,
     job: &Job,
@@ -4236,7 +4407,7 @@ fn subscription_reservation_for_job(
     now_unix: u64,
     configured_quota_pct: Option<u8>,
     weekly_quota_ttl_secs: u64,
-) -> Result<Result<(String, u8), String>, StoreError> {
+) -> Result<SubscriptionReservationResult, StoreError> {
     let subscription = job.agent_model.harness.clone();
     let mut statement = tx.prepare(
         "SELECT job_id, attempt, subscription, quota_pct, reserved_seq, released_seq
@@ -4278,9 +4449,20 @@ fn subscription_reservation_for_job(
         &demand,
     ) {
         Ok(()) => Ok(Ok((subscription, quota_pct))),
-        Err(error) => Ok(Err(subscription_refusal_text(
-            &error, &active, &observed, quota_pct,
-        ))),
+        Err(error) => {
+            let kind = match error {
+                thala_domain::resource::SubscriptionReservationError::SlotsFull { .. } => {
+                    DispatchRefusalKind::SubscriptionSlotsFull
+                }
+                thala_domain::resource::SubscriptionReservationError::QuotaRefused { .. } => {
+                    DispatchRefusalKind::QuotaRefused
+                }
+            };
+            Ok(Err((
+                kind,
+                subscription_refusal_text(&error, &active, &observed, quota_pct),
+            )))
+        }
     }
 }
 

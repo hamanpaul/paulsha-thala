@@ -1359,6 +1359,15 @@ pub fn provider_of(model: &AgentModel, profiles: &[ApiProfileRecord]) -> Option<
     }
 }
 
+/// 派工容量不足時的原因（依判定順序：全域、provider、訂閱、worktree）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchCapacityShortfallKind {
+    Global,
+    Provider,
+    Subscription,
+    Worktree,
+}
+
 /// job.rs `dispatch_capacity_ok` 的 M5 版。
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_capacity_within(
@@ -1371,13 +1380,38 @@ pub fn dispatch_capacity_within(
     per_provider: Option<u32>,
     worktree_capacity: u32,
 ) -> bool {
+    dispatch_capacity_shortfall(
+        usage,
+        harness,
+        provider,
+        needs_worktree,
+        global,
+        per_subscription,
+        per_provider,
+        worktree_capacity,
+    )
+    .is_none()
+}
+
+/// `dispatch_capacity_within` 的判定，回傳第一個不足的項目；都足夠回 None。
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_capacity_shortfall(
+    usage: &SlotUsage,
+    harness: Option<&str>,
+    provider: Option<ProviderKind>,
+    needs_worktree: bool,
+    global: u32,
+    per_subscription: Option<u32>,
+    per_provider: Option<u32>,
+    worktree_capacity: u32,
+) -> Option<DispatchCapacityShortfallKind> {
     if usage
         .pending_ready_global
         .saturating_add(usage.launched_global)
         .saturating_add(1)
         > global
     {
-        return false;
+        return Some(DispatchCapacityShortfallKind::Global);
     }
     if let (Some(provider), Some(limit)) = (provider, per_provider) {
         let used = usage
@@ -1393,7 +1427,7 @@ pub fn dispatch_capacity_within(
                     .unwrap_or(0),
             );
         if used.saturating_add(1) > limit {
-            return false;
+            return Some(DispatchCapacityShortfallKind::Provider);
         }
     }
     if let (Some(harness), Some(limit)) = (harness, per_subscription) {
@@ -1410,15 +1444,16 @@ pub fn dispatch_capacity_within(
                     .unwrap_or(0),
             );
         if used.saturating_add(1) > limit {
-            return false;
+            return Some(DispatchCapacityShortfallKind::Subscription);
         }
     }
-    !needs_worktree
-        || usage
+    (needs_worktree
+        && usage
             .live_worktrees
             .saturating_add(usage.reserved_worktrees)
             .saturating_add(1)
-            <= worktree_capacity
+            > worktree_capacity)
+        .then_some(DispatchCapacityShortfallKind::Worktree)
 }
 
 /// job.rs `launch_capacity_ok` 的 M5 版。
@@ -2825,5 +2860,71 @@ pub(crate) mod tests {
             serde_json::from_value::<CohortItemView>(json).unwrap(),
             item
         );
+    }
+}
+
+#[cfg(test)]
+mod dispatch_shortfall_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn usage() -> SlotUsage {
+        SlotUsage {
+            pending_ready_global: 0,
+            pending_ready_per_subscription: BTreeMap::new(),
+            launched_global: 0,
+            launched_per_subscription: BTreeMap::new(),
+            live_worktrees: 0,
+            reserved_worktrees: 0,
+            pending_ready_per_provider: BTreeMap::new(),
+            launched_per_provider: BTreeMap::new(),
+        }
+    }
+
+    /// 容量原因函式依全域、provider、訂閱、worktree 的順序回第一個不足項，且與布林版一致。
+    #[test]
+    fn m6_shortfall_order_matches_boolean_form() {
+        let provider = Some(ProviderKind::Anthropic);
+        let mut u = usage();
+        let check = |u: &SlotUsage, global, sub, prov, wt| {
+            let reason = dispatch_capacity_shortfall(
+                u,
+                Some("claude"),
+                provider,
+                true,
+                global,
+                sub,
+                prov,
+                wt,
+            );
+            assert_eq!(
+                dispatch_capacity_within(u, Some("claude"), provider, true, global, sub, prov, wt),
+                reason.is_none()
+            );
+            reason
+        };
+        assert_eq!(check(&u, 1, Some(1), Some(1), 1), None);
+        // 全部都不足時先回全域。
+        u.launched_global = 1;
+        u.launched_per_provider.insert(ProviderKind::Anthropic, 1);
+        u.launched_per_subscription.insert("claude".into(), 1);
+        u.live_worktrees = 1;
+        assert_eq!(
+            check(&u, 1, Some(1), Some(1), 1),
+            Some(DispatchCapacityShortfallKind::Global)
+        );
+        assert_eq!(
+            check(&u, 5, Some(1), Some(1), 1),
+            Some(DispatchCapacityShortfallKind::Provider)
+        );
+        assert_eq!(
+            check(&u, 5, Some(1), Some(5), 1),
+            Some(DispatchCapacityShortfallKind::Subscription)
+        );
+        assert_eq!(
+            check(&u, 5, Some(5), Some(5), 1),
+            Some(DispatchCapacityShortfallKind::Worktree)
+        );
+        assert_eq!(check(&u, 5, Some(5), Some(5), 5), None);
     }
 }

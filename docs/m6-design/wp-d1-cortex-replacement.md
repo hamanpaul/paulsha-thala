@@ -1173,7 +1173,7 @@ r4 查證的 `installer.rs:57–75` 只在 `test-support` 編入引擎與 fixtur
 | `verify_absent` | 逐項驗證路徑、metadata、ref 與復活來源；停用已移除的連結仍須驗證缺席。 |
 | `reenable_entrypoints`，取代 `lift_fence_and_reenable` | 只在第 10 步之前，依 journal 恢復本次停用前的入口、權限、連結與服務狀態，再記錄 abort 完成。 |
 
-gb10 的停用由 `d1disable-b`／`d1disable-c` 實作，清單格式由 `d1adapter-fmt`、刪除計畫與執行由 `d1adapter-a`／`d1adapter-b`、Git 由 `d1git-a`／`d1git-b`、組裝由 `d1adapter-c1`／`d1adapter-c2` 實作，對應上表各方法。timer 的 `OnUnitActiveSec=300`、`OnBootSec=120`，service `RestartSec=10`，故 `restart_period_secs=300`，觀察窗為 600 秒。全部使用 owner 帳號及 user 層 systemd。
+gb10 的停用由 `d1disable-b`（判定）與 `d1disable-c1`～`d1disable-c3`（停用操作、journal 介面與主機實作）實作，清單格式由 `d1adapter-fmt`、刪除計畫與執行由 `d1adapter-a`（計畫與判定）、`d1adapter-b1` 與 `d1adapter-b1b`（rooted 操作）、`d1adapter-b2`（執行器）、Git 由 `d1git-a`／`d1git-b`、組裝由 `d1adapter-c1`／`d1adapter-c2` 實作，對應上表各方法。timer 的 `OnUnitActiveSec=300`、`OnBootSec=120`，service `RestartSec=10`，故 `restart_period_secs=300`，觀察窗為 600 秒。全部使用 owner 帳號及 user 層 systemd。
 
 `restart_period_secs` 必須涵蓋已知 restart 與 timer 週期。r1 的 manager timer 證據是 300 秒，不能只填 service 的 `RestartSec=10`。觀察窗沿用 `max(2 × period, 30 秒)`。[規格依據](docs/m4-spec.md:2974)
 
@@ -1301,22 +1301,23 @@ WP-D1 消費 WP-A0 r4 的同 UID 入口與布局，consumer 與 Core 同 UID（Q
 
 ### 8.2 舊 Thala 的退役
 
-舊 Thala 退役納入同一份 journal，作為第 10 步之前必須完成的子流程：
+舊 Thala 退役納入同一份 journal，分兩段：第 1～9 項在交接第 4 步內完成（第 10 步之前，失敗時保留全部舊資料、可回原狀）；第 10、11 項屬不可回頭階段，在交接第 10 步內、讀回通過後執行。
 
-1. 關閉 submit、decide 與 cancel 等新寫入。
+1. 確認 IntakeClosed 閘門已開（Thala 只有這道閘門擋新送件；decide 與 cancel 沒有獨立閘門，所有 claim 結案後沒有可改的對象，因此第 1、2 項合起來就是關閉寫入）。
 2. 確認所有 claim 已結案。
-3. 確認 active job、未對帳 git 操作與 merge queue 都為零。
+3. 確認 active／pending attempt、未對帳 git 操作與 merge queue 都為零。
 4. 取得 DB、repo 物件、candidate／ship ref 與 evidence 的一致保存物。
 5. 從保存物抽樣讀回已結案 claim 的 candidate 與 evidence。
-6. 停止舊容器。
-7. 移除它的自動啟動設定。
+6. 移除舊容器的自動啟動設定（`docker update --restart=no`）。
+7. 停止舊容器。
 8. 確認舊 runtime 已停止。
 9. 將 consumer 改指向新正式部署；切換期間顯示不可用。
-10. 讀回驗證通過後，移除舊保存物與 volume。
+10. （第 10 步內）讀回驗證通過後移除舊容器。
+11. （第 10 步內）移除固定清單內的舊 volume。
 
-第 10 項遵守規格 §11 第 7 項，不增加一次 owner 確認。依 owner 12-17 Q37，journal 只登記最終固定清單與交接日開始時間兩筆簽核；D5 唯讀演練不需簽核。
+第 10、11 項遵守規格 §11 第 7 項，不增加一次 owner 確認。依 owner 12-17 Q37，journal 只登記最終固定清單與交接日開始時間兩筆簽核；D5 唯讀演練不需簽核。
 
-保存物不匯入新的正式 DB。此流程不建立永久 legacy archive。
+保存物不在移除清單：保留到 retain_until（不短於 candidate_refs 的最大 retain_until_unix），之後依一般保留期處理；保存物不匯入新的正式 DB，此流程不建立永久 legacy archive。順序依規格 §6.4（gb10 段先 --restart=no 再停止）與 d1retire-a 的判定實作（installer/retire.rs）。
 
 ### 8.3 正式 DB 的一次建立
 
@@ -1371,13 +1372,13 @@ M6 驗收只要求同 UID 情境走到真實 claim 結案，不能只檢查提�
 | 1 | 取得唯一 replacement 鎖；核對 journal、候選版本、部署身分與固定清單。 |
 | 2 | 依 §4.5 停用全部 legacy instance 的建立、修改、啟動及復活入口，並停止既存投遞程序；操作前按 §7.2 持久化具名意圖與原狀，完成後記錄逐項結果。 |
 | 3 | 按實際身分驗證服務、直接 Python、已載入 function、預載投遞程序與 authority 根覆寫情境；未停用或不可確認時停止，不建立 fence。 |
-| 4 | 冪等核對並補完舊服務、timer、job instance 與 scheduler 的停止及停用；沿用第 2 步的逐項 journal，不重做已完成操作；在同一 journal 完成舊 Thala 退役子流程。 |
+| 4 | 冪等核對並補完舊服務、timer、job instance 與 scheduler 的停止及停用；沿用第 2 步的逐項 journal，不重做已完成操作；在同一 journal 完成舊 Thala 退役子流程的第 1～9 項（§8.2）。 |
 | 5 | 確認 legacy 與舊 Thala 已停止；endpoint、獨立投遞程序、子程序與 job unit 不再存活。 |
 | 6 | 從全部 authority 做第二次掃描，包含停用期間可能新增的工作及操作。 |
 | 7 | 確認未結案 claim、active／pending attempt、未對帳操作、writer 四項都是零。 |
 | 8 | 任一檢查失敗就停止並保留全部舊資料；全部通過才進第 9 步。 |
 | 9 | 驗證全部已知復活入口與程式讀取／搜尋路徑仍失效；完成足夠長的程序觀察窗，確認 writer 無法復活。 |
-| 10 | 先持久化不可回頭的進度，再依固定清單移除 Git 項目、程式、設定與狀態；先前停用已移除的項目按 §7.4 核對紀錄與缺席。 |
+| 10 | 先持久化不可回頭的進度，再依固定清單移除 Git 項目、程式、設定與狀態；先前停用已移除的項目按 §7.4 核對紀錄與缺席。舊 Thala 的容器與固定清單內的 volume 依 §8.2 第 10、11 項在本步內、讀回通過後移除。 |
 | 11 | 分別驗證路徑、連結本身、worktree metadata、ref 與復活入口不存在，包含第 2～4 步已移除的具名連結。 |
 | 12 | 以 WP-A0 r4 的同 UID 入口安裝固定候選版本：匯出 runtime、產生設定、安裝 user unit、首次啟動、seed-repo；以 owner 帳號執行，不需 root，intake 關閉。 |
 | 13 | 驗證唯一的乾淨正式 DB；不重新初始化。 |
@@ -1600,7 +1601,7 @@ Hippo 本體事項依裁決送 Hippo issue，不轉成 cortex 修補或 M6 多 r
 - **驗收**：
   1. 未結案、active job、未對帳操作或 merge queue 任一非零就停止。
   2. candidate 或 evidence 讀回失敗時不移除。
-  3. 讀回成功後移除保存物與 volume，不增加 owner 確認。
+  3. 讀回成功後於第 10 步移除舊容器與固定清單內的 volume，保存物保留到 retain_until；不增加 owner 確認。
   4. 第 10 步拒絕接受未完成退役的舊環境。
 
 ### D1-11：移除 Thala 端 cortex 金鑰 fallback

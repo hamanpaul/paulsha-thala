@@ -989,11 +989,12 @@ pub(crate) fn runtime_facts(
     let stage = current(config)?
         .and_then(|id| manifest(config, &id).ok())
         .map_or(1, |m| m.stage_contract);
+    let (daemon_schema_min, daemon_schema_max) = daemon_schema_bounds();
     Ok(RuntimeContractFacts {
         daemon_protocol: DAEMON_PROTOCOL,
         monitor_wire: MONITOR_WIRE,
-        daemon_schema_min: 5,
-        daemon_schema_max: if cfg!(feature = "test-support") { 7 } else { 6 },
+        daemon_schema_min,
+        daemon_schema_max,
         db_schema_version: connection
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(store)?,
@@ -2095,6 +2096,11 @@ pub fn trial_freeze_blocks_migration(
     )?)
 }
 
+fn daemon_schema_bounds() -> (u32, u32) {
+    let range = daemon_schema_range();
+    (range.writable_min, range.writable_max)
+}
+
 pub fn daemon_schema_range() -> SchemaRangeRecord {
     crate::cli::current_schema_range()
 }
@@ -2499,6 +2505,59 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::path::Path;
+
+    #[test]
+    fn daemon_schema_bounds_follow_registered_range() {
+        let range = crate::cli::current_schema_range();
+        assert_eq!(
+            super::daemon_schema_bounds(),
+            (range.writable_min, range.writable_max)
+        );
+        let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+        let expected = if cfg!(feature = "test-support") {
+            thala_store::migrate::fixture_schema_version()
+        } else {
+            latest
+        };
+        assert_eq!(super::daemon_schema_bounds(), (5, expected));
+    }
+
+    #[test]
+    fn latest_builtin_manifest_is_compatible_with_runtime_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = fixture_config(directory.path().to_str().unwrap());
+        let connection =
+            thala_store::connection::open_path(std::path::Path::new(&config.paths.state_db))
+                .unwrap();
+        let mut manifest = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId("builtin".into()),
+            source_tree: Some(BuildId(Digest::of(b"source"))),
+            binary_sha256: Digest::of(&"builtin"),
+            schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let facts = runtime_facts(&connection, &config).unwrap();
+        assert_eq!(
+            release_compat(&manifest, &facts),
+            ReleaseCompatVerdict::HotSwitch
+        );
+        manifest.schema_version = facts.daemon_schema_max + 1;
+        assert_eq!(
+            release_compat(&manifest, &facts),
+            ReleaseCompatVerdict::RequiresImageUpgrade(vec![
+                ReleaseIncompatReason::SchemaBeyondDaemonRange {
+                    release: manifest.schema_version,
+                    daemon_max: facts.daemon_schema_max,
+                },
+            ])
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -1030,6 +1030,54 @@ pub fn stage_dispatch_holds(
     holds
 }
 
+/// Ready job 預留後策略或授權被切換的原因（序號比較，不讀凍結 trace）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyReselectReason {
+    /// 排程策略在預留之後啟用。
+    PolicyActivated { activated_seq: Seq },
+    /// 授權在預留之後修訂；授權優先於策略。
+    AuthorizationRevised { version: u32, seq: Seq },
+}
+
+/// 判斷 current Ready job 是否因預留後的策略啟用或授權修訂而需要重選。
+/// 以 store 序號比較：預留序號取自 ledger 中 reservation 等於 job.reservation 的 Reserve 條目最大序號（store 寫入的 Reserve job 欄位為 None）。
+/// launch pending、非 Ready、非 current、local gate 或找不到預留序號一律回 None。
+#[allow(dead_code)]
+pub fn ready_reselect_reason(
+    facts: &crate::facts::ClaimFacts,
+    job: &Job,
+) -> Option<ReadyReselectReason> {
+    if !job.current
+        || job.state != JobState::Ready
+        || job.agent_model == AgentModel::local_gate()
+        || facts.launch_pending_jobs.contains(&job.r#ref)
+    {
+        return None;
+    }
+    let reserved = facts
+        .ledger
+        .iter()
+        .filter(|entry| {
+            entry.kind == crate::budget::LedgerKind::Reserve && entry.reservation == job.reservation
+        })
+        .map(|entry| entry.seq)
+        .max()?;
+    if let Some(seq) = facts.authorization_latest_seq.filter(|seq| *seq > reserved) {
+        return Some(ReadyReselectReason::AuthorizationRevised {
+            version: facts.authorization_latest_version,
+            seq,
+        });
+    }
+    facts
+        .scheduling
+        .as_ref()
+        .filter(|scheduling| scheduling.activated_seq > reserved)
+        .map(|scheduling| ReadyReselectReason::PolicyActivated {
+            activated_seq: scheduling.activated_seq,
+        })
+}
+
 pub fn ready_binding_eq(job: &Job, ready: &crate::next_step::ReadyJob) -> bool {
     job.stage == ready.stage
         && job.persona == ready.persona

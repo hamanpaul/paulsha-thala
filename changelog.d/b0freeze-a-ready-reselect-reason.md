@@ -1,0 +1,1 @@
+- 新增純函式 `ready_reselect_reason` 與 `ReadyReselectReason`：以 store 序號比較預留序號與策略啟用／授權修訂序號，判定 current Ready job 是否需要重選（授權優先）；本卡尚未接線。

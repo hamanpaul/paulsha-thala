@@ -17,11 +17,12 @@ const VOLUME_ROOTS: [(VolumeKind, &str); 4] = [
 /// Startup step 3 (§5.2): refuse mismatched volumes before layout or database work.
 pub fn check_identity(config: &crate::config::DaemonConfig) -> io::Result<VolumeSetVerdict> {
     if config.deployment != crate::config::DeploymentKind::Container {
-        return check_local_identity(
+        return check_local_identity_with_managed(
             Path::new(&config.paths.state_dir),
             Path::new(&config.paths.state_db),
             unix_now()?,
             crate::db::initialization_owner(config)?,
+            crate::db::managed_local_uid(config)?.is_some(),
         );
     }
     let roots = VOLUME_ROOTS
@@ -82,16 +83,34 @@ pub fn acquire_identity_locks(config: &crate::config::DaemonConfig) -> io::Resul
     }
 }
 
+#[cfg(test)]
 fn check_local_identity(
     state_dir: &Path,
     database: &Path,
     now_unix: u64,
     core_uid: Option<(u32, u32)>,
 ) -> io::Result<VolumeSetVerdict> {
+    check_local_identity_with_managed(state_dir, database, now_unix, core_uid, false)
+}
+
+fn check_local_identity_with_managed(
+    state_dir: &Path,
+    database: &Path,
+    now_unix: u64,
+    core_uid: Option<(u32, u32)>,
+    managed: bool,
+) -> io::Result<VolumeSetVerdict> {
     let marker_path = state_dir.join("volume-set.json");
     let record = read_record(&marker_path)?;
     if record.is_some() {
         validate_marker_metadata(&marker_path, VolumeKind::State, core_uid)?;
+    }
+    if record.is_none() && managed {
+        match fs::symlink_metadata(database) {
+            Ok(_) => return Err(crate::db::managed_missing_marker_error()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     let (db_user_version, db_key) = read_database_identity(database)?;
     let Some(record) = record else {
@@ -1114,6 +1133,82 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_missing_marker_rejects_existing_database() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        drop(thala_store::connection::open_path(&database).unwrap());
+        let inode = std::fs::metadata(&database).unwrap().ino();
+        let version = rusqlite::Connection::open(&database)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap();
+        let error =
+            super::check_local_identity_with_managed(directory.path(), &database, 20, None, true)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("volume-set.json"));
+        assert_eq!(std::fs::metadata(&database).unwrap().ino(), inode);
+        assert_eq!(
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            version
+        );
+        assert!(std::fs::read_dir(directory.path())
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("volume-set.json")));
+        assert_eq!(
+            super::check_local_identity_with_managed(directory.path(), &database, 20, None, false)
+                .unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        );
+        let empty = tempfile::tempdir().unwrap();
+        let empty_db = empty.path().join("state.db");
+        drop(rusqlite::Connection::open(&empty_db).unwrap());
+        assert_eq!(
+            super::check_local_identity_with_managed(empty.path(), &empty_db, 20, None, true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let fresh = tempfile::tempdir().unwrap();
+        assert_eq!(
+            super::check_local_identity_with_managed(
+                fresh.path(),
+                &fresh.path().join("state.db"),
+                20,
+                None,
+                true
+            )
+            .unwrap(),
+            thala_domain::release::VolumeSetVerdict::FreshInit
+        );
+        assert!(fresh.path().join("volume-set.json").exists());
+    }
+
+    #[test]
+    fn managed_local_missing_marker_rejects_newer_schema_before_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.pragma_update(None, "user_version", 999).unwrap();
+        drop(connection);
+        let error =
+            super::check_local_identity_with_managed(directory.path(), &database, 20, None, true)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("volume-set.json"));
+        assert!(!directory.path().join("volume-set.json").exists());
     }
 
     #[test]

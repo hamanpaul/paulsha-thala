@@ -1114,6 +1114,10 @@ pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()>
     if active_promotion(connection)?.is_some() {
         return Ok(());
     }
+    process_release_requests(connection, config, true)?;
+    if active_promotion(connection)?.is_some() {
+        return Ok(());
+    }
     adopt_image(connection, config, false)
 }
 fn adopt_image(connection: &Connection, config: &DaemonConfig, explicit: bool) -> io::Result<()> {
@@ -1198,11 +1202,22 @@ fn image_retry_stopped(connection: &Connection, release: &ReleaseId) -> io::Resu
 }
 /// Accept queued requests one at a time. Promotion ids derived from request sequence make replay safe.
 pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+    process_release_requests(connection, config, false)
+}
+
+fn process_release_requests(
+    connection: &Connection,
+    config: &DaemonConfig,
+    adopt_only: bool,
+) -> io::Result<()> {
     if active_promotion(connection)?.is_some() {
         return Ok(());
     }
     let requests = facts::load_release_requests(connection, true).map_err(store)?;
-    if let Some(request) = requests.first() {
+    if let Some(request) = requests
+        .iter()
+        .find(|request| !adopt_only || request.kind == ReleaseRequestKind::AdoptImage)
+    {
         let result = (|| match request.kind {
             ReleaseRequestKind::Install => {
                 let m = install(config, request)?;

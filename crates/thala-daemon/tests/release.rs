@@ -1308,6 +1308,123 @@ mod lifecycle {
     }
 
     #[test]
+    fn startup_processes_adopt_image_ahead_of_other_requests() {
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        f.config.deployment = DeploymentKind::Local;
+        f.config.managed_release = true;
+        let a = f.install("healthy7");
+        f.seed(&a);
+        let b = f.install("healthy5-b");
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        let c = f.connection.as_ref().unwrap();
+        thala_store::write::record_image_adoption(c, &image_a, &a.release, None).unwrap();
+        release::consider_fixture_image(c, &f.config, &b, image_b).unwrap();
+        c.execute("UPDATE release_promotions SET state='refused'", [])
+            .unwrap();
+        f.request(&b);
+        thala_store::write::insert_release_request(
+            c,
+            &ReleaseRequestRecord {
+                kind: ReleaseRequestKind::AdoptImage,
+                release: None,
+                source_path: None,
+                expect_source_tree: None,
+                approved_sha256: None,
+                origin: "fixture".into(),
+                requested_seq: Seq(0),
+            },
+            1,
+        )
+        .unwrap();
+        let program = f.root.path().join("program");
+        fs::create_dir_all(program.join("bin")).unwrap();
+        fs::create_dir_all(program.join("builtin-release")).unwrap();
+        fs::copy(
+            f.root.path().join("core-healthy5-b"),
+            program.join("bin/thala-core"),
+        )
+        .unwrap();
+        fs::write(
+            program.join("builtin-release/manifest.json"),
+            serde_json::to_vec(&b).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            program.join("builtin-release/image-build-id"),
+            image_b.0.to_string(),
+        )
+        .unwrap();
+        f.config.paths.program_root = program.to_string_lossy().into_owned();
+        assert!(!release::current_compatible(&f.config));
+        release::startup(&f.config, c).unwrap();
+        let promotions = thala_store::facts::load_release_promotions(c).unwrap();
+        assert_eq!(promotions.len(), 2);
+        assert_eq!(promotions[1].to, b.release);
+        let pending = thala_store::facts::load_release_requests(c, true).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, ReleaseRequestKind::Promote);
+    }
+
+    #[test]
+    fn local_managed_restore_readopts_previous_image() {
+        use thala_daemon::config::DeploymentKind;
+        use thala_domain::{digest::Digest, ids::BuildId};
+        let mut f = Fixture::new();
+        f.config.deployment = DeploymentKind::Local;
+        f.config.managed_release = true;
+        let a = f.install("healthy5");
+        f.seed(&a);
+        let image_a = BuildId(Digest([1; 32]));
+        let image_b = BuildId(Digest([2; 32]));
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &a, image_a)
+            .unwrap();
+        let backup = f.root.path().join("before-upgrade.db");
+        release::backup_database(Path::new(&f.config.paths.state_db), &backup).unwrap();
+        let b = f.install("healthy5-b");
+        release::consider_fixture_image(f.connection.as_ref().unwrap(), &f.config, &b, image_b)
+            .unwrap();
+        assert_eq!(f.drive(PromotionStateKind::Healthy).to, b.release);
+        if let Some(mut child) = f.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        f.connection.take();
+        let database = Path::new(&f.config.paths.state_db);
+        release::restore_database(
+            database,
+            &backup,
+            None,
+            true,
+            "fixture",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        f.connection = Some(thala_store::connection::open_path(database).unwrap());
+        let c = f.connection.as_ref().unwrap();
+        assert!(!thala_store::facts::load_release_manifests(c)
+            .unwrap()
+            .iter()
+            .any(|m| m.release == b.release));
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", b.release.0))
+        );
+        release::consider_fixture_image(c, &f.config, &a, image_a).unwrap();
+        let promotion = f.drive(PromotionStateKind::Healthy);
+        assert_eq!(
+            (promotion.from, promotion.to),
+            (Some(b.release), a.release.clone())
+        );
+        assert_eq!(
+            fs::read_link(f.root.path().join("releases/current")).unwrap(),
+            PathBuf::from(format!("build-{}", a.release.0))
+        );
+    }
+
+    #[test]
     fn s17c_9_image_return_a_b_a_reevaluates_current() {
         use thala_domain::{digest::Digest, ids::BuildId};
         let mut f = Fixture::new();

@@ -884,6 +884,14 @@ fn process_claim(
         }
     }
     let reconciled = thala_domain::job::reconcile_pending_ready(&facts, &actions, &binding_actions);
+    if facts.scheduling.is_some() {
+        use_committed_selection_traces(
+            connection,
+            &facts,
+            &reconciled.keep_pending,
+            &mut step.selection_traces,
+        );
+    }
     for old in &reconciled.supersede {
         #[cfg(feature = "test-support")]
         BEFORE_SUPERSEDE.with(|slot| {
@@ -3821,6 +3829,30 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 /// Stages whose existing pending Ready row reconciliation kept (the row is not superseded).
+/// 對 keep_pending 的 job，以已提交的選模紀錄取代本輪推導的紀錄（畫面與預留一致）；
+/// 讀不到時沿用本輪推導的紀錄。
+fn use_committed_selection_traces(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    keep_pending: &[JobRef],
+    traces: &mut std::collections::BTreeMap<
+        thala_domain::ids::StageId,
+        thala_domain::resource::FallbackTrace,
+    >,
+) {
+    for job in facts
+        .jobs
+        .iter()
+        .filter(|job| keep_pending.contains(&job.r#ref))
+    {
+        if let Ok(Some(committed)) =
+            thala_store::facts::load_job_selection_trace(connection, &job.r#ref)
+        {
+            traces.insert(job.stage.clone(), committed);
+        }
+    }
+}
+
 fn kept_pending_stages(
     jobs: &[Job],
     keep_pending: &[JobRef],
@@ -10283,6 +10315,144 @@ mod cleanup {
 
     fn store_error(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+
+    /// b0freezewire：keep_pending 的 job 以已提交的選模紀錄呈現；不需要 Git 子程序。
+    #[cfg(test)]
+    mod frozen_ready_tests {
+        use super::*;
+        use crate::core_loop::tests::core_api_fixture;
+        use crate::core_loop::{
+            dispatch_ready, load_claim_facts_for_tick, use_committed_selection_traces,
+        };
+        use std::collections::BTreeMap;
+        use thala_domain::facts::ClaimFacts;
+        use thala_domain::ids::{NonEmptyString, Seq};
+        use thala_domain::job::{reconcile_pending_ready, JobRef, JobState};
+        use thala_domain::next_step::NextAction;
+        use thala_domain::scheduling::{
+            ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
+            SchedulingPolicyVersionRecord, SchedulingSelectionFacts,
+        };
+
+        fn activate(facts: &mut ClaimFacts) {
+            let policy =
+                SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json"))
+                    .unwrap();
+            facts.scheduling = Some(SchedulingSelectionFacts::new(
+                SchedulingActivationRecord {
+                    version: SchedulingPolicyVersionRecord {
+                        revision: policy.revision.clone(),
+                        policy_digest: policy.digest(),
+                        schema_version: policy.schema_version,
+                        policy,
+                        recorded_unix: 1,
+                        recorded_seq: Seq(1),
+                    },
+                    profile: ProfileNameKind::Balanced,
+                    // 小於預留序號：預留之後沒有策略啟用或授權修訂。
+                    activated_seq: Seq(1),
+                    previous_activated_seq: None,
+                    reason: NonEmptyString::new("測試").unwrap(),
+                },
+                vec![],
+                vec![],
+            ));
+        }
+
+        fn table_rows(connection: &Connection, sql: &str) -> Vec<String> {
+            let mut statement = connection.prepare(sql).unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            rows
+        }
+
+        fn snapshot_rows(connection: &Connection) -> [Vec<String>; 3] {
+            [
+                table_rows(
+                    connection,
+                    "SELECT job_id || ':' || attempt || ':' || state FROM jobs ORDER BY job_id, attempt",
+                ),
+                table_rows(
+                    connection,
+                    "SELECT job_id || ':' || attempt || ':' || trace_json FROM job_selection_traces ORDER BY job_id, attempt",
+                ),
+                table_rows(
+                    connection,
+                    "SELECT quote(subscription) || '|' || count(*) FROM subscription_reservations GROUP BY subscription",
+                ),
+            ]
+        }
+
+        #[test]
+        fn kept_pending_job_shows_committed_trace_and_stays_unchanged_across_rounds() {
+            let (connection, persisted, config, ready) = core_api_fixture("frozen-ready", 50, 100);
+            let facts = load_claim_facts_for_tick(
+                &connection,
+                &persisted.claim.id,
+                "frozen-ready-runtime",
+                10,
+                &config,
+            )
+            .unwrap();
+            dispatch_ready(&connection, &config, &facts, &ready, 10).unwrap();
+            let after_dispatch = snapshot_rows(&connection);
+            assert_eq!(after_dispatch[0].len(), 1);
+
+            for _round in 0..2 {
+                let mut facts = load_claim_facts_for_tick(
+                    &connection,
+                    &persisted.claim.id,
+                    "frozen-ready-runtime",
+                    11,
+                    &config,
+                )
+                .unwrap();
+                activate(&mut facts);
+                let job = facts
+                    .jobs
+                    .iter()
+                    .find(|job| job.current && matches!(job.state, JobState::Ready))
+                    .expect("dispatch leaves a current Ready job")
+                    .clone();
+                let actions = vec![NextAction::ReadyJob(ready.clone())];
+                let outcome = reconcile_pending_ready(&facts, &actions, &actions);
+                assert_eq!(outcome.keep_pending, vec![job.r#ref.clone()]);
+                assert!(outcome.supersede.is_empty() && outcome.dispatch.is_empty());
+
+                // 本輪推導的紀錄（與已提交的不同）會被已提交的紀錄取代。
+                let committed =
+                    thala_store::facts::load_job_selection_trace(&connection, &job.r#ref)
+                        .unwrap()
+                        .expect("dispatch committed the selection trace");
+                let mut derived = committed.clone();
+                derived.entered_api = !committed.entered_api;
+                let mut traces = BTreeMap::from([(job.stage.clone(), derived.clone())]);
+                use_committed_selection_traces(
+                    &connection,
+                    &facts,
+                    &outcome.keep_pending,
+                    &mut traces,
+                );
+                assert_eq!(traces[&job.stage], committed);
+
+                // 讀不到已提交的紀錄時沿用本輪推導的紀錄。
+                let mut missing = BTreeMap::from([(job.stage.clone(), derived.clone())]);
+                let unknown = JobRef {
+                    job: thala_domain::ids::JobId::from("no-such-job"),
+                    attempt: 1,
+                };
+                let mut other = facts.clone();
+                other.jobs[0].r#ref = unknown.clone();
+                use_committed_selection_traces(&connection, &other, &[unknown], &mut missing);
+                assert_eq!(missing[&job.stage], derived);
+
+                assert_eq!(snapshot_rows(&connection), after_dispatch);
+            }
+        }
     }
 
     #[cfg(test)]

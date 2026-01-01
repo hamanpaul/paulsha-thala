@@ -5641,8 +5641,15 @@ pub(crate) fn apply_authorization(
                     }
                     selection_context.insert(stage.clone(), context);
                 }
+                let frozen_model = if local_gate_stage {
+                    None
+                } else {
+                    frozen_ready_model(facts, &stage_definition, stage_definition.persona, &reason)
+                };
                 let mut eligible = if local_gate_stage {
                     vec![AgentModel::local_gate()]
+                } else if let Some(model) = frozen_model.clone() {
+                    vec![model]
                 } else {
                     facts
                         .authorization
@@ -5660,8 +5667,12 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
-                let mut waiting_candidate = false;
-                if !local_gate_stage && reason != ProduceReason::AlreadyRunning {
+                // 凍結的 stage 固定沿用預留的模型：不排序、不輪替、不改選、不進 API fallback。
+                let mut waiting_candidate = frozen_model.is_some();
+                if !local_gate_stage
+                    && frozen_model.is_none()
+                    && reason != ProduceReason::AlreadyRunning
+                {
                     if let Some((mut candidates, _)) = scheduling_candidates(
                         facts,
                         &stage_definition,
@@ -5849,6 +5860,7 @@ pub(crate) fn apply_authorization(
                 // 只描述一般選模，語意修復沿用既有模型路徑。
                 if facts.scheduling.is_some()
                     && !local_gate_stage
+                    && frozen_model.is_none()
                     && !matches!(
                         reason,
                         ProduceReason::SemanticRepair { .. } | ProduceReason::AlreadyRunning
@@ -6156,6 +6168,26 @@ pub(crate) fn schedule_resources(
                     .scheduling
                     .as_ref()
                     .filter(|_| !gate_stage && reason != ProduceReason::AlreadyRunning);
+                if policy.is_some() {
+                    // 凍結的 stage 已持有預留：限流、額度、滿格都不改選也不等待。
+                    let stage_definition = plan_review::stage_definition(facts, &stage)
+                        .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+                    let persona = stage_persona(facts, &stage);
+                    if frozen_ready_model(facts, &stage_definition, persona, &reason).as_ref()
+                        == Some(&agent_model)
+                    {
+                        scheduled.push(ScheduledProducer::ReadyJob(ReadyJob {
+                            stage: stage.clone(),
+                            persona,
+                            attempt,
+                            agent_model,
+                            input: input_manifest,
+                            stage_contract_digest,
+                            estimated_units,
+                        }));
+                        continue;
+                    }
+                }
                 if !gate_stage && agent_model.harness == "pi" {
                     if facts.authorization.api_fallback != ApiFallback::AllowedAfterSubscriptions
                         || facts.resources.api_budget_remaining.0 == 0
@@ -8840,6 +8872,60 @@ pub fn scheduling_candidates(
         })
         .collect();
     Some((candidates, unauthorized))
+}
+
+/// 凍結 stage 的固定模型：`job::frozen_ready_job` 的模型，且授權與策略仍允許。
+/// 只有下列原因單獨或同時出現不構成改選：QuotaUnknownGuardNotEvaluated、RateLimited、
+/// SubscriptionSlotsFull、ProviderCapacityFull、ReserveFloorRefused、GuardLineReached；
+/// 全域／worktree 滿格不會產生排除原因。其他排除原因成立則回 None（走原本選模）。
+fn frozen_ready_model(
+    facts: &ClaimFacts,
+    stage: &Stage,
+    persona: Persona,
+    reason: &ProduceReason,
+) -> Option<AgentModel> {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    if *reason == ProduceReason::AlreadyRunning {
+        return None;
+    }
+    let job = crate::job::frozen_ready_job(facts, &stage.id)?;
+    let model = &job.agent_model;
+    let policy = facts.scheduling.as_ref()?;
+    if !facts.authorization.allowed_agent_models.contains(model) {
+        return None;
+    }
+    if model.harness == "pi" {
+        let independent = model_independent_for_stage(
+            facts,
+            current_source_from_facts(facts).as_ref(),
+            stage,
+            model,
+        );
+        return (!crate::agent::harness_owner_disabled(facts, &model.harness)
+            && !policy.dispatch_disabled_harnesses.contains(&model.harness)
+            && independent
+            && crate::scheduling::policy_eligibility(policy, persona, model).is_ok())
+        .then(|| model.clone());
+    }
+    let (candidates, _) = scheduling_candidates(facts, stage, persona, reason)?;
+    let candidate = candidates
+        .iter()
+        .find(|candidate| candidate.agent_model == *model)?;
+    candidate
+        .reasons
+        .iter()
+        .all(|r| {
+            matches!(
+                r.kind,
+                Kind::QuotaUnknownGuardNotEvaluated
+                    | Kind::RateLimited
+                    | Kind::SubscriptionSlotsFull
+                    | Kind::ProviderCapacityFull
+                    | Kind::ReserveFloorRefused
+                    | Kind::GuardLineReached
+            )
+        })
+        .then(|| model.clone())
 }
 
 /// 全域與 worktree 還有容量（與 `resource_capacity_wait` 同一來源）；已滿時維持等待，不看訂閱滿格。

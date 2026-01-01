@@ -1,0 +1,2 @@
+- 合作式併行上限（#32、A3-13(a)）：agent job 環境於兩種部署固定 `CARGO_BUILD_JOBS=8`、`RUST_TEST_THREADS=8`（不被 launch.env 覆寫）；可信 CargoTest gate 的 `-j`／`--test-threads` 缺少時補 8、顯式 1～8 保留、超過 8 於驗證時拒絕。
+- 保證：未覆寫時 Cargo 編譯工作與 libtest 測試工作各最多 8。不保證：agent 刻意以參數或子命令環境覆寫、同 job 並行多個命令、rustc 內部執行緒與跨 job 總負載，也不保證時序測試不再失敗。

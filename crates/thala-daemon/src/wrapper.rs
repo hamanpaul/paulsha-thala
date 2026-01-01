@@ -2580,6 +2580,7 @@ mod m5_exit_p12_tests {
         "CARGO_PROFILE_DEV_DEBUG",
         "CARGO_PROFILE_TEST_DEBUG",
     ];
+    const PARALLEL_KEYS: [&str; 2] = ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"];
 
     fn p12_config(root: &Path, deployment: &str) -> DaemonConfig {
         let mut paths = crate::config::runtime_paths_from(root, root);
@@ -2685,12 +2686,14 @@ mod m5_exit_p12_tests {
             Some((24000, 24000)),
         );
         let pairs = container_cargo_pairs(DeploymentKind::Container);
+        let mut expected_pairs = CARGO_KEYS.map(|key| (key, "0")).to_vec();
+        expected_pairs.extend(PARALLEL_KEYS.map(|key| (key, "8")));
         assert_eq!(
             pairs
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str()))
                 .collect::<Vec<_>>(),
-            CARGO_KEYS.map(|key| (key, "0")).to_vec()
+            expected_pairs
         );
 
         let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
@@ -2719,13 +2722,20 @@ mod m5_exit_p12_tests {
             "PYTHONDONTWRITEBYTECODE",
         ]);
         expected.extend(CARGO_KEYS);
+        expected.extend(PARALLEL_KEYS);
         let actual = environment
             .keys()
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        assert_eq!(actual, expected, "§8.3 白名單加三個 cargo 鍵，不多不少");
+        assert_eq!(
+            actual, expected,
+            "§8.3 白名單加三個 cargo 鍵與兩個併行鍵，不多不少"
+        );
         for key in CARGO_KEYS {
             assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+        for key in PARALLEL_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("8"), "{key}");
         }
         assert!(!environment.contains_key("CARGO_TARGET_DIR"));
         assert!(environment
@@ -2734,12 +2744,15 @@ mod m5_exit_p12_tests {
         assert!(environment.contains_key("GIT_ALTERNATE_OBJECT_DIRECTORIES"));
 
         // 三個鍵晚於 launch.env 套用，launch.env 蓋不掉。
-        for key in CARGO_KEYS {
+        for key in CARGO_KEYS.into_iter().chain(PARALLEL_KEYS) {
             launch.env.insert(key.to_owned(), "1".to_owned());
         }
         let environment = super::job_environment_values(&launch, &config, &pairs).unwrap();
         for key in CARGO_KEYS {
             assert_eq!(environment.get(key).map(String::as_str), Some("0"), "{key}");
+        }
+        for key in PARALLEL_KEYS {
+            assert_eq!(environment.get(key).map(String::as_str), Some("8"), "{key}");
         }
     }
 
@@ -2749,12 +2762,23 @@ mod m5_exit_p12_tests {
         let config = p12_config(root.path(), "local");
         assert_eq!(config.deployment, DeploymentKind::Local);
         let pairs = container_cargo_pairs(DeploymentKind::Local);
-        assert!(pairs.is_empty(), "非 Container 部署不加任何鍵");
+        // Local 只加兩個併行鍵（A3-13(a)），不加 incremental 與 debug 設定。
+        assert_eq!(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect::<Vec<_>>(),
+            PARALLEL_KEYS.map(|key| (key, "8")).to_vec()
+        );
 
-        let launch = p12_harness_launch(root.path(), BTreeMap::new(), None);
+        let mut launch = p12_harness_launch(root.path(), BTreeMap::new(), None);
+        for key in PARALLEL_KEYS {
+            launch.env.insert(key.to_owned(), "16".to_owned());
+        }
         let with_pairs = super::job_environment_values(&launch, &config, &pairs).unwrap();
-        let without_pairs = super::job_environment_values(&launch, &config, &[]).unwrap();
-        assert_eq!(with_pairs, without_pairs, "Local 的 agent 環境與修正前相同");
+        for key in PARALLEL_KEYS {
+            assert_eq!(with_pairs.get(key).map(String::as_str), Some("8"), "{key}");
+        }
         for key in CARGO_KEYS {
             assert!(!with_pairs.contains_key(key), "{key}");
         }

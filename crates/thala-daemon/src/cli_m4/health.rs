@@ -316,7 +316,8 @@ fn period_secs(config: &DaemonConfig, kind: RefreshKind) -> Option<u64> {
             .filter(|period| *period > 0),
         RefreshKind::DiskSample => Some(DISK_SAMPLE_PERIOD_SECS),
         RefreshKind::DockerApiProbe
-            if config.deployment == crate::config::DeploymentKind::Container =>
+            if config.deployment == crate::config::DeploymentKind::Container
+                || (config.seeds_builtin_release() && config.core_uid.is_none()) =>
         {
             Some(config.docker_probe_secs)
         }
@@ -465,6 +466,39 @@ mod tests {
         assert!(!refresh_overdue(&config, &records, 1000, 1));
         config.deployment = crate::config::DeploymentKind::Container;
         assert!(refresh_overdue(&config, &records, 1000, 1));
+    }
+
+    #[test]
+    fn managed_local_docker_probe_freshness_depends_on_core_uid() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.managed_release = true;
+        config.core_uid = None;
+        config.docker_probe_secs = 10;
+        let records: Vec<_> = [
+            RefreshKind::AgentDiscovery,
+            RefreshKind::CredentialPoll,
+            RefreshKind::DiskSample,
+            RefreshKind::DockerApiProbe,
+        ]
+        .into_iter()
+        .map(|kind| RefreshFreshnessRecord {
+            kind,
+            last_ok_unix: Some(if kind == RefreshKind::DockerApiProbe {
+                100
+            } else {
+                131
+            }),
+            last_error: None,
+        })
+        .collect();
+        assert!(!refresh_overdue(&config, &records, 130, 100));
+        assert!(refresh_overdue(&config, &records, 131, 100));
+        config.core_uid = Some((123, 123));
+        assert!(!refresh_overdue(&config, &records, 131, 100));
+        config.core_uid = None;
+        config.managed_release = false;
+        assert!(!refresh_overdue(&config, &records, 131, 100));
     }
 
     #[test]

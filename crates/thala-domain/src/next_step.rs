@@ -5369,6 +5369,41 @@ pub(crate) fn apply_authorization(
                     context.candidates = candidates;
                     context.excluded = excluded;
                     context.reason = Some(reason.clone());
+                    if reason != ProduceReason::AlreadyRunning {
+                        if let (Some(policy), Some((candidates, unauthorized))) = (
+                            facts.scheduling.as_ref(),
+                            scheduling_candidates(
+                                facts,
+                                &stage_definition,
+                                stage_definition.persona,
+                                &reason,
+                            ),
+                        ) {
+                            let mut reasons = candidates
+                                .into_iter()
+                                .flat_map(|candidate| candidate.reasons)
+                                .collect::<Vec<_>>();
+                            reasons.extend(unauthorized);
+                            for entry in &reasons {
+                                if let Some(model) = &entry.agent_model {
+                                    if entry.kind != crate::scheduling::SelectionReasonKind::QuotaUnknownGuardNotEvaluated {
+                                        context.excluded.push((model.clone(), format!("策略：{}", scheduling_exclusion_description(entry.kind))));
+                                    }
+                                }
+                            }
+                            context.scheduling =
+                                Some(crate::scheduling::SchedulingSelectionTrace {
+                                    policy: crate::scheduling::SelectionPolicyRef {
+                                        revision: policy.revision.clone(),
+                                        policy_digest: policy.policy_digest,
+                                        profile: policy.profile,
+                                        activated_seq: policy.activated_seq,
+                                    },
+                                    reasons,
+                                    order: Vec::new(),
+                                });
+                        }
+                    }
                     selection_context.insert(stage.clone(), context);
                 }
                 let mut eligible = if local_gate_stage {
@@ -5390,6 +5425,40 @@ pub(crate) fn apply_authorization(
                         .cloned()
                         .collect::<Vec<_>>()
                 };
+                let mut waiting_candidate = false;
+                if !local_gate_stage && reason != ProduceReason::AlreadyRunning {
+                    if let Some((candidates, _)) = scheduling_candidates(
+                        facts,
+                        &stage_definition,
+                        stage_definition.persona,
+                        &reason,
+                    ) {
+                        use crate::scheduling::SelectionReasonKind as Kind;
+                        let first = candidates.iter().find(|candidate| {
+                            candidate.reasons.iter().all(|reason| {
+                                matches!(
+                                    reason.kind,
+                                    Kind::QuotaUnknownGuardNotEvaluated | Kind::RateLimited
+                                )
+                            })
+                        });
+                        if let Some(candidate) = first.filter(|candidate| {
+                            matches!(
+                                candidate.availability,
+                                AvailabilityDecision::WaitingOnly { .. }
+                            )
+                        }) {
+                            eligible = vec![candidate.agent_model.clone()];
+                            waiting_candidate = true;
+                        } else {
+                            eligible = candidates
+                                .iter()
+                                .filter(|candidate| candidate.eligible)
+                                .map(|candidate| candidate.agent_model.clone())
+                                .collect();
+                        }
+                    }
+                }
                 // A valid SemanticRepair may reuse the exact model from its referenced failed
                 // attempt, including Pi. A missing reference must not open the generic Pi lane.
                 if eligible.is_empty()
@@ -5425,6 +5494,34 @@ pub(crate) fn apply_authorization(
                         eligible.push(api);
                     }
                 }
+                if let (Some(policy), Some(api)) = (
+                    facts.scheduling.as_ref(),
+                    eligible.first().filter(|m| m.harness == "pi"),
+                ) {
+                    if let Err(kinds) =
+                        crate::scheduling::policy_eligibility(policy, stage_definition.persona, api)
+                    {
+                        if let Some(context) = selection_context.get_mut(&stage) {
+                            for kind in kinds {
+                                context.excluded.push((
+                                    api.clone(),
+                                    format!("策略：{}", scheduling_exclusion_description(kind)),
+                                ));
+                                if let Some(trace) = context.scheduling.as_mut() {
+                                    trace
+                                        .reasons
+                                        .push(crate::scheduling::SelectionReasonRecord {
+                                            agent_model: Some(api.clone()),
+                                            subscription: None,
+                                            kind,
+                                            detail: None,
+                                        });
+                                }
+                            }
+                        }
+                        eligible.clear();
+                    }
+                }
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;
@@ -5432,6 +5529,21 @@ pub(crate) fn apply_authorization(
                 let agent_model = if local_gate_stage {
                     AgentModel::local_gate()
                 } else if eligible.len() == 1 {
+                    if !waiting_candidate {
+                        if let Some(trace) = selection_context
+                            .get_mut(&stage)
+                            .and_then(|context| context.scheduling.as_mut())
+                        {
+                            trace
+                                .reasons
+                                .push(crate::scheduling::SelectionReasonRecord {
+                                    agent_model: Some(eligible[0].clone()),
+                                    subscription: None,
+                                    kind: crate::scheduling::SelectionReasonKind::SingleCandidate,
+                                    detail: None,
+                                });
+                        }
+                    }
                     eligible.remove(0)
                 } else {
                     let request = JudgmentRequest {
@@ -5462,6 +5574,36 @@ pub(crate) fn apply_authorization(
                             "agent model judgment value was invalid; deterministic fallback used"
                                 .into(),
                         ));
+                        if let Some(trace) = selection_context
+                            .get_mut(&stage)
+                            .and_then(|context| context.scheduling.as_mut())
+                        {
+                            trace.reasons.push(crate::scheduling::SelectionReasonRecord { agent_model: None, subscription: None, kind: crate::scheduling::SelectionReasonKind::JudgmentOutputNotCandidate, detail: None });
+                        }
+                    }
+                    if let Some(trace) = selection_context
+                        .get_mut(&stage)
+                        .and_then(|context| context.scheduling.as_mut())
+                    {
+                        let kind = match &outcome {
+                            JudgmentOutcome::Adopted => {
+                                crate::scheduling::SelectionReasonKind::JudgmentAdopted
+                            }
+                            JudgmentOutcome::Fallback => {
+                                crate::scheduling::SelectionReasonKind::JudgmentFallback
+                            }
+                            JudgmentOutcome::AskMainAgent(_) => {
+                                crate::scheduling::SelectionReasonKind::JudgmentAskMainAgent
+                            }
+                        };
+                        trace
+                            .reasons
+                            .push(crate::scheduling::SelectionReasonRecord {
+                                agent_model: selected.clone(),
+                                subscription: None,
+                                kind,
+                                detail: None,
+                            });
                     }
                     judgments.push(judgment_record(
                         request,
@@ -8178,6 +8320,31 @@ pub fn scheduling_candidates(
         })
         .collect();
     Some((candidates, unauthorized))
+}
+
+fn scheduling_exclusion_description(kind: crate::scheduling::SelectionReasonKind) -> &'static str {
+    use crate::scheduling::SelectionReasonKind as Kind;
+    match kind {
+        Kind::NotAuthorized => "未授權",
+        Kind::RoleMismatch => "角色不符",
+        Kind::BelowRoleMinTier => "低於角色最低 tier",
+        Kind::TierUnknown => "tier 未知",
+        Kind::AdapterUnsupported => "adapter 不支援",
+        Kind::OwnerDisabled => "owner 停用",
+        Kind::DispatchDisabled => "派工停用",
+        Kind::NotIndependent => "未滿足獨立性",
+        Kind::ReassignExcludesPrevious => "改派排除前次模型",
+        Kind::SemanticRepairKeepsModel => "語意修復保留原模型",
+        Kind::ReviewerHeadroomMissing => "缺少 reviewer 保留",
+        Kind::ReviewerNotHigher => "reviewer tier 不夠高",
+        Kind::WeeklyQuotaLow => "週額度不足",
+        Kind::FiveHourExhausted => "5h 額度耗盡",
+        Kind::SubscriptionDoctorUnavailable => "訂閱不可用",
+        Kind::ReserveFloorRefused => "預留額度不足",
+        Kind::GuardLineReached => "已達守門線",
+        Kind::RateLimited => "速率限制",
+        _ => "不符合策略",
+    }
 }
 
 fn model_independent(

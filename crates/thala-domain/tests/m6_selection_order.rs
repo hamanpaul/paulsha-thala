@@ -394,3 +394,550 @@ fn review_independence_and_tier_reasons_exclude_candidates() {
                 .any(|r| r.kind == Kind::ReviewerNotHigher)
     );
 }
+
+#[test]
+fn active_policy_is_recorded_in_selection_trace() {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let mut facts = ClaimFactsBuilder::new("policy-trace")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.authorization.allowed_agent_models = vec![model("claude", "claude-opus-5-5")];
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    assert!(!step.selection_traces.is_empty());
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|trace| trace.scheduling.is_some()));
+}
+
+#[test]
+fn policy_rejects_unsupported_adapter_in_derived_selection() {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let mut facts = ClaimFactsBuilder::new("policy-adapter")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    let unsupported = model("claude", "claude-sonnet-5-5");
+    let supported = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![unsupported.clone(), supported.clone()];
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &unsupported);
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    assert!(step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::ReadyJob(job) if job.agent_model == supported)));
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(
+            |r| r.kind == Kind::AdapterUnsupported && r.agent_model.as_ref() == Some(&unsupported)
+        )));
+}
+
+#[test]
+fn policy_exclusion_is_visible_in_existing_trace() {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let mut facts = ClaimFactsBuilder::new("policy-visible")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    let unsupported = model("claude", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models =
+        vec![unsupported.clone(), model("codex", "gpt-6.1-terra")];
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &unsupported);
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let Derivation::Continue(step) =
+        derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    assert!(step.selection_traces.values().any(|trace| trace
+        .excluded
+        .iter()
+        .any(|(m, reason)| m == &unsupported && reason == "策略：adapter 不支援")));
+}
+
+fn derived_facts() -> thala_domain::facts::ClaimFacts {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    let mut facts = ClaimFactsBuilder::new("policy-entry")
+        .queue_position(0, &[])
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    facts
+}
+
+fn derive(facts: &thala_domain::facts::ClaimFacts) -> thala_domain::next_step::NextStep {
+    use thala_domain::next_step::{derive_next_step, Derivation};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_testkit::builders::facts_git_for_test;
+    let Derivation::Continue(step) =
+        derive_next_step(facts, &facts_git_for_test(facts), &DeterministicFallback)
+    else {
+        panic!("意外結束")
+    };
+    step
+}
+
+#[test]
+fn no_policy_preserves_trace_and_selection() {
+    let mut facts = derived_facts();
+    let chosen = model("claude", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![chosen.clone()];
+    facts.scheduling = None;
+    let step = derive(&facts);
+    assert!(step
+        .selection_traces
+        .values()
+        .all(|trace| trace.scheduling.is_none()));
+    assert!(step.actions().iter().any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == chosen)));
+}
+
+#[test]
+fn guard_line_selects_next_authorized_model() {
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let second = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
+    facts.resources.subscriptions =
+        vec![obs(first.clone(), Some(15)), obs(second.clone(), Some(80))];
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::ReadyJob(job) if job.agent_model == second)));
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(|reason| reason.agent_model.as_ref() == Some(&first)
+            && reason.kind == Kind::GuardLineReached)));
+}
+
+#[test]
+fn waiting_first_blocks_and_waiting_second_is_excluded() {
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let second = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
+    let mut limited = obs(first.clone(), Some(80));
+    limited.rate_limited_retry_after_secs = Some(30);
+    facts.resources.subscriptions = vec![limited, obs(second.clone(), Some(80))];
+    struct NoJudgment;
+    impl thala_domain::ports::JudgmentPort for NoJudgment {
+        fn ask(
+            &self,
+            _: &thala_domain::judgment::JudgmentRequest,
+        ) -> thala_domain::judgment::JudgmentReply {
+            panic!("冷卻時不應呼叫判斷")
+        }
+    }
+    let thala_domain::next_step::Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &NoJudgment,
+        )
+    else {
+        panic!("意外結束")
+    };
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(_))));
+    facts.resources.subscriptions[0].rate_limited_retry_after_secs = None;
+    facts.resources.subscriptions[1].rate_limited_retry_after_secs = Some(30);
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == first)));
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(|reason| reason.agent_model.as_ref() == Some(&second)
+            && reason.kind == Kind::RateLimited)));
+}
+
+#[test]
+fn planner_policy_filters_role_and_tier_at_derivation() {
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let sonnet = model("claude", "claude-sonnet-5-5");
+    let opus = model("claude", "claude-opus-5-5");
+    facts.authorization.allowed_agent_models = vec![sonnet.clone(), opus.clone()];
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == opus)));
+    let reasons = &step
+        .selection_traces
+        .values()
+        .next()
+        .unwrap()
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons;
+    for kind in [Kind::RoleMismatch, Kind::BelowRoleMinTier] {
+        assert!(reasons
+            .iter()
+            .any(|r| r.agent_model.as_ref() == Some(&sonnet) && r.kind == kind));
+    }
+    assert!(reasons.iter().any(|r| r.kind == Kind::SingleCandidate));
+}
+
+#[test]
+fn planner_judgment_cannot_adopt_excluded_model() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::JudgmentPort;
+    struct Answer(QualificationKey);
+    impl JudgmentPort for Answer {
+        fn ask(&self, request: &JudgmentRequest) -> JudgmentReply {
+            assert!(
+                matches!(&request.input, thala_domain::judgment::JudgmentInput::AgentSelection { eligible, .. } if eligible.len() == 2)
+            );
+            JudgmentReply::Answer {
+                value: serde_json::json!({"harness":"claude", "model":"claude-sonnet-5-5"}),
+                qualification: self.0.clone(),
+            }
+        }
+    }
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let opus = model("claude", "claude-opus-5-5");
+    facts.authorization.allowed_agent_models = vec![
+        model("claude", "claude-sonnet-5-5"),
+        opus.clone(),
+        model("codex", "gpt-6.1-sol"),
+    ];
+    let key = QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "agent-model-selection".into(),
+        dataset_rev: "d".into(),
+    };
+    facts
+        .authorization
+        .auto_adopt_judgment
+        .insert(JudgmentPoint::AgentModelSelection, key.clone());
+    let Derivation::Continue(step) = derive_next_step(
+        &facts,
+        &thala_testkit::builders::facts_git_for_test(&facts),
+        &Answer(key),
+    ) else {
+        panic!("意外結束")
+    };
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == opus)));
+    let reasons = &step
+        .selection_traces
+        .values()
+        .next()
+        .unwrap()
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons;
+    assert!(reasons
+        .iter()
+        .any(|r| r.kind == Kind::JudgmentOutputNotCandidate));
+    assert!(reasons.iter().any(|r| r.kind == Kind::JudgmentFallback));
+}
+
+fn failed_review_facts(
+    previous: AgentModel,
+    failure: thala_domain::job::FailureClass,
+) -> thala_domain::facts::ClaimFacts {
+    use std::collections::BTreeMap;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, JobId, ReservationId};
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope, Shell,
+    };
+    let mut facts = ClaimFactsBuilder::new("policy-repair")
+        .accepted_candidate("tree-repair", "T0")
+        .build();
+    facts.scheduling = setup().scheduling;
+    facts.evidence.retain(|e| {
+        !e.criteria
+            .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-2"))
+    });
+    facts.authorization.independence = thala_domain::authorization::IndependenceRequirement::None;
+    facts.authorization.allowed_agent_models =
+        vec![model("codex", "gpt-6.1-terra"), previous.clone()];
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|s| s.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(facts.candidates[0].id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+        child_inputs: BTreeMap::new(),
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: facts.current_runtime_instance_id.clone(),
+        pid: 100,
+        process_start_time: 10,
+        process_group_id: 100,
+        nonce: "failed".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("failed-review"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: previous.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("failed-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(envelope.clone()),
+        current: true,
+    });
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: previous,
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(failure),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: None,
+    });
+    facts
+}
+
+#[test]
+fn d5_semantic_and_unknown_keep_original_model_at_derivation() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::NextAction;
+    let previous = model("claude", "claude-sonnet-5-5");
+    for failure in [FailureClass::OutputInvalid, FailureClass::Unknown] {
+        let step = derive(&failed_review_facts(previous.clone(), failure));
+        assert!(
+            step.actions()
+                .iter()
+                .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == previous)),
+            "{:?}",
+            step.actions()
+        );
+        assert!(step
+            .selection_traces
+            .values()
+            .any(|t| matches!(t.reason, Some(ProduceReason::SemanticRepair { .. }))));
+    }
+}
+
+#[test]
+fn semantic_repair_rejects_ineligible_original_including_pi() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::{BlockedReason, NextAction};
+    for previous in [
+        model("claude", "claude-haiku-5-5"),
+        model("pi", "claude-haiku-5-5"),
+    ] {
+        let mut facts = failed_review_facts(previous.clone(), FailureClass::OutputInvalid);
+        facts.authorization.api_fallback =
+            thala_domain::authorization::ApiFallback::AllowedAfterSubscriptions;
+        facts.resources.api_budget_remaining = thala_domain::budget::Units(100);
+        let step = derive(&facts);
+        assert!(
+            step.actions().iter().any(|a| matches!(
+                a,
+                NextAction::Blocked {
+                    reason: BlockedReason::NoEligibleAgentModel
+                }
+            )),
+            "{:?}",
+            step.actions()
+        );
+        assert!(!step
+            .actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(_))));
+        assert!(
+            step.selection_traces.values().any(|t| {
+                t.scheduling.as_ref().unwrap().reasons.iter().any(|r| {
+                    r.agent_model.as_ref() == Some(&previous) && r.kind == Kind::RoleMismatch
+                })
+            }),
+            "{:?}",
+            step.selection_traces
+        );
+    }
+}
+
+#[test]
+fn judgment_adoption_and_fallback_are_recorded() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::JudgmentPort;
+    struct Reply(JudgmentReply);
+    impl JudgmentPort for Reply {
+        fn ask(&self, _: &JudgmentRequest) -> JudgmentReply {
+            self.0.clone()
+        }
+    }
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let second = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), second.clone()];
+    let key = QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "agent-model-selection".into(),
+        dataset_rev: "d".into(),
+    };
+    facts
+        .authorization
+        .auto_adopt_judgment
+        .insert(JudgmentPoint::AgentModelSelection, key.clone());
+    for (reply, selected, kind) in [
+        (
+            JudgmentReply::Answer {
+                value: serde_json::to_value(&second).unwrap(),
+                qualification: key,
+            },
+            second,
+            Kind::JudgmentAdopted,
+        ),
+        (JudgmentReply::Unavailable, first, Kind::JudgmentFallback),
+    ] {
+        let Derivation::Continue(step) = derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &Reply(reply),
+        ) else {
+            panic!("意外結束")
+        };
+        assert!(step
+            .actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == selected)));
+        assert!(step.selection_traces.values().any(|t| t
+            .scheduling
+            .as_ref()
+            .unwrap()
+            .reasons
+            .iter()
+            .any(|r| r.kind == kind)));
+    }
+}

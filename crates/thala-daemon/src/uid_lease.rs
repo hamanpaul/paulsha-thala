@@ -2178,7 +2178,7 @@ fn scan_proc_uids_reading(
 
 // 直接部署回收的準備函式；接線由後續工作處理。
 #[cfg(target_os = "linux")]
-mod direct_process {
+pub(crate) mod direct_process {
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2196,7 +2196,7 @@ mod direct_process {
         cgroup: Option<PathBuf>,
     }
 
-    fn parse_cgroup(text: &str) -> Option<PathBuf> {
+    pub(crate) fn parse_cgroup(text: &str) -> Option<PathBuf> {
         let path = Path::new(text.lines().find_map(|line| line.strip_prefix("0::"))?);
         if !path.is_absolute()
             || path.components().any(|c| {
@@ -2210,11 +2210,11 @@ mod direct_process {
         }
         Some(path.to_path_buf())
     }
-    pub(super) fn deployment_cgroup_at(root: &Path) -> Option<PathBuf> {
+    pub(crate) fn deployment_cgroup_at(root: &Path) -> Option<PathBuf> {
         let path = parse_cgroup(&fs::read_to_string(root.join("self/cgroup")).ok()?)?;
         (path != Path::new("/")).then_some(path)
     }
-    pub(super) fn cgroup_contains(group: &Path, process: &Path) -> bool {
+    pub(crate) fn cgroup_contains(group: &Path, process: &Path) -> bool {
         process.starts_with(group)
     }
     fn identity(root: &Path, pid: u32) -> io::Result<(Vec<u32>, char, u64)> {

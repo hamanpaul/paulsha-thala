@@ -376,3 +376,85 @@ fn slices_each_state_and_active_jobs() {
     assert_eq!(v.active_attempt_job_ids, ["j1", "j2"]);
     assert_eq!(v.active_attempt_count(), 2);
 }
+
+#[test]
+fn owner_ruling_binds_valid_retire_evidence() {
+    let t = tempfile::tempdir().unwrap();
+    let reference = retire(t.path(), "r1", "w");
+    let evidence = json!({"schema": "cortex-work-retire-delivered/v2", "repo": REPO, "work_id": "w", "run_id": "r1"});
+    let ruling = CortexOwnerRulingRecord {
+        ruling: "Q27".into(),
+        run_id: "r1".into(),
+        retire_evidence_sha256: canonical_json_hash(&evidence),
+    };
+    let run = with_ev(wf("r1", "w", Some("superseded")), vec![reference]);
+    write_doc(t.path(), &doc(vec![run.clone()], vec![], vec![]));
+    let baseline = scan_cortex_root(t.path()).unwrap();
+    assert_eq!(codes(&baseline), ["retire_only"]);
+    let view = scan_cortex_root_with_rulings(t.path(), std::slice::from_ref(&ruling)).unwrap();
+    assert_eq!(view.reject_works, 1);
+    assert!(view.undecided.is_empty());
+    assert_eq!(
+        view.owner_rulings_applied.as_slice(),
+        std::slice::from_ref(&ruling)
+    );
+    for changed in [
+        CortexOwnerRulingRecord {
+            run_id: "other".into(),
+            ..ruling.clone()
+        },
+        CortexOwnerRulingRecord {
+            retire_evidence_sha256: "0".repeat(64),
+            ..ruling.clone()
+        },
+    ] {
+        let view = scan_cortex_root_with_rulings(t.path(), std::slice::from_ref(&changed)).unwrap();
+        assert_eq!(codes(&view), ["retire_only"]);
+        assert_eq!(view.owner_rulings_unused, [changed]);
+    }
+    for invalid in [
+        CortexOwnerRulingRecord {
+            run_id: String::new(),
+            ..ruling.clone()
+        },
+        CortexOwnerRulingRecord {
+            retire_evidence_sha256: "A".repeat(64),
+            ..ruling.clone()
+        },
+    ] {
+        assert!(scan_cortex_root_with_rulings(t.path(), &[invalid]).is_err());
+    }
+    assert!(scan_cortex_root_with_rulings(t.path(), &[ruling.clone(), ruling.clone()]).is_err());
+    for runs in [
+        vec![run.clone(), wf("r2", "w", Some("ongoing"))],
+        vec![run.clone(), done_run(t.path(), "r2", "w", false)],
+        vec![with_ev(
+            run.clone(),
+            vec![
+                retire(t.path(), "r1", "w"),
+                abandon(t.path(), "r1", "w", false),
+            ],
+        )],
+    ] {
+        write_doc(t.path(), &doc(runs, vec![], vec![]));
+        let plain = scan_cortex_root(t.path()).unwrap();
+        let mut bound =
+            scan_cortex_root_with_rulings(t.path(), std::slice::from_ref(&ruling)).unwrap();
+        assert_eq!(
+            bound.owner_rulings_unused.as_slice(),
+            std::slice::from_ref(&ruling)
+        );
+        bound.owner_rulings_unused.clear();
+        assert_eq!(plain, bound);
+    }
+    put(
+        t.path(),
+        "evidence/work-retire-delivered/r1-aa.json",
+        b"{\"schema\":\"bad\"}",
+    );
+    write_doc(t.path(), &doc(vec![run], vec![], vec![]));
+    let plain = scan_cortex_root(t.path()).unwrap();
+    let mut bound = scan_cortex_root_with_rulings(t.path(), &[ruling]).unwrap();
+    bound.owner_rulings_unused.clear();
+    assert_eq!(plain, bound);
+}

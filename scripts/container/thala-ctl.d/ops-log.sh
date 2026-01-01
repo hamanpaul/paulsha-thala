@@ -82,7 +82,7 @@ thala_ctl_is_readonly() {
     exec)
       local sub="${pos[0]:-}"
       case "$sub" in
-        status|inspect|events)
+        status|inspect|events|decision-queue|next-step)
           return 0
           ;;
         report)

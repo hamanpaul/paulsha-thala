@@ -1524,3 +1524,170 @@ fn derived_ready_excludes_own_reservation_from_order_and_reconciles() {
     facts.jobs.clear();
     assert_eq!(selected(&facts), b);
 }
+
+#[test]
+fn api_is_last_and_explains_its_decision() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::{BlockedReason, NextAction, WaitingCondition};
+    let mut facts = derived_facts();
+    let subscription = model("claude", "claude-sonnet-5-5");
+    let pi = model("pi", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![subscription.clone(), pi.clone()];
+    facts.resources.provider_of_model.insert(
+        pi.clone(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    facts.resources.subscriptions = vec![obs(subscription.clone(), Some(80))];
+    let has_reason = |step: &thala_domain::next_step::NextStep, kind| {
+        step.selection_traces.values().any(|t| {
+            t.scheduling
+                .as_ref()
+                .unwrap()
+                .reasons
+                .iter()
+                .any(|r| r.kind == kind)
+        })
+    };
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == subscription)));
+    assert!(has_reason(&step, Kind::ApiDeferredSubscriptionFirst));
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(5);
+    let step = derive(&facts);
+    assert!(
+        step.actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == pi)),
+        "{step:#?}"
+    );
+    assert!(has_reason(&step, Kind::ApiNoSubscriptionApplicable));
+    assert!(has_reason(&step, Kind::WeeklyQuotaLow));
+    facts.authorization.api_fallback = ApiFallback::Forbidden;
+    let step = derive(&facts);
+    assert!(has_reason(&step, Kind::ApiNotAuthorized));
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(0);
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Blocked {
+            reason: BlockedReason::NoEligibleAgentModel,
+            ..
+        }
+    )));
+    assert!(has_reason(&step, Kind::ApiBudgetInsufficient));
+    facts.resources.api_budget_remaining = Units(100);
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &pi);
+    assert!(has_reason(&derive(&facts), Kind::AdapterUnsupported));
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .push(pi);
+    facts.resources.subscriptions[0].weekly_remaining_pct = Some(80);
+    facts.resources.subscriptions[0].rate_limited_retry_after_secs = Some(30);
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|a| matches!(
+        a,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+}
+
+#[test]
+fn api_ignores_waiting_subscription_that_fails_quota_checks() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    let subscription = model("claude", "claude-sonnet-5-5");
+    let pi = model("pi", "claude-sonnet-5-5");
+    facts.authorization.allowed_agent_models = vec![subscription.clone(), pi.clone()];
+    facts.resources.provider_of_model.insert(
+        pi.clone(),
+        thala_domain::measurement::ProviderClassKind::Unclassified,
+    );
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    for (remaining, expected) in [(5, Kind::WeeklyQuotaLow), (15, Kind::GuardLineReached)] {
+        let mut observation = obs(subscription.clone(), Some(remaining));
+        observation.rate_limited_retry_after_secs = Some(30);
+        facts.resources.subscriptions = vec![observation];
+        let step = derive(&facts);
+        assert!(
+            step.actions()
+                .iter()
+                .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == pi)),
+            "{step:#?}"
+        );
+        let reasons = &step
+            .selection_traces
+            .values()
+            .next()
+            .unwrap()
+            .scheduling
+            .as_ref()
+            .unwrap()
+            .reasons;
+        assert!(reasons
+            .iter()
+            .any(|r| r.kind == Kind::ApiNoSubscriptionApplicable));
+        assert!(reasons
+            .iter()
+            .any(|r| r.agent_model.as_ref() == Some(&subscription) && r.kind == expected));
+    }
+}
+
+#[test]
+fn api_skips_unsupported_pi_and_selects_later_supported_pi() {
+    use thala_domain::authorization::ApiFallback;
+    use thala_domain::budget::Units;
+    use thala_domain::next_step::NextAction;
+
+    let mut facts = derived_facts();
+    let subscription = model("claude", "claude-sonnet-5-5");
+    let unsupported = model("pi", "claude-sonnet-5-5");
+    let supported = model("pi", "claude-haiku-5-5");
+    facts.authorization.allowed_agent_models =
+        vec![subscription.clone(), unsupported.clone(), supported.clone()];
+    facts.authorization.api_fallback = ApiFallback::AllowedAfterSubscriptions;
+    facts.resources.api_budget_remaining = Units(100);
+    facts.resources.subscriptions = vec![obs(subscription, Some(5))];
+    for pi in [&unsupported, &supported] {
+        facts.resources.provider_of_model.insert(
+            pi.clone(),
+            thala_domain::measurement::ProviderClassKind::Unclassified,
+        );
+    }
+    facts
+        .scheduling
+        .as_mut()
+        .unwrap()
+        .adapter_supported
+        .retain(|m| m != &unsupported);
+    let step = derive(&facts);
+    assert!(
+        step.actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::ReadyJob(j) if j.agent_model == supported)),
+        "{step:#?}"
+    );
+    assert!(step.selection_traces.values().any(|trace| trace
+        .scheduling
+        .as_ref()
+        .unwrap()
+        .reasons
+        .iter()
+        .any(|reason| reason.agent_model.as_ref() == Some(&unsupported)
+            && reason.kind == Kind::AdapterUnsupported)));
+}

@@ -5639,7 +5639,63 @@ pub(crate) fn apply_authorization(
                     && !local_gate_stage
                     && !matches!(&reason, ProduceReason::SemanticRepair { .. })
                 {
-                    if let Some(api) = api_lane_pi(
+                    if let Some(policy) = facts.scheduling.as_ref() {
+                        if facts.authorization.api_fallback
+                            == ApiFallback::AllowedAfterSubscriptions
+                            && facts.resources.api_budget_remaining.0 > 0
+                        {
+                            for api in
+                                facts
+                                    .authorization
+                                    .allowed_agent_models
+                                    .iter()
+                                    .filter(|model| {
+                                        model.harness == "pi"
+                                            && reassign_from.as_ref() != Some(*model)
+                                            && model_independent(
+                                                facts,
+                                                reconciled,
+                                                &stage_definition,
+                                                model,
+                                            )
+                                    })
+                            {
+                                match crate::scheduling::policy_eligibility(
+                                    policy,
+                                    stage_definition.persona,
+                                    api,
+                                ) {
+                                    Ok(_) => {
+                                        eligible.push(api.clone());
+                                        break;
+                                    }
+                                    Err(kinds) => {
+                                        if let Some(context) = selection_context.get_mut(&stage) {
+                                            for kind in kinds {
+                                                context.excluded.push((
+                                                    api.clone(),
+                                                    format!(
+                                                        "策略：{}",
+                                                        scheduling_exclusion_description(kind)
+                                                    ),
+                                                ));
+                                                if let Some(trace) = context.scheduling.as_mut() {
+                                                    trace.reasons.push(
+                                                        crate::scheduling::SelectionReasonRecord {
+                                                            agent_model: Some(api.clone()),
+                                                            subscription: None,
+                                                            kind,
+                                                            detail: None,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(api) = api_lane_pi(
                         facts,
                         reconciled,
                         &stage_definition,
@@ -5675,6 +5731,61 @@ pub(crate) fn apply_authorization(
                             }
                         }
                         eligible.clear();
+                    }
+                }
+                // api_deferred_subscription_first 與 api_no_subscription_applicable
+                // 只描述一般選模，語意修復沿用既有模型路徑。
+                if facts.scheduling.is_some()
+                    && !local_gate_stage
+                    && !matches!(
+                        reason,
+                        ProduceReason::SemanticRepair { .. } | ProduceReason::AlreadyRunning
+                    )
+                {
+                    use crate::scheduling::{SelectionReasonKind as Kind, SelectionReasonRecord};
+                    let pi = facts
+                        .authorization
+                        .allowed_agent_models
+                        .iter()
+                        .find(|model| model.harness == "pi");
+                    if let Some(trace) = selection_context
+                        .get_mut(&stage)
+                        .and_then(|context| context.scheduling.as_mut())
+                    {
+                        let kind = if !eligible.is_empty()
+                            && !waiting_candidate
+                            && eligible[0].harness != "pi"
+                            && pi.is_some()
+                        {
+                            Some(Kind::ApiDeferredSubscriptionFirst)
+                        } else if eligible.first().is_some_and(|model| model.harness == "pi") {
+                            Some(Kind::ApiNoSubscriptionApplicable)
+                        } else if eligible.is_empty()
+                            && (pi.is_none()
+                                || facts.authorization.api_fallback
+                                    != ApiFallback::AllowedAfterSubscriptions)
+                        {
+                            Some(Kind::ApiNotAuthorized)
+                        } else if eligible.is_empty()
+                            && pi.is_some()
+                            && facts.resources.api_budget_remaining.0 == 0
+                        {
+                            Some(Kind::ApiBudgetInsufficient)
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = kind {
+                            trace.reasons.push(SelectionReasonRecord {
+                                agent_model: if kind == Kind::ApiNoSubscriptionApplicable {
+                                    eligible.first().cloned()
+                                } else {
+                                    pi.cloned()
+                                },
+                                subscription: None,
+                                kind,
+                                detail: None,
+                            });
+                        }
                     }
                 }
                 if eligible.is_empty() {
@@ -8466,11 +8577,21 @@ pub fn scheduling_candidates(
         let (availability, diagnostic) = if let Some(subscription) = subscription {
             let mut demand = stage_quota_demand(facts, &stage.id, persona);
             demand.max_used_pct = scheduling.guard_line(&subscription.subscription);
-            let (decision, gate) = crate::resource::decide_availability_with_quota_gate(
+            let (mut decision, mut gate) = crate::resource::decide_availability_with_quota_gate(
                 subscription,
                 &facts.resources.subscription_reservations,
                 &demand,
             );
+            let waiting = decision.clone();
+            if matches!(waiting, AvailabilityDecision::WaitingOnly { .. }) {
+                let mut without_rate_limit = subscription.clone();
+                without_rate_limit.rate_limited_retry_after_secs = None;
+                (decision, gate) = crate::resource::decide_availability_with_quota_gate(
+                    &without_rate_limit,
+                    &facts.resources.subscription_reservations,
+                    &demand,
+                );
+            }
             match (&decision, gate) {
                 (AvailabilityDecision::AvailableQuotaUnknown, _) => {
                     add(Kind::QuotaUnknownGuardNotEvaluated, None)
@@ -8491,6 +8612,15 @@ pub fn scheduling_candidates(
                 }
                 (AvailabilityDecision::WaitingOnly { .. }, _) => add(Kind::RateLimited, None),
                 _ => {}
+            }
+            if matches!(waiting, AvailabilityDecision::WaitingOnly { .. })
+                && matches!(
+                    decision,
+                    AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+                )
+            {
+                add(Kind::RateLimited, None);
+                decision = waiting;
             }
             (decision, None)
         } else {

@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- CLI 的 `--file`／`--answer` 讀入改為先判定解析後的目標：必須是一般檔且不超過 4 MiB（讀取期間變大也視為超量）；FIFO、裝置檔與超量輸入在開檔前或讀取時即以「輸入檔案過大或不是一般檔」退出 2，不再無限讀取或阻塞，且不寫入任何資料列。symlink 仍跟隨到目標判定；路徑不存在或無法讀取維持「輸入檔案無法讀取」。
 - Core tick 對同一 claim 的 repo mismatch 與 `gate bootstrap failed` 日誌改為去重：同一狀態每 tick 只印一次，訊息內容改變或狀態恢復後再出現才重新印出；claim 結案時一併清除去重狀態。略過 claim、bootstrap 失敗後照常進入 `process_claim` 的流程不變。
 - SQLite 寫鎖等待逾時改回可辨識的 `StoreError::WriteLockTimeout { waited_ms, stalled }`（無進度期限或總上限先到，`stalled` 區分兩者）；CLI 對此變體顯示「資料庫忙碌（等待寫鎖逾時），請稍後重試」並退出 4，供使用者稍後重試。其他 busy／locked 錯誤維持原樣，既有 busy 重試分類（`is_busy_or_locked`）對此變體仍視為暫時性競爭。
 - `thala-ctl restore-backup` 首行結論保留具體原因：結論與提示改寫到 stdout，非法備份檔名為 `FAILED`（退出碼 2）、容器執行中與缺少 `THALA_IMAGE` 為 `REFUSED`（退出碼 3）、還原失敗為 `FAILED` 並附 docker run 退出碼（退出碼 4）。

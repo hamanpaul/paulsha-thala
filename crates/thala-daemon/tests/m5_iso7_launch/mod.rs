@@ -84,6 +84,7 @@ struct Iso7 {
     connection: StoreConnectionReceipt,
     discovery: DiscoveryRecord,
     probe: PathBuf,
+    local_uid: bool,
 }
 
 impl Iso7 {
@@ -122,11 +123,25 @@ impl Iso7 {
             config,
             connection,
             discovery,
+            local_uid: false,
         };
         for claim in claims {
             fixture.install(claim);
         }
         fixture.set_probe(&[], Probe::Clean);
+        fixture
+    }
+
+    /// Local UID 租約測試以目前 UID 擁有準備目錄，租約池仍使用合成 UID。
+    fn local_uid(claims: &[&str]) -> Self {
+        let mut fixture = Self::new(DeploymentKind::Local, claims);
+        fixture.local_uid = true;
+        let (uid, gid) = thala_daemon::platform::unix::current_uid_gid();
+        fixture.config.core_uid = Some((uid, gid));
+        fixture
+            .config
+            .persona_uids
+            .insert(Persona::Planner, (uid, gid));
         fixture
     }
 
@@ -361,7 +376,7 @@ impl Iso7 {
         doctor: &mut Vec<DoctorEntry>,
     ) -> std::io::Result<()> {
         let mut wrappers = Vec::new();
-        let isolation = if self.config.deployment == DeploymentKind::Container {
+        let isolation = if self.config.deployment == DeploymentKind::Container || self.local_uid {
             JobIsolation::UidSeparated
         } else {
             JobIsolation::SameUidOptIn
@@ -1071,6 +1086,124 @@ fn m5_iso7_launch_prepare_refusals_record_incident_and_halt_all_launches() {
         assert_refused_and_halted(&fixture, kind, "launch_prepare", kind);
         thala_daemon::uid_lease::test_set_live_pids(None);
     }
+}
+
+/// Local UID 租約的三種準備拒絕都必須全域停派。
+#[test]
+fn local_uid_launch_prepare_refusals_halt_all_launches() {
+    for kind in ["lease_unsafe", "credential_failed", "missing"] {
+        let fixture = Iso7::local_uid(&[CLAIM_A, CLAIM_B]);
+        let _guards = fixture.guards();
+        let _lease = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+        match kind {
+            "lease_unsafe" => thala_daemon::uid_lease::test_set_live_pids(Some(vec![4242])),
+            "credential_failed" => fs::create_dir_all(
+                Path::new(&fixture.config.paths.credential_cache_dir).join(".codex/auth.json"),
+            ).unwrap(),
+            _ => fixture.connection.execute_batch(
+                "CREATE TEMP TRIGGER iso7_local_allowlist_failure BEFORE INSERT ON egress_resolutions
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            ).unwrap(),
+        }
+        let tree = StopLineProcessTree::new();
+        fixture.tick(&tree).unwrap();
+        assert_eq!(tree.spawn_count(), 0, "{kind}");
+        let a = fixture.job(CLAIM_A, 1);
+        let b = fixture.job(CLAIM_B, 1);
+        let incidents = fixture.incidents();
+        assert_eq!(incidents.len(), 1, "{kind}");
+        assert_eq!(
+            (
+                &incidents[0].1,
+                incidents[0].3.as_str(),
+                incidents[0].4.as_str()
+            ),
+            (&a.r#ref, "launch_prepare", kind)
+        );
+        assert!(matches!(a.state, JobState::Ready) && fixture.lease(&a.r#ref).is_some());
+        assert!(matches!(b.state, JobState::Ready) && fixture.lease(&b.r#ref).is_none());
+        let archives = fixture.archive_count();
+        let second = StopLineProcessTree::new();
+        fixture.tick(&second).unwrap();
+        assert_eq!(second.spawn_count(), 0, "{kind}");
+        assert_eq!(fixture.archive_count(), archives, "{kind}");
+        assert_eq!(fixture.incidents().len(), 1, "{kind}");
+        thala_daemon::uid_lease::test_set_live_pids(None);
+    }
+}
+
+/// Local UID 授權交易對本輪新事故與讀取失敗均拒絕後續 job。
+#[test]
+fn local_uid_authorize_rechecks_incidents() {
+    for unreadable in [false, true] {
+        let fixture = Iso7::local_uid(&[CLAIM_A, CLAIM_B]);
+        let _guards = fixture.guards();
+        let _lease = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+        let a = fixture.job(CLAIM_A, 1);
+        let b = fixture.job(CLAIM_B, 1).r#ref;
+        let tree = MidRoundIncidentTree {
+            inner: StopLineProcessTree::new(),
+            state_db: PathBuf::from(&fixture.config.paths.state_db),
+            at: a.r#ref,
+            claim: a.claim,
+            unreadable,
+        };
+        fixture.tick(&tree).unwrap();
+        assert_eq!(tree.inner.spawn_count(), 1);
+        assert!(!fixture.pending(&b) && fixture.lease(&b).is_none());
+        let next = StopLineProcessTree::new();
+        assert_eq!(fixture.launch(&next).is_err(), unreadable);
+        assert_eq!(next.spawn_count(), 0);
+    }
+}
+
+/// owner retry 裁決後，另一張 claim 可繼續派工。
+#[test]
+fn local_uid_owner_retry_releases_global_halt() {
+    let fixture = Iso7::local_uid(&[CLAIM_A, CLAIM_B]);
+    let _guards = fixture.guards();
+    let _lease = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+    thala_daemon::uid_lease::test_set_live_pids(Some(vec![4242]));
+    fixture.tick(&StopLineProcessTree::new()).unwrap();
+    thala_daemon::uid_lease::test_set_live_pids(Some(Vec::new()));
+    let incident = fixture.unresolved().remove(0);
+    thala_store::write::resolve_isolation_incident(
+        &fixture.connection,
+        &incident,
+        "retry",
+        "owner retry",
+        now(),
+        0,
+    )
+    .unwrap();
+    let tree = StopLineProcessTree::new();
+    fixture.tick(&tree).unwrap();
+    thala_daemon::uid_lease::test_set_live_pids(None);
+    assert_eq!(tree.spawn_count(), 1);
+    assert!(fixture.unresolved().is_empty());
+}
+
+/// 未啟用 Local 租約時，即使池非空且有未裁決事故也照常派工。
+#[test]
+fn local_uid_lease_disabled_does_not_halt() {
+    let fixture = Iso7::local_uid(&[CLAIM_A, CLAIM_B]);
+    let _guards = fixture.guards();
+    let _lease = thala_daemon::launch::override_local_uid_lease_for_test(Some(false));
+    let b = fixture.job(CLAIM_B, 1);
+    thala_store::write::record_isolation_incident(
+        &fixture.connection,
+        &b.r#ref,
+        &b.claim,
+        "launch_prepare",
+        "lease_unsafe",
+        "synthetic",
+        now(),
+    )
+    .unwrap();
+    let tree = StopLineProcessTree::new();
+    fixture.tick(&tree).unwrap();
+    assert_eq!(tree.spawn_count(), 2);
+    assert_eq!(fixture.unresolved().len(), 1);
 }
 
 /// ISO-7 (1)：事故寫入失敗 → 本輪後續 job 不 launch（job 仍照舊封存、清除登記）；寫入恢復後下一輪重試同一

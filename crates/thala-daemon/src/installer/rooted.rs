@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub(in crate::installer) struct Root {
@@ -109,6 +109,40 @@ impl Root {
             return Err(InstallerError::OutsideRoot);
         }
         Ok(())
+    }
+    fn mode_file(&self, path: &str) -> Result<(File, fs::Metadata), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(anchor(&parent).join(name))
+            .map_err(error)?;
+        let metadata = file.metadata().map_err(error)?;
+        self.validate(&metadata)?;
+        Ok((file, metadata))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn mode(&self, path: &str) -> Result<(u64, u64, u32), InstallerError> {
+        let (_, metadata) = self.mode_file(path)?;
+        Ok((metadata.dev(), metadata.ino(), metadata.mode() & 0o7777))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn set_mode(
+        &self,
+        path: &str,
+        device: u64,
+        inode: u64,
+        mode: u32,
+    ) -> Result<u32, InstallerError> {
+        if mode > 0o7777 {
+            return Err(InstallerError::OutsideRoot);
+        }
+        let (file, metadata) = self.mode_file(path)?;
+        if metadata.dev() != device || metadata.ino() != inode {
+            return Err(InstallerError::OutsideRoot);
+        }
+        fs::set_permissions(anchor(&file), fs::Permissions::from_mode(mode)).map_err(error)?;
+        Ok(metadata.mode() & 0o7777)
     }
     fn file(&self, path: &Path, write: bool) -> Result<File, InstallerError> {
         let (parent, name) = self.parent(path)?;
@@ -429,5 +463,63 @@ mod in_directory_surface {
         refused(root.unlink_symlink("alias/link", id, target.as_os_str()));
         assert_eq!(fs::read_link(&link).unwrap(), target);
         assert_eq!(fs::read(&target).unwrap(), b"x");
+    }
+    #[test]
+    fn mode_round_trip_and_rejections() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, root) = root_with_workspace();
+        let ws = dir.path().join("workspace");
+        fs::write(ws.join("file"), b"data").unwrap();
+        fs::create_dir(ws.join("dir")).unwrap();
+        for name in ["file", "dir"] {
+            let path = format!("workspace/{name}");
+            let metadata = fs::symlink_metadata(ws.join(name)).unwrap();
+            let (device, inode, mode) = root.mode(&path).unwrap();
+            assert_eq!(
+                (device, inode, mode),
+                (metadata.dev(), metadata.ino(), metadata.mode() & 0o7777)
+            );
+            assert_eq!(root.set_mode(&path, device, inode, 0).unwrap(), mode);
+            assert_eq!(root.set_mode(&path, device, inode, 0).unwrap(), 0);
+            assert_eq!(root.mode(&path).unwrap(), (device, inode, 0));
+            assert_eq!(root.set_mode(&path, device, inode, mode).unwrap(), 0);
+        }
+        let (dev, ino, _) = root.mode("workspace/file").unwrap();
+        fs::rename(ws.join("file"), ws.join("old")).unwrap();
+        fs::write(ws.join("file"), b"new").unwrap();
+        let before = fs::metadata(ws.join("file")).unwrap().permissions().mode();
+        assert!(root.set_mode("workspace/file", dev, ino, 0).is_err());
+        assert!(root.set_mode("workspace/file", dev, ino, 0o10000).is_err());
+        assert_eq!(
+            fs::metadata(ws.join("file")).unwrap().permissions().mode(),
+            before
+        );
+        assert_eq!(fs::read(ws.join("file")).unwrap(), b"new");
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("target"), b"outside").unwrap();
+        for (name, target) in [
+            ("inside", ws.join("file")),
+            ("outside", outside.path().join("target")),
+        ] {
+            let before = fs::metadata(&target).unwrap().permissions().mode();
+            symlink(&target, ws.join(name)).unwrap();
+            assert!(root.mode(&format!("workspace/{name}")).is_err());
+            assert!(root
+                .set_mode(&format!("workspace/{name}"), dev, ino, 0)
+                .is_err());
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode(), before);
+            assert_eq!(fs::read_link(ws.join(name)).unwrap(), target);
+        }
+        symlink(&ws, dir.path().join("alias")).unwrap();
+        assert!(root.mode("alias/file").is_err());
+        assert!(root.set_mode("alias/file", dev, ino, 0).is_err());
+        let fifo = ws.join("fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(root.mode("workspace/fifo").is_err());
+        assert!(root.set_mode("workspace/fifo", dev, ino, 0).is_err());
     }
 }

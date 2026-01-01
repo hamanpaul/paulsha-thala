@@ -1,4 +1,4 @@
-//! UID 租約（規格 §8.1）；Local 回收目前只判定保留條件。
+//! UID 租約（規格 §8.1）；容器與持有租約列的 Local 共用租約處理。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -88,13 +88,14 @@ fn set_attempt_group_mode(path: &Path) -> io::Result<()> {
     set_mode(path, 0o2750)
 }
 
-/// In container mode, create the attempt directories for the durable launch transaction's lease.
+/// 為持有租約的 attempt 建立目錄並交付身分。
 pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef) -> io::Result<()> {
-    if config.deployment != DeploymentKind::Container {
-        return Ok(());
-    }
     let Some((uid, gid)) = active_lease_identity(connection, job)? else {
-        return Err(io::Error::other("container job has no active UID lease"));
+        return if config.deployment == DeploymentKind::Container {
+            Err(io::Error::other("container job has no active UID lease"))
+        } else {
+            Ok(())
+        };
     };
     if !lease_identity_safe(config, uid, gid)
         || ((current_uid() == Some(0) || fake_pid_override().is_some())
@@ -185,7 +186,7 @@ pub(crate) fn collection_allowed(
     config: &DaemonConfig,
     job: &JobRef,
 ) -> io::Result<bool> {
-    if config.deployment == DeploymentKind::Container
+    if (config.deployment == DeploymentKind::Container || has_lease(connection, job)?)
         && active_lease_identity(connection, job)?.is_none()
     {
         return Ok(false);
@@ -1941,6 +1942,16 @@ fn job_collected(connection: &Connection, job: &JobRef) -> io::Result<bool> {
     Ok(collected == Some(1))
 }
 
+fn has_lease(connection: &Connection, job: &JobRef) -> io::Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM uid_leases WHERE job_id = ?1 AND attempt = ?2)",
+            params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
 pub(crate) fn active_lease_identity(
     connection: &Connection,
     job: &JobRef,
@@ -3392,6 +3403,140 @@ mod tests {
         assert!(!processes_cleared(&connection, &job).unwrap());
         thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
         assert!(processes_cleared(&connection, &job).unwrap());
+    }
+
+    #[test]
+    fn local_lease_collection_and_materialization() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let key = attempt_key(&job);
+        let home = Path::new(&config.paths.job_home_root).join(&key);
+        fs::create_dir_all(&home).unwrap();
+        assert!(!collection_allowed(&connection, &config, &job).unwrap());
+        test_set_live_pids(Some(vec![7]));
+        assert!(lease_apply(&connection, &config, &job).is_err());
+        assert!(!Path::new(&config.paths.attempt_objects_root)
+            .join(&key)
+            .exists());
+        test_set_live_pids(Some(vec![]));
+        connection
+            .execute("UPDATE uid_leases SET pool='candidate_test'", [])
+            .unwrap();
+        lease_apply(&connection, &config, &job).unwrap();
+        let objects = Path::new(&config.paths.attempt_objects_root).join(&key);
+        for n in 0..=255 {
+            assert!(objects.join(format!("{n:02x}")).is_dir());
+        }
+        for name in ["pack", "info"] {
+            assert!(objects.join(name).is_dir());
+        }
+        assert!(home.join(".gitconfig").is_file());
+        assert!(Path::new(&config.paths.job_tmp_root).join(&key).is_dir());
+        let candidate = Path::new(&config.paths.candidate_test_root).join(&key);
+        for name in ["home", "tmp", "state"] {
+            assert!(candidate.join(name).is_dir());
+        }
+        assert!(candidate.join("home/.gitconfig").is_file());
+        thala_store::write::mark_uid_processes_cleared(&connection, &job).unwrap();
+        assert!(collection_allowed(&connection, &config, &job).unwrap());
+        thala_store::write::release_uid_lease(&connection, &job, "test").unwrap();
+        assert!(!collection_allowed(&connection, &config, &job).unwrap());
+        test_set_live_pids(None);
+    }
+
+    #[test]
+    fn local_without_lease_does_not_materialize() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        connection.execute("DELETE FROM uid_leases", []).unwrap();
+        let key = attempt_key(&job);
+        let home = Path::new(&config.paths.job_home_root).join(&key);
+        fs::create_dir_all(&home).unwrap();
+        lease_apply(&connection, &config, &job).unwrap();
+        for root in [
+            &config.paths.attempt_objects_root,
+            &config.paths.job_tmp_root,
+            &config.paths.candidate_test_root,
+        ] {
+            assert!(!Path::new(root).join(&key).exists());
+        }
+        assert!(!home.join(".gitconfig").exists());
+        assert!(collection_allowed(&connection, &config, &job).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_lease_scopes_skill_mount_to_lease_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        let mount = Path::new(&config.paths.skill_mount_root).join(attempt_key(&job));
+        fs::create_dir_all(mount.join("skill")).unwrap();
+        fs::write(mount.join("skill/SKILL.md"), "private skill").unwrap();
+        fs::set_permissions(
+            mount.join("skill/SKILL.md"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        test_set_live_pids(Some(vec![]));
+        lease_apply(&connection, &config, &job).unwrap();
+        let metadata = fs::metadata(&mount).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o550);
+        if current_uid() == Some(0) {
+            assert_eq!((metadata.uid(), metadata.gid()), (0, 39999));
+        }
+        assert_eq!(
+            fs::metadata(mount.join("skill/SKILL.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o222,
+            0
+        );
+        test_set_live_pids(None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "需要 Linux root 與 CI 池帳號；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_lease_root_ownership() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config_at(directory.path());
+        config.deployment = DeploymentKind::Local;
+        config.core_uid = Some((23003, 23003));
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        connection
+            .execute("UPDATE uid_leases SET uid=24100, gid=24100", [])
+            .unwrap();
+        let key = attempt_key(&job);
+        let home = Path::new(&config.paths.job_home_root).join(&key);
+        fs::create_dir_all(&home).unwrap();
+        test_set_live_pids(Some(vec![]));
+        lease_apply(&connection, &config, &job).unwrap();
+        for path in [home, Path::new(&config.paths.job_tmp_root).join(&key)] {
+            let meta = fs::metadata(path).unwrap();
+            assert_eq!(
+                (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+                (24100, 24100, 0o700)
+            );
+        }
+        let meta = fs::metadata(Path::new(&config.paths.attempt_objects_root).join(&key)).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+            (24100, 23003, 0o2750)
+        );
+        test_set_live_pids(None);
     }
 
     #[test]

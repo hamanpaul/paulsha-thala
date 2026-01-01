@@ -480,7 +480,14 @@ fn run_tick_with_timing(
             return Ok(());
         }
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
-            persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?;
+            match error {
+                crate::harvest::PlannerResumeError::Facts(error) => {
+                    persist_facts_unavailable_view(connection, &claim.id, now, &error)?
+                }
+                crate::harvest::PlannerResumeError::Adoption(error) => {
+                    persist_planner_adoption_failure_view(connection, &claim.id, now, &error)?
+                }
+            }
         }
     }
     Ok(())
@@ -718,7 +725,14 @@ fn process_claim(
     let adopted = match crate::harvest::resume_planner_adoptions(connection, git, claim) {
         Ok(adopted) => adopted,
         Err(error) => {
-            persist_planner_adoption_failure_view(connection, claim, now, &error)?;
+            match error {
+                crate::harvest::PlannerResumeError::Facts(error) => {
+                    persist_facts_unavailable_view(connection, claim, now, &error)?
+                }
+                crate::harvest::PlannerResumeError::Adoption(error) => {
+                    persist_planner_adoption_failure_view(connection, claim, now, &error)?
+                }
+            }
             return Ok(());
         }
     };
@@ -1978,11 +1992,17 @@ fn persist_facts_unavailable_view(
     error: &io::Error,
 ) -> io::Result<()> {
     eprintln!("狀態資料無法載入，見 doctor：claim {claim}: {error}");
-    let view = facts_unavailable_projection(
+    let mut view = facts_unavailable_projection(
         claim.clone(),
         current_facts_seq(connection).unwrap_or(Seq(0)),
         now,
     );
+    view.rendered.projection_errors = Some(vec![thala_domain::projection::ProjectionError {
+        code: "facts_unavailable".into(),
+        job: None,
+        cause_code: None,
+        detail: "狀態資料無法載入，見 doctor".into(),
+    }]);
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
 }
@@ -1996,8 +2016,22 @@ fn persist_planner_adoption_failure_view(
     let message = format!("目前受阻：planner plan 採納失敗：{error}");
     eprintln!("claim {claim}：{message}");
     let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
-    // Reuse the existing fail-closed projection and store format. The rendered
-    // action carries the actual cause so status/monitor can expose the failure.
+    let cause = match error.cause {
+        crate::harvest::PlannerAdoptionCause::Parse => "parse_failed",
+        crate::harvest::PlannerAdoptionCause::Validation => "validation_failed",
+        crate::harvest::PlannerAdoptionCause::Adoption => "adoption_failed",
+    };
+    view.rendered.projection_errors = Some(vec![thala_domain::projection::ProjectionError {
+        code: "planner_adoption_failed".into(),
+        job: error.job.clone(),
+        cause_code: Some(cause.into()),
+        detail: format!("planner plan 採納失敗：{cause}"),
+    }]);
+    view.rendered.blocked_reasons = Some(vec![BlockedReason::NoLegalPath {
+        diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+            message.clone(),
+        )],
+    }]);
     view.rendered.actions = vec![message];
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
@@ -2025,6 +2059,17 @@ fn persist_parent_done_cascade_failure_view(
     let message = format!("目前受阻：父 claim 結案級聯失敗：{error}");
     eprintln!("claim {claim}：{message}");
     let mut view = facts_unavailable_projection(claim.clone(), current_facts_seq(connection)?, now);
+    view.rendered.projection_errors = Some(vec![thala_domain::projection::ProjectionError {
+        code: "parent_done_cascade_failed".into(),
+        job: None,
+        cause_code: None,
+        detail: message.clone(),
+    }]);
+    view.rendered.blocked_reasons = Some(vec![BlockedReason::NoLegalPath {
+        diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+            message.clone(),
+        )],
+    }]);
     view.rendered.actions = vec![message];
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
     Ok(())
@@ -2046,6 +2091,7 @@ fn persist_terminal_view(
         selection_traces: std::collections::BTreeMap::new(),
         blocked_reasons: None,
         waiting_conditions: None,
+        projection_errors: None,
     };
     view.questions.clear();
     view.progress = thala_domain::projection::workflow_progress(&facts.workflow, &facts);
@@ -10319,6 +10365,90 @@ mod cleanup {
         }
 
         #[test]
+        fn projection_errors_follow_cascade_failure_and_terminal_retry() {
+            let (mut fixture, connection, facts, form) = parent_with_child();
+            let config = m4_fixture_config(&fixture, &facts);
+            std::fs::create_dir_all(&config.paths.skills_root).unwrap();
+            std::fs::create_dir_all(&config.paths.skill_cache_root).unwrap();
+            advance_parent_to_merged(&mut fixture, &connection, &facts, &form);
+            connection.execute_batch("CREATE TEMP TRIGGER projection_fail_child BEFORE UPDATE OF closure_kind ON claims WHEN OLD.claim_id = 'wp16-parent+research' AND NEW.closure_kind IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected child cascade failure'); END;").unwrap();
+            let mut tips = TargetTipWatch::default();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let view = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .unwrap();
+            let errors = view.rendered.projection_errors.as_ref().unwrap();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code, "parent_done_cascade_failed");
+            assert_eq!(
+                view.rendered.blocked_reasons,
+                Some(vec![thala_domain::next_step::BlockedReason::NoLegalPath {
+                    diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+                        view.rendered.actions[0].clone()
+                    )]
+                }])
+            );
+            connection
+                .execute_batch("DROP TRIGGER projection_fail_child;")
+                .unwrap();
+            run_tick(
+                &connection,
+                &config,
+                "runtime",
+                JobIsolation::UidSeparated,
+                &mut fixture.cli,
+                &mut tips,
+            )
+            .unwrap();
+            let terminal = thala_store::facts::load_derived_view(&connection, &facts.claim.id)
+                .unwrap()
+                .unwrap();
+            assert!(terminal.closed);
+            assert!(serde_json::to_value(&terminal.rendered)
+                .unwrap()
+                .get("projection_errors")
+                .is_none());
+            use thala_domain::projection::{MonitorQuery, MonitorReply};
+            let query = |request| {
+                crate::monitor::server::query(
+                    &connection,
+                    &request,
+                    std::path::Path::new(&config.paths.state_dir),
+                    std::path::Path::new(&config.paths.runtime_root),
+                )
+            };
+            let MonitorReply::NextStep(next) = query(MonitorQuery::NextStep {
+                claim: facts.claim.id.clone(),
+            }) else {
+                panic!("expected next step")
+            };
+            assert!(serde_json::to_value(next.rendered)
+                .unwrap()
+                .get("projection_errors")
+                .is_none());
+            let MonitorReply::Status(status) = query(MonitorQuery::Status { claim: None }) else {
+                panic!("expected status")
+            };
+            let item = status
+                .claims
+                .iter()
+                .find(|item| item.claim == facts.claim.id)
+                .unwrap();
+            assert!(serde_json::to_value(&item.rendered)
+                .unwrap()
+                .get("projection_errors")
+                .is_none());
+        }
+
+        #[test]
         fn done_persists_terminal_views_for_parent_and_child() {
             let (mut fixture, connection, facts, form) = parent_with_child();
             let child = ClaimId::from("wp16-parent+research");
@@ -10403,6 +10533,7 @@ mod cleanup {
                             selection_traces: Default::default(),
                             blocked_reasons: None,
                             waiting_conditions: None,
+                            projection_errors: None,
                         }
                     );
                     if tick == 0 {

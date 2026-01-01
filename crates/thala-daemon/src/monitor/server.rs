@@ -1298,6 +1298,7 @@ mod tests {
                 action_attempts: vec![None],
                 blocked_reasons: None,
                 waiting_conditions: None,
+                projection_errors: None,
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {

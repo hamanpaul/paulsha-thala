@@ -247,6 +247,7 @@ fn persist_answerable_question(connection: &Connection, claim: &str) {
             action_attempts: vec![None],
             blocked_reasons: None,
             waiting_conditions: None,
+            projection_errors: None,
             selection_traces: BTreeMap::new(),
         },
         questions: vec![Question::ResolveBlocked(

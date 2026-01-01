@@ -16,3 +16,11 @@
 - `crates/thala-domain/tests/m5_next_step_view_reasons.rs`：受阻與等待 claim 皆以合成 ClaimFacts 執行 Core 推導後比對投影、無受阻或等待時省略、舊 JSON 相容。
 - `crates/thala-daemon/tests/monitor.rs`：status 與 next_step 回覆帶出欄位、協定 2 的請求收到 `ProtocolMismatch`。
 - `crates/thala-daemon/tests/m5_monitor_wire_release.rs`：新 release 對舊 daemon 回 `RequiresImageUpgrade(MonitorWire)`。
+
+## projection_errors
+
+`projection_errors` 記錄 Core 直接寫入特殊 view 時的投影錯誤；一般推導及終局 view 省略此欄位，舊資料缺欄位可正常讀取。每筆包含 `code`、可選的 `job` 與 `cause_code`、以及不含 planner payload 或 serde 錯誤文字的 `detail`。monitor 只轉送，status 和 next_step 使用同一份投影。doctor 仍是診斷狀態資料問題的入口，此欄位不取代 doctor。
+
+`code` 包含 `facts_unavailable`、`planner_adoption_failed`、`parent_done_cascade_failed`。planner 的 `cause_code` 為 `parse_failed`、`validation_failed` 或 `adoption_failed`；其他情況為 null。consumer 遇到未知 code 或 cause_code 應保留並顯示通用錯誤，不應假設清單永遠封閉。
+
+此變更不提高協定版本的前提是部署時 client 與 daemon 一起升級，且不將新 daemon 寫入的 derived_views 交給舊 daemon 讀取；舊版因 `deny_unknown_fields` 無法解碼帶此欄位的 view，status 會略過該 view。

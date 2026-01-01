@@ -1,0 +1,1 @@
+- Core 特殊 view 加入結構化 projection_errors，並對齊 planner 與父 claim 級聯失敗的受阻診斷。

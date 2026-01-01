@@ -155,6 +155,7 @@ pub(super) fn fresh_run() -> InstallerRunRecord {
         install_progress: None,
         aborted: false,
         target: None,
+        replacement: None,
         journal_seq: 0,
     }
 }

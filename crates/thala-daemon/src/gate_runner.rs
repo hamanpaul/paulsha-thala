@@ -735,6 +735,10 @@ fn required_environment_key_is_reserved(key: &str) -> bool {
             | "processor_architecture"
             | "number_of_processors"
             | "os"
+            | "cargo"
+            | "cargo_manifest_dir"
+            | "cargo_manifest_path"
+            | "out_dir"
             | "cargo_target_dir"
             | "cargo_gate_base_commit"
             | "pythondontwritebytecode"
@@ -830,6 +834,7 @@ fn run_cargo_test(
     stdout_log.write_all(&output)?;
     let mut build_finished = None;
     let mut executables = Vec::new();
+    let mut build_scripts = std::collections::HashMap::new();
     for line in output
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -850,7 +855,25 @@ fn run_cargo_test(
                         .get("executable")
                         .and_then(serde_json::Value::as_str)
                     {
-                        executables.push(PathBuf::from(path));
+                        executables.push((
+                            PathBuf::from(path),
+                            message
+                                .get("manifest_path")
+                                .and_then(serde_json::Value::as_str)
+                                .map(PathBuf::from),
+                            message
+                                .get("package_id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                        ));
+                    }
+                }
+                Some("build-script-executed") => {
+                    if let Some(id) = message
+                        .get("package_id")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        build_scripts.insert(id.to_owned(), message.clone());
                     }
                 }
                 _ => {}
@@ -882,7 +905,7 @@ fn run_cargo_test(
             stragglers_killed,
         ));
     }
-    executables.sort_by_key(|path| {
+    executables.sort_by_key(|(path, _, _)| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
     });
@@ -890,7 +913,7 @@ fn run_cargo_test(
     let target_root = target.canonicalize()?;
     let baseline = read_baseline(runtime_dir, launch)?;
     let mut artifacts = Vec::new();
-    for executable in executables {
+    for (executable, _, _) in &executables {
         let canonical = match executable.canonicalize() {
             Ok(canonical) => canonical,
             Err(error) => {
@@ -988,12 +1011,75 @@ fn run_cargo_test(
             stragglers_killed,
         ));
     }
+    // 不補 CARGO_PKG_*、LD_LIBRARY_PATH、RUSTUP_*、RUST_RECURSION_COUNT 或 SSL_CERT_*。
+    // 非 rustup proxy 時，CARGO 使用設定的路徑。
+    let mut cargo_for_tests = PathBuf::from(cargo);
+    let proxy = cargo_for_tests
+        .canonicalize()
+        .ok()
+        .and_then(|path| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().eq_ignore_ascii_case("rustup"))
+        })
+        .unwrap_or(false);
+    if proxy
+        && executables
+            .iter()
+            .any(|(_, manifest, _)| manifest.is_some())
+    {
+        let mut resolved = None;
+        if let Some(rustc) = config.toolchain_executables.get("rustc") {
+            let mut command = Command::new(rustc);
+            command.args(["--print", "sysroot"]).current_dir(&worktree);
+            configure_command(&mut command, launch, config, required_env)?;
+            container_cargo_environment(&mut command, config.deployment, false);
+            let (exit, timed_out, output, killed) = run_capture(
+                command,
+                launch,
+                config.straggler_grace_secs,
+                runtime_dir,
+                stderr_log,
+            )?;
+            stragglers_killed = stragglers_killed.saturating_add(killed);
+            if exit == Some(0) && !timed_out {
+                if let Ok(text) = std::str::from_utf8(&output) {
+                    let sysroot = PathBuf::from(text.trim());
+                    let candidate =
+                        sysroot
+                            .join("bin")
+                            .join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
+                    if sysroot.is_dir() && candidate.is_file() {
+                        resolved = Some(candidate);
+                    }
+                }
+            }
+        }
+        let Some(path) = resolved else {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest could not resolve cargo from rustc sysroot",
+            )?;
+            crate::envelope_io::write_json_atomic(
+                runtime_dir.join("gate-artifacts.json"),
+                &artifacts,
+            )?;
+            return Ok((
+                Some(101),
+                false,
+                Some(artifacts),
+                Some(true),
+                Some(false),
+                stragglers_killed,
+            ));
+        };
+        cargo_for_tests = path;
+    }
     let no_fail_fast = build_args
         .iter()
         .any(|argument| argument == "--no-fail-fast");
     let mut final_exit = Some(0);
     let mut final_timed_out = false;
-    for artifact in &mut artifacts {
+    for (artifact, (_, manifest, package_id)) in artifacts.iter_mut().zip(&executables) {
         if runtime_dir.join("cancel.json").exists() {
             break;
         }
@@ -1010,10 +1096,54 @@ fn run_cargo_test(
             final_exit = Some(101);
             break;
         }
+        let package_dir = if let Some(manifest) = manifest {
+            let directory = manifest
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok());
+            match directory {
+                Some(directory) if canonical_path_is_within(&directory, &worktree_root) => {
+                    Some(directory)
+                }
+                _ => {
+                    gate_diagnostic(
+                        stderr_log,
+                        "CargoTest manifest directory is invalid or outside the worktree",
+                    )?;
+                    final_exit = Some(101);
+                    break;
+                }
+            }
+        } else {
+            gate_diagnostic(
+                stderr_log,
+                "CargoTest artifact has no manifest_path; using worktree",
+            )?;
+            None
+        };
         let mut test = Command::new(&path);
-        test.args(&test_args).current_dir(&worktree);
+        test.args(&test_args)
+            .current_dir(package_dir.as_deref().unwrap_or(&worktree));
         configure_command(&mut test, launch, config, required_env)?;
         container_cargo_environment(&mut test, config.deployment, true);
+        if let (Some(directory), Some(manifest)) = (&package_dir, manifest) {
+            test.env("CARGO", &cargo_for_tests)
+                .env("CARGO_MANIFEST_DIR", directory)
+                .env("CARGO_MANIFEST_PATH", manifest);
+            if let Some(script) = package_id.as_ref().and_then(|id| build_scripts.get(id)) {
+                if let Some(out_dir) = script.get("out_dir").and_then(serde_json::Value::as_str) {
+                    test.env("OUT_DIR", out_dir);
+                }
+                if let Some(env) = script.get("env").and_then(serde_json::Value::as_array) {
+                    for pair in env {
+                        if let Some(pair) = pair.as_array().filter(|pair| pair.len() == 2) {
+                            if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
+                                test.env(key, value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (exit, timed_out, output, killed) = run_capture_with_adopted_reaping(
             test,
             launch,

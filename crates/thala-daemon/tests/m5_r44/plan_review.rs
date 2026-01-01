@@ -890,3 +890,72 @@ fn m5_r44_tier_enabled_plan_review_uses_planner_before_any_candidate() {
             .is_empty()
     );
 }
+
+#[test]
+fn m5_fixpkg_b_plan_review_core_binds_missing_subject_but_rejects_mismatch() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    let job = reviewer(&connection, &facts);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    for verdict in ["pass", "fail"] {
+        let (launch, result) = review_result(
+            &job,
+            serde_json::json!({"verdict":verdict,"reason":"core binds seed"}),
+        );
+        let evidence = crate::harvest::build_evidence(&loaded, &job, &launch, &result)
+            .expect("missing subject is bound by Core from the exact stage seed");
+        assert_eq!(
+            evidence.subject,
+            thala_domain::next_step::plan_review::subject(&plan)
+        );
+        assert_eq!(
+            matches!(
+                evidence.verdict,
+                thala_domain::evidence::EvidenceVerdict::Pass
+            ),
+            verdict == "pass"
+        );
+        for wrong in [
+            serde_json::json!({"plan":{"plan":"other","revision":plan.revision}}),
+            serde_json::json!({"plan":{"plan":plan.id,"revision":plan.revision+1}}),
+            serde_json::Value::Null,
+        ] {
+            let mut payload = serde_json::json!({"verdict":verdict,"reason":"wrong subject"});
+            payload["subject"] = wrong;
+            let (launch, result) = review_result(&job, payload);
+            assert!(crate::harvest::build_evidence(&loaded, &job, &launch, &result).is_none());
+        }
+        let mut tampered = job.clone();
+        tampered.input.seed_inputs.clear();
+        assert!(crate::harvest::build_evidence(&loaded, &tampered, &launch, &result).is_none());
+    }
+}
+
+#[test]
+fn m5_fixpkg_d_high_tier_planner_has_different_model_reviewer_without_tier_filter() {
+    use thala_domain::capability::{
+        CapabilityEvidenceKind, CapabilityTierKind, CapabilityTierSetRecord, ModelCapabilityRecord,
+        ReviewerTierRuleKind,
+    };
+    let (mut repo, connection, facts, _, mut config) = fixture(true);
+    config.reviewer_tier_rule = ReviewerTierRuleKind::ReviewerAboveBuilder;
+    config.capability_tiers = Some(CapabilityTierSetRecord {
+        revision: "fixpkg-d".into(),
+        entries: facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .map(|model| ModelCapabilityRecord {
+                agent_model: model.clone(),
+                tier: CapabilityTierKind::Tier3,
+                evidence_source: CapabilityEvidenceKind::OwnerAssignment,
+                evidence_revision: "fixpkg-d".into(),
+            })
+            .collect(),
+    });
+    crate::tier_set::record_configured_tier_set(&connection, &config, 100).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    let review = reviewer(&connection, &facts);
+    assert_ne!(review.agent_model, facts.jobs[0].agent_model);
+    assert_eq!(counts(&connection), (0, 0));
+}

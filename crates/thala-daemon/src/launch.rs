@@ -1435,7 +1435,7 @@ fn launch_one_inner(
                         .unwrap_or(3600),
                     launch_commit: launch_commit.clone(),
                     worktrees_before: worktrees_before.clone(),
-                    seed_digests: job.input.seed_inputs.clone(),
+                    seed_digests: workspace_seed_digests(initial_facts, job),
                     checkout_baseline_digest,
                     build_input: Some(build_input_kind(&job.input)),
                 },
@@ -1482,7 +1482,7 @@ fn launch_one_inner(
         },
         launch_commit,
         worktrees_before,
-        seed_digests: job.input.seed_inputs.clone(),
+        seed_digests: workspace_seed_digests(initial_facts, job),
         checkout_baseline_digest,
         build_input: Some(build_input_kind(&job.input)),
     };
@@ -2328,7 +2328,7 @@ fn conflict_resolution_review_diff(
         .map_err(|error| invalid_data(format!("resolution diff is not UTF-8: {error}")))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn r44_test_prompt(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     prompt.push_str(&build_prompt(
         facts,
@@ -2445,6 +2445,39 @@ fn build_prompt(
     prompt_contract::append(&mut prompt, facts, stage);
     m5_prompt_section_hook();
     prompt
+}
+
+/// Selection seeds bind immutable candidates through the full input manifest; they are not
+/// filesystem paths. Only resolved, accepted candidates within this claim/spec are excluded
+/// from workspace path measurement. Unknown seeds and ordinary tracked inputs remain measured.
+fn workspace_seed_digests(
+    facts: &ClaimFacts,
+    job: &Job,
+) -> BTreeMap<String, thala_domain::digest::Digest> {
+    let selector = crate::harvest::selector_selection(facts, job).is_some();
+    let pair = crate::harvest::comparison_seed_pair(facts, job);
+    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
+    job.input
+        .seed_inputs
+        .iter()
+        .filter(|(key, _)| {
+            let candidate = if selector {
+                crate::harvest::selector_seed_candidate(facts, job, key)
+            } else {
+                pair.as_ref().and_then(|pair| match key.as_str() {
+                    "left" => pair[0],
+                    "right" => pair[1],
+                    _ => None,
+                })
+            };
+            !candidate.is_some_and(|candidate| {
+                candidate.claim == facts.claim.id
+                    && candidate.spec_version == spec.version
+                    && candidate.accepted.is_some()
+            })
+        })
+        .map(|(key, digest)| (key.clone(), *digest))
+        .collect()
 }
 
 /// GS1（編排者 10-29）：selector／comparison job 以 `StageInput::Spec` 派出，候選 candidate 只在 seed_inputs
@@ -3785,7 +3818,7 @@ mod prompt_contract_tests {
 
 #[cfg(test)]
 mod selection_prompt_tests {
-    use super::selection_prompt_section;
+    use super::{selection_prompt_section, workspace_seed_digests};
     use std::collections::{BTreeMap, BTreeSet};
     use thala_domain::authorization::AgentModel;
     use thala_domain::candidate::Candidate;
@@ -3873,6 +3906,74 @@ mod selection_prompt_tests {
 
     fn commit_of(candidate: &Candidate) -> Option<CommitId> {
         Some(CommitId::from(format!("commit-of-{}", candidate.id)))
+    }
+
+    #[test]
+    fn m5_fixpkg_selection_build_ids_are_not_workspace_paths() {
+        for kind in [
+            WorkflowKind::GenerateSelect,
+            WorkflowKind::CompareTournament,
+        ] {
+            let (facts, _, job) = scenario(kind);
+            let before = job.input.digest();
+            assert!(!job.input.seed_inputs.is_empty());
+            assert!(
+                workspace_seed_digests(&facts, &job).is_empty(),
+                "semantic candidate BuildIds are not tracked filesystem paths"
+            );
+            assert_eq!(
+                job.input.digest(),
+                before,
+                "keep the complete manifest binding"
+            );
+        }
+    }
+
+    #[test]
+    fn m5_fixpkg_selection_untrusted_seeds_remain_measured() {
+        for kind in [
+            WorkflowKind::GenerateSelect,
+            WorkflowKind::CompareTournament,
+        ] {
+            let (mut facts, candidates, job) = scenario(kind);
+            for mutation in 0..3 {
+                let original = facts.candidates.clone();
+                for c in &mut facts.candidates {
+                    if mutation == 0 {
+                        c.claim = "other-claim".into();
+                    }
+                    if mutation == 1 {
+                        c.spec_version += 1;
+                    }
+                    if mutation == 2 {
+                        c.accepted = None;
+                    }
+                }
+                assert_eq!(workspace_seed_digests(&facts, &job), job.input.seed_inputs);
+                facts.candidates = original;
+            }
+            let mut wrong = job.clone();
+            for digest in wrong.input.seed_inputs.values_mut() {
+                *digest = thala_domain::digest::Digest::of(&"wrong-build");
+            }
+            assert_eq!(
+                workspace_seed_digests(&facts, &wrong),
+                wrong.input.seed_inputs
+            );
+            let mut extra = job.clone();
+            let digest = thala_domain::digest::Digest::of(&"tracked-file");
+            extra.input.seed_inputs.insert("seed.txt".into(), digest);
+            assert_eq!(
+                workspace_seed_digests(&facts, &extra),
+                BTreeMap::from([("seed.txt".into(), digest)])
+            );
+            let mut ordinary = job.clone();
+            ordinary.input.candidate_input = Some(candidates[0].id.clone());
+            assert_eq!(
+                workspace_seed_digests(&facts, &ordinary),
+                ordinary.input.seed_inputs
+            );
+        }
     }
 
     #[test]

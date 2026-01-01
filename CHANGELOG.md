@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+- 修正 gate 超過 64 KiB 長行的丟棄區略過 PEM 辨識而洩漏後續 key body：以有界串流狀態處理跨 buffer／保留上限的 BEGIN 與 END，缺尾持續遮蔽；新增合成資料的 findings／修復 prompt regression，確認 token 截斷無可用片段。同步追認 eff3120 的 Container Builder 私有 object context HEAD tree 量測；無 schema／migration／enum 或 gate 定義變更。
+
+- 修正 UID container 修復 builder 的新 HEAD 僅在 attempt 私有 objects 時，build-location 量測遺漏該 object context，導致 completed 結果因 BuildId 缺失只列 history。HEAD tree 使用既有 object-context 驗證與有界 isolated Git，gate／reviewer／Local 路徑不變；補私有 commit 與 symlink 拒絕 regression，無 schema／migration 或 gate 定義變更。
+
+- 修正 selector／comparison 的 candidate ID／BuildId seed 被誤當檔案路徑而固定判 InputMutation：僅對本 claim／現行 spec 已採信且 BuildId 相符的候選排除檔案量測；完整 input manifest 與 selection evidence 綁定不變，未知 seed 與普通檔案仍量測。新增先紅後綠 regression，無 schema／migration 或 gate 定義變更。
+
+- 修正 Core 形成 ship 後的新 shared Git object 因私有 sharedRepository 模式而令 integration UID 讀取被拒：container checkout 交付前，將 approved shared object store 收斂為既有 layout 的目錄 0755／檔案 0444；私有 job admin／objects 保持原保護模式。新增 Core 寫入、不同 gate UID 讀取與 shared object 拒寫的 hardened root regression。
+
+- 修正修復回饋的 PEM 整區塊遮蔽（實際／跳脫換行與缺尾均涵蓋）與 AQ. 憑證遮蔽；沿已採信 Resync lineage 綁定最近 builder attempt 的 gate／review／ship Fail，維持 claim／stage 邊界。新增合成資料先紅後綠 regression，無 schema／migration 或 gate 定義變更。
+
+- 將 E 的 setgid 範圍窄化為私有 Git admin／object 目錄，普通 checkout 目錄維持 0750，避免新建 0700 測試輸出繼承成 02700；保留原 0700 安全斷言與原始 cohort 範本。
+
+- 修正 hardened 容器未授予 CAP_FSETID 時，root 的 chmod 會靜默清除 Core group setgid：建立私有 Git／object 目錄時重用隔離子程序，以該 gid 設定並驗證 2750；父程序 credentials、容器 capabilities、wrapper 與 C6 不變，root regression 使用正式六項 capabilities。
+
+- T1 修正包保留 R50 workflow 展開；Plan review 由 Core 補缺漏 subject（不符仍拒收），依 R53 僅保留模型獨立性、不套 reviewer tier。gate Fail 將失敗測試與 panic 首行經 scrub 後寫入既有 findings_json（20 項／2KB），builder 修復 prompt 帶入前次 attempt 的 gate／review findings。UID worktree 預設 Git sharedRepository=0640 與 Core group setgid，預建私有 object fanout，避免 umask 077 commit 令 Core 失去 HEAD／index 與 object 讀權；保留 C6 與路徑隔離。無 schema／migration 或 gate 定義變更。
+
+- 依 R50，coverage 使用一般 ship／merge 授權與 integration AC；撤回 R47 的無 ship gate 適用性及結案停點。planner 依 workflow 展開獨立 review 與 generator stages，接通派工、選模與 evidence 收取；generate/select 只 ship 勝出者，保留原 gate、Done 與 satisfy_until_done 契約。無 schema／migration 或 gate 定義變更。
+
 - 修正 Plan review 在 independence=None 時允許 planner 自審的漏洞；一律排除原模型，再套用更嚴獨立性。無 reviewer 時提供可查詢、可經授權更新恢復的受阻原因。低風險及未要求 review 的採納恢復 d138f8d 原路徑，新原子交易只供高風險且要求 review 使用；本機 test gate 啟用 test-support 並保留完整輸出，確保 M4 planner 中斷回歸實際執行（R44 增量修正）。
 
 - 補齊高風險 Plan 的獨立 reviewer 派工、精確 Plan subject 輸出契約、Fail 後同模型修訂與有界 retry；review Pass 才以單一交易寫採納 decision，重啟可冪等前進至 build。保留 review 守衛與 M1～M4 期望，無 schema／migration 或 protocol／wire 變更（R44）。

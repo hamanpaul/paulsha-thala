@@ -19,32 +19,36 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
         .workflow
         .producers
         .iter()
-        .map(|producer| Stage {
-            id: StageId::from(producer.name.clone()),
-            persona: producer.persona,
-            inputs: match &producer.input {
-                ProducerInput::Spec => vec![StageInput::Spec],
-                ProducerInput::ShipCandidate => vec![StageInput::ShipCandidate],
-                ProducerInput::TerminalOutputOf(name) => {
-                    vec![StageInput::ChildOutput(name.clone())]
-                }
-                ProducerInput::AllChildren => facts
-                    .workflow
-                    .children
-                    .iter()
-                    .map(|child| StageInput::ChildOutput(child.name.clone()))
-                    .collect(),
-                ProducerInput::CandidateOf(_) | ProducerInput::AllProducers => {
-                    vec![StageInput::CurrentCandidate]
-                }
-            },
-            outputs: vec![match producer.output {
-                ProducerOutput::Candidate => StageOutput::Candidate,
-                ProducerOutput::Review => StageOutput::Review,
-                ProducerOutput::Plan => StageOutput::Plan,
-            }],
-            required_skill_digests: BTreeSet::new(),
-            required_skill_names: BTreeSet::new(),
+        .flat_map(|producer| {
+            thala_domain::plan::producer_stage_ids(&facts.workflow, &producer.name)
+                .into_iter()
+                .map(move |id| Stage {
+                    id,
+                    persona: producer.persona,
+                    inputs: match &producer.input {
+                        ProducerInput::Spec => vec![StageInput::Spec],
+                        ProducerInput::ShipCandidate => vec![StageInput::ShipCandidate],
+                        ProducerInput::TerminalOutputOf(name) => {
+                            vec![StageInput::ChildOutput(name.clone())]
+                        }
+                        ProducerInput::AllChildren => facts
+                            .workflow
+                            .children
+                            .iter()
+                            .map(|child| StageInput::ChildOutput(child.name.clone()))
+                            .collect(),
+                        ProducerInput::CandidateOf(_) | ProducerInput::AllProducers => {
+                            vec![StageInput::CurrentCandidate]
+                        }
+                    },
+                    outputs: vec![match producer.output {
+                        ProducerOutput::Candidate => StageOutput::Candidate,
+                        ProducerOutput::Review => StageOutput::Review,
+                        ProducerOutput::Plan => StageOutput::Plan,
+                    }],
+                    required_skill_digests: BTreeSet::new(),
+                    required_skill_names: BTreeSet::new(),
+                })
         })
         .collect();
     // Facts are store-loaded gates bootstrapped from target history. Pin the latest
@@ -183,11 +187,106 @@ fn planner_skeleton(facts: &ClaimFacts) -> Plan {
     }
 }
 
+/// Follow only accepted resync edges, stopping at the nearest builder output. Do not
+/// traverse a job's input/parent: that would mix older attempts or producer stages.
+fn feedback_from_attempt(
+    candidate: &thala_domain::candidate::Candidate,
+    facts: &ClaimFacts,
+    previous: &thala_domain::job::JobRef,
+) -> bool {
+    use thala_domain::candidate::CandidateOrigin;
+    let mut cursor = candidate;
+    let mut visited = BTreeSet::new();
+    loop {
+        if cursor.claim != facts.claim.id || !visited.insert(&cursor.id) {
+            return false;
+        }
+        let Some(accepted) = cursor.accepted.as_ref() else {
+            return false;
+        };
+        match &cursor.lineage.origin {
+            CandidateOrigin::JobOutput(job) => {
+                return job == previous && accepted.by_job.as_ref() == Some(job);
+            }
+            CandidateOrigin::Resync { from, .. }
+                if cursor.lineage.parent.as_ref() == Some(from)
+                    && accepted.by_operation.is_some() =>
+            {
+                let Some(parent) = facts.candidates.iter().find(|c| &c.id == from) else {
+                    return false;
+                };
+                cursor = parent;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Bind feedback to the latest collected builder attempt and its candidates only. Older
+/// attempts and other claims/stages must never supply repair instructions for this launch.
+fn append_repair_feedback(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    use thala_domain::{
+        evidence::{EvidenceSubject, EvidenceVerdict},
+        job::JobState,
+    };
+    if stage.persona != Persona::Builder {
+        return;
+    }
+    let Some(previous) = facts
+        .jobs
+        .iter()
+        .filter(|j| {
+            j.claim == facts.claim.id
+                && j.stage == stage.id
+                && j.persona == Persona::Builder
+                && matches!(j.state, JobState::Terminal { collected: true })
+        })
+        .max_by_key(|j| {
+            (
+                j.generation,
+                j.r#ref.attempt,
+                facts
+                    .pending_results
+                    .iter()
+                    .filter(|r| r.binding.job == j.r#ref)
+                    .map(|r| r.result_seq)
+                    .max(),
+                &j.r#ref,
+            )
+        })
+    else {
+        return;
+    };
+    let candidates: BTreeSet<_> = facts
+        .candidates
+        .iter()
+        .filter(|c| feedback_from_attempt(c, facts, &previous.r#ref))
+        .map(|c| &c.id)
+        .collect();
+    let feedback: Vec<_> = facts.evidence.iter().filter(|e| e.accepted && e.claim == facts.claim.id && matches!(e.verdict, EvidenceVerdict::Fail { .. }) && match &e.subject {
+        EvidenceSubject::Candidate(id) => candidates.contains(id),
+        EvidenceSubject::ShipCandidate(id) => facts.ship_candidates.iter().any(|s| s.claim == facts.claim.id && &s.id == id && candidates.contains(&s.source)),
+        _ => false,
+    }).map(|e| serde_json::json!({"evidence":e.id,"producer":e.producer,"origin":e.origin,"verdict":e.verdict})).collect();
+    if feedback.is_empty() {
+        return;
+    }
+    prompt.push_str("\n# SemanticRepair\n前次 builder attempt 的 gate／review 失敗資訊；先修正這些 findings，再執行驗收。\n");
+    prompt.push_str(&format!(
+        "builder attempt: {}@{}\n",
+        previous.r#ref.job, previous.r#ref.attempt
+    ));
+    let text = serde_json::to_string_pretty(&feedback).expect("feedback serializes");
+    prompt.push_str(&crate::feedback::scrub(&text, &BTreeMap::new()));
+    prompt.push('\n');
+}
+
 pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
+    append_repair_feedback(prompt, facts, stage);
     prompt.push_str("\n## Payload contract\n輸出必須是寫入上述 payload 路徑的單一 JSON object；不要 Markdown fence 或自由格式報告。skill 使用回報鍵依前述 Skills 指示；adapter 會先移除這兩個 metadata 鍵再嚴格解析產品 payload。\n");
     if let Some((plan, _)) = thala_domain::next_step::plan_review::plan_for_stage(facts, &stage.id)
     {
-        prompt.push_str("\n# Plan review\n只審查以下完整 Plan 與風險，不修改任何檔案。subject 已精確綁定 Plan id／revision，不得修改；只填 verdict 與 reason。verdict 只能是 pass 或 fail，reason 必須是非空理由；不要輸出 findings、quality、accepted 或其他鍵。這不是 candidate review 或最後 approval。\n");
+        prompt.push_str("\n# Plan review\n只審查以下完整 Plan 與風險，不修改任何檔案。subject 已精確綁定 Plan id／revision，不得修改；只填 verdict 與 reason。verdict 只能是 pass 或 fail，reason 必須是非空理由；不要輸出 findings、quality、accepted 或其他鍵。這不是 candidate review 或最後 approval。cross_validation 的展開 review stages 共同提供同一 subject 的獨立 review；generate_select 的 generator 數依 params 展開，selector evidence 與 selection Decision 分開。\n");
         prompt.push_str(&serde_json::to_string_pretty(&plan).expect("Plan serializes"));
         prompt.push_str("\n只讀 spec／workflow／授權：\n");
         prompt.push_str(&serde_json::to_string_pretty(&serde_json::json!({
@@ -223,7 +322,7 @@ pub(super) fn append(prompt: &mut String, facts: &ClaimFacts, stage: &Stage) {
     }
     match stage.persona {
         Persona::Planner => {
-            prompt.push_str("你只負責規劃，不是 builder。planner 沒有 repo checkout 是設計如此；使用本 prompt 的 claim facts，不要搜尋 host repo、寫程式或執行測試。\n只能修改骨架的 stages、acceptance_mapping 的值、merge_strategy、required_closing_operations、tasks、planning_risk。保留 id、claim、revision、spec_version、workflow、skill_list_digest、gate_pins 及全部 AC id 鍵。Plan 及其 struct 使用 deny_unknown_fields，不得增加 summary、report、status、plan 包裝或其他欄位。\nStage 欄位：id（唯一，保留 workflow producer 同名 stage）、persona（planner／builder／reviewer）、inputs、outputs、required_skill_digests（digest 陣列）、required_skill_names（名字陣列）。inputs 可用 \"spec\"、\"current_candidate\"、\"ship_candidate\"、{\"child_output\":\"<已宣告 child name>\"}。outputs 可用 \"candidate\"（builder commit）、\"review\"（reviewer findings）、\"plan\"、{\"evidence\":{\"gate\":\"<gate id>\"}}（daemon 執行機器 gate，不能由模型假造）。保留 workflow 中每個 producer 的 stage id、persona、輸入／輸出責任。\nacceptance_mapping 值可用 {\"stage\":\"<stage id>\"}、{\"child_claim\":\"<已宣告 child name>\"}、{\"git_snapshot\":\"<AC verification 的 snapshot kind>\"}；machine_gate AC 對到該 gate evidence stage、review AC 對到 reviewer stage。所有 pin 必須解析到 store 的 gate 且 source 在 target history；不可杜撰或降版。每個 ship_required gate 都須有 machine_gate AC（ShipGateWithoutCriterion）並 pin 最新版；缺 AC 時不得捏造通過，回報需要操作者補 spec。\nmerge_strategy：merge_commit（保留 merge commit）、squash（壓成一筆）、rebase（重播）。required_closing_operations 只能選授權允許的 git 操作：form_ship_candidate、create_pull_request、merge、close_issue、archive、create_candidate_ref、recycle_candidate_ref、delete_branch、resync；這是結案必做操作，不要為小任務增加 PR／issue 等不必要效果。\ntasks 是 [{\"text\":\"具體工作\",\"done\":false}]。planning_risk 五個 boolean 必須如實評估：sizing_not_green（工作量非綠）、planner_uncertainty（規劃不確定）、privileged_git_operation（特權 git 操作）、modifies_gate_infrastructure（改 gate）、crosses_repo_or_domain（跨 repo／領域）。任一 true 且 require_plan_review_on_risk=true 時採納前需 accepted 的 Plan reviewer Pass evidence（PlanReviewMissing）；不得把風險改 false 來繞過審查。\nrequired_skill_names 只能用下列有效 skill；每個名字的 digest 必須同時列入該 stage.required_skill_digests。不可猜 digest。\n");
+            prompt.push_str("你只負責規劃，不是 builder。planner 沒有 repo checkout 是設計如此；使用本 prompt 的 claim facts，不要搜尋 host repo、寫程式或執行測試。\n只能修改骨架的 stages、acceptance_mapping 的值、merge_strategy、required_closing_operations、tasks、planning_risk。保留 id、claim、revision、spec_version、workflow、skill_list_digest、gate_pins 及全部 AC id 鍵。Plan 及其 struct 使用 deny_unknown_fields，不得增加 summary、report、status、plan 包裝或其他欄位。\nStage 欄位：id（唯一，保留 workflow producer 同名 stage）、persona（planner／builder／reviewer）、inputs、outputs、required_skill_digests（digest 陣列）、required_skill_names（名字陣列）。inputs 可用 \"spec\"、\"current_candidate\"、\"ship_candidate\"、{\"child_output\":\"<已宣告 child name>\"}。outputs 可用 \"candidate\"（builder commit）、\"review\"（reviewer findings）、\"plan\"、{\"evidence\":{\"gate\":\"<gate id>\"}}（daemon 執行機器 gate，不能由模型假造）。保留 workflow 中每個 producer 的 stage id、persona、輸入／輸出責任。\nacceptance_mapping 值可用 {\"stage\":\"<stage id>\"}、{\"child_claim\":\"<已宣告 child name>\"}、{\"git_snapshot\":\"<AC verification 的 snapshot kind>\"}；machine_gate AC 對到該 gate evidence stage、review AC 對到 reviewer stage。所有 pin 必須解析到 store 的 gate 且 source 在 target history；不可杜撰或降版。每個 ship_required gate 都須有 machine_gate AC（ShipGateWithoutCriterion）並 pin 最新版；缺 AC 時不得捏造通過，回報需要操作者補 spec。cross_validation 的展開 review stages 共同滿足同一 review AC，數量須符合 required_independent_reviews；generate_select 保留所有展開 generator 與 selector，數量須符合 generators。\nmerge_strategy：merge_commit（保留 merge commit）、squash（壓成一筆）、rebase（重播）。required_closing_operations 只能選授權允許的 git 操作：form_ship_candidate、create_pull_request、merge、close_issue、archive、create_candidate_ref、recycle_candidate_ref、delete_branch、resync；這是結案必做操作，不要為小任務增加 PR／issue 等不必要效果。\ntasks 是 [{\"text\":\"具體工作\",\"done\":false}]。planning_risk 五個 boolean 必須如實評估：sizing_not_green（工作量非綠）、planner_uncertainty（規劃不確定）、privileged_git_operation（特權 git 操作）、modifies_gate_infrastructure（改 gate）、crosses_repo_or_domain（跨 repo／領域）。任一 true 且 require_plan_review_on_risk=true 時採納前需 accepted 的 Plan reviewer Pass evidence（PlanReviewMissing）；不得把風險改 false 來繞過審查。\nrequired_skill_names 只能用下列有效 skill；每個名字的 digest 必須同時列入該 stage.required_skill_digests。不可猜 digest。\n");
             prompt.push_str("風險語意依計畫 §8：privileged_git_operation 指 privileged/irreversible git 操作，需按實際效果評估。由 Core 在既有授權與 gate 約束下執行、可回復的正常 form_ship_candidate／merge／candidate ref 收尾，不因列在 required_closing_operations 就自動構成特權；planner／builder 也不負責直接執行這些收尾。若工作實際涉及越權、不可逆 git 效果或其他上述風險，仍須標 true 並要求真 Plan review，不能為求採納而隱瞞風險。\n");
             prompt.push_str("必要 git 前置操作：有 Git candidate 供 current_candidate job 使用時，required_closing_operations 必須保留 create_candidate_ref；Core 只有在此清單宣告且已授權時才建立 live ref，否則 gate／reviewer 無法建立 checkout。merge 或 ship_candidate gate 需要 form_ship_candidate。保留骨架中與這些 inputs／outputs 對應的必要操作，不能把它們誤認為可省略的最後清理；這些操作由 Core 執行，不是模型手動建立 refs。若必要操作未在授權內，回報需要補授權，不得自行增加未授權操作或改用 target tip 代替 candidate。\n");
             if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::SkillList) {
@@ -381,3 +480,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/m5_r47/planner.rs"]
+mod m5_r47_tests;

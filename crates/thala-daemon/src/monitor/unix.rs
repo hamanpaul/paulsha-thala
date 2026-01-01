@@ -75,6 +75,164 @@ pub(crate) fn serve(
             format!("set monitor Unix socket mode 0600: {error}"),
         )
     })?;
+    serve_listener(
+        listener,
+        endpoint_path,
+        state_db,
+        state_dir,
+        runtime_root,
+        stop,
+        limits,
+    )
+}
+
+// 由 monconsumer-b 接線至 daemon。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn serve_consumer(
+    endpoint: &str,
+    state_db: &str,
+    state_dir: &str,
+    runtime_root: &str,
+    core_uid: Option<(u32, u32)>,
+    consumer_gid: u32,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let endpoint_path = Path::new(endpoint);
+    let parent = endpoint_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "consumer endpoint requires a parent directory",
+        )
+    })?;
+    let (daemon_uid, _) = crate::platform::unix::current_uid_gid();
+    let expected_uid = expected_endpoint_uid(daemon_uid, core_uid);
+    prepare_consumer_directory(parent, Path::new(state_dir), expected_uid, consumer_gid)?;
+    match fs::symlink_metadata(endpoint_path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(endpoint_path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "consumer endpoint exists and is not a Unix socket",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let listener = UnixListener::bind(endpoint_path)?;
+    if let Err(error) = lchown(
+        endpoint_path,
+        if daemon_uid == 0 {
+            Some(expected_uid)
+        } else {
+            None
+        },
+        Some(consumer_gid),
+    ) {
+        let _ = fs::remove_file(endpoint_path);
+        return Err(io::Error::new(
+            error.kind(),
+            format!("set consumer socket group to consumer gid: {error}"),
+        ));
+    }
+    if let Err(error) = fs::set_permissions(endpoint_path, fs::Permissions::from_mode(0o660)) {
+        let _ = fs::remove_file(endpoint_path);
+        return Err(error);
+    }
+    serve_listener(
+        listener,
+        endpoint_path,
+        state_db,
+        state_dir,
+        runtime_root,
+        stop,
+        ServeLimits::default(),
+    )
+}
+
+fn prepare_consumer_directory(
+    parent: &Path,
+    state_dir: &Path,
+    expected_uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    let state = fs::canonicalize(state_dir)?;
+    // 尚不存在的父目錄先解析最近的既有祖先，避免在 state_dir 中建立目錄。
+    let mut ancestor = parent;
+    while !ancestor.exists() {
+        ancestor = ancestor.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "consumer endpoint has no existing ancestor",
+            )
+        })?;
+    }
+    if fs::canonicalize(ancestor)?.starts_with(&state) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "consumer endpoint directory resolves inside state_dir",
+        ));
+    }
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) => validate_consumer_directory(&metadata, expected_uid, gid),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut missing = Vec::new();
+            let mut directory = parent;
+            while directory != ancestor {
+                missing.push(directory);
+                directory = directory.parent().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "consumer endpoint has no existing ancestor",
+                    )
+                })?;
+            }
+            for directory in missing.into_iter().rev() {
+                fs::DirBuilder::new().mode(0o750).create(directory)?;
+                lchown(
+                    directory,
+                    if crate::platform::unix::current_uid_gid().0 == 0 {
+                        Some(expected_uid)
+                    } else {
+                        None
+                    },
+                    Some(gid),
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("set consumer directory group to consumer gid: {error}"),
+                    )
+                })?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o750))?;
+                validate_consumer_directory(&fs::symlink_metadata(directory)?, expected_uid, gid)?;
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_consumer_directory(metadata: &fs::Metadata, uid: u32, gid: u32) -> io::Result<()> {
+    if !metadata.file_type().is_dir()
+        || metadata.uid() != uid
+        || metadata.gid() != gid
+        || metadata.mode() & 0o7027 != 0
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "consumer endpoint directory must be a real directory owned by the expected uid and consumer gid with permissions no broader than 0750"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_listener(
+    listener: UnixListener,
+    endpoint_path: &Path,
+    state_db: &str,
+    state_dir: &str,
+    runtime_root: &str,
+    stop: Arc<AtomicBool>,
+    limits: ServeLimits,
+) -> io::Result<()> {
     listener.set_nonblocking(true).map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -219,5 +377,119 @@ mod tests {
         assert_eq!(expected_endpoint_uid(0, Some((23_001, 23_004))), 23_001);
         assert_eq!(expected_endpoint_uid(0, None), 0);
         assert_eq!(expected_endpoint_uid(1_002, Some((23_001, 23_004))), 1_002);
+    }
+}
+
+#[cfg(test)]
+mod consumer_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn consumer_directory_rejects_unsafe_existing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let directory = temp.path().join("consumer");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o751)).unwrap();
+        let (uid, gid) = crate::platform::unix::current_uid_gid();
+        assert!(prepare_consumer_directory(&directory, &state, uid, gid).is_err());
+        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o777, 0o751);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(prepare_consumer_directory(&directory, &state, uid, gid.wrapping_add(1)).is_err());
+        let link = temp.path().join("link");
+        symlink(&directory, &link).unwrap();
+        assert!(prepare_consumer_directory(&link, &state, uid, gid).is_err());
+        let state_link = temp.path().join("state-link");
+        symlink(&state, &state_link).unwrap();
+        assert!(prepare_consumer_directory(&state_link.join("child"), &state, uid, gid).is_err());
+    }
+
+    #[test]
+    #[ignore = "需要 root 才能設定不同的群組"]
+    fn consumer_creates_all_missing_directories_with_consumer_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let (uid, daemon_gid) = crate::platform::unix::current_uid_gid();
+        assert_eq!(uid, 0, "此測試需要 root");
+        let gid = daemon_gid.wrapping_add(1);
+        let ancestor = temp.path().join("missing");
+        let parent = ancestor.join("consumer");
+        prepare_consumer_directory(&parent, &state, uid, gid).unwrap();
+        for directory in [&ancestor, &parent] {
+            let metadata = fs::metadata(directory).unwrap();
+            assert_eq!(
+                (metadata.uid(), metadata.gid(), metadata.mode() & 0o777),
+                (uid, gid, 0o750)
+            );
+        }
+    }
+
+    #[test]
+    fn consumer_and_main_sockets_have_independent_permissions_and_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let consumer = temp.path().join("consumer/socket");
+        let main = temp.path().join("main/socket");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (_, gid) = crate::platform::unix::current_uid_gid();
+        let mut workers = Vec::new();
+        for (endpoint, is_consumer) in [(consumer.clone(), true), (main.clone(), false)] {
+            let stop = Arc::clone(&stop);
+            let state = state.to_string_lossy().into_owned();
+            workers.push(thread::spawn(move || {
+                let endpoint = endpoint.to_string_lossy();
+                if is_consumer {
+                    serve_consumer(&endpoint, "unused", &state, "unused", None, gid, stop)
+                } else {
+                    serve(
+                        &endpoint,
+                        "unused",
+                        &state,
+                        "unused",
+                        None,
+                        stop,
+                        ServeLimits::default(),
+                    )
+                }
+            }));
+        }
+        let (uid, _) = crate::platform::unix::current_uid_gid();
+        let mut ready = false;
+        for _ in 0..200 {
+            let matches = |path: &Path, mode| {
+                fs::metadata(path).is_ok_and(|metadata| {
+                    metadata.uid() == uid
+                        && metadata.gid() == gid
+                        && metadata.mode() & 0o777 == mode
+                })
+            };
+            if matches(&consumer, 0o660) && matches(&main, 0o600) {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready, "monitor sockets 未在期限內準備完成");
+        assert_eq!(
+            fs::metadata(consumer.parent().unwrap()).unwrap().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(fs::metadata(consumer.parent().unwrap()).unwrap().gid(), gid);
+        assert_eq!(fs::metadata(&consumer).unwrap().mode() & 0o777, 0o660);
+        assert_eq!(
+            fs::metadata(main.parent().unwrap()).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(&main).unwrap().mode() & 0o777, 0o600);
+        UnixStream::connect(&consumer).unwrap();
+        stop.store(true, Ordering::Release);
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        assert!(!consumer.exists());
     }
 }

@@ -42,6 +42,18 @@ PY
   docker image inspect "$image" >/dev/null || { echo 'FAILED 舊 image 不存在'; return 4; }
   output=$(docker image inspect --format '{{ index .Config.Labels "thala.control-evidence" }}' "$image") || return 4
   thala_ctl_control_evidence_compatible "$output" || return 3
+  local previous_image
+  previous_image=$(python3 - "$THALA_HOST_ROOT/image-upgrade.json" <<'PYJSON' 2>/dev/null
+import json, sys
+value = json.load(open(sys.argv[1])).get('previous_image')
+if isinstance(value, str): print(value)
+PYJSON
+  ) || previous_image=""
+  if [[ -n "$previous_image" ]]; then
+    thala_ctl_verify_image_contract "$image" "$previous_image" || { rc=$?; return "$rc"; }
+  else
+    thala_ctl_verify_image_contract "$image" || { rc=$?; return "$rc"; }
+  fi
   output=$(THALA_IMAGE="$image" "$ctl" preflight 2>&1) || { rc=$?; thala_ctl_image_result "$rc" '舊 image preflight 未通過' "$output"; return "$rc"; }
   output=$("$ctl" disk-guard 2>&1) || { rc=$?; thala_ctl_image_result "$rc" 'host 磁碟檢查未通過' "$output"; return "$rc"; }
   for volume in "${THALA_STATE_VOLUME:-thala-state}" thala-git thala-claim thala-releases; do

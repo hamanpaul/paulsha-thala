@@ -16,7 +16,7 @@ fn image_contract_regressions_and_daemon_build_info() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("Ran 7 tests"), "{stderr}");
+    assert!(stderr.contains("Ran 8 tests"), "{stderr}");
 
     let info = Command::new(env!("CARGO_BIN_EXE_thala-daemon"))
         .arg("--build-info")

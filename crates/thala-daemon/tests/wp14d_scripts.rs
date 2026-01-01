@@ -150,7 +150,7 @@ fn rollback_preserves_ops_receipts() {
     );
     let calls = fs::read_to_string(root.path().join("calls")).unwrap();
     assert!(
-        !calls.contains("docker run"),
+        !calls.contains("volume restore-backup"),
         "image rollback must not invoke disaster restore: {calls}"
     );
 }

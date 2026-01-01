@@ -345,6 +345,37 @@ pub fn derived_view_for(
         .collect();
     let mut rendered = next_step_view(step);
     for (action, label) in step.actions().iter().zip(&mut rendered.actions) {
+        if matches!(action, NextAction::AskMainAgent(Question::SplitPlan { .. })) {
+            if let Some((plan, _)) = crate::next_step::plan_review::latest_output(facts) {
+                if crate::next_step::plan_review::sizing_child_gap(facts, &plan)
+                    == Some(crate::next_step::plan_review::SizingChildGapKind::NoUsableDeclaration)
+                {
+                    let details = if facts.workflow.children.is_empty() {
+                        "workflow.children 為空".to_string()
+                    } else {
+                        facts
+                            .workflow
+                            .children
+                            .iter()
+                            .map(|child| {
+                                let mut reasons = Vec::new();
+                                if crate::child_claim::child_claim_id(&facts.claim.id, &child.name)
+                                    .is_none()
+                                {
+                                    reasons.push("名稱不合法");
+                                }
+                                if crate::measurement::is_satisfy_until_done(&child.workflow) {
+                                    reasons.push("子 workflow 為 satisfy_until_done");
+                                }
+                                format!("{}：{}", child.name, reasons.join("、"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    };
+                    *label = format!("授權的 child_claim_allowance 允許子 claim，但 workflow.children 沒有可用宣告，planner 無法引用（{details}）；要讓 Core 拆分須另送 claim：workflow 在 children 宣告子 claim（子 workflow 不得是 satisfy_until_done），child_claim_allowance 的預算與數量足夠，名稱列入 allowed_children 或由主 agent 逐項核准；或拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）");
+                }
+            }
+        }
         let reason = match action {
             NextAction::Blocked { reason }
             | NextAction::AskMainAgent(Question::ResolveBlocked(reason)) => reason,

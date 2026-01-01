@@ -1385,3 +1385,271 @@ fn d7_allowance_unmarked_plan_preserves_routing() {
         }
     }
 }
+
+#[test]
+fn d7_review_fail_prompt_does_not_report_sizing_gap() {
+    let (mut repo, connection, facts, plan, config) = fixture(true);
+    tick(&mut repo, &connection, &facts, &config);
+    collect_review(&connection, &facts, &plan, "fail");
+    tick(&mut repo, &connection, &facts, &config);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let job = loaded
+        .jobs
+        .iter()
+        .find(|j| j.persona == Persona::Planner && j.r#ref.attempt == 2)
+        .expect("Fail must return to planner");
+    let stage = thala_domain::next_step::stage_for_ready_job(&loaded, &job.stage).unwrap();
+    let mut prompt = String::new();
+    crate::launch::r44_test_prompt(&mut prompt, &loaded, &stage);
+    assert!(prompt.contains("R44 review reason"));
+    assert!(!prompt.contains("acceptance_mapping 沒有對到 workflow.children 的可用宣告"));
+}
+
+#[test]
+fn d7_sizing_repair_prompt_preserves_risk_and_explains_gap() {
+    let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+    plan.planning_risk.sizing_not_green = true;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let connection =
+        thala_store::connection::open_path(&repo.dir.path().join("d7-prompt.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let job = loaded
+        .jobs
+        .iter()
+        .find(|j| j.persona == Persona::Planner && j.r#ref.attempt == 2)
+        .unwrap();
+    let stage = thala_domain::next_step::stage_for_ready_job(&loaded, &job.stage).unwrap();
+    let mut prompt = String::new();
+    crate::launch::r44_test_prompt(&mut prompt, &loaded, &stage);
+    assert!(prompt.contains("acceptance_mapping 沒有對到 workflow.children 的可用宣告"));
+    assert!(prompt.contains("research"));
+    assert!(prompt.contains("allowed_children"));
+    let json = prompt
+        .split("<!-- plan-json -->\n")
+        .nth(1)
+        .unwrap()
+        .split("\n<!-- /plan-json -->")
+        .next()
+        .unwrap();
+    let revised: Plan = serde_json::from_str(json).unwrap();
+    assert_eq!(revised.revision, 2);
+    assert_eq!(revised.planning_risk, plan.planning_risk);
+}
+
+#[test]
+fn d7_sizing_question_explains_missing_declarations() {
+    for mode in 0..3 {
+        let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+        facts.workflow.children.clear();
+        if mode == 1 {
+            facts
+                .workflow
+                .children
+                .push(thala_domain::workflow::ChildClaimDeclaration {
+                    name: "bad/name".into(),
+                    workflow: facts.workflow.identity(),
+                    spec_template: "{}".into(),
+                });
+        }
+        if mode == 2 {
+            facts.authorization.child_claim_allowance = None;
+        }
+        facts.claim.workflow = facts.workflow.identity();
+        plan.workflow = facts.workflow.identity();
+        plan.planning_risk.sizing_not_green = true;
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let Derivation::Continue(step) =
+            derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+        else {
+            panic!("open claim")
+        };
+        let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, 0);
+        let label = view
+            .rendered
+            .actions
+            .iter()
+            .find(|s| s.contains("approve"))
+            .unwrap();
+        if mode == 2 {
+            assert_eq!(label, "plan 的 sizing_not_green 且未授權拆分子 claim；請主 agent 拆分並撤回此 claim，或回答 approve 繼續原 plan（仍須通過適用的 plan review）");
+        } else {
+            for expected in [
+                "child_claim_allowance",
+                "workflow.children",
+                "allowed_children",
+                "逐項核准",
+                "approve 繼續原 plan",
+            ] {
+                assert!(label.contains(expected), "{label}");
+            }
+            if mode == 0 {
+                assert!(label.contains("workflow.children 為空"));
+            } else {
+                assert!(label.contains("bad/name：名稱不合法"));
+            }
+        }
+    }
+}
+
+fn d7_assert_child_flow(
+    repo: &mut RepoFixture,
+    connection: &Connection,
+    facts: &ClaimFacts,
+    config: &DaemonConfig,
+    preauthorized: bool,
+) {
+    use thala_domain::child_claim::ChildAuthorizationSourceKind;
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{ChildName, ClaimId, DecisionId};
+    use thala_domain::next_step::Question;
+
+    let loaded = thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap();
+    let Derivation::Continue(step) =
+        derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("open claim")
+    };
+    if !preauthorized {
+        assert!(step.actions().iter().any(|a| matches!(a, NextAction::AskMainAgent(Question::ApproveChildClaim(name)) if name == &ChildName::from("research"))), "{:?}", step.actions());
+        assert!(!step
+            .actions()
+            .iter()
+            .any(|a| matches!(a, NextAction::CreateChildClaim(_))));
+        thala_store::write::insert_decision(
+            connection,
+            &Decision {
+                id: DecisionId::from("d7-approve-research"),
+                claim: Some(facts.claim.id.clone()),
+                kind: DecisionKind::ChildClaimAuthorized {
+                    child: ClaimId::from("research"),
+                    name: ChildName::from("research"),
+                },
+                seq: Seq(500),
+            },
+        )
+        .unwrap();
+    }
+    let loaded = thala_store::facts::load_claim_facts(connection, &facts.claim.id).unwrap();
+    let Derivation::Continue(step) =
+        derive_core_step(&loaded, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("open claim")
+    };
+    let expected = if preauthorized {
+        ChildAuthorizationSourceKind::ParentAllowance
+    } else {
+        ChildAuthorizationSourceKind::MainAgentDecision
+    };
+    assert!(step.actions().iter().any(|a| matches!(a, NextAction::CreateChildClaim(intent) if intent.name == ChildName::from("research") && intent.source == expected)), "{:?}", step.actions());
+}
+
+#[test]
+fn d7_valid_child_declaration_uses_existing_child_flow() {
+    for preauthorized in [false, true] {
+        let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+        let declaration = facts.workflow.children[0].clone();
+        facts.workflow = serde_json::from_str(include_str!(
+            "../../../thala-domain/tests/fixtures/workflow/classify_children.json"
+        ))
+        .unwrap();
+        facts.workflow.children = vec![declaration];
+        for binding in &mut facts.workflow.bindings {
+            binding.from = thala_domain::workflow::BindingSource::Child("research".into());
+        }
+        let mut template = serde_json::to_value(&facts.spec).unwrap();
+        template["id"] = "{parent_claim}+{child_name}".into();
+        facts.workflow.children[0].spec_template = serde_json::to_string(&template).unwrap();
+        facts.claim.workflow = facts.workflow.identity();
+        plan.workflow = facts.workflow.identity();
+        plan.stages.push(thala_domain::plan::Stage {
+            id: "classifier".into(),
+            persona: Persona::Planner,
+            inputs: vec![thala_domain::plan::StageInput::Spec],
+            outputs: vec![thala_domain::plan::StageOutput::Plan],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        });
+        if preauthorized {
+            facts
+                .authorization
+                .child_claim_allowance
+                .as_mut()
+                .unwrap()
+                .allowed_children
+                .insert("research".into());
+        }
+        plan.planning_risk.sizing_not_green = true;
+        for mapping in plan.acceptance_mapping.values_mut() {
+            *mapping = thala_domain::plan::AcceptanceProducer::ChildClaim("research".into());
+        }
+        facts.pending_results[0].outcome = JobOutcome::Completed {
+            payload: serde_json::to_value(&plan).unwrap(),
+        };
+        let connection =
+            thala_store::connection::open_path(&repo.dir.path().join("d7-valid-flow.db")).unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        tick(&mut repo, &connection, &facts, &config);
+        reviewer(&connection, &facts);
+        let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+        assert!(!jobs
+            .iter()
+            .any(|j| j.persona == Persona::Planner && j.r#ref.attempt > 1));
+        assert_eq!(counts(&connection), (0, 0));
+        collect_review(&connection, &facts, &plan, "pass");
+        crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).unwrap();
+        assert_eq!(counts(&connection), (1, 1));
+        d7_assert_child_flow(&mut repo, &connection, &facts, &config, preauthorized);
+    }
+}
+
+#[test]
+fn d7_revised_child_reference_uses_existing_child_flow() {
+    let (mut repo, _, mut facts, mut plan, config) = d7_declared_fixture();
+    let declaration = facts.workflow.children[0].clone();
+    facts.workflow = serde_json::from_str(include_str!(
+        "../../../thala-domain/tests/fixtures/workflow/classify_children.json"
+    ))
+    .unwrap();
+    facts.workflow.children = vec![declaration];
+    for binding in &mut facts.workflow.bindings {
+        binding.from = thala_domain::workflow::BindingSource::Child("research".into());
+    }
+    let mut template = serde_json::to_value(&facts.spec).unwrap();
+    template["id"] = "{parent_claim}+{child_name}".into();
+    facts.workflow.children[0].spec_template = serde_json::to_string(&template).unwrap();
+    facts.claim.workflow = facts.workflow.identity();
+    plan.workflow = facts.workflow.identity();
+    plan.stages.push(thala_domain::plan::Stage {
+        id: "classifier".into(),
+        persona: Persona::Planner,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Plan],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    });
+    plan.planning_risk.sizing_not_green = true;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let connection =
+        thala_store::connection::open_path(&repo.dir.path().join("d7-revision-flow.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    plan.revision += 1;
+    for mapping in plan.acceptance_mapping.values_mut() {
+        *mapping = thala_domain::plan::AcceptanceProducer::ChildClaim("research".into());
+    }
+    d7_harvest_replan(&connection, &facts, &plan);
+    tick(&mut repo, &connection, &facts, &config);
+    reviewer(&connection, &facts);
+    collect_review(&connection, &facts, &plan, "pass");
+    crate::harvest::resume_planner_adoptions(&connection, &repo.cli, &facts.claim.id).unwrap();
+    assert_eq!(counts(&connection), (1, 1));
+    d7_assert_child_flow(&mut repo, &connection, &facts, &config, false);
+}

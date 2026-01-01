@@ -468,3 +468,44 @@ for gate in gates:
         print(gate.get("opened_seq"))
         break' "$text" || true
 }
+
+# 等待 release 收斂：參數為預期 release 與可選逾時秒數；
+# THALA_RELEASE_SETTLE_TIMEOUT 預設 300 秒，THALA_RELEASE_SETTLE_POLL 預設 2 秒。
+# 回傳 0 表示收斂，4 表示已回滾或拒絕且 current 不符，5 表示逾時。
+# 回傳前輸出 current、promotion 與 release_switch 的最後觀測結果；只讀取狀態。
+thala_ctl_wait_release_settled() {
+  local expected="${1:?}" timeout="${2:-${THALA_RELEASE_SETTLE_TIMEOUT:-300}}"
+  local poll="${THALA_RELEASE_SETTLE_POLL:-2}" start=$SECONDS release drain parsed
+  local current=unknown promotion=unknown gate=open result
+  while :; do
+    release="$(thala_ctl_exec_raw release status 2>/dev/null)" &&
+      drain="$(thala_ctl_exec_raw drain status --json 2>/dev/null)" &&
+      parsed="$(python3 -c '
+import json, sys
+try:
+    release = json.loads(sys.argv[1])
+    drain = json.loads(sys.argv[2])
+    current = release["current"]
+    promotion = release["promotion"]
+    gates = drain["gates"]
+    if (current is not None and not isinstance(current, str)) or (promotion is not None and not isinstance(promotion, str)) or not isinstance(gates, list):
+        raise ValueError()
+    opened = any(g["reason"] == "release_switch" and g["closed_seq"] is None for g in gates)
+    print(current or "none", promotion or "none", "open" if opened else "closed")
+except (ValueError, TypeError, KeyError):
+    sys.exit(1)
+' "$release" "$drain" 2>/dev/null)" && read -r current promotion gate <<< "$parsed" || { current=unknown; promotion=unknown; gate=open; }
+    result=""
+    if [[ "${current#build-}" == "${expected#build-}" && "$gate" == closed ]]; then
+      case "$promotion" in requested|waiting_drain|backed_up|switched|rolling_back|unknown) ;; *) result=0;; esac
+    elif [[ "${current#build-}" != "${expected#build-}" ]]; then
+      case "$promotion" in rolled_back|refused) result=4;; esac
+    fi
+    if [[ -z "$result" ]] && (( SECONDS - start >= timeout )); then result=5; fi
+    if [[ -n "$result" ]]; then
+      printf 'release current=%s promotion=%s release_switch=%s\n' "$current" "$promotion" "$gate"
+      return "$result"
+    fi
+    sleep "$poll"
+  done
+}

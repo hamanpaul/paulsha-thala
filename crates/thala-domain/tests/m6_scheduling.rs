@@ -1,0 +1,115 @@
+use thala_domain::scheduling::SchedulingPolicyRecord;
+
+type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+
+const EXAMPLE: &str = include_str!("../../../config/scheduling.json");
+
+fn mutate(f: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+    f(&mut v);
+    v.to_string()
+}
+
+#[test]
+fn example_parses_and_all_three_profiles_resolve() {
+    let p = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
+    for name in ["fast", "balanced", "stable"] {
+        let json = mutate(|v| v["active_profile"] = name.into());
+        let q = SchedulingPolicyRecord::parse(&json).unwrap();
+        assert!(!q.active().tier_order_per_role.builder.is_empty());
+    }
+    assert_eq!(
+        p.active_profile,
+        thala_domain::scheduling::ProfileNameKind::Balanced
+    );
+}
+
+#[test]
+fn digest_is_deterministic_and_field_sensitive() {
+    let a = SchedulingPolicyRecord::parse(EXAMPLE).unwrap().digest();
+    assert_eq!(a, SchedulingPolicyRecord::parse(EXAMPLE).unwrap().digest());
+    let edits: Vec<Edit> = vec![
+        Box::new(|v| v["revision"] = "x".into()),
+        Box::new(|v| v["active_profile"] = "fast".into()),
+        Box::new(|v| v["models"][0]["tier"] = "tier3".into()),
+        Box::new(|v| v["subscriptions"]["example-subscription"]["max_used_pct"] = 80.into()),
+        Box::new(|v| {
+            v["profiles"]["fast"]["same_tier_order"] = "least_recently_selected_first".into()
+        }),
+    ];
+    for e in edits {
+        let b = SchedulingPolicyRecord::parse(&mutate(e)).unwrap().digest();
+        assert_ne!(a, b);
+    }
+}
+
+#[test]
+fn invalid_inputs_are_rejected() {
+    let bad: Vec<(&str, Edit)> = vec![
+        (
+            "duplicate model",
+            Box::new(|v| {
+                let m = v["models"][0].clone();
+                v["models"][1] = m;
+            }),
+        ),
+        (
+            "missing evidence",
+            Box::new(|v| v["models"][0]["evidence_revision"] = "".into()),
+        ),
+        (
+            "no evidence field",
+            Box::new(|v| {
+                v["models"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("evidence_source");
+            }),
+        ),
+        (
+            "planner floor",
+            Box::new(|v| v["role_min_tier"]["planner"] = "tier2".into()),
+        ),
+        (
+            "reviewer not above builder",
+            Box::new(|v| v["role_min_tier"]["reviewer"] = "tier1".into()),
+        ),
+        (
+            "dup tier",
+            Box::new(|v| {
+                v["profiles"]["fast"]["tier_order_per_role"]["builder"] =
+                    serde_json::json!(["tier1", "tier1"])
+            }),
+        ),
+        (
+            "bad pct",
+            Box::new(|v| v["subscriptions"]["example-subscription"]["max_used_pct"] = 101.into()),
+        ),
+        (
+            "zero slots",
+            Box::new(|v| {
+                v["subscriptions"]["example-subscription"]["concurrency_rules"][0]["slots"] =
+                    0.into()
+            }),
+        ),
+        (
+            "unknown profile",
+            Box::new(|v| v["active_profile"] = "turbo".into()),
+        ),
+        ("unknown field", Box::new(|v| v["extra"] = 1.into())),
+        (
+            "duplicate persona",
+            Box::new(|v| v["models"][0]["personas"] = serde_json::json!(["builder", "builder"])),
+        ),
+    ];
+    for (name, e) in bad {
+        assert!(SchedulingPolicyRecord::parse(&mutate(e)).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn builder_floor_below_tier1_is_unrepresentable_so_tier1_is_accepted() {
+    // tier1 是最低等級，builder 下限即使設為 tier1 也合法；高於下限的值同樣合法。
+    let json = mutate(|v| v["role_min_tier"]["builder"] = "tier1".into());
+    assert!(SchedulingPolicyRecord::parse(&json).is_ok());
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "revision": "example-unapproved-1",
+  "models": [
+    {"agent_model": {"harness": "example-harness", "model": "example-strong"}, "tier": "tier4", "evidence_source": "owner_assignment", "evidence_revision": "example-unapproved", "personas": ["planner", "builder", "reviewer"]},
+    {"agent_model": {"harness": "example-harness", "model": "example-mid"}, "tier": "tier2", "evidence_source": "owner_assignment", "evidence_revision": "example-unapproved", "personas": ["builder", "reviewer"]}
+  ],
+  "role_min_tier": {"planner": "tier3", "builder": "tier1", "reviewer": "tier2"},
+  "profiles": {
+    "fast": {"tier_order_per_role": {"planner": ["tier3", "tier4"], "builder": ["tier1", "tier2", "tier3"], "reviewer": ["tier2", "tier3", "tier4"]}, "same_tier_order": "higher_remaining_first"},
+    "balanced": {"tier_order_per_role": {"planner": ["tier3", "tier4"], "builder": ["tier2", "tier1", "tier3"], "reviewer": ["tier2", "tier3", "tier4"]}, "same_tier_order": "higher_remaining_first"},
+    "stable": {"tier_order_per_role": {"planner": ["tier4", "tier3"], "builder": ["tier3", "tier2", "tier1"], "reviewer": ["tier3", "tier4", "tier2"]}, "same_tier_order": "least_recently_selected_first"}
+  },
+  "subscriptions": {
+    "example-subscription": {"max_used_pct": 90, "concurrency_rules": [{"remaining_gte_pct": 50, "slots": 3}, {"expires_within_secs": 3600, "slots": 2}]}
+  },
+  "active_profile": "balanced"
+}

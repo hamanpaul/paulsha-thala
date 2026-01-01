@@ -1,3 +1,4 @@
+//! 以 directory descriptor 錨定的 installer I/O。D1-4b 的正式 adapter 與 fixture 引用同一份 helper。
 //! Fixture I/O anchored to open directory descriptors. No user component is followed as a symlink.
 //! /proc/self/fd is the trusted descriptor namespace on the Linux C9 host, not a fixture path.
 use super::*;
@@ -5,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -32,6 +34,12 @@ fn directory(path: &Path) -> Result<File, InstallerError> {
         .open(path)
         .map_err(error)
 }
+/// 連結本身（不跟隨）的 device 與 inode。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::installer) struct SymlinkIdentity {
+    pub(in crate::installer) device: u64,
+    pub(in crate::installer) inode: u64,
+}
 impl Root {
     pub(in crate::installer) fn open(path: &Path) -> Result<Self, InstallerError> {
         if !path.is_absolute() {
@@ -51,7 +59,7 @@ impl Root {
             device,
         })
     }
-    pub(super) fn create(path: &Path) -> Result<Self, InstallerError> {
+    pub(in crate::installer) fn create(path: &Path) -> Result<Self, InstallerError> {
         let parent = Self::open(path.parent().ok_or(InstallerError::OutsideRoot)?)?;
         let name = path.file_name().ok_or(InstallerError::OutsideRoot)?;
         let path = anchor(&parent.directory).join(name);
@@ -60,7 +68,7 @@ impl Root {
         let device = directory.metadata().map_err(error)?.dev();
         Ok(Self { directory, device })
     }
-    pub(super) fn mkdir(&self, path: &str) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn mkdir(&self, path: &str) -> Result<(), InstallerError> {
         let (parent, name) = self.parent(Path::new(path))?;
         fs::create_dir(anchor(&parent).join(name)).map_err(error)
     }
@@ -120,7 +128,7 @@ impl Root {
         }
         Ok(file)
     }
-    pub(super) fn lock(&self, path: &str) -> Result<File, InstallerError> {
+    pub(in crate::installer) fn lock(&self, path: &str) -> Result<File, InstallerError> {
         let file = self.file(Path::new(path), true)?;
         #[allow(clippy::incompatible_msrv)]
         file.lock().map_err(error)?;
@@ -134,7 +142,7 @@ impl Root {
         }
         Ok(file)
     }
-    pub(super) fn exists(&self, path: &str) -> Result<bool, InstallerError> {
+    pub(in crate::installer) fn exists(&self, path: &str) -> Result<bool, InstallerError> {
         let mut current = self.directory.try_clone().map_err(error)?;
         let mut components = Path::new(path).components().peekable();
         while let Some(component) = components.next() {
@@ -154,7 +162,7 @@ impl Root {
         }
         Ok(true)
     }
-    pub(super) fn read_json<T: serde::de::DeserializeOwned>(
+    pub(in crate::installer) fn read_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> Result<T, InstallerError> {
@@ -164,13 +172,17 @@ impl Root {
             .map_err(error)?;
         serde_json::from_slice(&bytes).map_err(|e| InstallerError::Adapter(e.to_string()))
     }
-    pub(super) fn write(&self, path: &str, bytes: &[u8]) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn write(
+        &self,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), InstallerError> {
         let mut file = self.file(Path::new(path), true)?;
         file.set_len(0).map_err(error)?;
         file.write_all(bytes).map_err(error)?;
         file.sync_all().map_err(error)
     }
-    pub(super) fn json(
+    pub(in crate::installer) fn json(
         &self,
         path: &str,
         value: &impl serde::Serialize,
@@ -201,12 +213,37 @@ impl Root {
         }
         result
     }
-    pub(super) fn unlink(&self, path: &str) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn unlink(&self, path: &str) -> Result<(), InstallerError> {
         if !self.exists(path)? {
             return Ok(());
         }
         let (parent, name) = self.parent(Path::new(path))?;
         fs::remove_file(anchor(&parent).join(name)).map_err(error)?;
+        parent.sync_all().map_err(error)
+    }
+    /// 只刪除清單內合法 symlink 本身（設計 §5.8 契約 2～6）：不開啟、走訪或刪除連結指向的物件。
+    /// 一般讀寫與遞迴刪除仍拒絕 symlink；本操作是唯一的例外，且只接受型別化的連結身分。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn unlink_symlink(
+        &self,
+        path: &str,
+        identity: SymlinkIdentity,
+        target: &OsStr,
+    ) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        let link = anchor(&parent).join(&name);
+        let metadata = fs::symlink_metadata(&link).map_err(error)?;
+        if !metadata.file_type().is_symlink()
+            || metadata.dev() != self.device
+            || metadata.dev() != identity.device
+            || metadata.ino() != identity.inode
+        {
+            return Err(InstallerError::OutsideRoot);
+        }
+        if fs::read_link(&link).map_err(error)?.as_os_str().as_bytes() != target.as_bytes() {
+            return Err(InstallerError::OutsideRoot);
+        }
+        fs::remove_file(&link).map_err(error)?;
         parent.sync_all().map_err(error)
     }
     fn dir(&self, path: &Path) -> Result<File, InstallerError> {
@@ -215,7 +252,10 @@ impl Root {
         self.validate(&file.metadata().map_err(error)?)?;
         Ok(file)
     }
-    pub(super) fn entries(&self, path: &str) -> Result<Vec<OsString>, InstallerError> {
+    pub(in crate::installer) fn entries(
+        &self,
+        path: &str,
+    ) -> Result<Vec<OsString>, InstallerError> {
         let file = self.dir(Path::new(path))?;
         fs::read_dir(anchor(&file))
             .map_err(error)?
@@ -248,7 +288,7 @@ impl Root {
         }
         Ok(())
     }
-    pub(super) fn remove_parts(&self, parts: &[&str]) -> Result<(), InstallerError> {
+    pub(in crate::installer) fn remove_parts(&self, parts: &[&str]) -> Result<(), InstallerError> {
         for remove in [false, true] {
             for name in parts {
                 self.walk(&self.directory, OsStr::new(name), remove)?;
@@ -293,5 +333,101 @@ mod in_directory_surface {
                 b"outside bytes"
             );
         }
+    }
+
+    use std::os::unix::fs::symlink;
+
+    fn link_identity(path: &Path) -> SymlinkIdentity {
+        let m = fs::symlink_metadata(path).unwrap();
+        SymlinkIdentity {
+            device: m.dev(),
+            inode: m.ino(),
+        }
+    }
+
+    // §5.8：只刪連結本身，外部檔案與目錄內容不變；含斷鏈。
+    #[test]
+    fn c9_allowlisted_symlink_unlinked_only() {
+        let (dir, root) = root_with_workspace();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside bytes").unwrap();
+        let cases = [
+            ("to_file", outside.join("sentinel")),
+            ("to_dir", outside.clone()),
+            ("dangling", outside.join("missing")),
+        ];
+        for (name, target) in cases {
+            let link = dir.path().join("workspace").join(name);
+            symlink(&target, &link).unwrap();
+            let id = link_identity(&link);
+            root.unlink_symlink(&format!("workspace/{name}"), id, target.as_os_str())
+                .unwrap();
+            assert!(fs::symlink_metadata(&link).is_err(), "{name}");
+            assert_eq!(
+                fs::read(outside.join("sentinel")).unwrap(),
+                b"outside bytes"
+            );
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        }
+    }
+
+    // §5.8 契約 6：身分、種類、目標或父元件改變時拒絕，檔案系統不變。
+    #[test]
+    fn c9_symlink_identity_or_parent_changed_refused() {
+        let (dir, root) = root_with_workspace();
+        let ws = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"x").unwrap();
+        let target = outside.join("sentinel");
+        let refused = |r: Result<(), InstallerError>| {
+            assert!(matches!(r, Err(InstallerError::OutsideRoot)));
+        };
+
+        let link = ws.join("link");
+        symlink(&target, &link).unwrap();
+        let id = link_identity(&link);
+        // 身分改變
+        refused(root.unlink_symlink(
+            "workspace/link",
+            SymlinkIdentity {
+                inode: id.inode + 1,
+                ..id
+            },
+            target.as_os_str(),
+        ));
+        refused(root.unlink_symlink(
+            "workspace/link",
+            SymlinkIdentity {
+                device: id.device + 1,
+                ..id
+            },
+            target.as_os_str(),
+        ));
+        // 目標字串改變（含僅差尾端斜線）
+        refused(root.unlink_symlink("workspace/link", id, OsStr::new("/elsewhere")));
+        let mut longer = target.clone().into_os_string();
+        longer.push("/");
+        refused(root.unlink_symlink("workspace/link", id, &longer));
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+
+        // 最末元件變成一般檔或目錄
+        for kind in ["file", "dir"] {
+            let path = ws.join(kind);
+            if kind == "file" {
+                fs::write(&path, b"data").unwrap();
+            } else {
+                fs::create_dir(&path).unwrap();
+            }
+            refused(root.unlink_symlink(&format!("workspace/{kind}"), id, target.as_os_str()));
+            assert!(path.exists());
+        }
+
+        // 任一父元件是 symlink
+        symlink(&ws, dir.path().join("alias")).unwrap();
+        refused(root.unlink_symlink("alias/link", id, target.as_os_str()));
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"x");
     }
 }

@@ -583,7 +583,7 @@ impl Engine<'_> {
         &self,
     ) -> Result<thala_domain::replacement_fence::InstallerTargetRecord, InstallerError> {
         let root = fs::canonicalize(checked_path(&self.legacy_root)?).map_err(io_error)?;
-        let current = super::fixture::rooted::Root::open(&root)?.identity(&root)?;
+        let current = super::rooted::Root::open(&root)?.identity(&root)?;
         if current != self.legacy_identity {
             return Err(InstallerError::Journal("legacy 根目錄已被替換".into()));
         }

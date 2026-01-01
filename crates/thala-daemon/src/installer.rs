@@ -69,6 +69,8 @@ pub use host::run_fixture_cli;
 #[path = "installer/fixture.rs"]
 mod fixture;
 #[cfg(all(unix, feature = "test-support"))]
+mod rooted;
+#[cfg(all(unix, feature = "test-support"))]
 use fixture::*;
 #[cfg(all(test, unix, feature = "test-support"))]
 use host::*;

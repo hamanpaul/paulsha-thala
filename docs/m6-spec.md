@@ -1,6 +1,6 @@
-# paulsha-thala M6 實作規格（v0.3.10 計畫 · M6 Replacement + Handoff / Consumer Migration）— r17
+# paulsha-thala M6 實作規格（v0.3.10 計畫 · M6 Replacement + Handoff / Consumer Migration）— r18
 
-> **狀態：r17（2026-12-05），定稿。r6（12-04）已併入 owner 當日六項裁決，對抗審查六輪後通過。r7 起依 owner 12-05 的指示加入工作線 G（§8A：成果整合與回 main）；這一節經五輪對抗審查後越寫越重，r12 依 owner「有考慮過 DRY KISS YAGNI 嗎」的提醒重寫成只留必要的內容，r13～r15 是之後各輪審查的修正（經過見 §13.8）。r16 併入 owner 12-05 對 §11 十三項的裁決，定稿；r17 併入 owner 同日對三份設計先行（WP-A0、WP-B0、WP-D1）待裁決事項的裁決。**
+> **狀態：r17（2026-12-05），定稿。r18（2026-12-16）併入 owner 12-16 裁決 Q25、Q26、Q30～Q34（交接主機 gb10、正式直接部署採非 root 同 UID、X7 範圍、A-INT 位置、a3dockerct 移 M7）。r6（12-04）已併入 owner 當日六項裁決，對抗審查六輪後通過。r7 起依 owner 12-05 的指示加入工作線 G（§8A：成果整合與回 main）；這一節經五輪對抗審查後越寫越重，r12 依 owner「有考慮過 DRY KISS YAGNI 嗎」的提醒重寫成只留必要的內容，r13～r15 是之後各輪審查的修正（經過見 §13.8）。r16 併入 owner 12-05 對 §11 十三項的裁決，定稿；r17 併入 owner 同日對三份設計先行（WP-A0、WP-B0、WP-D1）待裁決事項的裁決。**
 > 本版所有盤點都是唯讀查證，沒有停止、停用或刪除任何舊系統的東西。
 > 標示「設計先行」的工作包，要先交出設計說明並通過審查，才進實作。
 > §3～§7 的表列出的是**工作線**；派給 Thala 之前，每一項都要拆成單一契約的 claim（§10.1）。
@@ -33,6 +33,7 @@
 | 2026-12-05 | 把「GitHub CI 觸發過於頻繁、成果是否比照 M5 在出關時才開 PR 合併」這個題目加入本規格，並重新對抗審查 | §8A |
 | 2026-12-05 | 設計先行的待裁決事項：直接部署接受共用主機 PID 與網路 namespace、journald 保存外層日誌，#32 採合作式上限；動態調度的 planner 最低 tier3、builder 最低 tier1、reviewer 嚴格高於 builder，額度觀測重疊採保守扣除，重試上限每個 stage 各自計算；汰換 cortex **不建 fence（cortex 棄用）**、`hippo-adoption-bro-watch` 保留並改接 Thala、只服務 cortex 的維運入口依「Thala 有對應入口就改名改接，沒有就移除，Thala 修不到的到 hippo 開 issue」處理、未決的 legacy 工作有交付的補結案其餘拒絕 | §6、§0.3 第 12 項，各設計定稿 |
 | 2026-12-05 | §11 十三項全部裁決。其中三項與作者的建議不同：直接部署允許退為同 UID（第 3 項）、舊環境的保存物讀回驗證通過即移除（第 7 項）、agent job 的執行緒上限為 8（第 8 項） | §11 |
+| 2026-12-16 | 交接在 gb10、9900X 不在範圍（Q25）；paulshaclaw 照規格遷移（Q26）；正式直接部署採非 root 同 UID，consumer 可讀 DB 為接受的差異（Q30）；Docker API ack 由 owner 接受並由 doctor 標示（Q31）；UID 隔離完整重驗移 M7（Q32）；A-INT 在 gb10 主機的獨立 instance 彩排（Q33）；a3dockerct 移 M7（Q34） | §1.2、§2、§3、§5.1、§6、§9.3、§11 |
 | 2026-11-05 | 動態調度是 M6 第一項（m5-owner-70） | §4 |
 
 ### 0.3 計畫與現況的衝突（記錄，不翻案）
@@ -62,7 +63,7 @@
 2. 安裝正式 Thala、乾淨的 SQLite、doctor、smoke claim、handoff marker。
 3. paulshaclaw 改接 thala monitor，移除對 cortex 的依賴。
 4. 同 repo 兩張 ready claim 的 merge queue smoke。
-5. **（owner 新增）直接部署成為預設部署，容器部署並存。**
+5. **（owner 新增）直接部署成為預設部署，正式環境採非 root 同 UID 模式；UID 隔離為可選模式；容器部署並存。**
 6. **（owner 新增）動態調度（#29）。**
 
 ### 1.2 出關條件
@@ -76,9 +77,9 @@
 | X3 | legacy 清理完成，復活途徑為零 | §18 M6 | 允許清單逐項不存在；各 repo 的 worktree metadata 與登記的 ref 已移除（§6.3）；WP-D1 列出的每一個其他使用者都已遷移，或其使用入口經 owner 核准退役且已移除，兩種情況都要有「不再依賴待刪項目」的證據；重新登入與重開機後沒有 cortex 程序 |
 | X4 | paulshaclaw 不依賴 cortex | §15.6 | §5.2 列出的每一個啟動入口，在沒有 cortex 套件的環境都能啟動並通過測試；每一個寫入入口都回停用訊息且沒有產生任何請求 |
 | X5 | consumer 的狀態恢復契約成立 | §18 M6（依 0.3 第 3 項） | §5.3 的四個情境各有測試 |
-| X6 | 兩種部署都能從零安裝到通過 smoke | owner 12-04 | 直接部署與容器部署各一次彩排紀錄 |
-| X7 | 直接部署在 UID 隔離模式下，隔離與存活不低於容器模式；同 UID 模式是 owner 接受的差異（A-R2） | owner 12-04、12-05、§17C、§17D | §3.4 的重驗清單與 §3.2 對照表的負面測試全過；同 UID 模式能啟動，doctor 標示目前的隔離模式 |
-| X8 | 本機正式環境是直接部署、全新 DB；主 agent 可查詢並做最終核准；consumer 只有唯讀權限 | §18 M6、owner 12-04 | 交接日 journal；§5.1 的權限測試 |
+| X6 | 兩種部署都能從零安裝到通過 smoke；直接部署採非 root 同 UID、user 層 systemd | owner 12-04、12-16 Q33 | 同一 image digest 的兩次彩排：直接部署從 image 匯出 runtime，在 gb10 主機以 owner 帳號及獨立 instance（`rehearsal-<run>`）依序完成匯出、產生設定、安裝 user unit、啟動（intake 關閉）、seed-repo、doctor、真實 smoke 結案；容器部署在拋棄式 thala-* 容器組以 `up --fresh` 走到 smoke |
+| X7 | 直接部署（非 root 同 UID）的存活不低於容器模式；隔離上的差異是 owner 接受的差異（A-R2；owner 12-05、12-16 Q30～Q32），A-R4 必要三項各有處置 | owner 12-04、12-05、12-16、§17C、§17D | §3.4 (a)：C8 四種情境各通過一次：Core 重啟；daemon 重啟且 init 保留 instance；整體重啟以 `systemctl --user restart` 更換 instance 並清空 run 目錄；升級切換 runtime。doctor 標示部署種類、同 UID 模式與 owner 已接受的差異，同 UID 豁免標為 owner 已接受而非通過。A-R4 的處置與證據：job 非 root、daemon 拒絕 root 同 UID 且 unit 設 NoNewPrivileges；provider 停用且憑證來源與快取無 jev/key；既有測試證明證據缺漏、identity 不符或 schema 不相容時阻擋。Docker API ack 標為 owner 已接受，`doctor --strict` 通過。UID 隔離保留可選，integrate 第 14 步 root 測試及 CI root-mode 持續通過，完整清單移 M7 |
+| X8 | gb10 正式環境是直接部署（非 root 同 UID）、全新 DB；主 agent 可查詢並做最終核准；consumer 只經唯讀 consumer 入口查詢，寫入一律被拒（協定層唯讀）；同 UID 下 consumer 在 OS 層可讀 DB 是 owner 接受的差異（12-16 Q30 Q-D） | §18 M6、owner 12-04、12-16 | 交接日 journal 記錄部署身分與 mode＝same-uid；monconsumer 系列測試拒絕所有寫入；paulshaclaw 只指向 consumer 入口且寫入入口已停用；doctor 列出 consumer 與 Core 同 UID 的差異 |
 | X9 | 正式環境完成同 repo 兩張 ready claim 的 merge queue smoke | §18 M6 | 兩張 claim 的合併順序與 queue 事件紀錄 |
 | X10 | 動態調度 D1～D10 的驗收全過，且端到端接線驗收通過 | owner 12-04、#29 | §4.3、§4.4 |
 | X11 | handoff marker 已寫入 | §17E.2 | marker 可查詢；寫入條件的測試（§7.2） |
@@ -94,6 +95,8 @@
 - 從 paulshaclaw 送件到 thala（另開項目設計；M6 只停用舊的寫入入口）。
 - 語意失敗重試用盡後自動換模型（#60；計畫 §11.8 不允許，見 §4.3 的 D5）。
 - 跨 repo 與非 git 交付、HIL 相關項目（#48～#55、#57～#59）。
+
+- UID 隔離直接部署的完整重驗，以及 Container 部署的 Docker 探測失敗停派（M7；owner 12-16 Q32、Q34）。
 
 ### 1.4 關鍵路徑
 
@@ -247,18 +250,18 @@ B 動態調度 ─────────────────────�
 | # | 需求 |
 |---|---|
 | A-R1 | 同一份 release 產物可以安裝成直接部署或容器部署；兩者都能從零安裝到通過 smoke claim |
-| A-R2 | 直接部署優先使用 UID 隔離。條件不滿足時退為同 UID 執行（沿用 `Local` 現有的退路；owner 12-05 裁決），doctor 標示目前的隔離模式。同 UID 模式下，A-R4、A-R9、A-R10、A-R12 的隔離要求不適用，屬於 owner 接受的差異 |
-| A-R3 | **UID 專屬**：直接部署使用主機上專屬的 UID 範圍，不與任何既有帳號、其他部署或保留中的容器重疊。安裝與每次啟動都檢查；範圍內有不屬於本部署的帳號、行程或檔案時，不使用這個範圍，依 A-R2 退為同 UID。回收只作用在本部署租出的 UID |
-| A-R4 | **安全條件逐項對照**：容器模式的每一項安全條件（2.3）在直接部署都要有等效措施，或由 owner 明確接受的差異。下列三項不得以「此部署不適用」略過：job 不能接觸主機的 docker API；判斷服務的金鑰保護；證據缺漏或不一致時的阻擋 |
-| A-R5 | 特權模型寫明且最小：daemon 需要的能力逐項列出；不使用萬用的免密碼 sudo |
+| A-R2 | 正式直接部署採非 root 同 UID（owner 12-16）；daemon、Core、agent job 與 consumer 均以 owner 帳號執行。UID 隔離為可選模式，完整重驗在 M7；doctor 標示目前的隔離模式。同 UID 模式下，A-R4、A-R9、A-R10、A-R12 的隔離要求不適用，屬於 owner 接受的差異 |
+| A-R3 | 只適用於 UID 隔離模式。**UID 專屬**：直接部署使用主機上專屬的 UID 範圍，不與任何既有帳號、其他部署或保留中的容器重疊。安裝與每次啟動都檢查；範圍內有不屬於本部署的帳號、行程或檔案時，不使用這個範圍，依 A-R2 退為同 UID。回收只作用在本部署租出的 UID |
+| A-R4 | **安全條件逐項對照**：容器模式的每一項安全條件（2.3）在直接部署都要有等效措施，或由 owner 明確接受的差異。job 不能接觸主機 Docker API、判斷金鑰保護、證據缺漏或不一致時阻擋三項不得以不適用略過。同 UID 下：job 不以 root 執行（daemon 拒絕 root 同 UID），user unit 設 `NoNewPrivileges` 擋 setuid 提權；判斷服務 provider 停用，憑證來源與快取不得含 jev/key，不將判斷金鑰交給 job；證據缺漏、identity 不符或 schema 不相容時阻擋。owner 12-16 Q31 明確接受 job 可經 Docker API 取得主機 root 等效權限，設定 `docker_api_reachable_ack=true`，doctor 標為 owner 已接受；專屬帳號加固留 M7。系統層 harness 政策檔改用逐 job 使用者層設定，亦為接受的差異 |
+| A-R5 | 特權模型寫明且最小：daemon 需要的能力逐項列出；不使用萬用的免密碼 sudo。同 UID 直接部署不需要任何 root 能力或 sudo；安裝、升級、退回都以執行帳號完成 |
 | A-R6 | 2.3 列出的寫死路徑改為由部署設定推導。容器部署的預設值不變 |
-| A-R7 | 行程監管：提供與容器相同的啟動、重啟退避、停止語意，並負責收取孤兒行程 |
-| A-R8 | 操作入口對等：啟動、停止、重啟、健康檢查、管理命令、同步憑證與 skill、初始化受管 repo、doctor、備份與還原、停止派工與恢復、磁碟守門 |
+| A-R7 | 行程監管：提供與容器相同的啟動、重啟退避、停止語意，並負責收取孤兒行程；同 UID 以 user 層 systemd（linger）加 tini -s 加 thala-init 監管 |
+| A-R8 | 操作入口對等：啟動、停止、重啟、健康檢查、管理命令、同步憑證與 skill、初始化受管 repo、doctor、備份與還原、停止派工與恢復、磁碟守門；同 UID 下 exec-root、advance-target、m5 不適用，volume-key 改讀 Local 的 state marker |
 | A-R9 | 憑證交付沿用「來源目錄 → 快取 → 逐 job 授予與撤銷」；job 的 UID 讀不到操作者家目錄下的任何憑證 |
 | A-R10 | harness 的 CLI 與建置工具鏈安裝在 job 的 UID 讀得到、寫不到的位置，不依賴操作者家目錄 |
-| A-R11 | **升級分兩種**（計畫 §17C、§17D）：(a) Core 的 release 切換——獨立的 promotion claim、切換前重驗核准的 identity、可退回；(b) 整體 runtime 升級（daemon、harness、系統相依）——先停止派工並等到進行中的 job 為零才替換。兩者都要寫明 schema 變更時的退回規則：舊版讀不了新 schema 時，退回必須連同 migration 前的備份一起還原 |
+| A-R11 | **升級分兩種**（計畫 §17C、§17D）：(a) Core 的 release 切換——獨立的 promotion claim、切換前重驗核准的 identity、可退回；(b) 整體 runtime 升級（daemon、harness、系統相依）——先停止派工並等到進行中的 job 為零才替換。schema_compat 為 (7,7,7)，不向下相容；退回以升級前自動備份還原，換版後寫入的資料放棄，備份損壞時整套重裝是最後手段（Q23 更正版） |
 | A-R12 | 自我開發的邊界（§17D）：candidate-test 的執行身分不能讀正式的狀態、不能連正式的 monitor socket、不能修改 stable release 與 release 指標。對不可變的 release 內容維持既有的唯讀存取 |
-| A-R13 | 兩種部署的 doctor 與健康檢查都能分辨「不適用於此部署」與「失敗」；A-R4 的三項不屬於可標為不適用的項目 |
+| A-R13 | 兩種部署的 doctor 與健康檢查都能分辨「不適用於此部署」與「失敗」；A-R4 的三項不屬於可標為不適用的項目。另有 owner 已接受的差異一類（例如同 UID 模式、Docker API 的 ack、consumer 可讀 DB），doctor 清楚列出，`doctor --strict` 不把它當成 error；A-R4 必要三項只有 owner 明確接受者可歸此類 |
 
 ### 3.2 設計先行要交出的內容（WP-A0）
 
@@ -277,9 +280,18 @@ B 動態調度 ─────────────────────�
 - 主機的 root-mode 測試只含 `Local` 部署適用的項目。#85 的後續修正就是把兩者分開。
 - 直接部署新增的行為，在主機的 root-mode 測試補上對應項目。
 
+- 同 UID 的 systemd 行為在拋棄式 systemd 容器內以非 root 使用者測試，或在 gb10 以獨立 instance 實跑（owner 12-16 Q20、Q33）；需要 root 的驗證一律在拋棄式 thala-* Docker 容器內做。
+
 ### 3.4 重驗清單（X7）
 
-直接部署在 UID 隔離模式下要重跑並通過（同 UID 模式只驗證能啟動、doctor 標示隔離模式）：
+**(a) M6 同 UID 清單**：
+
+- C8 四種情境各通過一次：Core 重啟；daemon 重啟且 init 保留 instance；整體重啟以 `systemctl --user restart` 更換 instance 並清空 run 目錄；升級切換 runtime。
+- doctor 標示部署種類、同 UID 隔離模式及 owner 已接受的差異，同 UID 豁免標為 owner 已接受而非通過；Docker API ack 標為 owner 已接受，`doctor --strict` 通過。
+- A-R4 必要三項各有處置與證據：非 root job、daemon 拒絕 root 同 UID、user unit 的 NoNewPrivileges；停用 provider，憑證來源與快取無 jev/key；既有測試證明證據缺漏、identity 不符或 schema 不相容時阻擋。Docker API 依 Q31 接受。
+- 使用實際候選 release 升級與退回各一次，走過 0007 之後的 migration，驗證備份目錄超過保留數時較舊的非備份檔仍保留（#11）。
+
+**(b) UID 隔離清單**：以下原有完整重驗移至 M7（§9.3；Q32）。已合併的 UID 隔離程式保留為可選模式並照常測試，包含 integrate 第 14 步 root 測試及 CI root-mode。
 
 - C8 的四種情境（Core 重啟、daemon 重啟、整體重啟、升級）。
 - UID 租約、逐 attempt 的 object 目錄與嚴格匯入、共用 object store 只有 Core 能寫。
@@ -297,11 +309,11 @@ B 動態調度 ─────────────────────�
 | WP-A0（設計先行） | 3.2 的八項 | 主 agent 起草，對抗審查 |
 | WP-A1 | CI 的主機 root-mode 步驟排除容器契約測試（#85 後續；已送件） | Thala |
 | WP-A2 | 路徑改由部署設定推導（A-R6）；依檔案群拆分 | Thala |
-| WP-A3 | 直接部署的安裝與啟動檢查（A-R1～A-R5、A-R7、A-R10）；依需求逐條拆分 | Thala |
+| WP-A3 | 直接部署的安裝與啟動檢查（A-R1～A-R5、A-R7、A-R10）；依需求逐條拆分；UID 隔離專屬項目移 M7 | Thala |
 | WP-A4 | 操作入口對等（A-R8、A-R13）；依子命令群拆分。含健康檢查的既有缺陷：DNS 回應慢時容器永遠不健康（#67）、啟動數小時後恆為「刷新逾期」 | Thala |
 | WP-A5 | 升級與退回（A-R11）、自我開發邊界（A-R12）。含升級流程的既有缺陷：schema 範圍標籤寫死（#34）、升級後恢復派工常回維護中（#44）、非 M5 部署的升級與退回卡在 M5 的檢查（#70）、migration 備份後的保留清理會刪掉備份目錄裡不是備份的檔案（#11） | Thala |
-| WP-A6 | 重驗清單（3.4）補齊測試 | Thala |
-| WP-A-INT | **接線與端到端驗收**：兩種部署各自從零安裝 → smoke claim → 升級 → 退回，使用同一份 release 產物 | 主 agent 執行彩排，Thala 修缺口 |
+| WP-A6 | 重驗清單（3.4 (a)）補齊測試 | Thala |
+| WP-A-INT | **接線與端到端驗收**：兩種部署各自從零安裝 → smoke claim → 升級 → 退回，使用同一份 release 產物；直接部署採非 root 同 UID，在 gb10 主機以獨立 instance 與真實 harness 彩排（Q33） | 主 agent 執行彩排，Thala 修缺口 |
 | WP-A7 | runbook：兩種部署的安裝、升級、退回、救援 | Thala |
 
 ## 4. 工作線 B：動態調度（#29）
@@ -378,7 +390,7 @@ B 動態調度 ─────────────────────�
 
 新欄位一律 additive。會改同一批 view 與協定版本的工作線依序進行，不並行。monitor 協定現在是 3（§0.3 第 1 項）；本節其餘工作線與 paulshaclaw 的 consumer 都以 3 為準。
 
-**WP-C1e 的驗收**：consumer 以自己的身分可以查詢；不能直接讀 DB、不能送出任何寫入、不能取得 Core 的身分；主 agent 的回答與最終核准權限與它分開。不得以「讓 consumer 用 Core 或 root 身分執行」達成連線。
+**WP-C1e 的驗收**：consumer 以自己的身分可以查詢；不能直接讀 DB、不能送出任何寫入、不能取得 Core 的身分；主 agent 的回答與最終核准權限與它分開。同 UID 例外：consumer 與 Core 同 UID 時，只連 consumer 入口、寫入被拒、consumer 程式不使用 Core 憑證；OS 層可讀 DB 是 owner 接受的差異（Q30 Q-D）。consumer 以 owner 帳號加入專屬群組，授權只用群組檔案權限，容器部署可 bind mount 唯讀 consumer socket（Q-A、Q-B、Q-C）；SO_PEERCRED 留 M7。其他模式不得以讓 consumer 用 Core 或 root 身分執行達成連線。
 
 ### 5.2 paulshaclaw 端（主 agent 直接修改）
 
@@ -593,6 +605,10 @@ cortex 在各受管 repo 留下的 worktree 登記與分支不會隨目錄刪除
 
 | 項目 | issue | 里程碑 |
 |---|---|---|
+| UID 隔離直接部署的完整重驗（system unit、A3-11 root 部分、a3uidexcl-b3x、A6 UID 矩陣、UID 彩排、root 啟動器） | — | M7（Q32） |
+| 判斷服務在直接部署的接線（A2-4） | — | M7 |
+| Container 部署 Docker 探測失敗停派（a3dockerct） | — | M7（Q34） |
+| 同 UID 的 Docker API 專屬帳號加固 | — | M7（Q31） |
 | 多 repo 並行與多 repo merge queue | #66 | M7 |
 | 跨 repo 與非 git 交付、大型證據、實體裝置與 HIL、敏感資料分級 | #48、#49、#50、#51、#52、#53、#54、#55、#57、#58、#59 | M7 之後 |
 | 遠端主機對接 API | — | 契約在 M6 之後定，實作在 M8 |
@@ -661,6 +677,17 @@ owner 逐項裁決，原話記在編排目錄的裁決紀錄。標「與建議�
 11. **交接日前跑一次 CI 檢查點**：對交接候選版本開 draft PR、加 `ci:windows` 的 label，等 linux、container、windows 都有結果後關閉，不合併。
 12. **`main` 上常失敗的測試在出關前修**：#21 的 `m5_jpv8`、`c8_d3_automatic_restore…`、`c8_confirm_absent…`；兩個 s16 在 #87 的修正上 CI 後仍失敗時也列入。每項一張 claim，查不出原因的交 owner 決定是否隔離（§8A.3、§9.1）。
 13. **#84 生效**：integration gate 改為 revision 3、它帶出的一行測試斷言修正、gate 逾時由 3600 秒調到 7200 秒。這一批正式環境寫入已簽核，在 Thala 沒有未結案的 claim 時依 G-R2 同步；第一張跑完後依實測再請 owner 定逾時值（WP-G2）。
+
+### 11.1 owner 裁決（2026-12-16）
+
+- Q25：gb10 交接，停用並清除 cortex，直接部署成為正式環境，現行 Docker 版依 §6.4 退役；9900X 留給 serialwrap，不在 M6（§0.2、§1.2）。
+- Q26：gb10 的 paulshaclaw 照規格遷移（§1.2、§5.1）。
+- Q30：consumer 以專屬群組權限授權，容器可唯讀 bind mount socket；SO_PEERCRED 留 M7，同 UID 可讀 DB 為接受的差異，正式直接部署採非 root 同 UID（§1.2、§3.1、§5.1）。
+- Q31：owner 接受同 UID job 經 Docker 取得主機 root 等效權限，設定 ack 並由 doctor 標示；專屬帳號加固留 M7（§3.1、§9.3）。
+- Q32：UID 隔離完整重驗移 M7，X7 改驗同 UID 存活、必要安全處置及 doctor；既有隔離模式保留（§1.2、§3.4、§9.3）。
+- Q33：A-INT 直接部署在 gb10 主機以獨立 instance 和真實 harness 彩排（§1.2、§3.3、§3.5）。
+- Q34：Container 部署的 Docker 探測失敗停派移 M7（§1.3、§9.3）。
+- Q23 更正版：schema_compat (7,7,7)，不向下相容；退回還原升級前自動備份，放棄換版後寫入資料，備份損壞才以整套重裝為最後手段（§3.1）。
 
 ## 12. 下一步
 

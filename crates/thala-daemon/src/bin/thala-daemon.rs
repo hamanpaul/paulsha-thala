@@ -275,6 +275,84 @@ fn validate_local_core_uid(config: &DaemonConfig, root: bool) -> io::Result<()> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn needs_startup_uid_exclusivity(config: &DaemonConfig, root: bool) -> bool {
+    config.deployment == thala_daemon::config::DeploymentKind::Local
+        && config.seeds_builtin_release()
+        && root
+        && config.core_uid.is_some()
+        && !config.persona_uids.is_empty()
+}
+
+#[cfg(target_os = "linux")]
+fn startup_uid_exclusivity_result(
+    result: io::Result<thala_daemon::deployment::ExclusivityVerdict>,
+) -> Result<(), (thala_domain::projection::DoctorEntry, io::Error)> {
+    use thala_daemon::deployment::{ExclusivityVerdict, InventorySourceKind};
+    let source_name = |source| match source {
+        InventorySourceKind::Nss => "帳號",
+        InventorySourceKind::InstallRecords => "安裝紀錄",
+        InventorySourceKind::Containers => "容器對映",
+        InventorySourceKind::Processes => "程序",
+        InventorySourceKind::FileOwners => "擁有根目錄",
+    };
+    let mut details = Vec::new();
+    match result {
+        Ok(ExclusivityVerdict::Exclusive) => return Ok(()),
+        Ok(verdict) => {
+            let (collisions, unproven) = match verdict {
+                ExclusivityVerdict::Collision {
+                    collisions,
+                    unproven,
+                } => (collisions, unproven),
+                ExclusivityVerdict::Unproven { unproven } => (Vec::new(), unproven),
+                ExclusivityVerdict::Exclusive => unreachable!(),
+            };
+            for source in [
+                InventorySourceKind::Nss,
+                InventorySourceKind::InstallRecords,
+                InventorySourceKind::Containers,
+                InventorySourceKind::Processes,
+                InventorySourceKind::FileOwners,
+            ] {
+                let labels: Vec<_> = collisions
+                    .iter()
+                    .filter(|item| item.source == source)
+                    .take(5)
+                    .map(|item| item.resource.label.as_str())
+                    .collect();
+                if !labels.is_empty() {
+                    details.push(format!(
+                        "{}碰撞：{}",
+                        source_name(source),
+                        labels.join("、")
+                    ));
+                }
+            }
+            for item in unproven {
+                details.push(format!(
+                    "{}未證明：{:?}",
+                    source_name(item.source),
+                    item.reason
+                ));
+            }
+        }
+        Err(error) => details.push(format!("設定錯誤：{error}")),
+    }
+    let detail = format!("UID 專屬性：{}", details.join("；"));
+    let error = io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{detail}；須改用同 UID 設定並由非 root 帳號啟動"),
+    );
+    let entry = thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::UidSeparationUnavailable,
+        claim: None,
+        job: None,
+        detail,
+    };
+    Err((entry, error))
+}
+
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
     let mut config = load_config(&config_path)?;
@@ -336,6 +414,24 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         return Err(error);
+    }
+    #[cfg(target_os = "linux")]
+    if needs_startup_uid_exclusivity(&config, root) {
+        let result =
+            thala_daemon::deployment::inventory::judge_configured_startup(&config, &config_path);
+        if let Err((entry, error)) = startup_uid_exclusivity_result(result) {
+            startup_doctor_entries.push(entry);
+            if ensure_state_directory(Path::new(&config.paths.state_dir)).is_ok() {
+                if let Err(write_error) = write_daemon_doctor(
+                    &config.paths.state_dir,
+                    &startup_doctor_entries,
+                    thala_daemon::container::doctor_entry(),
+                ) {
+                    eprintln!("UID 專屬性 doctor 寫入失敗：{write_error}");
+                }
+            }
+            return Err(error);
+        }
     }
     let deadlines = DaemonDeadlines::for_config(&config)?;
 
@@ -4619,6 +4715,97 @@ esac
             super::resolve_trust_mode(&config_for("local", false), false, false).unwrap(),
             (super::TrustMode::Observe, false)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_uid_exclusivity_applicability() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = thala_daemon::config::runtime_paths_from(directory.path(), directory.path());
+        let base = serde_json::json!({
+            "paths": paths, "repo_dir": directory.path(), "harness_tables": [],
+            "persona_uids": {"builder": [23001, 23004]}, "core_uid": [23003, 23003],
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 1, "job_timeout_secs": {}, "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 1,
+            "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local",
+            "managed_release": true
+        });
+        let check = |value, root| {
+            let config = serde_json::from_value(value).unwrap();
+            super::needs_startup_uid_exclusivity(&config, root)
+        };
+        assert!(check(base.clone(), true));
+        assert!(!check(base.clone(), false));
+        for (key, value) in [
+            ("deployment", serde_json::json!("container")),
+            ("managed_release", serde_json::json!(false)),
+            ("persona_uids", serde_json::json!({})),
+            ("core_uid", serde_json::Value::Null),
+        ] {
+            let mut modified = base.clone();
+            modified[key] = value;
+            assert!(!check(modified.clone(), true));
+            assert!(!check(modified, false));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_uid_exclusivity_verdicts() {
+        use thala_daemon::deployment::{
+            CollisionRecord, ExclusivityVerdict, IncompleteReason, InventorySourceKind,
+            ResourceKind, ResourceRecord, UnprovenRecord,
+        };
+        assert!(super::startup_uid_exclusivity_result(Ok(ExclusivityVerdict::Exclusive)).is_ok());
+        let collisions = (0..7)
+            .map(|i| CollisionRecord {
+                source: InventorySourceKind::Nss,
+                resource: ResourceRecord::new(ResourceKind::Uid(i), format!("label-{i}"), false),
+            })
+            .collect();
+        let (entry, error) =
+            super::startup_uid_exclusivity_result(Ok(ExclusivityVerdict::Collision {
+                collisions,
+                unproven: vec![],
+            }))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("UID 專屬性"));
+        assert!(entry.detail.contains("帳號"));
+        assert!(entry.detail.contains("label-4"));
+        assert!(!entry.detail.contains("label-5"));
+        let (entry, error) =
+            super::startup_uid_exclusivity_result(Ok(ExclusivityVerdict::Unproven {
+                unproven: vec![
+                    UnprovenRecord {
+                        source: InventorySourceKind::Processes,
+                        reason: IncompleteReason::Timeout,
+                    },
+                    UnprovenRecord {
+                        source: InventorySourceKind::Containers,
+                        reason: IncompleteReason::PermissionDenied,
+                    },
+                ],
+            }))
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(entry.detail.contains("程序") && entry.detail.contains("Timeout"));
+        assert!(entry.detail.contains("容器對映") && entry.detail.contains("PermissionDenied"));
+        let (entry, error) = super::startup_uid_exclusivity_result(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "設定原因",
+        )))
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(entry.detail.contains("設定原因"));
+        assert_eq!(
+            entry.kind,
+            thala_domain::projection::DoctorKind::UidSeparationUnavailable
+        );
+        assert!(entry.claim.is_none() && entry.job.is_none());
     }
 
     #[test]

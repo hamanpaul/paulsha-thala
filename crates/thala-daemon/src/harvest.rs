@@ -6032,6 +6032,161 @@ mod tests {
         .is_none());
     }
 
+    fn d3_fixture(name: &str) -> serde_json::Value {
+        let text = match name {
+            "claude" => include_str!("../tests/fixtures/m4_wp7/claude-stream-samples.json"),
+            _ => include_str!("../tests/fixtures/m4_wp7/codex-token-count-samples.json"),
+        };
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn d3_codex_stdout(rate_limits: &serde_json::Value) -> Vec<u8> {
+        serde_json::json!({"type": "token_count", "rate_limits": rate_limits})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn d3_claude_fixture_event_parses_real_values_unchanged() {
+        use thala_domain::resource::merge_quota_windows;
+        let samples = d3_fixture("claude");
+        let event = &samples["events"][0]["event"];
+        let stdout = event.to_string().into_bytes();
+        let windows = quota_windows_from_stdout("claude", &stdout, 1_792_000_000);
+        let weekly = windows
+            .iter()
+            .find(|w| w.window == QuotaWindowKind::Weekly)
+            .unwrap();
+        assert_eq!(weekly.used_pct, Some(35));
+        assert_eq!(weekly.resets_at_unix, Some(1_792_357_200));
+        let five = windows
+            .iter()
+            .find(|w| w.window == QuotaWindowKind::FiveHour)
+            .unwrap();
+        assert_eq!(five.used_pct, Some(17));
+        assert_eq!(five.resets_at_unix, Some(1_792_038_600));
+        let merged = merge_quota_windows(&quota_base("claude"), &windows, 1_792_000_000, 21_600);
+        assert_eq!(merged.weekly_remaining_pct, Some(65));
+        assert_eq!(merged.weekly_reset_unix, Some(1_792_357_200));
+        assert_eq!(merged.five_hour_reset_unix, Some(1_792_038_600));
+        assert!(!merged.five_hour_exhausted);
+    }
+
+    #[test]
+    fn d3_codex_fixture_variants_parse_real_values_unchanged() {
+        use thala_domain::resource::merge_quota_windows;
+        let samples = d3_fixture("codex");
+        let variants = &samples["rate_limits_variants"];
+        let windows =
+            quota_windows_from_stdout("codex", &d3_codex_stdout(&variants[0]), 1_700_000_000);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window, QuotaWindowKind::Weekly);
+        let merged = merge_quota_windows(&quota_base("codex"), &windows, 1_700_000_000, 21_600);
+        assert_eq!(merged.weekly_remaining_pct, Some(100));
+        assert_eq!(merged.weekly_reset_unix, Some(1_800_000_000));
+
+        let premium = &variants[1];
+        assert_eq!(premium["limit_id"], "premium");
+        assert!(premium["primary"].is_null() && premium["secondary"].is_null());
+        let windows = quota_windows_from_stdout("codex", &d3_codex_stdout(premium), 1_700_000_000);
+        assert!(windows.is_empty());
+        let merged = merge_quota_windows(&quota_base("codex"), &windows, 1_700_000_000, 21_600);
+        assert_eq!(merged.weekly_remaining_pct, None);
+    }
+
+    #[test]
+    fn d3_codex_missing_or_invalid_fields_yield_no_window_and_keep_observation() {
+        use thala_domain::resource::merge_quota_windows;
+        let mut previous = quota_base("codex");
+        previous.weekly_remaining_pct = Some(42);
+        previous.weekly_reset_unix = Some(1_900_000_000);
+        previous.observed_unix = Some(1_699_999_000);
+        previous.valid_until_unix = Some(1_900_000_000);
+        previous.weekly_observed_unix = Some(1_699_999_000);
+        let cases = [
+            (
+                "missing used_percent",
+                serde_json::json!({"window_minutes": 10080, "resets_at": 1800000000}),
+            ),
+            (
+                "string used_percent",
+                serde_json::json!({"used_percent": "10", "window_minutes": 10080, "resets_at": 1800000000}),
+            ),
+            (
+                "unknown window_minutes",
+                serde_json::json!({"used_percent": 10.0, "window_minutes": 60, "resets_at": 1800000000}),
+            ),
+            (
+                "missing window_minutes",
+                serde_json::json!({"used_percent": 10.0, "resets_at": 1800000000}),
+            ),
+        ];
+        for (label, primary) in cases {
+            let limits = serde_json::json!({"primary": primary, "secondary": null});
+            let windows =
+                quota_windows_from_stdout("codex", &d3_codex_stdout(&limits), 1_700_000_000);
+            assert!(windows.is_empty(), "{label}");
+            let merged = merge_quota_windows(&previous, &windows, 1_700_000_000, 21_600);
+            // valid_until_unix 是由 TTL 重新推導的欄位，不屬於觀測值；觀測值本身不得被改寫。
+            assert_eq!(merged.weekly_remaining_pct, Some(42), "{label}");
+            assert_eq!(
+                merged.weekly_reset_unix, previous.weekly_reset_unix,
+                "{label}"
+            );
+            assert_eq!(
+                merged.weekly_observed_unix, previous.weekly_observed_unix,
+                "{label}"
+            );
+            assert_eq!(merged.observed_unix, previous.observed_unix, "{label}");
+            assert_eq!(
+                merged.five_hour_exhausted, previous.five_hour_exhausted,
+                "{label}"
+            );
+            assert_eq!(merged.five_hour_reset_unix, None, "{label}");
+        }
+    }
+
+    #[test]
+    fn d3_counterexample_two_five_hour_low_remaining_still_dispatches() {
+        use thala_domain::resource::{
+            decide_availability, merge_quota_windows, AvailabilityDecision,
+        };
+        let window = |kind, used, reset| QuotaWindowRecord {
+            window: kind,
+            used_pct: Some(used),
+            resets_at_unix: Some(reset),
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix: 1_000,
+        };
+        let base = quota_base("claude");
+        // 週剩餘 50%、5 小時剩餘 5%（未耗盡）：仍可派工。
+        let low = merge_quota_windows(
+            &base,
+            &[
+                window(QuotaWindowKind::Weekly, 50, 500_000),
+                window(QuotaWindowKind::FiveHour, 95, 5_000),
+            ],
+            1_100,
+            21_600,
+        );
+        assert_eq!(low.weekly_remaining_pct, Some(50));
+        assert!(!low.five_hour_exhausted);
+        assert_eq!(decide_availability(&low), AvailabilityDecision::Available);
+        // 5 小時已用 100% 且未到重置：不可派工；過重置時間後恢復。
+        let windows = [
+            window(QuotaWindowKind::Weekly, 50, 500_000),
+            window(QuotaWindowKind::FiveHour, 100, 5_000),
+        ];
+        let before = merge_quota_windows(&base, &windows, 4_999, 21_600);
+        assert_eq!(
+            decide_availability(&before),
+            AvailabilityDecision::TemporarilyUnavailable
+        );
+        let after = merge_quota_windows(&base, &windows, 5_000, 21_600);
+        assert!(!after.five_hour_exhausted);
+        assert_eq!(decide_availability(&after), AvailabilityDecision::Available);
+    }
+
     #[test]
     fn s17_2_quota_unknown_codex_stays_available_until_real_quota_error() {
         use thala_domain::job::FailureClass;

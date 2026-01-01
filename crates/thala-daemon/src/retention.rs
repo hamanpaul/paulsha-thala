@@ -504,17 +504,20 @@ fn in_progress(state: PromotionStateKind) -> bool {
     )
 }
 
-/// `/state/backups`：超過 `backup_keep` 份時由舊到新刪除，直到剩 `backup_keep` 份；進行中 promotion
-/// 引用的備份不刪（§9.5）。只看 `*.sqlite` 一般檔。
-fn backups(pass: &mut Pass<'_, '_>) {
-    let directory = Path::new(&pass.config.paths.state_dir).join("backups");
+/// `/state/backups` 的共用保留判定（retention 與 release 的 retain_backups 共用）：只看 `*.sqlite`
+/// 一般檔（`symlink_metadata`，不跟隨連結，讀不到 metadata 的略過），超過 `backup_keep` 份時由舊到新
+/// 逐一交給 `delete`，直到剩 `backup_keep` 份；進行中 promotion 引用的備份不交出（§9.5）。
+/// `delete` 回傳 true 表示該檔已刪（計入剩餘數）；目錄不存在視為沒有備份。
+pub(crate) fn prune_backups(
+    connection: &rusqlite::Connection,
+    config: &crate::config::DaemonConfig,
+    mut delete: impl FnMut(&Path) -> bool,
+) -> io::Result<()> {
+    let directory = Path::new(&config.paths.state_dir).join("backups");
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-        Err(error) => {
-            pass.fail(Category::Backup, &directory, None, error);
-            return;
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
     let mut files = Vec::new();
     for entry in entries.flatten() {
@@ -530,22 +533,17 @@ fn backups(pass: &mut Pass<'_, '_>) {
             files.push((modified_unix(&metadata), path));
         }
     }
-    let keep = usize::try_from(pass.config.backup_keep).unwrap_or(usize::MAX);
+    let keep = usize::try_from(config.backup_keep).unwrap_or(usize::MAX);
     if files.len() <= keep {
-        return;
+        return Ok(());
     }
-    let referenced = match thala_store::facts::load_release_promotions(pass.connection) {
-        Ok(promotions) => promotions
-            .into_iter()
-            .filter(|promotion| in_progress(promotion.state))
-            .filter_map(|promotion| promotion.backup)
-            .filter_map(|backup| Path::new(&backup).file_name().map(|name| name.to_owned()))
-            .collect::<BTreeSet<OsString>>(),
-        Err(error) => {
-            pass.fail(Category::Backup, &directory, None, error);
-            return;
-        }
-    };
+    let referenced = thala_store::facts::load_release_promotions(connection)
+        .map_err(io::Error::other)?
+        .into_iter()
+        .filter(|promotion| in_progress(promotion.state))
+        .filter_map(|promotion| promotion.backup)
+        .filter_map(|backup| Path::new(&backup).file_name().map(|name| name.to_owned()))
+        .collect::<BTreeSet<OsString>>();
     files.sort();
     let mut remaining = files.len();
     for (_, path) in files {
@@ -558,9 +556,32 @@ fn backups(pass: &mut Pass<'_, '_>) {
         {
             continue;
         }
-        if pass.delete(Category::Backup, &path, None) {
+        if delete(&path) {
             remaining -= 1;
         }
+    }
+    Ok(())
+}
+
+/// `/state/backups`：呼叫共用判定 [`prune_backups`]。
+fn backups(pass: &mut Pass<'_, '_>) {
+    let directory = Path::new(&pass.config.paths.state_dir).join("backups");
+    let (connection, config) = (pass.connection, pass.config);
+    let mut failed = Vec::new();
+    let result = prune_backups(connection, config, |path| {
+        match (pass.remove)(Category::Backup, path) {
+            Ok(()) => true,
+            Err(error) => {
+                failed.push((path.to_path_buf(), error));
+                false
+            }
+        }
+    });
+    for (path, error) in failed {
+        pass.fail(Category::Backup, &path, None, error);
+    }
+    if let Err(error) = result {
+        pass.fail(Category::Backup, &directory, None, error);
     }
 }
 

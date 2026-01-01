@@ -786,6 +786,105 @@ mod lifecycle {
         f.wait_for_core_tick("real Core reopening committed schema 6");
     }
 
+    /// 實際 migration 流程跑到 retain_backups：只刪「有 promotion 紀錄、非進行中、超過保存數」的備份。
+    #[test]
+    fn migration_retain_backups_deletes_only_recorded_finished_backups() {
+        use std::time::SystemTime;
+        let mut f = Fixture::new();
+        let runtime = super::common::TestRuntime::new().unwrap();
+        let isolated = super::common::daemon_config(&runtime).unwrap();
+        f.config.repo_dir = isolated.repo_dir;
+        f.config.inherited_env = isolated.inherited_env;
+        f.config.release_health_secs = 120;
+        // 保存數 0：本次 promotion 自己的備份（進行中、已超過保存數）必須因被引用而保留。
+        f.config.backup_keep = 0;
+        fs::write(&f.path, serde_json::to_vec(&f.config).unwrap()).unwrap();
+        let old = f.install("healthy5");
+        f.seed(&old);
+        let new = f.install("healthy7");
+
+        let backups = Path::new(&f.config.paths.state_dir).join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let base = SystemTime::now() - Duration::from_secs(100 * 86_400);
+        let aged = |name: &str, day: u64| {
+            let path = backups.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(day * 86_400))
+                .unwrap();
+            path
+        };
+        // 比所有備份更舊的非備份檔與沒有紀錄的 sqlite 檔。
+        let notes = aged("notes.txt", 0);
+        let orphan = aged("orphan.sqlite", 0);
+        // 目錄外的檔案與指向它的 symlink（名稱以 sqlite 結尾）。
+        let outside = f.root.path().join("outside-target.bin");
+        fs::write(&outside, b"outside").unwrap();
+        let link = backups.join("link.sqlite");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // 真實備份：皆由已結束 promotion 引用。
+        let names: Vec<String> = (0..5).map(|i| format!("old-{i}.sqlite")).collect();
+        let paths: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| aged(n, 1 + i as u64))
+            .collect();
+        let connection = f.connection.as_ref().unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let state = if i % 2 == 0 { "healthy" } else { "rolled_back" };
+            connection
+                .execute(
+                    "INSERT INTO release_promotions(promotion_id, from_release, to_release,
+                       approved_sha256, origin, state, backup_path, requested_seq, updated_seq)
+                     VALUES (?1, NULL, ?2, ?3, 'operator', ?4, ?5, 0, 0)",
+                    rusqlite::params![
+                        format!("seed-{i}"),
+                        old.release.0,
+                        thala_domain::digest::Digest::of("approved").to_string(),
+                        state,
+                        format!("backups/{name}"),
+                    ],
+                )
+                .unwrap();
+        }
+        thala_store::write::set_dispatch_gate(
+            f.connection.as_ref().unwrap(),
+            DispatchGateReason::Drain,
+            "operator",
+            "release",
+            true,
+        )
+        .unwrap();
+        f.request(&new);
+        f.drive(PromotionStateKind::Healthy);
+
+        let fresh = fs::read_dir(&backups)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sqlite"))
+            .filter(|p| !names.iter().any(|n| p.file_name().unwrap() == n.as_str()))
+            .filter(|p| p != &orphan && p != &link)
+            .count();
+        assert_eq!(fresh, 1, "進行中 promotion 引用的備份即使超過保存數也保留");
+        for path in &paths {
+            assert!(!path.exists(), "超過保存數的已結束備份被刪除：{path:?}");
+        }
+        assert!(notes.exists(), "非備份檔保留");
+        assert!(orphan.exists(), "沒有紀錄的 sqlite 檔保留");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink 保留"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+    }
+
     #[test]
     fn c8_d3_committed_migration_unhealthy_core_restores_backup_bytes() {
         let mut f = Fixture::new();

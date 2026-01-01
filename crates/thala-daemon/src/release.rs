@@ -2111,27 +2111,29 @@ fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
     let _ = config;
     Ok(())
 }
+/// 與 retention 共用 [`crate::retention::prune_backups`] 的判定（不自行列舉 backups 目錄），
+/// 再只刪檔名出現在任何 promotion 紀錄 `backup_path` 的項目，操作者放的其他檔一律保留。
 fn retain_backups(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
-    let root = Path::new(&config.paths.state_dir).join("backups");
-    let mut files = fs::read_dir(&root)?
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .collect::<Vec<_>>();
-    files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-    files.reverse();
-    let used = facts::load_release_promotions(connection)
+    let recorded = facts::load_release_promotions(connection)
         .map_err(store)?
         .into_iter()
         .filter_map(|p| p.backup)
-        .map(|p| Path::new(&config.paths.state_dir).join(p))
+        .filter_map(|p| Path::new(&p).file_name().map(|n| n.to_owned()))
         .collect::<BTreeSet<_>>();
-    for path in files.into_iter().skip(config.backup_keep as usize) {
-        if !used.contains(&path) {
-            fs::remove_file(path)?;
+    let mut failure = None;
+    crate::retention::prune_backups(connection, config, |path| {
+        if failure.is_some() || !path.file_name().is_some_and(|n| recorded.contains(n)) {
+            return false;
         }
-    }
-    Ok(())
+        match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) => {
+                failure = Some(error);
+                false
+            }
+        }
+    })?;
+    failure.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, PartialEq, Eq)]

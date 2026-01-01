@@ -1029,3 +1029,179 @@ fn s17c_ctl_restore_backup_first_line_keeps_specific_reason() {
         failed.stdout
     );
 }
+
+// 與 run() 相同的 env 骨架，但不覆蓋 thala_disk_free_bytes，也不設 THALA_TEST_FREE_BYTES：
+// 量測走真 df；暫存目錄下不存在的路徑會在 thala_disk_free_bytes 內失敗。
+fn run_real_df(extra: &[(&str, &str)], paths: &str, args: &[&str]) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("docker");
+    fs::write(&stub, DOCKER_STUB).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let host = dir.path().join("host");
+    fs::create_dir_all(&host).unwrap();
+    let log = dir.path().join("docker.log");
+    let state = dir.path().join("docker-state");
+    fs::create_dir_all(&state).unwrap();
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(r#"exec "$THALA_TEST_CTL" "$@""#)
+        .arg("thala-ctl")
+        .args(args)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", dir.path())
+        .env("THALA_TEST_CTL", ctl_path())
+        .env("THALA_HOST_ROOT", &host)
+        .env("THALA_IMAGE", "thala-test:local")
+        .env("THALA_CONTAINER", "thala-runtime")
+        .env("THALA_HOST_ROOT_FSTYPE", "ext4")
+        .env("THALA_HOST_DISK_PATHS", paths)
+        .env("THALA_HOST_DISK_CRITICAL_GIB", "100")
+        .env("THALA_HOST_DISK_HYSTERESIS_GIB", "20")
+        .env("DOCKER_LOG", &log)
+        .env("DOCKER_STATE_DIR", &state)
+        .env(
+            "DOCKER_VOLUME_JSON",
+            r#"{"key":"vol-key","state":"complete"}"#,
+        )
+        .env(
+            "DOCKER_DRAIN_STATUS",
+            r#"{"active_jobs":0,"pending_git_operations":0,"gates":[]}"#,
+        )
+        .env("DOCKER_IMAGE_ID", "sha256:image")
+        .env("DOCKER_CONTAINER_IMAGE", "sha256:image");
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    Run {
+        code: output.status.code().unwrap_or(99),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        log: fs::read_to_string(&log).unwrap_or_default(),
+    }
+}
+
+// 回傳 (暫存目錄, 存在的路徑 E, 不存在的路徑 M)；目錄需由呼叫端持有到測試結束。
+fn real_df_paths() -> (tempfile::TempDir, String, String) {
+    let base = tempfile::tempdir().unwrap();
+    let present = base.path().join("present");
+    fs::create_dir_all(&present).unwrap();
+    let missing = base.path().join("missing");
+    (
+        base,
+        present.display().to_string(),
+        missing.display().to_string(),
+    )
+}
+
+// R79：量不到的路徑在低水位判定之前即 FAILED 4，並送 drain --reason host-disk。
+#[test]
+fn s17f_5_disk_guard_unmeasurable_path_fails_and_opens_host_disk() {
+    let (_base, present, missing) = real_df_paths();
+    let guard = run_real_df(
+        &[
+            ("DOCKER_CONTAINER_EXISTS", "1"),
+            ("DOCKER_RUNNING", "true"),
+            ("THALA_HOST_DISK_CRITICAL_GIB", "1000000"),
+        ],
+        &format!("{present} {missing}"),
+        &["disk-guard"],
+    );
+    assert_verdict(&guard, 4, "FAILED");
+    assert_eq!(
+        first_line(&guard.stdout),
+        format!("FAILED 無法取得路徑可用空間：{missing}"),
+        "{}",
+        guard.stdout
+    );
+    assert!(
+        guard.log.contains("drain --reason host-disk"),
+        "{}",
+        guard.log
+    );
+}
+
+// R79：高水位但有量不到的路徑時仍 FAILED 4，且不得關閉已開啟的 HostDiskLow。
+#[test]
+fn s17f_5_disk_guard_unmeasurable_path_does_not_reopen_host_disk() {
+    let (_base, present, missing) = real_df_paths();
+    let guard = run_real_df(
+        &[
+            ("DOCKER_CONTAINER_EXISTS", "1"),
+            ("DOCKER_RUNNING", "true"),
+            ("THALA_HOST_DISK_CRITICAL_GIB", "0"),
+            ("THALA_HOST_DISK_HYSTERESIS_GIB", "0"),
+            (
+                "DOCKER_DRAIN_STATUS",
+                r#"{"active_jobs":0,"pending_git_operations":0,"gates":[{"reason":"host_disk_low","closed_seq":null}]}"#,
+            ),
+        ],
+        &format!("{missing} {present}"),
+        &["disk-guard"],
+    );
+    assert_verdict(&guard, 4, "FAILED");
+    assert_eq!(
+        first_line(&guard.stdout),
+        format!("FAILED 無法取得路徑可用空間：{missing}"),
+        "{}",
+        guard.stdout
+    );
+    assert!(
+        guard.log.contains("drain --reason host-disk"),
+        "{}",
+        guard.log
+    );
+    assert!(!guard.log.contains("drain --reopen"), "{}", guard.log);
+}
+
+// R79：doctor 首行 FAILED 4，其後依 THALA_HOST_DISK_PATHS 順序列出完整逐路徑清單。
+#[test]
+fn s17f_5_doctor_unmeasurable_path_lists_every_path() {
+    let (_base, present, missing) = real_df_paths();
+    let doctor = run_real_df(
+        &[
+            ("DOCKER_CONTAINER_EXISTS", "1"),
+            ("DOCKER_RUNNING", "true"),
+            ("THALA_HOST_DISK_CRITICAL_GIB", "0"),
+            ("THALA_HOST_DISK_HYSTERESIS_GIB", "0"),
+            (
+                "DOCKER_DRAIN_STATUS",
+                r#"{"active_jobs":0,"pending_git_operations":0,"gates":[{"reason":"host_disk_low","closed_seq":null}]}"#,
+            ),
+        ],
+        &format!("{missing} {present}"),
+        &["doctor"],
+    );
+    assert_verdict(&doctor, 4, "FAILED");
+    assert_eq!(
+        first_line(&doctor.stdout),
+        format!("FAILED 無法取得路徑可用空間：{missing}"),
+        "{}",
+        doctor.stdout
+    );
+    let lines: Vec<&str> = doctor.stdout.lines().collect();
+    let missing_line = format!("  path={missing} avail=unknown");
+    let present_prefix = format!("  path={present} avail=");
+    let missing_at = lines
+        .iter()
+        .position(|line| *line == missing_line)
+        .unwrap_or_else(|| panic!("缺少 unknown 行：{}", doctor.stdout));
+    let present_at = lines
+        .iter()
+        .position(|line| {
+            line.strip_prefix(present_prefix.as_str())
+                .is_some_and(|bytes| bytes.parse::<u64>().is_ok())
+        })
+        .unwrap_or_else(|| panic!("缺少可量測路徑行：{}", doctor.stdout));
+    assert!(missing_at < present_at, "{}", doctor.stdout);
+    assert!(
+        doctor.log.contains("drain --reason host-disk"),
+        "{}",
+        doctor.log
+    );
+    assert!(!doctor.log.contains("drain --reopen"), "{}", doctor.log);
+}

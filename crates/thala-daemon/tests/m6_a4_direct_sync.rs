@@ -1,0 +1,113 @@
+#![cfg(unix)]
+#[allow(dead_code)]
+#[path = "support/direct_ctl.rs"]
+mod direct_ctl;
+use direct_ctl::Fixture;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn setup() -> Fixture {
+    let f = Fixture::new();
+    let r = f.tmp.path();
+    fs::write(r.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}","runtime_root":"{0}","release_root":"{0}","credential_source_dir":"{0}/data/credential-source","skills_root":"{0}/data/skills/current"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, r.display())).unwrap();
+    fs::create_dir_all(r.join("source/codex")).unwrap();
+    fs::write(r.join("source/codex/auth.json"), "synthetic").unwrap();
+    f
+}
+fn run(f: &Fixture, args: &[&str], source: &Path) -> std::process::Output {
+    f.command(args)
+        .env("THALA_CREDENTIAL_SOURCE", source)
+        .output()
+        .unwrap()
+}
+fn ok(o: &std::process::Output) {
+    assert!(
+        o.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+fn refused(o: &std::process::Output) {
+    assert!(!o.status.success());
+    assert!(format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+    .contains("REFUSED"));
+}
+#[test]
+fn credentials_and_jev() {
+    let f = setup();
+    let r = f.tmp.path();
+    let source = r.join("source");
+    let dest = r.join("data/credential-source");
+    refused(&run(
+        &f,
+        &["sync-creds", "--harness", "codex", "--harness", "jev"],
+        &source,
+    ));
+    assert!(!dest.join("codex/auth.json").exists());
+    fs::create_dir_all(dest.join("jev")).unwrap();
+    fs::write(dest.join("jev/key"), "synthetic").unwrap();
+    let out = run(&f, &["sync-creds"], &source);
+    refused(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--remove jev")
+            || String::from_utf8_lossy(&out.stdout).contains("--remove jev")
+    );
+    assert!(!dest.join("codex/auth.json").exists());
+    ok(&run(&f, &["sync-creds", "--remove", "jev"], &source));
+    ok(&run(&f, &["sync-creds"], &source));
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(dest.join("codex/auth.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(!r.join("creds").exists());
+    assert!(!r.join("docker").exists());
+}
+#[test]
+fn source_ancestor_is_refused() {
+    let f = setup();
+    refused(&run(&f, &["sync-creds"], &f.tmp.path().join("data")));
+}
+#[test]
+fn skills_generations_and_invalid_root() {
+    let f = setup();
+    let r = f.tmp.path();
+    let source = r.join("skills-source");
+    fs::create_dir_all(source.join("one")).unwrap();
+    fs::write(source.join("one/SKILL.md"), "test").unwrap();
+    for _ in 0..4 {
+        ok(&f
+            .command(&["sync-skills", "--src", source.to_str().unwrap()])
+            .output()
+            .unwrap());
+    }
+    let root = r.join("data/skills");
+    assert_eq!(
+        fs::read_link(root.join("current")).unwrap(),
+        Path::new("gen-4")
+    );
+    assert!(!root.join("gen-1").exists());
+    assert!(root.join("gen-4/.complete").exists());
+    let cfg = fs::read_to_string(r.join("daemon.json"))
+        .unwrap()
+        .replace("skills/current", "skills/other");
+    fs::write(r.join("daemon.json"), cfg).unwrap();
+    refused(
+        &f.command(&["sync-skills", "--src", source.to_str().unwrap()])
+            .output()
+            .unwrap(),
+    );
+}

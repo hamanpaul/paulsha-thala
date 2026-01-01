@@ -1,4 +1,14 @@
 thala_ctl_sync_skills() {
+  thala_ctl_sync_skills_to container "$@"
+}
+
+thala_ctl_direct_sync_skills() {
+  thala_ctl_sync_skills_to direct "$@"
+}
+
+thala_ctl_sync_skills_to() {
+  local deployment="$1"
+  shift
   local src="${THALA_SKILLS_SOURCE:-}"
   while (($# > 0)); do
     case "$1" in
@@ -20,6 +30,13 @@ thala_ctl_sync_skills() {
   [[ -d "$src" ]] || thala_ctl_refused "skill 來源不存在"
   thala_ctl_disk_guard_check
   local root="$THALA_HOST_ROOT/skills" n=0 gen name entry target dest path num
+  if [[ "$deployment" == direct ]]; then
+    local skills_root
+    skills_root="$(thala_ctl_config_value paths.skills_root)" || thala_ctl_refused "缺少 skills_root"
+    [[ "$skills_root" == /* && "${skills_root##*/}" == current ]] || thala_ctl_refused "skills_root 必須為以 current 結尾的絕對路徑"
+    root="${skills_root%/*}"
+    [[ -n "$root" ]] || root=/
+  fi
   thala_ctl_stable_dir "$root"
   shopt -s nullglob
   for path in "$root"/gen-*; do

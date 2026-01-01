@@ -44,3 +44,17 @@ CREATE TRIGGER scheduling_events_no_delete BEFORE DELETE ON scheduling_events
   BEGIN SELECT RAISE(ABORT, 'M6: 調度事件不可刪除'); END;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'scheduling_policy_versions', count(*), coalesce(max(rowid), 0) - count(*) FROM scheduling_policy_versions;
 INSERT INTO state_witness(table_name, expected_rows, rowid_gap) SELECT 'scheduling_events', count(*), coalesce(max(rowid), 0) - count(*) FROM scheduling_events;
+
+CREATE TABLE planner_output_diagnostics (
+  job_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  path TEXT NOT NULL CHECK (
+    length(path) <= 256 AND instr(path, char(0)) = 0 AND
+    (path = '' OR (substr(path, 1, 1) = '/' AND
+      path NOT GLOB '*[^A-Za-z0-9_~/-]*' AND
+      replace(replace(path, '~0', ''), '~1', '') NOT GLOB '*~*'))
+  ),
+  recorded_seq INTEGER NOT NULL,
+  PRIMARY KEY (job_id, attempt),
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
+);

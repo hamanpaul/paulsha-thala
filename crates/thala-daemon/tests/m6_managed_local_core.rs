@@ -108,7 +108,27 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
         fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
         fs::canonicalize(releases.join("current/thala-core")).unwrap()
     );
+    let args = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let args: Vec<_> = args.split(|byte| *byte == 0).collect();
+    assert!(args
+        .windows(2)
+        .any(|pair| pair[0] == b"--daemon-protocol" && pair[1] == b"1"));
+    assert!(thala_daemon::release::current_compatible(&config));
     drop(daemon);
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    connection.pragma_update(None, "user_version", 7).unwrap();
+    assert!(!thala_daemon::release::current_compatible(&config));
+    let error = thala_daemon::release::startup(&config, &connection).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("current release missing or incompatible"),
+        "{error}"
+    );
+    connection.pragma_update(None, "user_version", 6).unwrap();
+    assert!(thala_daemon::release::current_compatible(&config));
+    thala_daemon::release::startup(&config, &connection).unwrap();
+    drop(connection);
     fs::remove_file(releases.join("current")).unwrap();
     let mut daemon = spawn();
     let deadline = Instant::now() + Duration::from_secs(15);

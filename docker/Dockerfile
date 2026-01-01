@@ -237,6 +237,7 @@ RUN set -eux; \
     install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy-real; \
     rm -rf /tmp/thala-vendor
 
+# 舊版紀錄的是 wrapper：sha256sum /opt/harness/bin/agy > /opt/thala/agy.sha256
 FROM runtime-base AS prod
 ARG THALA_FAKE_HARNESSES
 ARG THALA_TEST_SUPPORT
@@ -258,7 +259,7 @@ COPY --chmod=0555 docker/harness/agy-wrapper.sh /opt/harness/bin/agy
 RUN set -eux; \
     test -x /opt/thala/bin/thala-installer || { echo 'prod image requires thala-installer from WP12' >&2; exit 1; }; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json --production; \
-    sha256sum /opt/harness/bin/agy > /opt/thala/agy.sha256; \
+    sha256sum /opt/harness/bin/agy-real > /opt/thala/agy.sha256; \
     python3 /usr/local/libexec/thala-builtin-release.py /opt/thala; \
     chmod 0555 /opt/thala/bin/* /opt/harness/bin/*; \
     chmod 0444 /opt/thala/harness-versions.json; \

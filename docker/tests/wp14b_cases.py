@@ -1,5 +1,6 @@
 """WP14b prod fixture bodies. Inputs may be prepared; results are observed only."""
 import errno
+import hashlib
 import contextlib
 import io
 import json
@@ -85,6 +86,10 @@ def x3_probe_state(path='/state/state.db'):
                       'docker_api_reachable_gate_rows': gates}))
 
 
+def agy_executable_sha256(bin_dir):
+    return hashlib.sha256((bin_dir / "agy-real").read_bytes()).hexdigest()
+
+
 def inside_check(fixture):
     if fixture == 'F-IMG1':
         assert shutil.which('docker') is None
@@ -162,7 +167,7 @@ def inside_check(fixture):
         check_versions(manifest, actual, json.loads(Path('/wp14b-input/package-lock.json').read_text()),
                        absent=absent, locked_versions=locked_versions, flavor='prod',
                        agy_record=Path('/opt/thala/agy.sha256').read_text().split()[0],
-                       agy_actual=__import__('hashlib').sha256(Path('/opt/harness/bin/agy').read_bytes()).hexdigest())
+                       agy_actual=agy_executable_sha256(Path('/opt/harness/bin')))
         print(json.dumps({'manifest': manifest, 'actual': actual, 'absent': sorted(absent)}, sort_keys=True))
     elif fixture == 'F-IMG5':
         status = Path('/proc/self/status').read_text()

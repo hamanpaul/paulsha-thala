@@ -457,8 +457,20 @@ impl Engine<'_> {
                     }
                     return self.drive(next);
                 }
-                // Partial deletion: discard ALL old safety observations. Re-run steps 2..9 first.
-                next.step = InstallerStepKind::EstablishFence;
+                if self.formal.is_some() {
+                    // 正式續跑（設計 §7.4）：不回頭重建停用與掃描，只核對入口仍停用、
+                    // writer 無法復活，再依 journal 逐項紀錄續做第 10 步。
+                    if let Some(replacement) = next.replacement.as_mut() {
+                        replacement.resume_removal = true;
+                    }
+                    next.step = InstallerStepKind::VerifyFenceEffective;
+                    next.fence = prior.fence;
+                    next.post_shutdown_scan = prior.post_shutdown_scan;
+                    next.first_scan = prior.first_scan;
+                } else {
+                    // fixture：部分刪除後丟棄所有舊的安全觀察，重跑第 2～9 步。
+                    next.step = InstallerStepKind::EstablishFence;
+                }
             } else {
                 next.step = InstallerStepKind::EstablishFence;
             }
@@ -467,7 +479,8 @@ impl Engine<'_> {
             fresh_run()
         };
         if self.formal.is_some() {
-            run.replacement = replacement;
+            // 續跑路徑已在 run.replacement 設好 resume_removal，不得被覆蓋。
+            run.replacement = run.replacement.take().or(replacement);
         } else {
             run.target = Some(self.current_target()?);
         }
@@ -1262,7 +1275,25 @@ pub(super) fn dispatch_cortex(
         current_dir.join(config_path)
     };
     let (config, digest) = read_cortex_config(&config_path)?;
-    let state = checked_path(state)?;
+    let state = if state.is_absolute() {
+        state.to_path_buf()
+    } else {
+        current_dir.join(state)
+    };
+    let state = checked_path(&state)?;
+    let mut binding = cortex_binding(
+        digest,
+        option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown"),
+        machine_id,
+        owner_uid,
+        &config.adapter.home,
+        &config.instance,
+        String::new(),
+    )?;
+    // 鎖前以字面路徑核對：路徑不符時不得建立任何目錄或檔案。
+    if state != Path::new(&binding.state_dir) {
+        return Err(io_error("state 路徑與綁定不符"));
+    }
     let direct = if target_override.is_none() {
         Some(super::direct_target::DirectTarget::from_environment(
             &state,
@@ -1275,18 +1306,9 @@ pub(super) fn dispatch_cortex(
         Some(target) => target,
         None => direct.as_ref().unwrap(),
     };
-    let deployment = target
+    binding.deployment_sha256 = target
         .deployment_identity()?
         .ok_or_else(|| io_error("缺少部署身分"))?;
-    let binding = cortex_binding(
-        digest,
-        option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown"),
-        machine_id,
-        owner_uid,
-        &config.adapter.home,
-        &config.instance,
-        deployment,
-    )?;
     with_state_lock(&state, |_| {
         let legacy = factory(config, &state.join("journal.json"));
         let mut engine = Engine {

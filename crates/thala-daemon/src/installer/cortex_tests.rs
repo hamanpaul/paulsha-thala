@@ -811,6 +811,22 @@ fn mixed_git_and_inventory_removal_preserves_unlisted_items() {
         ) -> Result<(), String> {
             self.inner.record_completed(id, action)
         }
+        fn record_intent_original(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+            original: serde_json::Value,
+        ) -> Result<(), String> {
+            self.events.push(id.into());
+            self.inner.record_intent_original(id, action, original)
+        }
+        fn original(
+            &self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<Option<serde_json::Value>, String> {
+            self.inner.original(id, action)
+        }
     }
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main");

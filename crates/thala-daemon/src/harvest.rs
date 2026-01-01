@@ -3032,7 +3032,10 @@ fn collect_job_rollouts(
     Ok(())
 }
 
-fn stream_job_events(path: &Path, mut visit: impl FnMut(serde_json::Value)) -> io::Result<()> {
+pub(crate) fn stream_job_events(
+    path: &Path,
+    mut visit: impl FnMut(serde_json::Value),
+) -> io::Result<()> {
     use std::io::BufRead;
     let file = match open_job_stream(path) {
         Ok(file) => file,

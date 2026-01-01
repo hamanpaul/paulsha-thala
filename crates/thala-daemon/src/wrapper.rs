@@ -232,6 +232,17 @@ pub fn run_wrapper(
                     .join("payload.json")
                     .to_string_lossy(),
             );
+            if harness == HarnessKind::Codex && exit != Some(0) {
+                crate::agents::codex::record_usage_limit(
+                    &mut collected,
+                    &stdout_path.to_string_lossy(),
+                    &Path::new(&launch.job_home)
+                        .join("payload.json")
+                        .to_string_lossy(),
+                    &mut stderr_log,
+                    crate::discovery::now_unix(),
+                )?;
+            }
             let mechanically_observed = table.skill_usage_reporting.then(|| {
                 crate::discovery::mechanically_observed_skills_from_path(
                     harness,

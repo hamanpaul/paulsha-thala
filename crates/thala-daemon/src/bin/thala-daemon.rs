@@ -532,7 +532,7 @@ fn run_daemon() -> io::Result<()> {
     thala_daemon::monitor::client::request(
         &config.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::RuntimeStatus,
         },
     )
@@ -2819,7 +2819,7 @@ fn wait_for_monitor(
     monitor: &mut Option<thread::JoinHandle<io::Result<()>>>,
 ) -> io::Result<()> {
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::RuntimeStatus,
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

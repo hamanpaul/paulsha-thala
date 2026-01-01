@@ -84,6 +84,8 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
                 selection_traces: Default::default(),
                 actions: vec!["loader fixture".into()],
                 action_attempts: vec![None],
+                blocked_reasons: None,
+                waiting_conditions: None,
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {

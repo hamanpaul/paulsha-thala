@@ -71,7 +71,7 @@ pub fn core_restart_diagnostic(daemon: &mut Child, runtime: &TestRuntime) -> Str
     let monitor = match thala_daemon::monitor::client::request(
         &runtime.paths.monitor_endpoint,
         &MonitorRequest {
-            protocol: MonitorProtocolVersion(2),
+            protocol: MonitorProtocolVersion(3),
             query: MonitorQuery::RuntimeStatus,
         },
     ) {

@@ -134,7 +134,7 @@ fn x8_monitor_queries_never_call_forge() {
             thala_daemon::monitor::client::request(
                 &config.paths.monitor_endpoint,
                 &MonitorRequest {
-                    protocol: MonitorProtocolVersion(2),
+                    protocol: MonitorProtocolVersion(3),
                     query,
                 },
             )

@@ -495,6 +495,8 @@ mod tests {
                     selection_traces: step.selection_traces,
                     actions: Vec::new(),
                     action_attempts: Vec::new(),
+                    blocked_reasons: None,
+                    waiting_conditions: None,
                 },
                 questions: Vec::new(),
                 progress: WorkflowProgress::Criteria {

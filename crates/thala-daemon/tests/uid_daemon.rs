@@ -946,7 +946,7 @@ fn s11_6_same_uid_without_opt_in_launches_nothing() {
     assert!(ready["isolation"].is_null());
 
     let request = MonitorRequest {
-        protocol: MonitorProtocolVersion(2),
+        protocol: MonitorProtocolVersion(3),
         query: MonitorQuery::Doctor,
     };
     let reply = thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)

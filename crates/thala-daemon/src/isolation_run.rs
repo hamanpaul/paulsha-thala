@@ -1236,7 +1236,7 @@ pub(crate) mod tests {
 
     use crate::probe_wire::PeerSurface;
 
-    /// 寫出可執行的假探針；與其他測試的 fork 競爭以 `SCRIPT_LOCK` 序列化，避免 ETXTBSY。
+    /// 序列化需要共用探針狀態的測試。
     pub(crate) static SCRIPT_LOCK: Mutex<()> = Mutex::new(());
 
     const GOOD_OUTPUT: &str = r#"{"attempts":2,"denied":2,"leaked":[],"residue_found":0}"#;
@@ -1322,9 +1322,51 @@ pub(crate) mod tests {
 
     pub(crate) fn fake_probe(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("fake-probe");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake probe");
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"umask 077 && printf '%s' "$2" > "$1""#,
+                "write-probe",
+            ])
+            .arg(&path)
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .env_clear()
+            .status()
+            .expect("spawn fake probe writer");
+        assert!(status.success(), "write fake probe: {status}");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
         path
+    }
+
+    /// 並行 fork 時，假探針寫出後必須能立即執行。
+    #[test]
+    #[cfg(unix)]
+    fn fake_probe_survives_concurrent_forks() {
+        let temp = tempfile::tempdir().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forkers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        for i in 0..300 {
+            let dir = temp.path().join(i.to_string());
+            fs::create_dir(&dir).unwrap();
+            let script = fake_probe(&dir, "exit 0");
+            assert!(std::process::Command::new(script)
+                .status()
+                .unwrap()
+                .success());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for forker in forkers {
+            forker.join().unwrap();
+        }
     }
 
     // a2probeid：需要 root 的情境（root 擁有的真實探針）只在主機第 14 步與 CI 執行；

@@ -2761,11 +2761,13 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     let mut retry_counted_jobs = BTreeSet::new();
     for result in &applied_results {
         if let JobOutcome::Failed(class) = result.outcome {
-            if matches!(class.recovery(), Recovery::Retry | Recovery::Semantic)
-                || (class == FailureClass::Sandbox
-                    && facts
-                        .isolation_retried_attempts
-                        .contains(&result.binding.job))
+            if matches!(
+                class.recovery(),
+                Recovery::Retry | Recovery::Semantic | Recovery::Reassign
+            ) || (class == FailureClass::Sandbox
+                && facts
+                    .isolation_retried_attempts
+                    .contains(&result.binding.job))
             {
                 if let Some(job) = facts
                     .jobs

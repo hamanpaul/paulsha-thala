@@ -196,7 +196,9 @@ fn c3_1306_live_recoverable_failures_never_block() {
     let identity = facts.workflow.identity();
     facts.claim.workflow = identity.clone();
     facts.plan.as_mut().expect("fixture has a plan").workflow = identity;
-    facts.authorization.retry_limit = 3;
+    // 改派（WeeklyQuotaExhausted）現在與 Retry 類合計：本序列計入 Timeout、改派、ProcessCrash 三次，
+    // 上限需大於 3 才能維持「可恢復失敗不受阻」的原意。
+    facts.authorization.retry_limit = 4;
     facts.current_runtime_instance_id = "ri-f-r1-live".into();
     facts.budgets.push(
         Budget::new(

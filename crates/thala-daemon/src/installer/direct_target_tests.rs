@@ -155,19 +155,7 @@ case "$*" in
   'exec admin retire-inventory') cat "${0%/*}/inventory.json" ;;
 esac
 "##;
-    let status = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
-            "writer",
-        ])
-        .arg(&ctl)
-        .arg(script)
-        .env_clear()
-        .status()
-        .unwrap();
-    assert!(status.success());
-    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&ctl, script);
     env.insert("THALA_CTL".into(), ctl.display().to_string());
     fs::write(
         root.join("journal.json"),
@@ -301,19 +289,7 @@ fn direct_submit_timeout_stops_child() {
     fake_ctl(root, &mut env);
     let ctl = root.join("slow");
     let script = "#!/bin/sh\necho $$ > \"${0%/*}/pid\"\nexec sleep 30\n";
-    let status = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "umask 077 && set -C && printf '%s' \"$2\" > \"$1\"",
-            "writer",
-        ])
-        .arg(&ctl)
-        .arg(script)
-        .env_clear()
-        .status()
-        .unwrap();
-    assert!(status.success());
-    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&ctl, script);
     env.insert("THALA_CTL".into(), ctl.display().to_string());
     let target = DirectTarget::from_environment(root, &env).unwrap();
     let start = std::time::Instant::now();
@@ -431,7 +407,7 @@ fn direct_smoke_rejects_other_claims() {
         r#"echo '[{"id":"smoke","closure":"done"}]'"#,
         r#"echo '[{"id":"smoke","closure":"done"},{"id":"other","closure":null}]'"#,
     );
-    fs::write(&ctl, script).unwrap();
+    super::test_exec::rewrite_executable_without_write_fd(&ctl, &script);
     let target = DirectTarget::from_environment(root, &env).unwrap();
     assert!(target
         .smoke_done(&progress())

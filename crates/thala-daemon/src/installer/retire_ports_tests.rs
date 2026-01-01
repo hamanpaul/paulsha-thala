@@ -11,8 +11,11 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 
 fn port(dir: &std::path::Path, script: &str) -> DockerRetireHostPort {
     let docker = dir.join("docker");
-    std::fs::write(&docker, script).unwrap();
-    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if docker.exists() {
+        super::test_exec::rewrite_executable_without_write_fd(&docker, script);
+    } else {
+        super::test_exec::write_executable_without_write_fd(&docker, script);
+    }
     DockerRetireHostPort {
         environment: std::collections::BTreeMap::new(),
         inventory_cache: None,
@@ -487,7 +490,7 @@ fn preserve_creates_distinct_private_snapshots() {
     assert!(args.contains(&format!("---\nexec\n--user\ncore\n-e\nTHALA_CONFIG=/config\nold\n/core\n--backup-to\n{backup}\n---\ncp\nold:{backup}\n{}\n", first.db_backup.path)));
     assert!(args.contains("---\nexec\n--user\ncore\nold\ngit\n-C\n/repo\nbundle\ncreate\n-\n--all\n---\ninspect\n--type\ncontainer\nold\n"));
     let script = format!("#!/bin/sh\nif [ \"$1\" = exec ]; then printf '%064d' 0; elif [ \"$1\" = cp ]; then /bin/cp '{}' \"$3\"; else exit 1; fi\n", db.display());
-    std::fs::write(&p.config.docker, script).unwrap();
+    super::test_exec::rewrite_executable_without_write_fd(&p.config.docker, &script);
     assert!(p.preserve(42).unwrap_err().contains("sha256"));
 }
 
@@ -662,8 +665,7 @@ fn docker_retirement_resumes_same_preservation_after_second_readback_failure() {
     let wrapper = dir.path().join("git");
     let counter = dir.path().join("counter");
     let script = format!("#!/bin/sh\nif [ \"$3\" = cat-file ]; then if [ -f '{}' ] && [ ! -f '{}.failed' ]; then /usr/bin/touch '{}.failed'; exit 1; fi; /usr/bin/touch '{}'; fi\nexec /usr/bin/git \"$@\"\n", counter.display(), counter.display(), counter.display(), counter.display());
-    std::fs::write(&wrapper, script).unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&wrapper, &script);
     p.config.git = wrapper;
     let mut journal = RetireMemoryJournalRecord::default();
     let plan = retire_plan("old", &[]).unwrap();

@@ -809,7 +809,7 @@ fn system_host_checks_units_copies_and_process_identity() {
     let root = temp.path();
     let systemctl = root.join("systemctl");
     let log = root.join("calls");
-    std::fs::write(&systemctl, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$2\" = show ]; then printf 'MainPID=123\\nActiveState=active\\nUnitFileState=enabled\\n'; fi\n", log.display())).unwrap();
+    super::test_exec::write_executable_without_write_fd(&systemctl, &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$2\" = show ]; then printf 'MainPID=123\\nActiveState=active\\nUnitFileState=enabled\\n'; fi\n", log.display()));
     std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut host = SystemHostOpsPort::new(&systemctl, root, vec![root.to_path_buf()]);
     let unit = host.unit("example.service", Some("~/missing")).unwrap();
@@ -959,9 +959,9 @@ fn system_host_executes_and_restores_four_copies() {
     }
     symlink("manager.timer", temp.path().join("timer-wants")).unwrap();
     symlink("manager.service", temp.path().join("service-wants")).unwrap();
-    std::fs::write(
+    super::test_exec::write_executable_without_write_fd(
         &systemctl,
-        format!(
+        &format!(
             r#"#!/bin/sh
 root='{root}'
 printf '%s\n' "$*" >> "$root/calls"
@@ -989,8 +989,7 @@ esac
 "#,
             root = temp.path().display()
         ),
-    )
-    .unwrap();
+    );
     std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut probes = std::collections::HashMap::new();
     for n in 0..2 {
@@ -1131,11 +1130,9 @@ fn system_content_check_rejects_symlink_components() {
 #[cfg(target_os = "linux")]
 #[test]
 fn missing_unit_load_state_accepts_empty_file_state() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("systemctl");
-    std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=not-found\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&script, "#!/bin/sh\nprintf 'LoadState=not-found\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n");
     let mut host = SystemHostOpsPort::new(&script, temp.path(), vec![]);
     assert_eq!(
         host.unit("fixture.service", None)
@@ -1144,28 +1141,24 @@ fn missing_unit_load_state_accepts_empty_file_state() {
             .unit_file_state,
         "not-found"
     );
-    std::fs::write(&script, "#!/bin/sh\nprintf 'LoadState=loaded\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n").unwrap();
+    super::test_exec::rewrite_executable_without_write_fd(&script, "#!/bin/sh\nprintf 'LoadState=loaded\\nUnitFileState=\\nActiveState=inactive\\nMainPID=0\\n'\n");
     assert!(host.unit("fixture.service", None).is_err());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn timer_without_main_pid_and_invalid_main_pid() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("systemctl");
-    std::fs::write(
+    super::test_exec::write_executable_without_write_fd(
         &script,
         "#!/bin/sh\nprintf 'UnitFileState=disabled\\nActiveState=inactive\\n'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let mut host = SystemHostOpsPort::new(&script, temp.path(), vec![]);
     assert_eq!(host.unit("cortex-manager.timer", None).unwrap().main_pid, 0);
-    std::fs::write(
+    super::test_exec::rewrite_executable_without_write_fd(
         &script,
         "#!/bin/sh\nprintf 'UnitFileState=disabled\\nActiveState=inactive\\nMainPID=invalid\\n'\n",
-    )
-    .unwrap();
+    );
     assert!(host.unit("cortex-manager.timer", None).is_err());
 }

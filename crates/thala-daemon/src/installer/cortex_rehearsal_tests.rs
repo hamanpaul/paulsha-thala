@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -93,7 +93,7 @@ fn fixture(dir: &Path) -> Fixture {
     // 清單內 worktree 的目錄已不存在，只剩可清除的登記。
     fs::remove_dir_all(&removed_worktree).unwrap();
     let systemctl = dir.join("systemctl");
-    fs::write(
+    super::test_exec::write_executable_without_write_fd(
         &systemctl,
         r##"#!/bin/sh
 echo "$@" >> "${0%/*}/systemctl.log"
@@ -111,12 +111,9 @@ case "$2" in
   *) exit 1 ;;
 esac
 "##,
-    )
-    .unwrap();
-    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let python = dir.join("python");
-    fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+    super::test_exec::write_executable_without_write_fd(&python, "#!/bin/sh\nexit 1\n");
     Fixture {
         home,
         roots,
@@ -550,7 +547,7 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
             state.display()
         ),
     );
-    fs::write(&ctl, script).unwrap();
+    super::test_exec::rewrite_executable_without_write_fd(&ctl, &script);
     fs::write(
         root.join("status.json"),
         r#"{"db_identity":"rehearsal-db"}"#,

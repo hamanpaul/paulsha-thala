@@ -1363,6 +1363,13 @@ fn launch_one_inner(
             &quality_prompt_revision,
             resolution_diff.as_deref(),
         );
+        prompt_contract::append_planner_output_invalid(
+            &mut prompt,
+            connection,
+            initial_facts,
+            stage,
+        )
+        .map_err(store_io)?;
         append_ship_conflict_prompt(&mut prompt, initial_facts, job)?;
         if let Some(section) = selection_prompt_section(initial_facts, job, |candidate| {
             let git = thala_git::cli::GitCli::open(Path::new(&config.repo_dir)).ok()?;

@@ -392,6 +392,58 @@ fn append_harvest_failure(prompt: &mut String, facts: &ClaimFacts, stage: &Stage
     prompt.push_str(REWRITE_HISTORY_HINT);
 }
 
+/// 只顯示本 stage 最新已收取的 planner 診斷。
+pub(super) fn append_planner_output_invalid(
+    prompt: &mut String,
+    connection: &rusqlite::Connection,
+    facts: &ClaimFacts,
+    stage: &Stage,
+) -> Result<(), thala_store::connection::StoreError> {
+    use thala_domain::job::{FailureClass, JobOutcome, JobState};
+    if stage.persona != Persona::Planner {
+        return Ok(());
+    }
+    let latest = facts
+        .jobs
+        .iter()
+        .filter(|job| {
+            job.claim == facts.claim.id
+                && job.stage == stage.id
+                && job.persona == Persona::Planner
+                && matches!(job.state, JobState::Terminal { collected: true })
+        })
+        .filter_map(|job| {
+            facts
+                .pending_results
+                .iter()
+                .find(|result| result.binding.job == job.r#ref)
+                .map(|result| (job, result))
+        })
+        .max_by_key(|(_, result)| result.result_seq);
+    let Some((job, result)) = latest else {
+        return Ok(());
+    };
+    if !matches!(
+        result.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    ) {
+        return Ok(());
+    }
+    if let Some(path) = thala_store::facts::latest_planner_output_diagnostic(
+        connection,
+        &facts.claim.id,
+        &stage.id,
+    )? {
+        let path = if path.is_empty() {
+            "無法定位"
+        } else {
+            &path
+        };
+        prompt.push_str(&format!("\n# PlannerOutputInvalid\n前次 planner attempt: {}@{}\nfailure_class: output_invalid\n出錯欄位 path: {}\n依 plan 契約修正該欄位。\n", job.r#ref.job, job.r#ref.attempt, path));
+    }
+    Ok(())
+}
+
 /// 已交付歷史的固定提示（BuilderHarvestFailure 與 SemanticRepair 共用）。
 const REWRITE_HISTORY_HINT: &str = "已交付的歷史不得 reset、rebase、amend、squash 或 force（含 `git reset --hard`、`git push --force`）；改寫歷史會讓 harvest 判 branch_mutation 且不產出 candidate。要移除某個 commit 的變更，必須用 `git revert <sha>` 產生新的 commit，或依 spec 改以新 commit 撤銷該變更。\n";
 

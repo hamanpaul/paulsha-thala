@@ -24,3 +24,5 @@
 `code` 包含 `facts_unavailable`、`planner_adoption_failed`、`parent_done_cascade_failed`。planner 的 `cause_code` 為 `parse_failed`、`validation_failed` 或 `adoption_failed`；其他情況為 null。consumer 遇到未知 code 或 cause_code 應保留並顯示通用錯誤，不應假設清單永遠封閉。
 
 此變更不提高協定版本的前提是部署時 client 與 daemon 一起升級，且不將新 daemon 寫入的 derived_views 交給舊 daemon 讀取；舊版因 `deny_unknown_fields` 無法解碼帶此欄位的 view，status 會略過該 view。
+
+planner 的 plan 輸出必須符合既有 Plan 契約。收取時若解析失敗，結果記為 `Failed(OutputInvalid)`，並在同一交易只保存淨化後的出錯欄位 JSON pointer，不保存 payload 值或不合規欄位名稱；空字串代表無法定位。doctor 顯示 open claim 最新已收取 planner attempt 的診斷；重試 prompt 僅使用本 stage 最新已收取的 planner attempt，較新 attempt 沒有診斷時不回溯。

@@ -293,6 +293,7 @@ impl LegacyAdapterPort for Inner {
             pending_effects: 0,
             live_writers: vec![],
             scanned_unix: 0,
+            settled_by_ruling: Vec::new(),
         })
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {

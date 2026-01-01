@@ -475,3 +475,98 @@ fn user_units_exclude_unrelated_desktop_services() {
         ]
     );
 }
+
+/// 裁決已套用的根（run r1 以 retire 證據加 owner 裁決結案），另附 journal 列與可選的 control request。
+fn ruled_root(
+    journal_rows: &[(&str, Option<&str>)],
+    ruling_run: Option<&str>,
+    pending_req: bool,
+) -> CortexAuthorityRef {
+    use super::cortex_scan::{canonical_json_hash, CortexOwnerRulingRecord};
+    let (t, mut root) = root_with(&[], 0, pending_req);
+    std::mem::forget(t);
+    let evidence = json!({"schema":"cortex-work-retire-delivered/v2", "repo":"demo", "work_id":"w", "run_id":"r1"});
+    let dir = root.coordinator.join("evidence/work-retire-delivered");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("r1-aa.json"), evidence.to_string()).unwrap();
+    let mut workflow = ongoing("w");
+    workflow["status"] = json!("superseded");
+    workflow["evidence_refs"] = json!(["/srv/coord/evidence/work-retire-delivered/r1-aa.json"]);
+    fs::write(
+        root.coordinator.join("jobs.json"),
+        doc(vec![workflow], vec![]),
+    )
+    .unwrap();
+    let runs: serde_json::Map<String, Value> = journal_rows
+        .iter()
+        .map(|(id, phase)| {
+            let mut r = json!({"run_id": id, "claim_key": "k", "snapshot_hash": "h",
+                "source_revisions": {}, "provider_revision": "p", "authority_digest": "d",
+                "workflow_step_ids": []});
+            if let Some(p) = phase {
+                r["ship"] = json!({"phase": p});
+            }
+            (id.to_string(), r)
+        })
+        .collect();
+    fs::write(
+        root.coordinator.join("delivery-journal.json"),
+        json!({"schema": "cortex-delivery-journal/v1", "runs": runs}).to_string(),
+    )
+    .unwrap();
+    if let Some(run_id) = ruling_run {
+        root.owner_rulings = vec![CortexOwnerRulingRecord {
+            ruling: "Q27".into(),
+            run_id: run_id.into(),
+            retire_evidence_sha256: canonical_json_hash(&evidence),
+        }];
+    }
+    root
+}
+
+#[test]
+fn merged_run_with_applied_ruling_is_settled_not_pending() {
+    let root = ruled_root(&[("r1", Some("merged"))], Some("r1"), false);
+    let rec = scan_legacy_roots(&Fake::clean(), &[root]).unwrap();
+    assert_eq!(rec.pending_effects, 0);
+    assert_eq!(rec.settled_by_ruling, ["r1 phase=merged"]);
+}
+
+#[test]
+fn other_phase_no_ruling_or_other_run_still_pending() {
+    for phase in [Some("pushed"), None] {
+        let root = ruled_root(&[("r1", phase)], Some("r1"), false);
+        let rec = scan_legacy_roots(&Fake::clean(), &[root]).unwrap();
+        assert_eq!(rec.pending_effects, 1, "{phase:?}");
+        assert!(rec.settled_by_ruling.is_empty());
+    }
+    // 沒有裁決：merged 照舊計入。
+    let root = ruled_root(&[("r1", Some("merged"))], None, false);
+    let rec = scan_legacy_roots(&Fake::clean(), &[root]).unwrap();
+    assert_eq!(rec.pending_effects, 1);
+    assert!(rec.settled_by_ruling.is_empty());
+    // 裁決套用於 r1，但 merged 的是另一個 run：仍計入，r1 沒有 journal 列。
+    let root = ruled_root(&[("r2", Some("merged"))], Some("r1"), false);
+    let rec = scan_legacy_roots(&Fake::clean(), &[root]).unwrap();
+    assert_eq!(rec.pending_effects, 1);
+    assert!(rec.settled_by_ruling.is_empty());
+}
+
+#[test]
+fn other_effect_kinds_unaffected_by_settlement() {
+    let root = ruled_root(&[("r1", Some("merged"))], Some("r1"), true);
+    let rec = scan_legacy_roots(&Fake::clean(), &[root]).unwrap();
+    assert_eq!(rec.pending_effects, 1);
+    assert_eq!(rec.settled_by_ruling.len(), 1);
+}
+
+#[test]
+fn legacy_scan_record_json_without_new_field_still_reads() {
+    use thala_domain::replacement_fence::LegacyScanRecord;
+    let old = r#"{"non_terminal_claims":[],"active_attempts":0,"pending_effects":0,"live_writers":[],"scanned_unix":1}"#;
+    let rec: LegacyScanRecord = serde_json::from_str(old).unwrap();
+    assert!(rec.settled_by_ruling.is_empty());
+    assert!(!serde_json::to_string(&rec)
+        .unwrap()
+        .contains("settled_by_ruling"));
+}

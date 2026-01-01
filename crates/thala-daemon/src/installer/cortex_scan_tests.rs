@@ -6,12 +6,14 @@ use std::path::Path;
 
 const REPO: &str = "example-org/demo-repo";
 const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+/// 合成的 work_authority_digest（cortex 以它同時作為 run 的 source_revision）。
+const S: &str = "5555555555555555555555555555555555555555555555555555555555555555";
 const M: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 fn wf(run: &str, work: &str, status: Option<&str>) -> Value {
     let mut w = json!({
         "run_id": run, "work_id": work, "repo": REPO, "claim_key": "claim:v1:x",
-        "source_revision": "1", "workspace_root": "/srv/demo", "combo": "feature-oneshot",
+        "source_revision": S, "workspace_root": "/srv/demo", "combo": "feature-oneshot",
         "current_phase": "build", "steps": [], "issue_refs": [], "openspec_refs": [],
         "pr_refs": [], "attempts": {}, "evidence_refs": [], "facets": [],
         "gate_status": "pending", "created_at": "t", "updated_at": "t"
@@ -37,21 +39,33 @@ fn write_doc(root: &Path, d: &Value) {
     put(root, "jobs.json", d.to_string().as_bytes());
 }
 
-/// 寫 abandon 證據，回傳 evidence_refs 用的路徑。
+/// 以 cortex 的寫法寫 abandon 證據（authority_digest＝source_revision、檔名為整份內容的 canonical 雜湊）。
 fn abandon(root: &Path, run: &str, work: &str, tamper: bool) -> String {
-    let mut o = json!({"schema": "cortex-work-abandon/v1", "repo": REPO, "work_id": work,
-        "run_id": run, "actor": "owner", "reason": "測試 é"});
-    let digest = canonical_json_hash(&o);
-    o["authority_digest"] = json!(if tamper {
+    let digest = if tamper {
         "0".repeat(64)
     } else {
-        digest.clone()
-    });
-    let name = format!("{run}-{digest}.json");
+        S.to_string()
+    };
+    abandon_with(root, run, work, &digest, |_| {}, |h| h)
+}
+
+/// 可在寫檔前改內容（mutate）或改檔名雜湊（rename），用來造各種無效證據。
+fn abandon_with(
+    root: &Path,
+    run: &str,
+    work: &str,
+    digest: &str,
+    mutate: impl FnOnce(&mut Value),
+    rename: impl FnOnce(String) -> String,
+) -> String {
+    let mut o = json!({"schema": "cortex-work-abandon/v1", "repo": REPO, "work_id": work,
+        "run_id": run, "actor": "owner", "reason": "測試 é", "authority_digest": digest});
+    let name = format!("{run}-{}.json", rename(canonical_json_hash(&o)));
+    mutate(&mut o);
     put(
         root,
         &format!("evidence/work-abandon/{name}"),
-        o.to_string().as_bytes(),
+        serde_json::to_string_pretty(&o).unwrap().as_bytes(),
     );
     format!("/srv/coord/evidence/work-abandon/{name}")
 }
@@ -457,4 +471,118 @@ fn owner_ruling_binds_valid_retire_evidence() {
     let mut bound = scan_cortex_root_with_rulings(t.path(), &[ruling]).unwrap();
     bound.owner_rulings_unused.clear();
     assert_eq!(plain, bound);
+}
+
+fn abandon_verdict(
+    digest: &str,
+    mutate: impl FnOnce(&mut Value),
+    rename: impl FnOnce(String) -> String,
+    mutate_run: impl FnOnce(&mut Value),
+) -> Vec<String> {
+    let t = tempfile::tempdir().unwrap();
+    let ev = abandon_with(t.path(), "r1", "w1", digest, mutate, rename);
+    let mut run = with_ev(wf("r1", "w1", Some("superseded")), vec![ev]);
+    mutate_run(&mut run);
+    write_doc(t.path(), &doc(vec![run], vec![], vec![]));
+    codes(&scan_cortex_root(t.path()).unwrap())
+}
+
+#[test]
+fn abandon_cortex_format_accepted_and_invalid_variants_rejected() {
+    let ok = |_: &mut Value| {};
+    assert!(abandon_verdict(S, ok, |h| h, ok).is_empty());
+    // 內容被改但檔名不變：檔名雜湊不符。
+    let bad = abandon_verdict(S, |o| o["reason"] = json!("改過"), |h| h, ok);
+    assert_eq!(bad, ["evidence_invalid"]);
+    // 檔名雜湊錯誤。
+    assert_eq!(
+        abandon_verdict(S, ok, |_| "1".repeat(64), ok),
+        ["evidence_invalid"]
+    );
+    // authority_digest 不是十六進位 / 與 source_revision 不同。
+    assert_eq!(
+        abandon_verdict(
+            &"g".repeat(64),
+            ok,
+            |h| h,
+            |r| r["source_revision"] = json!("g".repeat(64))
+        ),
+        ["evidence_invalid"]
+    );
+    assert_eq!(
+        abandon_verdict(&"a".repeat(64), ok, |h| h, ok),
+        ["evidence_invalid"]
+    );
+    // 大寫十六進位即使與 source_revision 相同、檔名雜湊正確也無效。
+    assert_eq!(
+        abandon_verdict(
+            &"A".repeat(64),
+            ok,
+            |h| h,
+            |r| r["source_revision"] = json!("A".repeat(64))
+        ),
+        ["evidence_invalid"]
+    );
+    // 缺少或非字串的 source_revision。
+    let no_rev = |r: &mut Value| {
+        r.as_object_mut().unwrap().remove("source_revision");
+    };
+    assert_eq!(abandon_verdict(S, ok, |h| h, no_rev), ["evidence_invalid"]);
+    assert_eq!(
+        abandon_verdict(S, ok, |h| h, |r| r["source_revision"] = json!(7)),
+        ["evidence_invalid"]
+    );
+    // run_id 綁定不符。
+    assert_eq!(
+        abandon_verdict(S, |o| o["run_id"] = json!("other"), |h| h, ok),
+        ["evidence_invalid"]
+    );
+}
+
+#[test]
+fn done_run_with_two_cortex_abandon_predecessors_is_done() {
+    let v = setup(|r| {
+        let a = with_ev(
+            wf("run-a", "alpha", Some("superseded")),
+            vec![abandon(r, "run-a", "alpha", false)],
+        );
+        let b = with_ev(
+            wf("run-b", "alpha", Some("superseded")),
+            vec![abandon(r, "run-b", "alpha", false)],
+        );
+        doc(
+            vec![a, b, done_run(r, "run-c", "alpha", false)],
+            vec![],
+            vec![],
+        )
+    });
+    assert_eq!(
+        (v.done_works, v.reject_works, v.undecided_count()),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn invalid_source_revision_does_not_affect_other_runs() {
+    for bad in [None, Some(json!(7))] {
+        let v = setup(|r| {
+            let mut a = with_ev(
+                wf("run-a", "alpha", Some("superseded")),
+                vec![abandon(r, "run-a", "alpha", false)],
+            );
+            match bad.clone() {
+                None => {
+                    a.as_object_mut().unwrap().remove("source_revision");
+                }
+                Some(x) => a["source_revision"] = x,
+            }
+            let b = with_ev(
+                wf("run-b", "beta", Some("superseded")),
+                vec![abandon(r, "run-b", "beta", false)],
+            );
+            doc(vec![a, b], vec![], vec![])
+        });
+        assert_eq!(codes(&v), ["evidence_invalid"]);
+        assert_eq!(v.reject_works, 1);
+    }
 }

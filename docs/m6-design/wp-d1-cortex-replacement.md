@@ -167,6 +167,8 @@ gb10 依 §3.1 解析 coordinator、control、monitor、specs、project config�
 
 完成證據的格式、雜湊與引用檢查沿用 cortex 既有契約。`read_completion_record` 會驗證正規化資料的 canonical JSON hash，並檢查 verification evidence；adapter 不另定一套完成格式。[程式依據](../paulsha-cortex/paulsha_cortex/coordinator/completion.py:480)
 
+abandon 證據的 `authority_digest` 是工作授權摘要（work_authority_digest），等於該 run 的 `source_revision`，只要求為 64 字元小寫十六進位；內容雜湊在檔名：檔名必須是 `<run_id>-<整份 JSON 的 canonical_json_hash>.json`，改動任一欄位都會使檔名不符。掃描器不把 `authority_digest` 當成內容自我雜湊。
+
 `retire-delivered` 寫出的 schema 是 `cortex-work-retire-delivered/v1` 或 `/v2`，registry 轉為 `superseded`，並發布 `abandoned` outcome。這些產物不能因命令名稱含有 delivered，就代替完成證據。[retirement 產物](../paulsha-cortex/paulsha_cortex/coordinator/work_actions.py:8035)、[狀態轉移](../paulsha-cortex/paulsha_cortex/coordinator/registry.py:6926)、[outcome](../paulsha-cortex/paulsha_cortex/coordinator/work_actions.py:8103)
 
 這項投影不改寫 legacy authority。它也不免除 active attempt、pending effect 或 writer 的獨立檢查。
@@ -228,6 +230,8 @@ owner 12-16 Q27 原話：「cortex 那個沒結案的 workflow cockpit-jobs-thre
 - §3.3.1 一般判定表不變：retirement evidence 單獨存在仍未決，現行掃描器 `RetireOnly` 會在第 7 步阻擋。`close-delivered`、`recover-superseded` 依 r6 已排除。
 
 owner 12-17 Q35 裁決：交接第 2 步前經 manager 執行 retire-delivered，執行當批再簽核；掃描器只對該 `run_id` 與該份 retirement 證據雜湊依 Q27 投影為拒絕，未套用的綁定列出由呼叫端阻擋。實作屬 d1q27bind 卡，不改一般判定表。
+
+`retire-delivered` 只改 registry，不更新 delivery-journal，journal 的 `ship.phase` 仍停在 `merged`；`merged` 代表不可逆的外部效果已完成，剩下的只是 cortex 自己的收尾記帳。因此 `scan_legacy_roots` 對 `delivery_not_done`、phase 恰為 `merged`、且 `run_id` 屬於同一根本次實際套用的 owner 裁決的效果，不計入 `pending_effects`，並逐筆記入 `LegacyScanRecord.settled_by_ruling`（`<run_id> phase=merged`），rehearse 報告的 scan 一併輸出供簽核。其他 phase、沒有裁決或裁決未套用的 run、其他種類的效果照舊計入；`scan_cortex_effects` 的輸出不變。
 
 ### 3.4 四個零的讀取契約
 

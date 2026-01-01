@@ -264,6 +264,76 @@ pub fn set_dispatch_gate_checked_changed(
     })
 }
 
+/// 設定閘門，並回傳本次新開閘門的序號。
+pub fn set_dispatch_gate_checked_opened(
+    connection: &rusqlite::Connection,
+    reason: thala_domain::release::DispatchGateReason,
+    origin: &str,
+    detail: &str,
+    open: bool,
+) -> Result<Option<i64>, StoreError> {
+    if origin.trim().is_empty() {
+        return Err(StoreError::InvalidData(
+            "dispatch gate origin 不可為空".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let reason_tag = enum_tag(&reason)?;
+        let already_open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch_gates WHERE reason = ?1 AND closed_seq IS NULL)",
+            [&reason_tag],
+            |row| row.get(0),
+        )?;
+        set_dispatch_gate_tx(tx, reason, origin, detail, open)?;
+        if open && !already_open {
+            Ok(Some(tx.query_row(
+                "SELECT opened_seq FROM dispatch_gates WHERE reason = ?1 AND closed_seq IS NULL",
+                [&reason_tag],
+                |row| row.get(0),
+            )?))
+        } else {
+            Ok(None)
+        }
+    })
+}
+
+/// 僅在序號與來源均符合時關閉 Drain 閘門。
+pub fn close_drain_gate_checked_seq(
+    connection: &rusqlite::Connection,
+    expected: i64,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        let gate: Option<(i64, String)> = tx.query_row(
+            "SELECT opened_seq, origin FROM dispatch_gates WHERE reason = 'drain' AND closed_seq IS NULL",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((seq, origin)) = gate else {
+            return Err(StoreError::InvalidData("gate 身分不符".into()));
+        };
+        if seq != expected {
+            return Err(StoreError::InvalidData("gate 身分不符".into()));
+        }
+        if origin == "trial_envelope" {
+            return Err(StoreError::InvalidData(
+                "包絡閘門須經 trial envelope resume 覆核".into(),
+            ));
+        }
+        if origin == "down" {
+            return Err(StoreError::InvalidData(
+                "origin=down 的 Drain gate 必須以 --reason down 重開".into(),
+            ));
+        }
+        close_dispatch_gate_origin_tx(
+            tx,
+            thala_domain::release::DispatchGateReason::Drain,
+            &origin,
+        )?;
+        Ok(())
+    })
+}
+
 /// Close a gate only when its current open row has the requested origin.
 pub fn close_dispatch_gate_origin(
     connection: &rusqlite::Connection,

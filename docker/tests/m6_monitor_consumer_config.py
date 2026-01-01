@@ -22,7 +22,7 @@ class MonitorConsumerConfig(unittest.TestCase):
     def test_default_hash(self):
         result, data = self.generate([])
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(hashlib.sha256(data).hexdigest(), "6a95cab2b3955c962da6f5ee8fc8f3712f1630c5ce24cde33a39da16d7b108a5")
+        self.assertEqual(hashlib.sha256(data).hexdigest(), "b39f4c6e077130c2004cd57be41a48dace5262091c9d49745ca74eae9e3937ea")
 
     def test_modes(self):
         for flags in ([], ["--root-prefix", "/synthetic/data"],

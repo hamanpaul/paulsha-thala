@@ -2826,7 +2826,7 @@ gate job（`LaunchKind::Gate`）：不呼叫任何 harness、沒有 model 產出
 
 ### 7.6 failure taxonomy 分類（L966–984）
 - adapter `collect()` 依 `harness/<name>.json` 的 `markers`（stderr 子字串或結構化錯誤碼 → `FailureMarker`）抽標記；`classify_failure` 純函式決定 `FailureClass`；`FailureClass::recovery()` 沿 M1（m1 §13.4、wp6-dev-01：ExecutorConfig → Blocked）。
-- 對照表為資料：初版只放 §19A L2441–2451 的已知樣態（Codex sandbox panic → SandboxDenied；reset 時間藏在文字 → RateLimited＋解析 retry_after，解析失敗則 None；config 損壞後 400 → ConfigInvalid；agy 403 → AuthRequired；timeout 由 Core 時鐘判定），其餘待 owner 補（Q-22）。無標記且 exit≠0 → Unknown（Semantic，不改派；fail-closed）。5h 耗盡 → `FiveHourExhausted` 標記 → `ModelUnavailable`（taxonomy 無 5h 類，不新增；Q-28）＋Quota `five_hour_exhausted=true`。
+- 對照表為資料：初版只放 §19A L2441–2451 的已知樣態（Codex sandbox panic → SandboxDenied；reset 時間藏在文字 → RateLimited＋解析 retry_after，解析失敗則 None；config 損壞後 400 → ConfigInvalid；agy 403 → AuthRequired；timeout 由 Core 時鐘判定），其餘待 owner 補（Q-22）。無標記且 exit≠0 → Unknown（Semantic，不改派；fail-closed）。5h 耗盡 → `FiveHourExhausted` 標記 → `ModelUnavailable`（taxonomy 無 5h 類，不新增；Q-28）＋Quota `five_hour_exhausted=true`。 agy 的 403 不再對應 AuthRequired，現行規則見 `docs/agy-quota-markers.md`。
 
 | fixture | 輸入 | 期望 recovery | 反例 | 平台 |
 |---|---|---|---|---|

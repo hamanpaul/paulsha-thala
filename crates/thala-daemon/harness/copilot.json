@@ -8,8 +8,8 @@
   "markers": [
     ["429", "rate_limited"],
     ["rate limit", "rate_limited"],
-    ["disabled by the owner", "auth_required"],
-    ["blocked: non-interactive", "auth_required"],
+    ["disabled by the owner", "config_invalid"],
+    ["blocked: non-interactive", "config_invalid"],
     ["not authenticated", "auth_required"]
   ],
   "models": ["mai-code-1.1-flash", "mai-code-2"],

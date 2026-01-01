@@ -15,3 +15,7 @@ agy stderr（含 `AGY_ERROR`）及狀態為 `ERROR` 的 stream-json result 的 `
 - [x] 根據合成的 stderr 與 stream-json fixture 驗證分類及復原，涵蓋同時命中與單獨限流。
 - [x] 補上 agy markers 與錯誤欄位擷取。
 - [x] 為每條 machine gate 驗收新增持久的自動化測試：fixture 測試涵蓋額度用盡改派及短期限流等待；既有 gate 腳本持續執行自動化檢查。
+
+## 403 與登入失敗
+
+403 也可能代表權限、帳單或帳號狀態問題，不能證明憑證失效，因此不再判為登入失敗。沒有其他 marker 的非零結束分類為 Unknown；明確的 authentication required 訊息仍判為登入失敗。

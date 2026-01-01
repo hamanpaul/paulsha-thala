@@ -17,6 +17,7 @@ pub(crate) struct IntakeArgs {
 #[derive(Debug, clap::Subcommand)]
 enum IntakeCommand {
     Open,
+    Close,
 }
 
 /// Open intake by closing the durable `IntakeClosed` gate.
@@ -26,6 +27,29 @@ pub(crate) fn run(
     _environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
     match args.command {
+        IntakeCommand::Close => {
+            let range = crate::cli::current_schema_range();
+            let connection = thala_store::connection::open_checked(
+                Path::new(&config.paths.state_db),
+                &range,
+                true,
+            )
+            .map_err(|_| CliError::Store)?;
+            thala_store::write::set_dispatch_gate_checked(
+                &connection,
+                DispatchGateReason::IntakeClosed,
+                "operator",
+                "operator closed intake",
+                true,
+            )
+            .map_err(|error| match error {
+                thala_store::connection::StoreError::ReleaseSwitchInProgress => {
+                    CliError::Rejected("維護中")
+                }
+                _ => CliError::Store,
+            })?;
+            Ok("intake 已關閉".to_owned())
+        }
         IntakeCommand::Open => {
             let range = crate::cli::current_schema_range();
             let connection = thala_store::connection::open_checked(
@@ -129,5 +153,85 @@ mod tests {
             .query_row("SELECT count(*) FROM dispatch_gates", [], |row| row.get(0))
             .expect("count gates");
         assert_eq!(gate_count, 1, "intake open must not close any gate");
+    }
+    #[test]
+    fn close_is_idempotent_and_rejected_during_release_switch() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.sqlite");
+        let connection = thala_store::connection::open_path(&database).unwrap();
+        let config = test_config(directory.path(), &database);
+        let args = IntakeArgs {
+            command: IntakeCommand::Close,
+        };
+        run(&args, &config, &BTreeMap::new()).unwrap();
+        let before: (String, String, i64) = connection
+            .query_row(
+                "SELECT origin, detail, opened_seq FROM dispatch_gates WHERE closed_seq IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        run(&args, &config, &BTreeMap::new()).unwrap();
+        let after: (String, String, i64) = connection
+            .query_row(
+                "SELECT origin, detail, opened_seq FROM dispatch_gates WHERE closed_seq IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(before, after);
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            DispatchGateReason::ReleaseSwitch,
+            "test",
+            "switch",
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            run(&args, &config, &BTreeMap::new()),
+            Err(CliError::Rejected("維護中"))
+        ));
+    }
+
+    #[test]
+    fn close_rejects_new_claim_submission() {
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::ids::BudgetId;
+        use thala_domain::projection::SubmitRecord;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let db = thala_store::connection::open_path(&path).unwrap();
+        run(
+            &IntakeArgs {
+                command: IntakeCommand::Close,
+            },
+            &test_config(dir.path(), &path),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let facts = ClaimFactsBuilder::development_m3().build();
+        let record = SubmitRecord {
+            claim: facts.claim.id.clone(),
+            issue: None,
+            repo: facts.claim.repo.to_string(),
+            target_branch: facts.claim.target_branch.to_string(),
+            spec: facts.spec.clone(),
+            authorization: facts.authorization.clone(),
+            budget: Budget::new(
+                BudgetId::from("submit-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(20),
+            )
+            .unwrap(),
+            workflow: facts.workflow.kind,
+        };
+        assert!(matches!(
+            thala_store::write::submit_claim(&db, &record, &facts.workflow),
+            Err(thala_store::connection::StoreError::IntakeClosed)
+        ));
     }
 }

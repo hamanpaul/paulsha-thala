@@ -29,6 +29,8 @@ enum AdminCommand {
     },
     /// 列舉 claims 的 id 與 closure（null、done、reject、other）。
     Claims,
+    /// 唯讀退役盤點。
+    RetireInventory,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -87,6 +89,7 @@ pub(crate) fn run(
         }
         AdminCommand::InitLayout { repair } => init_layout(config, *repair),
         AdminCommand::Claims => claims(config),
+        AdminCommand::RetireInventory => super::retire_inventory::run(config),
     }
 }
 

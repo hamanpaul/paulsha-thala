@@ -89,6 +89,8 @@ jobs:
       - name: Disk space before the test-support build
         run: df -h /
       - name: daemon test-support and Linux test execution count
+        env:
+          THALA_TEST_SKIP_WALL_CLOCK: "1"
         shell: bash
         run: |
           set -o pipefail

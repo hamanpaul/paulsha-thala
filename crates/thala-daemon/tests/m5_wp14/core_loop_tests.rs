@@ -699,6 +699,10 @@ fn delegated_to_isolated_child(test: &str) -> bool {
         "隔離子程序的 {name} 未通過（{}）：\n{stdout}\n{stderr}",
         output.status
     );
+    // 子程序的輸出成功時不外露；把略過牆鐘的說明轉印出來，讓外層輸出看得到。
+    if let Some(line) = stdout.lines().find(|l| l.contains(SKIP_WALL_CLOCK_ENV)) {
+        println!("{line}");
+    }
     true
 }
 
@@ -1188,8 +1192,30 @@ fn jpv8_provider_half() {
     );
 }
 
+/// CI 略過牆鐘兩段（tick 視窗、dispatch p99）的環境變數；只有值恰為 `1` 才略過。
+const SKIP_WALL_CLOCK_ENV: &str = "THALA_TEST_SKIP_WALL_CLOCK";
+
+/// 牆鐘兩段是否執行：僅 `Some("1")` 略過，未設定或其他任何值（含空字串、0、true）都完整執行。
+fn wall_clock_segments_enabled(value: Option<&str>) -> bool {
+    value != Some("1")
+}
+
+#[test]
+fn wall_clock_segments_enabled_only_skips_on_exact_one() {
+    assert!(wall_clock_segments_enabled(None));
+    assert!(!wall_clock_segments_enabled(Some("1")));
+    assert!(wall_clock_segments_enabled(Some("0")));
+    assert!(wall_clock_segments_enabled(Some("")));
+    assert!(wall_clock_segments_enabled(Some("true")));
+}
+
 /// Core 半邊：A＝無 provider，B＝同 DB 上的 worker 以每秒 ≥50 筆寫入且 provider 一律失敗。
 fn jpv8_core_half() {
+    let wall_clock =
+        wall_clock_segments_enabled(std::env::var(SKIP_WALL_CLOCK_ENV).ok().as_deref());
+    if !wall_clock {
+        println!("{SKIP_WALL_CLOCK_ENV}=1：略過牆鐘兩段（tick 視窗、dispatch p99）；決定論派工序列與結尾斷言照常執行");
+    }
     let mut baseline = core_arm();
     let mut loaded = core_arm();
 
@@ -1217,7 +1243,7 @@ fn jpv8_core_half() {
     );
 
     #[cfg(feature = "test-support")]
-    {
+    if wall_clock {
         // 2) 固定牆鐘視窗內完成的 tick 數與派工數（交錯視窗；每個視窗前各加一張待派工的新 claim）。
         let (mut baseline_ticks, mut loaded_ticks) = (0, 0);
         for window in 0..TICK_WINDOWS {

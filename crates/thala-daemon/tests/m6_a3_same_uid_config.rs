@@ -246,3 +246,44 @@ fn docker_ack_rejects_non_same_uid_and_container_defaults_are_unchanged() {
     assert_eq!(config["egress_sampling"], true);
     assert_ne!(config["docker_api_reachable_ack"], true);
 }
+
+#[test]
+fn same_uid_toolchain_uses_program_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("config.json");
+    let prefix = "/synthetic-program";
+    for same_uid in [true, false] {
+        let mut args = vec!["--program-prefix", prefix];
+        if same_uid {
+            args.extend([
+                "--same-uid-root",
+                "/synthetic-data",
+                "--same-uid-run",
+                "/synthetic-run",
+            ]);
+        }
+        assert!(run(&output, &args).status.success());
+        let config = thala_daemon::config::load_config(&output).unwrap();
+        let tools = &config.toolchain_executables;
+        assert_eq!(tools.len(), if same_uid { 10 } else { 5 });
+        let names: &[&str] = if same_uid {
+            &[
+                "cargo",
+                "rustc",
+                "cargo-clippy",
+                "cargo-fmt",
+                "clippy-driver",
+                "rustdoc",
+                "rustfmt",
+            ]
+        } else {
+            &["cargo", "rustc"]
+        };
+        for name in names {
+            assert_eq!(tools[*name], format!("{prefix}/rust/cargo/bin/{name}"));
+        }
+        assert_eq!(tools["node"], format!("{prefix}/node/bin/node"));
+        assert_eq!(tools["git"], "/usr/bin/git");
+        assert_eq!(tools["python3"], "/usr/bin/python3");
+    }
+}

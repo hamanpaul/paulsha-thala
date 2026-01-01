@@ -5,6 +5,7 @@
 # KillMode 清理整個 cgroup；Restart 與 RestartSec 處理異常；TimeoutStopSec
 # 留給 init 的 daemon 停止期限。Q13（owner 2026-12-16）規定記憶體
 # 36G、不額外使用 swap、工作數 4096；Q31 規定 NoNewPrivileges。
+# UMask 與容器相同，避免繼承 user manager 的預設值。
 # 輸出交給 journal，停用速率限制避免遺失診斷；default.target 配合 linger。
 # gb10 禁止非特權 user namespace，故不可使用 ProtectSystem、ProtectHome、
 # PrivateTmp、PrivateDevices、PrivateMounts、TemporaryFileSystem、ReadOnlyPaths、
@@ -108,6 +109,7 @@ MemoryMax={args.memory_max}
 MemorySwapMax=0
 TasksMax={args.tasks_max}
 NoNewPrivileges=yes
+UMask=0022
 StandardOutput=journal
 StandardError=journal
 LogRateLimitIntervalSec=0

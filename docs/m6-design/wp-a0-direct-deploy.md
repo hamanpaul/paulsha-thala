@@ -24,7 +24,7 @@ instance 預設 `default`，主控可調。
 | R 暫存 | `/run/user/<uid>/thala-<instance>`，user unit 的 `RuntimeDirectory`，tmpfs、0700。 |
 | installer state | `~/.local/state/thala-installer/<instance>/`，保存交接 journal 與 kernel lock；位置固定，在刪除清單與正式 DB 之外。 |
 
-產生器使用 `--same-uid-root S --same-uid-run R --managed-release --program-prefix P/current`；gate 逾時 7200、`judgment_providers` 為空。關閉 `egress_sampling` 與 ack 旗標屬 sameuidgen 卡。
+產生器使用 `--same-uid-root S --same-uid-run R --managed-release --program-prefix P/current`；gate 逾時 7200、`judgment_providers` 為空。關閉 `egress_sampling` 與 ack 旗標屬 sameuidgen 卡。工具清單另含 `cargo-fmt`、`cargo-clippy`、`rustdoc`、`rustfmt`、`clippy-driver`，供 gate、doc test 與 job 直接執行。
 
 ### 0.4 user unit
 
@@ -34,7 +34,7 @@ unit 路徑為 `~/.config/systemd/user/thala-<instance>.service`。
 |---|---|
 | 啟動 | `ExecStart=P/current/bin/tini -s -- P/current/thala/bin/thala-init`；Environment 含 `THALA_CONFIG=C/daemon.json`、`THALA_RUN_DIR=%t/thala-<instance>`、`THALA_DAEMON_BIN=P/current/thala/bin/thala-daemon`、`PATH`、`LANG`；thala-init 已支援兩個 THALA 執行路徑變數。 |
 | 暫存與監管 | `RuntimeDirectory=thala-<instance>`、`RuntimeDirectoryMode=0700`、`RuntimeDirectoryPreserve=no`；`KillMode=control-group`、`Restart=on-failure`、`TimeoutStopSec` 大於 thala-init 的 daemon 停止上限 50 秒。 |
-| 上限與權限 | `MemoryMax=36G`、`MemorySwapMax=0`、`TasksMax=4096`、`NoNewPrivileges=yes`。 |
+| 上限與權限 | `MemoryMax=36G`、`MemorySwapMax=0`、`TasksMax=4096`、`NoNewPrivileges=yes`。另設 `UMask=0022`。 |
 | 日誌 | `StandardOutput=journal`、`StandardError=journal`、`LogRateLimitIntervalSec=0`、`LogRateLimitBurst=0`；user unit 是否生效須實測。外層輸出進 user journal，以 `journalctl --user -u thala-<instance>` 讀取；不建需 root 的 journald namespace，user unit 也不支援 `LogNamespace`。容器 50 MiB×5 對照不適用。 |
 | 啟用 | `WantedBy=default.target`。 |
 | 禁用選項 | 不使用 `ProtectSystem`、`PrivateTmp`、`TemporaryFileSystem`、`LogNamespace` 或非 root 無意義的 `CapabilityBoundingSet`。 |

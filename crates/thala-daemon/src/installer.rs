@@ -216,6 +216,10 @@ mod host_cortex_tests;
 #[path = "installer/host_resume_tests.rs"]
 mod host_resume_tests;
 
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/cortex_rehearsal_tests.rs"]
+mod cortex_rehearsal_tests;
+
 #[cfg(all(
     unix,
     not(any(feature = "test-support", feature = "replacement-install"))

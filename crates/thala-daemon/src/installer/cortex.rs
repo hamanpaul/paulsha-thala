@@ -9,9 +9,16 @@ use super::cortex_disable_exec::{
     execute_disable, restore, verify_disabled, DisableJournalPort, HostOpsPort,
 };
 use super::cortex_git::GitRecord;
-use super::cortex_inventory::InventoryDocumentRecord;
+use super::cortex_git_exec::{execute_git, verify_git_absent, GitPort};
+use super::cortex_inventory::{EntryKind, InventoryDocumentRecord};
+use super::cortex_removal::RemovalIdentityRecord;
+use super::cortex_removal_exec::{
+    execute_inventory, validate_disabled_paths, verify_absent_items, RemovalJournalPort,
+    TrackedFilesPort,
+};
 use super::cortex_writers::{
-    detect_process_writers, detect_systemd_writers, CortexAuthorityRef, WriterProbePort,
+    detect_process_writers, detect_systemd_writers, scan_legacy_roots, CortexAuthorityRef,
+    WriterProbePort,
 };
 use super::{InstallerError, LegacyAdapterPort};
 use thala_domain::replacement_fence::LegacyScanRecord;
@@ -24,6 +31,7 @@ pub struct CortexAdapterConfigRecord {
     pub authority_roots: Vec<CortexAuthorityRef>,
     pub absent_roots: Vec<PathBuf>,
     pub inventory: InventoryDocumentRecord,
+    pub identities: HashMap<String, RemovalIdentityRecord>,
     pub git: GitRecord,
     pub restart_period_secs: u64,
 }
@@ -53,15 +61,24 @@ impl CortexAdapterConfigRecord {
 
 /// 停用作業的可替換介面；還原後重新停用須由呼叫端建立新 journal 範圍。
 #[allow(dead_code)] // D1-6 接線前僅供測試建構。
-pub(crate) struct CortexLegacy<H, W, J> {
+pub(crate) struct CortexLegacy<H, W, J, G, T, R> {
     pub config: CortexAdapterConfigRecord,
     pub host: RefCell<H>,
     pub writer: W,
     pub journal: RefCell<J>,
+    pub git: G,
+    pub tracked: T,
+    pub removal_journal: RefCell<R>,
 }
 
-impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPort
-    for CortexLegacy<H, W, J>
+impl<
+        H: HostOpsPort,
+        W: WriterProbePort,
+        J: DisableJournalPort,
+        G: GitPort,
+        T: TrackedFilesPort,
+        R: RemovalJournalPort,
+    > LegacyAdapterPort for CortexLegacy<H, W, J, G, T, R>
 {
     fn disable_entrypoints(&self) -> Result<(), InstallerError> {
         execute_disable(
@@ -121,7 +138,23 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
         }
     }
     fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError> {
-        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+        for (path, absent) in
+            self.config
+                .absent_roots
+                .iter()
+                .zip(super::cortex_removal_exec::verify_absent_items(
+                    &self.config.absent_roots,
+                ))
+        {
+            if !absent.map_err(InstallerError::Adapter)? {
+                return Err(InstallerError::Adapter(format!(
+                    "預期不存在的根已出現: {}",
+                    path.display()
+                )));
+            }
+        }
+        scan_legacy_roots(&self.writer, &self.config.authority_roots)
+            .map_err(|e| InstallerError::Adapter(format!("{e:?}")))
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
         let mut host = self.host.borrow_mut();
@@ -172,10 +205,143 @@ impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPor
         Ok(result)
     }
     fn remove_all(&self) -> Result<(), InstallerError> {
-        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+        if self
+            .writers_can_restart()?
+            .iter()
+            .any(|(_, active)| *active)
+            || !self.shutdown_acknowledged(30)?
+        {
+            return Err(InstallerError::Adapter("writer 尚未停用".into()));
+        }
+        let inventory = super::cortex_inventory::build_executable(&self.config.inventory)
+            .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+        let mut clones = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for item in inventory.entries {
+            let entry = item.entry();
+            if let Some(id) = &entry.git_item {
+                let path = entry
+                    .path
+                    .strip_prefix("~/")
+                    .map_or_else(|| PathBuf::from(&entry.path), |p| self.config.home.join(p));
+                let matches = match entry.kind {
+                    EntryKind::Directory => {
+                        clones.insert(id.clone())
+                            && self
+                                .config
+                                .git
+                                .clones
+                                .iter()
+                                .any(|c| c.id == *id && std::path::Path::new(&c.path) == path)
+                    }
+                    EntryKind::GitRef => self
+                        .config
+                        .git
+                        .refs
+                        .iter()
+                        .any(|r| r.id == *id && r.ref_name == entry.path),
+                    EntryKind::Worktree => self
+                        .config
+                        .git
+                        .worktrees
+                        .iter()
+                        .any(|w| w.id == *id && std::path::Path::new(&w.path) == path),
+                    _ => false,
+                };
+                if !matches {
+                    return Err(InstallerError::Adapter("Git 清冊不一致".into()));
+                }
+            } else {
+                entries.push(item);
+            }
+        }
+        if clones.len() != self.config.git.clones.len() {
+            return Err(InstallerError::Adapter("Git clone 清冊不一致".into()));
+        }
+        let disabled: Vec<_> = self
+            .config
+            .disable_inventory
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                DisableEntryKind::ProgramCopy { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let home = self
+            .config
+            .home
+            .to_str()
+            .ok_or_else(|| InstallerError::Adapter("HOME 不是 UTF-8".into()))?;
+        validate_disabled_paths(&entries, home, &disabled).map_err(InstallerError::Adapter)?;
+        let steps = super::cortex_removal::plan_removal(&entries, home, &disabled)
+            .map_err(InstallerError::Adapter)?;
+        if steps
+            .iter()
+            .any(|s| !self.config.identities.contains_key(&s.id))
+        {
+            return Err(InstallerError::Adapter("缺少預期身分".into()));
+        }
+        let mut journal = self.removal_journal.borrow_mut();
+        execute_git(
+            &self.git,
+            &self.config.git,
+            &self.config.inventory.protected_paths,
+            &mut *journal,
+        )
+        .map_err(InstallerError::Adapter)?;
+        execute_inventory(
+            &entries,
+            &disabled,
+            &self.config.identities,
+            &mut *journal,
+            &self.tracked,
+            true,
+            home,
+        )
+        .map_err(InstallerError::Adapter)
     }
     fn verify_absent(&self) -> Result<bool, InstallerError> {
-        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+        let inventory = super::cortex_inventory::build_executable(&self.config.inventory)
+            .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+        for item in &inventory.entries {
+            let entry = item.entry();
+            if matches!(entry.kind, EntryKind::GitRef)
+                && !entry.git_item.as_ref().is_some_and(|id| {
+                    self.config
+                        .git
+                        .refs
+                        .iter()
+                        .any(|r| r.id == *id && r.ref_name == entry.path)
+                })
+            {
+                return Err(InstallerError::Adapter("Git 清冊不一致".into()));
+            }
+        }
+        let paths: Vec<_> = inventory
+            .entries
+            .iter()
+            .filter(|item| !matches!(item.entry().kind, EntryKind::GitRef))
+            .map(|item| {
+                let path = &item.entry().path;
+                path.strip_prefix("~/")
+                    .map_or_else(|| PathBuf::from(path), |p| self.config.home.join(p))
+            })
+            .collect();
+        let git = verify_git_absent(&self.git, &self.config.git);
+        let mut absent = true;
+        for result in verify_absent_items(&paths)
+            .into_iter()
+            .chain(git.refs)
+            .chain(git.worktrees)
+            .chain(git.clones)
+        {
+            absent &= result.map_err(InstallerError::Adapter)?;
+        }
+        for (_, can_restart) in self.writers_can_restart()? {
+            absent &= !can_restart;
+        }
+        Ok(absent)
     }
     fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
         restore(

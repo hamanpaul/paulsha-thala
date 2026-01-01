@@ -187,3 +187,95 @@ fn reset_boundary_and_zero_are_distinct_from_unknown() {
         .unwrap();
     assert_eq!(view.weekly_remaining_pct, Some(0));
 }
+
+#[test]
+fn agy_source_is_derived_from_observation_times() {
+    use thala_domain::resource::{
+        merge_free_quota_windows, merge_quota_windows, QuotaSourceKind, QuotaWindowKind,
+        QuotaWindowRecord,
+    };
+    let record = |window, used, source, observed| QuotaWindowRecord {
+        window,
+        used_pct: Some(used),
+        resets_at_unix: Some(200_000),
+        source,
+        observed_unix: observed,
+    };
+    let free = |observed| {
+        [
+            record(
+                QuotaWindowKind::Weekly,
+                10,
+                QuotaSourceKind::FreeCommand,
+                observed,
+            ),
+            record(
+                QuotaWindowKind::FiveHour,
+                0,
+                QuotaSourceKind::FreeCommand,
+                observed,
+            ),
+        ]
+    };
+    let source_of = |row: &thala_domain::resource::SubscriptionAvailability, now| {
+        subscription_quota_views(std::slice::from_ref(row), now)
+            .into_iter()
+            .find(|v| v.agent_model.is_some())
+            .unwrap()
+            .source
+    };
+    let base = availability("agy", "gemini-4-neon-high");
+
+    // 免費查詢為 FreeCommand，過期後仍是。
+    let queried = merge_free_quota_windows(&base, &free(1000), 1000, 21_600);
+    assert_eq!(
+        source_of(&queried, 1000),
+        Some(QuotaSourceKind::FreeCommand)
+    );
+    assert_eq!(
+        source_of(&queried, 900_000),
+        Some(QuotaSourceKind::FreeCommand)
+    );
+
+    // 只有 job 寫過週視窗。
+    let job_week = |observed| {
+        record(
+            QuotaWindowKind::Weekly,
+            100,
+            QuotaSourceKind::RealJobEvent,
+            observed,
+        )
+    };
+    let only_job = merge_quota_windows(&base, &[job_week(1000)], 1000, 21_600);
+    assert_eq!(
+        source_of(&only_job, 1000),
+        Some(QuotaSourceKind::RealJobEvent)
+    );
+
+    // 免費查詢之後 job 回報週用盡。
+    let after = merge_quota_windows(&queried, &[job_week(2000)], 2000, 21_600);
+    assert_eq!(source_of(&after, 2000), Some(QuotaSourceKind::RealJobEvent));
+    // 較舊的免費觀測不改變它。
+    let older = merge_free_quota_windows(&after, &free(1500), 2100, 21_600);
+    assert_eq!(source_of(&older, 2100), Some(QuotaSourceKind::RealJobEvent));
+    // 較新的免費觀測變回 FreeCommand。
+    let newer = merge_free_quota_windows(&after, &free(3000), 3000, 21_600);
+    assert_eq!(source_of(&newer, 3000), Some(QuotaSourceKind::FreeCommand));
+
+    // 免費查詢之後 job 回報 5 小時用盡：分不出來。
+    let five = record(
+        QuotaWindowKind::FiveHour,
+        100,
+        QuotaSourceKind::RealJobEvent,
+        2000,
+    );
+    let five_exhausted = merge_quota_windows(&queried, &[five], 2000, 21_600);
+    assert_eq!(source_of(&five_exhausted, 2000), None);
+
+    // 其他 harness 不變。
+    let claude = merge_free_quota_windows(&availability("claude", "a"), &free(1000), 1000, 21_600);
+    assert_eq!(
+        source_of(&claude, 1000),
+        Some(QuotaSourceKind::RealJobEvent)
+    );
+}

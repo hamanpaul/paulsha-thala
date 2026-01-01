@@ -182,3 +182,46 @@ fn free_quota_agy_failures_are_unknown_and_queried_once() {
         }
     }
 }
+
+#[test]
+fn free_quota_agy_query_passes_the_shipped_wrapper() {
+    let _lock = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let mut s = scenario(true, true, USAGE, 0, false);
+    let root = s.runtime.root.path().to_path_buf();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::rename(root.join("agy-fake"), bin.join("agy-real")).unwrap();
+    fs::write(
+        bin.join("agy"),
+        include_str!("../../../docker/harness/agy-wrapper.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("agy"), fs::Permissions::from_mode(0o755)).unwrap();
+    s.runtime.harness_executables.insert(
+        HarnessKind::Agy,
+        bin.join("agy").to_string_lossy().into_owned(),
+    );
+    let record = run(&s, "first");
+    assert_eq!(calls(&s), ["--version", "-p /usage --output-format json"]);
+    assert!(record.quota_readable);
+    let groups = thala_daemon::discovery::free_quota_windows(&record);
+    assert_eq!(groups[0].0, s.table.models);
+    let bad: [&[&str]; 5] = [
+        &["-p", "/usage"],
+        &["-p", "/model", "--output-format", "json"],
+        &["-p", "/usage", "--output-format", "stream-json"],
+        &["--output-format", "json", "-p", "/usage"],
+        &["-p", "/usage", "--output-format", "json", "extra"],
+    ];
+    for args in bad {
+        let status = std::process::Command::new(bin.join("agy"))
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(78), "{args:?}");
+        assert_eq!(calls(&s).len(), 2, "{args:?}");
+    }
+}

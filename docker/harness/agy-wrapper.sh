@@ -9,6 +9,10 @@ agy_bin="$bin_dir/agy-real"
 if [ "$#" -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "models" ]; }; then
   exec "$agy_bin" "$@"
 fi
+# 免費用量查詢（agents/agy.rs 的 AGY_USAGE_ARGV），沒有提示內容，直接轉交。
+if [ "$#" -eq 4 ] && [ "$1" = "-p" ] && [ "$2" = "/usage" ] && [ "$3" = "--output-format" ] && [ "$4" = "json" ]; then
+  exec "$agy_bin" "$@"
+fi
 if ! prompt="$(cat && printf '.')"; then
   printf '%s\n' 'agy wrapper: cannot read prompt' >&2
   exit 78

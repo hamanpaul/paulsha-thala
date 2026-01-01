@@ -1,0 +1,191 @@
+//! Cortex 交接設定與停用介面。
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use super::cortex_disable::{DisableEntryKind, DisableInventoryRecord};
+use super::cortex_disable_exec::{
+    execute_disable, restore, verify_disabled, DisableJournalPort, HostOpsPort,
+};
+use super::cortex_git::GitRecord;
+use super::cortex_inventory::InventoryDocumentRecord;
+use super::cortex_writers::{
+    detect_process_writers, detect_systemd_writers, CortexAuthorityRef, WriterProbePort,
+};
+use super::{InstallerError, LegacyAdapterPort};
+use thala_domain::replacement_fence::LegacyScanRecord;
+
+/// 交接時凍結的清冊與探測設定。
+pub struct CortexAdapterConfigRecord {
+    pub home: PathBuf,
+    pub disable_inventory: DisableInventoryRecord,
+    pub probes: HashMap<String, (String, String)>,
+    pub authority_roots: Vec<CortexAuthorityRef>,
+    pub absent_roots: Vec<PathBuf>,
+    pub inventory: InventoryDocumentRecord,
+    pub git: GitRecord,
+    pub restart_period_secs: u64,
+}
+
+impl CortexAdapterConfigRecord {
+    /// gb10 兩個 venv 的副本匯入探測，清冊須先列套件目錄再列 console。
+    pub fn gb10_probes() -> HashMap<String, (String, String)> {
+        let mut probes = HashMap::new();
+        for root in [
+            "~/projects/paulshaclaw/.venv",
+            "~/.local/share/pipx/venvs/paulsha-cortex",
+        ] {
+            let python = format!("{root}/bin/python");
+            for (suffix, module) in [
+                (
+                    "lib/python3.12/site-packages/paulsha_cortex",
+                    "paulsha_cortex.control.client",
+                ),
+                ("bin/cortex", "paulsha_cortex.cli"),
+            ] {
+                probes.insert(format!("{root}/{suffix}"), (python.clone(), module.into()));
+            }
+        }
+        probes
+    }
+}
+
+/// 停用作業的可替換介面；還原後重新停用須由呼叫端建立新 journal 範圍。
+#[allow(dead_code)] // D1-6 接線前僅供測試建構。
+pub(crate) struct CortexLegacy<H, W, J> {
+    pub config: CortexAdapterConfigRecord,
+    pub host: RefCell<H>,
+    pub writer: W,
+    pub journal: RefCell<J>,
+}
+
+impl<H: HostOpsPort, W: WriterProbePort, J: DisableJournalPort> LegacyAdapterPort
+    for CortexLegacy<H, W, J>
+{
+    fn disable_entrypoints(&self) -> Result<(), InstallerError> {
+        execute_disable(
+            &self.config.disable_inventory,
+            &mut *self.host.borrow_mut(),
+            &mut *self.journal.borrow_mut(),
+            &self.config.probes,
+        )
+        .map_err(InstallerError::Adapter)
+    }
+    fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError> {
+        let evaluation = verify_disabled(
+            &self.config.disable_inventory,
+            &mut *self.host.borrow_mut(),
+            &self.config.probes,
+        )
+        .map_err(InstallerError::Adapter)?;
+        if !evaluation.blockers.is_empty() || !evaluation.stop_processes.is_empty() {
+            return Err(InstallerError::Adapter("停用仍有阻礙或程序".into()));
+        }
+        Ok(evaluation.entries)
+    }
+    fn stop_and_disable(&self) -> Result<(), InstallerError> {
+        self.disable_entrypoints()?;
+        if self.probe_surfaces()?.iter().any(|(_, disabled)| !disabled) {
+            return Err(InstallerError::Adapter("入口尚未停用".into()));
+        }
+        Ok(())
+    }
+    fn shutdown_acknowledged(&self, timeout_secs: u64) -> Result<bool, InstallerError> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(timeout_secs))
+            .ok_or_else(|| InstallerError::Adapter("期限溢位".into()))?;
+        loop {
+            // 同步探測若本身卡住，無法在此強制中斷。
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let processes = detect_process_writers(&self.writer)
+                .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let units = detect_systemd_writers(&self.writer)
+                .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            if processes.is_empty() && units.is_empty() {
+                return Ok(true);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+    fn authority_scan(&self) -> Result<LegacyScanRecord, InstallerError> {
+        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+    }
+    fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
+        let mut host = self.host.borrow_mut();
+        let mut result = Vec::new();
+        for entry in &self.config.disable_inventory.entries {
+            let value = match &entry.kind {
+                DisableEntryKind::UserTimer { unit, wants, .. } => {
+                    let f = host
+                        .unit(unit, Some(wants))
+                        .map_err(InstallerError::Adapter)?
+                        .facts;
+                    let wants_exists = f
+                        .wants_exists
+                        .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?;
+                    f.unit_file_state != "disabled" || wants_exists || f.active_state != "inactive"
+                }
+                DisableEntryKind::UserService { unit, wants } => {
+                    let f = host
+                        .unit(unit, wants.as_deref())
+                        .map_err(InstallerError::Adapter)?
+                        .facts;
+                    let wants_exists = if wants.is_some() {
+                        f.wants_exists
+                            .ok_or_else(|| InstallerError::Adapter("缺少 wants 狀態".into()))?
+                    } else {
+                        false
+                    };
+                    f.unit_file_state != "disabled" || wants_exists
+                }
+                DisableEntryKind::ProgramCopy { path, .. } => {
+                    host.copy(path).map_err(InstallerError::Adapter)?.mode & 0o7777 != 0
+                }
+            };
+            result.push((entry.id.clone(), value));
+        }
+        for process in host.processes().map_err(InstallerError::Adapter)? {
+            let old = process.started_unix < self.config.disable_inventory.migrated_since_unix
+                && self
+                    .config
+                    .disable_inventory
+                    .legacy_command_fragments
+                    .iter()
+                    .any(|fragment| process.command_line.contains(fragment));
+            if old || process.command_line.contains("paulsha_cortex") {
+                result.push((format!("pid:{}", process.pid), true));
+            }
+        }
+        Ok(result)
+    }
+    fn remove_all(&self) -> Result<(), InstallerError> {
+        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+    }
+    fn verify_absent(&self) -> Result<bool, InstallerError> {
+        Err(InstallerError::Adapter("由 d1adapter-c2 接線".into()))
+    }
+    fn reenable_entrypoints(&self) -> Result<(), InstallerError> {
+        restore(
+            &self.config.disable_inventory,
+            &mut *self.host.borrow_mut(),
+            &mut *self.journal.borrow_mut(),
+        )
+        .map_err(InstallerError::Adapter)
+    }
+    fn restart_period_secs(&self) -> u64 {
+        self.config.restart_period_secs
+    }
+}

@@ -345,6 +345,7 @@ mod runner {
         for path in [
             ".thala/gates/unit.json",
             ".thala/gates/integration.json",
+            ".thala/gates/integration-slow.json",
             ".thala/gates/hygiene.json",
             ".thala/gates/hygiene/run.py",
             ".thala/gates/hygiene/thala_hygiene.py",
@@ -355,7 +356,7 @@ mod runner {
         runtime
             .git_fixture(&["commit", "--quiet", "-m", "real gates"])
             .unwrap();
-        let expected = ["unit", "integration", "hygiene"].map(real_gate);
+        let expected = ["unit", "integration", "integration-slow", "hygiene"].map(real_gate);
 
         let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-p11").unwrap();
         core.wait_for_runtime_identity().unwrap();

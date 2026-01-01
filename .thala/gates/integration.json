@@ -1,7 +1,7 @@
 {
   "id": "integration",
-  "revision": 3,
-  "how_to_execute": "cargo test --workspace --locked --all-targets --no-fail-fast --features thala-daemon/test-support",
+  "revision": 4,
+  "how_to_execute": "cargo test --workspace --locked --all-targets --no-fail-fast --features thala-daemon/test-support -- --skip lifecycle::c8_d --skip lifecycle::image_ --skip lifecycle::migration_retain_ --skip lifecycle::s17c_ --skip c6_subset_github_403_backoff_monitor_responsive --skip x8_monitor_queries_never_call_forge --skip m5_r105_f6_daemon_tick_lock_contention_keeps_dispatch_open --skip m5_fault_gate_regressions_pass --skip m5_wp18_e2e_regressions_all_green",
   "required_environment": "runner=cargo-test",
   "evidence_surfaces": [
     "base",

@@ -250,7 +250,7 @@ mod tests {
         assert!(!database.exists());
         println!("SUCCESS_JSON={output}");
         let record: PostInstallFactsRecord = serde_json::from_str(&output).unwrap();
-        assert_eq!(record.integration_gate.revision, 3);
+        assert_eq!(record.integration_gate.revision, 4);
         assert_eq!(record.integration_gate.id, "integration");
         assert!(record.integration_gate.ship_required);
         assert_eq!(record.gate_timeout_secs, 123);
@@ -289,14 +289,14 @@ mod tests {
         assert!(format!("{missing:?}").contains("missing"));
         commit(
             root,
-            Some(&gate.replace("\"revision\": 3", "\"revision\": 4")),
+            Some(&gate.replace("\"revision\": 4", "\"revision\": 5")),
         );
         assert_eq!(
             serde_json::from_str::<PostInstallFactsRecord>(&run(&config, "fixture").unwrap())
                 .unwrap()
                 .integration_gate
                 .revision,
-            4
+            5
         );
         for bad in [
             None,

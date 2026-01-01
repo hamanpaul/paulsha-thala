@@ -42,6 +42,13 @@ fn derived_view(
         },
         closed: false,
         derived_unix,
+        repo: None,
+        workflow_identity: None,
+        workflow_kind: None,
+        target_branch: None,
+        issue: None,
+        parent: None,
+        root: None,
     }
 }
 

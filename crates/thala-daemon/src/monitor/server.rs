@@ -861,6 +861,13 @@ fn claim_status(
         fallback: None,
         cost: None,
         lane,
+        repo: view.repo,
+        workflow_identity: view.workflow_identity,
+        workflow_kind: view.workflow_kind,
+        target_branch: view.target_branch,
+        issue: view.issue,
+        parent: view.parent,
+        root: view.root,
     })
 }
 
@@ -1204,6 +1211,13 @@ mod tests {
             },
             closed: false,
             derived_unix: 1_800_000_000,
+            repo: None,
+            workflow_identity: None,
+            workflow_kind: None,
+            target_branch: None,
+            issue: None,
+            parent: None,
+            root: None,
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)

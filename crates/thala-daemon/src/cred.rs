@@ -25,6 +25,16 @@ pub fn sync_config(config: &crate::config::DaemonConfig) -> io::Result<()> {
     let source = Path::new(&config.paths.credential_source_dir);
     let cache = Path::new(&config.paths.credential_cache_dir);
     if config.seeds_builtin_release() {
+        #[cfg(unix)]
+        let is_root = crate::platform::unix::is_root();
+        #[cfg(not(unix))]
+        let is_root = false;
+        check_same_uid_credential_source(
+            config.deployment,
+            config.managed_release,
+            is_root,
+            source,
+        )?;
         return initial_sync(source, cache);
     }
     sync_generation(source, cache, |staging| {
@@ -48,6 +58,25 @@ pub fn sync_config(config: &crate::config::DaemonConfig) -> io::Result<()> {
         }
         Ok(())
     })
+}
+
+fn check_same_uid_credential_source(
+    deployment: crate::config::DeploymentKind,
+    managed: bool,
+    is_root: bool,
+    source: &Path,
+) -> io::Result<()> {
+    if deployment != crate::config::DeploymentKind::Local || !managed || is_root {
+        return Ok(());
+    }
+    match fs::symlink_metadata(source.join("jev")) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "判斷金鑰不得交給同 UID job；請自憑證來源移除 jev/ 後重啟",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// A poll that cannot even fingerprint its source must also revoke the published generation.
@@ -409,6 +438,121 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn same_uid_managed_rejects_jev_before_copy() {
+        use crate::config::DeploymentKind;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("jev")).unwrap();
+        fs::write(source.join("jev/key"), b"synthetic").unwrap();
+        let error =
+            super::check_same_uid_credential_source(DeploymentKind::Local, true, false, &source)
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("jev"));
+        assert!(error.to_string().contains("同 UID"));
+        for (deployment, managed, root) in [
+            (DeploymentKind::Container, true, false),
+            (DeploymentKind::Local, false, false),
+            (DeploymentKind::Local, true, true),
+        ] {
+            super::check_same_uid_credential_source(deployment, managed, root, &source).unwrap();
+        }
+        fs::remove_dir_all(source.join("jev")).unwrap();
+        super::check_same_uid_credential_source(DeploymentKind::Local, true, false, &source)
+            .unwrap();
+        fs::write(source.join("jev"), b"synthetic").unwrap();
+        assert_eq!(
+            super::check_same_uid_credential_source(DeploymentKind::Local, true, false, &source)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        fs::remove_file(source.join("jev")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(source.join("missing"), source.join("jev")).unwrap();
+            assert_eq!(
+                super::check_same_uid_credential_source(
+                    DeploymentKind::Local,
+                    true,
+                    false,
+                    &source
+                )
+                .unwrap_err()
+                .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_uid_sync_rejects_before_changing_cache() {
+        if crate::platform::unix::is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("source");
+        let cache = root.join("cache");
+        fs::create_dir_all(source.join("jev")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(source.join("jev/key"), b"synthetic").unwrap();
+        fs::write(source.join("other"), b"new").unwrap();
+        fs::write(cache.join("existing"), b"old").unwrap();
+        let mut paths = crate::config::runtime_paths_from(&source, root);
+        paths.credential_source_dir = source.to_string_lossy().into_owned();
+        paths.credential_cache_dir = cache.to_string_lossy().into_owned();
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": tables,
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        config.managed_release = true;
+        let error = super::sync_config(&config).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        assert!(!cache.join("other").exists());
+        assert!(!cache.join("jev").exists());
+        fs::remove_dir_all(source.join("jev")).unwrap();
+        fs::write(source.join("jev"), b"synthetic").unwrap();
+        assert_eq!(
+            super::sync_config(&config).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        fs::remove_file(source.join("jev")).unwrap();
+        std::os::unix::fs::symlink(source.join("absent"), source.join("jev")).unwrap();
+        assert_eq!(
+            super::sync_config(&config).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        fs::remove_file(source.join("jev")).unwrap();
+        super::sync_config(&config).unwrap();
+        assert_eq!(fs::read(cache.join("other")).unwrap(), b"new");
+        fs::create_dir(source.join("jev")).unwrap();
+        fs::write(source.join("jev/key"), b"synthetic").unwrap();
+        config.deployment = crate::config::DeploymentKind::Container;
+        super::sync_config(&config).unwrap();
+        assert!(cache.join("jev/key").is_file());
+        config.deployment = crate::config::DeploymentKind::Local;
+        config.managed_release = false;
+        super::sync_config(&config).unwrap();
+        assert!(!cache.join("jev").exists());
+    }
 
     #[test]
     fn launch_copy_waits_for_complete_generation() {

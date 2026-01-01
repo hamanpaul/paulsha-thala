@@ -125,7 +125,7 @@ pub fn verify_disabled(
     Ok(observe_disabled(inventory, host, probes)?.0)
 }
 
-fn observe_disabled(
+pub(in crate::installer) fn observe_disabled(
     inventory: &super::cortex_disable::DisableInventoryRecord,
     host: &mut impl HostOpsPort,
     probes: &HashMap<String, (String, String)>,
@@ -709,10 +709,12 @@ impl HostOpsPort for SystemHostOpsPort {
         let status = std::process::Command::new(self.expand(python))
             .args([
                 "-I",
+                "-B",
                 "-c",
                 "import importlib, sys; importlib.import_module(sys.argv[1])",
                 module,
             ])
+            .stdout(std::process::Stdio::null())
             .status()
             .map_err(|e| e.to_string())?;
         Ok(status.success())

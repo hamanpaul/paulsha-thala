@@ -31,7 +31,7 @@ mod installer {
     use fixture::*;
     use thala_daemon::installer::{
         cortex_disable, cortex_disable_exec, cortex_freeze, cortex_git, cortex_git_exec,
-        cortex_inventory, cortex_removal, cortex_removal_exec, cortex_writers,
+        cortex_inventory, cortex_rehearse, cortex_removal, cortex_removal_exec, cortex_writers,
     };
     #[path = "../src/installer/cortex.rs"]
     mod cortex;

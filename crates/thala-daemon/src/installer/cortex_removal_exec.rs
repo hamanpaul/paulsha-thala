@@ -203,6 +203,99 @@ pub fn execute_inventory(
     )
 }
 
+/// 將路徑事實轉換成正式移除所用的觀察。
+pub(in crate::installer) fn observe_removal(
+    step: &super::cortex_removal::RemovalStepRecord,
+    facts: Option<super::rooted::RootedEntryFacts>,
+    tracked: &dyn TrackedFilesPort,
+    home: &str,
+) -> Result<super::cortex_removal::RemovalObservationRecord, String> {
+    use super::cortex_inventory::{ContainerKind, EntryKind};
+    use super::cortex_removal::RemovalObservationRecord;
+    use super::rooted::RootedEntryKind;
+    use std::path::Path;
+    let mut observation = RemovalObservationRecord {
+        exists: facts.is_some(),
+        kind: None,
+        device: None,
+        inode: None,
+        nlink: None,
+        mode: None,
+        symlink_target: None,
+        children: None,
+        tracked_files: None,
+    };
+    if let Some(facts) = facts {
+        observation.kind = Some(match facts.kind {
+            RootedEntryKind::File => EntryKind::File,
+            RootedEntryKind::Directory
+                if step.entry.kind == EntryKind::EmptyDirectory
+                    && facts.children.as_ref().is_some_and(Vec::is_empty) =>
+            {
+                EntryKind::EmptyDirectory
+            }
+            RootedEntryKind::Directory => EntryKind::Directory,
+            RootedEntryKind::Symlink => EntryKind::Symlink,
+            RootedEntryKind::Socket => EntryKind::Socket,
+            RootedEntryKind::Other => return Err("不支援的種類".into()),
+        });
+        observation.device = Some(facts.device);
+        observation.inode = Some(facts.inode);
+        observation.nlink = Some(facts.nlink);
+        observation.mode = Some(facts.mode);
+        observation.symlink_target = facts
+            .symlink_target
+            .map(|s| {
+                s.into_string()
+                    .map_err(|_| "symlink 目標不是 UTF-8".to_string())
+            })
+            .transpose()?;
+        observation.children = facts
+            .children
+            .map(|v| {
+                v.into_iter()
+                    .map(|s| s.into_string().map_err(|_| "子項目不是 UTF-8".to_string()))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        if let Some(container) = &step.entry.container {
+            if container.kind == ContainerKind::RepoUntracked {
+                let repo = container.root.strip_prefix("~/").map_or_else(
+                    || Path::new(&container.root).to_path_buf(),
+                    |p| Path::new(home).join(p),
+                );
+                let relative = step.path.strip_prefix(&repo).map_err(|e| e.to_string())?;
+                observation.tracked_files = Some(tracked.tracked_files(&repo, relative)?);
+            }
+        }
+    }
+    Ok(observation)
+}
+
+/// 開啟步驟的錨點（向上找到存在的祖先）並回傳相對路徑。
+pub(in crate::installer) fn open_step(
+    step: &super::cortex_removal::RemovalStepRecord,
+) -> Result<(super::rooted::Root, String), String> {
+    let mut anchor = step.anchor.as_path();
+    let root = loop {
+        match super::rooted::Root::open(anchor) {
+            Ok(root) => break root,
+            Err(error) => match anchor.parent() {
+                Some(parent) => anchor = parent,
+                None => return Err(error.to_string()),
+            },
+        }
+    };
+    let relative = step
+        .path
+        .strip_prefix(anchor)
+        .map_err(|e| e.to_string())?
+        .to_str()
+        .ok_or("路徑不是 UTF-8")?
+        .to_owned();
+    Ok((root, relative))
+}
+
 /// 依固定清冊順序執行，任一操作失敗即停止。
 pub(in crate::installer) fn execute_removal(
     steps: &[super::cortex_removal::RemovalStepRecord],
@@ -212,27 +305,13 @@ pub(in crate::installer) fn execute_removal(
     shutdown_confirmed: bool,
     home: &str,
 ) -> Result<(), String> {
-    use super::cortex_inventory::{ContainerKind, EntryKind};
-    use super::cortex_removal::{judge_removal, RemovalJudgmentRecord, RemovalObservationRecord};
-    use super::rooted::{Root, RootedEntryKind, SymlinkIdentity};
+    use super::cortex_inventory::EntryKind;
+    use super::cortex_removal::{judge_removal, RemovalJudgmentRecord};
+    use super::rooted::{RootedEntryKind, SymlinkIdentity};
     use std::path::Path;
     for step in steps {
-        let mut anchor = step.anchor.as_path();
-        let root = loop {
-            match Root::open(anchor) {
-                Ok(root) => break root,
-                Err(error) => match anchor.parent() {
-                    Some(parent) => anchor = parent,
-                    None => return Err(error.to_string()),
-                },
-            }
-        };
-        let relative = step
-            .path
-            .strip_prefix(anchor)
-            .map_err(|e| e.to_string())?
-            .to_str()
-            .ok_or("路徑不是 UTF-8")?;
+        let (root, relative) = open_step(step)?;
+        let relative = relative.as_str();
         let intent = journal.intent(&step.id, &step.action)?;
         let completed = journal.completed(&step.id, &step.action)?;
         let facts = root
@@ -266,61 +345,7 @@ pub(in crate::installer) fn execute_removal(
             journal.record_completed(&step.id, &step.action)?;
             continue;
         }
-        let mut observation = RemovalObservationRecord {
-            exists: facts.is_some(),
-            kind: None,
-            device: None,
-            inode: None,
-            nlink: None,
-            mode: None,
-            symlink_target: None,
-            children: None,
-            tracked_files: None,
-        };
-        if let Some(facts) = facts {
-            observation.kind = Some(match facts.kind {
-                RootedEntryKind::File => EntryKind::File,
-                RootedEntryKind::Directory
-                    if step.entry.kind == EntryKind::EmptyDirectory
-                        && facts.children.as_ref().is_some_and(Vec::is_empty) =>
-                {
-                    EntryKind::EmptyDirectory
-                }
-                RootedEntryKind::Directory => EntryKind::Directory,
-                RootedEntryKind::Symlink => EntryKind::Symlink,
-                RootedEntryKind::Socket => EntryKind::Socket,
-                RootedEntryKind::Other => return Err("不支援的種類".into()),
-            });
-            observation.device = Some(facts.device);
-            observation.inode = Some(facts.inode);
-            observation.nlink = Some(facts.nlink);
-            observation.mode = Some(facts.mode);
-            observation.symlink_target = facts
-                .symlink_target
-                .map(|s| {
-                    s.into_string()
-                        .map_err(|_| "symlink 目標不是 UTF-8".to_string())
-                })
-                .transpose()?;
-            observation.children = facts
-                .children
-                .map(|v| {
-                    v.into_iter()
-                        .map(|s| s.into_string().map_err(|_| "子項目不是 UTF-8".to_string()))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .transpose()?;
-            if let Some(container) = &step.entry.container {
-                if container.kind == ContainerKind::RepoUntracked {
-                    let repo = container.root.strip_prefix("~/").map_or_else(
-                        || Path::new(&container.root).to_path_buf(),
-                        |p| Path::new(home).join(p),
-                    );
-                    let relative = step.path.strip_prefix(&repo).map_err(|e| e.to_string())?;
-                    observation.tracked_files = Some(tracked.tracked_files(&repo, relative)?);
-                }
-            }
-        }
+        let observation = observe_removal(step, facts, tracked, home)?;
         match judge_removal(
             &step.entry,
             expected,

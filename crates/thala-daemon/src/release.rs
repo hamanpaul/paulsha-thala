@@ -2514,11 +2514,12 @@ mod tests {
             (range.writable_min, range.writable_max)
         );
         let latest = thala_store::migrate::MIGRATIONS.last().unwrap().0;
-        let expected = if cfg!(feature = "test-support") {
-            thala_store::migrate::fixture_schema_version()
-        } else {
-            latest
-        };
+        // daemon 的 dev-dependency 會啟用 store 的 test-support，不能用 daemon 自身的 cfg! 判斷。
+        let expected = thala_store::migrate::registered_migrations()
+            .last()
+            .unwrap()
+            .0;
+        assert!(expected == latest || expected == thala_store::migrate::fixture_schema_version());
         assert_eq!(super::daemon_schema_bounds(), (5, expected));
     }
 

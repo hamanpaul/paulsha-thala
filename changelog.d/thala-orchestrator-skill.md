@@ -1,1 +1,0 @@
-- 新增給主 agent（orchestrator）用的 thala-orchestrator skill（docs/skills/thala-orchestrator）：監看狀態、推進決策、核准前檢查與整合、owner 簽核清單、故障排除與問題回報（M6 A7；owner 2026-12-16 Q29 核准由主 agent 直接提交）。

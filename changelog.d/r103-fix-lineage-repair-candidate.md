@@ -1,1 +1,0 @@
-- 修正 repair builder 產生的新 candidate lineage 會被視為 root-level，導致修復候選被排除、舊 ship 持續重複修復；現在修復輸出沿用來源 candidate 的 lineage，初始 generator 的獨立候選仍保持 root-level。保留無變更時重跑原 ship gate 的行為。

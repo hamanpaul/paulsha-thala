@@ -1,1 +1,0 @@
-- M5 fault gate／trial 的 `align_capability_tiers` 改為直接採用 fixture 凍結的 tier_set，不再依賴 image 預設 tier 表（預設表已改由 scheduling.json 推導），並新增回歸測試。

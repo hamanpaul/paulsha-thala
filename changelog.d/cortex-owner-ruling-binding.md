@@ -1,1 +1,0 @@
-- cortex 掃描支援以 run 與 retire-delivered 證據雜湊綁定 owner 裁決，並回報已套用及未使用的綁定。

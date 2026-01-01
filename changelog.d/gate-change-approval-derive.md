@@ -1,1 +1,0 @@
-- 推導讀取 gate 變更核准（`BlockedResolved` 綁定）：綁定相符時不再詢問 ApproveGateChange，該 gate 既有的已接受證據視為有效；綁定任一項不同則照舊詢問（issue #31 第二部分）。

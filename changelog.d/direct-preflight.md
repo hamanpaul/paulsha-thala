@@ -1,1 +1,0 @@
-- 新增直接部署主機 preflight，檢查執行環境與 Docker API 授權。

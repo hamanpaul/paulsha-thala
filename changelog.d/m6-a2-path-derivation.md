@@ -1,1 +1,0 @@
-- 設定產生器新增 `--root-prefix`／`--program-prefix`，部署路徑（paths、repo_dir、PATH、RUSTUP_HOME、cargo／rustc／node）改由前綴推導；容器預設輸出逐欄不變（m6 A2-1）。

@@ -1,1 +1,0 @@
-- installer：`rooted` helper 改由 `installer.rs` 直接宣告（不再掛在 fixture 之下），新增只刪除 symlink 本身的 `unlink_symlink`（D1-4a）；一般讀寫與遞迴刪除仍拒絕 symlink。

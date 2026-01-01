@@ -1,1 +1,0 @@
-- installer（test-support 建置）：正式 run 在刪除已開始後續跑，改為從「確認入口停用」續做第 10 步，不再重跑停用、停止與掃描；Git 目錄刪到一半的身分（device、inode、子項目清單）持久化於 journal，續跑時不對半刪目錄執行 git；dispatch_cortex 於取得 state 鎖前先核對 state 路徑與綁定。

@@ -1,1 +1,0 @@
-- M5 出關報告定稿（`docs/m5-exit-report.md`）：最終 RC 5481002c、凍結 69f849ed，T1 v8 八張 cohort（merged 7、withdrawn 1）、X1～X8 對照表、owner 例外接受 E1～E5（X7 成本 2.907× 等）、揭露 L1～L10 與交給 M6 的事項；owner 2026-12-02 簽核 M5 出關 PASS。

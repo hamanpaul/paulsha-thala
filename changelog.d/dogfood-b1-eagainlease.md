@@ -1,1 +1,0 @@
-- fix(daemon): launch 前的 UID 租約套用遇到 fork 回 EAGAIN（主機暫時無法建立行程）時，不再記 `lease_unsafe` 隔離事故；改為本輪不再啟動新 job、留一筆 doctor（含 job、attempt、EAGAIN 與呼叫點），租約保留，下一輪重做租約套用，不消耗 retry_limit。重做仍失敗（含 UID 有存活程序）照舊記事故。新增 `platform::unix::is_process_creation_unavailable` 判定函式（只認 errno EAGAIN），供探針點沿用。

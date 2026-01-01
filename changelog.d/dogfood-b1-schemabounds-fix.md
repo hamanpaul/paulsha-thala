@@ -1,1 +1,0 @@
-- 修正 daemon schema 範圍測試依 store 已註冊 migration 判定上限，涵蓋測試支援 feature 的依賴統一。

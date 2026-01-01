@@ -1,1 +1,0 @@
-CargoTest gate 依套件 manifest 設定工作目錄與 Cargo 執行期環境，並使用 build script 的 OUT_DIR 與 rustc-env；rustup proxy 透過 rustc sysroot 找到實際 cargo，非 proxy 則使用設定路徑。已知差異：不補 CARGO_PKG_*、LD_LIBRARY_PATH、RUSTUP_*、RUST_RECURSION_COUNT、SSL_CERT_*。

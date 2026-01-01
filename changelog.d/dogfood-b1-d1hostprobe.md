@@ -1,1 +1,0 @@
-- 修正 Cortex user 單元篩選與 timer 缺少 MainPID 的處理，並統一演練與交接的 writer 重啟判定。

@@ -1,1 +1,0 @@
-- 測試：`m5_tier_selection` 的 `s16_tier_trace_recorded_in_selection_trace` 與 `s16_copilot_outage_does_not_record_intervention` 偶發失敗。原因：夾具預放的 Ready job 綁授權清單第一個 codex 模型（不是 tier 規則會選的模型），負載高時 Core 啟動工作先於推導啟動它，造成沒有 candidate 或 contract_violation，之後選模沿用同一模型被排除。作法：adopt 計畫後、啟動 daemon 前以 `supersede_ready_job` 取代該 job，讓第一次建置由 Core 派工。

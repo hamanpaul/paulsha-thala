@@ -1,1 +1,0 @@
-- 修正正式替換 recover 保留先前 journal 項目與簽核。

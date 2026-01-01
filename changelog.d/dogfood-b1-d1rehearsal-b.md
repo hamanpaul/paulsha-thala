@@ -1,1 +1,0 @@
-- 測試：Cortex 交接演練新增第 9 步停止後 abort、只停止含 marker 程序的交付替身，以及第 10 步故障續跑情境；後者因 recover 重驗 probe_surfaces 對已刪除 program copy 回 ENOENT 暫標 ignore，等待主控裁決。

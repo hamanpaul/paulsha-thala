@@ -1,1 +1,0 @@
-- daemon build-info 提供協定版本，並新增 image 契約 label 產生與核對工具。

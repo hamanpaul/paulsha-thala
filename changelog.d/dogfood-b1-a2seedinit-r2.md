@@ -1,1 +1,0 @@
-- `DaemonConfig` 新增 `managed_release`（預設 false，為 false 時不序列化）與唯一判定函式 `seeds_builtin_release()`（Container 恆真、Local 依欄位）；資料庫初始化改用它決定是否種入 builtin 並寫入 release 紀錄。Local 種入時擁有者依模式（UID 隔離為 (0, 0)、同 UID 為執行 UID 且唯讀），完成標記沿用 state_dir marker。

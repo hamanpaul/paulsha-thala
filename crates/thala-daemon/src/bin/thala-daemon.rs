@@ -1194,6 +1194,8 @@ fn run_periodic_discovery(
         .collect::<BTreeSet<_>>();
     let mut retry_delay = Duration::from_millis(250);
     let mut owned_start: Option<u64> = None;
+    let mut pass_pending = BTreeSet::new();
+    let mut pass_errors = BTreeMap::new();
     loop {
         let result = (|| -> io::Result<()> {
             let database = Path::new(&config.paths.state_db);
@@ -1222,6 +1224,20 @@ fn run_periodic_discovery(
                 records.extend(previous.into_iter().map(|record| (record.harness, record)));
                 initialized = true;
             }
+            let starting_pass = pass_pending.is_empty() && (!pending.is_empty() || !due.is_empty());
+            if starting_pass {
+                let started = unix_now();
+                if !pending.is_empty() {
+                    thala_store::write::begin_refresh_freshness(
+                        &connection,
+                        thala_domain::release::RefreshKind::AgentDiscovery,
+                        started,
+                        false,
+                    )
+                    .map_err(store_io)?;
+                    owned_start = Some(started);
+                }
+            }
             if owned_start.is_none() && pending.is_empty() && !due.is_empty() {
                 let started = unix_now();
                 if thala_store::write::begin_refresh_freshness(
@@ -1235,6 +1251,11 @@ fn run_periodic_discovery(
                 {
                     owned_start = Some(started);
                 }
+            }
+            if starting_pass {
+                pass_errors.clone_from(&errors);
+                pass_pending.extend(pending.iter().copied());
+                pass_pending.extend(due.iter().copied());
             }
             while let Some(harness) = due.pop_first() {
                 if thala_daemon::release::maintenance_requested(database) {
@@ -1274,7 +1295,7 @@ fn run_periodic_discovery(
             if thala_daemon::release::maintenance_requested(database) {
                 return Ok(());
             }
-            let persisted = drain_discovery(
+            let persisted = drain_discovery_pass(
                 &mut receivers,
                 &mut completed,
                 &mut pending,
@@ -1283,7 +1304,11 @@ fn run_periodic_discovery(
                 &connection,
                 &config,
                 owned_start,
+                Some((&mut pass_pending, &mut pass_errors)),
             );
+            if pass_pending.is_empty() {
+                owned_start = None;
+            }
             if thala_daemon::release::maintenance_requested(database) {
                 return persisted;
             }
@@ -2520,6 +2545,7 @@ fn rediscover_uncollected_jobs(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn drain_discovery(
     receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
     completed: &mut VecDeque<thala_domain::agent::DiscoveryRecord>,
@@ -2529,6 +2555,34 @@ fn drain_discovery(
     connection: &rusqlite::Connection,
     config: &DaemonConfig,
     discovery_started_unix: Option<u64>,
+) -> io::Result<()> {
+    drain_discovery_pass(
+        receivers,
+        completed,
+        pending,
+        records,
+        errors,
+        connection,
+        config,
+        discovery_started_unix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_discovery_pass(
+    receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
+    completed: &mut VecDeque<thala_domain::agent::DiscoveryRecord>,
+    pending: &mut BTreeSet<thala_domain::agent::HarnessKind>,
+    records: &mut BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    errors: &mut BTreeMap<thala_domain::agent::HarnessKind, String>,
+    connection: &rusqlite::Connection,
+    config: &DaemonConfig,
+    discovery_started_unix: Option<u64>,
+    mut pass: Option<(
+        &mut BTreeSet<thala_domain::agent::HarnessKind>,
+        &mut BTreeMap<thala_domain::agent::HarnessKind, String>,
+    )>,
 ) -> io::Result<()> {
     let mut index = 0;
     while index < receivers.len() {
@@ -2604,7 +2658,21 @@ fn drain_discovery(
             errors.remove(&harness);
         }
         durable.insert(harness, merged);
-        let error = errors.values().next().map(String::as_str);
+        if let Some((members, pass_errors)) = pass.as_mut() {
+            if members.contains(&harness) {
+                if let Some(error) = errors.get(&harness) {
+                    pass_errors.insert(harness, error.clone());
+                } else {
+                    pass_errors.remove(&harness);
+                }
+            }
+        }
+        let error = pass
+            .as_ref()
+            .map_or(&*errors, |(_, pass_errors)| pass_errors)
+            .values()
+            .next()
+            .map(String::as_str);
         for (models, windows) in &free_windows {
             let mut group_record = record.clone();
             group_record.available_models = models.clone();
@@ -2621,7 +2689,9 @@ fn drain_discovery(
             &durable,
             connection,
             error,
-            pending.len() <= 1,
+            pass.as_ref().map_or(pending.len() <= 1, |(members, _)| {
+                members.len() == 1 && members.contains(&harness)
+            }),
             discovery_started_unix,
         )?;
         // A failed write leaves the completion and pending harness intact for retry.
@@ -2629,6 +2699,11 @@ fn drain_discovery(
         records.insert(harness, record);
         pending.remove(&harness);
         completed.pop_front();
+        if let Some((members, _)) = pass.as_mut() {
+            if members.remove(&harness) && members.is_empty() {
+                break;
+            }
+        }
     }
     Ok(())
 }

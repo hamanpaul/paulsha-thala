@@ -1114,19 +1114,20 @@ pub fn startup(config: &DaemonConfig, connection: &Connection) -> io::Result<()>
     if active_promotion(connection)?.is_some() {
         return Ok(());
     }
-    adopt_image(connection, config)
+    adopt_image(connection, config, false)
 }
-fn adopt_image(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
+fn adopt_image(connection: &Connection, config: &DaemonConfig, explicit: bool) -> io::Result<()> {
     let (builtin, image) = install_builtin_image(config)?;
     write::record_release_manifest(connection, &builtin).map_err(store)?;
     write::record_image_builtin_release(connection, &image, &builtin.release).map_err(store)?;
-    consider_image(connection, config, &builtin, image)
+    consider_image(connection, config, &builtin, image, explicit)
 }
 fn consider_image(
     connection: &Connection,
     config: &DaemonConfig,
     builtin: &ReleaseManifestRecord,
     image: BuildId,
+    explicit: bool,
 ) -> io::Result<()> {
     let last = facts::load_image_adoptions(connection)
         .map_err(store)?
@@ -1136,7 +1137,9 @@ fn consider_image(
         write::record_image_adoption(connection, &image, &builtin.release, None).map_err(store)?;
         return Ok(());
     }
-    let same = last.is_some_and(|(_, id, _, _)| id == image.0.to_string());
+    let same = last
+        .as_ref()
+        .is_some_and(|(_, id, _, _)| *id == image.0.to_string());
     if same {
         if let Some(id) = &selected {
             let m = manifest(config, id)?;
@@ -1160,6 +1163,9 @@ fn consider_image(
             return Err(invalid("current release missing or incompatible"));
         }
     }
+    if !explicit && image_retry_stopped(connection, &builtin.release)? {
+        return Ok(());
+    }
     if active_promotion(connection)?.is_none() {
         create_promotion(
             connection,
@@ -1171,6 +1177,24 @@ fn consider_image(
         )?;
     }
     Ok(())
+}
+fn image_retry_stopped(connection: &Connection, release: &ReleaseId) -> io::Result<bool> {
+    let last_adoption = facts::load_image_adoptions(connection)
+        .map_err(store)?
+        .last()
+        .map(|a| a.0);
+    Ok(facts::load_release_promotions(connection)
+        .map_err(store)?
+        .iter()
+        .any(|p| {
+            p.origin == "image-builtin"
+                && &p.to == release
+                && matches!(
+                    p.state,
+                    PromotionStateKind::RolledBack | PromotionStateKind::Refused
+                )
+                && last_adoption.map_or(true, |seq| p.requested_seq.0 > seq.0)
+        }))
 }
 /// Accept queued requests one at a time. Promotion ids derived from request sequence make replay safe.
 pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::Result<()> {
@@ -1317,7 +1341,7 @@ pub fn process_requests(connection: &Connection, config: &DaemonConfig) -> io::R
                 Ok(p.id.0)
             }
             ReleaseRequestKind::AdoptImage => {
-                adopt_image(connection, config)?;
+                adopt_image(connection, config, true)?;
                 Ok("image adoption requested".into())
             }
             ReleaseRequestKind::ManualRestore => {
@@ -2469,21 +2493,33 @@ pub fn doctor_entry(
     let last = facts::load_release_promotions(connection)
         .map_err(store)?
         .pop();
+    let stopped = match &last {
+        Some(p) => image_retry_stopped(connection, &p.to)?,
+        None => false,
+    };
     Ok(last.and_then(|p| match p.state {
         PromotionStateKind::RolledBack => Some(DoctorEntry {
             kind: DoctorKind::ReleaseRolledBack,
             claim: None,
             job: None,
-            detail: p.reason.unwrap_or_else(|| "release rolled back".into()),
+            detail: doctor_release_detail(p.reason, "release rolled back", stopped),
         }),
         PromotionStateKind::Refused => Some(DoctorEntry {
             kind: DoctorKind::ReleaseIncompatible,
             claim: None,
             job: None,
-            detail: p.reason.unwrap_or_else(|| "release refused".into()),
+            detail: doctor_release_detail(p.reason, "release refused", stopped),
         }),
         _ => None,
     }))
+}
+
+fn doctor_release_detail(reason: Option<String>, fallback: &str, stopped: bool) -> String {
+    let mut detail = reason.unwrap_or_else(|| fallback.into());
+    if stopped {
+        detail.push_str("；daemon 已停止自動重試同一 image 的採用；請退回舊版（rollback-image 或 rollback-runtime），或排除原因後執行 thala release adopt-image 明確重試");
+    }
+    detail
 }
 
 /// Simulated image identities use the production adoption decision and promotion driver.
@@ -2496,7 +2532,18 @@ pub fn consider_fixture_image(
 ) -> io::Result<()> {
     write::record_release_manifest(connection, builtin).map_err(store)?;
     write::record_image_builtin_release(connection, &image, &builtin.release).map_err(store)?;
-    consider_image(connection, config, builtin, image)
+    consider_image(connection, config, builtin, image, false)
+}
+
+/// 以測試 image 身分模擬明確的採用請求。
+#[cfg(feature = "test-support")]
+pub fn consider_fixture_image_explicit(
+    connection: &Connection,
+    config: &DaemonConfig,
+    builtin: &ReleaseManifestRecord,
+    image: BuildId,
+) -> io::Result<()> {
+    consider_image(connection, config, builtin, image, true)
 }
 
 #[cfg(test)]

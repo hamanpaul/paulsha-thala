@@ -616,10 +616,54 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
+/// 設定載入失敗的分類。保留原始錯誤只為取得 kind、line／column 與 validate 訊息，
+/// 不得把 serde 錯誤全文（會帶出設定值）輸出到使用者可見處。
+#[derive(Debug)]
+pub(crate) enum ConfigLoadError {
+    Read(io::Error),
+    Parse(serde_json::Error),
+    Invalid(io::Error),
+}
+
+impl ConfigLoadError {
+    /// 診斷行的「類別：詳情」；詳情只含 ErrorKind 名稱、行列或 validate 訊息原文。
+    pub(crate) fn diagnosis(&self) -> String {
+        match self {
+            Self::Read(error) => format!("讀取設定：{:?}", error.kind()),
+            Self::Parse(error) => {
+                format!("解析 JSON：line {} column {}", error.line(), error.column())
+            }
+            Self::Invalid(error) => format!("驗證設定：{error}"),
+        }
+    }
+
+    fn into_io_error(self) -> io::Error {
+        match self {
+            Self::Read(error) | Self::Invalid(error) => error,
+            Self::Parse(error) => invalid_config(error.to_string()),
+        }
+    }
+}
+
 /// Load a JSON configuration without expanding or reading environment variables.
 pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
-    let mut config: DaemonConfig = serde_json::from_reader(File::open(path)?)
-        .map_err(|error| invalid_config(error.to_string()))?;
+    load_config_classified(path).map_err(ConfigLoadError::into_io_error)
+}
+
+/// Same as [`load_config`], but keeps the failure class so the CLI can tell read, parse and
+/// validation failures apart.
+pub(crate) fn load_config_classified(
+    path: impl AsRef<Path>,
+) -> Result<DaemonConfig, ConfigLoadError> {
+    let file = File::open(path).map_err(ConfigLoadError::Read)?;
+    let mut config: DaemonConfig = serde_json::from_reader(file).map_err(|error| {
+        if error.is_io() {
+            let kind = error.io_error_kind().unwrap_or(io::ErrorKind::Other);
+            ConfigLoadError::Read(io::Error::from(kind))
+        } else {
+            ConfigLoadError::Parse(error)
+        }
+    })?;
     if config.deployment == DeploymentKind::Local {
         if config.paths.credential_source_dir == default_credential_source_dir() {
             config.paths.credential_source_dir = config.paths.credential_source_home.clone();
@@ -637,7 +681,7 @@ pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
                 .into_owned();
         }
     }
-    config.validate()?;
+    config.validate().map_err(ConfigLoadError::Invalid)?;
     Ok(config)
 }
 

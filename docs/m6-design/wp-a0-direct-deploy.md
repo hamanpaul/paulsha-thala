@@ -418,6 +418,7 @@ A8 成立。journald 預設會依服務限流並丟棄超額訊息，unit 也能
 - Docker API 依 Q31 設 `docker_api_reachable_ack=true`，doctor 標為 owner 已接受，`doctor --strict` 通過；專屬帳號加固移 M7。
 - 判斷金鑰不交付 job：provider 停用，同 UID 憑證來源不得含 jev/key。
 - 證據缺漏、identity 不符與 schema 不相容仍然阻擋。
+- Claude job 以 `--permission-mode bypassPermissions` 啟動；依 owner 2026-12-23 Q51，將 M5 的 R38 擴及本模式。job 可以用部署帳號執行任何命令，這是 owner 接受的差異；僅適用於 `managed_release=true` 且 claim 授權含 `same_uid_opt_in` 的 job。未受管的 Local、Windows、出貨表、discovery 與其他 harness 不變。
 
 系統層 harness 政策檔改為逐 job 使用者層設定，job 可覆寫，為接受的差異。布局與限制見 §0.2、§0.3；本模式不取得 UID 隔離或動態調度的驗收證據。
 

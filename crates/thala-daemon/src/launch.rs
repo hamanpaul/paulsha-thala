@@ -33,18 +33,19 @@ const CONTAINER_BUILDER_REPACK_HINT: &str =
 要 repack 只能在最後一個 commit 之後執行 git repack -a -d -l（-l 只打包本 attempt 的新物件），\
 之後不得再建立新 commit。\n";
 
-// R38: this transformation belongs to one job, not discovery or the shipped host table.
+// R38 與 Q51：僅轉換個別 job 的 argv，不改 discovery 或出貨表。
 fn job_permission_argv(
     leased: bool,
+    managed_same_uid: bool,
     isolation: JobIsolation,
     harness: HarnessKind,
     argv: &[String],
 ) -> io::Result<Vec<String>> {
     let mut argv = argv.to_vec();
-    if !leased || harness != HarnessKind::Claude {
+    if harness != HarnessKind::Claude || !(leased || managed_same_uid) {
         return Ok(argv);
     }
-    if isolation != JobIsolation::UidSeparated {
+    if leased && isolation != JobIsolation::UidSeparated {
         return Err(invalid_data(
             "container Claude permissions require UID separation",
         ));
@@ -1474,6 +1475,7 @@ fn launch_one_inner(
                     job_home: job_home_text.clone(),
                     argv: job_permission_argv(
                         leased,
+                        cfg!(unix) && config.is_managed_same_uid(isolation),
                         isolation,
                         table.harness,
                         &expand_provider_placeholder(
@@ -7237,12 +7239,51 @@ mod job_permission_tests {
     use super::*;
 
     #[test]
+    fn q51_managed_same_uid_permission_modes() {
+        let table: crate::agents::HarnessCommandTable =
+            serde_json::from_str(include_str!("../harness/claude.json")).unwrap();
+        let original = table.launch_argv.clone();
+        let mut expected = original.clone();
+        let index = expected
+            .iter()
+            .position(|arg| arg == "--permission-mode")
+            .unwrap();
+        expected[index + 1] = "bypassPermissions".into();
+        let apply = |leased, harness, argv: &[String]| {
+            job_permission_argv(leased, true, JobIsolation::SameUidOptIn, harness, argv)
+        };
+        assert_eq!(
+            apply(false, HarnessKind::Claude, &original).unwrap(),
+            expected
+        );
+        assert_eq!(table.launch_argv, original);
+        let no_mode = vec!["-p".to_owned()];
+        assert_eq!(
+            apply(false, HarnessKind::Claude, &no_mode).unwrap(),
+            ["-p", "--permission-mode", "bypassPermissions"]
+        );
+        assert!(apply(false, HarnessKind::Claude, &["--permission-mode".into()]).is_err());
+        assert!(apply(true, HarnessKind::Claude, &original).is_err());
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Copilot,
+            HarnessKind::Pi,
+            HarnessKind::Agy,
+        ] {
+            for leased in [false, true] {
+                assert_eq!(apply(leased, harness, &original).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
     fn m5_realrh_r38_permissions_are_container_job_scoped() {
         let table: crate::agents::HarnessCommandTable =
             serde_json::from_str(include_str!("../harness/claude.json")).unwrap();
         let original = table.launch_argv.clone();
         let container = job_permission_argv(
             true,
+            false,
             JobIsolation::UidSeparated,
             HarnessKind::Claude,
             &original,
@@ -7262,6 +7303,7 @@ mod job_permission_tests {
         assert_eq!(
             job_permission_argv(
                 false,
+                false,
                 JobIsolation::SameUidOptIn,
                 HarnessKind::Claude,
                 &original,
@@ -7272,6 +7314,7 @@ mod job_permission_tests {
         assert!(
             job_permission_argv(
                 true,
+                false,
                 JobIsolation::SameUidOptIn,
                 HarnessKind::Claude,
                 &original,
@@ -7286,6 +7329,7 @@ mod job_permission_tests {
         let original = vec!["--permission-mode".to_owned(), "acceptEdits".to_owned()];
         let result = job_permission_argv(
             true,
+            false,
             JobIsolation::UidSeparated,
             HarnessKind::Claude,
             &original,
@@ -7294,7 +7338,8 @@ mod job_permission_tests {
         assert_eq!(result, ["--permission-mode", "bypassPermissions"]);
         for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
             assert_eq!(
-                job_permission_argv(false, isolation, HarnessKind::Claude, &original).unwrap(),
+                job_permission_argv(false, false, isolation, HarnessKind::Claude, &original)
+                    .unwrap(),
                 original
             );
         }
@@ -7302,7 +7347,7 @@ mod job_permission_tests {
             for leased in [false, true] {
                 for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
                     assert_eq!(
-                        job_permission_argv(leased, isolation, harness, &original).unwrap(),
+                        job_permission_argv(leased, false, isolation, harness, &original).unwrap(),
                         original
                     );
                 }
@@ -7320,6 +7365,7 @@ mod job_permission_tests {
             let table: crate::agents::HarnessCommandTable = serde_json::from_str(source).unwrap();
             let argv = job_permission_argv(
                 true,
+                false,
                 JobIsolation::UidSeparated,
                 table.harness,
                 &table.launch_argv,

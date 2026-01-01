@@ -1149,6 +1149,21 @@ mod tests {
     }
 
     #[test]
+    fn managed_same_uid_requires_all_conditions() {
+        use thala_domain::job::JobIsolation;
+        let mut config: DaemonConfig = serde_json::from_value(legacy_config_json()).unwrap();
+        config.deployment = DeploymentKind::Local;
+        config.managed_release = true;
+        assert!(config.is_managed_same_uid(JobIsolation::SameUidOptIn));
+        assert!(!config.is_managed_same_uid(JobIsolation::UidSeparated));
+        config.managed_release = false;
+        assert!(!config.is_managed_same_uid(JobIsolation::SameUidOptIn));
+        config.deployment = DeploymentKind::Container;
+        config.managed_release = true;
+        assert!(!config.is_managed_same_uid(JobIsolation::SameUidOptIn));
+    }
+
+    #[test]
     fn managed_local_same_uid_doctor_conditions() {
         use thala_domain::job::JobIsolation;
         use thala_domain::projection::DoctorKind;

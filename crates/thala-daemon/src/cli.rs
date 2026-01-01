@@ -1909,10 +1909,7 @@ fn refresh_local_agent_snapshots(
         .into_iter()
         .map(|(harness, record)| {
             let previous = previous.iter().find(|record| record.harness == harness);
-            (
-                harness,
-                thala_domain::agent::merge_discovery(previous, record, now),
-            )
+            (harness, merge_local_discovery(previous, record, now))
         })
         .collect::<BTreeMap<_, _>>();
     let available = merged
@@ -2471,8 +2468,30 @@ fn unix_now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
+fn merge_local_discovery(
+    previous: Option<&thala_domain::agent::DiscoveryRecord>,
+    record: thala_domain::agent::DiscoveryRecord,
+    now: u64,
+) -> thala_domain::agent::DiscoveryRecord {
+    let mut merged = thala_domain::agent::merge_discovery(previous, record, now);
+    thala_domain::agent::preserve_login_required(previous, &mut merged, false);
+    merged
+}
+
 #[cfg(test)]
 mod wp5_refresh_tests {
+    #[test]
+    fn local_refresh_keeps_login_required() {
+        let mut previous =
+            crate::discovery::empty_discovery(thala_domain::agent::HarnessKind::Codex);
+        thala_domain::agent::mark_login_required(&mut previous, 100);
+        let mut fresh = crate::discovery::empty_discovery(previous.harness);
+        fresh.login = thala_domain::agent::LoginState::LoggedIn;
+        let merged = super::merge_local_discovery(Some(&previous), fresh, 5000);
+        assert!(thala_domain::agent::is_login_required(&merged));
+        assert_eq!(merged.login, thala_domain::agent::LoginState::LoggedOut);
+        assert_eq!(merged.login_failure_valid_until_unix, None);
+    }
     use super::*;
     use std::time::{Duration, Instant};
     use thala_domain::release::RefreshKind;

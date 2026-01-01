@@ -2447,6 +2447,12 @@ fn drain_discovery(
             record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
         }
         let harness = merged.harness;
+        preserve_discovery_login(
+            durable.get(&harness),
+            &mut merged,
+            &mut record,
+            thala_daemon::schedule::login_required_cleared(harness),
+        );
         if let Some(error) = refresh_error {
             errors.insert(harness, error);
         } else {
@@ -2468,6 +2474,18 @@ fn drain_discovery(
         completed.pop_front();
     }
     Ok(())
+}
+
+fn preserve_discovery_login(
+    previous: Option<&thala_domain::agent::DiscoveryRecord>,
+    merged: &mut thala_domain::agent::DiscoveryRecord,
+    record: &mut thala_domain::agent::DiscoveryRecord,
+    cleared: bool,
+) {
+    thala_domain::agent::preserve_login_required(previous, merged, cleared);
+    record.login = merged.login;
+    record.unavailable_reason = merged.unavailable_reason;
+    record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
 }
 
 fn merge_daemon_discovery(
@@ -3030,6 +3048,112 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_refresh_error_preserves_login_after_missing_credentials_override() {
+        use thala_domain::agent::{
+            DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
+            UnavailableReasonKind,
+        };
+
+        for harness in [HarnessKind::Codex, HarnessKind::Claude] {
+            let mut previous = DiscoveryRecord {
+                harness,
+                unavailable_reason: None,
+                cli_present: true,
+                version: Some("1".into()),
+                available_models: vec![],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: SkillSupport::Unknown,
+                signals: std::collections::BTreeSet::from([
+                    DiscoverySignalKind::CliVersion,
+                    DiscoverySignalKind::LoginStatus,
+                ]),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+            thala_domain::agent::mark_login_required(&mut previous, 1000);
+            let mut record = previous.clone();
+            record.unavailable_reason = None;
+            record.login = LoginState::LoggedIn;
+            record.signals = std::collections::BTreeSet::from([DiscoverySignalKind::LoginStatus]);
+            let (mut merged, error) =
+                super::merge_daemon_discovery(Some(&previous), record.clone(), 5000);
+            assert!(error.is_some());
+            // 模擬 refresh_error 且憑證來源缺檔時的覆寫。
+            merged.login = LoginState::LoggedOut;
+            merged.login_failure_valid_until_unix = Some(8600);
+            record.login = merged.login;
+            record.login_failure_valid_until_unix = merged.login_failure_valid_until_unix;
+            super::preserve_discovery_login(Some(&previous), &mut merged, &mut record, false);
+            for result in [&merged, &record] {
+                assert_eq!(result.login, LoginState::LoggedOut);
+                assert_eq!(
+                    result.unavailable_reason,
+                    Some(UnavailableReasonKind::LoginRequired)
+                );
+                assert_eq!(result.login_failure_valid_until_unix, None);
+            }
+        }
+    }
+    #[test]
+    fn discovery_preserves_login_after_overrides_and_syncs_record() {
+        use thala_domain::agent::{HarnessKind, LoginState};
+        for harness in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy] {
+            let mut previous = thala_domain::agent::DiscoveryRecord {
+                harness,
+                unavailable_reason: None,
+                cli_present: true,
+                version: Some("1".into()),
+                available_models: vec![],
+                login: LoginState::LoggedIn,
+                quota_readable: false,
+                skill_support: thala_domain::agent::SkillSupport::Unknown,
+                signals: std::collections::BTreeSet::from([
+                    thala_domain::agent::DiscoverySignalKind::CliVersion,
+                    thala_domain::agent::DiscoverySignalKind::LoginStatus,
+                ]),
+                observed_unix: 1000,
+                login_failure_valid_until_unix: None,
+            };
+            if harness == HarnessKind::Agy {
+                previous.login = LoginState::LoggedOut;
+                previous.login_failure_valid_until_unix = Some(4600);
+            } else {
+                thala_domain::agent::mark_login_required(&mut previous, 1000);
+            }
+            for cleared in [false, true] {
+                for override_logout in [false, true] {
+                    let mut fresh = previous.clone();
+                    fresh.unavailable_reason = None;
+                    fresh.login_failure_valid_until_unix = None;
+                    fresh.login = LoginState::LoggedIn;
+                    let (mut merged, _) =
+                        super::merge_daemon_discovery(Some(&previous), fresh.clone(), 5000);
+                    if override_logout {
+                        merged.login = LoginState::LoggedOut;
+                        merged.login_failure_valid_until_unix = Some(8600);
+                    }
+                    super::preserve_discovery_login(
+                        Some(&previous),
+                        &mut merged,
+                        &mut fresh,
+                        cleared,
+                    );
+                    assert_eq!(fresh.login, merged.login);
+                    assert_eq!(fresh.unavailable_reason, merged.unavailable_reason);
+                    assert_eq!(
+                        fresh.login_failure_valid_until_unix,
+                        merged.login_failure_valid_until_unix
+                    );
+                    assert_eq!(
+                        thala_domain::agent::is_login_required(&merged),
+                        harness != HarnessKind::Agy && !cleared
+                    );
+                }
+            }
+        }
+    }
     use super::{
         acquire_daemon_lock, merge_daemon_discovery, monitor_endpoint_for_windows,
         normalize_monitor_endpoint, open_lock_file, parse_crash_point, runtime_epoch_from,

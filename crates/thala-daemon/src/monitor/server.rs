@@ -771,7 +771,7 @@ fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> Monitor
         },
         MonitorQuery::DecisionQueue => {
             let mut questions = Vec::new();
-            let claims = match view_claims(connection) {
+            let claims = match open_view_claims(connection) {
                 Ok(claims) => claims,
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
@@ -834,7 +834,7 @@ fn status_after_watermark(
             Err(error) => return view_error(claim, error),
         }
     } else {
-        let claims = match view_claims(connection) {
+        let claims = match status_view_claims(connection) {
             Ok(claims) => claims,
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         };
@@ -899,10 +899,12 @@ fn claim_status(
     let lane = facts::load_claim_lane(connection, &view.claim)?;
     let (kind, payload, closure_unix): (Option<String>, Option<String>, Option<u64>) = connection
         .query_row(
-        "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
-        [view.claim.as_ref()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+            "SELECT closure_kind, closure_json, closure_unix FROM claims WHERE claim_id = ?1",
+            [view.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None, None));
     let closure = match (kind.as_deref(), payload.as_deref()) {
         (None, None) => None,
         (Some("done"), Some(payload)) => Some(serde_json::from_str(payload)?),
@@ -1234,10 +1236,29 @@ fn doctor(connection: &Connection) -> MonitorReply {
     }
 }
 
-fn view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
-    let mut statement =
-        connection.prepare("SELECT claim_id FROM derived_views ORDER BY claim_id")?;
-    let rows = statement.query_map([], |row| {
+const STATUS_CLOSED_LIMIT: i64 = 50;
+
+fn status_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    // 缺少 claims 的 view 與 closure_seq 為 NULL 的 claim 都保留。
+    select_view_claims(connection, "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL OR c.claim_id IN (SELECT claim_id FROM claims WHERE closure_seq IS NOT NULL ORDER BY closure_seq DESC LIMIT ?1) ORDER BY d.claim_id", [STATUS_CLOSED_LIMIT])
+}
+
+fn open_view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
+    // 結案以 claims.closure_seq 為準；缺少 claims 的 view 照舊保留。
+    select_view_claims(
+        connection,
+        "SELECT d.claim_id FROM derived_views d LEFT JOIN claims c ON c.claim_id = d.claim_id WHERE c.closure_seq IS NULL ORDER BY d.claim_id",
+        [],
+    )
+}
+
+fn select_view_claims<P: rusqlite::Params>(
+    connection: &Connection,
+    sql: &str,
+    params: P,
+) -> rusqlite::Result<Vec<ClaimId>> {
+    let mut statement = connection.prepare(sql)?;
+    let rows = statement.query_map(params, |row| {
         let claim = match row.get_ref(0)? {
             rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
             _ => None,
@@ -1372,6 +1393,139 @@ mod tests {
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn status_claim_selection_limits_closed_history() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE claims (claim_id TEXT, closure_seq INTEGER); CREATE TABLE derived_views (claim_id TEXT);").unwrap();
+        for i in 0..63 {
+            let id = format!("claim-{i:03}");
+            db.execute(
+                "INSERT INTO claims VALUES (?1, ?2)",
+                rusqlite::params![id, if i < 3 { None } else { Some(i) }],
+            )
+            .unwrap();
+            db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
+                .unwrap();
+        }
+        let expected: Vec<ClaimId> = (0..3)
+            .chain(13..63)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+        db.execute("DELETE FROM claims WHERE claim_id = 'claim-003'", [])
+            .unwrap();
+        let expected: Vec<ClaimId> = (0..4)
+            .chain(13..63)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+    }
+
+    #[test]
+    fn status_claim_selection_exactly_fifty_closed() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE claims (claim_id TEXT, closure_seq INTEGER); CREATE TABLE derived_views (claim_id TEXT);").unwrap();
+        for i in 0..53 {
+            let id = format!("claim-{i:03}");
+            db.execute(
+                "INSERT INTO claims VALUES (?1, ?2)",
+                rusqlite::params![id, if i < 3 { None } else { Some(i) }],
+            )
+            .unwrap();
+            db.execute("INSERT INTO derived_views VALUES (?1)", [&id])
+                .unwrap();
+        }
+        let expected: Vec<ClaimId> = (0..53)
+            .map(|i| ClaimId::from(format!("claim-{i:03}")))
+            .collect();
+        assert_eq!(super::status_view_claims(&db).unwrap(), expected);
+    }
+
+    #[test]
+    fn status_returns_open_and_latest_closed_views() {
+        let (_root, db, claim, template) = fixture();
+        let mut expected = vec![claim.clone()];
+        for i in 0..62 {
+            let id = ClaimId::from(format!("claim-{i:03}"));
+            db.execute("INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, ?2, ?3, ?4 FROM claims WHERE claim_id = ?5", rusqlite::params![id.as_ref(), if i < 2 { None } else { Some("reject") }, if i < 2 { None } else { Some(r#"{"reason":"test","decided_by":"test"}"#) }, if i < 2 { None } else { Some(i) }, claim.as_ref()]).unwrap();
+            let mut view = template.clone();
+            view.claim = id.clone();
+            view.closed = i >= 2;
+            persist_derived_view(&db, &view).unwrap();
+            if !(2..12).contains(&i) {
+                expected.push(id);
+            }
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("status 查詢失敗")
+        };
+        assert_eq!(status.claims.len(), 53);
+        assert_eq!(status.claims.iter().filter(|item| item.closed).count(), 50);
+        assert_eq!(
+            status
+                .claims
+                .into_iter()
+                .map(|item| item.claim)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn status_includes_view_without_claim_row() {
+        let (_root, db, _claim, template) = fixture();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let orphan = ClaimId::from("orphan-view");
+        let mut view = template.clone();
+        view.claim = orphan.clone();
+        persist_derived_view(&db, &view).unwrap();
+        let MonitorReply::Status(status) = super::status(&db, None) else {
+            panic!("status 查詢失敗")
+        };
+        assert!(status.claims.iter().any(|item| item.claim == orphan));
+    }
+
+    #[test]
+    fn decision_queue_lists_only_open_claims() {
+        let (_root, db, claim, template) = fixture();
+        db.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let ask = |id: &str| {
+            let mut view = template.clone();
+            view.claim = ClaimId::from(id);
+            view.questions = vec![Question::FinalApproval(ShipCandidateId::from("q"))];
+            persist_derived_view(&db, &view).unwrap();
+        };
+        for (id, kind, seq) in [("done-c", "done", 1), ("reject-c", "reject", 2)] {
+            db.execute(r#"INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, ?2, '{"reason":"test","decided_by":"test"}', ?3 FROM claims WHERE claim_id = ?4"#, rusqlite::params![id, kind, seq, claim.as_ref()]).unwrap();
+            ask(id);
+        }
+        ask(claim.as_ref());
+        ask("orphan-view");
+        let MonitorReply::DecisionQueue(items) =
+            super::query_in_snapshot(&db, &MonitorQuery::DecisionQueue)
+        else {
+            panic!("decision queue 查詢失敗")
+        };
+        let ids: Vec<String> = items.into_iter().map(|(c, _)| c.0).collect();
+        let mut expected = vec![claim.0.clone(), "orphan-view".to_string()];
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn status_requested_older_closed_claim() {
+        let (_root, db, claim, _) = fixture();
+        db.execute("UPDATE claims SET closure_kind = 'reject', closure_json = json_object('reason', 'test', 'decided_by', 'test'), closure_seq = 1 WHERE claim_id = ?1", [claim.0.as_str()]).unwrap();
+        for i in 0..50 {
+            db.execute("INSERT INTO claims (claim_id, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, closure_seq) SELECT ?1, root_claim_id, parent_claim_id, issue_ref, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq, closure_kind, closure_json, ?2 FROM claims WHERE claim_id = ?3", rusqlite::params![format!("new-{i:03}"), i + 2, claim.0.as_str()]).unwrap();
+        }
+        assert!(!super::status_view_claims(&db).unwrap().contains(&claim));
+        assert!(
+            matches!(super::status(&db, Some(&claim)), MonitorReply::Status(view) if view.claims.len() == 1)
+        );
     }
 
     #[test]

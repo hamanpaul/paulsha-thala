@@ -875,9 +875,8 @@ fn count(calls: &Rc<RefCell<Vec<String>>>, name: &str) -> usize {
     calls.borrow().iter().filter(|c| *c == name).count()
 }
 
-// 缺口：recover 完成第 17 步後 journal 的 run ID 與原始 run 不一致。
+// 續跑依 host.rs 設計建立新 run，以 recovered_from 指回原 run。
 #[test]
-#[ignore = "第 10 步故障後 recover 完成，但 journal run ID 改變"]
 fn rehearsal_step10_fault_then_recover() {
     use super::InstallerStepKind;
     let r = Rehearsal::new();
@@ -958,7 +957,8 @@ fn rehearsal_step10_fault_then_recover() {
     assert_eq!(count(&calls, &format!("remove_volume:{}", volumes[1])), 1);
 
     let run = r.journal();
-    assert_eq!(run.id.0, run_id);
+    assert_ne!(run.id.0, run_id);
+    assert_eq!(run.recovered_from.map(|id| id.0), Some(run_id));
     assert_eq!(run.step, InstallerStepKind::ReleaseLock);
     assert!(run.stopped.is_none());
 }

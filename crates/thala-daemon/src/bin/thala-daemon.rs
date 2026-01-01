@@ -208,6 +208,8 @@ fn print_build_info() {
         "build_flavor": build_flavor,
         "source_tree": source_tree,
         "schema_contract": schema_contract,
+        "daemon_protocol": thala_daemon::release::DAEMON_PROTOCOL,
+        "monitor_wire": thala_daemon::release::MONITOR_WIRE,
         "build_marker": std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER)
             .expect("build marker is valid UTF-8"),
     });
@@ -216,6 +218,8 @@ fn print_build_info() {
         "build_flavor": build_flavor,
         "source_tree": source_tree,
         "schema_contract": schema_contract,
+        "daemon_protocol": thala_daemon::release::DAEMON_PROTOCOL,
+        "monitor_wire": thala_daemon::release::MONITOR_WIRE,
     });
     println!("{info}");
 }

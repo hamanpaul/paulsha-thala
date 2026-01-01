@@ -451,6 +451,16 @@ fn daemon_build_info_reports_schema_contract() {
         .expect("run daemon --build-info");
     assert!(output.status.success());
     let info: serde_json::Value = serde_json::from_slice(&output.stdout).expect("build info JSON");
+    assert_eq!(
+        info["daemon_protocol"],
+        thala_daemon::release::DAEMON_PROTOCOL
+    );
+    assert_eq!(info["monitor_wire"], thala_daemon::release::MONITOR_WIRE);
+    assert!(info["build_flavor"].is_string());
+    assert!(info["source_tree"].is_string());
+    if cfg!(feature = "test-support") {
+        assert!(info["build_marker"].is_string());
+    }
     let range: thala_domain::release::SchemaRangeRecord =
         serde_json::from_value(info["schema_contract"]["range"].clone()).expect("schema range");
     assert_eq!(range, thala_daemon::release::daemon_schema_range());

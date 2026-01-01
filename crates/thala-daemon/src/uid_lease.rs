@@ -1880,6 +1880,171 @@ fn scan_proc_uids_reading(
     Ok(pids)
 }
 
+// 直接部署回收的準備函式；接線由後續工作處理。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod direct_process {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum ProcessClass {
+        Inside,
+        Outside,
+        Zombie,
+    }
+    #[derive(Debug)]
+    pub(super) struct Process {
+        pub(super) pid: u32,
+        pub(super) start: u64,
+        pub(super) class: ProcessClass,
+        uids: Vec<u32>,
+        cgroup: Option<PathBuf>,
+    }
+
+    fn parse_cgroup(text: &str) -> Option<PathBuf> {
+        let path = Path::new(text.lines().find_map(|line| line.strip_prefix("0::"))?);
+        if !path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return None;
+        }
+        Some(path.to_path_buf())
+    }
+    pub(super) fn deployment_cgroup_at(root: &Path) -> Option<PathBuf> {
+        let path = parse_cgroup(&fs::read_to_string(root.join("self/cgroup")).ok()?)?;
+        (path != Path::new("/")).then_some(path)
+    }
+    pub(super) fn cgroup_contains(group: &Path, process: &Path) -> bool {
+        process.starts_with(group)
+    }
+    fn identity(root: &Path, pid: u32) -> io::Result<(Vec<u32>, char, u64)> {
+        let dir = root.join(pid.to_string());
+        let status = fs::read_to_string(dir.join("status"))?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "程序身分格式錯誤");
+        let uids: Vec<u32> = status
+            .lines()
+            .find_map(|s| s.strip_prefix("Uid:"))
+            .ok_or_else(invalid)?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map_err(|_| invalid())?;
+        if uids.len() != 4 {
+            return Err(invalid());
+        }
+        let state = status
+            .lines()
+            .find_map(|s| s.strip_prefix("State:"))
+            .and_then(|s| s.trim().chars().next())
+            .ok_or_else(invalid)?;
+        let stat = fs::read_to_string(dir.join("stat"))?;
+        let start = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+            .ok_or_else(invalid)?
+            .parse()
+            .map_err(|_| invalid())?;
+        Ok((uids, state, start))
+    }
+    fn process_cgroup(root: &Path, pid: u32) -> Option<PathBuf> {
+        parse_cgroup(&fs::read_to_string(root.join(pid.to_string()).join("cgroup")).ok()?)
+    }
+    pub(super) fn classify_processes_at(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+    ) -> io::Result<Vec<Process>> {
+        let mut result = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let (uids, state, start) = match identity(root, pid) {
+                Ok(value) => value,
+                Err(e) if crate::isolation_run::proc_entry_vanished(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            if !uids.contains(&uid) {
+                continue;
+            }
+            let cgroup = process_cgroup(root, pid);
+            let class = if state == 'Z' {
+                ProcessClass::Zombie
+            } else if cgroup.as_ref().is_some_and(|p| cgroup_contains(group, p)) {
+                ProcessClass::Inside
+            } else {
+                ProcessClass::Outside
+            };
+            result.push(Process {
+                pid,
+                start,
+                class,
+                uids,
+                cgroup,
+            });
+        }
+        result.sort_by_key(|p| p.pid);
+        Ok(result)
+    }
+    pub(super) fn signal_checked_at<H>(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+        process: &Process,
+        mut open: impl FnMut(u32) -> io::Result<H>,
+        mut signal: impl FnMut(H) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if process.class != ProcessClass::Inside {
+            return Ok(());
+        }
+        let handle = open(process.pid)?;
+        let Ok((uids, state, start)) = identity(root, process.pid) else {
+            return Ok(());
+        };
+        if !uids.contains(&uid)
+            || uids != process.uids
+            || state == 'Z'
+            || start != process.start
+            || !process_cgroup(root, process.pid)
+                .is_some_and(|p| cgroup_contains(group, &p) && Some(p) == process.cgroup)
+        {
+            return Ok(());
+        }
+        signal(handle)
+    }
+
+    pub(super) fn signal_process(
+        root: &Path,
+        uid: u32,
+        group: &Path,
+        process: &Process,
+    ) -> io::Result<()> {
+        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+        signal_checked_at(
+            root,
+            uid,
+            group,
+            process,
+            |pid| {
+                let pid = i32::try_from(pid)
+                    .ok()
+                    .and_then(Pid::from_raw)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PID 超出範圍"))?;
+                pidfd_open(pid, PidfdFlags::empty()).map_err(Into::into)
+            },
+            |fd| pidfd_send_signal(fd, Signal::KILL).map_err(Into::into),
+        )
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+use direct_process::*;
+
 fn kill_uid(uid: u32) {
     #[cfg(any(test, feature = "test-support"))]
     if fake_pid_override().is_some() {
@@ -2327,6 +2492,120 @@ mod tests {
         );
         let error = scan_proc_uids_reading(root.path(), 24100, read(libc::EACCES)).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_deployment_process_identity_and_signal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        assert!(deployment_cgroup_at(path).is_none());
+        fs::create_dir(path.join("self")).unwrap();
+        fs::write(path.join("self/cgroup"), "1:name:/x\n").unwrap();
+        assert!(deployment_cgroup_at(path).is_none());
+        fs::write(path.join("self/cgroup"), "0::/\n").unwrap();
+        assert!(deployment_cgroup_at(path).is_none());
+        fs::write(path.join("self/cgroup"), "0::/a/b\n").unwrap();
+        let group = deployment_cgroup_at(path).unwrap();
+        assert!(cgroup_contains(&group, Path::new("/a/b/c")));
+        assert!(!cgroup_contains(&group, Path::new("/a/bc")));
+        let write = |pid: u32, uid: u32, state: char, start: u64, group: Option<&str>| {
+            let dir = path.join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("status"),
+                format!("State:\t{state}\nUid:\t{uid} {uid} {uid} {uid}\n"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("stat"),
+                format!(
+                    "{pid} (test name) {state} {} {start} 0",
+                    vec!["0"; 18].join(" ")
+                ),
+            )
+            .unwrap();
+            if let Some(group) = group {
+                fs::write(dir.join("cgroup"), format!("0::{group}\n")).unwrap();
+            }
+        };
+        write(1, 42, 'S', 10, Some("/a/b/c"));
+        write(2, 42, 'S', 20, Some("/a/bc"));
+        write(3, 42, 'S', 30, None);
+        write(4, 42, 'Z', 40, Some("/else"));
+        write(5, 99, 'S', 50, Some("/a/b"));
+        let processes = classify_processes_at(path, 42, &group).unwrap();
+        assert_eq!(
+            processes.iter().map(|p| p.class).collect::<Vec<_>>(),
+            vec![
+                ProcessClass::Inside,
+                ProcessClass::Outside,
+                ProcessClass::Outside,
+                ProcessClass::Zombie
+            ]
+        );
+        let mut sent = Vec::new();
+        for process in &processes {
+            signal_checked_at(path, 42, &group, process, Ok, |handle| {
+                sent.push(handle);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(sent, vec![1]);
+        for (uid, start, cg) in [(42, 11, "/a/b/c"), (43, 10, "/a/b/c"), (42, 10, "/else")] {
+            write(1, uid, 'S', start, Some(cg));
+            signal_checked_at(path, 42, &group, &processes[0], Ok, |_| {
+                panic!("不應送訊號")
+            })
+            .unwrap();
+        }
+        write(1, 42, 'S', 10, Some("/a/b/c"));
+        let mut sent_handle = None;
+        signal_checked_at(
+            path,
+            42,
+            &group,
+            &processes[0],
+            |_| Ok(1234),
+            |handle| {
+                // 核對完成後 PID 已被重用；訊號仍只交給先前取得的 handle。
+                write(1, 99, 'S', 99, Some("/else"));
+                sent_handle = Some(handle);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent_handle, Some(1234));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_process_rechecks_identity_after_open() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("12");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("status"), "State: S\nUid: 42 42 42 42\n").unwrap();
+        fs::write(
+            dir.join("stat"),
+            format!("12 (test) S {} 10", vec!["0"; 18].join(" ")),
+        )
+        .unwrap();
+        fs::write(dir.join("cgroup"), "0::/a/b\n").unwrap();
+        let group = Path::new("/a/b");
+        let processes = classify_processes_at(root.path(), 42, group).unwrap();
+        signal_checked_at(
+            root.path(),
+            42,
+            group,
+            &processes[0],
+            |_| {
+                fs::write(dir.join("status"), "State: S\nUid: 43 43 43 43\n")?;
+                Ok(())
+            },
+            |_| panic!("程序身分變更後不得送訊號"),
+        )
+        .unwrap();
     }
 
     fn config_at(root: &Path) -> DaemonConfig {

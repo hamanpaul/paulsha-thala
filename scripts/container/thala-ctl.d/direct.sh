@@ -10,6 +10,9 @@
 # thala_ctl_runtime_validate <build-id>：驗證匯出所需檔案；失敗回傳非 0。
 # thala_ctl_runtime_switch <build-id>：印出先前目標，回傳切換腳本的退出碼。
 # thala_ctl_runtime_builtin_release <build-id>：印出 release；無效時回傳非 0。
+# thala_ctl_runtime_upgrade_record write <previous_runtime> <runtime> <image> <image_id> <backup> <previous_release> <drain_owned> <drain_opened_seq> <force> <created_unix>：前六項為字串，drain_owned、force 為 true／false，序號及時間為非負整數。
+# thala_ctl_runtime_upgrade_record get <欄位>：僅接受上述十個欄位；不存在、格式錯誤或缺欄位回傳非 0。
+# thala_ctl_runtime_upgrade_record consume：封存紀錄，成功回傳 0；檔案不存在或封存失敗回傳非 0。
 thala_ctl_is_direct() { [[ "${THALA_DEPLOYMENT:-container}" == direct ]]; }
 
 thala_ctl_direct_require_env() {
@@ -124,5 +127,64 @@ try:
     print(release)
 except (OSError, ValueError, KeyError, TypeError):
     raise SystemExit(1)
+PYCODE
+}
+
+# 升級紀錄固定保存在直接部署設定檔旁。
+thala_ctl_runtime_upgrade_record() {
+  python3 -I - "${THALA_DIRECT_CONFIG:?}" "$@" <<'PYCODE'
+import datetime, json, os, sys, tempfile
+
+config, *args = sys.argv[1:]
+path = os.path.join(os.path.dirname(config), 'runtime-upgrade.json')
+keys = ('previous_runtime', 'runtime', 'image', 'image_id', 'backup',
+        'previous_release', 'drain_owned', 'drain_opened_seq', 'force', 'created_unix')
+tmp = None
+try:
+    if args[0] == 'write' and len(args) == 11:
+        values = args[1:]
+        for i in (6, 8):
+            if values[i] not in ('true', 'false'):
+                raise ValueError('無效的布林值')
+            values[i] = values[i] == 'true'
+        for i in (7, 9):
+            if not values[i].isascii() or not values[i].isdigit():
+                raise ValueError('無效的整數')
+            values[i] = int(values[i])
+        fd, tmp = tempfile.mkstemp(prefix='.runtime-upgrade.', dir=os.path.dirname(path))
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(dict(zip(keys, values)), f, ensure_ascii=False, indent=2)
+            f.write('\n')
+        os.replace(tmp, path)
+        tmp = None
+    elif args[0] == 'get' and len(args) == 2 and args[1] in keys:
+        with open(path, encoding='utf-8') as f:
+            record = json.load(f)
+        if not isinstance(record, dict) or any(k not in record for k in keys):
+            raise ValueError('紀錄缺少欄位')
+        for i, key in enumerate(keys):
+            value = record[key]
+            if (i < 6 and not isinstance(value, str) or
+                i in (6, 8) and type(value) is not bool or
+                i in (7, 9) and (type(value) is not int or value < 0)):
+                raise ValueError('紀錄欄位型別錯誤')
+        value = record[args[1]]
+        print(str(value).lower() if isinstance(value, bool) else value)
+    elif args == ['consume']:
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        destination = os.path.join(os.path.dirname(path), 'runtime-upgrade.rolled-back-' + stamp + '.json')
+        os.rename(path, destination)
+    else:
+        raise ValueError('無效的升級紀錄操作')
+except (OSError, ValueError, TypeError, IndexError) as e:
+    print(str(e), file=sys.stderr)
+    raise SystemExit(1)
+finally:
+    if tmp is not None:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 PYCODE
 }

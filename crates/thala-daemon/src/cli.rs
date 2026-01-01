@@ -225,6 +225,7 @@ struct OutputOptions {
 pub(crate) enum CliError {
     Input(&'static str),
     Rejected(&'static str),
+    ConfigRejected(String),
     DrainTimeout {
         active_jobs: Vec<String>,
         pending_git_operations: Vec<String>,
@@ -253,16 +254,17 @@ impl CliError {
     fn exit_code(&self) -> u8 {
         match self {
             Self::Input(_) => 2,
-            Self::Rejected(_) => 3,
+            Self::Rejected(_) | Self::ConfigRejected(_) => 3,
             Self::DrainTimeout { .. } => 5,
             Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
             Self::Health { code, .. } => *code,
         }
     }
 
-    fn message(&self) -> &'static str {
+    fn message(&self) -> &str {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
+            Self::ConfigRejected(message) => message,
             Self::Health { detail, .. } => detail,
             Self::DrainTimeout { .. } => "排空逾時",
             Self::Store => "資料庫操作失敗",
@@ -289,7 +291,7 @@ pub fn run(
     )
 }
 
-fn run_with_output(
+pub(crate) fn run_with_output(
     arguments: impl IntoIterator<Item = OsString>,
     config_from_environment: Option<OsString>,
     environment: BTreeMap<String, String>,

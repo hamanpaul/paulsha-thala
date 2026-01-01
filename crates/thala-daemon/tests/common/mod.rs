@@ -1376,6 +1376,7 @@ pub(super) fn daemon_config(
         table.skill_usage_reporting = false;
     }
     Ok(thala_daemon::config::DaemonConfig {
+        run_dir: None,
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),
         harness_tables,

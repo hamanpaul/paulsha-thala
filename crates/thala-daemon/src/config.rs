@@ -155,6 +155,9 @@ pub struct DaemonConfig {
     pub job_git_identity: (String, String),
     pub powershell_bin: String,
     pub inherited_env: BTreeMap<String, String>,
+    /// 行程啟動時注入的執行目錄，不寫入設定檔。
+    #[serde(skip)]
+    pub run_dir: Option<std::ffi::OsString>,
     pub toolchain_executables: BTreeMap<String, String>,
     // M4 additive（§4.11 的 DaemonConfig additive 清單）。每個欄位都有 serde 預設值，
     // 既有設定檔不需修改即可載入（`deny_unknown_fields` 下仍須逐欄宣告）。

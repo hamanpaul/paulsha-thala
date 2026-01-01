@@ -198,10 +198,16 @@ fn print_build_info() {
         "release"
     };
     let source_tree = option_env!("THALA_BUILD_SOURCE_TREE").unwrap_or("unknown");
+    let schema_contract = serde_json::json!({
+        "range": thala_daemon::release::daemon_schema_range(),
+        "migration_target": thala_store::migrate::MIGRATIONS.last()
+            .expect("至少需要一個正式 migration").0,
+    });
     #[cfg(feature = "test-support")]
     let info = serde_json::json!({
         "build_flavor": build_flavor,
         "source_tree": source_tree,
+        "schema_contract": schema_contract,
         "build_marker": std::str::from_utf8(THALA_TEST_SUPPORT_BUILD_MARKER)
             .expect("build marker is valid UTF-8"),
     });
@@ -209,6 +215,7 @@ fn print_build_info() {
     let info = serde_json::json!({
         "build_flavor": build_flavor,
         "source_tree": source_tree,
+        "schema_contract": schema_contract,
     });
     println!("{info}");
 }

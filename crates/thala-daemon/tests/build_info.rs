@@ -442,3 +442,19 @@ fn runtime_base_revision_follows_package_install_and_reaches_targets() {
         assert!(!body.contains("THALA_BUILD_SOURCE_TREE="), "{target}");
     }
 }
+
+#[test]
+fn daemon_build_info_reports_schema_contract() {
+    let output = Command::new(env!("CARGO_BIN_EXE_thala-daemon"))
+        .arg("--build-info")
+        .output()
+        .expect("run daemon --build-info");
+    assert!(output.status.success());
+    let info: serde_json::Value = serde_json::from_slice(&output.stdout).expect("build info JSON");
+    let range: thala_domain::release::SchemaRangeRecord =
+        serde_json::from_value(info["schema_contract"]["range"].clone()).expect("schema range");
+    assert_eq!(range, thala_daemon::release::daemon_schema_range());
+    let target = thala_store::migrate::MIGRATIONS.last().unwrap().0;
+    assert_eq!(info["schema_contract"]["migration_target"], target);
+    assert!(range.writable_max >= target);
+}

@@ -199,6 +199,8 @@ root 安裝的預設值為：
 | harness wrapper 內部的真正 CLI | wrapper 自身所在產物。 | `docker/harness/agy-wrapper.sh`、`pi-wrapper.sh`、`copilot-wrapper.sh`。 |
 | 判斷金鑰、body 與掃描範圍 | 憑證來源、快取與工作區設定。 | `judgment_provider/key.rs`、`jev.rs`、`scan.rs`。 |
 
+**A2-1 實作（已落地）**：`docker/generate-default-config.py` 新增 `--root-prefix`（預設空字串）與 `--program-prefix`（預設 `/opt`），是唯一的產生規則。由 `--root-prefix` 推導：`paths` 全部 19 欄（`/state`、`/claim/*`、`/skills/current`、`/run/thala-cred-src`、`/run/thala/cred`、`/releases`、`/git/.thala-import`）與 `repo_dir`（`/git/repo`）。由 `--program-prefix` 推導：`inherited_env.PATH` 的四個程式目錄、`RUSTUP_HOME`，以及 `toolchain_executables` 的 `cargo`、`rustc`、`node`。`/usr/*` 系統工具與 `/etc/thala/daemon.json`、`daemon`／probe／builtin release／vendor 等程式內固定路徑不在本切片（後者屬 A2-3，`config.rs` 的 serde 預設維持容器值，載入端不變）。預設值輸出與引入前逐欄相同，由 `crates/thala-daemon/tests/m6_a2_path_derivation.rs` 對照 `tests/fixtures/default-config.golden.json` 驗證，同檔另測非預設前綴下上述每個路徑都落在前綴內。
+
 Docker 產生器保留現有路徑預設。Local 正式設定必須明列所有正式來源，不得退回操作者 HOME。
 
 ### 3.6 UID 範圍與碰撞檢查

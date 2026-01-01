@@ -2,8 +2,8 @@
 use super::*;
 use crate::facts;
 use thala_domain::scheduling::{
-    scheduling_activation_input_digest, ProfileNameKind, SchedulingEventIntent,
-    SchedulingEventKind, SchedulingEventOutcome, SchedulingPolicyRecord,
+    scheduling_activation_input_digest, scheduling_deactivation_input_digest, ProfileNameKind,
+    SchedulingEventIntent, SchedulingEventKind, SchedulingEventOutcome, SchedulingPolicyRecord,
 };
 
 /// 保存不可覆寫的調度策略版本。
@@ -67,19 +67,60 @@ pub fn activate_scheduling_policy(
             detail: serde_json::json!({"previous_activated_seq": expected_active_seq}),
         };
         insert_scheduling_event(tx, &intent, now_unix, || {
-            let current: Option<i64> = tx.query_row(
-                "SELECT max(recorded_seq) FROM scheduling_events WHERE kind = 'policy_activated'",
-                [],
-                |r| r.get(0),
-            )?;
-            let current = current
-                .map(|s| {
-                    u64::try_from(s)
-                        .map(Seq)
-                        .map_err(|e| StoreError::InvalidData(e.to_string()))
-                })
-                .transpose()?;
+            let current = facts::load_scheduling_state_seq(tx)?;
             if current != expected_active_seq {
+                return Err(m5::refused("策略已被其他操作切換"));
+            }
+            Ok(())
+        })
+    })
+}
+/// 以預期狀態序號停用目前啟用的策略；停用後回到沒有策略的行為。
+pub fn deactivate_scheduling_policy(
+    conn: &rusqlite::Connection,
+    expected_state_seq: Seq,
+    reason: &NonEmptyString,
+    now_unix: u64,
+) -> Result<SchedulingEventOutcome, StoreError> {
+    immediate(conn, |tx| {
+        require_no_release_switch(tx)?;
+        let input_digest = scheduling_deactivation_input_digest(expected_state_seq);
+        // 重送時目前狀態已是該停用事件，因此從事件本身取得被停用的策略與 profile。
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT policy_digest, profile FROM scheduling_events WHERE kind = 'policy_deactivated' AND input_digest = ?1 AND reason = ?2",
+                params![input_digest.to_string(), reason.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (digest, profile) = match existing {
+            Some(found) => found,
+            None => {
+                let active = facts::load_active_scheduling_policy(tx)?
+                    .ok_or_else(|| m5::refused("目前沒有啟用的調度策略"))?;
+                (
+                    active.version.policy_digest.to_string(),
+                    serde_json::to_value(active.profile)?
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            }
+        };
+        let intent = SchedulingEventIntent {
+            kind: SchedulingEventKind::PolicyDeactivated,
+            input_digest,
+            reason: reason.clone(),
+            claim: None,
+            job: None,
+            successor: None,
+            policy_digest: Some(serde_json::from_value(serde_json::Value::String(digest))?),
+            profile: Some(serde_json::from_value(serde_json::Value::String(profile))?),
+            authorization_version: None,
+            detail: serde_json::json!({"expected_state_seq": expected_state_seq}),
+        };
+        insert_scheduling_event(tx, &intent, now_unix, || {
+            if facts::load_scheduling_state_seq(tx)? != Some(expected_state_seq) {
                 return Err(m5::refused("策略已被其他操作切換"));
             }
             Ok(())
@@ -135,8 +176,11 @@ pub fn record_scheduling_event_tx(
     intent: &SchedulingEventIntent,
     now_unix: u64,
 ) -> Result<SchedulingEventOutcome, StoreError> {
-    if intent.kind == SchedulingEventKind::PolicyActivated {
-        return Err(m5::refused("策略啟用必須使用啟用操作"));
+    if matches!(
+        intent.kind,
+        SchedulingEventKind::PolicyActivated | SchedulingEventKind::PolicyDeactivated
+    ) {
+        return Err(m5::refused("策略啟用與停用必須使用專用操作"));
     }
     insert_scheduling_event(tx, intent, now_unix, || {
         if let Some(claim) = &intent.claim {

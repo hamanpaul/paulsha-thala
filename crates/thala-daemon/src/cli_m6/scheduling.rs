@@ -1,4 +1,4 @@
-//! `thala scheduling validate|show|history|apply`（設計 `docs/m6-design/wp-b0-dynamic-scheduling.md` §3.4）。
+//! `thala scheduling validate|show|history|apply|deactivate`（設計 `docs/m6-design/wp-b0-dynamic-scheduling.md` §3.4）。
 //!
 //! validate、show、history 不寫入 DB；apply 先做全部驗證，通過後才開寫入連線。
 //! 本命令只提供操作入口，不自動啟用策略，也不讀 `DaemonConfig.scheduling_policy`。
@@ -72,6 +72,15 @@ enum SchedulingCommand {
         #[command(flatten)]
         output: Output,
     },
+    #[command(about = "停用目前啟用的策略，回到沒有策略的行為")]
+    Deactivate {
+        #[arg(long, help = "預期的目前狀態序號（show 的 state_seq）")]
+        expected_active_seq: u64,
+        #[arg(long, help = "停用原因")]
+        reason: String,
+        #[command(flatten)]
+        output: Output,
+    },
 }
 
 pub(super) fn run(args: &SchedulingArgs, config: &DaemonConfig) -> Result<String, CliError> {
@@ -93,6 +102,11 @@ pub(super) fn run(args: &SchedulingArgs, config: &DaemonConfig) -> Result<String
             reason,
             output.text,
         ),
+        SchedulingCommand::Deactivate {
+            expected_active_seq,
+            reason,
+            output,
+        } => deactivate(config, Seq(*expected_active_seq), reason, output.text),
     }
 }
 
@@ -391,8 +405,8 @@ fn seq_value(seq: Option<Seq>) -> Value {
 
 fn show(config: &DaemonConfig, text: bool) -> Result<String, CliError> {
     let connection = open_read(config)?;
-    let active = thala_store::facts::load_active_scheduling_policy(&connection)
-        .map_err(|_| CliError::Store)?;
+    let (active, state_seq) =
+        thala_store::facts::load_scheduling_snapshot(&connection).map_err(|_| CliError::Store)?;
     let active = active.map_or(Value::Null, |a| {
         json!({
             "revision": a.version.revision,
@@ -403,7 +417,10 @@ fn show(config: &DaemonConfig, text: bool) -> Result<String, CliError> {
             "reason": a.reason.as_str(),
         })
     });
-    render(&json!({ "active": active }), text)
+    render(
+        &json!({ "active": active, "state_seq": seq_value(state_seq) }),
+        text,
+    )
 }
 
 fn history(config: &DaemonConfig, limit: u32, text: bool) -> Result<String, CliError> {
@@ -478,12 +495,12 @@ fn store_error(error: StoreError, config: &DaemonConfig, text: bool) -> CliError
         StoreError::InvalidData(message) if message.starts_with("REFUSED") => {
             let current = open_read(config)
                 .ok()
-                .and_then(|c| thala_store::facts::load_active_scheduling_policy(&c).ok())
+                .and_then(|c| thala_store::facts::load_scheduling_state_seq(&c).ok())
                 .flatten()
-                .map(|a| a.activated_seq.0.to_string())
+                .map(|seq| seq.0.to_string())
                 .unwrap_or_else(|| "none".into());
             rejected(
-                format!("{message}（目前啟用序號：{current}）"),
+                format!("{message}（目前啟用序號（state_seq）：{current}）"),
                 Some(current),
             )
         }
@@ -541,6 +558,36 @@ fn apply(
             "profile": profile,
             "warnings": warnings,
         }),
+        text,
+    )
+}
+
+fn deactivate(
+    config: &DaemonConfig,
+    expected: Seq,
+    reason: &str,
+    text: bool,
+) -> Result<String, CliError> {
+    let reason = NonEmptyString::new(reason).map_err(|_| CliError::Input("--reason 不得為空"))?;
+    let connection = thala_store::connection::open_checked(
+        Path::new(&config.paths.state_db),
+        &crate::cli::current_schema_range(),
+        true,
+    )
+    .map_err(|_| CliError::Store)?;
+    let outcome = thala_store::write::deactivate_scheduling_policy(
+        &connection,
+        expected,
+        &reason,
+        now_unix(),
+    )
+    .map_err(|e| store_error(e, config, text))?;
+    let (seq, resent) = match outcome {
+        SchedulingEventOutcome::Inserted(seq) => (seq, false),
+        SchedulingEventOutcome::Duplicate(seq) => (seq, true),
+    };
+    render(
+        &json!({"deactivated": true, "resent": resent, "state_seq": seq.0}),
         text,
     )
 }

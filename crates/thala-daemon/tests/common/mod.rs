@@ -1386,6 +1386,7 @@ pub(super) fn daemon_config(
             (Persona::Reviewer, (TEST_JOB_UID, TEST_JOB_GID)),
         ]),
         core_uid: Some((TEST_CORE_UID, TEST_CORE_GID)),
+        monitor_consumer: None,
         same_uid_execution_enabled: true,
         discovery_concurrency: 1,
         launch_quota_max_age_secs: 3600,

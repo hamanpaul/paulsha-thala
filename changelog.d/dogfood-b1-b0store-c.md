@@ -1,0 +1,1 @@
+- daemon 測試的 schema 版本隨 migration 清單推導，並在 M3 降版夾具清除後續 migration 建立的表與觸發器。

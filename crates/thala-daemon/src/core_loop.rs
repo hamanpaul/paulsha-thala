@@ -4798,19 +4798,8 @@ mod tests {
             connection
                 .pragma_update(None, "foreign_keys", false)
                 .unwrap();
-            // 0006 adds triggers on existing tables (INSERT guards and mutation-audit triggers);
-            // remove them and the 0006 tables first, so the downgrade to M3 stays consistent.
-            let m5_sql = thala_store::migrate::MIGRATIONS[5].1;
-            for trigger in m5_sql
-                .lines()
-                .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
-                .filter_map(|line| line.split_whitespace().next())
-            {
-                connection
-                    .execute_batch(&format!("DROP TRIGGER {trigger}"))
-                    .unwrap();
-            }
-            // M5 WP3：store 連線另有 TEMP 稽核觸發器（install_mutation_attest），同樣屬 0006 產物。
+            // 移除 0005 之後各 migration 建立的表與觸發器，才能重跑 migration。
+            // store 連線另有 TEMP 稽核觸發器，須先移除。
             for table in thala_store::immutability::MUTATION_ATTEST_TABLES {
                 for op in ["insert", "update", "delete"] {
                     connection
@@ -4820,15 +4809,26 @@ mod tests {
                         .unwrap();
                 }
             }
-            let m5_tables = m5_sql
-                .lines()
-                .filter_map(|line| line.strip_prefix("CREATE TABLE "))
-                .filter_map(|line| line.split_whitespace().next())
-                .collect::<Vec<_>>();
-            for table in m5_tables.into_iter().rev() {
-                connection
-                    .execute_batch(&format!("DROP TABLE {table}"))
-                    .unwrap();
+            for (_, sql) in thala_store::migrate::MIGRATIONS[5..].iter().rev() {
+                for trigger in sql
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
+                    .filter_map(|line| line.split_whitespace().next())
+                {
+                    connection
+                        .execute_batch(&format!("DROP TRIGGER {trigger}"))
+                        .unwrap();
+                }
+                let tables = sql
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+                    .filter_map(|line| line.split_whitespace().next())
+                    .collect::<Vec<_>>();
+                for table in tables.into_iter().rev() {
+                    connection
+                        .execute_batch(&format!("DROP TABLE {table}"))
+                        .unwrap();
+                }
             }
             let tables = thala_store::migrate::MIGRATIONS[4]
                 .1

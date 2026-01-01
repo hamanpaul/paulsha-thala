@@ -44,7 +44,7 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
         release: ReleaseId(sha.to_string()[..16].into()),
         source_tree: Some(BuildId(Digest([7; 32]))),
         binary_sha256: sha,
-        schema_version: 6,
+        schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         daemon_protocol: 1,
         monitor_wire: 3,
         envelope_format: 1,
@@ -122,7 +122,13 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
     assert!(thala_daemon::release::current_compatible(&config));
     drop(daemon);
     let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
-    connection.pragma_update(None, "user_version", 7).unwrap();
+    connection
+        .pragma_update(
+            None,
+            "user_version",
+            thala_store::migrate::fixture_schema_version(),
+        )
+        .unwrap();
     assert!(!thala_daemon::release::current_compatible(&config));
     let error = thala_daemon::release::startup(&config, &connection).unwrap_err();
     assert!(
@@ -131,7 +137,13 @@ fn managed_local_daemon_initializes_and_runs_selected_core_then_refuses_missing_
             .contains("current release missing or incompatible"),
         "{error}"
     );
-    connection.pragma_update(None, "user_version", 6).unwrap();
+    connection
+        .pragma_update(
+            None,
+            "user_version",
+            thala_store::migrate::MIGRATIONS.last().unwrap().0,
+        )
+        .unwrap();
     assert!(thala_daemon::release::current_compatible(&config));
     thala_daemon::release::startup(&config, &connection).unwrap();
     drop(connection);

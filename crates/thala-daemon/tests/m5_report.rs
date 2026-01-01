@@ -2522,7 +2522,7 @@ fn promote_build(fixture: &Fixture, build: BuildId, linked_request: bool) {
             release: release.clone(),
             source_tree: Some(build),
             binary_sha256: digest,
-            schema_version: 6,
+            schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
             daemon_protocol: 1,
             monitor_wire: 1,
             envelope_format: 1,

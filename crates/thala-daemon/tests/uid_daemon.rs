@@ -1486,7 +1486,7 @@ fn managed_root_docker_socket_uses_release_probe_uid() {
         release: ReleaseId(sha.to_string()[..16].into()),
         source_tree: Some(BuildId(Digest([7; 32]))),
         binary_sha256: sha,
-        schema_version: 6,
+        schema_version: thala_store::migrate::MIGRATIONS.last().unwrap().0,
         daemon_protocol: 1,
         monitor_wire: 3,
         envelope_format: 1,

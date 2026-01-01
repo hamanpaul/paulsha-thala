@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "handoff.rs"]
+pub(super) mod handoff;
+
 use super::*;
 use clap::{Parser, Subcommand};
 use serde::{de::DeserializeOwned, Serialize};
@@ -973,6 +977,10 @@ pub(super) enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    Handoff {
+        #[arg(long)]
+        config: PathBuf,
+    },
     Run {
         #[arg(long, value_parser = ["fixture", "cortex"])]
         legacy: String,
@@ -1135,6 +1143,54 @@ fn run_cli_inner(
             Err(error) => {
                 eprintln!("REFUSED {error}");
                 4
+            }
+        };
+    }
+    if let Command::Handoff { ref config } = command {
+        let result = (|| -> Result<_, String> {
+            let config = if config.is_absolute() {
+                config.clone()
+            } else {
+                current_dir.join(config)
+            };
+            let (config, _) = read_cortex_config(&config).map_err(|e| e.to_string())?;
+            let state = environment
+                .get("THALA_INSTALLER_STATE")
+                .ok_or("缺少 THALA_INSTALLER_STATE")?;
+            let state = PathBuf::from(state);
+            let state = if state.is_absolute() {
+                state
+            } else {
+                current_dir.join(state)
+            };
+            let state = checked_path(&state).map_err(|e| e.to_string())?;
+            let mut components = Path::new(&config.instance).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                return Err("instance 必須是單一目錄名稱".into());
+            }
+            let expected = config
+                .adapter
+                .home
+                .join(".local/state/thala-installer")
+                .join(&config.instance);
+            if state != expected {
+                return Err("state 路徑與綁定不符".into());
+            }
+            handoff::read_marker(&state)
+        })();
+        return match result {
+            Ok(marker) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"present": marker.is_some(), "marker": marker})
+                );
+                0
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                1
             }
         };
     }
@@ -1325,7 +1381,8 @@ fn dispatch_with_target(
                 Command::Status
                 | Command::Signoff { .. }
                 | Command::Freeze { .. }
-                | Command::Rehearse { .. } => {
+                | Command::Rehearse { .. }
+                | Command::Handoff { .. } => {
                     unreachable!()
                 }
             };

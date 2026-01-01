@@ -171,6 +171,8 @@ mod replacement_journal;
 #[cfg(all(test, unix, feature = "test-support"))]
 #[path = "installer/replacement_journal_tests.rs"]
 mod replacement_journal_tests;
+#[cfg(all(test, unix, feature = "test-support"))]
+use host::handoff;
 #[cfg(all(unix, any(feature = "test-support", feature = "replacement-install")))]
 #[path = "installer/host.rs"]
 mod host;
@@ -272,3 +274,7 @@ fn c9_installer_kill_point_is_test_support_only() {
     );
     assert_eq!(code, 2);
 }
+
+#[cfg(all(test, unix, feature = "test-support"))]
+#[path = "installer/handoff_tests.rs"]
+mod handoff_tests;

@@ -310,3 +310,302 @@ fn snapshots_detect_changed_row_contents() {
         );
     }
 }
+
+#[test]
+fn scheduling_events_round_trip_and_rollback() {
+    use thala_domain::scheduling::{SchedulingEventIntent, SchedulingEventKind};
+    let mut conn = open_in_memory().unwrap();
+    let event = SchedulingEventIntent {
+        kind: SchedulingEventKind::SelectionAsked,
+        input_digest: thala_domain::digest::Digest::of(&"輸入"),
+        reason: NonEmptyString::new("原因").unwrap(),
+        claim: Some("missing".into()),
+        job: None,
+        successor: None,
+        policy_digest: None,
+        profile: None,
+        authorization_version: None,
+        detail: serde_json::json!({}),
+    };
+    assert!(write::record_scheduling_event(&conn, &event, 1).is_err());
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    assert!(write::record_scheduling_event_tx(&tx, &event, 1).is_err());
+    tx.rollback().unwrap();
+    assert!(facts::load_scheduling_events(&conn, None, None)
+        .unwrap()
+        .is_empty());
+}
+
+fn event_fixture(conn: &rusqlite::Connection) {
+    conn.execute_batch("INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq) VALUES ('s',1,'{}','d',1);
+        INSERT INTO workflows VALUES ('w','generate_select',1,'{}');
+        INSERT INTO claims(claim_id,root_claim_id,repo,target_branch,spec_id,spec_version,workflow_identity,authorization_version,created_seq) VALUES ('a','a','r','b','s',1,'w',1,2),('b','b','r','b','s',1,'w',1,3);
+        INSERT INTO authorization(claim_id,version,content_json,content_digest,created_seq) VALUES ('a',1,'{}','d',4);
+        INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) VALUES ('j',1,'a','s','builder','x','x','bash','d','d','{}','d','r',0,'ready',1,0,5),('k',1,'b','s','builder','x','x','bash','d','d','{}','d','r',0,'ready',1,0,6);").unwrap();
+    for (table, count) in [
+        ("specs", 1),
+        ("workflows", 1),
+        ("claims", 2),
+        ("authorization", 1),
+        ("jobs", 2),
+    ] {
+        write::witness_bump(conn, table, count).unwrap();
+    }
+}
+
+fn asked(claim: &str) -> thala_domain::scheduling::SchedulingEventIntent {
+    use thala_domain::scheduling::{SchedulingEventIntent, SchedulingEventKind};
+    SchedulingEventIntent {
+        kind: SchedulingEventKind::SelectionAsked,
+        input_digest: thala_domain::digest::Digest::of(&"x"),
+        reason: NonEmptyString::new("原因").unwrap(),
+        claim: Some(claim.into()),
+        job: None,
+        successor: None,
+        policy_digest: None,
+        profile: None,
+        authorization_version: None,
+        detail: serde_json::json!({"a":1}),
+    }
+}
+
+#[test]
+fn event_deduplication_filters_and_validation() {
+    use thala_domain::{job::JobRef, scheduling::SchedulingEventKind};
+    let conn = open_in_memory().unwrap();
+    event_fixture(&conn);
+    let event = asked("a");
+    let seq = match write::record_scheduling_event(&conn, &event, 5).unwrap() {
+        SchedulingEventOutcome::Inserted(s) => s,
+        _ => panic!(),
+    };
+    assert_eq!(
+        write::record_scheduling_event(&conn, &event, 6).unwrap(),
+        SchedulingEventOutcome::Duplicate(seq)
+    );
+    let mut different = event.clone();
+    different.detail = serde_json::json!({"a":2});
+    assert!(write::record_scheduling_event(&conn, &different, 6).is_err());
+    different = event.clone();
+    different.reason = NonEmptyString::new("另一原因").unwrap();
+    write::record_scheduling_event(&conn, &different, 6).unwrap();
+    let mut other = asked("b");
+    other.reason = NonEmptyString::new("第三原因").unwrap();
+    write::record_scheduling_event(&conn, &other, 7).unwrap();
+    let events = facts::load_scheduling_events(&conn, None, None).unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].intent, event);
+    assert_eq!(
+        facts::load_scheduling_events(&conn, Some(seq), Some(&"a".into()))
+            .unwrap()
+            .len(),
+        1
+    );
+    let before = snapshot(&conn, "scheduling_events");
+    let job = JobRef {
+        job: "j".into(),
+        attempt: 1,
+    };
+    let bad_job = JobRef {
+        job: "k".into(),
+        attempt: 1,
+    };
+    let mut bad = event.clone();
+    bad.reason = NonEmptyString::new("無效").unwrap();
+    for kind in [
+        SchedulingEventKind::PolicyActivated,
+        SchedulingEventKind::AuthorizationRestored,
+        SchedulingEventKind::AuthorizationRestoreSkipped,
+        SchedulingEventKind::Reselected,
+    ] {
+        bad.kind = kind;
+        assert!(write::record_scheduling_event(&conn, &bad, 9).is_err());
+    }
+    bad.kind = SchedulingEventKind::SelectionAsked;
+    bad.job = Some(bad_job.clone());
+    assert!(write::record_scheduling_event(&conn, &bad, 9).is_err());
+    bad.job = Some(job.clone());
+    bad.kind = SchedulingEventKind::Reselected;
+    bad.successor = Some(job.clone());
+    assert!(write::record_scheduling_event(&conn, &bad, 9).is_err());
+    bad.successor = Some(bad_job);
+    assert!(write::record_scheduling_event(&conn, &bad, 9).is_err());
+    bad.kind = SchedulingEventKind::SelectionWaiting;
+    bad.successor = None;
+    bad.authorization_version = Some(2);
+    assert!(write::record_scheduling_event(&conn, &bad, 9).is_err());
+    bad.authorization_version = Some(1);
+    bad.detail = serde_json::json!([]);
+    assert!(write::record_scheduling_event(&conn, &bad, 9).is_err());
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+#[test]
+fn event_transaction_witness_and_direct_insert() {
+    let mut conn = open_in_memory().unwrap();
+    event_fixture(&conn);
+    let event = asked("a");
+    let before = snapshot(&conn, "scheduling_events");
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    write::record_scheduling_event_tx(&tx, &event, 1).unwrap();
+    tx.rollback().unwrap();
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    write::record_scheduling_event_tx(&tx, &event, 1).unwrap();
+    tx.commit().unwrap();
+    let after = snapshot(&conn, "scheduling_events");
+    assert_eq!(after.0.len(), 1);
+    assert_eq!(after.1 .0, before.1 .0 + 1);
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+    conn.execute("INSERT INTO scheduling_events(kind,input_digest,reason,claim_id,detail_json,recorded_unix,recorded_seq) VALUES ('selection_asked',?1,'direct','a','{}',1,999)", [event.input_digest.to_string()]).unwrap();
+    assert!(facts::witness_check(&conn).unwrap().iter().any(|v| matches!(v, thala_domain::intervention::WitnessVerdict::Mismatch { table, kind: thala_domain::intervention::WitnessMismatchKind::RowsAdded, .. } if table == "scheduling_events")));
+}
+
+#[test]
+fn scheduling_preserves_existing_selection_trace() {
+    use thala_domain::{job::JobRef, resource::FallbackTrace};
+    let conn = open_in_memory().unwrap();
+    event_fixture(&conn);
+    let job = JobRef {
+        job: "j".into(),
+        attempt: 1,
+    };
+    let trace = FallbackTrace {
+        candidates: vec![],
+        excluded: vec![],
+        reason: None,
+        skipped: vec![],
+        selected: None,
+        entered_api: false,
+        api_budget_remaining: None,
+        api_estimate: None,
+        refusal: None,
+        tier: None,
+        quota_gate_notes: vec![],
+    };
+    write::record_job_selection_trace(&conn, &job, &trace).unwrap();
+    let before = facts::load_job_selection_trace(&conn, &job).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM job_selection_traces", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &NonEmptyString::new("啟用").unwrap(),
+        2,
+    )
+    .unwrap();
+    write::record_scheduling_event(&conn, &asked("a"), 3).unwrap();
+    assert_eq!(
+        facts::load_job_selection_trace(&conn, &job).unwrap(),
+        before
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM job_selection_traces", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        count
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn event_kind_fields_are_independently_rejected() {
+    use thala_domain::{job::JobRef, scheduling::SchedulingEventKind::*};
+    let conn = open_in_memory().unwrap();
+    event_fixture(&conn);
+    conn.execute("INSERT INTO jobs(job_id,attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,created_seq) SELECT 'l',attempt,claim_id,stage_id,persona,agent_harness,agent_model,shell,stage_contract_digest,input_manifest_digest,input_manifest_json,skill_list_digest,reservation_id,generation,state,is_current,terminal_collected,7 FROM jobs WHERE job_id = 'j'", []).unwrap();
+    write::witness_bump(&conn, "jobs", 1).unwrap();
+    let job = JobRef {
+        job: "j".into(),
+        attempt: 1,
+    };
+    let successor = JobRef {
+        job: "l".into(),
+        attempt: 1,
+    };
+    for kind in [
+        AuthorizationRestored,
+        AuthorizationRestoreSkipped,
+        Reselected,
+        SelectionWaiting,
+        SelectionAsked,
+    ] {
+        let mut valid = asked("a");
+        valid.kind = kind;
+        match kind {
+            AuthorizationRestored | AuthorizationRestoreSkipped => {
+                valid.authorization_version = Some(1)
+            }
+            Reselected => {
+                valid.job = Some(job.clone());
+                valid.successor = Some(successor.clone());
+            }
+            SelectionWaiting | SelectionAsked => {}
+            PolicyActivated => unreachable!(),
+        }
+        assert!(valid.validate().is_ok(), "{kind:?}");
+        assert!(matches!(
+            write::record_scheduling_event(&conn, &valid, 1).unwrap(),
+            SchedulingEventOutcome::Inserted(_)
+        ));
+        let mut cases = Vec::new();
+        let mut missing_claim = valid.clone();
+        missing_claim.claim = None;
+        cases.push(("claim", missing_claim));
+        match kind {
+            AuthorizationRestored | AuthorizationRestoreSkipped => {
+                let mut missing = valid.clone();
+                missing.authorization_version = None;
+                cases.push(("authorization_version", missing));
+                let mut extra = valid.clone();
+                extra.job = Some(job.clone());
+                cases.push(("job", extra));
+                let mut extra = valid.clone();
+                extra.successor = Some(successor.clone());
+                cases.push(("successor", extra));
+            }
+            Reselected => {
+                let mut missing = valid.clone();
+                missing.job = None;
+                cases.push(("job", missing));
+                let mut missing = valid.clone();
+                missing.successor = None;
+                cases.push(("successor", missing));
+            }
+            SelectionWaiting | SelectionAsked => {
+                let mut extra = valid.clone();
+                extra.successor = Some(successor.clone());
+                cases.push(("successor", extra));
+            }
+            PolicyActivated => unreachable!(),
+        }
+        for (field, invalid) in cases {
+            let before = snapshot(&conn, "scheduling_events");
+            assert!(
+                write::record_scheduling_event(&conn, &invalid, 2).is_err(),
+                "{kind:?} {field}"
+            );
+            assert_eq!(
+                snapshot(&conn, "scheduling_events"),
+                before,
+                "{kind:?} {field}"
+            );
+        }
+    }
+}

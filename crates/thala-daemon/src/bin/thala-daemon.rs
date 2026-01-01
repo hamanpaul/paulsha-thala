@@ -570,6 +570,9 @@ fn run_daemon() -> io::Result<()> {
         &config,
         unix_now(),
     ));
+    if let Some(entry) = config.same_uid_doctor_entry(trust_mode.isolation()) {
+        startup_doctor_entries.push(entry);
+    }
     if let Some(entry) = config.concurrency_limits_doctor_entry() {
         startup_doctor_entries.push(entry);
     }
@@ -873,6 +876,9 @@ fn run_daemon() -> io::Result<()> {
                 &config,
                 unix_now(),
             ));
+            if let Some(entry) = config.same_uid_doctor_entry(trust_mode.isolation()) {
+                doctor_entries.push(entry);
+            }
             if let Some(entry) = config.concurrency_limits_doctor_entry() {
                 doctor_entries.push(entry);
             }

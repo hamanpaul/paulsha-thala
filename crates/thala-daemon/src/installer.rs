@@ -66,6 +66,11 @@ pub mod cortex_scan;
 #[cfg(test)]
 #[path = "installer/cortex_scan_tests.rs"]
 mod cortex_scan_tests;
+/// cortex live writer 只讀偵測與 LegacyScanRecord 組合（M6 D1-2）。
+pub mod cortex_writers;
+#[cfg(test)]
+#[path = "installer/cortex_writers_tests.rs"]
+mod cortex_writers_tests;
 #[cfg(all(unix, feature = "test-support"))]
 #[path = "installer/host.rs"]
 mod host;

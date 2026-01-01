@@ -786,7 +786,7 @@ thread_local! {
     static LOCAL_UID_LEASE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// 測試時啟用 Local UID 租約條件，離開作用域時還原。
+/// 測試時覆寫 Local UID 租約條件，離開作用域時還原。
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn override_local_uid_lease_for_test(enabled: Option<bool>) -> impl Drop {
@@ -801,13 +801,12 @@ pub fn override_local_uid_lease_for_test(enabled: Option<bool>) -> impl Drop {
 
 fn local_uid_lease_applies(config: &crate::config::DaemonConfig, isolation: JobIsolation) -> bool {
     #[cfg(any(test, feature = "test-support"))]
-    if LOCAL_UID_LEASE_OVERRIDE.with(std::cell::Cell::get) == Some(true) {
-        return config.deployment == crate::config::DeploymentKind::Local
-            && isolation == JobIsolation::UidSeparated
-            && config.uid_pools.values().any(|pool| !pool.is_empty());
+    if LOCAL_UID_LEASE_OVERRIDE.with(std::cell::Cell::get) == Some(false) {
+        return false;
     }
-    let _ = (config, isolation);
-    false
+    config.deployment == crate::config::DeploymentKind::Local
+        && isolation == JobIsolation::UidSeparated
+        && config.uid_pools.values().any(|pool| !pool.is_empty())
 }
 
 fn launch_lease_identity(
@@ -6505,6 +6504,36 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_uid_lease_default_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = super::override_local_uid_lease_for_test(None);
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for pools in 0..3 {
+                    let mut config = test_config(temp.path(), deployment);
+                    config.uid_pools.clear();
+                    if pools >= 1 {
+                        config.uid_pools.insert(UidPoolKind::Planner, Vec::new());
+                    }
+                    if pools == 2 {
+                        config
+                            .uid_pools
+                            .insert(UidPoolKind::Builder, vec![(39_971, 39_971)]);
+                    }
+                    assert_eq!(
+                        super::local_uid_lease_applies(&config, isolation),
+                        deployment == DeploymentKind::Local
+                            && isolation == JobIsolation::UidSeparated
+                            && pools == 2,
+                        "deployment: {deployment:?}, isolation: {isolation:?}, pools: {pools}"
+                    );
                 }
             }
         }

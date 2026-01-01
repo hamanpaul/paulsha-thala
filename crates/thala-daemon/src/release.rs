@@ -930,8 +930,8 @@ fn manifest(config: &DaemonConfig, id: &ReleaseId) -> io::Result<ReleaseManifest
     let path = release_dir(config, id)?;
     crate::release_seed::verify_installed(
         &path,
-        if config.deployment == DeploymentKind::Container {
-            Some((0, 0))
+        if config.seeds_builtin_release() {
+            crate::release_seed::builtin_owner(config)?
         } else {
             None
         },
@@ -1488,13 +1488,13 @@ fn runtime_matches(
         // /proc/PID/exe uses a ptrace access check: the container's root daemon
         // has DAC_OVERRIDE but intentionally lacks SYS_PTRACE. Measure as the
         // Core UID, retaining the exact live-executable digest check.
-        let digest = if config.deployment == DeploymentKind::Container {
-            config
-                .core_uid
-                .ok_or_else(|| invalid("container Core UID missing"))
-                .and_then(|(uid, gid)| {
+        let digest = if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config).and_then(|owner| match owner {
+                Some((uid, gid)) => {
                     crate::platform::unix::run_as_uid(uid, gid, || sha256(&executable))
-                })
+                }
+                None => sha256(&executable),
+            })
         } else {
             sha256(&executable)
         };
@@ -1509,12 +1509,20 @@ fn core_lock_free(config: &DaemonConfig) -> io::Result<bool> {
     #[cfg(unix)]
     let file = crate::platform::unix::open_release_core_lock(
         &path,
-        if config.deployment == DeploymentKind::Container {
-            config.core_uid
+        if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config)?
         } else {
             None
         },
     )?;
+    #[cfg(unix)]
+    if config.seeds_builtin_release() && crate::db::initialization_owner(config)?.is_none() {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid() {
+            return Err(invalid("core.lock owner mismatch"));
+        }
+    }
     #[cfg(not(unix))]
     let file = OpenOptions::new()
         .read(true)
@@ -2092,11 +2100,13 @@ pub fn daemon_schema_range() -> SchemaRangeRecord {
 }
 fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if config.deployment == DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         use std::os::unix::fs::MetadataExt;
+        let owner = crate::db::initialization_owner(config)?
+            .unwrap_or_else(crate::platform::unix::current_uid_gid);
         let metadata = fs::symlink_metadata(&config.paths.state_db)?;
         if !metadata.is_file()
-            || config.core_uid.map(|c| c.0) != Some(metadata.uid())
+            || (metadata.uid(), metadata.gid()) != owner
             || metadata.mode() & 0o7777 != 0o600
         {
             return Err(invalid(
@@ -2109,17 +2119,30 @@ fn validate_restored_owner(config: &DaemonConfig) -> io::Result<()> {
 }
 fn repair_restored_sidecars(config: &DaemonConfig) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if config.deployment == DeploymentKind::Container {
-        let (uid, gid) = config
-            .core_uid
-            .ok_or_else(|| invalid("Core UID required"))?;
+    if config.seeds_builtin_release() {
+        let owner = crate::db::initialization_owner(config)?;
         for tail in ["-wal", "-shm", "-journal"] {
             let path = suffix(Path::new(&config.paths.state_db), tail);
-            if path.try_exists()? {
-                if !fs::symlink_metadata(&path)?.is_file() {
+            let metadata = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            {
+                if !metadata.is_file() {
                     return Err(invalid("database sidecar is not a regular file"));
                 }
-                crate::platform::unix::set_owner(&path, uid, gid)?;
+                if let Some((uid, gid)) = owner {
+                    crate::platform::unix::set_owner(&path, uid, gid)?;
+                } else {
+                    use std::os::unix::fs::MetadataExt;
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if (metadata.uid(), metadata.gid()) != crate::platform::unix::current_uid_gid()
+                        || metadata.mode() & 0o7777 != 0o600
+                    {
+                        return Err(invalid("database sidecar owner or mode mismatch"));
+                    }
+                }
                 mode(&path, 0o600)?;
             }
         }
@@ -2676,6 +2699,222 @@ mod tests {
     fn core_lock_config(directory: &Path) -> DaemonConfig {
         let root = directory.to_str().unwrap();
         serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_restored_files_require_safe_identity_and_type() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let db = Path::new(&config.paths.state_db);
+        fs::write(db, b"fixture").unwrap();
+        fs::set_permissions(db, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(validate_restored_owner(&config).is_err());
+        fs::set_permissions(db, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(validate_restored_owner(&config).is_ok());
+        let sidecar = suffix(db, "-wal");
+        fs::write(&sidecar, b"fixture").unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(repair_restored_sidecars(&config).is_ok());
+        fs::remove_file(&sidecar).unwrap();
+        symlink(db, &sidecar).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_manifest_and_lock_enforce_owner_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        let fixture = directory.path().join("fixture");
+        fs::write(&fixture, b"fixture binary").unwrap();
+        let digest = sha256(&fixture).unwrap();
+        let id = ReleaseId(digest.to_string()[..16].into());
+        let release = release_dir(&config, &id).unwrap();
+        fs::create_dir(&release).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: id.clone(),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let binary = release.join("thala-core");
+        let manifest_path = release.join("manifest.json");
+        fs::write(&binary, b"fixture binary").unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(manifest(&config, &id).is_ok());
+        for path in [&release, &manifest_path] {
+            let original = fs::metadata(path).unwrap().permissions();
+            let mut writable = original.clone();
+            writable.set_mode(original.mode() | 0o200);
+            fs::set_permissions(path, writable).unwrap();
+            assert!(manifest(&config, &id).is_err());
+            fs::set_permissions(path, original).unwrap();
+        }
+        assert!(core_lock_free(&config).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_runtime_measures_execution_uid() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let pid = std::process::id();
+        let digest = sha256(&PathBuf::from(format!("/proc/{pid}/exe"))).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId(digest.to_string()[..16].into()),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let runtime = serde_json::json!({"pid": pid, "process_start_time": crate::platform::process_start_time(pid).unwrap(), "build": null});
+        assert!(runtime_matches(&config, &runtime, &record));
+        let mut wrong = record.clone();
+        wrong.binary_sha256 = Digest::of(b"wrong");
+        assert!(!runtime_matches(&config, &runtime, &wrong));
+    }
+
+    // 僅在主機第 14 步及 CI 確認專屬 UID/GID 後執行。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI UID/GID 23003"]
+    fn managed_local_runtime_measures_isolated_core_uid() {
+        use std::os::unix::process::CommandExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23004));
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .uid(23003)
+            .gid(23003)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let digest = sha256(Path::new("/bin/sleep")).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: ReleaseId(digest.to_string()[..16].into()),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let runtime = serde_json::json!({"pid": pid, "process_start_time": crate::platform::process_start_time(pid).unwrap(), "build": null});
+        let matches = runtime_matches(&config, &runtime, &record);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches);
+    }
+
+    // 僅在主機第 14 步及 CI 確認專屬 UID/GID 後執行。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI UID/GID 23003"]
+    fn managed_local_rejects_wrong_file_owners() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.paths.release_root = directory.path().to_string_lossy().into_owned();
+        let digest = Digest::of(b"fixture binary");
+        let id = ReleaseId(digest.to_string()[..16].into());
+        let release = release_dir(&config, &id).unwrap();
+        fs::create_dir(&release).unwrap();
+        let record = ReleaseManifestRecord {
+            format_version: 1,
+            release: id.clone(),
+            source_tree: None,
+            binary_sha256: digest,
+            schema_version: 5,
+            daemon_protocol: DAEMON_PROTOCOL,
+            monitor_wire: MONITOR_WIRE,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        let binary = release.join("thala-core");
+        let manifest_path = release.join("manifest.json");
+        fs::write(&binary, b"fixture binary").unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::set_permissions(&release, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(manifest(&config, &id).is_ok());
+        for path in [&release, &manifest_path, &binary] {
+            crate::platform::unix::set_owner(path, 23003, 23003).unwrap();
+            assert!(manifest(&config, &id).is_err());
+            crate::platform::unix::set_owner(path, 0, 0).unwrap();
+            assert!(manifest(&config, &id).is_ok());
+        }
+        let db = Path::new(&config.paths.state_db);
+        let sidecar = suffix(db, "-wal");
+        let lock = directory.path().join("core.lock");
+        for path in [db, sidecar.as_path(), lock.as_path()] {
+            fs::write(path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(validate_restored_owner(&config).is_ok());
+        assert!(repair_restored_sidecars(&config).is_ok());
+        assert!(core_lock_free(&config).unwrap());
+        for path in [db, sidecar.as_path(), lock.as_path()] {
+            crate::platform::unix::set_owner(path, 23003, 23003).unwrap();
+            if path == db {
+                assert!(validate_restored_owner(&config).is_err());
+            } else if path == sidecar {
+                assert!(repair_restored_sidecars(&config).is_err());
+            } else {
+                assert!(core_lock_free(&config).is_err());
+            }
+            crate::platform::unix::set_owner(path, 0, 0).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_local_rejects_dangling_restored_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let sidecar = suffix(Path::new(&config.paths.state_db), "-wal");
+        std::os::unix::fs::symlink(directory.path().join("missing"), sidecar).unwrap();
+        assert!(repair_restored_sidecars(&config).is_err());
     }
 
     #[cfg(unix)]

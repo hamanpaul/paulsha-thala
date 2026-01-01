@@ -937,7 +937,22 @@ pub(crate) fn configure_job_environment(
     config: &DaemonConfig,
     extra_environment: &[(String, String)],
 ) -> io::Result<()> {
-    configure_cargo_vendor(launch, config.deployment, Path::new(CONTAINER_CARGO_VENDOR))?;
+    let vendor = match config.deployment {
+        crate::config::DeploymentKind::Container => {
+            Some((Path::new(CONTAINER_CARGO_VENDOR).to_path_buf(), "容器"))
+        }
+        crate::config::DeploymentKind::Local if config.seeds_builtin_release() => Some((
+            Path::new(&config.paths.program_root).join("cargo-vendor"),
+            "受管 Local",
+        )),
+        _ => None,
+    };
+    configure_cargo_vendor(
+        launch,
+        vendor
+            .as_ref()
+            .map(|(path, label)| (path.as_path(), *label)),
+    )?;
     let environment = job_environment_values(launch, config, extra_environment)?;
     command.env_clear().envs(environment);
     if let Some((uid, gid)) = launch.uid_gid {
@@ -973,21 +988,20 @@ pub fn test_configure_job_environment(
     configure_job_environment(command, launch, config, &[])
 }
 
-// R34 image contract; host deployments never consult this path.
+// 容器沿用 R34 image 契約；受管 Local 從 program_root 推導，非受管 Local 不寫設定。
 const CONTAINER_CARGO_VENDOR: &str = "/opt/thala/cargo-vendor";
 
-fn configure_cargo_vendor(
-    launch: &LaunchRecord,
-    deployment: crate::config::DeploymentKind,
-    vendor: &Path,
-) -> io::Result<()> {
-    if deployment != crate::config::DeploymentKind::Container {
+fn configure_cargo_vendor(launch: &LaunchRecord, vendor: Option<(&Path, &str)>) -> io::Result<()> {
+    let Some((vendor, deployment)) = vendor else {
         return Ok(());
-    }
-    if !vendor.is_dir() {
+    };
+    if !vendor.is_dir() || fs::read_dir(vendor).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("container Cargo vendor 目錄不存在或不可讀：{}；拒絕啟動 job，請依 RC Cargo.lock 重建 image；不會退回連網", vendor.display()),
+            format!(
+                "{deployment} Cargo vendor 目錄不存在或不可讀：{}；拒絕啟動 job；不會退回連網",
+                vendor.display()
+            ),
         ));
     }
     let directory = Path::new(&launch.job_home).join(".cargo");
@@ -1007,9 +1021,7 @@ fn configure_cargo_vendor(
             // The wrapper may configure several commands in the same gate. Never follow a
             // job-created symlink while the wrapper still has its own privileges.
             if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
-                return Err(invalid_data(
-                    "container Cargo home 必須為目錄，不可為 symlink",
-                ));
+                return Err(invalid_data("Cargo home 必須為目錄，不可為 symlink"));
             }
         }
         Err(error) => return Err(error),
@@ -1039,7 +1051,7 @@ fn configure_cargo_vendor(
             let existing = crate::envelope_io::read_limited_nofollow(&path, 16 * 1024)?;
             if existing != content.as_bytes() {
                 return Err(invalid_data(
-                    "container Cargo config.toml 與 image vendor 契約不符；拒絕連網",
+                    "Cargo config.toml 與 vendor 契約不符；拒絕連網",
                 ));
             }
         }
@@ -2310,6 +2322,58 @@ mod launch_validation_tests {
             .any(|entry| entry.kind == DoctorKind::ObjectImportRejected));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_cargo_vendor_config_and_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let vendor = root.path().join("cargo-vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        let mut config = lease_test_config(root.path());
+        config.managed_release = true;
+        config.paths.program_root = root.path().to_string_lossy().into_owned();
+        let launch = g20_launch(&root.path().join("job"));
+        let mut command = std::process::Command::new("cargo");
+        super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+        let cargo_home = Path::new(&launch.job_home).join(".cargo");
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "CARGO_HOME")
+                .unwrap()
+                .1
+                .unwrap(),
+            cargo_home.as_os_str()
+        );
+        let path = cargo_home.join("config.toml");
+        let expected = format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(&super::path_for_environment(&vendor).unwrap()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        super::configure_job_environment(&mut command, &launch, &config, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_missing_cargo_vendor_fails_before_creating_home() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = lease_test_config(root.path());
+        config.managed_release = true;
+        config.paths.program_root = root.path().to_string_lossy().into_owned();
+        let launch = g20_launch(&root.path().join("job"));
+        let error = super::configure_job_environment(
+            &mut std::process::Command::new("cargo"),
+            &launch,
+            &config,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("受管 Local"));
+        assert!(error.contains(&root.path().join("cargo-vendor").display().to_string()));
+        assert!(error.contains("拒絕啟動 job"));
+        assert!(error.contains("不會退回連網"));
+        assert!(!Path::new(&launch.job_home).exists());
+    }
+
     #[test]
     fn m5_t1_g20_container_cargo_config_is_offline_for_builder_and_gate() {
         let root = tempfile::tempdir().unwrap();
@@ -2325,22 +2389,12 @@ mod launch_validation_tests {
                     runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
                 };
             }
-            super::configure_cargo_vendor(
-                &launch,
-                crate::config::DeploymentKind::Container,
-                &vendor,
-            )
-            .unwrap();
+            super::configure_cargo_vendor(&launch, Some((&vendor, "容器"))).unwrap();
             let path = Path::new(&launch.job_home).join(".cargo/config.toml");
             let config = std::fs::read_to_string(&path).unwrap();
             assert_eq!(config, format!("[source.crates-io]\nreplace-with = \"thala-vendored\"\n\n[source.thala-vendored]\ndirectory = {}\n\n[net]\noffline = true\n", serde_json::to_string(&super::path_for_environment(&vendor).unwrap()).unwrap()));
             // Repeated runner command setup keeps the same config.
-            super::configure_cargo_vendor(
-                &launch,
-                crate::config::DeploymentKind::Container,
-                &vendor,
-            )
-            .unwrap();
+            super::configure_cargo_vendor(&launch, Some((&vendor, "容器"))).unwrap();
             assert_eq!(std::fs::read_to_string(path).unwrap(), config);
         }
     }
@@ -2349,12 +2403,7 @@ mod launch_validation_tests {
     fn m5_t1_g20_host_does_not_write_cargo_config() {
         let root = tempfile::tempdir().unwrap();
         let launch = g20_launch(&root.path().join("job"));
-        super::configure_cargo_vendor(
-            &launch,
-            crate::config::DeploymentKind::Local,
-            &root.path().join("missing"),
-        )
-        .unwrap();
+        super::configure_cargo_vendor(&launch, None).unwrap();
         assert!(!Path::new(&launch.job_home).exists());
     }
 
@@ -2363,12 +2412,7 @@ mod launch_validation_tests {
         let root = tempfile::tempdir().unwrap();
         let launch = g20_launch(&root.path().join("job"));
         let vendor = root.path().join("missing-vendor");
-        let error = super::configure_cargo_vendor(
-            &launch,
-            crate::config::DeploymentKind::Container,
-            &vendor,
-        )
-        .unwrap_err();
+        let error = super::configure_cargo_vendor(&launch, Some((&vendor, "容器"))).unwrap_err();
         assert!(error.to_string().contains("vendor"));
         assert!(error.to_string().contains(vendor.to_str().unwrap()));
         assert!(!Path::new(&launch.job_home).exists());

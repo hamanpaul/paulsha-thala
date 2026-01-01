@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 /// 操作前觀察到的原狀。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DisableOriginalRecord {
     /// user unit 原狀。
     Unit { enabled: bool, active: bool },

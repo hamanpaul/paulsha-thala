@@ -37,7 +37,43 @@ pub(crate) fn builtin_paths(config: &DaemonConfig) -> BuiltinPaths {
 /// The return values are the image manifest and image identity used by the database seed.
 pub fn seed_builtin(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord, BuildId)> {
     let paths = builtin_paths(config);
-    seed_builtin_from(&paths.releases, &paths.builtin, &paths.core, Some((0, 0)))
+    let owner = builtin_owner(config)?;
+    seed_builtin_from(&paths.releases, &paths.builtin, &paths.core, owner)
+}
+
+/// builtin release 的擁有者：容器與 UID 隔離（root 且 core_uid、persona_uids 齊全）為 (0, 0)；
+/// 同 UID 模式為執行 UID／GID（目錄與檔案仍去除寫入位元，見 `validate_release_directory`）。
+fn builtin_owner(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
+    #[cfg(unix)]
+    {
+        Ok(Some(builtin_owner_for(
+            config,
+            crate::platform::unix::is_root(),
+            crate::platform::unix::current_uid_gid(),
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        Ok(None)
+    }
+}
+
+/// 擁有者判定的純函式：`root` 與 `current` 由呼叫端傳入以便測試。
+#[cfg(unix)]
+pub(crate) fn builtin_owner_for(
+    config: &DaemonConfig,
+    root: bool,
+    current: (u32, u32),
+) -> (u32, u32) {
+    use crate::config::DeploymentKind;
+    let isolated = config.deployment == DeploymentKind::Container
+        || (root && config.core_uid.is_some() && !config.persona_uids.is_empty());
+    if isolated {
+        (0, 0)
+    } else {
+        current
+    }
 }
 
 /// 讀取並驗證 builtin manifest：讀不到、格式錯誤、版本不符或與 Core 自報 identity 不符

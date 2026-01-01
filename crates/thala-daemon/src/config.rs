@@ -146,6 +146,10 @@ pub struct DaemonConfig {
     // 既有設定檔不需修改即可載入（`deny_unknown_fields` 下仍須逐欄宣告）。
     #[serde(default)]
     pub deployment: DeploymentKind,
+    /// 正式直接部署（Local）明確要求種入 builtin release；預設 false，缺欄位時行為照舊。
+    /// 為 false 時不序列化，既有設定檔與 golden 輸出不變。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub managed_release: bool,
     #[serde(default)]
     pub repo_id: String,
     #[serde(default = "default_discovery_interval_secs")]
@@ -369,7 +373,20 @@ pub fn resolve_judgment_uids(
     })
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl DaemonConfig {
+    /// 是否在初始化時種入 builtin release 並寫入 release 紀錄（唯一判定處）：
+    /// Container 恆為真；Local 只在 `managed_release` 為真時。
+    pub fn seeds_builtin_release(&self) -> bool {
+        match self.deployment {
+            DeploymentKind::Container => true,
+            DeploymentKind::Local => self.managed_release,
+        }
+    }
+
     /// 以目前程序身分決定判斷服務 UID（見 [`resolve_judgment_uids`]）。
     pub fn judgment_uids(&self) -> Result<JudgmentUidRecord, String> {
         #[cfg(unix)]
@@ -1533,5 +1550,27 @@ mod tests {
         config.judgment_uid = None;
         config.deployment = super::DeploymentKind::Container;
         assert_eq!(config.egress_judgment_uid(), 23_013);
+    }
+
+    #[test]
+    fn managed_release_defaults_false_is_not_serialized_and_decides_seeding() {
+        let mut config = valid_config();
+        assert!(!config.managed_release);
+        assert!(!config.seeds_builtin_release());
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(!text.contains("managed_release"));
+
+        config.managed_release = true;
+        assert!(config.seeds_builtin_release());
+        let text = serde_json::to_string(&config).unwrap();
+        let parsed: DaemonConfig = serde_json::from_str(&text).unwrap();
+        assert!(parsed.managed_release);
+
+        // Container 恆為真，與欄位無關。
+        for managed in [false, true] {
+            config.deployment = DeploymentKind::Container;
+            config.managed_release = managed;
+            assert!(config.seeds_builtin_release());
+        }
     }
 }

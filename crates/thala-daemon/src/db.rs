@@ -61,7 +61,7 @@ pub fn open_or_init(
     };
 
     verify_core_database_ownership(config, true)?;
-    let seeded_release = if config.deployment == DeploymentKind::Container {
+    let seeded_release = if config.seeds_builtin_release() {
         Some(crate::release_seed::seed_builtin(config)?)
     } else {
         None
@@ -85,7 +85,16 @@ pub fn open_or_init(
         seed_release_records(&connection, &manifest, &image_build_id)?;
         #[cfg(feature = "test-support")]
         pause_after_supplement(&config.inherited_env)?;
-        crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
+        if config.deployment == DeploymentKind::Container {
+            crate::volume::mark_complete(&config.paths.state_dir, &key, config.core_uid)?;
+        } else {
+            // Local 沿用 state_dir marker，不走容器的 VOLUME_ROOTS。
+            crate::volume::mark_local_complete(
+                Path::new(&config.paths.state_dir),
+                &key,
+                initialization_owner(config)?,
+            )?;
+        }
     } else {
         crate::volume::mark_local_complete(
             Path::new(&config.paths.state_dir),
@@ -1042,5 +1051,289 @@ mod tests {
             crate::volume::check_identity(&config).unwrap(),
             thala_domain::release::VolumeSetVerdict::Ready
         ));
+    }
+
+    #[cfg(unix)]
+    struct ManagedFixture {
+        directory: tempfile::TempDir,
+        config: DaemonConfig,
+        key: VolumeSetKey,
+        verdict: thala_domain::release::VolumeSetVerdict,
+    }
+
+    /// 合成的 Local 設定（同 UID）與 builtin release 目錄；`managed` 對應 managed_release。
+    #[cfg(unix)]
+    fn managed_fixture(managed: Option<bool>, manifest_binary: &[u8]) -> ManagedFixture {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        use thala_domain::digest::Digest;
+        use thala_domain::release::BuildFlavorKind;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let program = root.join("program");
+        std::fs::create_dir_all(program.join("bin")).unwrap();
+        std::fs::create_dir_all(program.join("builtin-release")).unwrap();
+        std::fs::create_dir_all(root.join("releases")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let core = b"synthetic core binary";
+        std::fs::write(program.join("bin/thala-core"), core).unwrap();
+        std::fs::set_permissions(
+            program.join("bin/thala-core"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        let sha = Digest(Sha256::digest(manifest_binary).into());
+        let manifest = thala_domain::release::ReleaseManifestRecord {
+            format_version: 1,
+            release: thala_domain::release::ReleaseId(sha.to_string()[..16].to_owned()),
+            source_tree: Some(thala_domain::ids::BuildId(Digest([7; 32]))),
+            binary_sha256: sha,
+            schema_version: 6,
+            daemon_protocol: 1,
+            monitor_wire: 3,
+            envelope_format: 1,
+            terminal_contract: 1,
+            stage_contract: 1,
+            build_flavor: BuildFlavorKind::Release,
+        };
+        std::fs::write(
+            program.join("builtin-release/manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            program.join("builtin-release/image-build-id"),
+            Digest([7; 32]).to_string(),
+        )
+        .unwrap();
+        let text = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let mut raw = serde_json::json!({
+            "paths": {
+                "state_dir": text("state"),
+                "state_db": text("state/state.db"),
+                "program_root": program.to_string_lossy(),
+                "release_root": text("releases"),
+                "runtime_root": text("runtime"),
+                "worktree_root": text("worktrees"),
+                "isolation_root": text("isolation"),
+                "job_home_root": text("homes"),
+                "skill_mount_root": text("skill-mounts"),
+                "skills_root": text("skills"),
+                "skill_cache_root": text("skill-cache"),
+                "credential_source_home": text("credentials"),
+                "monitor_endpoint": text("monitor")
+            },
+            "repo_dir": text("repo"),
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {},
+            "deployment": "local"
+        });
+        if let Some(value) = managed {
+            raw["managed_release"] = serde_json::json!(value);
+        }
+        let config: DaemonConfig = serde_json::from_value(raw).unwrap();
+        let verdict = crate::volume::check_identity(&config).unwrap();
+        assert!(matches!(
+            verdict,
+            thala_domain::release::VolumeSetVerdict::FreshInit
+        ));
+        let key = crate::volume::read_state_key(&config.paths.state_dir).unwrap();
+        // 資料庫先以 Core 初始化流程的等價步驟建立，open_or_init 只做種入與完成標記。
+        initialize(&config, &key).unwrap();
+        ManagedFixture {
+            directory,
+            config,
+            key,
+            verdict,
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_open_or_init(fixture: &ManagedFixture) -> std::io::Result<()> {
+        super::open_or_init(
+            &fixture.config,
+            &fixture.directory.path().join("daemon.json"),
+            &fixture.verdict,
+            None,
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn adoption_count(config: &DaemonConfig) -> usize {
+        let connection = thala_store::connection::open_checked(
+            Path::new(&config.paths.state_db),
+            &crate::cli::current_schema_range(),
+            true,
+        )
+        .unwrap();
+        thala_store::facts::load_image_adoptions(&connection)
+            .unwrap()
+            .len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_same_uid_local_seeds_builtin_read_only_with_state_marker() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fixture = managed_fixture(Some(true), b"synthetic core binary");
+        assert!(fixture.config.seeds_builtin_release());
+        run_open_or_init(&fixture).unwrap();
+
+        let releases = Path::new(&fixture.config.paths.release_root);
+        let current = std::fs::read_link(releases.join("current")).unwrap();
+        let build = releases.join(&current);
+        let owner = crate::platform::unix::current_uid_gid();
+        for (name, mode) in [("", 0o555), ("thala-core", 0o555), ("manifest.json", 0o444)] {
+            let metadata = std::fs::metadata(build.join(name)).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), owner, "{name}");
+            assert_eq!(metadata.permissions().mode() & 0o7777, mode, "{name}");
+        }
+        assert_eq!(adoption_count(&fixture.config), 1);
+        // 完成標記是 state_dir 的 volume-set.json，且 Ready。
+        assert!(Path::new(&fixture.config.paths.state_dir)
+            .join("volume-set.json")
+            .is_file());
+        assert!(matches!(
+            crate::volume::check_identity(&fixture.config).unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        ));
+        // 還原寫入權限以利暫存目錄清理。
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fixture.key;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_manifest_mismatch_is_refused_without_completing() {
+        let fixture = managed_fixture(Some(true), b"a different core binary");
+        let error = run_open_or_init(&fixture).unwrap_err();
+        assert!(
+            error.to_string().contains("binary_sha256"),
+            "unexpected error: {error}"
+        );
+        assert!(!matches!(
+            crate::volume::check_identity(&fixture.config).unwrap(),
+            thala_domain::release::VolumeSetVerdict::Ready
+        ));
+        assert_eq!(adoption_count(&fixture.config), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_unreadable_manifest_is_refused_with_reason() {
+        let fixture = managed_fixture(Some(true), b"synthetic core binary");
+        std::fs::remove_file(
+            Path::new(&fixture.config.paths.program_root).join("builtin-release/manifest.json"),
+        )
+        .unwrap();
+        let error = run_open_or_init(&fixture).unwrap_err();
+        assert!(
+            error.to_string().contains("manifest.json refused"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_without_managed_release_does_not_seed() {
+        for managed in [None, Some(false)] {
+            let fixture = managed_fixture(managed, b"synthetic core binary");
+            assert!(!fixture.config.seeds_builtin_release());
+            run_open_or_init(&fixture).unwrap();
+            let releases = Path::new(&fixture.config.paths.release_root);
+            assert_eq!(std::fs::read_dir(releases).unwrap().count(), 0);
+            assert_eq!(adoption_count(&fixture.config), 0);
+            assert!(matches!(
+                crate::volume::check_identity(&fixture.config).unwrap(),
+                thala_domain::release::VolumeSetVerdict::Ready
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_owner_covers_container_isolated_missing_fields_and_non_root() {
+        use crate::config::DeploymentKind::{Container, Local};
+        use crate::release_seed::builtin_owner_for;
+        let current = (24100, 24100);
+        let config = |deployment, core: bool, personas: bool| {
+            let mut config = managed_fixture(Some(true), b"synthetic core binary").config;
+            config.deployment = deployment;
+            config.core_uid = core.then_some((23004, 23004));
+            config.persona_uids = if personas {
+                [(thala_domain::persona::Persona::Builder, (23001, 23001))].into()
+            } else {
+                Default::default()
+            };
+            config
+        };
+        assert_eq!(
+            builtin_owner_for(&config(Container, false, false), false, current),
+            (0, 0)
+        );
+        assert_eq!(
+            builtin_owner_for(&config(Local, true, true), true, current),
+            (0, 0)
+        );
+        for (core, personas, root) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert_eq!(
+                builtin_owner_for(&config(Local, core, personas), root, current),
+                current
+            );
+        }
+    }
+
+    /// 需要 root：只在主機第 14 步與 CI 執行；非 root 時明確跳過。
+    #[cfg(unix)]
+    #[test]
+    fn managed_release_uid_isolated_local_seeds_root_owned_with_state_marker() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !crate::platform::unix::is_root() {
+            eprintln!("skip: requires root (UID isolation owner (0, 0))");
+            return;
+        }
+        let mut fixture = managed_fixture(Some(true), b"synthetic core binary");
+        fixture.config.core_uid = Some((0, 0));
+        fixture.config.persona_uids =
+            [(thala_domain::persona::Persona::Builder, (23001, 23001))].into();
+        std::fs::set_permissions(
+            &fixture.config.paths.state_dir,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        run_open_or_init(&fixture).unwrap();
+
+        let releases = Path::new(&fixture.config.paths.release_root);
+        let build = releases.join(std::fs::read_link(releases.join("current")).unwrap());
+        for name in ["", "thala-core", "manifest.json"] {
+            let metadata = std::fs::metadata(build.join(name)).unwrap();
+            assert_eq!((metadata.uid(), metadata.gid()), (0, 0), "{name}");
+        }
+        assert_eq!(adoption_count(&fixture.config), 1);
+        assert!(Path::new(&fixture.config.paths.state_dir)
+            .join("volume-set.json")
+            .is_file());
+        std::fs::set_permissions(&build, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

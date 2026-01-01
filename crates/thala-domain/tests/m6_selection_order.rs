@@ -825,6 +825,41 @@ fn failed_review_facts(
 }
 
 #[test]
+fn semantic_repair_wait_preserves_skipped_trace() {
+    use thala_domain::job::FailureClass;
+    use thala_domain::next_step::{NextAction, WaitingCondition};
+    use thala_domain::resource::AvailabilityDecision;
+
+    let previous = model("claude", "claude-sonnet-5-5");
+    let mut facts = failed_review_facts(previous.clone(), FailureClass::OutputInvalid);
+    let mut subscription = obs(previous.clone(), Some(80));
+    subscription.rate_limited_retry_after_secs = Some(30);
+    subscription.weekly_reset_unix = Some(1234);
+    facts.resources.subscriptions = vec![subscription];
+    let step = derive(&facts);
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter { .. })
+    )));
+    let trace = step
+        .selection_traces
+        .values()
+        .find(|trace| matches!(trace.reason, Some(ProduceReason::SemanticRepair { .. })))
+        .unwrap();
+    assert_eq!(trace.skipped.len(), 1);
+    let skipped = &trace.skipped[0];
+    assert_eq!(skipped.agent_model, previous);
+    assert_eq!(skipped.subscription, "claude");
+    assert_eq!(skipped.reset_unix, Some(1234));
+    assert_eq!(
+        skipped.decision,
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: Some(30)
+        }
+    );
+}
+
+#[test]
 fn d5_semantic_and_unknown_keep_original_model_at_derivation() {
     use thala_domain::job::FailureClass;
     use thala_domain::next_step::NextAction;
@@ -882,6 +917,79 @@ fn semantic_repair_rejects_ineligible_original_including_pi() {
             step.selection_traces
         );
     }
+}
+
+#[test]
+fn adopted_last_candidate_does_not_claim_stable_tie() {
+    use thala_domain::judgment::{JudgmentPoint, JudgmentReply, JudgmentRequest, QualificationKey};
+    use thala_domain::next_step::{derive_next_step, Derivation, NextAction};
+    use thala_domain::ports::JudgmentPort;
+    struct Reply(JudgmentReply);
+    impl JudgmentPort for Reply {
+        fn ask(&self, _: &JudgmentRequest) -> JudgmentReply {
+            self.0.clone()
+        }
+    }
+    let mut facts = derived_facts();
+    let first = model("claude", "claude-sonnet-5-5");
+    let last = model("codex", "gpt-6.1-terra");
+    facts.authorization.allowed_agent_models = vec![first.clone(), last.clone()];
+    let mut earlier = obs(first.clone(), Some(80));
+    earlier.weekly_reset_unix = Some(100);
+    let mut later = obs(last.clone(), Some(80));
+    later.weekly_reset_unix = Some(200);
+    facts.resources.subscriptions = vec![earlier, later];
+    let key = QualificationKey {
+        model_rev: "m".into(),
+        criteria_rev: "c".into(),
+        schema_rev: "s".into(),
+        domain: "agent-model-selection".into(),
+        dataset_rev: "d".into(),
+    };
+    facts
+        .authorization
+        .auto_adopt_judgment
+        .insert(JudgmentPoint::AgentModelSelection, key.clone());
+    let reply = Reply(JudgmentReply::Answer {
+        value: serde_json::to_value(&last).unwrap(),
+        qualification: key,
+    });
+    let Derivation::Continue(step) = derive_next_step(
+        &facts,
+        &thala_testkit::builders::facts_git_for_test(&facts),
+        &reply,
+    ) else {
+        panic!("意外結束")
+    };
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(job) if job.agent_model == last)));
+    let trace = step
+        .selection_traces
+        .values()
+        .find_map(|t| {
+            t.scheduling
+                .as_ref()
+                .filter(|s| s.order.iter().any(|r| r.agent_model == last))
+        })
+        .unwrap();
+    assert_eq!(
+        trace
+            .order
+            .iter()
+            .map(|r| &r.agent_model)
+            .collect::<Vec<_>>(),
+        vec![&first, &last]
+    );
+    assert!(trace
+        .reasons
+        .iter()
+        .any(|r| r.agent_model.as_ref() == Some(&last) && r.kind == Kind::JudgmentAdopted));
+    assert!(!trace
+        .reasons
+        .iter()
+        .any(|r| r.agent_model.as_ref() == Some(&last) && r.kind == Kind::StableTieBreak));
 }
 
 #[test]
@@ -1195,4 +1303,224 @@ fn subscription_without_observation_still_precedes_api() {
         &[make("pi"), make("claude")],
     );
     assert_eq!(result[0].agent_model.harness, "claude");
+}
+
+#[test]
+fn derived_selection_uses_expiry_order_and_records_it() {
+    use thala_domain::next_step::NextAction;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let late = model("claude", "claude-opus-5-5");
+    let early = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![late.clone(), early.clone()];
+    let mut a = obs(late, Some(80));
+    let mut b = obs(early.clone(), Some(80));
+    a.weekly_reset_unix = Some(200);
+    b.weekly_reset_unix = Some(100);
+    facts.resources.subscriptions = vec![a, b];
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::ReadyJob(job) if job.agent_model == early)));
+    let trace = step
+        .selection_traces
+        .values()
+        .next()
+        .unwrap()
+        .scheduling
+        .as_ref()
+        .unwrap();
+    assert_eq!(trace.order[0].agent_model, early);
+    assert!(trace
+        .reasons
+        .iter()
+        .any(|reason| reason.kind == Kind::ExpiryFirst
+            && reason.agent_model.as_ref() == Some(&early)));
+}
+
+fn selected(facts: &thala_domain::facts::ClaimFacts) -> AgentModel {
+    derive(facts)
+        .actions()
+        .iter()
+        .find_map(|a| match a {
+            thala_domain::next_step::NextAction::ReadyJob(job) => Some(job.agent_model.clone()),
+            _ => None,
+        })
+        .expect("應產生 Ready job")
+}
+
+#[test]
+fn derived_profile_switch_changes_builder_selection() {
+    let mut facts = derived_facts();
+    let sonnet = model("claude", "claude-sonnet-5-5");
+    let luna = model("codex", "gpt-6-luna");
+    facts.authorization.allowed_agent_models = vec![luna.clone(), sonnet.clone()];
+    facts.resources.subscriptions =
+        vec![obs(sonnet.clone(), Some(80)), obs(luna.clone(), Some(80))];
+    assert_eq!(selected(&facts), sonnet);
+    facts.scheduling.as_mut().unwrap().profile = ProfileNameKind::Fast;
+    assert_eq!(selected(&facts), luna);
+}
+
+#[test]
+fn derived_expiry_rotation_and_remaining_are_replayable() {
+    use thala_domain::ids::JobId;
+    use thala_domain::job::JobRef;
+    use thala_domain::resource::SubscriptionReservationRecord;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let a = model("claude", "claude-opus-5-5");
+    let b = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    let mut oa = obs(a.clone(), Some(80));
+    let mut ob = obs(b.clone(), Some(90));
+    oa.weekly_reset_unix = Some(200);
+    ob.weekly_reset_unix = Some(100);
+    facts.resources.subscriptions = vec![oa, ob];
+    assert_eq!(selected(&facts), b);
+    facts.resources.subscriptions[0].weekly_reset_unix = None;
+    facts.resources.subscriptions[1].weekly_reset_unix = None;
+    facts.scheduling.as_mut().unwrap().profile = ProfileNameKind::Stable;
+    let first = selected(&facts);
+    assert_eq!(selected(&facts), first);
+    facts
+        .resources
+        .subscription_reservations
+        .push(SubscriptionReservationRecord {
+            subscription: first.harness.clone(),
+            job: JobRef {
+                job: JobId::from("released"),
+                attempt: 1,
+            },
+            slot: true,
+            quota_pct: 5,
+            reserved_seq: Seq(10),
+            released_seq: Some(Seq(11)),
+        });
+    assert_ne!(selected(&facts), first);
+    facts.scheduling.as_mut().unwrap().profile = ProfileNameKind::Balanced;
+    assert_eq!(selected(&facts), b);
+}
+
+#[test]
+fn derived_judgment_receives_order_and_trace_roundtrips() {
+    use std::cell::RefCell;
+    use thala_domain::judgment::{JudgmentInput, JudgmentReply, JudgmentRequest};
+    use thala_domain::ports::JudgmentPort;
+    struct Capture(RefCell<Vec<AgentModel>>);
+    impl JudgmentPort for Capture {
+        fn ask(&self, request: &JudgmentRequest) -> JudgmentReply {
+            if let JudgmentInput::AgentSelection { eligible, .. } = &request.input {
+                *self.0.borrow_mut() = eligible.clone();
+            }
+            JudgmentReply::Unavailable
+        }
+    }
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let a = model("claude", "claude-opus-5-5");
+    let b = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    let mut oa = obs(a.clone(), Some(70));
+    let mut ob = obs(b.clone(), Some(80));
+    oa.weekly_reset_unix = Some(200);
+    ob.weekly_reset_unix = Some(100);
+    facts.resources.subscriptions = vec![oa, ob];
+    let capture = Capture(RefCell::new(vec![]));
+    let thala_domain::next_step::Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &capture,
+        )
+    else {
+        panic!("意外結束")
+    };
+    assert_eq!(*capture.0.borrow(), vec![b.clone(), a]);
+    assert!(step.actions().iter().any(
+        |a| matches!(a, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == b)
+    ));
+    let trace = step.selection_traces.values().next().unwrap();
+    let order = &trace.scheduling.as_ref().unwrap().order[0];
+    assert_eq!(order.agent_model, b);
+    assert_eq!(
+        order.tier,
+        thala_domain::capability::CapabilityTierKind::Tier3
+    );
+    assert_eq!(order.tier_rank, 0);
+    assert_eq!(order.expiry_unix, Some(100));
+    assert_eq!(order.effective_remaining_pct, Some(80));
+    assert_eq!(order.last_selected_seq, None);
+    let json = serde_json::to_string(trace).unwrap();
+    let decoded: thala_domain::resource::FallbackTrace = serde_json::from_str(&json).unwrap();
+    assert_eq!(*trace, decoded);
+}
+
+#[test]
+fn derived_ready_excludes_own_reservation_from_order_and_reconciles() {
+    use thala_domain::ids::{JobId, ReservationId};
+    use thala_domain::job::{
+        capacity_neutral_facts, ready_binding_eq, reconcile_pending_ready, Job, JobRef, JobState,
+        Shell,
+    };
+    use thala_domain::next_step::NextAction;
+    use thala_domain::resource::SubscriptionReservationRecord;
+    let mut facts = derived_facts();
+    facts.plan = None;
+    let a = model("claude", "claude-opus-5-5");
+    let b = model("codex", "gpt-6.1-sol");
+    facts.authorization.allowed_agent_models = vec![a.clone(), b.clone()];
+    facts.resources.subscriptions = vec![obs(a.clone(), Some(82)), obs(b.clone(), Some(80))];
+    let initial = derive(&facts)
+        .actions()
+        .iter()
+        .find_map(|a| match a {
+            NextAction::ReadyJob(job) => Some(job.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(initial.agent_model, a);
+    let job_ref = JobRef {
+        job: JobId::from("pending-order"),
+        attempt: initial.attempt,
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: initial.stage.clone(),
+        persona: initial.persona,
+        agent_model: a.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: initial.stage_contract_digest,
+        input: initial.input.clone(),
+        reservation: ReservationId::from("pending-order-reservation"),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    facts.jobs.push(job.clone());
+    facts
+        .resources
+        .subscription_reservations
+        .push(SubscriptionReservationRecord {
+            subscription: "claude".into(),
+            job: job_ref.clone(),
+            slot: true,
+            quota_pct: 5,
+            reserved_seq: Seq(1),
+            released_seq: None,
+        });
+    let step = derive(&facts);
+    assert!(step
+        .actions()
+        .iter()
+        .any(|a| matches!(a, NextAction::ReadyJob(ready) if ready_binding_eq(&job, ready))));
+    let binding = derive(&capacity_neutral_facts(&facts));
+    let reconciliation = reconcile_pending_ready(&facts, step.actions(), binding.actions());
+    assert_eq!(reconciliation.keep_pending, vec![job_ref]);
+    assert!(reconciliation.supersede.is_empty());
+    facts.jobs.clear();
+    assert_eq!(selected(&facts), b);
 }

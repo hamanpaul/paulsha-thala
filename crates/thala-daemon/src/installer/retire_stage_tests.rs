@@ -3,6 +3,7 @@ use serde_json::json;
 
 fn config() -> serde_json::Value {
     json!({
+        "post_install": {"target_branch": "main", "integration_gate_revision": 3, "gate_timeout_secs": 3600, "agent_parallelism": 2},
         "instance": "test", "systemctl": "/synthetic/systemctl", "copy_roots": [],
         "adapter": {
             "home": "/synthetic/owner",
@@ -442,6 +443,21 @@ impl InstallTargetPort for SuccessfulTarget {
         Ok(true)
     }
     fn enable_intake(&self) -> Result<(), InstallerError> {
+        Ok(())
+    }
+    fn post_install_facts(
+        &self,
+        _: &str,
+    ) -> Result<crate::cli_m4::post_install_facts::PostInstallFactsRecord, InstallerError> {
+        Ok(super::host_post_install_tests::matching_facts(
+            &super::host_post_install_tests::sample_expected(),
+        ))
+    }
+    fn runtime_instance_id(&self) -> Result<String, InstallerError> {
+        Ok(super::host_post_install_tests::shared_instance_id())
+    }
+    fn restart(&self) -> Result<(), InstallerError> {
+        super::host_post_install_tests::shared_restart();
         Ok(())
     }
 }

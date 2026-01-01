@@ -6,8 +6,6 @@ use crate::cli_m4::post_install_facts::PostInstallFactsRecord;
 const MAX_LISTED_VIOLATIONS: usize = 5;
 
 /// 回傳全部不符項；空清單代表通過。每項寫明項目、預期值與實測值。
-// 乙二（host.rs 第 14 步）接線後移除 allow。
-#[allow(dead_code)]
 pub fn judge_post_install(
     expected: &PostInstallExpectationRecord,
     facts: &PostInstallFactsRecord,

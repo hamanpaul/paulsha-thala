@@ -163,7 +163,7 @@ fn config(f: &Fixture) -> Vec<u8> {
     let mut config: super::cortex::CortexInstallConfigRecord =
         serde_json::from_value(serde_json::json!({
             "retire": {"docker":dir.join("docker"), "git":dir.join("git"), "backup_dir":"backup", "container":"old", "volumes":["volume-a", "volume-b"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":dir.join("preserve"), "stop_timeout_secs":1, "consumer_links":[]},
-            "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.home],
+            "post_install": {"target_branch": "main", "integration_gate_revision": 3, "gate_timeout_secs": 3600, "agent_parallelism": 2}, "readback_samples": 1, "instance":"test", "systemctl":f.systemctl, "copy_roots":[f.home],
             "adapter": {"home":f.home, "disable_inventory":{"schema_version":1,"entries":[],"protected_paths":[],"content_checks":[],"legacy_command_fragments":[f.legacy_fragment],"migrated_since_unix":0,"cortex_command_marker":f.marker}, "probes":{}, "authority_roots":[], "absent_roots":[], "inventory":{"schema_version":1}, "identities":{}, "git":{"schema_version":1,"refs":[],"worktrees":[],"clones":[]}, "restart_period_secs":1}
         }))
         .unwrap();
@@ -547,7 +547,20 @@ fn target_env(dir: &Path, state: &Path) -> BTreeMap<String, String> {
             state.display()
         ),
     );
+    // runtime instance id 隨 restart 次數改變（第 14 步重啟後必須不同）。
+    let script = script.replace(
+        r#"cat "${0%/*}/status.json""#,
+        r#"printf '{"db_identity":"rehearsal-db","runtime_instance_id":"instance-%s"}' "$(cat "${0%/*}/restart-count" 2>/dev/null || echo 0)""#,
+    );
     super::test_exec::rewrite_executable_without_write_fd(&ctl, &script);
+    fs::write(
+        root.join("facts.json"),
+        serde_json::to_vec(&super::host_post_install_tests::matching_facts(
+            &super::host_post_install_tests::sample_expected(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(
         root.join("status.json"),
         r#"{"db_identity":"rehearsal-db"}"#,
@@ -733,9 +746,19 @@ fn rehearsal_full_success() {
         "seed-repo",
         "doctor",
         "exec submit --smoke --file",
+        "post-install-facts --target-branch main",
     ] {
         assert!(ctl_calls.contains(needle), "{needle}\n{ctl_calls}");
     }
+    // 第 14 步恰好重啟一次。
+    assert_eq!(
+        ctl_calls
+            .lines()
+            .filter(|l| l.ends_with("|restart"))
+            .count(),
+        1,
+        "{ctl_calls}"
+    );
 
     // journal 為完成狀態。
     let run: InstallerRunRecord = super::host::read_json(&state.join("journal.json")).unwrap();

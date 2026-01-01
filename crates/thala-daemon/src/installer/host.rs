@@ -8,6 +8,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 const SMOKE_DEADLINE_SECONDS: u64 = 1800;
+const POST_INSTALL_DEADLINE: Duration = Duration::from_secs(60);
+const POST_INSTALL_RETRY: Duration = Duration::from_secs(3);
 pub(super) use std::fs::{self, File, OpenOptions};
 pub(super) use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -321,6 +323,8 @@ fn monotonic_now() -> Duration {
 pub(super) struct Engine<'a> {
     pub(super) state: PathBuf,
     pub(super) formal: Option<InstallerBindingRecord>,
+    /// 第 14 步安裝後驗證的預期值（來自凍結設定；fixture 路徑為 None）。
+    pub(super) post_install: Option<super::cortex::PostInstallExpectationRecord>,
     pub(super) legacy_root: Option<PathBuf>,
     pub(super) legacy_identity: Option<thala_domain::replacement_fence::InstallerTargetRecord>,
     pub(super) legacy: &'a dyn LegacyAdapterPort,
@@ -333,6 +337,24 @@ pub(super) struct Engine<'a> {
     pub(super) kill_point: Option<String>,
     pub(super) out: Box<dyn Write + 'a>,
 }
+/// 讀一次實測值並與預期值比較；不符時以 Adapter 錯誤回報全部不符項（以「；」相接）。
+/// 成功時回傳實測值的單行 JSON。
+fn check_post_install_facts(
+    target: &dyn InstallTargetPort,
+    expected: &super::cortex::PostInstallExpectationRecord,
+) -> Result<String, InstallerError> {
+    let facts = target.post_install_facts(&expected.target_branch)?;
+    // 整合測試以 #[path] 引入本檔，預期值型別可能是另一份副本：以 serde 轉成比較函式的型別。
+    let expected = serde_json::to_value(expected)
+        .and_then(serde_json::from_value)
+        .map_err(|e| InstallerError::Adapter(e.to_string()))?;
+    let mismatches = super::post_install::judge_post_install(&expected, &facts);
+    if !mismatches.is_empty() {
+        return Err(InstallerError::Adapter(mismatches.join("；")));
+    }
+    serde_json::to_string(&facts).map_err(|e| InstallerError::Adapter(e.to_string()))
+}
+
 impl Engine<'_> {
     fn crash(&self, point: &str) {
         #[cfg(not(feature = "test-support"))]
@@ -670,6 +692,7 @@ impl Engine<'_> {
                             deployment_sha256: None,
                             db_identity: None,
                             smoke_submit_sha256: None,
+                            post_install: None,
                         });
                         self.save(&mut run)?;
                     }
@@ -742,6 +765,7 @@ impl Engine<'_> {
                     self.crash("13_after_initialize");
                     E::StepSucceeded
                 }
+                S::Doctor if self.formal.is_some() => self.post_install_step(&mut run)?,
                 S::Doctor => {
                     if self.target.doctor_clean()? {
                         E::StepSucceeded
@@ -849,12 +873,115 @@ impl Engine<'_> {
                     (InstallerError::Adapter(detail), InstallerStepKind::ProductionSmoke) => {
                         format!("Thala smoke：{detail}")
                     }
+                    (InstallerError::Adapter(detail), InstallerStepKind::Doctor)
+                        if self.formal.is_some() =>
+                    {
+                        format!("安裝後驗證：{detail}")
+                    }
                     _ => error.to_string(),
                 };
                 writeln!(self.out, "診斷：{detail}").map_err(io_error)?;
                 self.failed(run, &detail)
             }
         }
+    }
+    /// 等到 `ready` 為 true；每 3 秒重試，60 秒期限以 Engine 的 now／sleep 計。
+    fn poll_until(
+        &mut self,
+        what: &str,
+        mut ready: impl FnMut(&Self) -> Result<bool, InstallerError>,
+    ) -> Result<(), InstallerError> {
+        let deadline = (self.now)() + POST_INSTALL_DEADLINE;
+        loop {
+            if ready(self)? {
+                return Ok(());
+            }
+            let now = (self.now)();
+            if now >= deadline {
+                return Err(InstallerError::Adapter(format!(
+                    "{what}（{} 秒內未恢復）",
+                    POST_INSTALL_DEADLINE.as_secs()
+                )));
+            }
+            (self.sleep)(deadline.saturating_sub(now).min(POST_INSTALL_RETRY));
+        }
+    }
+    fn save_post_install(
+        &self,
+        run: &mut InstallerRunRecord,
+        progress: &InstallProgressRecord,
+    ) -> Result<(), InstallerError> {
+        run.install_progress = Some(progress.clone());
+        self.save(run)
+    }
+    /// 第 14 步（正式路徑）：存活確認、doctor、比較、重啟恰一次、重啟後再驗。
+    fn post_install_step(
+        &mut self,
+        run: &mut InstallerRunRecord,
+    ) -> Result<InstallerStepEvent, InstallerError> {
+        let expected = self
+            .post_install
+            .clone()
+            .ok_or_else(|| InstallerError::Adapter("缺少安裝後驗證預期值".into()))?;
+        let mut progress = run
+            .install_progress
+            .clone()
+            .ok_or_else(|| InstallerError::Adapter("缺少 install progress".into()))?;
+        // a. 存活只以 health 判斷；停止時以 install 啟動既有部署。
+        if !self.target.health()? {
+            self.target.install(&progress)?;
+            self.poll_until("daemon 未存活", |e| e.target.health())?;
+        }
+        // b.
+        if !self.target.doctor_clean()? {
+            return Ok(InstallerStepEvent::StepFailed {
+                detail: "doctor".into(),
+            });
+        }
+        // c. 第一次比較：不符不重啟。
+        let compare = |e: &Self| check_post_install_facts(e.target, &expected);
+        compare(self)?;
+        // d. 重啟恰一次，依 journal 沿用。
+        let mut record = progress.post_install.clone().unwrap_or_default();
+        if record.instance_after_restart.is_none() {
+            let current = self.target.runtime_instance_id()?;
+            let before = match record.instance_before_restart.clone() {
+                Some(before) => before,
+                None => {
+                    record.instance_before_restart = Some(current.clone());
+                    progress.post_install = Some(record.clone());
+                    self.save_post_install(run, &progress)?; // 重啟前先落盤意圖
+                    self.crash("14_after_intent");
+                    current.clone()
+                }
+            };
+            if current == before {
+                self.target.restart()?;
+                self.crash("14_after_restart_before_journal");
+            }
+            let after = self.target.runtime_instance_id()?;
+            if after == before {
+                return Err(InstallerError::Adapter(
+                    "重啟後 runtime instance id 未改變".into(),
+                ));
+            }
+            record.instance_after_restart = Some(after);
+            progress.post_install = Some(record.clone());
+            self.save_post_install(run, &progress)?;
+        }
+        // e. 重啟後再驗。
+        self.poll_until("重啟後 health 或 doctor 未通過", |e| {
+            Ok(e.target.health()? && e.target.doctor_clean()?)
+        })?;
+        let observed = compare(self)?;
+        record.expected = Some(
+            serde_json::to_string(&expected).map_err(|e| InstallerError::Adapter(e.to_string()))?,
+        );
+        record.observed = Some(observed);
+        record.verified_unix = Some(unix_now());
+        progress.post_install = Some(record);
+        self.save_post_install(run, &progress)?;
+        Ok(InstallerStepEvent::StepSucceeded)
     }
     pub(super) fn current_target(
         &self,
@@ -1434,6 +1561,7 @@ fn dispatch_with_target(
                 let mut engine = Engine {
                     state: state.clone(),
                     formal: None,
+                    post_install: None,
                     legacy_identity: Some(legacy.identity(&root)?),
                     legacy_root: Some(root),
                     legacy: &legacy,
@@ -1525,7 +1653,22 @@ fn dispatch_cortex_inner(
     } else {
         current_dir.join(config_path)
     };
-    let (config, digest) = read_cortex_config(&config_path)?;
+    let (mut config, digest) = read_cortex_config(&config_path)?;
+    // 安裝（含 --dry-run）與續跑都需要完整的安裝後驗證設定；abort 不受限。
+    let post_install = config.post_install.take();
+    if !abort {
+        match &post_install {
+            None => return Err(io_error("凍結設定缺少 post_install（安裝後驗證預期值）")),
+            Some(expected) => {
+                if let Err(errors) = expected.validate() {
+                    return Err(io_error(format!(
+                        "凍結設定 post_install 無效：{}",
+                        errors.join("；")
+                    )));
+                }
+            }
+        }
+    }
     let state = if state.is_absolute() {
         state.to_path_buf()
     } else {
@@ -1565,6 +1708,7 @@ fn dispatch_cortex_inner(
         let mut engine = Engine {
             state: state.clone(),
             formal: Some(binding),
+            post_install,
             legacy_root: None,
             legacy_identity: None,
             legacy: legacy.as_ref(),

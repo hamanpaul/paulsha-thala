@@ -2189,6 +2189,10 @@ fn render_status_text(status: &StatusView) -> String {
             freshness,
         ));
     }
+    lines.extend(subscription_quota_lines(
+        &status.runtime.subscription_quotas,
+        unix_now(),
+    ));
     match &status.runtime.skills {
         Some(skills) => {
             let freshness = skills
@@ -2354,6 +2358,55 @@ fn answer_outcome_label(value: &str) -> &'static str {
         "claim_closed" => "claim 已結案",
         _ => "待 Core 處理",
     }
+}
+
+fn subscription_quota_lines(
+    quotas: &[thala_domain::projection::SubscriptionQuotaView],
+    now: u64,
+) -> Vec<String> {
+    if quotas.is_empty() {
+        return vec!["週額度：monitor 未提供（舊版）".to_owned()];
+    }
+    quotas
+        .iter()
+        .map(|quota| {
+            let name = quota.agent_model.as_ref().map_or_else(
+                || quota.subscription.clone(),
+                |model| format!("{}/{}", quota.subscription, model.model),
+            );
+            if quota.weekly_remaining_pct.is_none() && quota.weekly_observed_unix.is_none() {
+                return format!("週額度 {name}：未知（尚未觀測）");
+            }
+            let remaining = quota.weekly_remaining_pct.map_or_else(
+                || "未知（觀測已過期）".to_owned(),
+                |pct| format!("剩餘 {pct}%"),
+            );
+            let reset = quota.weekly_reset_unix.map_or_else(
+                || "重置時間未知".to_owned(),
+                |at| {
+                    let seconds = at.saturating_sub(now);
+                    let duration = if seconds >= 86_400 {
+                        format!("{} 天 {} 小時", seconds / 86_400, seconds % 86_400 / 3600)
+                    } else if seconds >= 3600 {
+                        format!("{} 小時 {} 分", seconds / 3600, seconds % 3600 / 60)
+                    } else {
+                        format!("{seconds} 秒")
+                    };
+                    format!("{duration}後重置")
+                },
+            );
+            let observed = quota.weekly_observed_unix.map_or_else(
+                || "觀測時間未知".to_owned(),
+                |at| format!("{} 秒前觀測", now.saturating_sub(at)),
+            );
+            let source = match quota.source {
+                Some(thala_domain::resource::QuotaSourceKind::RealJobEvent) => "來源：真實 job",
+                Some(thala_domain::resource::QuotaSourceKind::FreeCommand) => "來源：免費查詢",
+                None => "來源未知",
+            };
+            format!("週額度 {name}：{remaining}，{reset}，{observed}，{source}")
+        })
+        .collect()
 }
 
 fn age_label(observed_unix: u64) -> String {
@@ -3229,5 +3282,81 @@ mod doctor_worktree_refusal_tests {
         let error = strict_worktree_scan_error(&entries).unwrap();
         assert_eq!(error.exit_code(), 3);
         assert_eq!(error.message(), "doctor --strict 無法完成 worktree 檢查：error: worktree scan: open: denied；error: worktree scan: list: unavailable");
+    }
+}
+
+#[cfg(test)]
+mod subscription_quota_tests {
+    use super::subscription_quota_lines;
+    use thala_domain::projection::SubscriptionQuotaView;
+
+    #[test]
+    fn unknown_and_expired_quota_lines() {
+        assert_eq!(
+            subscription_quota_lines(&[], 100),
+            ["週額度：monitor 未提供（舊版）"]
+        );
+        let quota = SubscriptionQuotaView {
+            subscription: "claude".into(),
+            agent_model: None,
+            weekly_remaining_pct: None,
+            weekly_reset_unix: None,
+            weekly_observed_unix: Some(50),
+            source: None,
+        };
+        assert_eq!(
+            subscription_quota_lines(&[quota], 100),
+            ["週額度 claude：未知（觀測已過期），重置時間未知，50 秒前觀測，來源未知"]
+        );
+    }
+    #[test]
+    fn known_quota_durations_and_unknown() {
+        use thala_domain::resource::QuotaSourceKind;
+        let mut quota = SubscriptionQuotaView {
+            subscription: "copilot".into(),
+            agent_model: None,
+            weekly_remaining_pct: Some(0),
+            weekly_reset_unix: Some(100 + 4 * 86_400 + 12 * 3600),
+            weekly_observed_unix: None,
+            source: Some(QuotaSourceKind::FreeCommand),
+        };
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，4 天 12 小時後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_reset_unix = Some(100 + 3600 + 120);
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，1 小時 2 分後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_reset_unix = Some(110);
+        assert_eq!(
+            subscription_quota_lines(std::slice::from_ref(&quota), 100),
+            ["週額度 copilot：剩餘 0%，10 秒後重置，觀測時間未知，來源：免費查詢"]
+        );
+        quota.weekly_remaining_pct = None;
+        assert_eq!(
+            subscription_quota_lines(&[quota], 100),
+            ["週額度 copilot：未知（尚未觀測）"]
+        );
+    }
+
+    #[test]
+    fn known_model_quota_line() {
+        let quota = SubscriptionQuotaView {
+            subscription: "claude".into(),
+            agent_model: Some(thala_domain::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "model".into(),
+            }),
+            weekly_remaining_pct: Some(63),
+            weekly_reset_unix: Some(1_000 + 4 * 86_400 + 12 * 3600),
+            weekly_observed_unix: Some(880),
+            source: Some(thala_domain::resource::QuotaSourceKind::RealJobEvent),
+        };
+        assert_eq!(
+            subscription_quota_lines(&[quota], 1_000),
+            ["週額度 claude/model：剩餘 63%，4 天 12 小時後重置，120 秒前觀測，來源：真實 job"]
+        );
     }
 }

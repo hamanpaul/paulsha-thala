@@ -117,6 +117,11 @@ mod linux_monitor {
                 usage: None,
                 trace: None,
                 isolation_suspect: false,
+                terminal_unix: Some(fixture.open_database().query_row(
+                    "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![fixture.job.job.as_ref(), fixture.job.attempt],
+                    |row| row.get(0),
+                ).unwrap()),
             })
         );
         assert!(matches!(
@@ -311,6 +316,11 @@ mod windows_monitor {
                 usage: None,
                 trace: None,
                 isolation_suspect: false,
+                terminal_unix: Some(fixture.open_database().query_row(
+                    "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![fixture.job.job.as_ref(), fixture.job.attempt],
+                    |row| row.get(0),
+                ).unwrap()),
             })
         );
         for target in [
@@ -523,6 +533,7 @@ fn s15_3_inspect_allows_a_job_without_result_or_runtime() {
             usage: None,
             trace: None,
             isolation_suspect: false,
+            terminal_unix: None,
         })
     );
 }

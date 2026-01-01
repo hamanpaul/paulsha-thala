@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use thala_domain::ids::ClaimId;
 use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
@@ -968,6 +968,19 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 Ok(incidents) => incidents.iter().any(|incident| incident.1 == *job_ref),
                 Err(_) => return MonitorReply::Error(MonitorError::Malformed),
             };
+            let sql =
+                "SELECT terminal_unix FROM job_result_clock WHERE job_id = ?1 AND attempt = ?2";
+            let terminal_unix = match connection
+                .query_row(
+                    sql,
+                    rusqlite::params![job_ref.job.as_ref(), job_ref.attempt],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()
+            {
+                Ok(value) => value,
+                Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+            };
             InspectView::Job {
                 job,
                 runtime: None,
@@ -975,6 +988,7 @@ fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> 
                 usage: None,
                 trace: None,
                 isolation_suspect,
+                terminal_unix,
             }
         }
         InspectTarget::Candidate(candidate_id) => {

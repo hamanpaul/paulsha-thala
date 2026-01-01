@@ -22,3 +22,7 @@ consumer 應以 `closure` 有無判斷是否結案。`closed` 與 `view_stale` �
 `recent_closures` 以 `limit` 與可選的 `before` 查詢 claims 表的結案摘要，與其他查詢相同使用單一讀取快照；未結案的 claim 不列入。依 `closure_unix` 遞減排列，NULL 當作 0，同時間依 `closure_seq` 遞減。`limit` 上限為 100，0 回空頁。回覆大小受 4 MiB JSON 行限制；若需要續頁，`next` 是最後一筆的 `(closure_unix, closure_seq)`，原樣傳入下一次的 `before`；沒有下一頁時省略。單筆無法容納時回傳 `Malformed`。
 
 consumer 可在啟動時以 `recent_closures` 補齊結案資料，之後以 `events` 的 `claim_closed` 通知觸發重新查詢。不同頁各自使用快照；翻頁期間新結案若排序在已讀 cursor 之前，需重新查詢首頁才能看到。
+
+### Job 結果入庫時間
+
+Job inspect 的選用欄位 `terminal_unix` 是 Core 收取結果並入庫時，以 daemon 時鐘記錄的 Unix 秒數；它不是 agent 實際退出時間。只有資料庫有 state witness 時才寫入，沒有對應紀錄時省略。`runtime.launched_unix` 則記錄執行啟動時間，兩者用途不同。

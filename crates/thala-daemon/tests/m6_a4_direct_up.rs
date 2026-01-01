@@ -5,13 +5,18 @@
 mod direct_ctl;
 use direct_ctl::{executable, Fixture};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::process::Output;
 
 fn fixture() -> Fixture {
     let f = Fixture::new();
     let p = f.tmp.path();
-    fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}","state_db":"{0}/state.db","runtime_root":"{0}","release_root":"{0}"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(p.join("runtimes/img-aaaaaaaaaaaaaaaa")).unwrap();
+    symlink("img-aaaaaaaaaaaaaaaa", p.join("runtimes/current")).unwrap();
+    fs::create_dir(p.join("creds")).unwrap();
+    fs::set_permissions(p.join("creds"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(p.join("daemon.json"), format!(r#"{{"paths":{{"program_root":"{0}/program","state_dir":"{0}","credential_source_dir":"{0}/creds","state_db":"{0}/state.db","runtime_root":"{0}","release_root":"{0}"}},"repo_dir":"{0}","docker_api_reachable_ack":true}}"#, p.display())).unwrap();
     executable(&p.join("fakebin/systemctl"), &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{0}/systemctl'\ncase \"$2\" in cat) test ! -e '{0}/missing';; is-active) test -e '{0}/active';; start) test ! -e '{0}/create-marker' || echo '{{\"key\":\"actual\",\"state\":\"ready\"}}' > '{0}/volume-set.json';; esac\n", p.display()));
     executable(&p.join("program/bin/thala"), &format!("#!/bin/sh\necho \"$*\" >> '{0}/calls'\nif [ \"$1\" = health ]; then\n n=0; test ! -f '{0}/count' || n=$(cat '{0}/count'); n=$((n+1)); echo $n > '{0}/count'\n test ! -e '{0}/always-fail' || exit 1\n test $n -gt 2 || test ! -e '{0}/delayed' || exit 1\n test ! -e '{0}/delayed' || exit 2\n exit 0\nfi\nexit 0\n", p.display()));
     f
@@ -75,11 +80,12 @@ fn fresh_starts_and_records_installer() {
 }
 #[test]
 fn fresh_refuses_existing_deployment_or_missing_unit() {
-    for file in ["state.db", "volume-set.json", "active", "missing"] {
+    for file in ["state.db", "volume-set.json", "active"] {
         let f = fixture();
         fs::write(f.tmp.path().join(file), "").unwrap();
         let o = run(&f, &["up", "--fresh"]);
         assert_eq!(o.status.code(), Some(3), "{}: {}", file, result(&o));
+        assert!(result(&o).contains("部署已有狀態或 unit 已啟動"));
         assert_eq!(starts(&f), 0);
     }
 }

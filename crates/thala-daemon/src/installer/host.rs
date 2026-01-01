@@ -379,15 +379,18 @@ impl Engine<'_> {
                     self.save(&mut run)?;
                     E::LockAcquired
                 }
+                // EstablishFence 是沿用的 journal 名稱，代表停用入口。
                 S::EstablishFence => {
-                    self.legacy.establish_fence()?;
+                    self.legacy.disable_entrypoints()?;
                     E::FenceEstablished
                 }
+                // VerifyFenceEffective 是沿用的 journal 名稱，代表確認入口停用。
                 S::VerifyFenceEffective => {
                     let probes = self.legacy.probe_surfaces()?;
                     if probes.is_empty() {
                         return Err(InstallerError::Adapter("沒有 intake surface".into()));
                     }
+                    // rejected 表示該入口已確認停用。
                     for (surface, rejected) in probes {
                         run = self.event(run.clone(), E::FenceProbe { surface, rejected })?;
                         if run.stopped.is_some() {
@@ -622,7 +625,7 @@ impl Engine<'_> {
             return Err(InstallerError::Adapter("abort 只適用於 Stop".into()));
         }
         self.save(&mut run)?;
-        self.legacy.lift_fence_and_reenable()?;
+        self.legacy.reenable_entrypoints()?;
         run.aborted = true;
         self.save(&mut run)?;
         Ok(run)

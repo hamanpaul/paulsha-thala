@@ -2,9 +2,11 @@
 use thala_domain::release::VolumeSetKey;
 use thala_domain::replacement_fence::{InstallProgressRecord, LegacyScanRecord};
 
-/// C9 legacy boundary (§4.11). Only the test-support fixture implements this in M4.
+/// M6 舊系統介面（§7.2）：由 fixture 與正式 cortex adapter 實作；正式 adapter 不建立 fence。
 pub trait LegacyAdapterPort {
-    fn establish_fence(&self) -> Result<(), InstallerError>;
+    /// 第 2 步停用所有已知入口（服務、timer、程式讀取與搜尋路徑、存活投遞程序），逐項記錄原狀。
+    fn disable_entrypoints(&self) -> Result<(), InstallerError>;
+    /// 第 3 步逐入口確認停用生效，回傳（入口、已確認停用）。
     fn probe_surfaces(&self) -> Result<Vec<(String, bool)>, InstallerError>;
     fn stop_and_disable(&self) -> Result<(), InstallerError>;
     fn shutdown_acknowledged(&self, timeout_secs: u64) -> Result<bool, InstallerError>;
@@ -12,7 +14,8 @@ pub trait LegacyAdapterPort {
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError>;
     fn remove_all(&self) -> Result<(), InstallerError>;
     fn verify_absent(&self) -> Result<bool, InstallerError>;
-    fn lift_fence_and_reenable(&self) -> Result<(), InstallerError>;
+    /// 僅在第 10 步之前，依記錄的原狀恢復入口。
+    fn reenable_entrypoints(&self) -> Result<(), InstallerError>;
     fn restart_period_secs(&self) -> u64;
 }
 

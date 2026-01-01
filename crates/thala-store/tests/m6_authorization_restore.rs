@@ -478,3 +478,152 @@ fn release_switch_refuses_without_writes() {
         AuthorizationRestoreOutcome::Restored(3)
     );
 }
+
+#[test]
+fn restore_never_overrides_a_concurrent_owner_revision() {
+    use std::sync::{Arc, Barrier};
+    use thala_domain::authorization::{
+        AgentModel, Authorization, AuthorizationExpiryRecord, AuthorizationRestoreKind,
+    };
+    use thala_domain::ids::ClaimId;
+    use thala_store::write::{
+        insert_authorization_version, restore_expired_authorization, AuthorizationRestoreOutcome,
+    };
+    use thala_testkit::builders::{
+        write_claim_facts_fixture, write_expiring_authorization_fixture, ClaimFactsBuilder,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        RestoreFirst,
+        OwnerFirst,
+        Simultaneous,
+    }
+
+    fn latest(connection: &rusqlite::Connection, claim: &ClaimId) -> (u32, Authorization) {
+        let (version, content): (u32, String) = connection
+            .query_row(
+                "SELECT version, content_json FROM authorization WHERE claim_id = ?1 ORDER BY version DESC LIMIT 1",
+                [claim.as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (version, serde_json::from_str(&content).unwrap())
+    }
+
+    let runs: Vec<Order> = [Order::RestoreFirst, Order::OwnerFirst]
+        .into_iter()
+        .chain(std::iter::repeat_n(Order::Simultaneous, 8))
+        .collect();
+    for order in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let connection = thala_store::connection::open_path(&path).unwrap();
+        let facts = ClaimFactsBuilder::new("owner-race").build();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let claim = facts.claim.id.clone();
+        let mut temporary = facts.authorization.clone();
+        temporary.version = 2;
+        temporary.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 42,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
+        write_expiring_authorization_fixture(&connection, &claim, &temporary).unwrap();
+        let mut owner = facts.authorization.clone();
+        owner.allowed_agent_models.push(AgentModel {
+            harness: "synthetic".into(),
+            model: "owner-choice".into(),
+        });
+        owner.expiry = None;
+
+        let owner_write = |connection: &rusqlite::Connection, version: u32| {
+            let mut revision = owner.clone();
+            revision.version = version;
+            insert_authorization_version(connection, &claim, version, &revision)
+        };
+        let restore = |connection: &rusqlite::Connection| {
+            restore_expired_authorization(connection, &claim, 2, 42).unwrap()
+        };
+        let second = thala_store::connection::open_path(&path).unwrap();
+        let (restore_outcome, owner_first_failed) = match order {
+            Order::RestoreFirst => {
+                let outcome = restore(&connection);
+                (outcome, owner_write(&second, 3).is_err())
+            }
+            Order::OwnerFirst => {
+                owner_write(&second, 3).unwrap();
+                (restore(&connection), false)
+            }
+            Order::Simultaneous => {
+                let barrier = Arc::new(Barrier::new(2));
+                let restorer = {
+                    let barrier = barrier.clone();
+                    let path = path.clone();
+                    let claim = claim.clone();
+                    std::thread::spawn(move || {
+                        let connection = thala_store::connection::open_path(&path).unwrap();
+                        barrier.wait();
+                        restore_expired_authorization(&connection, &claim, 2, 42).unwrap()
+                    })
+                };
+                barrier.wait();
+                let failed = owner_write(&second, 3).is_err();
+                (restorer.join().unwrap(), failed)
+            }
+        };
+        // 還原先提交時 owner 的 v3 被拒、改為 v4 成功；owner 先提交時還原回 Skipped(3)。
+        match restore_outcome {
+            AuthorizationRestoreOutcome::Restored(3) => {
+                assert!(
+                    owner_first_failed,
+                    "{order:?}：還原先提交，owner 的 v3 應被拒"
+                );
+                owner_write(&second, 4).unwrap();
+            }
+            AuthorizationRestoreOutcome::Skipped(3) => {
+                assert!(!owner_first_failed, "{order:?}：owner 先提交，v3 應成功");
+            }
+            other => panic!("{order:?}：非預期的還原結果 {other:?}"),
+        }
+        match order {
+            Order::RestoreFirst => {
+                assert_eq!(restore_outcome, AuthorizationRestoreOutcome::Restored(3))
+            }
+            Order::OwnerFirst => {
+                assert_eq!(restore_outcome, AuthorizationRestoreOutcome::Skipped(3))
+            }
+            Order::Simultaneous => {}
+        }
+        let (version, mut latest_content) = latest(&connection, &claim);
+        let expected_version = if restore_outcome == AuthorizationRestoreOutcome::Restored(3) {
+            4
+        } else {
+            3
+        };
+        assert_eq!(version, expected_version, "{order:?}");
+        latest_content.version = owner.version;
+        assert_eq!(
+            latest_content, owner,
+            "{order:?}：最新授權必須等於 owner 的內容"
+        );
+        let events: Vec<(String, u32)> = connection
+            .prepare(
+                "SELECT kind, authorization_version FROM scheduling_events WHERE claim_id = ?1",
+            )
+            .unwrap()
+            .query_map([claim.as_ref()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let expected_event = match restore_outcome {
+            AuthorizationRestoreOutcome::Restored(v) => ("authorization_restored".to_owned(), v),
+            _ => ("authorization_restore_skipped".to_owned(), 3),
+        };
+        assert_eq!(events, vec![expected_event], "{order:?}");
+        assert_eq!(
+            restore_expired_authorization(&connection, &claim, 2, 42).unwrap(),
+            AuthorizationRestoreOutcome::Unchanged,
+            "{order:?}"
+        );
+    }
+}

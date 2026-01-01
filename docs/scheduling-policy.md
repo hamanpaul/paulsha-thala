@@ -73,6 +73,30 @@
 4. 授權：最後才修訂授權，讓需要的 claim 納入該模型：`thala submit --file <Authorization JSON 檔> --revise-authorization <claim>`。`--file` 是完整的 Authorization JSON（不是 SubmitRecord），其 `version` 必須高於該 claim 目前的授權版本。檢查：命令回傳的 `authorization_version` 是新版本（`thala status` 的輸出不含授權模型清單）；之後該 claim 的 job 以 `thala inspect --claim <claim> <job>@<attempt>` 看派工選模紀錄，確認可選到它，以該紀錄為準。
 
 
+## 暫時授權
+
+暫時授權讓 owner 在一段時間內加入模型或放寬限制，期限到後由 Core 自動還原。
+
+步驟：
+1. 先正常送件（新送件不可帶到期條件）。
+2. 再以 `thala submit --revise-authorization <claim> --file <Authorization JSON 檔>` 修訂。`--file` 是完整的 Authorization JSON，`version` 必須高於目前版本，並帶有 `expiry`。
+
+`expiry` 的 JSON 形狀：`{"expires_at_unix":1800000000,"restore":{"version":2}}`。`restore` 是 `{"version":N}`（還原到該版本）或 `"with_parent"`（子 claim 專用）。限制：
+- 到期時間必須晚於現在，且不可為 0；`version` 的目標必須存在、本身沒有 `expiry`，而且內容符合當前量測凍結（還原時會再查一次）。
+- `with_parent` 只用於有 spawn 紀錄的子 claim，期限必須與父授權相同。父授權帶 `expiry` 時，既有的未結案子 claim 會同交易多一個 `with_parent` 版本，期限內新建的子 claim 第一版也帶 `with_parent`；之後子 claim 的修訂必須帶相同的到期條件。
+
+退出碼：條件不合格（沒有可還原的版本、期限已過、目標無效等）是 3，不寫入任何列；格式錯誤（例如期限為 0）是 2。
+
+期限到後，Core 在下一輪處理 claim 之前還原，新增一個內容等於目標版本的新授權版本；`thala scheduling history` 的 `authorization_restored` 事件表示已還原（`detail` 含 `expired_version` 與 `restored_from`），`authorization_restore_skipped` 表示期限內已有更新的版本，還原略過。還原會回到目標版本的全部內容，期限內對其他欄位的修改也一併回到目標版本。
+
+如何延長：在到期前再修訂一次，帶新的期限（`restore` 仍指向原本沒有 `expiry` 的版本）。還原與 owner 修訂以版本號為主鍵，互相不會覆蓋：還原先提交時，owner 以同一版本號寫入會被拒，改用下一個版本號即可；owner 先提交時還原略過。
+
+已存在的 job：未啟動（已預留、尚未開始啟動）的 job，若還原後的授權不再適用，會被取代並重選；已進入啟動流程或已啟動的 job 沿用原綁定，不因自動還原取消。
+
+提前結束或還原後的修訂都是明確修訂，不是自動還原：`cancel_running_on_tighten` 為真時，會取消模型不在新名單內的執行中 job。只想改其他欄位時，要把該模型留在名單內，或等它結束。
+
+把 thala 退回不支援 `expiry` 的舊版前，先確認：沒有未結案的 claim 還在期限內；也沒有期限內建立、尚未結案的子 claim。子 claim 的第一版授權在還原後仍帶 `expiry`，每次載入都會讀它，必須等它結案後再退回。
+
 ## 每日彙整
 
 日期依指定 UTC 偏移換算為半開區間 `[start_unix, end_unix)`；偏移限 -12:00 至 +14:00。輸出 `as_of_seq` 是事實截止序號；重跑時將它傳給 `--as-of-seq`，同樣日期與偏移可得到相同結果。當天尚未結束時結果只包含截止序號以前的事實。

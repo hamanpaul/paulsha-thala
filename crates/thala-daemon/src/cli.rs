@@ -2612,7 +2612,7 @@ mod cc1d_claim_id_tests {
                 &BTreeMap::new(),
             )
         };
-        for (time, code) in [(100, 3), (0, 2)] {
+        for (time, code) in [(4_000_000_000, 3), (0, 2)] {
             record.authorization.expiry = Some(AuthorizationExpiryRecord {
                 expires_at_unix: time,
                 restore: AuthorizationRestoreKind::WithParent,
@@ -2628,10 +2628,14 @@ mod cc1d_claim_id_tests {
         std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
         run(false).unwrap();
         record.authorization.version = 2;
-        for (time, code) in [(100, 3), (0, 2)] {
+        for (time, restore, code) in [
+            (100, AuthorizationRestoreKind::Version(1), 3),
+            (4_000_000_000, AuthorizationRestoreKind::WithParent, 3),
+            (0, AuthorizationRestoreKind::Version(1), 2),
+        ] {
             record.authorization.expiry = Some(AuthorizationExpiryRecord {
                 expires_at_unix: time,
-                restore: AuthorizationRestoreKind::Version(1),
+                restore,
             });
             std::fs::write(&file, serde_json::to_vec(&record.authorization).unwrap()).unwrap();
             assert_eq!(run(true).unwrap_err().exit_code(), code);
@@ -2640,7 +2644,10 @@ mod cc1d_claim_id_tests {
                 .unwrap();
             assert_eq!(count, 1);
         }
-        record.authorization.expiry = None;
+        record.authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 4_000_000_000,
+            restore: AuthorizationRestoreKind::Version(1),
+        });
         std::fs::write(&file, serde_json::to_vec(&record.authorization).unwrap()).unwrap();
         run(true).unwrap();
     }

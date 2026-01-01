@@ -6966,3 +6966,152 @@ fn authorization_revisions_mark_allowance_supplement_and_follow_parent_revision(
     );
     assert!(fixture.cancels());
 }
+
+#[test]
+fn temporary_authorization_target_must_satisfy_the_active_freeze() {
+    use thala_domain::authorization::{AuthorizationExpiryRecord, AuthorizationRestoreKind};
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    let conn = open_in_memory().unwrap();
+    let freeze = sample_freeze(&repo());
+    let base = submission("freeze-target", workflow_fixture("sud"), None, "main");
+    // v1 沒有綁定凍結；v2 已綁定；安裝凍結前都能寫入。
+    let claim = write::submit_claim(&conn, &base.record, &base.workflow).unwrap();
+    let mut v2 = base.record.authorization.clone();
+    v2.version = 2;
+    v2.measurement_freeze = Some(freeze.freeze_digest);
+    write::insert_authorization(&conn, &claim, &v2).unwrap();
+    write::install_measurement_freeze(&conn, &freeze, 500).unwrap();
+
+    let temporary = |version: u32, restore_to: u32| {
+        let mut authorization = v2.clone();
+        authorization.version = version;
+        authorization.expiry = Some(AuthorizationExpiryRecord {
+            expires_at_unix: 4_000_000_000,
+            restore: AuthorizationRestoreKind::Version(restore_to),
+        });
+        authorization
+    };
+    let count = || count(&conn, "SELECT count(*) FROM authorization");
+    let before = count();
+    assert!(is_refused(write::insert_authorization(
+        &conn,
+        &claim,
+        &temporary(3, 1)
+    )));
+    assert_eq!(count(), before);
+    write::insert_authorization(&conn, &claim, &temporary(3, 2)).unwrap();
+    assert_eq!(
+        restore_expired_authorization(&conn, &claim, 3, 4_000_000_000).unwrap(),
+        AuthorizationRestoreOutcome::Restored(4)
+    );
+    let (version, restored) = latest_authorization(&conn, &claim);
+    assert_eq!(version, 4);
+    assert!(restored.expiry.is_none());
+    assert_eq!(restored.measurement_freeze, Some(freeze.freeze_digest));
+}
+
+#[test]
+fn temporary_authorization_revision_covers_existing_and_new_children() {
+    use thala_domain::authorization::{
+        AgentModel, AuthorizationExpiryRecord, AuthorizationRestoreKind,
+    };
+    use thala_store::write::{restore_expired_authorization, AuthorizationRestoreOutcome};
+    let mut parent = parent(
+        "temp-children",
+        Some(allowance(&["research", "other"], 40, 100, 3)),
+        false,
+    );
+    parent.spawn("research").unwrap();
+    let parent_id = parent.facts.claim.id.clone();
+    let research = ClaimId::from("temp-children+research");
+    let other = ClaimId::from("temp-children+other");
+    let expiry = |at: u64, restore| {
+        Some(AuthorizationExpiryRecord {
+            expires_at_unix: at,
+            restore,
+        })
+    };
+    let mut temporary = parent.facts.authorization.clone();
+    temporary.version = 2;
+    temporary.allowed_agent_models.push(AgentModel {
+        harness: "synthetic".into(),
+        model: "temporary".into(),
+    });
+    temporary.expiry = expiry(4_000_000_000, AuthorizationRestoreKind::Version(1));
+    write::insert_authorization(&parent.conn, &parent_id, &temporary).unwrap();
+
+    // 既有子 claim 多一個 with_parent 版本。
+    let (version, existing) = latest_authorization(&parent.conn, &research);
+    assert_eq!(version, 2);
+    assert_eq!(
+        existing.expiry,
+        expiry(4_000_000_000, AuthorizationRestoreKind::WithParent)
+    );
+    // 期限內新建子 claim：v1 帶 with_parent。
+    parent.spawn("other").unwrap();
+    let (version, created) = latest_authorization(&parent.conn, &other);
+    assert_eq!(version, 1);
+    assert_eq!(
+        created.expiry,
+        expiry(4_000_000_000, AuthorizationRestoreKind::WithParent)
+    );
+
+    // 子 claim 的修訂：不帶 expiry、帶 version、期限不同都拒絕；相同時成功。
+    let revise = |expiry_record: Option<AuthorizationExpiryRecord>| {
+        let (version, mut authorization) = latest_authorization(&parent.conn, &research);
+        authorization.version = version + 1;
+        authorization.expiry = expiry_record;
+        write::insert_authorization(&parent.conn, &research, &authorization)
+    };
+    let before = count(&parent.conn, "SELECT count(*) FROM authorization");
+    assert!(is_refused(revise(None)));
+    assert!(is_refused(revise(expiry(
+        4_000_000_000,
+        AuthorizationRestoreKind::Version(1)
+    ))));
+    assert!(is_refused(revise(expiry(
+        4_000_000_100,
+        AuthorizationRestoreKind::WithParent
+    ))));
+    assert_eq!(
+        count(&parent.conn, "SELECT count(*) FROM authorization"),
+        before
+    );
+    revise(expiry(4_000_000_000, AuthorizationRestoreKind::WithParent)).unwrap();
+
+    // 有 parent、沒有 spawn 列的 claim：with_parent 的修訂被拒。
+    let orphan = {
+        let fixture = submission("temp-orphan", workflow_fixture("sud"), None, "main");
+        let child = write::submit_claim(&parent.conn, &fixture.record, &fixture.workflow).unwrap();
+        // 夾具：以暫時關閉身分不可改寫的觸發器製造「有 parent、沒有 spawn 列」的 claim。
+        parent
+            .conn
+            .execute_batch("DROP TRIGGER claims_identity_immutable")
+            .unwrap();
+        parent
+            .conn
+            .execute(
+                "UPDATE claims SET parent_claim_id = ?1 WHERE claim_id = ?2",
+                params![parent_id.as_ref(), child.as_ref()],
+            )
+            .unwrap();
+        child
+    };
+    let mut orphan_revision = latest_authorization(&parent.conn, &orphan).1;
+    orphan_revision.version = 2;
+    orphan_revision.expiry = expiry(4_000_000_000, AuthorizationRestoreKind::WithParent);
+    assert!(is_refused(write::insert_authorization(
+        &parent.conn,
+        &orphan,
+        &orphan_revision
+    )));
+
+    // 還原後兩個子授權都沒有 expiry。
+    assert_eq!(
+        restore_expired_authorization(&parent.conn, &parent_id, 2, 4_000_000_000).unwrap(),
+        AuthorizationRestoreOutcome::Restored(3)
+    );
+    for child in [&research, &other] {
+        assert!(latest_authorization(&parent.conn, child).1.expiry.is_none());
+    }
+}

@@ -3189,6 +3189,8 @@ fn parse_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint
         "worktree_after_deleted_before_remove" => C::WorktreeAfterDeletedBeforeRemove,
         "core_dispatch_before_commit" => C::CoreDispatchBeforeCommit,
         "core_dispatch_after_commit" => C::CoreDispatchAfterCommit,
+        "core_authorization_restore_before_commit" => C::CoreAuthorizationRestoreBeforeCommit,
+        "core_authorization_restore_after_commit" => C::CoreAuthorizationRestoreAfterCommit,
         "core_init_before_commit" => C::CoreInitBeforeCommit,
         _ => return None,
     })

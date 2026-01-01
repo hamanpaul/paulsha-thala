@@ -29,6 +29,8 @@ pub enum CrashPoint {
     WorktreeAfterDeletedBeforeRemove,
     CoreDispatchBeforeCommit,
     CoreDispatchAfterCommit,
+    CoreAuthorizationRestoreBeforeCommit,
+    CoreAuthorizationRestoreAfterCommit,
     CoreInitBeforeCommit,
 }
 

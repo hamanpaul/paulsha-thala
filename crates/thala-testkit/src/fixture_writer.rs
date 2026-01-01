@@ -1084,7 +1084,7 @@ fn persist_queue(connection: &Connection, facts: &ClaimFacts) -> Result<(), Stor
     Ok(())
 }
 
-/// 測試專用：拒收移除後改用正式入口並刪除此函式。
+/// 測試專用：用來寫入正式入口會拒絕的授權（已到期，或還原目標無效）。
 pub fn write_expiring_authorization_fixture(
     connection: &Connection,
     claim: &thala_domain::ids::ClaimId,

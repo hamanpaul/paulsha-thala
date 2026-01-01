@@ -1,0 +1,1 @@
+- 設定產生器（`docker/generate-default-config.py`）新增同 UID 模式 `--same-uid-root S` 與 `--same-uid-run R`（須同時給出、皆為絕對路徑，且不可與 `--codex-acceptance` 併用）：輸出 `deployment=local`、明列的憑證來源／快取與 claim 路徑、空 UID 配置、`same_uid_execution_enabled=true`、不含判斷 provider，`load_config` 可直接載入且不觸發 Local 預設路徑改寫；無旗標輸出不變。

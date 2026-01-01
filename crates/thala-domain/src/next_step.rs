@@ -7267,7 +7267,7 @@ fn m5_builder_currently_available(facts: &ClaimFacts, stage: &StageId, model: &A
 
 // 與 reconcile_pending_ready 的排序一致：同 stage 多筆時選 attempt 最小者，
 // attempt 相同時以 JobRef 決定順序。
-fn stage_quota_demand<'a>(
+pub(crate) fn stage_quota_demand<'a>(
     facts: &'a ClaimFacts,
     stage: &StageId,
     persona: Persona,

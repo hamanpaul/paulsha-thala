@@ -134,6 +134,9 @@ pub struct DaemonConfig {
     pub launch_quota_max_age_secs: u64,
     pub job_timeout_secs: BTreeMap<Persona, u64>,
     pub gate_timeout_secs: u64,
+    /// 每個租用 UID 的 job 行程與執行緒上限；未設定時不變。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_task_limit: Option<u64>,
     pub straggler_grace_secs: u64,
     pub kill_grace_secs: u64,
     pub retention_secs: u64,
@@ -546,6 +549,9 @@ impl DaemonConfig {
 
     pub fn validate(&self) -> io::Result<()> {
         self.paths.validate()?;
+        if self.job_task_limit == Some(0) {
+            return Err(invalid_config("job_task_limit must be positive"));
+        }
         if self.repo_dir.trim().is_empty() {
             return Err(invalid_config("repo_dir must not be empty"));
         }
@@ -939,6 +945,30 @@ mod tests {
         let mut raw = legacy_config_json();
         raw["concurrency_limits"] = limits;
         serde_json::from_value(raw).expect("壞值不得讓設定載入失敗")
+    }
+
+    #[test]
+    fn job_task_limit_config_contract() {
+        let raw = legacy_config_json();
+        let config: DaemonConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(serde_json::to_value(config)
+            .unwrap()
+            .get("job_task_limit")
+            .is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(load_config(&path).unwrap().job_task_limit, None);
+        let mut positive = raw.clone();
+        positive["job_task_limit"] = json!(16);
+        assert!(serde_json::from_value::<DaemonConfig>(positive).is_ok());
+        let mut zero = raw;
+        zero["job_task_limit"] = json!(0);
+        std::fs::write(&path, serde_json::to_vec(&zero).unwrap()).unwrap();
+        assert!(load_config(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("job_task_limit"));
     }
 
     #[test]

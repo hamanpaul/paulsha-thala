@@ -4312,3 +4312,47 @@ fn s17c_copilot_wrapper_unregistered_executable_is_config_invalid() {
     );
     assert!(!prepared.job_home.join("recorded-prompt").exists());
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "需要 root 與獨立測試 UID"]
+fn job_task_limit_applies_to_leased_uid() {
+    const TEST_UID: u32 = 49187;
+    assert_eq!(thala_daemon::platform::unix::current_uid_gid().0, 0);
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut launch = common::gate_launch(&runtime, "unused");
+    launch.uid_gid = Some((TEST_UID, TEST_UID));
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.deployment = thala_daemon::config::DeploymentKind::Local;
+    let script = r#"
+import os, sys
+children = []
+failed = False
+try:
+    for _ in range(20):
+        try:
+            pid = os.fork()
+        except BlockingIOError:
+            failed = True
+            break
+        if pid == 0:
+            import time
+            time.sleep(10)
+            os._exit(0)
+        children.append(pid)
+finally:
+    for pid in children:
+        os.kill(pid, 9)
+    for pid in children:
+        os.waitpid(pid, 0)
+sys.exit(0 if failed == (sys.argv[1] == 'limited') else 1)
+"#;
+    for (limit, expected) in [(Some(16), "limited"), (None, "unlimited")] {
+        config.job_task_limit = limit;
+        let mut command = std::process::Command::new("/usr/bin/python3");
+        command.args(["-c", script, expected]);
+        thala_daemon::wrapper::test_configure_job_environment(&mut command, &launch, &config)
+            .unwrap();
+        assert!(command.status().unwrap().success(), "{expected}");
+    }
+}

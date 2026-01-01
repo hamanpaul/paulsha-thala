@@ -1395,6 +1395,7 @@ pub(super) fn daemon_config(
             (Persona::Reviewer, 1800),
         ]),
         gate_timeout_secs: 3600,
+        job_task_limit: None,
         straggler_grace_secs: 1,
         kill_grace_secs: 1,
         retention_secs: 3600,

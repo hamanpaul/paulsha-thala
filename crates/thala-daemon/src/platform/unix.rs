@@ -1392,6 +1392,23 @@ pub(crate) fn open_release_source(root: &Path, source: &Path) -> io::Result<fs::
     }
     Ok(file)
 }
+pub(crate) fn configure_job_task_limit(command: &mut Command, limit: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: 子行程只呼叫 async-signal-safe 的 setrlimit。
+    unsafe {
+        command.pre_exec(move || {
+            let limits = libc::rlimit {
+                rlim_cur: limit as libc::rlim_t,
+                rlim_max: limit as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_NPROC, &limits) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn configure_release_probe(command: &mut Command, uid: u32, gid: u32) {
     use std::os::unix::process::CommandExt;

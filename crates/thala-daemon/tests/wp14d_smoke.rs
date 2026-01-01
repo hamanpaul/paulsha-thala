@@ -1,7 +1,22 @@
 //! Exercise the private host engine with a virtual monotonic clock and costly queries.
 #![cfg(all(unix, feature = "test-support"))]
 #![allow(dead_code)]
+use thala_daemon::config;
 use thala_daemon::platform;
+
+mod cli {
+    #[derive(Debug)]
+    pub(crate) enum CliError {
+        Store,
+        IoAt { stage: &'static str, detail: String },
+    }
+}
+#[path = "."]
+mod cli_m4 {
+    #[path = "../src/cli_m4/retire_inventory.rs"]
+    pub(crate) mod retire_inventory;
+}
+
 #[path = "."]
 mod installer {
     use thala_daemon::installer::{InstallTargetPort, InstallerError, LegacyAdapterPort};
@@ -20,8 +35,15 @@ mod installer {
     };
     #[path = "../src/installer/cortex.rs"]
     mod cortex;
+    use thala_daemon::installer::retire;
     #[path = "../src/installer/replacement_journal.rs"]
     mod replacement_journal;
+    #[path = "../src/installer/retire_exec.rs"]
+    mod retire_exec;
+    #[path = "../src/installer/retire_ports.rs"]
+    mod retire_ports;
+    #[path = "../src/installer/retire_stage.rs"]
+    mod retire_stage;
     use thala_daemon::installer::direct_target;
     #[path = "../src/installer/host.rs"]
     mod host;

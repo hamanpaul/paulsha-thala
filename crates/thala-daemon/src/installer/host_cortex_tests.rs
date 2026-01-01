@@ -8,6 +8,7 @@ struct Target;
 
 fn sample_config() -> CortexInstallConfigRecord {
     let value = serde_json::json!({
+        "retire": {"docker":"/synthetic/docker", "git":"/synthetic/git", "backup_dir":"backup", "container":"old", "volumes":["old"], "exec_user":"core", "daemon_config":"config", "thala_cli":"thala", "core_bin":"core", "repo_dir":"repo", "preserve_dir":"/synthetic/preserve", "stop_timeout_secs":1, "consumer_links":[]}, "readback_samples": 1,
         "instance": "test", "systemctl": "/synthetic/systemctl", "copy_roots": [],
         "adapter": {
             "home": "/synthetic/owner",

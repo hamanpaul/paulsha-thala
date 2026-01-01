@@ -44,6 +44,8 @@ pub struct CortexAdapterConfigRecord {
 #[serde(deny_unknown_fields)]
 pub struct CortexInstallConfigRecord {
     pub instance: String,
+    pub(crate) retire: super::retire_ports::RetireConfigRecord,
+    pub readback_samples: usize,
     pub systemctl: PathBuf,
     pub copy_roots: Vec<PathBuf>,
     pub adapter: CortexAdapterConfigRecord,

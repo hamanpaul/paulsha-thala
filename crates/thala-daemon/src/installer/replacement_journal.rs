@@ -231,3 +231,37 @@ impl RemovalJournalPort for FileReplacementJournal {
         })
     }
 }
+
+impl super::retire_exec::RetireJournalPort for FileReplacementJournal {
+    fn intent(&self, step: &str) -> Result<bool, String> {
+        self.with_retire(|j| j.intent(step))
+    }
+    fn completed(&self, step: &str) -> Result<bool, String> {
+        self.with_retire(|j| j.completed(step))
+    }
+    fn record_intent(&mut self, step: &str) -> Result<(), String> {
+        self.with_retire(|j| j.record_intent(step))
+    }
+    fn record_result(&mut self, step: &str, value: serde_json::Value) -> Result<(), String> {
+        self.with_retire(|j| j.record_result(step, value))
+    }
+    fn result(&self, step: &str) -> Result<Option<serde_json::Value>, String> {
+        self.with_retire(|j| j.result(step))
+    }
+}
+impl FileReplacementJournal {
+    fn with_retire<T>(
+        &self,
+        operation: impl FnOnce(
+            &mut super::retire_exec::RetireReplacementJournal<'_>,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut run = super::host::read_json(&self.path).map_err(|e| e.to_string())?;
+        let mut persist = |run: &InstallerRunRecord| {
+            super::host::atomic_json(&self.path, run).map_err(|e| e.to_string())
+        };
+        let mut journal =
+            super::retire_exec::RetireReplacementJournal::new(&mut run, &mut persist)?;
+        operation(&mut journal)
+    }
+}

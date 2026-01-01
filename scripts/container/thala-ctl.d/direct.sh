@@ -188,3 +188,31 @@ finally:
             pass
 PYCODE
 }
+
+# 以共同期限限制 systemctl；逾時不能再開始新的查詢。
+thala_ctl_direct_systemctl_until() {
+  local remaining=$((stop_deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  timeout --kill-after=1s "${remaining}s" systemctl --user "$@"
+}
+
+# 等待 unit 停止且其 cgroup 不再有行程，供停止、升級及退回共用。
+thala_ctl_direct_wait_stopped() {
+  local timeout="${THALA_STOP_TIMEOUT_SECS:-120}" state group processes root="${THALA_TEST_CGROUP_ROOT:-/sys/fs/cgroup}"
+  [[ "$timeout" =~ ^[0-9]+$ ]] || return 1
+  local stop_deadline="${stop_deadline:-$((SECONDS + timeout))}"
+  while :; do
+    state="$(thala_ctl_direct_systemctl_until show -p ActiveState --value "$THALA_DIRECT_UNIT")" || return 1
+    group="$(thala_ctl_direct_systemctl_until show -p ControlGroup --value "$THALA_DIRECT_UNIT")" || return 1
+    if [[ "$state" != active && "$state" != deactivating && -n "$state" ]]; then
+      if [[ -z "$group" ]]; then return 0; fi
+      if [[ "$group" == /* && "$group" != *..* ]]; then
+        if [[ ! -d "$root$group" ]]; then return 0; fi
+        processes="$(cat -- "$root$group/cgroup.procs")" || return 1
+        [[ -z "$processes" ]] && return 0
+      fi
+    fi
+    (( SECONDS < stop_deadline )) || return 1
+    sleep 1
+  done
+}

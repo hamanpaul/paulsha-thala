@@ -789,3 +789,341 @@ fn later_failed_intents_prevent_corresponding_mutations() {
             .any(|event| event.starts_with(&format!("intent:{id}:{step}:"))));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_process_stat_parses_parentheses_and_boot_time() {
+    use super::cortex_disable_exec::{parse_boot_time, parse_process_stat, unix_start_time};
+    let stat = "42 (a tricky ) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 20";
+    assert_eq!(parse_process_stat(stat).unwrap(), ('S', 250));
+    assert_eq!(parse_boot_time("cpu 1 2\nbtime 1000\n").unwrap(), 1000);
+    assert_eq!(unix_start_time(1000, 250, 100).unwrap(), 1002);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_host_checks_units_copies_and_process_identity() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let systemctl = root.join("systemctl");
+    let log = root.join("calls");
+    std::fs::write(&systemctl, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$2\" = show ]; then printf 'MainPID=123\\nActiveState=active\\nUnitFileState=enabled\\n'; fi\n", log.display())).unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut host = SystemHostOpsPort::new(&systemctl, root, vec![root.to_path_buf()]);
+    let unit = host.unit("example.service", Some("~/missing")).unwrap();
+    assert_eq!(unit.main_pid, 123);
+    assert_eq!(unit.facts.unit_file_state, "enabled");
+    assert_eq!(unit.facts.wants_exists, Some(false));
+    host.stop_disable("example.service").unwrap();
+    host.enable("example.service").unwrap();
+    host.start("example.service").unwrap();
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("--user disable --now -- example.service"));
+    assert!(calls.contains("--user enable -- example.service"));
+    assert!(calls.contains("--user start -- example.service"));
+    std::fs::write(root.join("copy"), "abc forbidden").unwrap();
+    let copy = host.copy("~/copy").unwrap();
+    assert_eq!(
+        host.content_hits("~/copy", &["forbidden".into()]).unwrap(),
+        ["forbidden"]
+    );
+    assert!(host.copy("/outside").is_err());
+    let previous = host
+        .set_copy_mode("~/copy", copy.device, copy.inode, 0)
+        .unwrap();
+    assert_eq!(host.copy("~/copy").unwrap().mode, 0);
+    host.set_copy_mode("~/copy", copy.device, copy.inode, previous)
+        .unwrap();
+    let mut child = Command::new("python3")
+        .args([
+            "-c",
+            "import time; time.sleep(60)",
+            "paulsha_cortex.monitor",
+        ])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let process = host
+        .processes()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .unwrap();
+    assert!(host.stop_process(pid, process.started_ticks + 1).is_err());
+    assert!(child.try_wait().unwrap().is_none());
+    host.stop_process(pid, process.started_ticks).unwrap();
+    assert!(!host.processes().unwrap().iter().any(|p| p.pid == pid));
+    child.wait().unwrap();
+    assert!(host
+        .import_succeeds("~/missing-python", "sample.cli")
+        .is_err());
+    assert!(host.import_succeeds("python3", "sample;bad").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_host_import_probe_checks_venv_submodule() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("略過：root 可繞過 mode 000 的讀取限制");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let python = Command::new("python3").args(["-c", "import os,sys; print(os.path.realpath(sys.executable)); print(f'{sys.version_info.major}.{sys.version_info.minor}')"]).output().unwrap();
+    assert!(python.status.success());
+    let output = String::from_utf8(python.stdout).unwrap();
+    let mut lines = output.lines();
+    let executable = std::path::Path::new(lines.next().unwrap());
+    let version = lines.next().unwrap();
+    let venv = temp.path().join("venv");
+    std::fs::create_dir_all(venv.join("bin")).unwrap();
+    std::fs::write(
+        venv.join("pyvenv.cfg"),
+        format!(
+            "home = {}\ninclude-system-site-packages = false\n",
+            executable.parent().unwrap().display()
+        ),
+    )
+    .unwrap();
+    symlink(executable, venv.join("bin/python")).unwrap();
+    let package = venv.join(format!("lib/python{version}/site-packages/example_probe"));
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("__init__.py"), "").unwrap();
+    std::fs::write(package.join("cli.py"), "").unwrap();
+    let python = venv.join("bin/python");
+    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![venv]);
+    let path = package.to_str().unwrap();
+    let python = python.to_str().unwrap();
+    let copy = host.copy(path).unwrap();
+    assert!(host.import_succeeds(python, "example_probe.cli").unwrap());
+    let mode = host
+        .set_copy_mode(path, copy.device, copy.inode, 0)
+        .unwrap();
+    assert!(!host.import_succeeds(python, "example_probe.cli").unwrap());
+    assert!(host.import_succeeds(python, "example_probe").unwrap());
+    host.set_copy_mode(path, copy.device, copy.inode, mode)
+        .unwrap();
+    assert!(host.import_succeeds(python, "example_probe.cli").unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_host_executes_and_restores_four_copies() {
+    use super::cortex_disable::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::process::Command;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("略過：root 可繞過 mode 000 的讀取限制");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let query = Command::new("python3").args(["-c", "import os,sys; print(os.path.realpath(sys.executable)); print(f'{sys.version_info.major}.{sys.version_info.minor}')"]).output().unwrap();
+    assert!(query.status.success());
+    let output = String::from_utf8(query.stdout).unwrap();
+    let mut lines = output.lines();
+    let executable = std::path::Path::new(lines.next().unwrap());
+    let version = lines.next().unwrap();
+    let mut roots = Vec::new();
+    let metadata = || super::cortex_inventory::EntrypointDisableRecord {
+        block_method: "stop".into(),
+        applicable_identities: "user".into(),
+        verify_method: "check".into(),
+    };
+    let mut entries = vec![
+        DisableEntryRecord {
+            id: "timer".into(),
+            entrypoint: metadata(),
+            kind: DisableEntryKind::UserTimer {
+                unit: "manager.timer".into(),
+                wants: "~/timer-wants".into(),
+                service: "manager.service".into(),
+            },
+        },
+        DisableEntryRecord {
+            id: "service".into(),
+            entrypoint: metadata(),
+            kind: DisableEntryKind::UserService {
+                unit: "manager.service".into(),
+                wants: Some("~/service-wants".into()),
+            },
+        },
+    ];
+    let systemctl = temp.path().join("systemctl");
+    let calls = temp.path().join("calls");
+    for unit in ["manager.timer", "manager.service"] {
+        std::fs::write(temp.path().join(format!("{unit}.enabled")), "").unwrap();
+        std::fs::write(temp.path().join(format!("{unit}.active")), "").unwrap();
+    }
+    symlink("manager.timer", temp.path().join("timer-wants")).unwrap();
+    symlink("manager.service", temp.path().join("service-wants")).unwrap();
+    std::fs::write(
+        &systemctl,
+        format!(
+            r#"#!/bin/sh
+root='{root}'
+printf '%s\n' "$*" >> "$root/calls"
+case "$2" in
+  show) unit="$7" ;;
+  disable) unit="$5" ;;
+  enable|start) unit="$4" ;;
+  *) exit 1 ;;
+esac
+case "$unit" in
+  manager.timer) wants="$root/timer-wants" ;;
+  manager.service) wants="$root/service-wants" ;;
+  *) exit 1 ;;
+esac
+case "$2" in
+  show)
+    enabled=disabled; active=inactive
+    [ ! -f "$root/$unit.enabled" ] || enabled=enabled
+    [ ! -f "$root/$unit.active" ] || active=active
+    printf 'UnitFileState=%s\nActiveState=%s\nMainPID=0\n' "$enabled" "$active" ;;
+  disable) rm -f "$root/$unit.enabled" "$root/$unit.active" "$wants" ;;
+  enable) touch "$root/$unit.enabled"; ln -s "$unit" "$wants" ;;
+  start) touch "$root/$unit.active" ;;
+esac
+"#,
+            root = temp.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut probes = std::collections::HashMap::new();
+    for n in 0..2 {
+        let venv = temp.path().join(format!("venv{n}"));
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(
+            venv.join("pyvenv.cfg"),
+            format!(
+                "home = {}\ninclude-system-site-packages = false\n",
+                executable.parent().unwrap().display()
+            ),
+        )
+        .unwrap();
+        symlink(executable, venv.join("bin/python")).unwrap();
+        let package = venv.join(format!("lib/python{version}/site-packages/example_probe"));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("__init__.py"), "").unwrap();
+        std::fs::write(package.join("cli.py"), "").unwrap();
+        let binary = venv.join("bin/cortex");
+        std::fs::write(&binary, "test").unwrap();
+        let python = venv.join("bin/python").to_str().unwrap().to_owned();
+        for (i, path) in [package, binary].into_iter().enumerate() {
+            let path = path.to_str().unwrap().to_owned();
+            probes.insert(path.clone(), (python.clone(), "example_probe.cli".into()));
+            entries.push(DisableEntryRecord {
+                id: format!("copy{n}-{i}"),
+                entrypoint: super::cortex_inventory::EntrypointDisableRecord {
+                    block_method: "mode".into(),
+                    applicable_identities: "user".into(),
+                    verify_method: "import".into(),
+                },
+                kind: DisableEntryKind::ProgramCopy {
+                    path,
+                    directory: i == 0,
+                },
+            });
+        }
+        roots.push(venv);
+    }
+    let marker = format!("paulsha_cortex.monitor-{}", std::process::id());
+    let mut child = Command::new("python3")
+        .args(["-c", "import time; time.sleep(60)", &marker])
+        .spawn()
+        .unwrap();
+    let inventory = DisableInventoryRecord {
+        schema_version: 1,
+        entries,
+        protected_paths: vec![],
+        content_checks: vec![],
+        legacy_command_fragments: vec![],
+        migrated_since_unix: 0,
+        cortex_command_marker: marker,
+    };
+    let mut host = SystemHostOpsPort::new(&systemctl, temp.path(), roots);
+    let mut journal = MemoryDisableJournalRecord::default();
+    let originals: Vec<_> = inventory
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            DisableEntryKind::ProgramCopy { path, .. } => Some(host.copy(path).unwrap().mode),
+            _ => None,
+        })
+        .collect();
+    let result = execute_disable(&inventory, &mut host, &mut journal, &probes);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.unwrap();
+    assert!(!host
+        .processes()
+        .unwrap()
+        .iter()
+        .any(|p| p.pid == child.id()));
+    child.wait().unwrap();
+    for entry in &inventory.entries {
+        if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+            assert_eq!(host.copy(path).unwrap().mode, 0);
+        }
+    }
+    for wants in ["timer-wants", "service-wants"] {
+        assert!(std::fs::symlink_metadata(temp.path().join(wants)).is_err());
+    }
+    restore(&inventory, &mut host, &mut journal).unwrap();
+    for (entry, mode) in inventory
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, DisableEntryKind::ProgramCopy { .. }))
+        .zip(originals)
+    {
+        if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+            assert_eq!(host.copy(path).unwrap().mode, mode);
+        }
+    }
+    for wants in ["timer-wants", "service-wants"] {
+        assert!(std::fs::symlink_metadata(temp.path().join(wants))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    let calls = std::fs::read_to_string(calls).unwrap();
+    let changes: Vec<_> = calls
+        .lines()
+        .filter(|line| !line.starts_with("--user show "))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            "--user disable --now -- manager.timer",
+            "--user disable --now -- manager.service",
+            "--user enable -- manager.timer",
+            "--user enable -- manager.service",
+            "--user start -- manager.timer",
+            "--user start -- manager.service",
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_content_check_rejects_symlink_components() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("real")).unwrap();
+    std::fs::write(temp.path().join("real/check"), "forbidden").unwrap();
+    symlink("real", temp.path().join("link")).unwrap();
+    symlink("real/check", temp.path().join("file-link")).unwrap();
+    let mut host = SystemHostOpsPort::new("systemctl", temp.path(), vec![]);
+    let forbidden = vec!["forbidden".to_string()];
+    assert_eq!(
+        host.content_hits("~/real/check", &forbidden).unwrap(),
+        forbidden
+    );
+    assert!(host.content_hits("~/link/check", &forbidden).is_err());
+    assert!(host.content_hits("~/file-link", &forbidden).is_err());
+}

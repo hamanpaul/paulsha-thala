@@ -110,3 +110,228 @@ fn builder_floor_below_tier1_is_unrepresentable_so_tier1_is_accepted() {
     let json = mutate(|v| v["role_min_tier"]["builder"] = "tier1".into());
     assert!(SchedulingPolicyRecord::parse(&json).is_ok());
 }
+
+#[test]
+fn selection_contract_uses_activation_and_checks_eligibility() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::capability::CapabilityTierKind;
+    use thala_domain::ids::{NonEmptyString, Seq};
+    use thala_domain::persona::Persona;
+    use thala_domain::scheduling::{
+        policy_eligibility, ProfileNameKind, SchedulingActivationRecord,
+        SchedulingPolicyVersionRecord, SchedulingSelectionFacts, SelectionReasonKind,
+    };
+    let policy = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
+    assert_eq!(policy.profile(ProfileNameKind::Balanced), policy.active());
+    assert_eq!(policy.profile(ProfileNameKind::Fast), &policy.profiles.fast);
+    assert_eq!(
+        policy.profile(ProfileNameKind::Stable),
+        &policy.profiles.stable
+    );
+    let activation = SchedulingActivationRecord {
+        version: SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy: policy.clone(),
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        },
+        profile: ProfileNameKind::Fast,
+        activated_seq: Seq(2),
+        previous_activated_seq: None,
+        reason: NonEmptyString::new("測試").unwrap(),
+    };
+    let supported = policy
+        .models
+        .iter()
+        .filter(|m| m.agent_model.harness != "pi")
+        .map(|m| m.agent_model.clone())
+        .collect();
+    let facts = SchedulingSelectionFacts::new(activation, supported, vec![]);
+    assert_eq!(facts.active_profile_record(), &policy.profiles.fast);
+    assert_eq!(facts.guard_line("claude"), Some(85));
+    assert_eq!(facts.guard_line("missing"), None);
+    assert!(facts.adapter_supported.windows(2).all(|w| w[0] < w[1]));
+    let model = |h: &str, m: &str| AgentModel {
+        harness: h.into(),
+        model: m.into(),
+    };
+    assert_eq!(
+        policy_eligibility(
+            &facts,
+            Persona::Planner,
+            &model("claude", "claude-opus-5-5")
+        ),
+        Ok(CapabilityTierKind::Tier3)
+    );
+    assert_eq!(
+        policy_eligibility(
+            &facts,
+            Persona::Planner,
+            &model("claude", "claude-sonnet-5-5")
+        ),
+        Err(vec![
+            SelectionReasonKind::RoleMismatch,
+            SelectionReasonKind::BelowRoleMinTier
+        ])
+    );
+    assert_eq!(
+        policy_eligibility(
+            &facts,
+            Persona::Reviewer,
+            &model("claude", "claude-haiku-5-5")
+        ),
+        Err(vec![
+            SelectionReasonKind::RoleMismatch,
+            SelectionReasonKind::BelowRoleMinTier
+        ])
+    );
+    assert_eq!(
+        policy_eligibility(&facts, Persona::Reviewer, &model("pi", "claude-haiku-5-5")),
+        Err(vec![
+            SelectionReasonKind::RoleMismatch,
+            SelectionReasonKind::BelowRoleMinTier,
+            SelectionReasonKind::AdapterUnsupported
+        ])
+    );
+    let unknown = model("unknown", "unknown");
+    let mut modified = facts.clone();
+    modified.adapter_supported.push(unknown.clone());
+    assert_eq!(
+        policy_eligibility(&modified, Persona::Builder, &unknown),
+        Err(vec![SelectionReasonKind::TierUnknown])
+    );
+    modified
+        .policy
+        .models
+        .iter_mut()
+        .find(|m| m.agent_model == model("claude", "claude-sonnet-5-5"))
+        .unwrap()
+        .personas
+        .push(Persona::Planner);
+    assert_eq!(
+        policy_eligibility(
+            &modified,
+            Persona::Planner,
+            &model("claude", "claude-sonnet-5-5")
+        ),
+        Err(vec![SelectionReasonKind::BelowRoleMinTier])
+    );
+    assert_eq!(
+        policy_eligibility(&facts, Persona::Builder, &model("pi", "claude-sonnet-5-5")),
+        Err(vec![SelectionReasonKind::AdapterUnsupported])
+    );
+}
+
+#[test]
+fn optional_scheduling_fields_preserve_old_json_and_round_trip() {
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::Seq;
+    use thala_domain::resource::FallbackTrace;
+    use thala_domain::scheduling::{
+        ProfileNameKind, SchedulingSelectionTrace, SelectionPolicyRef, SelectionReasonKind,
+        SelectionReasonRecord,
+    };
+    let policy = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
+    let trace = SchedulingSelectionTrace {
+        policy: SelectionPolicyRef {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            profile: ProfileNameKind::Fast,
+            activated_seq: Seq(2),
+        },
+        reasons: vec![SelectionReasonRecord {
+            agent_model: None,
+            subscription: None,
+            kind: SelectionReasonKind::QuotaUnknownGuardNotEvaluated,
+            detail: Some("R=unknown".into()),
+        }],
+        order: vec![],
+    };
+    let facts = thala_testkit::builders::ClaimFactsBuilder::new("selection-serde").build();
+    let json = serde_json::to_value(&facts).unwrap();
+    assert!(json.get("scheduling").is_none());
+    let mut decoded: ClaimFacts = serde_json::from_value(json).unwrap();
+    assert!(decoded.scheduling.is_none());
+    let activation = thala_domain::scheduling::SchedulingActivationRecord {
+        version: thala_domain::scheduling::SchedulingPolicyVersionRecord {
+            revision: policy.revision.clone(),
+            policy_digest: policy.digest(),
+            schema_version: policy.schema_version,
+            policy,
+            recorded_unix: 1,
+            recorded_seq: Seq(1),
+        },
+        profile: ProfileNameKind::Fast,
+        activated_seq: Seq(2),
+        previous_activated_seq: None,
+        reason: thala_domain::ids::NonEmptyString::new("測試").unwrap(),
+    };
+    decoded.scheduling = Some(thala_domain::scheduling::SchedulingSelectionFacts::new(
+        activation,
+        vec![],
+        vec![],
+    ));
+    assert_eq!(
+        decoded,
+        serde_json::from_str(&serde_json::to_string(&decoded).unwrap()).unwrap()
+    );
+    let old = serde_json::json!({"skipped":[],"selected":null,"entered_api":false,"api_budget_remaining":null,"api_estimate":null,"refusal":null});
+    let mut fallback: FallbackTrace = serde_json::from_value(old).unwrap();
+    assert!(fallback.scheduling.is_none());
+    assert!(serde_json::to_value(&fallback)
+        .unwrap()
+        .get("scheduling")
+        .is_none());
+    fallback.scheduling = Some(trace);
+    assert_eq!(
+        fallback,
+        serde_json::from_str(&serde_json::to_string(&fallback).unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn selection_reason_names_are_snake_case() {
+    use thala_domain::scheduling::SelectionReasonKind::*;
+    for kind in [
+        NotAuthorized,
+        RoleMismatch,
+        BelowRoleMinTier,
+        TierUnknown,
+        AdapterUnsupported,
+        OwnerDisabled,
+        DispatchDisabled,
+        NotIndependent,
+        ReassignExcludesPrevious,
+        SemanticRepairKeepsModel,
+        ReviewerHeadroomMissing,
+        ReviewerNotHigher,
+        WeeklyQuotaLow,
+        FiveHourExhausted,
+        SubscriptionDoctorUnavailable,
+        ReserveFloorRefused,
+        GuardLineReached,
+        QuotaUnknownGuardNotEvaluated,
+        RateLimited,
+        TierPreference,
+        ExpiryFirst,
+        HigherRemainingFirst,
+        LeastRecentlySelectedFirst,
+        StableTieBreak,
+        SingleCandidate,
+        JudgmentAdopted,
+        JudgmentFallback,
+        JudgmentOutputNotCandidate,
+        JudgmentAskMainAgent,
+        ApiDeferredSubscriptionFirst,
+        ApiNoSubscriptionApplicable,
+        ApiNotAuthorized,
+        ApiBudgetInsufficient,
+    ] {
+        let value = serde_json::to_value(kind).unwrap();
+        let name = value.as_str().unwrap();
+        assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        assert_eq!(kind, serde_json::from_value(value).unwrap());
+    }
+}

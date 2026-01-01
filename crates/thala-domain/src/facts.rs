@@ -57,6 +57,8 @@ pub struct ClaimFacts {
     pub children: Vec<ChildClaimFact>,
     pub merge_queue: MergeQueueView,
     pub resources: ResourceFacts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<crate::scheduling::SchedulingSelectionFacts>,
     /// A clock-derived fact supplied by the caller; the domain does not read a clock.
     /// M1 store default: `authorization.blocked_ask_after_secs.is_none()`.
     pub blocked_deadline_passed: bool,
@@ -244,6 +246,7 @@ pub(crate) mod tests {
             },
         };
         ClaimFacts {
+            scheduling: None,
             claim: Claim {
                 id: id.clone(),
                 issue: None,

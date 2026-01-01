@@ -116,6 +116,42 @@ pub struct HarnessCommandTable {
     pub config_files: Vec<HarnessConfigFileRecord>,
 }
 
+fn scheduling_harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Claude => "claude",
+        HarnessKind::Codex => "codex",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Pi => "pi",
+        HarnessKind::Copilot => "copilot",
+    }
+}
+
+pub fn adapter_supported_models(tables: &[HarnessCommandTable]) -> Vec<AgentModel> {
+    let mut models: Vec<_> = tables
+        .iter()
+        .flat_map(|table| {
+            table.models.iter().map(move |model| AgentModel {
+                harness: scheduling_harness_name(table.harness).into(),
+                model: model.clone(),
+            })
+        })
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+pub fn dispatch_disabled_harnesses(tables: &[HarnessCommandTable]) -> Vec<String> {
+    let mut harnesses: Vec<_> = tables
+        .iter()
+        .filter(|table| !table.dispatch_enabled)
+        .map(|table| scheduling_harness_name(table.harness).to_owned())
+        .collect();
+    harnesses.sort();
+    harnesses.dedup();
+    harnesses
+}
+
 /// 策略模型未列於 adapter 的支援宣告。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulingExclusionKind {
@@ -896,6 +932,24 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn scheduling_adapter_declarations_include_disabled_models() {
+        let tables: Vec<_> = ["claude", "codex", "agy", "copilot", "pi"]
+            .iter()
+            .map(|name| shipped_table(name))
+            .collect();
+        let supported = adapter_supported_models(&tables);
+        assert!(supported.iter().all(|model| model.harness != "pi"));
+        assert!(supported.iter().any(|model| model.harness == "codex"));
+        let disabled = dispatch_disabled_harnesses(&tables);
+        for table in &tables {
+            assert_eq!(
+                disabled.contains(&scheduling_harness_name(table.harness).to_owned()),
+                !table.dispatch_enabled
+            );
+        }
     }
 
     #[test]

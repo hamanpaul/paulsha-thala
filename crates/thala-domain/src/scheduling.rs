@@ -204,6 +204,156 @@ pub struct SchedulingActivationRecord {
     pub reason: NonEmptyString,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingSelectionFacts {
+    pub revision: String,
+    pub policy_digest: Digest,
+    pub profile: ProfileNameKind,
+    pub activated_seq: Seq,
+    pub policy: SchedulingPolicyRecord,
+    pub adapter_supported: Vec<AgentModel>,
+    pub dispatch_disabled_harnesses: Vec<String>,
+}
+
+impl SchedulingSelectionFacts {
+    pub fn new(
+        activation: SchedulingActivationRecord,
+        mut adapter_supported: Vec<AgentModel>,
+        mut dispatch_disabled_harnesses: Vec<String>,
+    ) -> Self {
+        adapter_supported.sort();
+        adapter_supported.dedup();
+        dispatch_disabled_harnesses.sort();
+        dispatch_disabled_harnesses.dedup();
+        Self {
+            revision: activation.version.revision,
+            policy_digest: activation.version.policy_digest,
+            profile: activation.profile,
+            activated_seq: activation.activated_seq,
+            policy: activation.version.policy,
+            adapter_supported,
+            dispatch_disabled_harnesses,
+        }
+    }
+    pub fn active_profile_record(&self) -> &SchedulingProfileRecord {
+        self.policy.profile(self.profile)
+    }
+    pub fn guard_line(&self, subscription: &str) -> Option<u8> {
+        self.policy
+            .subscriptions
+            .get(subscription)
+            .and_then(|s| s.max_used_pct)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionPolicyRef {
+    pub revision: String,
+    pub policy_digest: Digest,
+    pub profile: ProfileNameKind,
+    pub activated_seq: Seq,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulingSelectionTrace {
+    pub policy: SelectionPolicyRef,
+    pub reasons: Vec<SelectionReasonRecord>,
+    pub order: Vec<CandidateOrderRecord>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionReasonRecord {
+    pub agent_model: Option<AgentModel>,
+    pub subscription: Option<String>,
+    pub kind: SelectionReasonKind,
+    pub detail: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionReasonKind {
+    NotAuthorized,
+    RoleMismatch,
+    BelowRoleMinTier,
+    TierUnknown,
+    AdapterUnsupported,
+    OwnerDisabled,
+    DispatchDisabled,
+    NotIndependent,
+    ReassignExcludesPrevious,
+    SemanticRepairKeepsModel,
+    ReviewerHeadroomMissing,
+    ReviewerNotHigher,
+    WeeklyQuotaLow,
+    FiveHourExhausted,
+    SubscriptionDoctorUnavailable,
+    ReserveFloorRefused,
+    GuardLineReached,
+    QuotaUnknownGuardNotEvaluated,
+    RateLimited,
+    TierPreference,
+    ExpiryFirst,
+    HigherRemainingFirst,
+    LeastRecentlySelectedFirst,
+    StableTieBreak,
+    SingleCandidate,
+    JudgmentAdopted,
+    JudgmentFallback,
+    JudgmentOutputNotCandidate,
+    JudgmentAskMainAgent,
+    ApiDeferredSubscriptionFirst,
+    ApiNoSubscriptionApplicable,
+    ApiNotAuthorized,
+    ApiBudgetInsufficient,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateOrderRecord {
+    pub agent_model: AgentModel,
+    pub tier: CapabilityTierKind,
+    pub tier_rank: u32,
+    pub expiry_unix: Option<u64>,
+    pub effective_remaining_pct: Option<i64>,
+    pub last_selected_seq: Option<Seq>,
+}
+
+pub fn policy_eligibility(
+    selection: &SchedulingSelectionFacts,
+    persona: Persona,
+    model: &AgentModel,
+) -> Result<CapabilityTierKind, Vec<SelectionReasonKind>> {
+    let mut reasons = Vec::new();
+    let entry = selection
+        .policy
+        .models
+        .iter()
+        .find(|m| &m.agent_model == model);
+    if let Some(entry) = entry {
+        if !entry.personas.contains(&persona) {
+            reasons.push(SelectionReasonKind::RoleMismatch);
+        }
+        let minimum = match persona {
+            Persona::Planner => selection.policy.role_min_tier.planner,
+            Persona::Builder => selection.policy.role_min_tier.builder,
+            Persona::Reviewer => selection.policy.role_min_tier.reviewer,
+        };
+        if entry.tier < minimum {
+            reasons.push(SelectionReasonKind::BelowRoleMinTier);
+        }
+    } else {
+        reasons.push(SelectionReasonKind::TierUnknown);
+    }
+    if !selection.adapter_supported.contains(model) {
+        reasons.push(SelectionReasonKind::AdapterUnsupported);
+    }
+    if reasons.is_empty() {
+        Ok(entry.expect("合格模型必須存在").tier)
+    } else {
+        Err(reasons)
+    }
+}
+
 /// 以預期啟用序號區分不同切換操作，同一請求則維持相同 digest。
 pub fn scheduling_activation_input_digest(
     policy_digest: Digest,
@@ -240,7 +390,11 @@ impl SchedulingPolicyRecord {
     }
 
     pub fn active(&self) -> &SchedulingProfileRecord {
-        match self.active_profile {
+        self.profile(self.active_profile)
+    }
+
+    pub fn profile(&self, kind: ProfileNameKind) -> &SchedulingProfileRecord {
+        match kind {
             ProfileNameKind::Fast => &self.profiles.fast,
             ProfileNameKind::Balanced => &self.profiles.balanced,
             ProfileNameKind::Stable => &self.profiles.stable,

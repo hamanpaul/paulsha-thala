@@ -2453,6 +2453,7 @@ pub(crate) fn load_claim_facts_without_child_outputs(
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
     let current_runtime_instance_id = String::new();
     Ok(ClaimFacts {
+        scheduling: None,
         claim,
         spec,
         spec_latest_version,

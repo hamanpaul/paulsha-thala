@@ -120,6 +120,8 @@ pub struct FallbackTrace {
     /// 選模時週額度守門的說明：被預留門檻排除（含 R、S、Q、G 原始數值）或 quota_unknown。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quota_gate_notes: Vec<(AgentModel, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<crate::scheduling::SchedulingSelectionTrace>,
 }
 
 pub fn decide_availability(obs: &SubscriptionAvailability) -> AvailabilityDecision {
@@ -559,6 +561,7 @@ pub fn fallback_trace_with_demand(
         refusal: None,
         tier: None,
         quota_gate_notes: Vec::new(),
+        scheduling: None,
     };
 
     for agent_model in order {

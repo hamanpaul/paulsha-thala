@@ -85,7 +85,7 @@ fn set_attempt_group_mode(path: &Path) -> io::Result<()> {
             LeaseForkUnavailableError(io::Error::from_raw_os_error(libc::EAGAIN)),
         ));
     }
-    set_mode(path, 0o2750)
+    set_mode(path, 0o751)
 }
 
 /// 為持有租約的 attempt 建立目錄並交付身分。
@@ -130,7 +130,14 @@ pub fn lease_apply(connection: &Connection, config: &DaemonConfig, job: &JobRef)
     let attempt_objects = Path::new(&config.paths.attempt_objects_root).join(&key);
     fs::create_dir_all(&attempt_objects)?;
     let core_gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(gid);
-    best_effort_owner(&attempt_objects, uid, core_gid)?;
+    if let Some((core_uid, _)) = config.core_uid {
+        best_effort_owner(&attempt_objects, core_uid, core_gid)?;
+    } else {
+        #[cfg(unix)]
+        if current_uid() == Some(0) {
+            std::os::unix::fs::lchown(&attempt_objects, None, Some(core_gid))?;
+        }
+    }
     set_attempt_group_mode(&attempt_objects)?;
     prepare_object_directories(&attempt_objects, uid, core_gid)?;
     set_worktree_identity(connection, config, job, uid, core_gid)?;
@@ -360,6 +367,14 @@ fn local_recover_at(
     }
     if tree_exit && processes.is_empty() && lease.processes_cleared_seq.is_none() {
         record_agent_exited_digest_at_tree_exit(connection, config, &lease.job);
+        if let Err(error) = restore_lease_object_group(config, lease) {
+            record_lease_held(
+                config,
+                &lease.job,
+                &format!("修復 attempt object 群組失敗：{error}"),
+            );
+            return Ok(Some("等待收取或程序清除".to_owned()));
+        }
         thala_store::write::mark_uid_processes_cleared(connection, &lease.job)
             .map_err(io::Error::other)?;
         return Ok(Some("等待收取或程序清除".to_owned()));
@@ -482,6 +497,14 @@ fn recover_one(
             return Ok(());
         }
         record_agent_exited_digest_at_tree_exit(connection, config, job);
+        if let Err(error) = restore_lease_object_group(config, lease) {
+            record_lease_held(
+                config,
+                job,
+                &format!("修復 attempt object 群組失敗：{error}"),
+            );
+            return Ok(());
+        }
         thala_store::write::mark_uid_processes_cleared(connection, job)
             .map_err(io::Error::other)?;
     } else if tree_exit
@@ -1723,6 +1746,61 @@ fn prepare_object_directories(root: &Path, uid: u32, gid: u32) -> io::Result<()>
     Ok(())
 }
 
+fn restore_lease_object_group(
+    config: &DaemonConfig,
+    lease: &thala_domain::job::UidLeaseRecord,
+) -> io::Result<()> {
+    let root = Path::new(&config.paths.attempt_objects_root).join(attempt_key(&lease.job));
+    let gid = config.core_uid.map(|(_, gid)| gid).unwrap_or(lease.gid);
+    restore_attempt_object_group(&root, lease.uid, gid)
+}
+
+fn restore_attempt_object_group(root: &Path, uid: u32, core_gid: u32) -> io::Result<()> {
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(metadata) if !metadata.is_dir() => return Ok(()),
+        Ok(_) => {}
+    }
+    for name in (0..=255)
+        .map(|byte| format!("{byte:02x}"))
+        .chain(["pack".to_owned(), "info".to_owned()])
+    {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&path)?;
+                best_effort_owner(&path, uid, core_gid)?;
+            }
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.is_dir() => continue,
+            Ok(_) =>
+            {
+                #[cfg(unix)]
+                if current_uid() == Some(0) {
+                    std::os::unix::fs::lchown(&path, None, Some(core_gid))?;
+                }
+            }
+        }
+        set_mode(&path, 0o2750)?;
+        for entry in fs::read_dir(&path)? {
+            let child = entry?.path();
+            let metadata = fs::symlink_metadata(&child)?;
+            if metadata.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if current_uid() == Some(0) {
+                        std::os::unix::fs::lchown(&child, None, Some(core_gid))?;
+                    }
+                    set_mode(&child, (metadata.permissions().mode() & 0o700) | 0o440)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn own_private_tree(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     own_private_tree_mode(path, uid, gid, 0o2750)
@@ -2425,7 +2503,7 @@ fn remove_child(path: &Path) -> io::Result<()> {
 fn write_job_gitconfig(config: &DaemonConfig, home: &Path) -> io::Result<()> {
     let (name, email) = &config.job_git_identity;
     let body = format!(
-        "[user]\n\tname = {name}\n\temail = {email}\n[gc]\n\tauto = 0\n[commit]\n\tgpgsign = false\n[safe]\n\tdirectory = {}\n",
+        "[user]\n\tname = {name}\n\temail = {email}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[commit]\n\tgpgsign = false\n[safe]\n\tdirectory = {}\n",
         config.repo_dir
     );
     let path = home.join(".gitconfig");
@@ -2570,6 +2648,186 @@ fn claim_for(_config: &DaemonConfig, _job: &JobRef) -> Option<ClaimId> {
 mod tests {
     use super::*;
     use thala_domain::ids::JobId;
+
+    #[cfg(target_os = "linux")]
+    fn assert_restore_failure_retries(local: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config_at(temp.path());
+        let proc_root = temp.path().join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/cgroup"), "0::/service").unwrap();
+        if local {
+            config.deployment = DeploymentKind::Local;
+        }
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let job = seed(&connection, 0);
+        record_exit(&connection);
+        let objects = Path::new(&config.paths.attempt_objects_root);
+        fs::write(objects, b"block directory traversal").unwrap();
+        let lease = thala_store::facts::load_uid_leases(&connection, false)
+            .unwrap()
+            .remove(0);
+        test_set_live_pids(Some(vec![]));
+        let run = || {
+            if local {
+                local_recover_at(
+                    &connection,
+                    &config,
+                    &proc_root,
+                    &lease,
+                    &mut Vec::new(),
+                    |_, _, _, _| Ok(()),
+                )
+                .unwrap();
+            } else {
+                recover_one(&connection, &config, &lease, &mut Vec::new()).unwrap();
+            }
+        };
+        run();
+        let (cleared, released): (Option<i64>, Option<i64>) = connection.query_row(
+            "SELECT processes_cleared_seq, released_seq FROM uid_leases WHERE lease_id = 'job-1:1'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert!(cleared.is_none());
+        assert!(released.is_none());
+        let entries: Vec<DoctorEntry> = serde_json::from_slice(
+            &fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidLeaseHeld
+                && entry.job.as_ref() == Some(&job)
+                && entry.detail.contains("修復 attempt object 群組失敗")));
+        fs::remove_file(objects).unwrap();
+        fs::create_dir_all(objects.join(attempt_key(&job))).unwrap();
+        run();
+        assert!(processes_cleared(&connection, &job).unwrap());
+        let lease = thala_store::facts::load_uid_leases(&connection, false).unwrap();
+        assert_eq!(lease.len(), 1);
+        assert!(objects.join(attempt_key(&job)).join("00").is_dir());
+        test_set_live_pids(None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn container_restore_failure_keeps_lease_and_retries() {
+        assert_restore_failure_retries(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_restore_failure_keeps_lease_and_retries() {
+        assert_restore_failure_retries(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_repacked_objects_and_preserve_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("objects");
+        assert!(restore_attempt_object_group(&root, 0, 0).is_ok());
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("ab")).unwrap();
+        fs::set_permissions(root.join("ab"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(root.join("ab/object"), b"object").unwrap();
+        fs::set_permissions(root.join("ab/object"), fs::Permissions::from_mode(0o400)).unwrap();
+        let target = temp.path().join("target");
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, root.join("ff")).unwrap();
+        let link_mode = fs::symlink_metadata(root.join("ff"))
+            .unwrap()
+            .permissions()
+            .mode();
+        for _ in 0..2 {
+            restore_attempt_object_group(&root, 0, 0).unwrap();
+        }
+        for name in (0..=254)
+            .map(|n| format!("{n:02x}"))
+            .chain(["pack".into(), "info".into()])
+        {
+            assert_eq!(
+                fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777,
+                0o2750
+            );
+        }
+        assert_eq!(
+            fs::metadata(root.join("ab/object"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o440
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.join("ff"))
+                .unwrap()
+                .permissions()
+                .mode(),
+            link_mode
+        );
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_file(root.join("ff")).unwrap();
+        restore_attempt_object_group(&root, 0, 0).unwrap();
+        assert_eq!(
+            fs::metadata(root.join("ff")).unwrap().permissions().mode() & 0o7777,
+            0o2750
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_gitconfig_disables_automatic_maintenance() {
+        use std::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        let objects = temp.path().join("objects");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&objects).unwrap();
+        let config = config_at(temp.path());
+        write_job_gitconfig(&config, &home).unwrap();
+        let text = fs::read_to_string(home.join(".gitconfig")).unwrap();
+        assert!(text.contains("[gc]\n\tauto = 0"));
+        assert!(text.contains("[maintenance]\n\tauto = false"));
+        prepare_object_directories(&objects, 0, 0).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_OBJECT_DIRECTORY", &objects)
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        for i in 0..3 {
+            fs::write(repo.join("file"), i.to_string()).unwrap();
+            git(&["add", "file"]);
+            git(&["commit", "-q", "-m", "test"]);
+        }
+        git(&["gc", "--auto"]);
+        assert_eq!(
+            (0..=255)
+                .filter(|n| objects.join(format!("{n:02x}")).is_dir())
+                .count(),
+            256
+        );
+    }
 
     #[cfg(unix)]
     fn suspension_fixture(
@@ -3578,6 +3836,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn attempt_object_root_allows_traversal_without_lease_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        set_attempt_group_mode(root.path()).unwrap();
+        assert_eq!(
+            fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777,
+            0o751
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn local_lease_scopes_skill_mount_to_lease_group() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let directory = tempfile::tempdir().unwrap();
@@ -3637,7 +3907,13 @@ mod tests {
                 (24100, 24100, 0o700)
             );
         }
-        let meta = fs::metadata(Path::new(&config.paths.attempt_objects_root).join(&key)).unwrap();
+        let objects = Path::new(&config.paths.attempt_objects_root).join(&key);
+        let meta = fs::metadata(&objects).unwrap();
+        assert_eq!(
+            (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
+            (23003, 23003, 0o751)
+        );
+        let meta = fs::metadata(objects.join("00")).unwrap();
         assert_eq!(
             (meta.uid(), meta.gid(), meta.permissions().mode() & 0o7777),
             (24100, 23003, 0o2750)

@@ -3300,10 +3300,20 @@ print(shm)
                 r#"; object=$(git rev-parse HEAD:first.txt); prefix=$(printf %.2s "$object"); suffix=${object#??}; rm "$GIT_OBJECT_DIRECTORY/$prefix/$suffix""#
             }
             "repack" => repack_attempt_command(),
-            "valid" | "wrapper-dead" | "terminal-straggler" | "spawn-fail" | "prep-attack" => "",
+            "valid"
+            | "wrapper-dead"
+            | "terminal-straggler"
+            | "spawn-fail"
+            | "prep-attack"
+            | "repack-before-commit" => "",
             _ => panic!("unknown WP8 case"),
         };
-        let action = format!("alias.wp8=!cat /proc/self/status > \"$HOME/status.txt\"; printf first > first.txt; printf second > second.txt; git add first.txt second.txt && git commit -q -m wp8{mutation}");
+        let before_commit = if case == "repack-before-commit" {
+            r#"set -e; printf initial > initial.txt && git add initial.txt && git commit -q -m initial && for n in $(seq 0 255); do dir="$GIT_OBJECT_DIRECTORY/$(printf %02x "$n")"; [ -d "$dir" ] || continue; for object in "$dir"/*; do [ -f "$object" ] || continue; printf '%s%s\n' "${dir##*/}" "${object##*/}"; done; done > "$HOME/loose-objects" && [ -s "$HOME/loose-objects" ] && git pack-objects "$GIT_OBJECT_DIRECTORY/pack/pack" < "$HOME/loose-objects" && git prune-packed && ! mkdir "$GIT_OBJECT_DIRECTORY/unexpected" 2>/dev/null && ! rmdir "$GIT_OBJECT_DIRECTORY/00" 2>/dev/null && packs=0 && for pack in "$GIT_OBJECT_DIRECTORY"/pack/*.pack; do if [ -f "$pack" ]; then packs=$((packs + 1)); fi; done && dirs=0 && for n in $(seq 0 255); do dir="$GIT_OBJECT_DIRECTORY/$(printf %02x "$n")"; if [ -d "$dir" ]; then dirs=$((dirs + 1)); fi; done && printf '%s %s\n' "$packs" "$dirs" > "$HOME/pack-evidence" && "#
+        } else {
+            ""
+        };
+        let action = format!("alias.wp8=!{before_commit}cat /proc/self/status > \"$HOME/status.txt\" && printf first > first.txt && printf second > second.txt && git add first.txt second.txt && git commit -q -m wp8{mutation}");
         let scenario = runtime
             .write_scenario(&serde_json::json!({
                 "paid_call":false,"model":model,"skill_usage_reported":true,"codex_thread_id":"wp8-builder-thread",
@@ -3792,6 +3802,26 @@ print(shm)
             common::wp7::runtime_directory_diagnostic(&directory)
         );
         let status = fs::read_to_string(Path::new(&launch.job_home).join("status.txt")).unwrap();
+        if case == "repack-before-commit" {
+            let evidence =
+                fs::read_to_string(Path::new(&launch.job_home).join("pack-evidence")).unwrap();
+            let counts: Vec<usize> = evidence
+                .split_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(counts.len(), 2);
+            assert!(counts[0] >= 1, "{evidence}");
+            assert_eq!(counts[1], 256, "{evidence}");
+            let attempt = Path::new(&config.paths.attempt_objects_root)
+                .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+            let metadata = fs::metadata(&attempt).unwrap();
+            assert_eq!(metadata.uid(), common::TEST_CORE_UID);
+            assert_eq!(metadata.gid(), common::TEST_CORE_GID);
+            assert_eq!(metadata.mode() & 0o7777, 0o751);
+            assert!(run_as(24300, || Ok(
+                fs::read_dir(attempt.join("00")).is_err()
+            )));
+        }
         let (uid, gid) = launch.uid_gid.unwrap();
         assert_eq!(uid, gid);
         assert_eq!(
@@ -4388,6 +4418,34 @@ print(shm)
         for case in ["corrupt", "dangling", "preplant", "repack"] {
             let _ = builder_roundtrip(case);
         }
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools"]
+    fn repack_before_commit_is_collected_and_core_reads_tree() {
+        let (runtime, config, _connection, commit) = builder_roundtrip("repack-before-commit");
+        let home = runtime.root.path().join("core-reader-home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join(".gitconfig"),
+            format!("[safe]\n directory = {}\n", config.repo_dir),
+        )
+        .unwrap();
+        mode(&home, 0o755);
+        assert!(run_as(common::TEST_CORE_UID, || {
+            Ok(Command::new("git")
+                .env_clear()
+                .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-C",
+                    &config.repo_dir,
+                    "rev-parse",
+                    &format!("{}^{{tree}}", commit.as_ref()),
+                ])
+                .status()?
+                .success())
+        }));
     }
 
     #[test]

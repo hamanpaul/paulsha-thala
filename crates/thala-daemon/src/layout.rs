@@ -49,6 +49,21 @@ fn ensure_local_state(path: &Path, core: (u32, u32)) -> io::Result<()> {
 
 /// Startup step 4 (§5.2): retain the non-bare repository layout selected by O-24.
 pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
+    ensure_missing_with_owner(config, crate::db::managed_local_uid(config)?)
+}
+
+#[cfg(all(test, unix))]
+fn ensure_missing_with_root(config: &DaemonConfig, root: bool) -> io::Result<()> {
+    ensure_missing_with_owner(
+        config,
+        crate::db::managed_local_uid_with_root(config, root)?,
+    )
+}
+
+fn ensure_missing_with_owner(config: &DaemonConfig, owner: Option<(u32, u32)>) -> io::Result<()> {
+    if let Some(core) = owner {
+        return ensure_managed_local_state(Path::new(&config.paths.state_dir), core);
+    }
     if config.deployment != DeploymentKind::Container {
         return Ok(());
     }
@@ -56,6 +71,11 @@ pub fn ensure_missing(config: &DaemonConfig) -> io::Result<()> {
         io::Error::new(io::ErrorKind::InvalidData, "container Core UID is required")
     })?;
     ensure_container_layout(config, core)
+}
+
+fn ensure_managed_local_state(state: &Path, core: (u32, u32)) -> io::Result<()> {
+    ensure_dir(state, Some(core), 0o700)?;
+    ensure_dir(&state.join("backups"), Some(core), 0o700)
 }
 
 fn ensure_container_layout(config: &DaemonConfig, core: (u32, u32)) -> io::Result<()> {
@@ -625,6 +645,126 @@ fn layout_error(path: &Path, detail: &str) -> io::Error {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn managed_local_state_leaves_repository_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let objects = root.path().join("repo/.git/objects");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(&objects).unwrap();
+        let object = objects.join("object");
+        fs::write(&object, b"object").unwrap();
+        let paths = [
+            objects.parent().unwrap(),
+            objects.as_path(),
+            object.as_path(),
+        ];
+        let before: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                )
+            })
+            .collect();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": crate::config::runtime_paths_from(root.path(), root.path()),
+            "repo_dir": root.path().join("repo"),
+            "harness_tables": [], "persona_uids": {},
+            "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 3600, "job_timeout_secs": {},
+            "gate_timeout_secs": 1, "straggler_grace_secs": 1, "kill_grace_secs": 1,
+            "retention_secs": 1, "tick_interval_ms": 10, "worktree_capacity": 1,
+            "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {},
+            "deployment": "local", "managed_release": true
+        }))
+        .unwrap();
+        config.paths.state_dir = state.to_string_lossy().into_owned();
+        config.core_uid = Some(owner());
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, owner());
+        super::ensure_missing_with_root(&config, true).unwrap();
+        assert_eq!(mode_of(&state.join("backups")), 0o700);
+        let after: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                (
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.ino(),
+                )
+            })
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(fs::read(&object).unwrap(), b"object");
+    }
+
+    #[test]
+    fn managed_local_state_validates_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        super::ensure_managed_local_state(&state, owner()).unwrap();
+        let backups = state.join("backups");
+        assert_eq!(mode_of(&backups), 0o700);
+        fs::remove_dir(&backups).unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let before = fs::symlink_metadata(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &backups).unwrap();
+        let error = super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&backups.display().to_string()));
+        assert!(error.contains("real directory"));
+        assert!(fs::symlink_metadata(&backups)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode(), before.mode());
+        assert_eq!(fs::symlink_metadata(&target).unwrap().uid(), before.uid());
+        fs::remove_file(&backups).unwrap();
+        fs::write(&backups, b"data").unwrap();
+        let before = fs::symlink_metadata(&backups).unwrap();
+        assert!(super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string()
+            .contains(&backups.display().to_string()));
+        assert_eq!(
+            fs::symlink_metadata(&backups).unwrap().mode(),
+            before.mode()
+        );
+        assert_eq!(fs::symlink_metadata(&backups).unwrap().uid(), before.uid());
+        fs::remove_file(&backups).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::ensure_managed_local_state(&state, owner())
+            .unwrap_err()
+            .to_string()
+            .contains("mode"));
+        assert_eq!(mode_of(&state), 0o755);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let before = fs::symlink_metadata(&state).unwrap();
+        assert!(
+            super::ensure_managed_local_state(&state, (owner().0.wrapping_add(1), owner().1))
+                .unwrap_err()
+                .to_string()
+                .contains("owner")
+        );
+        assert_eq!(fs::symlink_metadata(&state).unwrap().uid(), before.uid());
+        assert_eq!(mode_of(&state), 0o700);
+    }
+
     #[test]
     fn s11_6_missing_shared_pack_and_info_are_created() {
         let root = tempfile::tempdir().unwrap();

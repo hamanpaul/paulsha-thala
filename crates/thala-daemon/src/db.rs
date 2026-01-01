@@ -304,6 +304,24 @@ pub(crate) fn initialization_owner(config: &DaemonConfig) -> io::Result<Option<(
     core_init_owner(config, root)
 }
 
+pub(crate) fn managed_local_uid(config: &DaemonConfig) -> io::Result<Option<(u32, u32)>> {
+    #[cfg(target_os = "linux")]
+    let root = crate::platform::unix::is_root();
+    #[cfg(not(target_os = "linux"))]
+    let root = false;
+    managed_local_uid_with_root(config, root)
+}
+
+pub(crate) fn managed_local_uid_with_root(
+    config: &DaemonConfig,
+    root: bool,
+) -> io::Result<Option<(u32, u32)>> {
+    if config.deployment != DeploymentKind::Local || !config.seeds_builtin_release() {
+        return Ok(None);
+    }
+    core_init_owner(config, root)
+}
+
 fn core_init_owner(config: &DaemonConfig, root: bool) -> io::Result<Option<(u32, u32)>> {
     if config.deployment == DeploymentKind::Container {
         return config.core_uid.map(Some).ok_or_else(|| {
@@ -1051,6 +1069,42 @@ mod tests {
             crate::volume::check_identity(&config).unwrap(),
             thala_domain::release::VolumeSetVerdict::Ready
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_uid_matrix() {
+        let mut config = managed_fixture(Some(true), b"binary").config;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            config.core_uid
+        );
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, false).unwrap(),
+            None
+        );
+        config.persona_uids.clear();
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            None
+        );
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (24100, 24100));
+        config.managed_release = false;
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            None
+        );
+        config.deployment = crate::config::DeploymentKind::Container;
+        assert_eq!(
+            super::managed_local_uid_with_root(&config, true).unwrap(),
+            None
+        );
     }
 
     #[cfg(unix)]

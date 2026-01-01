@@ -5,7 +5,7 @@ Monitor 協定維持版本 3。`runtime_status` 與 `status.runtime` 的 `db_ide
 依 M6 §5.3，consumer 應保存處理完成的 cursor 與兩個身分。每次重新連線後，先查 `runtime_status` 比對 `db_identity` 和 `runtime_instance_id`，再使用保存的 cursor。身分缺失時無法確認相同，應保守地重新取得狀態。
 
 1. cursor 有效且身分相同：呼叫 `events(after)` 重播，處理事件必須冪等。
-2. 收到 `CursorExpired`：丟棄 cursor，重新查詢 `status` 與 decision queue，再從回覆的 oldest 減 1 接續。
+2. 收到 `CursorExpired`：丟棄 cursor，重新查詢 `status` 與 decision queue，再從回覆的 oldest 減 1 接續。cursor 超過目前 DB 的通知序號高水位時也會收到此錯誤；例如還原換版前備份後，通知序號可能倒退，即使 DB 身分不變也必須重新查詢。
 3. DB 或 runtime 身分與保存值不同：視同 cursor 失效，重新取得狀態與接續位置；不得用舊 DB 的 cursor 查新 DB。
 4. 處理事件後、保存 cursor 前當掉：重新連線後重播，依冪等處理避免重複效果。
 

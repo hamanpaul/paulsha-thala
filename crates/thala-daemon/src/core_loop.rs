@@ -892,20 +892,12 @@ fn process_claim(
             &mut step.selection_traces,
         );
     }
-    for old in &reconciled.supersede {
-        #[cfg(feature = "test-support")]
-        BEFORE_SUPERSEDE.with(|slot| {
-            if let Some(hook) = slot.borrow_mut().take() {
-                hook(connection, old);
-            }
-        });
-        if !thala_store::write::supersede_ready_job_if_current(connection, old, now)
-            .map_err(store_error)?
-        {
-            // facts 已過期；下一輪重新推導，不能用舊結果派工。
-            return Ok(());
-        }
-    }
+    let Some(reselect_old) =
+        supersede_or_collect_reselect(connection, &facts, &reconciled.supersede, now)?
+    else {
+        // facts 已過期；下一輪重新推導，不能用舊結果派工。
+        return Ok(());
+    };
     // A kept pending Ready row already is the job for its stage. Its effective ReadyJob only
     // carries the row's binding for the view, so dispatching it would add a second Ready row.
     let kept_stages = kept_pending_stages(&facts.jobs, &reconciled.keep_pending);
@@ -989,31 +981,36 @@ fn process_claim(
         .map_err(store_error)?;
     }
 
+    let Some(reselected_stages) = run_reselects(
+        connection,
+        config,
+        &facts,
+        &effective_step,
+        &view,
+        &reselect_old,
+        now,
+    )?
+    else {
+        return Ok(());
+    };
     for action in effective_step.actions() {
         if stop_requested(&config.paths.state_dir) {
             return Ok(());
         }
         match action {
             NextAction::ReadyJob(ready) => {
-                if kept_stages.contains(&ready.stage) {
-                    continue;
-                }
-                let requested = Ok(Box::new(action.clone()));
-                if thala_store::write::admit(connection, &facts, &effective_step, &requested)
-                    .is_ok()
-                {
-                    if let Err(error) = dispatch_ready_with_trace(
-                        connection,
-                        config,
-                        &facts,
-                        ready,
-                        now,
-                        effective_step.selection_traces.get(&ready.stage),
-                        Some(&view),
-                    ) {
-                        eprintln!("Core dispatch failed for {}: {error}", claim);
-                    }
-                }
+                dispatch_ready_action(
+                    connection,
+                    config,
+                    &facts,
+                    &effective_step,
+                    &view,
+                    action,
+                    ready,
+                    &kept_stages,
+                    &reselected_stages,
+                    now,
+                );
             }
             NextAction::GitOperation(intent) => {
                 let requested = Ok(Box::new(action.clone()));
@@ -2339,26 +2336,16 @@ fn dispatch_ready(
     dispatch_ready_with_trace(connection, config, facts, ready, now, Some(&trace), None)
 }
 
-fn dispatch_ready_with_trace(
+/// 由推導出的 ReadyJob 建立派工紀錄與 pi 的 API profile；一般派工與重選後繼共用。
+fn build_dispatch_record<'a>(
     connection: &Connection,
-    config: &DaemonConfig,
+    config: &'a DaemonConfig,
     facts: &ClaimFacts,
     ready: &thala_domain::next_step::ReadyJob,
-    now: u64,
-    trace: Option<&thala_domain::resource::FallbackTrace>,
-    diagnostic: Option<&thala_domain::projection::DerivedViewRecord>,
-) -> io::Result<()> {
-    if !crate::gates::dispatch_open(connection)? {
-        return Ok(());
-    }
-    if ready.agent_model.harness == "pi"
-        && !fallback::pi_dispatch_available(connection, config, &ready.agent_model)?
-    {
-        return Ok(());
-    }
-    if m5_concurrency::provider_capacity_full(facts, &ready.agent_model) {
-        return Ok(());
-    }
+) -> io::Result<(
+    DispatchRecord,
+    Option<&'a thala_domain::agent::ApiProfileRecord>,
+)> {
     // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
     // valid plan resolves to the bootstrap planner instead of failing the dispatch.
     let stage = thala_domain::next_step::stage_for_ready_job(facts, &ready.stage)
@@ -2440,6 +2427,31 @@ fn dispatch_ready_with_trace(
     } else {
         None
     };
+    Ok((record, api_profile))
+}
+
+fn dispatch_ready_with_trace(
+    connection: &Connection,
+    config: &DaemonConfig,
+    facts: &ClaimFacts,
+    ready: &thala_domain::next_step::ReadyJob,
+    now: u64,
+    trace: Option<&thala_domain::resource::FallbackTrace>,
+    diagnostic: Option<&thala_domain::projection::DerivedViewRecord>,
+) -> io::Result<()> {
+    if !crate::gates::dispatch_open(connection)? {
+        return Ok(());
+    }
+    if ready.agent_model.harness == "pi"
+        && !fallback::pi_dispatch_available(connection, config, &ready.agent_model)?
+    {
+        return Ok(());
+    }
+    if m5_concurrency::provider_capacity_full(facts, &ready.agent_model) {
+        return Ok(());
+    }
+    let (record, api_profile) = build_dispatch_record(connection, config, facts, ready)?;
+    let job_ref = record.job.r#ref.clone();
     // 序號取自推導時的 facts；交易內若策略或授權已變動，以新資料下一輪重新推導。
     let preparation = thala_store::write::DispatchPreparationRecord {
         policy_activated_seq: facts.scheduling.as_ref().map(|policy| policy.activated_seq),
@@ -3828,7 +3840,6 @@ fn encode_hex(bytes: &[u8]) -> String {
     value
 }
 
-/// Stages whose existing pending Ready row reconciliation kept (the row is not superseded).
 /// 對 keep_pending 的 job，以已提交的選模紀錄取代本輪推導的紀錄（畫面與預留一致）；
 /// 讀不到時沿用本輪推導的紀錄。
 fn use_committed_selection_traces(
@@ -3853,6 +3864,188 @@ fn use_committed_selection_traces(
     }
 }
 
+/// 對帳列入 supersede 的 job：預留後策略或授權已變動者收進重選清單，其餘沿用原取代流程。
+/// 回 None 代表 facts 已過期（取代未生效），本輪應結束。
+fn supersede_or_collect_reselect(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    supersede: &[JobRef],
+    now: u64,
+) -> io::Result<Option<Vec<JobRef>>> {
+    let mut reselect_old: Vec<JobRef> = Vec::new();
+    for old in supersede {
+        #[cfg(feature = "test-support")]
+        BEFORE_SUPERSEDE.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(connection, old);
+            }
+        });
+        // 預留後策略或授權已變動的 job 改走同交易重選；其餘 supersede 沿用原流程。
+        if facts.scheduling.is_some()
+            && facts.jobs.iter().any(|job| {
+                job.r#ref == *old && thala_domain::job::ready_reselect_reason(facts, job).is_some()
+            })
+        {
+            reselect_old.push(old.clone());
+            continue;
+        }
+        if !thala_store::write::supersede_ready_job_if_current(connection, old, now)
+            .map_err(store_error)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(reselect_old))
+}
+
+/// 逐一重選；回傳本輪已重選的 stage（不得再走一般派工）。Stale 回 None，下一輪重新推導。
+fn run_reselects(
+    connection: &Connection,
+    config: &DaemonConfig,
+    facts: &ClaimFacts,
+    effective_step: &NextStep,
+    view: &thala_domain::projection::DerivedViewRecord,
+    reselect_old: &[JobRef],
+    now: u64,
+) -> io::Result<Option<std::collections::BTreeSet<thala_domain::ids::StageId>>> {
+    let mut reselected_stages = std::collections::BTreeSet::new();
+    for old in reselect_old {
+        let Some(stage) = facts
+            .jobs
+            .iter()
+            .find(|job| job.r#ref == *old)
+            .map(|job| job.stage.clone())
+        else {
+            continue;
+        };
+        let successor_stage = reselected_stages.insert(stage.clone()).then_some(&stage);
+        let outcome = reselect_stage(
+            connection,
+            config,
+            facts,
+            effective_step,
+            view,
+            old,
+            successor_stage,
+            now,
+        )?;
+        if outcome == thala_store::write::ReselectOutcome::Stale {
+            return Ok(None);
+        }
+    }
+    Ok(Some(reselected_stages))
+}
+
+/// 一般派工：保留中或本輪已重選的 stage 不派。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_ready_action(
+    connection: &Connection,
+    config: &DaemonConfig,
+    facts: &ClaimFacts,
+    effective_step: &NextStep,
+    view: &thala_domain::projection::DerivedViewRecord,
+    action: &NextAction,
+    ready: &thala_domain::next_step::ReadyJob,
+    kept_stages: &std::collections::BTreeSet<thala_domain::ids::StageId>,
+    reselected_stages: &std::collections::BTreeSet<thala_domain::ids::StageId>,
+    now: u64,
+) {
+    if kept_stages.contains(&ready.stage) || reselected_stages.contains(&ready.stage) {
+        return;
+    }
+    let requested = Ok(Box::new(action.clone()));
+    if thala_store::write::admit(connection, facts, effective_step, &requested).is_ok() {
+        if let Err(error) = dispatch_ready_with_trace(
+            connection,
+            config,
+            facts,
+            ready,
+            now,
+            effective_step.selection_traces.get(&ready.stage),
+            Some(view),
+        ) {
+            eprintln!("Core dispatch failed for {}: {error}", facts.claim.id);
+        }
+    }
+}
+
+/// 對一個預留後策略或授權已變動的 Ready job 執行同交易重選。
+/// 同 stage 有本輪推導的 ReadyJob 時帶入後繼（維持一般派工的 admit、gate 與 pi 檢查）；沒有時不帶。
+#[allow(clippy::too_many_arguments)]
+fn reselect_stage(
+    connection: &Connection,
+    config: &DaemonConfig,
+    facts: &ClaimFacts,
+    step: &NextStep,
+    view: &thala_domain::projection::DerivedViewRecord,
+    old: &JobRef,
+    successor_stage: Option<&thala_domain::ids::StageId>,
+    now: u64,
+) -> io::Result<thala_store::write::ReselectOutcome> {
+    let ready = successor_stage.and_then(|stage| {
+        step.actions().iter().find_map(|action| match action {
+            NextAction::ReadyJob(ready) if ready.stage == *stage => Some((action, ready)),
+            _ => None,
+        })
+    });
+    let mut prepared = None;
+    if let Some((action, ready)) = ready {
+        let requested = Ok(Box::new(action.clone()));
+        let admitted = thala_store::write::admit(connection, facts, step, &requested).is_ok();
+        let pi_ok = ready.agent_model.harness != "pi"
+            || fallback::pi_dispatch_available(connection, config, &ready.agent_model)?;
+        if admitted && pi_ok && crate::gates::dispatch_open(connection)? {
+            prepared = Some((
+                ready,
+                build_dispatch_record(connection, config, facts, ready)?,
+            ));
+        }
+    }
+    let preparation = thala_store::write::DispatchPreparationRecord {
+        policy_activated_seq: facts.scheduling.as_ref().map(|policy| policy.activated_seq),
+        authorization_latest_seq: facts.authorization_latest_seq,
+    };
+    let successor = prepared.as_ref().map(|(_, (record, _))| record);
+    let api_profile = prepared.as_ref().and_then(|(_, (_, profile))| *profile);
+    let trace = prepared.as_ref().and_then(|(ready, (record, _))| {
+        step.selection_traces
+            .get(&ready.stage)
+            .filter(|_| !facts.jobs.iter().any(|job| job.r#ref == record.job.r#ref))
+    });
+    let outcome = thala_store::write::reselect_ready_job(
+        connection,
+        old,
+        successor,
+        config.worktree_capacity,
+        now,
+        api_profile.map(|profile| profile.profile.as_str()),
+        api_profile.map(|profile| profile.reserve_units_per_job),
+        trace,
+        &config.quota_reservation_pct,
+        Some(view),
+        config.weekly_quota_ttl_secs,
+        m5_concurrency::configured_limits(config).as_ref(),
+        &facts.resources.provider_of_model,
+        &preparation,
+    )
+    .map_err(store_error)?;
+    match &outcome {
+        thala_store::write::ReselectOutcome::Stale => eprintln!(
+            "重選準備已過期（策略、授權或 job 狀態在推導後變動），下一輪重新推導：job {}",
+            old.job
+        ),
+        thala_store::write::ReselectOutcome::Reselected(_) => {
+            crate::crash_point::crash_point(
+                crate::crash_point::CrashPoint::CoreDispatchAfterCommit,
+            );
+            m5_shadow_after_dispatch();
+        }
+        thala_store::write::ReselectOutcome::Waiting(_) => {}
+    }
+    Ok(outcome)
+}
+
+/// Stages whose existing pending Ready row reconciliation kept (the row is not superseded).
 fn kept_pending_stages(
     jobs: &[Job],
     keep_pending: &[JobRef],
@@ -12088,5 +12281,201 @@ mod prepared_dispatch_tests {
         dispatch_ready_with_trace(&connection, &config, &fresh_facts, &ready, now, None, None)
             .unwrap();
         assert_eq!(job_count(&connection), 1);
+    }
+}
+
+#[cfg(test)]
+mod reselect_tests {
+    //! 策略切換後的重選入口：不需要 Git 子程序，直接以 Core 的重選步驟驗證同交易取代與後繼。
+    use super::tests::core_api_fixture;
+    use super::*;
+    use thala_domain::ids::{CommitId, NonEmptyString};
+    use thala_domain::next_step::{DefinitionStatus, DerivationTrace, ReconcileSummary};
+    use thala_domain::scheduling::{ProfileNameKind, SchedulingPolicyRecord};
+
+    fn step_for(ready: &thala_domain::next_step::ReadyJob) -> NextStep {
+        NextStep::new(
+            NextAction::ReadyJob(ready.clone()),
+            Vec::new(),
+            Vec::new(),
+            DerivationTrace {
+                reconciled: ReconcileSummary {
+                    applied_results: Vec::new(),
+                    history_only: Vec::new(),
+                    pending_git_ops: Vec::new(),
+                    target_moved_to: None,
+                    merge_reconciliation: None,
+                    current_tip: CommitId::from("fixture"),
+                    current_source: None,
+                    active_ship: None,
+                    children_terminal: std::collections::BTreeMap::new(),
+                    running_current: Vec::new(),
+                    retry_counts: std::collections::BTreeMap::new(),
+                    adversarial_rounds: 0,
+                },
+                definitions: DefinitionStatus {
+                    ok: true,
+                    problems: Vec::new(),
+                    low_confidence: Vec::new(),
+                },
+                criteria: Vec::new(),
+                producers: Vec::new(),
+                authorized: Vec::new(),
+                removed: Vec::new(),
+                scheduled: Vec::new(),
+                judgments: Vec::new(),
+                queue_event: None,
+                derived_approval: None,
+            },
+        )
+    }
+
+    fn job_rows(connection: &Connection) -> Vec<(String, u32, i64)> {
+        let mut statement = connection
+            .prepare("SELECT job_id, attempt, is_current FROM jobs ORDER BY attempt")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn policy_switch_reselects_in_one_round_with_single_successor() {
+        let (connection, persisted, config, mut ready) = core_api_fixture("reselect", 100, 1000);
+        ready.agent_model = thala_testkit::builders::builder_model();
+        let now = 5_000;
+        let load = || {
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "runtime", now, &config)
+                .unwrap()
+        };
+        dispatch_ready_with_trace(&connection, &config, &load(), &ready, now, None, None).unwrap();
+        let old = job_rows(&connection);
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].2, 1);
+
+        let policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        thala_store::write::record_scheduling_policy_version(&connection, &policy, 1).unwrap();
+        thala_store::write::activate_scheduling_policy(
+            &connection,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2,
+        )
+        .unwrap();
+
+        let facts = load();
+        let old_ref = facts.jobs[0].r#ref.clone();
+        assert!(thala_domain::job::ready_reselect_reason(&facts, &facts.jobs[0]).is_some());
+        ready.attempt = 2;
+        let step = step_for(&ready);
+        let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, now);
+
+        // 與 process_claim 相同的步驟：對帳 → 重選分流 → 重選 → 一般派工迴圈。
+        let reconciled =
+            thala_domain::job::reconcile_pending_ready(&facts, step.actions(), step.actions());
+        assert_eq!(reconciled.supersede, vec![old_ref.clone()]);
+        let reselect_old =
+            supersede_or_collect_reselect(&connection, &facts, &reconciled.supersede, now)
+                .unwrap()
+                .unwrap();
+        assert_eq!(reselect_old, vec![old_ref.clone()]);
+        assert_eq!(job_rows(&connection).len(), 1, "分流本身不先單獨取代");
+        let kept = kept_pending_stages(&facts.jobs, &reconciled.keep_pending);
+        let reselected = run_reselects(
+            &connection,
+            &config,
+            &facts,
+            &step,
+            &view,
+            &reselect_old,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(reselected.contains(&ready.stage));
+        for action in step.actions() {
+            if let NextAction::ReadyJob(job) = action {
+                dispatch_ready_action(
+                    &connection,
+                    &config,
+                    &facts,
+                    &step,
+                    &view,
+                    action,
+                    job,
+                    &kept,
+                    &reselected,
+                    now,
+                );
+            }
+        }
+        let rows = job_rows(&connection);
+        assert_eq!(rows.len(), 2, "一般派工不得再建第二個後繼");
+        assert_eq!(rows[0].2, 0, "舊 job 已被取代");
+        assert_eq!(rows[1].2, 1, "只有一個 current 後繼");
+        assert_eq!(rows[1].1, 2);
+
+        // 同一舊 job 重送：回同一後繼，不再新增 job。
+        let again = run_reselects(
+            &connection,
+            &config,
+            &facts,
+            &step,
+            &view,
+            &reselect_old,
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(again, reselected);
+        assert_eq!(job_rows(&connection).len(), 2);
+    }
+
+    #[test]
+    fn policy_switch_without_ready_job_releases_and_waits() {
+        let (connection, persisted, config, mut ready) =
+            core_api_fixture("reselect-wait", 100, 1000);
+        ready.agent_model = thala_testkit::builders::builder_model();
+        let now = 5_000;
+        let load = || {
+            load_claim_facts_for_tick(&connection, &persisted.claim.id, "runtime", now, &config)
+                .unwrap()
+        };
+        dispatch_ready_with_trace(&connection, &config, &load(), &ready, now, None, None).unwrap();
+        let policy =
+            SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+        thala_store::write::record_scheduling_policy_version(&connection, &policy, 1).unwrap();
+        thala_store::write::activate_scheduling_policy(
+            &connection,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2,
+        )
+        .unwrap();
+        let facts = load();
+        let old_ref = facts.jobs[0].r#ref.clone();
+        let step = step_for(&ready);
+        let view = thala_domain::projection::derived_view_for(&step, &facts, &facts.workflow, now);
+        let outcome = reselect_stage(
+            &connection,
+            &config,
+            &facts,
+            &step,
+            &view,
+            &old_ref,
+            None,
+            now,
+        )
+        .unwrap();
+        assert_eq!(outcome, thala_store::write::ReselectOutcome::Waiting(None));
+        assert_eq!(job_rows(&connection), vec![(old_ref.job.to_string(), 1, 0)]);
     }
 }

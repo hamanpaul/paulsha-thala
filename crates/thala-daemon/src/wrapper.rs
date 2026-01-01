@@ -1295,9 +1295,19 @@ fn measure_worktree(
     })
 }
 
-/// Repair builders write their new HEAD into the lease's private object store. Resolve
-/// only this HEAD tree using the same validated context as the workspace HEAD probe;
-/// gates/reviewers and local execution retain their existing isolated Git behavior.
+fn uses_attempt_object_context(
+    launch: &LaunchRecord,
+    deployment: crate::config::DeploymentKind,
+) -> bool {
+    deployment == crate::config::DeploymentKind::Container
+        || (launch.isolation == thala_domain::job::JobIsolation::UidSeparated
+            && launch
+                .env
+                .get("GIT_OBJECT_DIRECTORY")
+                .is_some_and(|value| !value.is_empty()))
+}
+
+/// 使用經驗證的逐 attempt object context 量測 builder 的 HEAD tree。
 fn measured_head_tree(
     launch: &LaunchRecord,
     deployment: crate::config::DeploymentKind,
@@ -1305,8 +1315,7 @@ fn measured_head_tree(
     worktree: &Path,
     timeout_secs: u64,
 ) -> io::Result<Option<thala_domain::ids::TreeId>> {
-    if deployment != crate::config::DeploymentKind::Container || launch.persona != Persona::Builder
-    {
+    if launch.persona != Persona::Builder || !uses_attempt_object_context(launch, deployment) {
         return git
             .head_tree(worktree)
             .map_err(|e| invalid_data(e.to_string()));
@@ -1573,7 +1582,7 @@ fn builder_head_for_measurement(
     git: &thala_git::cli::GitCli,
     worktree: &Path,
 ) -> io::Result<(Option<String>, Option<thala_domain::ids::CommitId>, bool)> {
-    let context = if config.deployment == crate::config::DeploymentKind::Container {
+    let context = if uses_attempt_object_context(launch, config.deployment) {
         crate::objects_import::object_context(launch)?
     } else {
         BTreeMap::new()
@@ -2012,6 +2021,143 @@ mod launch_validation_tests {
             super::measured_head_tree(&launch, DeploymentKind::Container, &git, &repo, 5).is_err(),
             "unsafe attempt object trees must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_uid_builder_measures_private_attempt_objects() {
+        use crate::config::DeploymentKind;
+        use std::process::Command;
+        use thala_domain::job::JobIsolation;
+        use thala_domain::persona::Persona;
+        use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let worktree = root.path().join("worktree");
+        let attempt = root.path().join("attempt");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&attempt).unwrap();
+        let run = |dir: &Path, args: &[&str], private: bool| {
+            let mut cmd = Command::new("git");
+            cmd.args(args)
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            if private {
+                cmd.env("GIT_OBJECT_DIRECTORY", &attempt).env(
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    repo.join(".git/objects"),
+                );
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        run(&repo, &["init", "-q"], false);
+        run(&repo, &["config", "user.name", "fixture"], false);
+        run(
+            &repo,
+            &["config", "user.email", "fixture@example.invalid"],
+            false,
+        );
+        std::fs::write(repo.join("seed"), "base").unwrap();
+        run(&repo, &["add", "seed"], false);
+        run(&repo, &["commit", "-qm", "base"], false);
+        let base = run(&repo, &["rev-parse", "HEAD"], false);
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "attempt",
+                worktree.to_str().unwrap(),
+            ],
+            false,
+        );
+        std::fs::write(worktree.join("seed"), "private").unwrap();
+        run(&worktree, &["add", "seed"], true);
+        run(&worktree, &["commit", "-qm", "private"], true);
+        let commit = run(&worktree, &["rev-parse", "HEAD"], true);
+        let tree = run(&worktree, &["rev-parse", "HEAD^{tree}"], true);
+        let mut launch = g20_launch(root.path());
+        launch.isolation = JobIsolation::UidSeparated;
+        launch.uid_gid = Some((24001, 24001));
+        launch.launch_commit = Some(base.into());
+        launch
+            .env
+            .insert("GIT_OBJECT_DIRECTORY".into(), attempt.display().to_string());
+        launch.env.insert(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+            repo.join(".git/objects").display().to_string(),
+        );
+        let paths = crate::config::runtime_paths_from(root.path(), root.path());
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": repo, "harness_tables": [], "persona_uids": {},
+            "core_uid": null, "same_uid_execution_enabled": false, "discovery_concurrency": 1,
+            "launch_quota_max_age_secs": 60, "job_timeout_secs": {}, "gate_timeout_secs": 60,
+            "straggler_grace_secs": 0, "kill_grace_secs": 1, "retention_secs": 60,
+            "tick_interval_ms": 10, "worktree_capacity": 2,
+            "job_git_identity": ["thala", "thala@example.invalid"], "powershell_bin": "pwsh",
+            "inherited_env": {}, "toolchain_executables": {}, "deployment": "local"
+        }))
+        .unwrap();
+        let git = thala_git::cli::GitCli {
+            repo_dir: repo.clone(),
+            git_bin: "git".into(),
+        };
+        assert_eq!(
+            super::measured_head_tree(&launch, DeploymentKind::Local, &git, &worktree, 5)
+                .unwrap()
+                .map(|id| id.to_string()),
+            Some(tree.clone())
+        );
+        let facts =
+            super::measure_workspace_check(&launch, &config, &git, &worktree, root.path()).unwrap();
+        assert_eq!(facts.head_commit.map(|id| id.to_string()), Some(commit));
+        assert!(facts.head_descends_from_launch);
+        let mut ordinary = launch.clone();
+        ordinary.env.remove("GIT_OBJECT_DIRECTORY");
+        assert_ne!(
+            super::measured_head_tree(&ordinary, DeploymentKind::Local, &git, &worktree, 5)
+                .ok()
+                .flatten()
+                .map(|id| id.to_string()),
+            Some(tree.clone())
+        );
+        ordinary = launch.clone();
+        ordinary.persona = Persona::Reviewer;
+        assert_ne!(
+            super::measured_head_tree(&ordinary, DeploymentKind::Local, &git, &worktree, 5)
+                .ok()
+                .flatten()
+                .map(|id| id.to_string()),
+            Some(tree)
+        );
+        std::os::unix::fs::symlink(worktree.join("seed"), attempt.join("unsafe")).unwrap();
+        assert!(
+            super::measured_head_tree(&launch, DeploymentKind::Local, &git, &worktree, 5).is_err()
+        );
+        let facts =
+            super::measure_workspace_check(&launch, &config, &git, &worktree, root.path()).unwrap();
+        assert!(facts.head_commit.is_none());
+        assert!(!facts.head_descends_from_launch);
+        let entries: Vec<DoctorEntry> = serde_json::from_slice(
+            &std::fs::read(Path::new(&config.paths.state_dir).join("daemon-doctor.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::ObjectImportRejected));
     }
 
     #[test]

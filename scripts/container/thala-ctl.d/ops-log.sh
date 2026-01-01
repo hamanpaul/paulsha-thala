@@ -37,7 +37,7 @@ thala_ctl_ops_stdin_required() {
 # 判定是否為不帶值的布林旗標；其餘非 `=` 形式的旗標視為帶值旗標，解析時跳過下一個 token（旗標值）。
 thala_ctl_ops_is_bool_flag() {
   case "$1" in
-    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--force|--cohort|--evidence-draft|--ops-stdin|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
+    -h|--help|-V|--version|--json|--text|--quiet|--smoke|--runtime|--strict|--exit-gate|--agents|--skills|--forge|--repair|--wait|--reopen|--accept-loss|--restore-backup|--force|--cohort|--evidence-draft|--ops-stdin|--finalize|--bypass-audit|--fresh|--resume-fresh|--intake-closed|--crash|--if-same|--dry-run|--recover|--introduce-break|--rc-subset|--fake)
       return 0
       ;;
     *)

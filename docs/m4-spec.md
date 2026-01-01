@@ -2496,7 +2496,7 @@ codex `--json` 的 command_execution 事件與 claude stream-json 的 Read 工�
 - 不論成敗，匯入結束後由 **daemon（root）** 刪除 attempt object 目錄（§8.1 條件 (5)；Core 對它只有 r-x、刪不掉，SP3 §1.5）。planner、reviewer、gate 等沒有要收取的 commit 的 job 不匯入，收取後直接刪除目錄。
 - **detached HEAD**（SP3 §1.2）：容器模式下 job 一律在 detached HEAD 上工作（與 M3 對 builder worktree 的要求一致：`harvest.rs:462` 要求登記的 worktree `detached` 且無 branch）；job 在共用 repo 建分支或寫 `refs/` 會 EACCES（fail-closed，屬預期）；分支 ref 只由 Core 在匯入後於 `:482` 建立。
 - **群組**（對抗審查 failure-7）：job 不需要任何共用群組。池 UID 的主群組是同號私有群組，降權沿用 `setgroups(0, NULL)`（`crates/thala-daemon/src/platform/unix.rs:70`）清空輔助群組，該行不改；candidate-test 能讀共用 store 是因為檔案 0444／目錄 0755，不是因為群組（F-ISO4、F-ISO14）。
-- 共用 store 的 pack 與 gc 只由 Core UID 執行（job 只能在自己的 attempt 目錄內 `repack`，其產物照常經匯入驗證）；job HOME 的 `.gitconfig` 維持 `gc.auto=0`（m3 §6.9.4 L2618）。
+- Thala 執行 git 時一律設定 `gc.auto=0` 與 `maintenance.auto=false`，停用自動 gc 與自動維護；共用 store 的 gc 經 M5 gc-readback 執行並還原權限。共用 store 的 pack 與 gc 只由 Core UID 執行（job 只能在自己的 attempt 目錄內 `repack`，其產物照常經匯入驗證）；job HOME 的 `.gitconfig` 維持 `gc.auto=0`（m3 §6.9.4 L2618）。
 - **驗證**（SP3 §1 已實測 (a)～(d) 成立，§0.11；WP8 的第一批提交為 F-ISO19、F-ISO13、F-ISO16、F-ISO12、F-ISO4）：(a) 帶兩個變數在 worktree 內 `git commit` 成功、新物件只出現在 attempt 目錄；(b) 匯入後 candidate-test UID 以 `GIT_DIR` 或 `safe.directory` 可 `git cat-file -p <commit>`、不可寫共用 store；(c) 對毀損物件、預植同名物件、懸空引用、`info/alternates`、FIFO 的匯入失敗；(d) 單次匯入耗時：300 MB 單檔約 6 秒、小 commit 毫秒級（SP3 §1.7 第 8 點，記 §14.6；不設硬門檻）。日後任一項被推翻 → 停工回報編排者（§13.1 契約不足即停工），**不得**改回 job 可寫的共用 store、不得略過匯入驗證、不得退回同 UID。未驗（SP3 §5）：偽造 `.idx` 讓 pack 內物件名稱說謊（`index-pack` 由內容重算名稱，預期同 c2b）；驗證到匯入之間的競態實驗（已由 UID 歸零前置消除）。
 - 不防：同一 attempt 內的改檔後復原等行為型規避（§2.3）。
 

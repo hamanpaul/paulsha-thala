@@ -59,6 +59,7 @@ where
         .arg(format!("core.hooksPath={}", git_path(&isolation.hooks)))
         .arg("-c")
         .arg("core.fsmonitor=false")
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .arg("-c")
         .arg(format!("safe.directory={repository}"))
         .args(args)

@@ -95,7 +95,7 @@ ExecStart={prefix}/bin/tini -s -- {prefix}/thala/bin/thala-init
 Environment=THALA_CONFIG={args.config}
 Environment=THALA_RUN_DIR=%t/thala-{args.instance}
 Environment=THALA_DAEMON_BIN={prefix}/thala/bin/thala-daemon
-Environment=PATH={prefix}/thala/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH={prefix}/harness/bin:{prefix}/node/bin:{prefix}/rust/cargo/bin:{prefix}/thala/bin:/usr/local/bin:/usr/bin:/bin
 Environment=LANG=C.UTF-8
 RuntimeDirectory=thala-{args.instance}
 RuntimeDirectoryMode=0700

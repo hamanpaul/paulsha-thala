@@ -184,3 +184,104 @@ fn container_receives_shared_python_on_stdin() {
     assert!(args.contains("test-image\n-\n1\n0\nhttps://example.invalid/repo\n"));
     assert!(args.contains("type=volume,src=thala-git,dst=/git"));
 }
+
+fn commit(dir: &Path, message: &str) {
+    git(
+        dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            message,
+        ],
+    );
+}
+
+#[test]
+fn seed_creates_local_branches_for_every_source_branch() {
+    let f = Fixture::new();
+    let src = f.tmp.path().join("multi-src");
+    fs::create_dir(&src).unwrap();
+    git(&src, &["init", "-q", "-b", "dev"]);
+    commit(&src, "base");
+    git(&src, &["branch", "main"]);
+    git(&src, &["checkout", "-q", "main"]);
+    commit(&src, "main-only");
+    git(&src, &["checkout", "-q", "dev"]);
+    let dev = git(&src, &["rev-parse", "dev"]);
+    let main = git(&src, &["rev-parse", "main"]);
+    assert_ne!(dev, main);
+    let bundle = f.tmp.path().join("multi.bundle");
+    git(
+        &src,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().unwrap(),
+            "HEAD",
+            "dev",
+            "main",
+        ],
+    );
+    let dest = f.tmp.path().join("multi-dest");
+    config(&f, &dest);
+    let out = run(&f, &bundle, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(git(&dest, &["rev-parse", "refs/heads/dev"]), dev);
+    assert_eq!(git(&dest, &["rev-parse", "refs/heads/main"]), main);
+    assert_eq!(git(&dest, &["symbolic-ref", "--short", "HEAD"]), "dev");
+    assert_eq!(git(&dest, &["rev-parse", "HEAD"]), dev);
+    let heads = git(
+        &dest,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    );
+    assert_eq!(heads, "refs/heads/dev\nrefs/heads/main");
+
+    // --if-same 重跑不新增或移動分支。
+    git(&dest, &["update-ref", "-d", "refs/heads/main"]);
+    let out = run(&f, &bundle, &["--if-same"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SAME"));
+    let heads = git(
+        &dest,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    );
+    assert_eq!(heads, "refs/heads/dev");
+}
+
+#[test]
+fn seed_with_head_and_single_branch_keeps_only_head_branch() {
+    let f = Fixture::new();
+    let src = source(&f);
+    let branch = git(&src, &["symbolic-ref", "--short", "HEAD"]);
+    let bundle = f.tmp.path().join("single.bundle");
+    git(
+        &src,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().unwrap(),
+            "HEAD",
+            &branch,
+        ],
+    );
+    let dest = f.tmp.path().join("single-dest");
+    config(&f, &dest);
+    assert!(run(&f, &bundle, &[]).status.success());
+    let heads = git(
+        &dest,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    );
+    assert_eq!(heads, format!("refs/heads/{branch}"));
+    assert_eq!(
+        git(&dest, &["rev-parse", "HEAD"]),
+        git(&src, &["rev-parse", "HEAD"])
+    );
+}

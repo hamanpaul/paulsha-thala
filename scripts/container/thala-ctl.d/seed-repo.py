@@ -41,6 +41,15 @@ dest.parent.mkdir(parents=True, exist_ok=True)
 git("clone", "--no-hardlinks", "--", remote, dest)
 if git("-c", f"safe.directory={dest}", "-C", dest, "rev-parse", "HEAD") != wanted[0]:
     raise SystemExit(3)
+# clone 只建立 HEAD 的本機分支；把來源其餘分支建立為同名本機分支（HEAD 分支不變）。
+prefix = "refs/remotes/origin/"
+for line in git("-C", dest, "for-each-ref", "--format=%(refname) %(objectname)", prefix).splitlines():
+    ref, sha = line.split()
+    name = ref[len(prefix):]
+    if name == "HEAD":
+        continue
+    if subprocess.run(["git", "-C", str(dest), "show-ref", "--verify", "--quiet", f"refs/heads/{name}"]).returncode != 0:
+        git("-C", dest, "update-ref", f"refs/heads/{name}", sha)
 if direct:
     disable_maintenance(dest)
 # 不追蹤工作樹中的符號連結。

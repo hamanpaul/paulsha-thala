@@ -1,0 +1,312 @@
+use thala_domain::ids::NonEmptyString;
+use thala_domain::scheduling::{ProfileNameKind, SchedulingEventOutcome, SchedulingPolicyRecord};
+use thala_store::{connection::open_in_memory, facts, write};
+
+fn snapshot(conn: &rusqlite::Connection, table: &str) -> (Vec<String>, (i64, Option<i64>)) {
+    let columns = match table {
+        "scheduling_policy_versions" => "revision, policy_digest, schema_version, content_json, recorded_unix, recorded_seq",
+        "scheduling_events" => "kind, input_digest, reason, claim_id, job_id, attempt, successor_job_id, successor_attempt, policy_digest, profile, authorization_version, detail_json, recorded_unix, recorded_seq",
+        _ => panic!("未知的調度資料表"),
+    };
+    let sql = format!("SELECT json_array({columns}) FROM {table} ORDER BY recorded_seq");
+    let rows = conn
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let witness = conn
+        .query_row(
+            "SELECT expected_rows, rowid_gap FROM state_witness WHERE table_name = ?1",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    (rows, witness)
+}
+
+#[test]
+fn policy_versions_and_activation_are_idempotent() {
+    let conn = open_in_memory().unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    assert!(write::record_scheduling_policy_version(&conn, &policy, 1).unwrap());
+    let before = snapshot(&conn, "scheduling_policy_versions");
+    assert!(!write::record_scheduling_policy_version(&conn, &policy, 2).unwrap());
+    assert_eq!(before, snapshot(&conn, "scheduling_policy_versions"));
+    assert_eq!(
+        facts::load_scheduling_policy_version(&conn, &policy.revision)
+            .unwrap()
+            .unwrap()
+            .policy,
+        policy
+    );
+    let reason = NonEmptyString::new("測試").unwrap();
+    let first = write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &reason,
+        3,
+    )
+    .unwrap();
+    assert!(matches!(first, SchedulingEventOutcome::Inserted(_)));
+    let before = snapshot(&conn, "scheduling_events");
+    let duplicate = write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &reason,
+        4,
+    )
+    .unwrap();
+    assert_eq!(
+        duplicate,
+        match first {
+            SchedulingEventOutcome::Inserted(seq) => SchedulingEventOutcome::Duplicate(seq),
+            _ => unreachable!(),
+        }
+    );
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn version_validation_tampering_and_activation_sequence() {
+    let conn = open_in_memory().unwrap();
+    let a = SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    let mut invalid = a.clone();
+    invalid.schema_version = 2;
+    assert!(write::record_scheduling_policy_version(&conn, &invalid, 1).is_err());
+    assert!(facts::load_scheduling_policy_versions(&conn)
+        .unwrap()
+        .is_empty());
+    write::record_scheduling_policy_version(&conn, &a, 1).unwrap();
+    let mut changed = a.clone();
+    changed
+        .subscriptions
+        .values_mut()
+        .next()
+        .unwrap()
+        .max_used_pct = Some(1);
+    let before = snapshot(&conn, "scheduling_policy_versions");
+    assert!(
+        matches!(write::record_scheduling_policy_version(&conn, &changed, 1), Err(thala_store::connection::StoreError::InvalidData(message)) if message.starts_with("REFUSED："))
+    );
+    assert_eq!(before, snapshot(&conn, "scheduling_policy_versions"));
+    let mut b = a.clone();
+    b.revision = "另一版本".into();
+    write::record_scheduling_policy_version(&conn, &b, 1).unwrap();
+    let reason = NonEmptyString::new("測試切換").unwrap();
+    let activate = |revision: &str, profile, expected| match write::activate_scheduling_policy(
+        &conn, revision, profile, expected, &reason, 2,
+    )
+    .unwrap()
+    {
+        SchedulingEventOutcome::Inserted(seq) => seq,
+        _ => panic!("應插入"),
+    };
+    let s1 = activate(&a.revision, ProfileNameKind::Fast, None);
+    let s2 = activate(&b.revision, ProfileNameKind::Fast, Some(s1));
+    let s3 = activate(&a.revision, ProfileNameKind::Fast, Some(s2));
+    let active = facts::load_active_scheduling_policy(&conn)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            active.version.policy,
+            active.profile,
+            active.activated_seq,
+            active.previous_activated_seq
+        ),
+        (a.clone(), ProfileNameKind::Fast, s3, Some(s2))
+    );
+    assert!(write::activate_scheduling_policy(
+        &conn,
+        &b.revision,
+        ProfileNameKind::Stable,
+        Some(s1),
+        &reason,
+        2
+    )
+    .is_err());
+    assert!(write::activate_scheduling_policy(
+        &conn,
+        "不存在",
+        ProfileNameKind::Fast,
+        Some(s3),
+        &reason,
+        2
+    )
+    .is_err());
+    activate(&a.revision, ProfileNameKind::Stable, Some(s3));
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+    conn.execute_batch("DROP TRIGGER scheduling_policy_versions_immutable")
+        .unwrap();
+    conn.execute(
+        "UPDATE scheduling_policy_versions SET content_json = ?1 WHERE revision = ?2",
+        rusqlite::params![serde_json::to_string(&changed).unwrap(), a.revision],
+    )
+    .unwrap();
+    assert!(matches!(
+        facts::load_scheduling_policy_version(&conn, &a.revision),
+        Err(thala_store::connection::StoreError::InvalidData(_))
+    ));
+}
+
+#[test]
+fn concurrent_activation_accepts_only_one_expected_sequence() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let conn = thala_store::connection::open_path(&path).unwrap();
+    let a = SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    let mut b = a.clone();
+    b.revision = "第二版".into();
+    write::record_scheduling_policy_version(&conn, &a, 1).unwrap();
+    write::record_scheduling_policy_version(&conn, &b, 1).unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let threads: Vec<_> = [a.revision, b.revision]
+        .into_iter()
+        .map(|revision| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let conn = thala_store::connection::open_path(&path).unwrap();
+                barrier.wait();
+                write::activate_scheduling_policy(
+                    &conn,
+                    &revision,
+                    ProfileNameKind::Fast,
+                    None,
+                    &NonEmptyString::new("並行測試").unwrap(),
+                    2,
+                )
+            })
+        })
+        .collect();
+    let outcomes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|v| matches!(v, Ok(SchedulingEventOutcome::Inserted(_))))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|v| matches!(v, Err(thala_store::connection::StoreError::InvalidData(_))))
+            .count(),
+        1
+    );
+    assert!(facts::witness_check(&conn).unwrap().is_empty());
+    assert!(facts::mutation_audit_findings(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn release_switch_blocks_scheduling_writes() {
+    use thala_domain::release::DispatchGateReason;
+    let conn = open_in_memory().unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::set_dispatch_gate(
+        &conn,
+        DispatchGateReason::ReleaseSwitch,
+        "測試",
+        "切換中",
+        true,
+    )
+    .unwrap();
+    assert!(matches!(
+        write::record_scheduling_policy_version(&conn, &policy, 2),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    assert!(matches!(
+        write::activate_scheduling_policy(
+            &conn,
+            &policy.revision,
+            ProfileNameKind::Fast,
+            None,
+            &NonEmptyString::new("測試").unwrap(),
+            2
+        ),
+        Err(thala_store::connection::StoreError::ReleaseSwitchInProgress)
+    ));
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM scheduling_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn activation_rejects_same_key_with_different_optional_content() {
+    let conn = open_in_memory().unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    let reason = NonEmptyString::new("衝突").unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &reason,
+        2,
+    )
+    .unwrap();
+    conn.execute_batch("DROP TRIGGER scheduling_events_immutable; UPDATE scheduling_events SET authorization_version = 1").unwrap();
+    let before = snapshot(&conn, "scheduling_events");
+    assert!(
+        matches!(write::activate_scheduling_policy(&conn, &policy.revision, ProfileNameKind::Fast, None, &reason, 3), Err(thala_store::connection::StoreError::InvalidData(message)) if message.starts_with("REFUSED："))
+    );
+    assert_eq!(before, snapshot(&conn, "scheduling_events"));
+}
+
+#[test]
+fn snapshots_detect_changed_row_contents() {
+    let conn = open_in_memory().unwrap();
+    let policy =
+        SchedulingPolicyRecord::parse(include_str!("../../../config/scheduling.json")).unwrap();
+    write::record_scheduling_policy_version(&conn, &policy, 1).unwrap();
+    write::activate_scheduling_policy(
+        &conn,
+        &policy.revision,
+        ProfileNameKind::Fast,
+        None,
+        &NonEmptyString::new("測試").unwrap(),
+        2,
+    )
+    .unwrap();
+    for (table, trigger, column, value) in [
+        (
+            "scheduling_policy_versions",
+            "scheduling_policy_versions_immutable",
+            "content_json",
+            "{}",
+        ),
+        (
+            "scheduling_events",
+            "scheduling_events_immutable",
+            "detail_json",
+            "{}",
+        ),
+    ] {
+        let before = snapshot(&conn, table);
+        conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
+            .unwrap();
+        conn.execute(&format!("UPDATE {table} SET {column} = ?1"), [value])
+            .unwrap();
+        assert_ne!(
+            before,
+            snapshot(&conn, table),
+            "{table} 的內容變更應反映於快照"
+        );
+    }
+}

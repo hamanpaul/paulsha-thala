@@ -1,0 +1,95 @@
+//! 調度策略版本與啟用狀態讀取。
+use super::*;
+use thala_domain::ids::NonEmptyString;
+use thala_domain::scheduling::{
+    ProfileNameKind, SchedulingActivationRecord, SchedulingPolicyRecord,
+    SchedulingPolicyVersionRecord,
+};
+
+type VersionRow = (String, String, i64, String, i64, i64);
+fn version_row(row: &Row<'_>) -> rusqlite::Result<VersionRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+fn decode_version(
+    (revision, digest, schema, content, time, seq): VersionRow,
+) -> Result<SchedulingPolicyVersionRecord, StoreError> {
+    let invalid = |message: String| StoreError::InvalidData(message);
+    let policy = SchedulingPolicyRecord::parse(&content).map_err(|e| invalid(e.to_string()))?;
+    let stored_digest: Digest = serde_json::from_value(serde_json::Value::String(digest))
+        .map_err(|e| invalid(format!("{e}")))?;
+    if policy.revision != revision
+        || i64::from(policy.schema_version) != schema
+        || policy.digest() != stored_digest
+    {
+        return Err(invalid("調度策略內容與版本欄位不符".into()));
+    }
+    Ok(SchedulingPolicyVersionRecord {
+        revision,
+        policy_digest: stored_digest,
+        schema_version: policy.schema_version,
+        policy,
+        recorded_unix: u64::try_from(time).map_err(|e| invalid(e.to_string()))?,
+        recorded_seq: Seq(u64::try_from(seq).map_err(|e| invalid(e.to_string()))?),
+    })
+}
+/// 讀取指定調度策略版本。
+pub fn load_scheduling_policy_version(
+    conn: &Connection,
+    revision: &str,
+) -> Result<Option<SchedulingPolicyVersionRecord>, StoreError> {
+    conn.query_row("SELECT revision, policy_digest, schema_version, content_json, recorded_unix, recorded_seq FROM scheduling_policy_versions WHERE revision = ?1", [revision], version_row).optional()?.map(decode_version).transpose()
+}
+/// 依記錄序號讀取調度策略版本。
+pub fn load_scheduling_policy_versions(
+    conn: &Connection,
+) -> Result<Vec<SchedulingPolicyVersionRecord>, StoreError> {
+    let mut stmt = conn.prepare("SELECT revision, policy_digest, schema_version, content_json, recorded_unix, recorded_seq FROM scheduling_policy_versions ORDER BY recorded_seq")?;
+    let result = stmt
+        .query_map([], version_row)?
+        .map(|row| decode_version(row?))
+        .collect();
+    result
+}
+/// 讀取最近一次啟用的調度策略。
+pub fn load_active_scheduling_policy(
+    conn: &Connection,
+) -> Result<Option<SchedulingActivationRecord>, StoreError> {
+    let event: Option<(String, String, i64, String, String)> = conn.query_row("SELECT policy_digest, profile, recorded_seq, reason, detail_json FROM scheduling_events WHERE kind = 'policy_activated' ORDER BY recorded_seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?;
+    event
+        .map(|(digest, profile, seq, reason, detail)| {
+            let revision: String = conn.query_row(
+                "SELECT revision FROM scheduling_policy_versions WHERE policy_digest = ?1",
+                [digest],
+                |r| r.get(0),
+            )?;
+            let version = load_scheduling_policy_version(conn, &revision)?
+                .ok_or_else(|| StoreError::InvalidData("啟用策略不存在".into()))?;
+            let profile: ProfileNameKind =
+                serde_json::from_value(serde_json::Value::String(profile))?;
+            let detail: serde_json::Value = serde_json::from_str(&detail)?;
+            let previous_activated_seq = serde_json::from_value(
+                detail
+                    .get("previous_activated_seq")
+                    .cloned()
+                    .ok_or_else(|| StoreError::InvalidData("缺少前次啟用序號".into()))?,
+            )?;
+            Ok(SchedulingActivationRecord {
+                version,
+                profile,
+                activated_seq: Seq(
+                    u64::try_from(seq).map_err(|e| StoreError::InvalidData(e.to_string()))?
+                ),
+                previous_activated_seq,
+                reason: NonEmptyString::new(&reason)
+                    .map_err(|e| StoreError::InvalidData(e.to_string()))?,
+            })
+        })
+        .transpose()
+}

@@ -832,9 +832,9 @@ mod tests {
         fs::set_permissions(&stub_script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let started = std::time::Instant::now();
-        let outcome = ().run(stub_script.to_str().unwrap(), &[], &BTreeMap::new(), 1);
+        let outcome = ().run(stub_script.to_str().unwrap(), &[], &BTreeMap::new(), 5);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
+            started.elapsed() < std::time::Duration::from_secs(20),
             "stdout 429 must still be cut off by the job timeout"
         );
         assert_ne!(

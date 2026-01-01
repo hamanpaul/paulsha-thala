@@ -299,7 +299,6 @@ fn run_daemon() -> io::Result<()> {
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     let docker_probe_targets = if config.deployment == thala_daemon::config::DeploymentKind::Local
         && config.seeds_builtin_release()
-        && !root
     {
         std::env::var_os("THALA_TEST_DOCKER_PROBE_TARGETS")
     } else {

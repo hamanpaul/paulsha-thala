@@ -1449,3 +1449,129 @@ fn s11_6_same_uid_requires_authorization_opt_in_rechecked_at_launch() {
         )]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "需要 Linux root；只在主機第 14 步與 CI root-mode 步驟執行"]
+fn managed_root_docker_socket_uses_release_probe_uid() {
+    use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use thala_domain::{
+        digest::Digest,
+        ids::BuildId,
+        release::{BuildFlavorKind, ReleaseId, ReleaseManifestRecord},
+    };
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.managed_release = true;
+    config.release_probe_uid = Some((23012, 23012));
+    let program = runtime.root.path().join("program");
+    let releases = runtime.root.path().join("releases");
+    config.paths.program_root = program.to_string_lossy().into_owned();
+    config.paths.release_root = releases.to_string_lossy().into_owned();
+    fs::create_dir_all(&releases).unwrap();
+    fs::create_dir_all(program.join("bin")).unwrap();
+    fs::create_dir_all(program.join("builtin-release")).unwrap();
+    let binary = fs::read(env!("CARGO_BIN_EXE_thala-core")).unwrap();
+    let sha = Digest(Sha256::digest(&binary).into());
+    fs::write(program.join("bin/thala-core"), binary).unwrap();
+    fs::set_permissions(
+        program.join("bin/thala-core"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let manifest = ReleaseManifestRecord {
+        format_version: 1,
+        release: ReleaseId(sha.to_string()[..16].into()),
+        source_tree: Some(BuildId(Digest([7; 32]))),
+        binary_sha256: sha,
+        schema_version: 6,
+        daemon_protocol: 1,
+        monitor_wire: 3,
+        envelope_format: 1,
+        terminal_contract: 1,
+        stage_contract: 1,
+        build_flavor: BuildFlavorKind::Release,
+    };
+    fs::write(
+        program.join("builtin-release/manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        program.join("builtin-release/image-build-id"),
+        Digest([7; 32]).to_string(),
+    )
+    .unwrap();
+    let socket_dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    fs::set_permissions(socket_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let socket = socket_dir.path().join("docker-fixture.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let targets = serde_json::json!({"unix": [socket], "tcp": []}).to_string();
+    let database = Path::new(&runtime.paths.state_db).to_path_buf();
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+        move || {
+            thala_store::connection::open_path(&database)
+                .map(|_| ())
+                .map_err(|error| io::Error::other(error.to_string()))
+        },
+    )
+    .expect("Core UID must initialize its state database");
+    fs::set_permissions(&runtime.paths.state_db, fs::Permissions::from_mode(0o600)).unwrap();
+    for mode in [0o666, 0o600] {
+        fs::set_permissions(&socket, fs::Permissions::from_mode(mode)).unwrap();
+        let mut daemon = common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &[("THALA_TEST_DOCKER_PROBE_TARGETS", &targets)],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                let stderr = common::daemon::stderr_text(&daemon);
+                if mode == 0o600 {
+                    assert!(
+                        !stderr.contains("container preflight failed")
+                            && !stderr.contains("Docker API"),
+                        "daemon 提前結束 ({status}): {stderr}"
+                    );
+                    break;
+                }
+                assert!(
+                    !status.success() && stderr.contains("Docker API reachable"),
+                    "{status}: {stderr}"
+                );
+                let doctor = fs::read_to_string(
+                    Path::new(&config.paths.state_dir).join("daemon-doctor.json"),
+                )
+                .unwrap();
+                let entries: Vec<thala_domain::projection::DoctorEntry> =
+                    serde_json::from_str(&doctor).unwrap();
+                assert!(
+                    entries.iter().any(|entry| entry.kind
+                        == thala_domain::projection::DoctorKind::UidSeparationUnavailable
+                        && entry.detail.contains("Docker API")),
+                    "{doctor}"
+                );
+                break;
+            }
+            if mode == 0o600
+                && Path::new(&config.paths.state_dir)
+                    .join("core-runtime.json")
+                    .exists()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon 啟動逾時: {}",
+                common::daemon::stderr_text(&daemon)
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+}

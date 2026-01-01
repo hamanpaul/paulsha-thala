@@ -6024,6 +6024,46 @@ mod tests {
     }
 
     #[test]
+    fn agy_quota_reset_and_fallback_ttl() {
+        use thala_domain::job::FailureClass;
+        use thala_domain::resource::{decide_availability, AvailabilityDecision};
+        let now = 1_700_000_000;
+        let reset = now + 344_149;
+        let windows = [QuotaWindowRecord {
+            window: QuotaWindowKind::Weekly,
+            used_pct: Some(100),
+            resets_at_unix: Some(reset),
+            source: QuotaSourceKind::RealJobEvent,
+            observed_unix: now,
+        }];
+        let failed = JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted);
+        let markers = BTreeSet::new();
+        let mut observation = observe("agy", b"", &failed, &markers, now);
+        observation.rollout = &windows;
+        let updated = quota_snapshot_after_stdout(&quota_base("agy"), &observation).unwrap();
+        let before = merge_quota_windows(&updated, &[], reset - 1, 21_600);
+        let after = merge_quota_windows(&updated, &[], reset, 21_600);
+        assert_eq!(
+            decide_availability(&before),
+            AvailabilityDecision::SkipToNext
+        );
+        assert_eq!(
+            decide_availability(&after),
+            AvailabilityDecision::AvailableQuotaUnknown
+        );
+        observation.rollout = &[];
+        let fallback = quota_snapshot_after_stdout(&quota_base("agy"), &observation).unwrap();
+        assert_eq!(
+            decide_availability(&merge_quota_windows(&fallback, &[], now + 21_599, 21_600)),
+            AvailabilityDecision::SkipToNext
+        );
+        assert_eq!(
+            decide_availability(&merge_quota_windows(&fallback, &[], now + 21_600, 21_600)),
+            AvailabilityDecision::AvailableQuotaUnknown
+        );
+    }
+
+    #[test]
     fn s17_2_real_job_quota_event_updates_snapshot() {
         use thala_domain::resource::{decide_availability, AvailabilityDecision};
         let now = 1_700_000_000;

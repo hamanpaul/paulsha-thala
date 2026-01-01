@@ -129,4 +129,34 @@ mod tests {
         assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "ab".repeat(31))).is_err());
         assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "AB".repeat(32))).is_err());
     }
+
+    #[test]
+    fn canonical_json_sorts_nested_keys_and_preserves_array_order() {
+        // Same values, but the object keys appear in different textual order at every level.
+        let keys_forward: serde_json::Value = serde_json::from_str(
+            r#"{"outer":{"zeta":1,"alpha":{"inner_a":3,"inner_b":2}},"items":[{"x":2,"y":1},{"k":"second"}]}"#,
+        )
+        .unwrap();
+        let keys_reversed: serde_json::Value = serde_json::from_str(
+            r#"{"items":[{"y":1,"x":2},{"k":"second"}],"outer":{"alpha":{"inner_b":2,"inner_a":3},"zeta":1}}"#,
+        )
+        .unwrap();
+        let swapped: serde_json::Value = serde_json::from_str(
+            r#"{"items":[{"k":"second"},{"x":2,"y":1}],"outer":{"alpha":{"inner_a":3,"inner_b":2},"zeta":1}}"#,
+        )
+        .unwrap();
+
+        let expected = br#"{"items":[{"x":2,"y":1},{"k":"second"}],"outer":{"alpha":{"inner_a":3,"inner_b":2},"zeta":1}}"#;
+        let swapped_expected = br#"{"items":[{"k":"second"},{"x":2,"y":1}],"outer":{"alpha":{"inner_a":3,"inner_b":2},"zeta":1}}"#;
+
+        assert_eq!(canonical_json(&keys_forward), expected);
+        assert_eq!(canonical_json(&keys_reversed), expected);
+        assert_eq!(canonical_json(&swapped), swapped_expected);
+        assert_ne!(canonical_json(&swapped), canonical_json(&keys_forward));
+
+        let expected_digest = Digest(Sha256::digest(expected).into());
+        assert_eq!(Digest::of(&keys_forward), expected_digest);
+        assert_eq!(Digest::of(&keys_reversed), expected_digest);
+        assert_ne!(Digest::of(&swapped), Digest::of(&keys_forward));
+    }
 }

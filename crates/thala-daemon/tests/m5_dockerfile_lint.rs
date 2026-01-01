@@ -1078,3 +1078,89 @@ fn m5_p6_claude_managed_settings_disable_nonessential_traffic() {
         }
     }
 }
+
+const SCHEMA_RANGE_LABEL_KEY: &str = "thala.schema-range=\"";
+
+/// 取出 runtime-base 內唯一的 `thala.schema-range` 字面值；缺少或重複皆為錯誤。
+fn runtime_base_schema_range_label(dockerfile: &str) -> Result<&str, String> {
+    let runtime_base = dockerfile
+        .split(" AS runtime-base\n")
+        .nth(1)
+        .ok_or("runtime-base stage not found")?
+        .split("\nFROM ")
+        .next()
+        .ok_or("runtime-base body not found")?;
+    let occurrences = runtime_base.matches(SCHEMA_RANGE_LABEL_KEY).count();
+    if occurrences != 1 {
+        return Err(format!(
+            "runtime-base must contain exactly one thala.schema-range label, found {occurrences}"
+        ));
+    }
+    let start = runtime_base
+        .find(SCHEMA_RANGE_LABEL_KEY)
+        .expect("counted above")
+        + SCHEMA_RANGE_LABEL_KEY.len();
+    let len = runtime_base[start..]
+        .find('"')
+        .ok_or("thala.schema-range label is not closed")?;
+    Ok(&runtime_base[start..start + len])
+}
+
+/// upgrade-image.sh 預檢的格式：`([0-9]+)\.\.=([0-9]+)` 且下限 ≤ 上限。
+fn schema_range_is_valid(value: &str) -> bool {
+    let Some((lo, hi)) = value.split_once("..=") else {
+        return false;
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match (digits(lo), digits(hi)) {
+        (true, true) => match (lo.parse::<u64>(), hi.parse::<u64>()) {
+            (Ok(lo), Ok(hi)) => lo <= hi,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 與 `thala.schema-range` 比對：下限為 `current_schema_range().readable_min`，上限為 MIGRATIONS 最新版本。
+fn check_schema_range_label(dockerfile: &str) -> Result<(), String> {
+    let readable_min = thala_daemon::cli::current_schema_range().readable_min;
+    let latest = thala_store::migrate::MIGRATIONS
+        .last()
+        .map(|migration| migration.0)
+        .expect("MIGRATIONS 不可為空");
+    let expected = format!("{readable_min}..={latest}");
+    let actual = runtime_base_schema_range_label(dockerfile)?;
+    if actual != expected {
+        return Err(format!(
+            "thala.schema-range must be {expected} (MIGRATIONS 最新版本同步), got {actual}"
+        ));
+    }
+    if !schema_range_is_valid(actual) {
+        return Err(format!(
+            "thala.schema-range {actual} must match ([0-9]+)\\.\\.=([0-9]+) with lo <= hi"
+        ));
+    }
+    Ok(())
+}
+
+/// M5 schema-range 同步：runtime-base 的 `thala.schema-range` 必須隨 MIGRATIONS 新增而更新（正例＋反例）。
+#[test]
+fn m5_schema_range_label_tracks_migrations() {
+    let real = fs::read_to_string(dockerfile_path()).expect("read docker/Dockerfile");
+    if let Err(message) = check_schema_range_label(&real) {
+        panic!("docker/Dockerfile: {message}");
+    }
+
+    // 反例：把 label 換回 5..=5 的副本必須判失敗（模擬漏改 label）。
+    let stale = real.replace(
+        &format!(
+            "{SCHEMA_RANGE_LABEL_KEY}{}\"",
+            runtime_base_schema_range_label(&real).unwrap()
+        ),
+        "thala.schema-range=\"5..=5\"",
+    );
+    assert!(
+        check_schema_range_label(&stale).is_err(),
+        "stale label 5..=5 must fail the schema-range check"
+    );
+}

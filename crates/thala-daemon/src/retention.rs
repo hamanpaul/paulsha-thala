@@ -718,10 +718,15 @@ pub fn rotate_log_file(path: &Path, max_bytes: u64) -> io::Result<bool> {
     Ok(true)
 }
 
-/// 實際刪除：目錄以 `remove_dir_all`（不跟隨 symlink），其他以 `remove_file`；已不存在視為成功。
+/// 實際刪除：目錄先用 `remove_dir_all`，權限不足時再清除唯讀目錄；其他以 `remove_file`，已不存在視為成功。
 pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(metadata) if metadata.is_dir() => match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                crate::skills::remove_readonly_tree(path)
+            }
+            result => result,
+        },
         Ok(_) => fs::remove_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -1224,6 +1229,138 @@ mod tests {
             );
             (failures, removed)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_skill_mounts_and_cache_are_retained_or_removed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = Fixture::new();
+        fixture.job("done", true, true);
+        fixture.job("active", false, false);
+        let source = fixture.root.join("source");
+        let skill = source.join("gen-1/demo");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: demo\n---\n",
+        )
+        .unwrap();
+        fs::write(source.join("gen-1/.complete"), b"ok").unwrap();
+        symlink("gen-1", source.join("current")).unwrap();
+        let cache = fixture.root.join("cache");
+        let snapshot =
+            crate::skills::scan_skill_root(&source, &cache, thala_domain::ids::Seq(1)).unwrap();
+        let entry = cache.join(snapshot.entries[0].digest.to_string());
+        let mounts = fixture.root.join("mounts");
+        fs::create_dir_all(&mounts).unwrap();
+        for name in ["done", "active"] {
+            crate::skills::materialize_skills(
+                &cache,
+                &source,
+                &mounts.join(format!("{name}@1")),
+                JobRef {
+                    job: JobId::from(name),
+                    attempt: 1,
+                },
+                &snapshot,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::metadata(mounts.join(format!("{name}@1/demo")))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+        }
+        let (failures, _) = fixture.run(unix_now() + 31 * DAY);
+        let kept_mode = fs::metadata(mounts.join("active@1/demo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let done_exists = mounts.join("done@1").exists();
+        let cache_exists = entry.exists();
+        crate::skills::remove_skill_mount(&mounts.join("active@1")).unwrap();
+        if done_exists {
+            crate::skills::remove_skill_mount(&mounts.join("done@1")).unwrap();
+        }
+        if cache_exists {
+            crate::skills::remove_skill_mount(&entry).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!done_exists);
+        assert_eq!(kept_mode, 0o555);
+        assert!(!cache_exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_release_and_job_home_are_removed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = Fixture::new();
+        fixture.job("done", true, true);
+        let home = fixture.directory("homes/done@1");
+        let child = home.join("readonly");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("file"), b"data").unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o555)).unwrap();
+        release_fixture(
+            &fixture,
+            &["build-a", "build-b", "build-c", "build-d", "build-e"],
+        );
+        symlink("build-e", fixture.root.join("releases/current")).unwrap();
+        let old = fixture.root.join("releases/build-a");
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o555)).unwrap();
+        let (failures, _) = fixture.run(unix_now() + 2 * 3600);
+        let home_exists = home.exists();
+        let old_exists = old.exists();
+        if home_exists {
+            crate::skills::remove_skill_mount(&home).unwrap();
+        }
+        if old_exists {
+            crate::skills::remove_skill_mount(&old).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!home_exists && !old_exists);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_mount_does_not_change_external_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let fixture = Fixture::new();
+        fixture.job("done", true, true);
+        let mount = fixture.directory("mounts/done@1");
+        let outside = fixture.root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        let file = outside.join("file");
+        fs::write(&file, b"external").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(&file, mount.join("hardlink")).unwrap();
+        symlink(&file, mount.join("file-link")).unwrap();
+        symlink(&outside, mount.join("dir-link")).unwrap();
+        fs::set_permissions(&mount, fs::Permissions::from_mode(0o555)).unwrap();
+        let (failures, _) = fixture.run(unix_now());
+        let exists = mount.exists();
+        if exists {
+            crate::skills::remove_skill_mount(&mount).unwrap();
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!exists);
+        assert!(outside.is_dir());
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            outside_mode
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"external");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
     }
 
     #[test]

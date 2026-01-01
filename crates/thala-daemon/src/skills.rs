@@ -239,13 +239,13 @@ pub fn cache_skill_directory(
         match fs::rename(&temporary, &final_path) {
             Ok(()) => {}
             Err(error) if path_exists(&final_path) => {
-                let _ = fs::remove_dir_all(&temporary);
+                let _ = remove_readonly_tree(&temporary);
                 if !verify_cache_entry(&final_path, digest).unwrap_or(false) {
                     return Err(error);
                 }
             }
             Err(error) => {
-                let _ = fs::remove_dir_all(&temporary);
+                let _ = remove_readonly_tree(&temporary);
                 return Err(error);
             }
         }
@@ -1019,7 +1019,7 @@ fn make_tree_readonly(directory: &Path) -> io::Result<()> {
     set_directory_mode(directory)
 }
 
-fn remove_readonly_tree(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_readonly_tree(path: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1033,6 +1033,7 @@ fn remove_readonly_tree(path: &Path) -> io::Result<()> {
         }
         fs::remove_dir(path)
     } else {
+        #[cfg(windows)]
         if !metadata.file_type().is_symlink() {
             set_credential_mode(path)?;
         }

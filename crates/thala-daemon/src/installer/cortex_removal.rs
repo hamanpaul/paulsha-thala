@@ -5,6 +5,26 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// 清冊項目識別：項目正規化 JSON 的 sha256。
+// 以 #[path] 納入 cortex.rs 的外部測試 crate 看不到 pub(in crate::installer)，
+// 故用 pub 並隱藏於文件；僅供 installer 內部共用。
+#[doc(hidden)]
+pub fn removal_item_id(entry: &InventoryEntryRecord) -> Result<String, String> {
+    let canonical = serde_json::to_vec(&serde_json::to_value(entry).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(canonical)))
+}
+
+/// 停用副本在第 10 步恢復的權限；此種類不能恢復權限時回 None。
+#[doc(hidden)]
+pub fn restore_mode_for(kind: EntryKind) -> Option<u32> {
+    match kind {
+        EntryKind::Directory | EntryKind::EmptyDirectory => Some(0o700),
+        EntryKind::File => Some(0o600),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovalStepRecord {
     pub id: String,
@@ -58,16 +78,9 @@ pub fn plan_removal(
             anchor = anchor.parent().ok_or("路徑缺少錨點")?;
         }
         let anchor = anchor.to_path_buf();
-        let canonical =
-            serde_json::to_vec(&serde_json::to_value(entry).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
-        let id = format!("{:x}", Sha256::digest(canonical));
+        let id = removal_item_id(entry)?;
         let restore_mode = if disabled.contains(&entry.path) {
-            Some(match entry.kind {
-                EntryKind::Directory | EntryKind::EmptyDirectory => 0o700,
-                EntryKind::File => 0o600,
-                _ => return Err("此種類不能恢復權限".into()),
-            })
+            Some(restore_mode_for(entry.kind).ok_or("此種類不能恢復權限")?)
         } else {
             None
         };

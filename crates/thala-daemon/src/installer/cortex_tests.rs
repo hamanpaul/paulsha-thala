@@ -1484,3 +1484,494 @@ fn probe_surfaces_skips_absent_copy_and_preserves_order() {
         vec![("copy".into(), true), ("present".into(), false)]
     );
 }
+
+/// 第 10 步（刪除）中斷後續跑：以真實檔案系統重現 pipx venv 形狀（dogfood-b1-removalresume）。
+#[cfg(target_os = "linux")]
+mod removal_resume {
+    use super::super::cortex_inventory::{
+        build_executable, EntryKind, InventoryEntryRecord, SymlinkIdentityRecord,
+        UserDispositionRecord,
+    };
+    use super::super::cortex_removal::removal_item_id;
+    use super::super::cortex_removal::{plan_removal, RemovalActionRecord, RemovalIdentityRecord};
+    use super::super::cortex_removal_exec::RemovalJournalPort;
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::rc::Rc;
+
+    const PKG: &str = "~/v/lib/py/site-packages/pc";
+    const CONSOLE: &str = "~/v/bin/cortex";
+
+    struct JournalState {
+        inner: MemoryRemovalJournalRecord,
+        writes: usize,
+        fail_at: Option<usize>,
+    }
+    /// 可共用、可在第 n 次寫入注入一次失敗的刪除 journal。
+    #[derive(Clone)]
+    struct SharedJournal(Rc<RefCell<JournalState>>);
+    impl SharedJournal {
+        fn new(fail_at: Option<usize>) -> Self {
+            Self(Rc::new(RefCell::new(JournalState {
+                inner: MemoryRemovalJournalRecord::default(),
+                writes: 0,
+                fail_at,
+            })))
+        }
+        fn armed(&self) -> bool {
+            self.0.borrow().fail_at.is_some()
+        }
+        fn tick(&self) -> Result<(), String> {
+            let mut state = self.0.borrow_mut();
+            if state.fail_at == Some(state.writes) {
+                state.fail_at = None;
+                return Err("注入的 journal 寫入失敗".into());
+            }
+            state.writes += 1;
+            Ok(())
+        }
+    }
+    impl RemovalJournalPort for SharedJournal {
+        fn intent(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.0.borrow().inner.intent(id, action)
+        }
+        fn completed(&self, id: &str, action: &RemovalActionRecord) -> Result<bool, String> {
+            self.0.borrow().inner.completed(id, action)
+        }
+        fn record_intent(&mut self, id: &str, action: &RemovalActionRecord) -> Result<(), String> {
+            self.tick()?;
+            self.0.borrow_mut().inner.record_intent(id, action)
+        }
+        fn record_completed(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<(), String> {
+            self.tick()?;
+            self.0.borrow_mut().inner.record_completed(id, action)
+        }
+        fn record_intent_original(
+            &mut self,
+            id: &str,
+            action: &RemovalActionRecord,
+            original: serde_json::Value,
+        ) -> Result<(), String> {
+            self.tick()?;
+            self.0
+                .borrow_mut()
+                .inner
+                .record_intent_original(id, action, original)
+        }
+        fn original(
+            &self,
+            id: &str,
+            action: &RemovalActionRecord,
+        ) -> Result<Option<serde_json::Value>, String> {
+            self.0.borrow().inner.original(id, action)
+        }
+    }
+
+    type Legacy = CortexLegacy<
+        SystemHostOpsPort,
+        FakeWriter,
+        MemoryDisableJournalRecord,
+        CommandGitPort,
+        GitTrackedFilesPort,
+        SharedJournal,
+    >;
+
+    fn item(path: &str, kind: EntryKind, children: &[&str]) -> InventoryEntryRecord {
+        InventoryEntryRecord {
+            path: path.into(),
+            kind,
+            ownership_evidence: "synthetic venv".into(),
+            users: vec![UserDispositionRecord {
+                user: "synthetic".into(),
+                evidence: "disabled".into(),
+            }],
+            expected_identity: "fixed".into(),
+            git_item: None,
+            delete_preconditions: "stopped".into(),
+            removal_step: "10".into(),
+            absence_check: "stat".into(),
+            symlink: (kind == EntryKind::Symlink).then(|| SymlinkIdentityRecord {
+                link_identity: "link".into(),
+                target: "/usr/bin/python3".into(),
+            }),
+            children: children.iter().map(|c| (*c).into()).collect(),
+            entrypoint: None,
+            pending_dependency: None,
+            container: None,
+            vanishes_on_stop: false,
+            rewritten_until_stop: false,
+        }
+    }
+
+    fn expand(home: &Path, path: &str) -> PathBuf {
+        home.join(path.strip_prefix("~/").unwrap())
+    }
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        config: serde_json::Value,
+        journal: SharedJournal,
+    }
+
+    impl Env {
+        fn new(fail_at: Option<usize>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let pkg = expand(&home, PKG);
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::create_dir_all(home.join("v/bin")).unwrap();
+            std::fs::write(pkg.join("__init__.py"), "x = 1\n").unwrap();
+            std::fs::write(home.join("v/bin/cortex"), "#!console\n").unwrap();
+            std::os::unix::fs::symlink("/usr/bin/python3", home.join("v/bin/python")).unwrap();
+            std::fs::write(home.join("outside.txt"), "keep").unwrap();
+            let entries = vec![
+                item("~/v", EntryKind::Directory, &["~/v/bin", "~/v/lib"]),
+                item(
+                    "~/v/bin",
+                    EntryKind::Directory,
+                    &["~/v/bin/cortex", "~/v/bin/python"],
+                ),
+                item(CONSOLE, EntryKind::File, &[]),
+                item("~/v/bin/python", EntryKind::Symlink, &[]),
+                item("~/v/lib", EntryKind::Directory, &["~/v/lib/py"]),
+                item(
+                    "~/v/lib/py",
+                    EntryKind::Directory,
+                    &["~/v/lib/py/site-packages"],
+                ),
+                item("~/v/lib/py/site-packages", EntryKind::Directory, &[PKG]),
+                item(
+                    PKG,
+                    EntryKind::Directory,
+                    &["~/v/lib/py/site-packages/pc/__init__.py"],
+                ),
+                item(
+                    "~/v/lib/py/site-packages/pc/__init__.py",
+                    EntryKind::File,
+                    &[],
+                ),
+            ];
+            let identities: serde_json::Map<_, _> = entries
+                .iter()
+                .map(|entry| {
+                    let meta = std::fs::symlink_metadata(expand(&home, &entry.path)).unwrap();
+                    (
+                        removal_item_id(entry).unwrap(),
+                        serde_json::to_value(RemovalIdentityRecord {
+                            device: meta.dev(),
+                            inode: meta.ino(),
+                        })
+                        .unwrap(),
+                    )
+                })
+                .collect();
+            let copy = |id: &str, path: &str, directory: bool| DisableEntryRecord {
+                id: id.into(),
+                entrypoint: EntrypointDisableRecord {
+                    block_method: "mode".into(),
+                    applicable_identities: "user".into(),
+                    verify_method: "import".into(),
+                },
+                kind: DisableEntryKind::ProgramCopy {
+                    path: path.into(),
+                    directory,
+                },
+            };
+            let config = serde_json::json!({
+                "home": home,
+                "disable_inventory": DisableInventoryRecord {
+                    schema_version: 1,
+                    entries: vec![copy("pkg", PKG, true), copy("console", CONSOLE, false)],
+                    protected_paths: vec![],
+                    content_checks: vec![],
+                    legacy_command_fragments: vec!["zz-no-such-fragment-b1".into()],
+                    migrated_since_unix: 100,
+                    cortex_command_marker: "zz-no-such-marker-b1".into(),
+                },
+                "probes": {
+                    PKG: ["~/v/bin/python", "paulsha_cortex.control.client"],
+                    CONSOLE: ["~/v/bin/python", "paulsha_cortex.cli"],
+                },
+                "authority_roots": [],
+                "absent_roots": [],
+                "inventory": InventoryDocumentRecord {
+                    schema_version: 1,
+                    entries,
+                    findings: vec![],
+                    protected_paths: vec![],
+                },
+                "identities": identities,
+                "git": GitRecord { schema_version: 1, refs: vec![], worktrees: vec![], clones: vec![] },
+                "restart_period_secs": 300,
+            });
+            // 與正式交接一致：副本權限先停用為 000（目錄先於其內檔案無關，兩者皆在 000）。
+            for path in [PKG, CONSOLE] {
+                std::fs::set_permissions(
+                    expand(&home, path),
+                    std::fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            }
+            Self {
+                _dir: dir,
+                home,
+                config,
+                journal: SharedJournal::new(fail_at),
+            }
+        }
+
+        /// 以同一檔案系統與 journal 建立新的 adapter（模擬程序重新啟動）。
+        fn legacy(&self) -> Legacy {
+            let config: CortexAdapterConfigRecord =
+                serde_json::from_value(self.config.clone()).unwrap();
+            CortexLegacy {
+                host: RefCell::new(SystemHostOpsPort::new(
+                    "/nonexistent/systemctl",
+                    self.home.clone(),
+                    vec![self.home.clone()],
+                )),
+                config,
+                writer: FakeWriter::default(),
+                journal: RefCell::new(MemoryDisableJournalRecord::default()),
+                git: CommandGitPort,
+                tracked: GitTrackedFilesPort,
+                removal_journal: RefCell::new(self.journal.clone()),
+            }
+        }
+
+        fn mode(&self, path: &str) -> u32 {
+            std::fs::symlink_metadata(expand(&self.home, path))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        }
+
+        fn entry_id(&self, path: &str) -> String {
+            let config: CortexAdapterConfigRecord =
+                serde_json::from_value(self.config.clone()).unwrap();
+            let entry = config
+                .inventory
+                .entries
+                .iter()
+                .find(|e| e.path == path)
+                .unwrap();
+            removal_item_id(entry).unwrap()
+        }
+
+        fn assert_outside_untouched(&self) {
+            assert_eq!(
+                std::fs::read(self.home.join("outside.txt")).unwrap(),
+                b"keep"
+            );
+        }
+    }
+
+    fn all_disabled(a: &Legacy) -> bool {
+        a.probe_surfaces()
+            .unwrap()
+            .iter()
+            .all(|(_, disabled)| *disabled)
+    }
+
+    /// 在刪除 journal 的每一次寫入注入一次失敗，續跑都必須完成。
+    #[test]
+    fn every_journal_write_fault_can_resume_to_completion() {
+        let mut faults = 0;
+        for n in 0..200 {
+            let env = Env::new(Some(n));
+            let first = env.legacy();
+            assert!(all_disabled(&first), "n={n}: 中斷前應已停用");
+            let outcome = first.remove_all();
+            if outcome.is_ok() {
+                // 失敗點超過寫入總數，代表全部寫入都已輪過。
+                assert!(env.journal.armed(), "n={n}");
+                break;
+            }
+            assert!(!env.journal.armed(), "n={n}: 錯誤必須來自注入的失敗");
+            faults += 1;
+            let resumed = env.legacy();
+            assert!(
+                all_disabled(&resumed),
+                "n={n}: 中斷後 probe_surfaces 應仍為已停用"
+            );
+            assert!(
+                resumed
+                    .writers_can_restart()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, restart)| !restart),
+                "n={n}: 中斷後 writers 應不可復活"
+            );
+            resumed
+                .remove_all()
+                .unwrap_or_else(|e| panic!("n={n}: {e:?}"));
+            assert!(resumed.verify_absent().unwrap(), "n={n}");
+            assert!(!env.home.join("v").exists(), "n={n}");
+            env.assert_outside_untouched();
+        }
+        // 至少涵蓋每個副本的 RestoreMode 與刪除各項的意圖與完成。
+        assert!(faults >= 10, "只注入了 {faults} 次");
+    }
+
+    /// 找出剛好完成恢復目錄權限、但刪除尚未結束的中斷點。
+    fn interrupted_after_restore() -> Env {
+        for n in 0..200 {
+            let env = Env::new(Some(n));
+            let a = env.legacy();
+            if a.remove_all().is_ok() {
+                break;
+            }
+            if env.mode(PKG) == 0o700 && env.mode(CONSOLE) == 0 {
+                return env;
+            }
+        }
+        panic!("找不到目錄已恢復為 0700 的中斷點");
+    }
+
+    #[test]
+    fn mode_changed_during_removal_is_blocked() {
+        let env = interrupted_after_restore();
+        std::fs::set_permissions(
+            expand(&env.home, PKG),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let a = env.legacy();
+        assert!(a
+            .probe_surfaces()
+            .unwrap()
+            .contains(&("pkg".to_owned(), false)));
+        assert!(a
+            .writers_can_restart()
+            .unwrap()
+            .contains(&("pkg".to_owned(), true)));
+    }
+
+    #[test]
+    fn replaced_inode_during_removal_is_blocked() {
+        let env = interrupted_after_restore();
+        let console = expand(&env.home, CONSOLE);
+        std::fs::set_permissions(&console, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // 保留原檔（改名）使舊 inode 不會被重用，再建立替代檔。
+        let kept = console.with_extension("orig");
+        std::fs::rename(&console, &kept).unwrap();
+        let old_ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&kept).unwrap());
+        for mode in [0o600, 0] {
+            std::fs::write(&console, "other").unwrap();
+            let new_ino =
+                std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&console).unwrap());
+            assert_ne!(old_ino, new_ino);
+            std::fs::set_permissions(&console, std::fs::Permissions::from_mode(mode)).unwrap();
+            let a = env.legacy();
+            assert!(a
+                .probe_surfaces()
+                .unwrap()
+                .contains(&("console".to_owned(), false)));
+            if mode != 0 {
+                assert!(a
+                    .writers_can_restart()
+                    .unwrap()
+                    .contains(&("console".to_owned(), true)));
+            }
+            std::fs::set_permissions(&console, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&console).unwrap();
+        }
+    }
+
+    #[test]
+    fn restored_mode_without_restore_intent_is_blocked() {
+        let env = Env::new(None);
+        // 第 10 步已開始（有一筆 Remove 意圖），但副本沒有 RestoreMode 意圖。
+        env.journal
+            .clone()
+            .record_intent(
+                &env.entry_id("~/v/lib/py/site-packages/pc/__init__.py"),
+                &RemovalActionRecord::Remove,
+            )
+            .unwrap();
+        std::fs::set_permissions(
+            expand(&env.home, PKG),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let a = env.legacy();
+        assert!(a
+            .probe_surfaces()
+            .unwrap()
+            .contains(&("pkg".to_owned(), false)));
+        assert!(a
+            .writers_can_restart()
+            .unwrap()
+            .contains(&("pkg".to_owned(), true)));
+    }
+
+    #[test]
+    fn restore_intent_with_wrong_mode_is_blocked() {
+        let env = interrupted_after_restore();
+        std::fs::set_permissions(
+            expand(&env.home, PKG),
+            std::fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
+        let a = env.legacy();
+        assert!(!all_disabled(&a));
+    }
+
+    #[test]
+    fn before_step_ten_zero_mode_with_successful_import_is_not_disabled() {
+        let mut env = Env::new(None);
+        env.config["probes"][PKG] = serde_json::json!(["~/v/bin/python", "json"]);
+        let a = env.legacy();
+        assert!(a
+            .probe_surfaces()
+            .unwrap()
+            .contains(&("pkg".to_owned(), false)));
+        // 第 10 步尚未開始：失敗的匯入加權限 000 才算已停用。
+        env.config["probes"][PKG] = serde_json::json!(["~/v/bin/python", "paulsha_cortex.x"]);
+        assert!(all_disabled(&env.legacy()));
+        assert!(env
+            .legacy()
+            .writers_can_restart()
+            .unwrap()
+            .iter()
+            .all(|(_, restart)| !restart));
+    }
+
+    #[test]
+    fn removal_plan_identity_and_order_are_stable() {
+        use sha2::{Digest, Sha256};
+        let env = Env::new(None);
+        let config: CortexAdapterConfigRecord = serde_json::from_value(env.config.clone()).unwrap();
+        let executable = build_executable(&config.inventory).unwrap();
+        let home = env.home.to_str().unwrap();
+        let disabled = vec![PKG.to_owned(), CONSOLE.to_owned()];
+        let steps = plan_removal(&executable.entries, home, &disabled).unwrap();
+        for step in &steps {
+            let canonical =
+                serde_json::to_vec(&serde_json::to_value(&step.entry).unwrap()).unwrap();
+            assert_eq!(step.id, format!("{:x}", Sha256::digest(canonical)));
+        }
+        let order: Vec<_> = steps
+            .iter()
+            .map(|s| {
+                (
+                    s.entry.path.clone(),
+                    matches!(s.action, RemovalActionRecord::Remove),
+                )
+            })
+            .collect();
+        // 目錄型恢復在最前，之後依深度由深到淺；檔案恢復緊接在其刪除之前。
+        assert_eq!(order[0], (PKG.to_owned(), false));
+        assert_eq!(order.len(), 9 + 2);
+        let console_restore = order.iter().position(|o| *o == (CONSOLE.to_owned(), false));
+        let console_remove = order.iter().position(|o| *o == (CONSOLE.to_owned(), true));
+        assert_eq!(console_restore.unwrap() + 1, console_remove.unwrap());
+        assert_eq!(order.last().unwrap(), &("~/v".to_owned(), true));
+    }
+}

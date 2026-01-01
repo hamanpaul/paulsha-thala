@@ -12,7 +12,9 @@ use super::cortex_disable_exec::{
 use super::cortex_git::GitRecord;
 use super::cortex_git_exec::{execute_git, verify_git_absent, GitPort};
 use super::cortex_inventory::{EntryKind, InventoryDocumentRecord};
-use super::cortex_removal::RemovalIdentityRecord;
+use super::cortex_removal::{
+    removal_item_id, restore_mode_for, RemovalActionRecord, RemovalIdentityRecord,
+};
 use super::cortex_removal_exec::{
     execute_inventory, validate_disabled_paths, verify_absent_items, RemovalJournalPort,
     TrackedFilesPort,
@@ -126,6 +128,81 @@ pub(crate) struct CortexLegacy<H, W, J, G, T, R> {
     pub removal_journal: RefCell<R>,
 }
 
+fn expand_home(path: &str, home: &std::path::Path) -> PathBuf {
+    path.strip_prefix("~/")
+        .map_or_else(|| PathBuf::from(path), |relative| home.join(relative))
+}
+
+impl<
+        H: HostOpsPort,
+        W: WriterProbePort,
+        J: DisableJournalPort,
+        G: GitPort,
+        T: TrackedFilesPort,
+        R: RemovalJournalPort,
+    > CortexLegacy<H, W, J, G, T, R>
+{
+    /// 第 10 步已開始：刪除 journal 對清冊任一項目已有 Remove 或 RestoreMode 意圖。
+    fn removal_started(&self) -> Result<bool, InstallerError> {
+        let journal = self.removal_journal.borrow();
+        for entry in &self.config.inventory.entries {
+            let id = removal_item_id(entry).map_err(InstallerError::Adapter)?;
+            let mut actions = vec![RemovalActionRecord::Remove];
+            actions.extend(
+                restore_mode_for(entry.kind).map(|mode| RemovalActionRecord::RestoreMode { mode }),
+            );
+            for action in &actions {
+                if journal
+                    .intent(&id, action)
+                    .map_err(InstallerError::Adapter)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// 副本仍受控：在清冊內、身分與凍結紀錄相符，且權限為 000，
+    /// 或刪除 journal 有該副本的 RestoreMode 意圖且權限正好等於恢復值。其餘一律為否。
+    fn copy_still_controlled(&self, path: &str) -> Result<bool, InstallerError> {
+        let Some(entry) = self
+            .config
+            .inventory
+            .entries
+            .iter()
+            .find(|entry| entry.path == path)
+        else {
+            return Ok(false);
+        };
+        let id = removal_item_id(entry).map_err(InstallerError::Adapter)?;
+        let Some(expected) = self.config.identities.get(&id) else {
+            return Ok(false);
+        };
+        let copy = self
+            .host
+            .borrow_mut()
+            .copy(path)
+            .map_err(InstallerError::Adapter)?;
+        if copy.device != expected.device || copy.inode != expected.inode {
+            return Ok(false);
+        }
+        let mode = copy.mode & 0o7777;
+        if mode == 0 {
+            return Ok(true);
+        }
+        let Some(restore) = restore_mode_for(entry.kind) else {
+            return Ok(false);
+        };
+        Ok(mode == restore
+            && self
+                .removal_journal
+                .borrow()
+                .intent(&id, &RemovalActionRecord::RestoreMode { mode: restore })
+                .map_err(InstallerError::Adapter)?)
+    }
+}
+
 pub(in crate::installer) fn writers_can_restart(
     disable_inventory: &DisableInventoryRecord,
     home: &std::path::Path,
@@ -212,26 +289,32 @@ impl<
         super::cortex_disable::validate_disable_inventory(inventory)
             .map_err(|e| InstallerError::Adapter(format!("{e:?}")))?;
         let mut remaining = inventory.clone();
-        let mut absent = Vec::with_capacity(inventory.entries.len());
+        let started = self.removal_started()?;
+        // Some(結果) 表示不交給匯入探測：副本已不存在，或第 10 步已開始而只核對受控狀態。
+        let mut settled: Vec<Option<bool>> = Vec::with_capacity(inventory.entries.len());
         for entry in &inventory.entries {
-            let missing = if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
-                let expanded = path.strip_prefix("~/").map_or_else(
-                    || PathBuf::from(path),
-                    |relative| self.config.home.join(relative),
-                );
-                verify_absent_items(&[expanded])
+            let value = if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+                let expanded = expand_home(path, &self.config.home);
+                if verify_absent_items(&[expanded])
                     .remove(0)
                     .map_err(InstallerError::Adapter)?
+                {
+                    Some(true)
+                } else if started {
+                    Some(self.copy_still_controlled(path)?)
+                } else {
+                    None
+                }
             } else {
-                false
+                None
             };
-            absent.push(missing);
+            settled.push(value);
         }
         remaining.entries = inventory
             .entries
             .iter()
-            .zip(&absent)
-            .filter(|(_, missing)| !**missing)
+            .zip(&settled)
+            .filter(|(_, value)| value.is_none())
             .map(|(entry, _)| entry.clone())
             .collect();
         let evaluation = verify_disabled(
@@ -247,13 +330,10 @@ impl<
         Ok(inventory
             .entries
             .iter()
-            .zip(absent)
-            .map(|(entry, missing)| {
-                if missing {
-                    (entry.id.clone(), true)
-                } else {
-                    evaluated.next().expect("清冊驗證結果缺少項目")
-                }
+            .zip(settled)
+            .map(|(entry, value)| match value {
+                Some(disabled) => (entry.id.clone(), disabled),
+                None => evaluated.next().expect("清冊驗證結果缺少項目"),
             })
             .collect())
     }
@@ -313,11 +393,26 @@ impl<
             .map_err(|e| InstallerError::Adapter(format!("{e:?}")))
     }
     fn writers_can_restart(&self) -> Result<Vec<(String, bool)>, InstallerError> {
-        writers_can_restart(
+        let mut result = writers_can_restart(
             &self.config.disable_inventory,
             &self.config.home,
             &mut *self.host.borrow_mut(),
-        )
+        )?;
+        // 自由函式依清冊順序回傳每個項目一筆；程序項目附在其後。
+        for (entry, (_, restartable)) in self
+            .config
+            .disable_inventory
+            .entries
+            .iter()
+            .zip(&mut result)
+        {
+            if let DisableEntryKind::ProgramCopy { path, .. } = &entry.kind {
+                if *restartable && self.copy_still_controlled(path)? {
+                    *restartable = false;
+                }
+            }
+        }
+        Ok(result)
     }
     fn remove_all(&self) -> Result<(), InstallerError> {
         if self

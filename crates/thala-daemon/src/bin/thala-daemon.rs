@@ -333,8 +333,7 @@ fn run_daemon() -> io::Result<()> {
             | thala_domain::release::VolumeSetVerdict::ResumeInit { .. }
     );
     check_database_ownership(&config, trust_mode, allow_missing_database)?;
-    let local_core_executable = if config.deployment == thala_daemon::config::DeploymentKind::Local
-    {
+    let local_core_executable = if !config.seeds_builtin_release() {
         Some(
             std::env::current_exe()?
                 .parent()
@@ -2753,7 +2752,7 @@ fn spawn_core(
     instance: &str,
 ) -> io::Result<std::process::Child> {
     let current = std::env::current_exe()?;
-    let production_core = if config.deployment == thala_daemon::config::DeploymentKind::Container {
+    let production_core = if config.seeds_builtin_release() {
         Path::new(&config.paths.release_root).join("current/thala-core")
     } else {
         current.with_file_name(if cfg!(windows) {
@@ -4466,6 +4465,67 @@ esac
                 "tick_interval_ms": 10, "worktree_capacity": 1,
                 "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
                 "inherited_env": {}, "toolchain_executables": {}, "deployment": "container"
+            }))
+            .unwrap();
+        let release = root.join("releases/current");
+        fs::create_dir_all(&release).unwrap();
+        let executable = release.join("thala-core");
+        let observed = root.join("spawned-core");
+        fs::write(
+            &executable,
+            format!("#!/bin/sh\nprintf '%s' \"$0\" > '{}'\n", observed.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut child = super::spawn_core(
+            &config,
+            &root.join("daemon.json"),
+            super::TrustMode::SameUidOptIn,
+            "test-instance",
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(&observed).unwrap(),
+            executable.to_string_lossy()
+        );
+        fs::remove_file(&executable).unwrap();
+        let error = super::spawn_core(
+            &config,
+            &root.join("daemon.json"),
+            super::TrustMode::SameUidOptIn,
+            "test-instance",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains(executable.to_str().unwrap()),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_spawns_selected_release_and_refuses_missing_current() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let config: thala_daemon::config::DaemonConfig =
+            serde_json::from_value(serde_json::json!({
+                "paths": {
+                    "state_dir": root, "state_db": root.join("state.db"),
+                    "runtime_root": root, "worktree_root": root, "isolation_root": root,
+                    "job_home_root": root, "skill_mount_root": root, "skills_root": root,
+                    "skill_cache_root": root, "credential_source_home": root,
+                    "monitor_endpoint": root.join("monitor"), "release_root": root.join("releases")
+                },
+                "repo_dir": root, "harness_tables": [], "persona_uids": {}, "core_uid": null,
+                "same_uid_execution_enabled": true, "discovery_concurrency": 1,
+                "launch_quota_max_age_secs": 1, "job_timeout_secs": {}, "gate_timeout_secs": 1,
+                "straggler_grace_secs": 1, "kill_grace_secs": 1, "retention_secs": 1,
+                "tick_interval_ms": 10, "worktree_capacity": 1,
+                "job_git_identity": ["Test", "test@example.invalid"], "powershell_bin": "pwsh",
+                "inherited_env": {}, "toolchain_executables": {}, "deployment": "local", "managed_release": true
             }))
             .unwrap();
         let release = root.join("releases/current");

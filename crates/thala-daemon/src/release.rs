@@ -1419,9 +1419,16 @@ fn core_command(config: &DaemonConfig, config_path: &Path, executable: &Path) ->
         .arg("--config")
         .arg(config_path);
     #[cfg(unix)]
-    if config.deployment == DeploymentKind::Container {
+    {
         use std::os::unix::process::CommandExt;
-        if let Some((uid, gid)) = config.core_uid {
+        let owner = if config.deployment == DeploymentKind::Container {
+            config.core_uid
+        } else if config.seeds_builtin_release() {
+            crate::db::initialization_owner(config).ok().flatten()
+        } else {
+            None
+        };
+        if let Some((uid, gid)) = owner {
             command.uid(uid).gid(gid);
         }
     }
@@ -2656,6 +2663,52 @@ mod tests {
     fn core_lock_config(directory: &Path) -> DaemonConfig {
         let root = directory.to_str().unwrap();
         serde_json::from_value(serde_json::json!({"paths":{"state_dir":root,"state_db":format!("{root}/state.db"),"runtime_root":root,"worktree_root":root,"isolation_root":root,"job_home_root":root,"skill_mount_root":root,"skills_root":root,"skill_cache_root":root,"credential_source_home":root,"monitor_endpoint":root},"repo_dir":root,"harness_tables":[],"persona_uids":{},"core_uid":null,"same_uid_execution_enabled":true,"discovery_concurrency":1,"launch_quota_max_age_secs":1,"job_timeout_secs":{},"gate_timeout_secs":1,"straggler_grace_secs":1,"kill_grace_secs":1,"retention_secs":1,"tick_interval_ms":1,"worktree_capacity":1,"job_git_identity":["Fixture","fixture@example.invalid"],"powershell_bin":"pwsh","inherited_env":{},"toolchain_executables":{}})).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_local_core_command_uses_execution_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("identity");
+        fs::write(&executable, "#!/bin/sh\n/usr/bin/id -u\n/usr/bin/id -g\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        let run = |config: &DaemonConfig| {
+            let output = core_command(config, Path::new("fixture"), &executable)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let current = crate::platform::unix::current_uid_gid();
+        assert_eq!(run(&config), format!("{}\n{}\n", current.0, current.1));
+    }
+
+    // CI root-mode 先建立專屬帳號；主機第 14 步須先確認 UID 與 GID 專屬。
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "需要 root 與已確認專屬的 CI Core UID/GID 23003"]
+    fn managed_local_core_command_uses_isolated_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(crate::platform::unix::is_root());
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = directory.path().join("identity");
+        fs::write(&executable, "#!/bin/sh\n/usr/bin/id -u\n/usr/bin/id -g\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = core_lock_config(directory.path());
+        config.managed_release = true;
+        config.core_uid = Some((23003, 23003));
+        config
+            .persona_uids
+            .insert(thala_domain::persona::Persona::Builder, (23001, 23004));
+        let output = core_command(&config, Path::new("fixture"), &executable)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "23003\n23003\n");
     }
 
     #[cfg(unix)]

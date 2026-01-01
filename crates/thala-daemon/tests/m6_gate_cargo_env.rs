@@ -451,3 +451,80 @@ fn cargo_test_isolates_git_objects_for_local_isolation_modes() {
         assert_eq!(fs::read_to_string(test_marker).unwrap(), "unset\nunset\n");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cargo_test_reaps_adopted_children_only_for_leased_local_jobs() {
+    use thala_domain::job::JobIsolation;
+
+    for (isolation, expected, iterations) in [
+        (JobIsolation::UidSeparated, "reaped", 50),
+        (JobIsolation::SameUidOptIn, "zombie", 15),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let worktree = &runtime.repo_dir;
+        let manifest = worktree.join("Cargo.toml");
+        fs::write(&manifest, "").unwrap();
+        let git = thala_git::cli::GitCli::open(worktree.clone()).unwrap();
+        let baseline = git.tracked_file_baseline(worktree).unwrap();
+        let runtime_dir = runtime.root.path().join("job");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+            .unwrap();
+        let mut env = BTreeMap::new();
+        if isolation == JobIsolation::UidSeparated {
+            env.insert(
+                "GIT_OBJECT_DIRECTORY".into(),
+                runtime
+                    .root
+                    .path()
+                    .join("objects")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            env.insert(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                runtime
+                    .root
+                    .path()
+                    .join("alternates")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        let mut launch = common::launch_record(
+            &runtime,
+            LaunchKind::Gate {
+                gate: GateIdentity(Digest::of(&"reaping")),
+                command: "cargo test --tests".into(),
+                required_environment: String::new(),
+                runner: Some(GateRunnerKind::CargoTest),
+            },
+            Vec::new(),
+            env,
+            None,
+        );
+        launch.isolation = isolation;
+        launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+        launch.checkout_baseline_digest = Some(Digest::of(&baseline));
+        let marker = runtime.root.path().join("marker");
+        let pidfile = runtime.root.path().join("pid");
+        let executable = worktree.join("target/debug/deps/fixture");
+        let script = format!("#!/bin/sh\n(sleep 0.2 & echo $! > '{}')\npid=$(cat '{}')\ni=0\nwhile [ $i -lt {} ]; do\n  if [ ! -e /proc/$pid ]; then echo reaped > '{}'; exit 0; fi\n  sleep 0.1\n  i=$((i + 1))\ndone\necho zombie > '{}'\n", pidfile.display(), pidfile.display(), iterations, marker.display(), marker.display());
+        let messages = [
+            serde_json::json!({"reason":"compiler-artifact", "profile":{"test":true}, "executable":executable, "manifest_path":manifest, "package_id":"chosen"}),
+            serde_json::json!({"reason":"build-finished", "success":true}),
+        ];
+        let fake_cargo = runtime.root.path().join("fake-cargo");
+        let source = format!("#!{}\nimport os\np={}\nos.makedirs(os.path.dirname(p), exist_ok=True)\nopen(p, 'w').write({})\nos.chmod(p, 0o755)\nprint({})\n", common::required_python().display(), serde_json::to_string(&executable).unwrap(), serde_json::to_string(&script).unwrap(), serde_json::to_string(&messages.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")).unwrap());
+        fs::write(&fake_cargo, source).unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config
+            .toolchain_executables
+            .insert("cargo".into(), fake_cargo.to_string_lossy().into_owned());
+        let (exit, _, _, _, _, _) = common::run_gate(&launch, &config, &runtime_dir).unwrap();
+        assert_eq!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+        assert_eq!(fs::read_to_string(marker).unwrap().trim(), expected);
+    }
+}

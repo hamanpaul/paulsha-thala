@@ -38,8 +38,9 @@ use thala_domain::merge_queue::{MergeQueue, MergeQueueEntry};
 use thala_domain::persona::Persona;
 use thala_domain::plan::Plan;
 use thala_domain::projection::{
-    AgentStatusView, DerivedViewRecord, DoctorEntry, DoctorKind, DoctorView, MonitorCursor,
-    MonitorError, NotificationKind, NotificationRecord, RuntimeStatusView, SkillStatusView,
+    AgentStatusView, ClosureCursorView, ClosureView, DerivedViewRecord, DoctorEntry, DoctorKind,
+    DoctorView, MonitorCursor, MonitorError, NotificationKind, NotificationRecord,
+    RuntimeStatusView, SkillStatusView,
 };
 use thala_domain::resource::{decide_availability, AvailabilityDecision};
 use thala_domain::resource::{
@@ -193,6 +194,68 @@ fn load_claim_row(connection: &Connection, claim_id: &ClaimId) -> Result<Claim, 
             })
             .transpose()?,
     })
+}
+
+pub fn recent_closures(
+    connection: &Connection,
+    before: Option<ClosureCursorView>,
+    limit: u32,
+) -> Result<Vec<ClosureView>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id, closure_kind, closure_json, closure_unix, closure_seq, repo, target_branch, issue_ref, parent_claim_id, root_claim_id
+         FROM claims WHERE closure_kind IS NOT NULL
+         AND (?1 IS NULL OR coalesce(closure_unix, 0) < ?1 OR (coalesce(closure_unix, 0) = ?1 AND closure_seq < ?2))
+         ORDER BY coalesce(closure_unix, 0) DESC, closure_seq DESC LIMIT ?3",
+    )?;
+    let timestamp = before.map(|cursor| cursor.closure_unix.min(i64::MAX as u64) as i64);
+    let sequence = before.map(|cursor| cursor.closure_seq.0.min(i64::MAX as u64) as i64);
+    let rows = statement.query_map(params![timestamp, sequence, limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<u64>>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, String>(9)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            claim,
+            kind,
+            payload,
+            closure_unix,
+            closure_seq,
+            repo,
+            target_branch,
+            issue,
+            parent,
+            root,
+        ) = row?;
+        let closure = match kind.as_str() {
+            "done" => serde_json::from_str(&payload)?,
+            "reject" => serde_json::from_value(
+                serde_json::json!({"reject": serde_json::from_str::<serde_json::Value>(&payload)?}),
+            )?,
+            _ => return Err(StoreError::InvalidData("結案資料不一致".into())),
+        };
+        Ok(ClosureView {
+            claim: ClaimId::from(claim),
+            closure,
+            closure_unix,
+            closure_seq: seq(closure_seq)?,
+            repo: RepoId::from(repo),
+            target_branch: BranchName::from(target_branch),
+            issue,
+            parent: parent.map(ClaimId::from),
+            root: ClaimId::from(root),
+        })
+    })
+    .collect()
 }
 
 pub(crate) fn load_claim_row_is_open(

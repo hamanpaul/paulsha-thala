@@ -453,6 +453,10 @@ pub enum MonitorQuery {
         after: MonitorCursor,
         limit: u32,
     },
+    RecentClosures {
+        limit: u32,
+        before: Option<ClosureCursorView>,
+    },
     Subscribe {
         after: MonitorCursor,
     },
@@ -485,6 +489,27 @@ pub enum InspectView {
     },
     Candidate(serde_json::Value),
     Evidence(serde_json::Value),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosureCursorView {
+    pub closure_unix: u64,
+    pub closure_seq: Seq,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosureView {
+    pub claim: ClaimId,
+    pub closure: crate::closure::Closure,
+    pub closure_unix: Option<u64>,
+    pub closure_seq: Seq,
+    pub repo: RepoId,
+    pub target_branch: BranchName,
+    pub issue: Option<String>,
+    pub parent: Option<ClaimId>,
+    pub root: ClaimId,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -796,6 +821,11 @@ pub enum MonitorReply {
     Events {
         events: Vec<NotificationRecord>,
         next: MonitorCursor,
+    },
+    RecentClosures {
+        closures: Vec<ClosureView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<ClosureCursorView>,
     },
     Event(NotificationRecord),
     RuntimeStatus(RuntimeStatusView),

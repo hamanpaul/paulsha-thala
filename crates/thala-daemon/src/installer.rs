@@ -21,6 +21,15 @@ pub trait LegacyAdapterPort {
 
 /// Idempotent target operations, implemented through the host's thala-ctl (§4.11).
 pub trait InstallTargetPort {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(None)
+    }
+    fn prepare_smoke(
+        &self,
+        _progress: &InstallProgressRecord,
+    ) -> Result<Option<String>, InstallerError> {
+        Ok(None)
+    }
     fn install(&self, progress: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError>;
     fn seed_repo(&self) -> Result<(), InstallerError>;
     fn initialize_clean_state(&self) -> Result<(), InstallerError>;

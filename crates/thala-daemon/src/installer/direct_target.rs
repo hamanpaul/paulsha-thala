@@ -1,5 +1,5 @@
 use super::host::{atomic_json, checked_path, io_error, nonce, target::CtlTarget};
-use super::smoke_submit::prepare_smoke_submit;
+use super::smoke_submit::{prepare_smoke_submit, verify_smoke_submit};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -212,7 +212,12 @@ impl DirectTargetRecord {
             .as_ref()
             .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
         let prepared = prepare_smoke_submit(&self.state, &self.repo_id, id.as_ref(), true)?;
-        let path = prepared.path.to_str().ok_or(InstallerError::OutsideRoot)?;
+        let path = if let Some(expected) = &progress.smoke_submit_sha256 {
+            verify_smoke_submit(&self.state, expected)?
+        } else {
+            prepared.path
+        };
+        let path = path.to_str().ok_or(InstallerError::OutsideRoot)?;
         let args = ["exec", "submit", "--smoke", "--file", path];
         if let Some(timeout) = timeout {
             self.ctl.command_timeout(&args, timeout)?;
@@ -223,6 +228,23 @@ impl DirectTargetRecord {
     }
 }
 impl InstallTargetPort for DirectTargetRecord {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some(DirectTargetRecord::deployment_identity(self)?))
+    }
+    fn prepare_smoke(
+        &self,
+        progress: &InstallProgressRecord,
+    ) -> Result<Option<String>, InstallerError> {
+        let id = progress
+            .smoke_claim
+            .as_ref()
+            .ok_or_else(|| InstallerError::Adapter("smoke claim id 未設定".into()))?;
+        let prepared = prepare_smoke_submit(&self.state, &self.repo_id, id.as_ref(), true)?;
+        if let Some(expected) = &progress.smoke_submit_sha256 {
+            verify_smoke_submit(&self.state, expected)?;
+        }
+        Ok(Some(prepared.sha256))
+    }
     fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
         self.deployment_identity()?;
         self.ctl.install(p)

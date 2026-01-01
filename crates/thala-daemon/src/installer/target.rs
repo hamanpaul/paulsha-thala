@@ -426,6 +426,8 @@ mod tests {
             smoke_claim: Some(ClaimId::from("smoke-fixed")),
             smoke_submitted: true,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         };
         let set = |text| std::fs::write(root.path().join("claims.json"), text).unwrap();
         set(r#"[{"id":"smoke-fixed","closure":"done"}]"#);
@@ -466,6 +468,8 @@ mod tests {
             smoke_claim: Some(ClaimId::from("smoke-fixed")),
             smoke_submitted: true,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         };
         let start = std::time::Instant::now();
         let result = target.smoke_done_timeout(&progress, Duration::from_millis(50));

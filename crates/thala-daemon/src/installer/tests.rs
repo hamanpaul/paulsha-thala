@@ -565,6 +565,8 @@ fn c9_resume_after_kill_in_step_12_reaches_step_16_file_target() {
             smoke_claim: None,
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         };
         run.install_progress = Some(p.clone());
         e.save(&mut run).unwrap();
@@ -1236,4 +1238,350 @@ fn c9_adapter_refuses_internal_symlink_and_hardlink() {
             assert_eq!(fs::read(&sentinel).unwrap(), b"outside bytes");
         }
     }
+}
+
+#[test]
+fn deployment_identity_defaults_preserve_old_journal() {
+    let json = r#"{"installer_run_label":"old","container_started":false,"volume_set_key":null,"repo_seeded":false,"healthy":false,"smoke_claim":null,"smoke_submitted":false,"smoke_done":false}"#;
+    let progress: InstallProgressRecord = serde_json::from_str(json).unwrap();
+    assert_eq!(progress.deployment_sha256, None);
+    assert_eq!(progress.smoke_submit_sha256, None);
+    let serialized = serde_json::to_value(progress).unwrap();
+    assert!(serialized.get("deployment_sha256").is_none());
+    assert!(serialized.get("smoke_submit_sha256").is_none());
+}
+
+struct DigestTarget<'a> {
+    inner: &'a Target,
+    deployment: RefCell<String>,
+    smoke: RefCell<String>,
+    state: PathBuf,
+}
+impl InstallTargetPort for DigestTarget<'_> {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some(self.deployment.borrow().clone()))
+    }
+    fn prepare_smoke(&self, _: &InstallProgressRecord) -> Result<Option<String>, InstallerError> {
+        Ok(Some(self.smoke.borrow().clone()))
+    }
+    fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        assert_eq!(
+            run.install_progress.unwrap().deployment_sha256,
+            p.deployment_sha256
+        );
+        self.inner.install(p)
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        self.inner.seed_repo()
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        self.inner.initialize_clean_state()
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        self.inner.doctor_clean()
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        self.inner.health()
+    }
+    fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        let run: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        assert_eq!(
+            run.install_progress.unwrap().smoke_submit_sha256,
+            p.smoke_submit_sha256
+        );
+        self.inner.submit_smoke(p)
+    }
+    fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.inner.smoke_done(p)
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        self.inner.enable_intake()
+    }
+}
+
+#[test]
+fn digest_target_journals_before_effects_and_rejects_changed_content() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = DigestTarget {
+        inner: &target,
+        deployment: RefCell::new("deployment".into()),
+        smoke: RefCell::new("smoke".into()),
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    run = e.step(run).unwrap();
+    assert_eq!(
+        run.install_progress
+            .as_ref()
+            .unwrap()
+            .deployment_sha256
+            .as_deref(),
+        Some("deployment")
+    );
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    let mut mismatched = run.clone();
+    mismatched
+        .install_progress
+        .as_mut()
+        .unwrap()
+        .smoke_submit_sha256 = Some("different".into());
+    let stopped = e.step(mismatched).unwrap();
+    assert!(stopped.stopped.is_some());
+    assert!(!target
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c == "submit_smoke" || c == "enable"));
+    let done = e.step(run).unwrap();
+    assert_eq!(
+        done.install_progress
+            .unwrap()
+            .smoke_submit_sha256
+            .as_deref(),
+        Some("smoke")
+    );
+}
+
+#[test]
+fn digest_target_resume_rejects_changed_deployment_without_effects() {
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = DigestTarget {
+        inner: &target,
+        deployment: RefCell::new("deployment".into()),
+        smoke: RefCell::new("smoke".into()),
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    let mut progress = InstallProgressRecord {
+        installer_run_label: "run".into(),
+        container_started: false,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("previous".into()),
+        smoke_submit_sha256: None,
+    };
+    progress.deployment_sha256 = Some("previous".into());
+    run.install_progress = Some(progress);
+    let result = e.step(run).unwrap();
+    assert!(result.stopped.is_some());
+    assert!(target.calls.borrow().is_empty());
+}
+
+#[test]
+fn direct_dispatch_rejects_invalid_environment_before_install_but_dry_run_works() {
+    let (dir, _, _, root) = setup();
+    let state = dir.path().join("installer");
+    let mut env = BTreeMap::new();
+    env.insert("THALA_DEPLOYMENT".into(), "direct".into());
+    env.insert(
+        "THALA_HOST_ENV".into(),
+        dir.path().join("missing").to_string_lossy().into(),
+    );
+    let command = |dry_run| Command::Run {
+        legacy: "fixture".into(),
+        legacy_root: root.clone(),
+        dry_run,
+    };
+    assert!(super::host::dispatch(command(false), &state, &env, dir.path()).is_err());
+    assert!(!state.join("journal.json").exists());
+    assert!(super::host::dispatch(command(true), &state, &env, dir.path()).is_ok());
+}
+
+#[test]
+fn dry_run_accepts_existing_direct_journal() {
+    let (dir, legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    fs::create_dir_all(&state).unwrap();
+    let mut e = engine(&state, &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    run.install_progress = Some(InstallProgressRecord {
+        installer_run_label: "run".into(),
+        container_started: false,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("digest".into()),
+        smoke_submit_sha256: None,
+    });
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let env = BTreeMap::from([("THALA_DEPLOYMENT".into(), "direct".into())]);
+    assert!(super::host::dispatch(
+        Command::Run {
+            legacy: "fixture".into(),
+            legacy_root: root,
+            dry_run: true
+        },
+        &state,
+        &env,
+        dir.path()
+    )
+    .is_ok());
+}
+
+struct RecoveryTarget<'a> {
+    inner: &'a Target,
+    state: PathBuf,
+}
+impl InstallTargetPort for RecoveryTarget<'_> {
+    fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {
+        Ok(Some("deployment".into()))
+    }
+    fn prepare_smoke(&self, p: &InstallProgressRecord) -> Result<Option<String>, InstallerError> {
+        let prepared = super::smoke_submit::prepare_smoke_submit(
+            &self.state,
+            "repo",
+            p.smoke_claim.as_ref().unwrap().as_ref(),
+            true,
+        )?;
+        if let Some(expected) = &p.smoke_submit_sha256 {
+            super::smoke_submit::verify_smoke_submit(&self.state, expected)?;
+        }
+        Ok(Some(prepared.sha256))
+    }
+    fn install(&self, p: &InstallProgressRecord) -> Result<VolumeSetKey, InstallerError> {
+        self.inner.install(p)
+    }
+    fn seed_repo(&self) -> Result<(), InstallerError> {
+        self.inner.seed_repo()
+    }
+    fn initialize_clean_state(&self) -> Result<(), InstallerError> {
+        self.inner.initialize_clean_state()
+    }
+    fn doctor_clean(&self) -> Result<bool, InstallerError> {
+        self.inner.doctor_clean()
+    }
+    fn health(&self) -> Result<bool, InstallerError> {
+        self.inner.health()
+    }
+    fn submit_smoke(&self, p: &InstallProgressRecord) -> Result<(), InstallerError> {
+        use std::io::Write;
+        let journal: InstallerRunRecord = read_json(&self.state.join("journal.json"))?;
+        assert_eq!(
+            journal.install_progress.unwrap().smoke_submit_sha256,
+            p.smoke_submit_sha256
+        );
+        let bytes = fs::read(self.state.join("smoke-submit.json")).unwrap();
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("submissions"))
+            .unwrap();
+        writeln!(
+            log,
+            "{}",
+            String::from_utf8(bytes).unwrap().replace('\n', "")
+        )
+        .unwrap();
+        self.inner.submit_smoke(p)
+    }
+    fn smoke_done(&self, p: &InstallProgressRecord) -> Result<bool, InstallerError> {
+        self.inner.smoke_done(p)
+    }
+    fn enable_intake(&self) -> Result<(), InstallerError> {
+        self.inner.enable_intake()
+    }
+}
+
+#[test]
+fn direct_smoke_recovers_after_submit_before_journal() {
+    use std::os::unix::fs::MetadataExt;
+    let (dir, legacy, target, _) = setup();
+    let state = dir.path().join("installer");
+    let direct = RecoveryTarget {
+        inner: &target,
+        state: state.clone(),
+    };
+    let mut e = engine(&state, &legacy, &target);
+    e.target = &direct;
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::ProductionSmoke {
+        run = e.step(run).unwrap();
+    }
+    e.save(&mut run).unwrap();
+    e.kill_point = Some("15_after_submit_before_journal".into());
+    let interruption = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.step(run)));
+    assert!(interruption.is_err(), "故障點未觸發");
+    e.kill_point = None;
+    let run: InstallerRunRecord = read_json(&state.join("journal.json")).unwrap();
+    let progress = run.install_progress.as_ref().unwrap();
+    assert_eq!(progress.deployment_sha256.as_deref(), Some("deployment"));
+    let hash = progress.smoke_submit_sha256.clone().unwrap();
+    assert!(!progress.smoke_submitted);
+    let path = state.join("smoke-submit.json");
+    let before = fs::read(&path).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let done = e.step(run).unwrap();
+    assert_eq!(
+        done.install_progress.unwrap().smoke_submit_sha256,
+        Some(hash)
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    let log = fs::read_to_string(state.join("submissions")).unwrap();
+    let entries: Vec<_> = log.lines().collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0], entries[1]);
+}
+
+#[test]
+fn resume_rejects_direct_journal_with_container_target() {
+    let (dir, legacy, target, root) = setup();
+    let state = dir.path().join("installer");
+    let mut e = engine(&state, &legacy, &target);
+    let mut run = fresh_run();
+    while run.step != InstallerStepKind::InstallThala {
+        run = e.step(run).unwrap();
+    }
+    run.install_progress = Some(InstallProgressRecord {
+        installer_run_label: "run".into(),
+        container_started: true,
+        volume_set_key: None,
+        repo_seeded: false,
+        healthy: false,
+        smoke_claim: None,
+        smoke_submitted: false,
+        smoke_done: false,
+        deployment_sha256: Some("direct-digest".into()),
+        smoke_submit_sha256: None,
+    });
+    atomic_json(&state.join("journal.json"), &run).unwrap();
+    let before = fs::read(state.join("journal.json")).unwrap();
+    let error = super::host::dispatch(
+        Command::Run {
+            legacy: "fixture".into(),
+            legacy_root: root,
+            dry_run: false,
+        },
+        &state,
+        &BTreeMap::new(),
+        dir.path(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("部署身分與 journal 不符"));
+    assert_eq!(fs::read(state.join("journal.json")).unwrap(), before);
 }

@@ -13,6 +13,7 @@ mod installer {
     #[path = "../src/installer/rooted.rs"]
     mod rooted;
     use fixture::*;
+    use thala_daemon::installer::direct_target;
     #[path = "../src/installer/host.rs"]
     mod host;
     use host::*;
@@ -103,6 +104,8 @@ mod installer {
                 smoke_claim: Some(ClaimId("smoke-wp14d".into())),
                 smoke_submitted: false,
                 smoke_done: false,
+                deployment_sha256: None,
+                smoke_submit_sha256: None,
             });
             let stopped = engine.drive(run).unwrap();
             drop(engine);
@@ -223,6 +226,8 @@ mod installer {
             smoke_claim: Some(ClaimId("smoke-wp14d".into())),
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         });
         let stopped = engine.drive(run).unwrap();
         drop(engine);
@@ -321,6 +326,8 @@ mod installer {
             smoke_claim: Some(ClaimId("smoke-wp14d".into())),
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         });
         let stopped = engine.drive(run).unwrap();
         drop(engine);
@@ -389,6 +396,8 @@ mod installer {
             smoke_claim: Some(ClaimId("smoke-wp14d".into())),
             smoke_submitted: false,
             smoke_done: false,
+            deployment_sha256: None,
+            smoke_submit_sha256: None,
         });
         let start = std::time::Instant::now();
         let stopped = engine.drive(run).unwrap();

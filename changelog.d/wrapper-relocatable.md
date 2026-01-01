@@ -1,0 +1,1 @@
+- harness wrapper（agy、copilot、pi）改從自身實際位置定位同一產物內的真 CLI 與 Node，不再依賴固定的 `/opt/harness`、`/opt/node`；預設位置不存在或放著另一版本時仍使用自己這一版（A3-9b）。新增 `wrapper_relocatable` 回歸測試。

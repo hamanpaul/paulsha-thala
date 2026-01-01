@@ -5,6 +5,10 @@
 # 也會跳過憑證交付。本文改由 stdin 交付（thala 以 root 讀 prompt.md 後轉交）；
 # -p 之後的路徑只作佔位，wrapper 不讀取它。
 set -eu
+# 由本檔自身實際位置定位同一產物（symlink 先解析）：<root>/bin/<wrapper>，不依賴固定安裝路徑。
+self="$(readlink -f -- "$0")"
+bin_dir="${self%/*}"
+harness_root="${bin_dir%/*}"
 
 config_invalid() {
   printf 'thala copilot wrapper: config invalid: %s\n' "$1" >&2
@@ -30,8 +34,8 @@ deliver_prompt() {
   exec "$copilot_bin" -p "$prompt" --no-auto-update "$@"
 }
 
-# 真入口與映像鎖版由編排者在容器內確認。
-copilot_bin=/opt/harness/node_modules/.bin/copilot
+# 真入口位於同一產物的 node_modules；版本由打包產物鎖定。
+copilot_bin="$harness_root/node_modules/.bin/copilot"
 # 出貨表的免費版本命令不需要憑證或 prompt，也不建立 job HOME 狀態。
 if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
   export COPILOT_AUTO_UPDATE=false

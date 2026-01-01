@@ -13,6 +13,10 @@
 #                      launch.env 若提供 GOOGLE_CLOUD_LOCATION（例如 us-central1 再現 404 時的 global）則原樣保留（m5-owner-40）。
 # 不寫入 argv 或 log；M4 只支援 Anthropic 官方端點（profile 的 base_url 不傳給 pi）。
 set -eu
+# 由本檔自身實際位置定位同一產物（symlink 先解析）：<root>/bin/<wrapper>，不依賴固定安裝路徑。
+self="$(readlink -f -- "$0")"
+bin_dir="${self%/*}"
+harness_root="${bin_dir%/*}"
 config_invalid() {
   printf 'thala pi wrapper: config invalid: %s\n' "$1" >&2
   exit 78
@@ -116,4 +120,5 @@ fi
 # 停用 pi 的自動網路活動（版本檢查、模型目錄更新）；模型呼叫本身不受影響。
 : "${PI_OFFLINE:=1}"
 export PI_OFFLINE
-exec /opt/node/bin/node /opt/harness/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"
+# Node 與 harness 為同一產物的兄弟目錄：<prefix>/node、<prefix>/harness。
+exec "${harness_root%/*}/node/bin/node" "$harness_root/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"

@@ -4130,7 +4130,7 @@ fn prepare_copilot_uid_prompt_launch(
     use thala_domain::job::{JobIsolation, LaunchKind};
 
     const WRAPPER: &str = include_str!("../../../docker/harness/copilot-wrapper.sh");
-    const COPILOT_BIN_LINE: &str = "copilot_bin=/opt/harness/node_modules/.bin/copilot";
+    const COPILOT_BIN_LINE: &str = "copilot_bin=\"$harness_root/node_modules/.bin/copilot\"";
     const PROMPT: &str = "copilot prompt body\nsecond line\n";
 
     // 租約 UID 必須能走訪並執行這些檔案；runtime 根目錄的 root 模式權限不允許它進入，故另建 0755 目錄。

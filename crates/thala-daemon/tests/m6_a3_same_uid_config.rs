@@ -189,3 +189,60 @@ fn managed_release_requires_same_uid_and_preserves_other_fields() {
     let value: Value = serde_json::from_slice(&std::fs::read(container).unwrap()).unwrap();
     assert!(value.get("managed_release").is_none());
 }
+
+#[test]
+fn same_uid_sampling_and_docker_ack_require_explicit_consent() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("ack.json");
+    let root = "/synthetic-ack/data";
+    let run_root = "/synthetic-ack/run";
+    let (_baseline_temp, _baseline_output, baseline) = generate(root, run_root);
+    assert_eq!(baseline["egress_sampling"], false);
+    assert_eq!(baseline["docker_api_reachable_ack"], false);
+    let result = run(
+        &output,
+        &[
+            "--same-uid-root",
+            root,
+            "--same-uid-run",
+            run_root,
+            "--docker-api-reachable-ack",
+        ],
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut acknowledged: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(acknowledged["docker_api_reachable_ack"], true);
+    acknowledged["docker_api_reachable_ack"] = json!(false);
+    assert_eq!(acknowledged, baseline);
+    let loaded = thala_daemon::config::load_config(&output).unwrap();
+    assert!(loaded.docker_api_reachable_ack);
+    assert!(!loaded.egress_sampling);
+}
+
+#[test]
+fn docker_ack_rejects_non_same_uid_and_container_defaults_are_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--docker-api-reachable-ack"],
+        vec![
+            "--docker-api-reachable-ack",
+            "--root-prefix",
+            "/synthetic-root",
+        ],
+    ] {
+        let output = temp.path().join("rejected.json");
+        let result = run(&output, &args);
+        assert!(!result.status.success());
+        assert!(!output.exists());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--same-uid"));
+    }
+    let output = temp.path().join("container.json");
+    assert!(run(&output, &[]).status.success());
+    let config: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(config["egress_sampling"], true);
+    assert_ne!(config["docker_api_reachable_ack"], true);
+}

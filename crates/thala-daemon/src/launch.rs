@@ -1626,6 +1626,30 @@ fn launch_one_inner(
     // [`refuse_for_isolation`]）；租約套用的任何失敗都使租約 UID 的 attempt 路徑處於無法確認的狀態，
     // 與「UID 不安全或已有程序」同記 lease_unsafe。
     if let Err(error) = crate::uid_lease::lease_apply(connection, config, &job.r#ref) {
+        // owner 2026-12-07 裁決 #96：fork 這個具名呼叫點的 EAGAIN 是主機暫時無法建立行程，不是隔離失效。
+        // 不記事故、本輪停止啟動新 job；租約與 attempt 保留，下一輪 begin_launch 沿用同一租約（UID 重用前的
+        // 存活行程檢查在 lease_apply 內照舊執行，重做仍失敗才記 lease_unsafe），也不消耗 retry_limit。
+        if crate::uid_lease::is_lease_fork_unavailable(&error) {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::UidLeaseHeld,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: format!(
+                    "UID 租約套用暫緩：{}@{} 於 lease_apply（setgid 目錄設定的 fork）遇 EAGAIN（{error}）；\
+                     本輪不再啟動新 job，租約保留，下一輪重做租約套用",
+                    job.r#ref.job, job.r#ref.attempt
+                ),
+            });
+            archive_isolation_refusal(
+                connection,
+                config,
+                job,
+                &[&runtime_dir, &job_home, &skill_mount],
+                true,
+                doctor_entries,
+            );
+            return Ok(LaunchStep::HaltRound);
+        }
         return Ok(refuse_for_isolation(
             connection,
             config,

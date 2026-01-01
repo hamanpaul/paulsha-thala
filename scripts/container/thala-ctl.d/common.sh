@@ -17,6 +17,33 @@ thala_ctl_image_result() {
   done
 }
 
+# worktree 現場掃描可能在啟動後短暫競爭；其他錯誤立即回傳。
+thala_ctl_doctor_strict_settle() {
+  local output rc elapsed wait_time start=$SECONDS
+  local interval=${THALA_CTL_DOCTOR_SETTLE_INTERVAL:-3} limit=${THALA_CTL_DOCTOR_SETTLE_SECS:-60}
+  if [[ ! "$interval" =~ ^[0-9]+$ || ! "$limit" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' 'doctor 等待時間設定無效'
+    return 4
+  fi
+  while :; do
+    if output=$("$ctl" exec doctor --strict 2>&1); then
+      printf '%s\n' "$output"
+      return 0
+    else
+      rc=$?
+    fi
+    elapsed=$((SECONDS - start))
+    if [[ "$output" != *'無法完成 worktree 檢查'* ]] || (( elapsed >= limit )); then
+      printf '%s\n' "$output"
+      return "$rc"
+    fi
+    printf 'doctor --strict 重試：%s\n' "$output" >&2
+    wait_time=$interval
+    (( wait_time > limit - elapsed )) && wait_time=$((limit - elapsed))
+    (( wait_time > 0 )) && sleep "$wait_time"
+  done
+}
+
 # M5 §5.7 (f)：rc-subset 是「試跑凍結下的子集重跑」，清單來自 active 凍結。沒有 active 凍結時沒有清單可跑，
 # 一般（非試跑）的 image 升級／回滾不得因此失敗（M4 F-DR4）。
 # 參數是 `thala-ctl exec trial freeze status` 的輸出。只有明確回報 none 才回傳 0（略過）；

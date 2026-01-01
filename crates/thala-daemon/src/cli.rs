@@ -519,13 +519,10 @@ fn handle_command(
                     return Err(CliError::Rejected("doctor --strict 發現 error 項目"));
                 }
                 add_live_doctor_counts(config, environment, &mut doctor)?;
-                if strict
-                    && doctor
-                        .entries
-                        .iter()
-                        .any(|entry| entry.detail.starts_with("error: worktree scan:"))
-                {
-                    return Err(CliError::Rejected("doctor --strict 無法完成 worktree 檢查"));
+                if strict {
+                    if let Some(error) = strict_worktree_scan_error(&doctor.entries) {
+                        return Err(error);
+                    }
                 }
                 if output.text {
                     Ok(render_doctor_text(&doctor))
@@ -1231,6 +1228,22 @@ fn doctor_has_error_detail(entries: &[DoctorEntry]) -> bool {
     entries
         .iter()
         .any(|entry| entry.detail.starts_with("error:"))
+}
+
+fn strict_worktree_scan_error(entries: &[DoctorEntry]) -> Option<CliError> {
+    let details: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.detail.as_str())
+        .filter(|detail| detail.starts_with("error: worktree scan:"))
+        .collect();
+    if details.is_empty() {
+        None
+    } else {
+        Some(CliError::ConfigRejected(format!(
+            "doctor --strict 無法完成 worktree 檢查：{}",
+            details.join("；")
+        )))
+    }
 }
 
 fn reject_strict_doctor_file(config: &DaemonConfig) -> Result<(), CliError> {
@@ -3059,5 +3072,30 @@ mod p13_doctor_tests {
             .detail
             .starts_with("error: worktree scan:"));
         assert!(serde_json::to_string(&doctor).unwrap().contains("error:"));
+    }
+}
+
+#[cfg(test)]
+mod doctor_worktree_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn strict_refusal_includes_all_scan_details() {
+        let entries: Vec<_> = [
+            "error: worktree scan: open: denied",
+            "other",
+            "error: worktree scan: list: unavailable",
+        ]
+        .into_iter()
+        .map(|detail| DoctorEntry {
+            kind: DoctorKind::WorktreeIsolated,
+            claim: None,
+            job: None,
+            detail: detail.into(),
+        })
+        .collect();
+        let error = strict_worktree_scan_error(&entries).unwrap();
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.message(), "doctor --strict 無法完成 worktree 檢查：error: worktree scan: open: denied；error: worktree scan: list: unavailable");
     }
 }

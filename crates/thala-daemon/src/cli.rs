@@ -582,16 +582,7 @@ fn submit_builtin_smoke(
     text: bool,
 ) -> Result<String, CliError> {
     let record = builtin_smoke_record(config, claim)?;
-    if thala_domain::projection::validate_submit(&record).is_err()
-        || record.spec.validate().is_err()
-        || record.authorization.validate().is_err()
-        || record.budget.scope != BudgetScope::Claim
-        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
-    {
-        return Err(CliError::Input(
-            "提交資料不符合 claim、spec、授權或 budget 規則",
-        ));
-    }
+    validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     thala_store::write::submit_smoke_claim(&connection, &record, &workflow)
@@ -606,13 +597,35 @@ fn submit_builtin_smoke(
     }
 }
 
+pub(crate) fn validate_submit_record(record: &SubmitRecord) -> Result<(), CliError> {
+    if thala_domain::projection::validate_submit(record).is_err()
+        || record.spec.validate().is_err()
+        || record.authorization.validate().is_err()
+        || record.budget.scope != BudgetScope::Claim
+        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
+    {
+        return Err(CliError::Input(
+            "提交資料不符合 claim、spec、授權或 budget 規則",
+        ));
+    }
+    Ok(())
+}
+
 fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitRecord, CliError> {
+    smoke_submit_record(&config.repo_id, claim, false)
+}
+
+pub(crate) fn smoke_submit_record(
+    repo_id: &str,
+    claim: &str,
+    same_uid_opt_in: bool,
+) -> Result<SubmitRecord, CliError> {
     validate_claim_id(claim)?;
     let claim_id = ClaimId::from(claim);
-    let repo = if config.repo_id.is_empty() {
+    let repo = if repo_id.is_empty() {
         "installer-smoke".to_owned()
     } else {
-        config.repo_id.clone()
+        repo_id.to_owned()
     };
     let budget = Budget::new(
         BudgetId::from("installer-smoke"),
@@ -696,7 +709,7 @@ fn builtin_smoke_record(config: &DaemonConfig, claim: &str) -> Result<SubmitReco
             cancel_running_on_tighten: false,
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
-            same_uid_opt_in: false,
+            same_uid_opt_in,
             measurement_freeze: None,
             child_claim_allowance: None,
         },
@@ -744,16 +757,7 @@ fn submit(
     if record.spec.acceptance_criteria.is_empty() {
         return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
     }
-    if thala_domain::projection::validate_submit(&record).is_err()
-        || record.spec.validate().is_err()
-        || record.authorization.validate().is_err()
-        || record.budget.scope != BudgetScope::Claim
-        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
-    {
-        return Err(CliError::Input(
-            "提交資料不符合 claim、spec、授權或 budget 規則",
-        ));
-    }
+    validate_submit_record(&record)?;
     let workflow = built_in_workflow(&record.workflow)?;
     let connection = open_checked_state(config)?;
     if smoke {
@@ -2381,6 +2385,66 @@ mod cc1d_claim_id_tests {
             "toolchain_executables": {}
         }))
         .expect("test daemon config")
+    }
+
+    #[test]
+    fn smoke_record_matches_builtin_and_only_changes_uid_authorization() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = empty_state_config(root.path());
+        for repo in ["", "example"] {
+            config.repo_id = repo.into();
+            let builtin =
+                serde_json::to_value(builtin_smoke_record(&config, "claim-1").unwrap()).unwrap();
+            let mut opted_in =
+                serde_json::to_value(smoke_submit_record(repo, "claim-1", true).unwrap()).unwrap();
+            let ordinary =
+                serde_json::to_value(smoke_submit_record(repo, "claim-1", false).unwrap()).unwrap();
+            assert_eq!(builtin, ordinary);
+            assert_eq!(opted_in["authorization"]["same_uid_opt_in"], true);
+            opted_in["authorization"]
+                .as_object_mut()
+                .unwrap()
+                .remove("same_uid_opt_in");
+            assert_eq!(opted_in, ordinary);
+        }
+    }
+
+    #[cfg(all(unix, feature = "test-support"))]
+    #[test]
+    fn prepared_smoke_record_is_idempotent_in_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = crate::installer::smoke_submit::prepare_smoke_submit(
+            dir.path(),
+            "repo",
+            "claim-1",
+            true,
+        )
+        .unwrap();
+        let record: SubmitRecord =
+            serde_json::from_slice(&std::fs::read(prepared.path).unwrap()).unwrap();
+        let workflow = built_in_workflow(&record.workflow).unwrap();
+        let connection = thala_store::connection::open_path(&dir.path().join("state.db")).unwrap();
+        thala_store::write::set_dispatch_gate(
+            &connection,
+            thala_domain::release::DispatchGateReason::IntakeClosed,
+            "installer",
+            "test",
+            true,
+        )
+        .unwrap();
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        thala_store::write::submit_smoke_claim(&connection, &record, &workflow).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM claims", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(record.authorization.same_uid_opt_in);
+        let mut changed = record.clone();
+        changed.authorization.same_uid_opt_in = false;
+        assert!(thala_store::write::submit_smoke_claim(&connection, &changed, &workflow).is_err());
     }
 
     fn status_result(root: &Path, claim: &str) -> Result<String, CliError> {

@@ -172,3 +172,72 @@ thala_ctl_restart() {
     thala_ctl_up --resume-fresh
   fi
 }
+
+thala_ctl_direct_up() {
+  if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    printf 'OK up --fresh|--resume-fresh [--intake-closed] [--installer-run ID] [--expect-volume-key KEY]\n'
+    return 0
+  fi
+  local mode="" run_label="" expect="" state_dir state_db marker parsed key state active=0
+  while (($#)); do
+    case "$1" in
+      --fresh|--resume-fresh)
+        [[ -z "$mode" ]] || thala_ctl_usage "up 只能指定一種模式"
+        mode="$1" ;;
+      --intake-closed) ;;
+      --installer-run|--expect-volume-key)
+        local option="$1"
+        shift
+        [[ -n "${1:-}" ]] || thala_ctl_usage "up ${option} 需要值"
+        if [[ "$option" == --installer-run ]]; then run_label="$1"; else expect="$1"; fi ;;
+      *) thala_ctl_usage "up 未知參數 $1" ;;
+    esac
+    shift
+  done
+  [[ -n "$mode" ]] || thala_ctl_usage "up 需要 --fresh 或 --resume-fresh"
+  thala_ctl_direct_systemctl cat "$THALA_DIRECT_UNIT" >/dev/null 2>&1 || thala_ctl_refused "unit 尚未安裝；首次安裝請使用 up --fresh（a4ctl-boot）或 scripts/direct/user-unit.py install"
+  thala_ctl_direct_preflight_check
+  thala_ctl_disk_guard_check
+  state_dir="$(thala_ctl_config_value paths.state_dir)" || thala_ctl_failed "無法讀取 state 目錄"
+  state_db="$(thala_ctl_config_value paths.state_db)" || thala_ctl_failed "無法讀取 state database 路徑"
+  marker="$state_dir/volume-set.json"
+  if thala_ctl_direct_systemctl is-active --quiet "$THALA_DIRECT_UNIT"; then active=1; fi
+  if [[ "$mode" == --fresh ]]; then
+    [[ ! -e "$state_db" && ! -e "$marker" && "$active" == 0 ]] || thala_ctl_refused "部署已有狀態或 unit 已啟動"
+  else
+    if [[ -n "$run_label" && -e "$THALA_HOST_ROOT/installer-run" ]]; then
+      [[ "$(cat -- "$THALA_HOST_ROOT/installer-run")" == "$run_label" ]] || thala_ctl_refused "installer-run 不符"
+    fi
+    if [[ -n "$expect" && -e "$marker" ]]; then
+      parsed="$(thala_ctl_read_volume_key)" || thala_ctl_failed "無法讀取 volume-set key"
+      key="$(printf '%s\n' "$parsed" | sed -n '1p')"
+      [[ "$key" == "$expect" ]] || thala_ctl_refused "volume-set key 不符"
+    fi
+  fi
+  if [[ "$mode" == --fresh && -n "$run_label" ]]; then
+    local temp
+    temp="$(mktemp "$THALA_HOST_ROOT/.installer-run.XXXXXX")" || thala_ctl_failed "無法建立 installer-run 暫存檔"
+    if ! (umask 077; printf '%s\n' "$run_label" > "$temp" && chmod 0600 "$temp" && mv -f -- "$temp" "$THALA_HOST_ROOT/installer-run"); then
+      rm -f -- "$temp"
+      thala_ctl_failed "無法寫入 installer-run"
+    fi
+  fi
+  if (( ! active )); then
+    thala_ctl_direct_systemctl start "$THALA_DIRECT_UNIT" || thala_ctl_failed "無法啟動 unit"
+  fi
+  local timeout="${THALA_HEALTH_TIMEOUT_SECS:-120}" deadline status
+  [[ "$timeout" =~ ^[0-9]+$ ]] || thala_ctl_usage "健康等待時間無效"
+  deadline=$((SECONDS + timeout))
+  while :; do
+    status=0
+    thala_ctl_exec_raw health >/dev/null 2>&1 || status=$?
+    if [[ "$status" == 0 || "$status" == 2 ]]; then break; fi
+    (( SECONDS < deadline )) || thala_ctl_timeout "等待 health 逾時"
+    sleep 1
+  done
+  parsed="$(thala_ctl_read_volume_key)" || thala_ctl_failed "unit 已啟動但讀不到 volume-set key"
+  key="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  state="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  [[ -z "$expect" || "$key" == "$expect" ]] || thala_ctl_refused "volume-set key 不符"
+  thala_ctl_ok "unit=${THALA_DIRECT_UNIT} volume_set=${key} state=${state}"
+}

@@ -1,6 +1,7 @@
 use super::host::{atomic_json, checked_path, io_error, nonce, target::CtlTarget};
 use super::smoke_submit::{prepare_smoke_submit, verify_smoke_submit};
 use super::*;
+use crate::cli_m4::post_install_facts::PostInstallFactsRecord;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -280,6 +281,37 @@ impl InstallTargetPort for DirectTargetRecord {
                 return Err(fail());
             }
         }
+        Ok(())
+    }
+    fn post_install_facts(
+        &self,
+        target_branch: &str,
+    ) -> Result<PostInstallFactsRecord, InstallerError> {
+        let output = self.ctl.command(&[
+            "exec",
+            "admin",
+            "post-install-facts",
+            "--target-branch",
+            target_branch,
+        ])?;
+        let json = output.find('{').map(|i| &output[i..]).unwrap_or(&output);
+        serde_json::from_str(json).map_err(|e| InstallerError::Adapter(e.to_string()))
+    }
+    fn runtime_instance_id(&self) -> Result<String, InstallerError> {
+        let output = self.ctl.command(&["exec", "status", "--runtime"])?;
+        let json = output.find('{').map(|i| &output[i..]).unwrap_or(&output);
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| InstallerError::Adapter(e.to_string()))?;
+        value
+            .get("runtime_instance_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| InstallerError::Adapter("缺少 runtime 實例識別".into()))
+    }
+    fn restart(&self) -> Result<(), InstallerError> {
+        self.ctl
+            .command_timeout(&["restart"], Duration::from_secs(600))?;
         Ok(())
     }
     fn deployment_identity(&self) -> Result<Option<String>, InstallerError> {

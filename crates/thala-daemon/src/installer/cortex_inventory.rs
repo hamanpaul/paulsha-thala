@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn home_expanded_absolute_path_cannot_bypass_shared_parent() {
-        for p in ["/home/u/.agents/state", "/root/.agents"] {
+        for p in ["/Users/u/.agents/state", "/root/.agents"] {
             let why = validate_entry(&file(p)).unwrap_err();
             assert!(why.contains(&RejectionReason::SharedParent), "{p}");
         }

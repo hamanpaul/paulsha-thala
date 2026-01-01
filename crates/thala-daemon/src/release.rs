@@ -866,7 +866,7 @@ fn install(
             .as_deref()
             .ok_or_else(|| invalid("install requires source"))?,
     );
-    let builtin = source == Path::new("/opt/thala/bin/thala-core");
+    let builtin = source == crate::release_seed::builtin_paths(config).core;
     if builtin {
         return install_builtin_image(config).map(|v| v.0);
     }
@@ -1019,12 +1019,8 @@ pub(crate) fn runtime_facts(
     })
 }
 fn install_builtin_image(config: &DaemonConfig) -> io::Result<(ReleaseManifestRecord, BuildId)> {
-    crate::release_seed::install_image(
-        Path::new(&config.paths.release_root),
-        Path::new("/opt/thala/builtin-release"),
-        Path::new("/opt/thala/bin/thala-core"),
-        Some((0, 0)),
-    )
+    let paths = crate::release_seed::builtin_paths(config);
+    crate::release_seed::install_image(&paths.releases, &paths.builtin, &paths.core, Some((0, 0)))
 }
 fn terminal(state: PromotionStateKind) -> bool {
     matches!(
@@ -2821,6 +2817,38 @@ mod tests {
         assert!(open_source(root, &root.join("safe/core")).is_ok());
         fs::hard_link(root.join("safe/core"), root.join("hard")).unwrap();
         assert!(open_source(root, &root.join("safe/core")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a2builtin_install_builtin_source_follows_program_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_str().unwrap();
+        let mut config = fixture_config(root);
+        config.paths.program_root = format!("{root}/prog");
+        let request = |source: String| ReleaseRequestRecord {
+            kind: ReleaseRequestKind::Install,
+            release: None,
+            source_path: Some(source),
+            expect_source_tree: None,
+            approved_sha256: None,
+            origin: "fixture".into(),
+            requested_seq: Seq(1),
+        };
+        // 以 <program_root>/bin/thala-core 為來源：走 builtin 路徑，不要求 --expect-source-tree。
+        let error = install(&config, &request(format!("{root}/prog/bin/thala-core"))).unwrap_err();
+        let text = error.to_string();
+        assert!(!text.contains("--expect-source-tree"), "{text}");
+        assert!(
+            text.contains("prog/builtin-release/manifest.json"),
+            "{text}"
+        );
+        // 寫死的 /opt/thala 不再被視為 builtin。
+        let error = install(&config, &request("/opt/thala/bin/thala-core".into())).unwrap_err();
+        assert!(
+            error.to_string().contains("--expect-source-tree"),
+            "{error}"
+        );
     }
 
     fn fixture_config(root: &str) -> DaemonConfig {

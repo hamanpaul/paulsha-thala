@@ -62,7 +62,7 @@ pub fn open_or_init(
 
     verify_core_database_ownership(config, true)?;
     let seeded_release = if config.deployment == DeploymentKind::Container {
-        Some(crate::release_seed::seed_builtin()?)
+        Some(crate::release_seed::seed_builtin(config)?)
     } else {
         None
     };

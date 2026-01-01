@@ -8877,7 +8877,7 @@ pub fn scheduling_candidates(
 /// 凍結 stage 的固定模型：`job::frozen_ready_job` 的模型，且授權與策略仍允許。
 /// 只有下列原因單獨或同時出現不構成改選：QuotaUnknownGuardNotEvaluated、RateLimited、
 /// SubscriptionSlotsFull、ProviderCapacityFull、ReserveFloorRefused、GuardLineReached；
-/// 全域／worktree 滿格不會產生排除原因。其他排除原因成立則回 None（走原本選模）。
+/// 啟動中另忽略策略模型、角色、下限及 reviewer 守門線的變動；其他原因仍走原本選模。
 fn frozen_ready_model(
     facts: &ClaimFacts,
     stage: &Stage,
@@ -8915,15 +8915,23 @@ fn frozen_ready_model(
         .reasons
         .iter()
         .all(|r| {
-            matches!(
-                r.kind,
-                Kind::QuotaUnknownGuardNotEvaluated
-                    | Kind::RateLimited
-                    | Kind::SubscriptionSlotsFull
-                    | Kind::ProviderCapacityFull
-                    | Kind::ReserveFloorRefused
-                    | Kind::GuardLineReached
-            )
+            (facts.launch_pending_jobs.contains(&job.r#ref)
+                && matches!(
+                    r.kind,
+                    Kind::TierUnknown
+                        | Kind::RoleMismatch
+                        | Kind::BelowRoleMinTier
+                        | Kind::ReviewerHeadroomMissing
+                ))
+                || matches!(
+                    r.kind,
+                    Kind::QuotaUnknownGuardNotEvaluated
+                        | Kind::RateLimited
+                        | Kind::SubscriptionSlotsFull
+                        | Kind::ProviderCapacityFull
+                        | Kind::ReserveFloorRefused
+                        | Kind::GuardLineReached
+                )
         })
         .then(|| model.clone())
 }

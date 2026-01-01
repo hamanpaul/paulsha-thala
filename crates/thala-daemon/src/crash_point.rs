@@ -26,6 +26,7 @@ pub enum CrashPoint {
     CoreCandidateAcceptedBeforeRefIntent,
     WorktreeAfterRefPersistedBeforeDeleted,
     WorktreeAfterDeletedBeforeRemove,
+    CoreDispatchBeforeCommit,
     CoreDispatchAfterCommit,
     CoreInitBeforeCommit,
 }

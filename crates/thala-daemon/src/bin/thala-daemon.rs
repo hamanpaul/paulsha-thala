@@ -3173,6 +3173,7 @@ fn parse_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint
         "core_candidate_accepted_before_ref_intent" => C::CoreCandidateAcceptedBeforeRefIntent,
         "worktree_after_ref_persisted_before_deleted" => C::WorktreeAfterRefPersistedBeforeDeleted,
         "worktree_after_deleted_before_remove" => C::WorktreeAfterDeletedBeforeRemove,
+        "core_dispatch_before_commit" => C::CoreDispatchBeforeCommit,
         "core_dispatch_after_commit" => C::CoreDispatchAfterCommit,
         "core_init_before_commit" => C::CoreInitBeforeCommit,
         _ => return None,

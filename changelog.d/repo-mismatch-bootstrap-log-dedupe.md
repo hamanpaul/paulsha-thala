@@ -1,0 +1,1 @@
+Core tick 對同一 claim 的 repo mismatch 與 `gate bootstrap failed` 日誌去重：同一狀態每 tick 只印一次；訊息內容改變，或狀態恢復（repo id 符合、bootstrap 成功）後再出現，才重新印出；claim 離開 open 集合時清除去重狀態。略過 claim 與 bootstrap 失敗後照常進入 `process_claim` 的流程不變。

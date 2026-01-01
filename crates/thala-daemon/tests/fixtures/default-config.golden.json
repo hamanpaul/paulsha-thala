@@ -249,6 +249,10 @@
           "auth_required"
         ],
         [
+          "access token could not be refreshed",
+          "auth_required"
+        ],
+        [
           "sandbox denied",
           "sandbox_denied"
         ],
@@ -342,6 +346,10 @@
         ],
         [
           "auth required",
+          "auth_required"
+        ],
+        [
+          "401",
           "auth_required"
         ],
         [

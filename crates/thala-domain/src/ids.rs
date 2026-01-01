@@ -826,6 +826,40 @@ mod tests {
     }
 
     #[test]
+    fn non_empty_string_unicode_whitespace_and_preservation() {
+        // 純 Unicode 空白：constructor 與 JSON deserialize 都必須拒絕。
+        for blank in [
+            "\u{3000}",
+            "\u{3000}\u{3000}",
+            "\u{00A0}",
+            "\u{00A0}\u{3000}\u{00A0}",
+            " \u{3000}\u{00A0}\t\u{3000} ",
+        ] {
+            assert_eq!(
+                NonEmptyString::new(blank),
+                Err(DomainError::EmptyString),
+                "constructor 應拒絕純 Unicode 空白 {blank:?}"
+            );
+            let json = serde_json::to_string(blank).unwrap();
+            assert!(
+                serde_json::from_str::<NonEmptyString>(&json).is_err(),
+                "deserialize 應拒絕純 Unicode 空白 {blank:?}"
+            );
+        }
+
+        // 含中文與前後空白的有效原因：完整位元組原樣保留，不得 trim。
+        let raw = "\u{3000}原因：測試 候選 版本\u{00A0} ";
+        let value = NonEmptyString::new(raw).unwrap();
+        assert_eq!(value.as_str(), raw);
+        assert_eq!(value.as_str().as_bytes(), raw.as_bytes());
+        assert_eq!(value.to_string(), raw);
+        let json = serde_json::to_string(&value).unwrap();
+        let back: NonEmptyString = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.as_str().as_bytes(), raw.as_bytes());
+        assert_eq!(back, value);
+    }
+
+    #[test]
     fn domain_error_display_uses_unified_domain_names() {
         assert_eq!(
             DomainError::DuplicateAgentModel.to_string(),

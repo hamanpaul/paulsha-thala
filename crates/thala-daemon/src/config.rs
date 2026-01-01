@@ -616,10 +616,44 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
+/// 設定載入失敗的分類，放在 `io::Error` 的 inner 裡讓 CLI 區分解析與驗證失敗。
+/// 讀取失敗（OS 錯誤）不包這層，維持原本的 `io::Error`。
+#[derive(Debug)]
+pub(crate) enum ConfigLoadFailure {
+    /// JSON 語法損壞或型別不符；`message` 是 serde 原文，可能帶出設定值，CLI 不得輸出。
+    Parse {
+        line: usize,
+        column: usize,
+        message: String,
+    },
+    /// `validate()` 的訊息原文。
+    Invalid(String),
+}
+
+impl std::fmt::Display for ConfigLoadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse { message, .. } | Self::Invalid(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ConfigLoadFailure {}
+
 /// Load a JSON configuration without expanding or reading environment variables.
 pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
-    let mut config: DaemonConfig = serde_json::from_reader(File::open(path)?)
-        .map_err(|error| invalid_config(error.to_string()))?;
+    let mut config: DaemonConfig = serde_json::from_reader(File::open(path)?).map_err(|error| {
+        // I/O 類錯誤（例如讀取目錄）維持原本的 io::Error，不當成解析失敗。
+        if error.is_io() {
+            return io::Error::from(error);
+        }
+        let failure = ConfigLoadFailure::Parse {
+            line: error.line(),
+            column: error.column(),
+            message: error.to_string(),
+        };
+        io::Error::new(io::ErrorKind::InvalidData, failure)
+    })?;
     if config.deployment == DeploymentKind::Local {
         if config.paths.credential_source_dir == default_credential_source_dir() {
             config.paths.credential_source_dir = config.paths.credential_source_home.clone();
@@ -637,7 +671,9 @@ pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
                 .into_owned();
         }
     }
-    config.validate()?;
+    config.validate().map_err(|error| {
+        io::Error::new(error.kind(), ConfigLoadFailure::Invalid(error.to_string()))
+    })?;
     Ok(config)
 }
 

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cli_m5::ops::{audit_ops_receipts_scoped, load_ops_actions};
-use crate::config::{load_config, DaemonConfig};
+use crate::config::{load_config, ConfigLoadFailure, DaemonConfig};
 use clap::{Args, Parser, Subcommand};
 use rusqlite::OptionalExtension;
 use thala_domain::authorization::{ApiFallback, Authorization, IndependenceRequirement};
@@ -276,6 +276,20 @@ pub fn run(
     )
 }
 
+/// 設定載入失敗的第二行診斷。只帶分類與位置、欄位名或 validate 訊息，不帶設定內容或 OS 錯誤全文。
+fn config_load_diagnostic(error: &io::Error) -> String {
+    match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ConfigLoadFailure>())
+    {
+        Some(ConfigLoadFailure::Parse { line, column, .. }) => {
+            format!("診斷：解析：line {line} column {column}")
+        }
+        Some(ConfigLoadFailure::Invalid(message)) => format!("診斷：驗證：{message}"),
+        None => format!("診斷：讀取：{:?}", error.kind()),
+    }
+}
+
 fn run_with_output(
     arguments: impl IntoIterator<Item = OsString>,
     config_from_environment: Option<OsString>,
@@ -315,9 +329,10 @@ fn run_with_output(
         return 2;
     };
     let config = match load_config(config_path) {
-        Ok(config) if config.validate().is_ok() => config,
-        _ => {
+        Ok(config) => config,
+        Err(error) => {
             let _ = writeln!(stderr, "設定檔無法讀取或內容無效");
+            let _ = writeln!(stderr, "{}", config_load_diagnostic(&error));
             return 4;
         }
     };
@@ -2898,5 +2913,140 @@ mod p13_doctor_tests {
             .detail
             .starts_with("error: worktree scan:"));
         assert!(serde_json::to_string(&doctor).unwrap().contains("error:"));
+    }
+}
+
+#[cfg(test)]
+mod config_load_diagnostic_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::io::Cursor;
+
+    /// 放進設定值的標記；診斷與 stdout／stderr 都不得出現它。
+    const SECRET_MARKER: &str = "SECRET-MARKER-7f3a";
+
+    fn valid_config_json(root: &str, repo_dir: &str, discovery_concurrency: Value) -> Value {
+        json!({
+            "paths": {
+                "state_dir": root,
+                "state_db": format!("{root}/state.sqlite"),
+                "runtime_root": root,
+                "worktree_root": root,
+                "isolation_root": root,
+                "job_home_root": root,
+                "skill_mount_root": root,
+                "skills_root": root,
+                "skill_cache_root": root,
+                "credential_source_home": root,
+                "monitor_endpoint": root
+            },
+            "repo_dir": repo_dir,
+            "harness_tables": [],
+            "persona_uids": {},
+            "core_uid": null,
+            "same_uid_execution_enabled": false,
+            "discovery_concurrency": discovery_concurrency,
+            "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {},
+            "gate_timeout_secs": 1,
+            "straggler_grace_secs": 1,
+            "kill_grace_secs": 1,
+            "retention_secs": 1,
+            "tick_interval_ms": 10,
+            "worktree_capacity": 1,
+            "job_git_identity": ["CLI Test", "cli-test@example.invalid"],
+            "powershell_bin": "pwsh",
+            "inherited_env": {},
+            "toolchain_executables": {}
+        })
+    }
+
+    /// 以 run_with_output 執行 status，回傳 (退出碼, stdout, stderr)。
+    fn run_status(config_path: &Path) -> (u8, String, String) {
+        let mut stdout = Cursor::new(Vec::new());
+        let mut stderr = Cursor::new(Vec::new());
+        let code = run_with_output(
+            [
+                OsString::from("--config"),
+                config_path.as_os_str().to_owned(),
+                OsString::from("status"),
+            ],
+            None,
+            BTreeMap::new(),
+            &mut stdout,
+            &mut stderr,
+        );
+        (
+            code,
+            String::from_utf8(stdout.into_inner()).unwrap(),
+            String::from_utf8(stderr.into_inner()).unwrap(),
+        )
+    }
+
+    /// 首行維持不變、退出碼 4、stdout 為空，回傳第二行診斷。
+    fn assert_config_failure(code: u8, stdout: &str, stderr: &str) -> String {
+        assert_eq!(code, 4, "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(!stderr.contains(SECRET_MARKER), "{stderr}");
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines.len(), 2, "{stderr}");
+        assert_eq!(lines[0], "設定檔無法讀取或內容無效");
+        assert!(lines[1].starts_with("診斷："), "{stderr}");
+        lines[1].to_owned()
+    }
+
+    #[test]
+    fn missing_config_path_reports_read_diagnostic() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let config_path = directory.path().join("missing.json");
+
+        let (code, stdout, stderr) = run_status(&config_path);
+        let diagnostic = assert_config_failure(code, &stdout, &stderr);
+
+        assert_eq!(diagnostic, "診斷：讀取：NotFound");
+    }
+
+    #[test]
+    fn broken_json_reports_parse_diagnostic_with_position() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let config_path = directory.path().join("config.json");
+        fs::write(&config_path, format!("{{\"paths\": {SECRET_MARKER}")).unwrap();
+
+        let (code, stdout, stderr) = run_status(&config_path);
+        let diagnostic = assert_config_failure(code, &stdout, &stderr);
+
+        assert!(diagnostic.starts_with("診斷：解析：line "), "{diagnostic}");
+        assert!(diagnostic.contains(" column "), "{diagnostic}");
+        assert!(!diagnostic.contains(SECRET_MARKER), "{diagnostic}");
+    }
+
+    #[test]
+    fn mistyped_value_reports_parse_diagnostic_without_echoing_value() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let root = directory.path().to_string_lossy().into_owned();
+        let config_path = directory.path().join("config.json");
+        let config = valid_config_json(&root, &root, json!(SECRET_MARKER));
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let (code, stdout, stderr) = run_status(&config_path);
+        let diagnostic = assert_config_failure(code, &stdout, &stderr);
+
+        assert!(diagnostic.starts_with("診斷：解析：line "), "{diagnostic}");
+        assert!(diagnostic.contains(" column "), "{diagnostic}");
+        assert!(!diagnostic.contains(SECRET_MARKER), "{diagnostic}");
+    }
+
+    #[test]
+    fn empty_repo_dir_reports_validation_diagnostic() {
+        let directory = tempfile::tempdir().expect("temporary config directory");
+        let root = directory.path().to_string_lossy().into_owned();
+        let config_path = directory.path().join("config.json");
+        let config = valid_config_json(&root, "", json!(1));
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        let (code, stdout, stderr) = run_status(&config_path);
+        let diagnostic = assert_config_failure(code, &stdout, &stderr);
+
+        assert_eq!(diagnostic, "診斷：驗證：repo_dir must not be empty");
     }
 }

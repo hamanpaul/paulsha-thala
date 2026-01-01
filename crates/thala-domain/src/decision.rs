@@ -130,6 +130,27 @@ pub fn decision_for_answer(
         });
     }
     match (question, answer) {
+        (
+            Q::SplitPlan {
+                plan,
+                revision,
+                digest,
+            },
+            AnswerRecord::Approve,
+        ) => {
+            let (output, _) = crate::next_step::plan_review::latest_output(facts)
+                .ok_or(AnswerError::AnswerNotApplicable)?;
+            if output.id != *plan
+                || output.revision != *revision
+                || Digest::of(&output) != *digest
+                || !crate::next_step::plan_review::sizing_needs_answer(facts, &output)
+            {
+                return Err(AnswerError::AnswerNotApplicable);
+            }
+            Ok(DecisionKind::BlockedResolved {
+                reason_resolved: crate::next_step::plan_review::sizing_resolution(&output),
+            })
+        }
         (Q::FinalApproval(id), AnswerRecord::Approve) => {
             let ship = facts
                 .ship_candidates

@@ -959,3 +959,103 @@ fn m5_fixpkg_d_high_tier_planner_has_different_model_reviewer_without_tier_filte
     assert_ne!(review.agent_model, facts.jobs[0].agent_model);
     assert_eq!(counts(&connection), (0, 0));
 }
+
+#[test]
+fn sizing_without_child_allowance_asks_before_review_or_build() {
+    let (mut repo, _connection, mut facts, mut plan, config) = fixture(false);
+    facts.authorization.child_claim_allowance = None;
+    plan.planning_risk.sizing_not_green = true;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let connection =
+        thala_store::connection::open_path(&repo.dir.path().join("sizing.db")).unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    tick(&mut repo, &connection, &facts, &config);
+    let persisted = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert!(!persisted
+        .jobs
+        .iter()
+        .any(|job| matches!(job.persona, Persona::Reviewer | Persona::Builder)));
+    assert!(persisted.plan.is_none());
+    let Derivation::Continue(step) =
+        derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("claim must remain open");
+    };
+    assert!(
+        step.actions()
+            .iter()
+            .any(|action| matches!(action, NextAction::AskMainAgent(_))),
+        "expected a split question: {:?}",
+        step.actions()
+    );
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, NextAction::ReadyJob(_))),
+        "must not dispatch: {:?}",
+        step.actions()
+    );
+    let question = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::AskMainAgent(question) => Some(question.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let kind = thala_domain::decision::decision_for_answer(
+        &question,
+        &thala_domain::decision::AnswerRecord::Approve,
+        &facts,
+    )
+    .unwrap();
+    facts.decisions.push(thala_domain::decision::Decision {
+        id: "sizing-answer".into(),
+        claim: Some(facts.claim.id.clone()),
+        kind,
+        seq: Seq(200),
+    });
+    let Derivation::Continue(step) =
+        derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("claim must remain open")
+    };
+    assert!(step.actions().iter().any(
+        |action| matches!(action, NextAction::ReadyJob(job) if job.persona == Persona::Reviewer)
+    ));
+    plan.revision += 1;
+    facts.pending_results[0].outcome = JobOutcome::Completed {
+        payload: serde_json::to_value(&plan).unwrap(),
+    };
+    let Derivation::Continue(step) =
+        derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("claim must remain open")
+    };
+    assert!(
+        step.actions()
+            .iter()
+            .any(|action| matches!(action, NextAction::AskMainAgent(_))),
+        "new plan requires a new answer"
+    );
+}
+
+#[test]
+fn sizing_question_does_not_change_unmarked_plan_review() {
+    let (mut repo, _, facts, _, config) = fixture(true);
+    let Derivation::Continue(step) =
+        derive_core_step(&facts, &mut repo.cli, &config.harness_tables)
+    else {
+        panic!("claim must remain open");
+    };
+    assert!(step.actions().iter().any(
+        |action| matches!(action, NextAction::ReadyJob(job) if job.persona == Persona::Reviewer)
+    ));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::AskMainAgent(thala_domain::next_step::Question::SplitPlan { .. })
+    )));
+}

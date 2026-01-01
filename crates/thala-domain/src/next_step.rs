@@ -1824,6 +1824,11 @@ pub(crate) fn is_conflict_builder_unchanged_block(reason: &BlockedReason) -> boo
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Question {
+    SplitPlan {
+        plan: crate::ids::PlanId,
+        revision: u32,
+        digest: Digest,
+    },
     ApproveSpecChange {
         evidence: EvidenceId,
     },

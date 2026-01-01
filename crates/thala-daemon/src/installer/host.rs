@@ -956,6 +956,15 @@ pub(super) struct Cli {
 }
 #[derive(Subcommand)]
 pub(super) enum Command {
+    #[cfg(any(feature = "test-support", feature = "replacement-install"))]
+    Freeze {
+        #[arg(long, value_parser = ["cortex"])]
+        legacy: String,
+        #[arg(long)]
+        draft: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     Run {
         #[arg(long, value_parser = ["fixture", "cortex"])]
         legacy: String,
@@ -1073,6 +1082,36 @@ fn run_cli_inner(
         eprintln!("缺少子命令");
         return 2;
     };
+    #[cfg(any(feature = "test-support", feature = "replacement-install"))]
+    if let Command::Freeze {
+        ref draft, ref out, ..
+    } = command
+    {
+        let draft = if draft.is_absolute() {
+            draft.clone()
+        } else {
+            current_dir.join(draft)
+        };
+        let out = if out.is_absolute() {
+            out.clone()
+        } else {
+            current_dir.join(out)
+        };
+        return match super::cortex_freeze::freeze(
+            &draft,
+            &out,
+            environment.get("PATH").map(std::ffi::OsStr::new),
+        ) {
+            Ok(digest) => {
+                println!("FROZEN sha256={digest} path={}", out.display());
+                0
+            }
+            Err(error) => {
+                eprintln!("REFUSED {error}");
+                4
+            }
+        };
+    }
     #[cfg(all(feature = "replacement-install", not(feature = "test-support")))]
     if matches!(command, Command::Run { ref legacy, .. } if legacy != "cortex") {
         eprintln!("此產物只支援 cortex");
@@ -1257,7 +1296,9 @@ fn dispatch_with_target(
                     false,
                     true,
                 ),
-                Command::Status | Command::Signoff { .. } => unreachable!(),
+                Command::Status | Command::Signoff { .. } | Command::Freeze { .. } => {
+                    unreachable!()
+                }
             };
             let root = if root.is_absolute() {
                 root

@@ -7,9 +7,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
+type InventoryComponents = Vec<(OsString, u64, u64)>;
+struct InventoryPreflight {
+    changed: Vec<String>,
+    components: InventoryComponents,
+    removals: Vec<(InventoryComponents, bool)>,
+}
 pub(in crate::installer) struct Root {
     directory: File,
     device: u64,
@@ -280,6 +286,148 @@ impl Root {
         fs::remove_file(&link).map_err(error)?;
         parent.sync_all().map_err(error)
     }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn unlink_socket(
+        &self,
+        path: &str,
+        device: u64,
+        inode: u64,
+    ) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        let path = anchor(&parent).join(name);
+        let m = fs::symlink_metadata(&path).map_err(error)?;
+        if !m.file_type().is_socket()
+            || m.dev() != self.device
+            || m.dev() != device
+            || m.ino() != inode
+        {
+            return Err(InstallerError::OutsideRoot);
+        }
+        fs::remove_file(path).map_err(error)?;
+        parent.sync_all().map_err(error)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::installer) fn remove_inventory_dir(
+        &self,
+        path: &str,
+        device: u64,
+        inode: u64,
+        allowed_children: &[String],
+    ) -> Result<(), InstallerError> {
+        let (parent, name) = self.parent(Path::new(path))?;
+        let mut state = InventoryPreflight {
+            changed: Vec::new(),
+            components: Vec::new(),
+            removals: Vec::new(),
+        };
+        let result = (|| {
+            let target = anchor(&parent).join(&name);
+            let m = fs::symlink_metadata(&target).map_err(error)?;
+            if !m.is_dir() || m.dev() != self.device || m.dev() != device || m.ino() != inode {
+                return Err(InstallerError::OutsideRoot);
+            }
+            self.inventory_preflight(
+                &parent,
+                &name,
+                Path::new(path),
+                Some((allowed_children, device, inode)),
+                &mut state,
+            )?;
+            for (components, is_directory) in &state.removals {
+                let mut current = parent.try_clone().map_err(error)?;
+                for (name, device, inode) in &components[..components.len() - 1] {
+                    let next = directory(&anchor(&current).join(name))?;
+                    let m = next.metadata().map_err(error)?;
+                    self.validate(&m)?;
+                    if m.dev() != *device || m.ino() != *inode {
+                        return Err(InstallerError::OutsideRoot);
+                    }
+                    current = next;
+                }
+                let (name, device, inode) = components.last().ok_or(InstallerError::OutsideRoot)?;
+                let item = anchor(&current).join(name);
+                let m = fs::symlink_metadata(&item).map_err(error)?;
+                self.validate(&m)?;
+                if m.dev() != *device || m.ino() != *inode || m.is_dir() != *is_directory {
+                    return Err(InstallerError::OutsideRoot);
+                }
+                if *is_directory {
+                    fs::remove_dir(item).map_err(error)?;
+                } else {
+                    fs::remove_file(item).map_err(error)?;
+                }
+            }
+            parent.sync_all().map_err(error)
+        })();
+        result.map_err(|e| {
+            if state.changed.is_empty() {
+                e
+            } else {
+                InstallerError::Adapter(format!(
+                    "{e}; 已補權限的目錄：{}",
+                    state.changed.join(", ")
+                ))
+            }
+        })
+    }
+
+    fn inventory_preflight(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        display: &Path,
+        allowed: Option<(&[String], u64, u64)>,
+        state: &mut InventoryPreflight,
+    ) -> Result<(), InstallerError> {
+        let path = anchor(parent).join(name);
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(error)?;
+        let m = file.metadata().map_err(error)?;
+        self.validate(&m)?;
+        if let Some((_, device, inode)) = allowed {
+            if !m.is_dir() || m.dev() != device || m.ino() != inode {
+                return Err(InstallerError::OutsideRoot);
+            }
+        }
+        state.components.push((name.to_owned(), m.dev(), m.ino()));
+        if m.is_dir() {
+            if m.mode() & 0o700 != 0o700 {
+                fs::set_permissions(
+                    anchor(&file),
+                    fs::Permissions::from_mode((m.mode() & 0o7777) | 0o700),
+                )
+                .map_err(error)?;
+                state.changed.push(display.to_string_lossy().into_owned());
+            }
+            let child = directory(&path)?;
+            let opened = child.metadata().map_err(error)?;
+            if opened.dev() != m.dev() || opened.ino() != m.ino() {
+                return Err(InstallerError::OutsideRoot);
+            }
+            let entries = fs::read_dir(anchor(&child))
+                .map_err(error)?
+                .map(|e| e.map(|e| e.file_name()).map_err(error))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some((allowed, _, _)) = allowed {
+                if entries
+                    .iter()
+                    .any(|name| !allowed.iter().any(|item| name == OsStr::new(item)))
+                {
+                    return Err(InstallerError::OutsideRoot);
+                }
+            }
+            for entry in entries {
+                self.inventory_preflight(&child, &entry, &display.join(&entry), None, state)?;
+            }
+        }
+        state.removals.push((state.components.clone(), m.is_dir()));
+        state.components.pop();
+        Ok(())
+    }
     fn dir(&self, path: &Path) -> Result<File, InstallerError> {
         let (parent, name) = self.parent(path)?;
         let file = directory(&anchor(&parent).join(name))?;
@@ -521,5 +669,262 @@ mod in_directory_surface {
             .success());
         assert!(root.mode("workspace/fifo").is_err());
         assert!(root.set_mode("workspace/fifo", dev, ino, 0).is_err());
+    }
+    #[test]
+    fn inventory_many_files_under_fd_limit() {
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 128; exec /proc/$PPID/exe --ignored --exact installer::rooted::in_directory_surface::inventory_fd_limit_child")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[test]
+    #[ignore = "由 inventory_many_files_under_fd_limit 在限制描述符數量的子程序執行"]
+    fn inventory_fd_limit_child() {
+        let (temp, root) = root_with_workspace();
+        let tree = temp.path().join("workspace/tree");
+        fs::create_dir(&tree).unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("file-{i}")).collect();
+        for name in &names {
+            fs::write(tree.join(name), b"data").unwrap();
+        }
+        let m = fs::metadata(&tree).unwrap();
+        root.remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &names)
+            .unwrap();
+        assert!(!tree.exists());
+    }
+    #[test]
+    fn inventory_many_directories_under_fd_limit() {
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("ulimit -n 128; exec /proc/$PPID/exe --ignored --exact installer::rooted::in_directory_surface::inventory_directories_fd_limit_child")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[test]
+    #[ignore = "由 inventory_many_directories_under_fd_limit 執行"]
+    fn inventory_directories_fd_limit_child() {
+        let (temp, root) = root_with_workspace();
+        let tree = temp.path().join("workspace/tree");
+        fs::create_dir(&tree).unwrap();
+        let names: Vec<String> = (0..200).map(|i| format!("dir-{i}")).collect();
+        for name in &names {
+            fs::create_dir(tree.join(name)).unwrap();
+            fs::write(tree.join(name).join("file"), b"data").unwrap();
+        }
+        let m = fs::metadata(&tree).unwrap();
+        root.remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &names)
+            .unwrap();
+        assert!(!tree.exists());
+    }
+    #[test]
+    fn inventory_socket_and_directory_contract() {
+        use std::os::unix::net::UnixListener;
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        let socket = ws.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let m = fs::symlink_metadata(&socket).unwrap();
+        assert!(root
+            .unlink_socket("workspace/socket", m.dev(), m.ino() + 1)
+            .is_err());
+        root.unlink_socket("workspace/socket", m.dev(), m.ino())
+            .unwrap();
+        let tree = ws.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(tree.join("locked")).unwrap();
+        fs::write(tree.join("locked/file"), b"x").unwrap();
+        fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0o0)).unwrap();
+        let m = fs::metadata(&tree).unwrap();
+        assert!(root
+            .remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &[])
+            .is_err());
+        root.remove_inventory_dir(
+            "workspace/tree",
+            m.dev(),
+            m.ino(),
+            &["locked".into(), "missing".into()],
+        )
+        .unwrap();
+        assert!(!tree.exists());
+    }
+    #[test]
+    fn inventory_refuses_unsafe_children_without_deletion() {
+        use std::os::unix::net::UnixListener;
+        for kind in ["symlink", "hardlink", "socket"] {
+            let (temp, root) = root_with_workspace();
+            let ws = temp.path().join("workspace");
+            let tree = ws.join("tree");
+            fs::create_dir(&tree).unwrap();
+            fs::create_dir(tree.join("locked")).unwrap();
+            fs::write(tree.join("locked/keep"), b"keep").unwrap();
+            let bad = tree.join("locked/bad");
+            let _listener = match kind {
+                "symlink" => {
+                    symlink("keep", &bad).unwrap();
+                    None
+                }
+                "hardlink" => {
+                    fs::hard_link(tree.join("locked/keep"), &bad).unwrap();
+                    None
+                }
+                _ => Some(UnixListener::bind(&bad).unwrap()),
+            };
+            fs::set_permissions(tree.join("locked"), fs::Permissions::from_mode(0o500)).unwrap();
+            let m = fs::metadata(&tree).unwrap();
+            let err = root
+                .remove_inventory_dir("workspace/tree", m.dev(), m.ino(), &["locked".into()])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("workspace/tree/locked"), "{err}");
+            assert!(tree.join("locked/keep").exists());
+            assert!(fs::symlink_metadata(&bad).is_ok());
+        }
+    }
+
+    #[test]
+    fn inventory_identity_and_socket_rejections() {
+        use std::os::unix::net::UnixListener;
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        let socket = ws.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let m = fs::symlink_metadata(&socket).unwrap();
+        assert!(matches!(
+            root.unlink_socket("workspace/socket", m.dev() + 1, m.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        fs::write(ws.join("file"), b"x").unwrap();
+        assert!(matches!(
+            root.unlink_socket("workspace/file", m.dev(), m.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        symlink(&socket, ws.join("link")).unwrap();
+        assert!(matches!(
+            root.unlink_socket("workspace/link", m.dev(), m.ino()),
+            Err(InstallerError::OutsideRoot)
+        ));
+        fs::create_dir(ws.join("tree")).unwrap();
+        let d = fs::metadata(ws.join("tree")).unwrap();
+        for (dev, ino) in [(d.dev() + 1, d.ino()), (d.dev(), d.ino() + 1)] {
+            assert!(matches!(
+                root.remove_inventory_dir("workspace/tree", dev, ino, &[]),
+                Err(InstallerError::OutsideRoot)
+            ));
+        }
+        symlink(&ws, temp.path().join("alias")).unwrap();
+        assert!(root
+            .remove_inventory_dir("alias/tree", d.dev(), d.ino(), &[])
+            .is_err());
+        assert!(root
+            .unlink_socket("alias/socket", m.dev(), m.ino())
+            .is_err());
+        assert!(socket.exists());
+        assert!(ws.join("tree").exists());
+        assert!(ws.join("file").exists());
+    }
+    #[test]
+    fn inventory_permissions_and_allowlist_preserve_other_objects() {
+        let (temp, root) = root_with_workspace();
+        let ws = temp.path().join("workspace");
+        let tree = ws.join("tree");
+        let sibling_dir = ws.join("sibling");
+        let sibling_file = ws.join("sibling-file");
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(tree.join("read-search")).unwrap();
+        fs::create_dir(tree.join("no-access")).unwrap();
+        fs::write(tree.join("read-search/readonly"), b"readonly").unwrap();
+        fs::set_permissions(
+            tree.join("read-search/readonly"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(tree.join("read-search"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(tree.join("no-access"), fs::Permissions::from_mode(0o0)).unwrap();
+        fs::create_dir(&sibling_dir).unwrap();
+        fs::write(sibling_dir.join("contents"), b"directory contents").unwrap();
+        fs::write(&sibling_file, b"sibling contents").unwrap();
+        fs::set_permissions(&sibling_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&sibling_file, fs::Permissions::from_mode(0o640)).unwrap();
+        let modes = [
+            &temp.path(),
+            &ws.as_path(),
+            &sibling_dir.as_path(),
+            &sibling_file.as_path(),
+        ]
+        .map(|p| fs::metadata(p).unwrap().mode() & 0o7777);
+        let identity = fs::metadata(&tree).unwrap();
+        assert!(root
+            .remove_inventory_dir(
+                "workspace/tree",
+                identity.dev(),
+                identity.ino(),
+                &["read-search".into()]
+            )
+            .is_err());
+        assert_eq!(
+            fs::read(tree.join("read-search/readonly")).unwrap(),
+            b"readonly"
+        );
+        assert_eq!(
+            fs::metadata(tree.join("read-search")).unwrap().mode() & 0o7777,
+            0o500
+        );
+        assert_eq!(
+            fs::metadata(tree.join("no-access")).unwrap().mode() & 0o7777,
+            0
+        );
+        assert_eq!(
+            fs::metadata(tree.join("read-search/readonly"))
+                .unwrap()
+                .mode()
+                & 0o7777,
+            0o400
+        );
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 2);
+        assert_eq!(
+            [
+                &temp.path(),
+                &ws.as_path(),
+                &sibling_dir.as_path(),
+                &sibling_file.as_path()
+            ]
+            .map(|p| fs::metadata(p).unwrap().mode() & 0o7777),
+            modes
+        );
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"sibling contents");
+        assert_eq!(
+            fs::read(sibling_dir.join("contents")).unwrap(),
+            b"directory contents"
+        );
+        root.remove_inventory_dir(
+            "workspace/tree",
+            identity.dev(),
+            identity.ino(),
+            &[
+                "read-search".into(),
+                "no-access".into(),
+                "already-removed".into(),
+            ],
+        )
+        .unwrap();
+        assert!(!tree.exists());
+        assert_eq!(
+            [
+                &temp.path(),
+                &ws.as_path(),
+                &sibling_dir.as_path(),
+                &sibling_file.as_path()
+            ]
+            .map(|p| fs::metadata(p).unwrap().mode() & 0o7777),
+            modes
+        );
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"sibling contents");
+        assert_eq!(
+            fs::read(sibling_dir.join("contents")).unwrap(),
+            b"directory contents"
+        );
     }
 }

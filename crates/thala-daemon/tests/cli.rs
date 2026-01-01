@@ -1277,9 +1277,10 @@ fn s11_12_status_agents_equal_availability_table() {
             .iter()
             .filter(|agent| agent["subscription"] == "codex" || agent["subscription"] == "claude")
             .collect::<Vec<_>>();
+        // claude 3 個 + codex 4 個（出貨表宣告的模型數）
         assert_eq!(
             target.len(),
-            4,
+            7,
             "all declared dispatch models appear for {state}"
         );
         assert!(

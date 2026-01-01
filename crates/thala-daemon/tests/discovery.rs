@@ -1217,6 +1217,8 @@ fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
                 "acceptEdits",
                 "--add-dir",
                 skill_mount.as_str(),
+                "--disallowedTools",
+                "ScheduleWakeup,CronCreate,CronDelete,CronList,Monitor",
             ],
             // 提示由 agy wrapper 從 stdin 讀入後接在 -p 之後，argv 不含提示內容或路徑。
             HarnessKind::Agy => vec!["--model", model, "--output-format", "stream-json", "-p"],

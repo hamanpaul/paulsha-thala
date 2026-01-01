@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(table.harness, HarnessKind::Copilot);
         assert_eq!(table.subscription, "copilot");
         assert_eq!(table.executable_env, "THALA_COPILOT_BIN");
-        assert_eq!(table.models, ["mai-code-1.1-flash"]);
+        assert_eq!(table.models, ["mai-code-1.1-flash", "mai-code-2"]);
         assert_eq!(table.credential_files, ["copilot/token"]);
         assert_eq!(table.skill_support, SkillSupport::Unknown);
         assert!(!table.skill_usage_reporting);

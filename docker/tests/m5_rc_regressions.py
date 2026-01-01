@@ -80,8 +80,8 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid。
-                "c2be99b8d9ea035b15c18126aac1dfcee0154b567461f949b01a7a2d6b95dfe2",
+                # 納入 agy 額度與限流 markers 及 paths.program_root 後的無旗標基準；A3-1 再加入 judgment_uid、judgment_proxy_uid；harness 表對齊正式設定（claude-opus-5-5、codex 模型階梯、mai-code-2、launch_argv）。
+                "4195bc4fac0ae8d4ff4dbfbd0b8c223ecaed4391d9aa2e055555d5199636ebe0",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 

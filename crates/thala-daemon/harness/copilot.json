@@ -12,9 +12,9 @@
     ["blocked: non-interactive", "auth_required"],
     ["not authenticated", "auth_required"]
   ],
-  "models": ["mai-code-1.1-flash"],
+  "models": ["mai-code-1.1-flash", "mai-code-2"],
   "model_aliases": [],
-  "launch_argv": ["-p", "{prompt}", "--allow-all-tools", "--no-ask-user", "--no-auto-update", "--output-format", "json", "--no-custom-instructions", "--disable-builtin-mcps", "--secret-env-vars", "COPILOT_GITHUB_TOKEN", "--model", "{model}"],
+  "launch_argv": ["-p", "{prompt}", "--allow-all-tools", "--no-ask-user", "--no-auto-update", "--output-format", "json", "--no-custom-instructions", "--disable-builtin-mcps", "--secret-env-vars", "COPILOT_GITHUB_TOKEN", "--model", "{model}", "--reasoning-effort", "max"],
   "identity_pointer": null,
   "skill_support": "unknown",
   "skill_usage_reporting": false,

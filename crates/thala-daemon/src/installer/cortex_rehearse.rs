@@ -1,7 +1,7 @@
 //! D5 唯讀演練：只觀察、不簽核、不取鎖、不寫任何狀態，輸出一行 JSON 報告。
 //!
 //! 報告是給主控與 owner 看的事實，不是判定；各節獨立計算，某節出錯只記錄在該節。
-use super::cortex::CortexInstallConfigRecord;
+use super::cortex::{writers_can_restart, CortexInstallConfigRecord};
 use super::cortex_disable::DisableEntryKind;
 use super::cortex_disable_exec::{observe_disabled, HostOpsPort};
 use super::cortex_git_exec::GitPort;
@@ -103,47 +103,14 @@ fn authority(config: &CortexInstallConfigRecord, writer: &dyn WriterProbePort) -
 }
 
 fn writers(config: &CortexInstallConfigRecord, host: &mut impl HostOpsPort) -> Section {
-    let inventory = &config.adapter.disable_inventory;
-    let mut result: Vec<(String, bool)> = Vec::new();
-    let mut collect = |host: &mut dyn HostOpsPort| -> Result<(), String> {
-        for entry in &inventory.entries {
-            let value = match &entry.kind {
-                DisableEntryKind::UserTimer { unit, wants, .. } => {
-                    let f = host.unit(unit, Some(wants))?.facts;
-                    let wants_exists = f.wants_exists.ok_or("缺少 wants 狀態")?;
-                    f.unit_file_state != "disabled" || wants_exists || f.active_state != "inactive"
-                }
-                DisableEntryKind::UserService { unit, wants } => {
-                    let f = host.unit(unit, wants.as_deref())?.facts;
-                    let wants_exists = if wants.is_some() {
-                        f.wants_exists.ok_or("缺少 wants 狀態")?
-                    } else {
-                        false
-                    };
-                    f.unit_file_state != "disabled" || wants_exists
-                }
-                DisableEntryKind::ProgramCopy { path, .. } => {
-                    host.copy(path)?.mode & 0o7777 != 0
-                }
-            };
-            result.push((entry.id.clone(), value));
-        }
-        for process in host.processes()? {
-            let old = process.started_unix < inventory.migrated_since_unix
-                && inventory
-                    .legacy_command_fragments
-                    .iter()
-                    .any(|fragment| process.command_line.contains(fragment));
-            if old || process.command_line.contains("paulsha_cortex") {
-                result.push((format!("pid:{}", process.pid), true));
-            }
-        }
-        Ok(())
-    };
     let mut section = Section::default();
-    if let Err(error) = collect(host) {
-        section.errors.push(error);
-    }
+    let result = match writers_can_restart(&config.adapter.disable_inventory, &config.adapter.home, host) {
+        Ok(result) => result,
+        Err(error) => {
+            section.errors.push(format!("{error:?}"));
+            Vec::new()
+        }
+    };
     section
         .blockers
         .extend(result.iter().filter(|(_, a)| *a).map(|(id, _)| format!("writer 仍可啟動或存活：{id}")));

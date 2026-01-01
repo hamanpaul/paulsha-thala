@@ -255,6 +255,8 @@ def main() -> int:
     parser.add_argument("--same-uid-root", metavar="S", help="同 UID 模式的資料根目錄（絕對路徑，須與 --same-uid-run 併用）")
     parser.add_argument("--same-uid-run", metavar="R", help="同 UID 模式的暫存根目錄（絕對路徑，須與 --same-uid-root 併用）")
     parser.add_argument("--docker-api-reachable-ack", action="store_true", help="owner 明確接受 agent job 可經 Docker 取得主機 root 等效權限（owner 2026-12-16 Q31）；須與同 UID 旗標併用")
+    parser.add_argument("--monitor-consumer-endpoint", metavar="PATH", help="monitor consumer 的絕對路徑，須與 --monitor-consumer-gid 併用")
+    parser.add_argument("--monitor-consumer-gid", type=int, metavar="GID", help="monitor consumer 的正整數群組 ID，須與 --monitor-consumer-endpoint 併用")
     parser.add_argument("--managed-release", action="store_true", help="正式直接部署啟用 managed release，須與同 UID 旗標併用")
     parser.add_argument("--forge-repo", action="append", default=[], metavar="OWNER/REPO")
     parser.add_argument("--forge-hourly-limit", type=int, default=20)
@@ -265,6 +267,12 @@ def main() -> int:
     parser.add_argument("--api-reserve", action="append", default=[], metavar="PROFILE=N")
     parser.add_argument("--provider-env", action="append", default=[], metavar="PROFILE:KEY=VALUE")
     args = parser.parse_args()
+    if (args.monitor_consumer_endpoint is None) != (args.monitor_consumer_gid is None):
+        parser.error("--monitor-consumer-endpoint and --monitor-consumer-gid must be given together")
+    if args.monitor_consumer_endpoint is not None and not args.monitor_consumer_endpoint.startswith("/"):
+        parser.error("--monitor-consumer-endpoint must be an absolute path")
+    if args.monitor_consumer_gid is not None and args.monitor_consumer_gid <= 0:
+        parser.error("--monitor-consumer-gid must be a positive integer")
     harness_dir = args.harness_dir
     output = args.output
     same_uid = args.same_uid_root is not None or args.same_uid_run is not None
@@ -580,6 +588,8 @@ def main() -> int:
         config["egress_allowlist"] = egress_allowlist
     if concurrency_limits is not None:
         config["concurrency_limits"] = concurrency_limits
+    if args.monitor_consumer_endpoint is not None:
+        config["monitor_consumer"] = {"endpoint": args.monitor_consumer_endpoint, "gid": args.monitor_consumer_gid}
     if args.price_table_path is not None:
         config["price_table_path"] = str(args.price_table_path)
     if args.owner_git_identity:

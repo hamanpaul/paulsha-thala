@@ -93,3 +93,34 @@ fn non_default_prefixes_move_every_derived_path() {
         "整份輸出殘留預設程式根目錄"
     );
 }
+
+#[test]
+fn monitor_consumer_generated_configs_load_and_validate() {
+    for mode in [
+        vec![],
+        vec!["--root-prefix", "/synthetic/data"],
+        vec![
+            "--same-uid-root",
+            "/synthetic/data",
+            "--same-uid-run",
+            "/synthetic/run",
+        ],
+    ] {
+        let mut flags = mode;
+        flags.extend([
+            "--monitor-consumer-endpoint",
+            "/synthetic/consumer/monitor.sock",
+            "--monitor-consumer-gid",
+            "12345",
+        ]);
+        let config = generate(&flags);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.json");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let loaded = thala_daemon::config::load_config(&path).unwrap();
+        loaded.validate().unwrap();
+        let consumer = loaded.monitor_consumer.unwrap();
+        assert_eq!(consumer.endpoint, "/synthetic/consumer/monitor.sock");
+        assert_eq!(consumer.gid, 12345);
+    }
+}

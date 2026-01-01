@@ -80,8 +80,8 @@ class GenerateDefaultConfigForgeRegressions(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(output.read_bytes()).hexdigest(),
-                # WP14 合併後的無旗標基準：只多 judgment_providers、judgment_proxy_port、shadow_queue_capacity、shadow_recording、shadow_routes 五鍵（WP14 預設 JEV 設定）。
-                "0d4459d37f7eeede84f47d0a2b086755156ffafe4610e483353c1f5cfde518ac",
+                # 納入 agy harness 派工與登入檔設定後的無旗標基準。
+                "ffe6db48646b93a1aaa255b443733ce1b0794161f90ef092db9bbb94b9307d50",
             )
             self.assertIsNone(json.loads(output.read_text(encoding="utf-8"))["forge"])
 

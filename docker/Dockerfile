@@ -234,7 +234,7 @@ RUN set -eux; \
     chmod 0555 /usr/local/bin/gh; \
     mkdir -p /opt/harness-extra; \
     test -f /tmp/thala-vendor/agy; \
-    install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy; \
+    install -m 0555 /tmp/thala-vendor/agy /opt/harness-extra/agy-real; \
     rm -rf /tmp/thala-vendor
 
 FROM runtime-base AS prod
@@ -254,6 +254,7 @@ COPY --from=builder /workspace/target/release/thala-judgment-proxy /opt/thala/bi
 COPY --from=real-harness /opt/harness /opt/harness
 COPY --from=real-tools /usr/local/bin/gh /usr/local/bin/gh
 COPY --from=real-tools /opt/harness-extra/. /opt/harness/bin/
+COPY --chmod=0555 docker/harness/agy-wrapper.sh /opt/harness/bin/agy
 RUN set -eux; \
     test -x /opt/thala/bin/thala-installer || { echo 'prod image requires thala-installer from WP12' >&2; exit 1; }; \
     python3 /usr/share/thala/generate-harness-versions.py --versions-env /usr/share/thala/versions.env --bin-dir /opt/harness/bin --output /opt/thala/harness-versions.json --production; \

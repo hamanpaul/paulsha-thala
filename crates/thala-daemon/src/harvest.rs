@@ -2605,7 +2605,7 @@ fn compact_job_events(path: &Path, fallback_time: u64) -> io::Result<Vec<u8>> {
             return;
         }
         let time = event_time(&value).unwrap_or(fallback_time);
-        for harness in ["codex", "claude", "pi"] {
+        for harness in ["codex", "claude", "pi", "agy"] {
             let job = thala_domain::job::JobRef {
                 job: thala_domain::ids::JobId::from("observation"),
                 attempt: 1,
@@ -3197,6 +3197,25 @@ fn usage_from_event(
 ) -> Option<UsageRecord> {
     let (source, usage) = match harness {
         "pi" => (UsageSourceKind::ApiResponse, pi_usage(value)?),
+        "agy" => {
+            if value.get("event")?.as_str()? != "result" {
+                return None;
+            }
+            let usage = value.pointer("/result/usage")?;
+            if usage.get("input_tokens").is_none() && usage.get("output_tokens").is_none() {
+                return None;
+            }
+            (
+                UsageSourceKind::HarnessEvents,
+                (
+                    token_field(usage, "input_tokens")?,
+                    token_field(usage, "output_tokens")?,
+                    token_field(usage, "cache_read_tokens")?,
+                    0,
+                    None,
+                ),
+            )
+        }
         "claude" => (
             UsageSourceKind::HarnessEvents,
             claude_or_codex_usage(value, "result", true)?,
@@ -7981,3 +8000,30 @@ mod r103_lineage_tests;
 #[cfg(test)]
 #[path = "planner_skeleton_tests.rs"]
 mod planner_skeleton_tests;
+
+#[cfg(test)]
+mod agy_usage_tests {
+    #[test]
+    fn records_result_usage_without_counting_step_updates() {
+        use thala_domain::{authorization::AgentModel, ids::JobId, job::JobRef};
+        let job = JobRef {
+            job: JobId::from("agy-test"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+        };
+        let events = br#"{"event":"step_update","usage":{"input_tokens":99}}
+{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":12,"output_tokens":7,"cache_read_tokens":3}}}"#;
+        let usage = super::usage_from_stdout("agy", &job, &model, events).unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens
+            ),
+            (12, 7, 3)
+        );
+    }
+}

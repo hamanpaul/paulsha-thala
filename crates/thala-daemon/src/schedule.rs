@@ -688,11 +688,12 @@ mod tests {
             Path::new(&paths.credential_cache_dir),
         )
         .unwrap();
-        let tables = crate::agents::load_harness_command_tables(concat!(
+        let mut tables = crate::agents::load_harness_command_tables(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/harness"
         ))
         .unwrap();
+        tables.retain(|table| table.harness != HarnessKind::Agy);
         serde_json::from_value(serde_json::json!({
             "paths": paths, "repo_dir": root, "harness_tables": tables,
             "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
@@ -703,6 +704,24 @@ mod tests {
             "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn agy_container_credential_source_maps_to_job_home() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = config(directory.path());
+        config.deployment = crate::config::DeploymentKind::Container;
+        let source = Path::new(&config.paths.credential_source_dir)
+            .join("gemini/antigravity-cli/antigravity-oauth-token");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(source, b"agy-synthetic").unwrap();
+        crate::cred::sync_config(&config).unwrap();
+        let path = ".gemini/antigravity-cli/antigravity-oauth-token";
+        assert!(crate::cred::missing_config_source_files(&config, &[path.into()]).is_empty());
+        assert_eq!(
+            crate::cred::read_cached(Path::new(&config.paths.credential_cache_dir), path).unwrap(),
+            Some(b"agy-synthetic".to_vec())
+        );
     }
 
     #[test]

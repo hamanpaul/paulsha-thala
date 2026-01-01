@@ -782,6 +782,48 @@ fn provider_deadline_pending(
     Ok(deadlines.get(&provider).is_some_and(|until| now < *until))
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static LOCAL_UID_LEASE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// 測試時啟用 Local UID 租約條件，離開作用域時還原。
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn override_local_uid_lease_for_test(enabled: Option<bool>) -> impl Drop {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LOCAL_UID_LEASE_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    Guard(LOCAL_UID_LEASE_OVERRIDE.with(|slot| slot.replace(enabled)))
+}
+
+fn local_uid_lease_applies(config: &crate::config::DaemonConfig, isolation: JobIsolation) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if LOCAL_UID_LEASE_OVERRIDE.with(std::cell::Cell::get) == Some(true) {
+        return config.deployment == crate::config::DeploymentKind::Local
+            && isolation == JobIsolation::UidSeparated
+            && config.uid_pools.values().any(|pool| !pool.is_empty());
+    }
+    let _ = (config, isolation);
+    false
+}
+
+fn launch_lease_identity(
+    connection: &Connection,
+    job: &JobRef,
+    leased: bool,
+) -> io::Result<Option<(u32, u32)>> {
+    if leased {
+        return crate::uid_lease::active_lease_identity(connection, job)?
+            .map(Some)
+            .ok_or_else(|| io::Error::other("找不到現役 UID 租約"));
+    }
+    Ok(None)
+}
+
 /// §9.7：在與 `begin_launch` 同一筆 `BEGIN IMMEDIATE` 內重查 provider deadline。
 /// deadline 未到則回滾，不寫 `launch_pending`、不 spawn。
 fn authorize_launch(
@@ -789,6 +831,7 @@ fn authorize_launch(
     config: &crate::config::DaemonConfig,
     job: &Job,
     isolation: JobIsolation,
+    leased: bool,
 ) -> io::Result<LaunchAuthorization> {
     let now = unix_now();
     let authorization =
@@ -824,7 +867,7 @@ fn authorize_launch(
         drop(authorization);
         return Ok(LaunchAuthorization::Deferred);
     }
-    let started = if config.deployment == crate::config::DeploymentKind::Container {
+    let started = if leased {
         let local_gate = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
         let pool_kind = thala_domain::job::uid_pool_for(job.persona, local_gate);
         let pool = config
@@ -1583,7 +1626,9 @@ fn launch_one_inner(
         )?;
         return Ok(LaunchStep::Continue);
     }
-    match authorize_launch(connection, config, job, isolation)? {
+    let leased = config.deployment == crate::config::DeploymentKind::Container
+        || local_uid_lease_applies(config, isolation);
+    match authorize_launch(connection, config, job, isolation, leased)? {
         LaunchAuthorization::Started => {}
         LaunchAuthorization::Deferred | LaunchAuthorization::NotStarted => {
             isolate_unlaunched(
@@ -1677,11 +1722,7 @@ fn launch_one_inner(
             doctor_entries,
         ));
     }
-    let lease = if config.deployment == crate::config::DeploymentKind::Container {
-        crate::uid_lease::active_lease_identity(connection, &job.r#ref)?
-    } else {
-        None
-    };
+    let lease = launch_lease_identity(connection, &job.r#ref, leased)?;
     let config_lease = if container_root_owner(0).0 == 0 {
         lease
     } else {
@@ -5744,6 +5785,254 @@ mod tests {
             })
             .collect();
         assert_eq!(isolated_files, vec![preexisting.to_owned()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_uid_lease_launch_paths() {
+        use crate::platform::{LaunchError, ProcessTreePort};
+        use std::cell::RefCell;
+        use std::process::Child;
+        use std::time::Duration;
+        use thala_domain::agent::HarnessKind;
+        use thala_domain::budget::{
+            Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units,
+        };
+        use thala_domain::ids::{BudgetId, LedgerEntryId, Seq};
+        use thala_domain::job::{
+            JobIsolation, LaunchRecord, ProcessFacts, RuntimeRecord, UidPoolKind,
+        };
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        struct Capture(RefCell<Option<LaunchRecord>>);
+        impl ProcessTreePort for Capture {
+            fn spawn_wrapper(
+                &self,
+                _: &str,
+                _: &str,
+                launch: &LaunchRecord,
+            ) -> Result<Child, LaunchError> {
+                *self.0.borrow_mut() = Some(launch.clone());
+                Err(LaunchError::Spawn("synthetic".into()))
+            }
+            fn probe(&self, _: &RuntimeRecord) -> ProcessFacts {
+                panic!("unexpected probe")
+            }
+            fn nonce_process_exists(&self, _: &str, _: &LaunchRecord) -> Option<bool> {
+                panic!("unexpected probe")
+            }
+            fn kill_tree(&self, _: &RuntimeRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+            fn kill_by_nonce(&self, _: &LaunchRecord, _: u64) -> Result<(), LaunchError> {
+                panic!("unexpected kill")
+            }
+        }
+        for (isolation, pools, expected) in [
+            (
+                JobIsolation::UidSeparated,
+                BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]),
+                1,
+            ),
+            (
+                JobIsolation::SameUidOptIn,
+                BTreeMap::from([(UidPoolKind::Planner, vec![(39_971, 39_971)])]),
+                0,
+            ),
+            (JobIsolation::UidSeparated, BTreeMap::new(), 0),
+            (
+                JobIsolation::UidSeparated,
+                BTreeMap::from([(UidPoolKind::Builder, vec![(39_972, 39_972)])]),
+                2,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = test_config(temp.path(), DeploymentKind::Local);
+            let (uid, gid) = crate::platform::unix::current_uid_gid();
+            config.core_uid = Some((uid, gid));
+            config.persona_uids.insert(Persona::Planner, (uid, gid));
+            config.uid_pools = pools;
+            config
+                .inherited_env
+                .insert("PATH".into(), "/usr/bin:/bin".into());
+            config.harness_executables.insert(
+                HarnessKind::Codex,
+                temp.path().join("codex").display().to_string(),
+            );
+            let mut table = codex_table();
+            table.dispatch_enabled = true;
+            table.skill_support = thala_domain::agent::SkillSupport::Unknown;
+            table.skill_usage_reporting = false;
+
+            let connection =
+                thala_store::connection::open_path(&temp.path().join("state.db")).expect("store");
+            let mut facts = ClaimFactsBuilder::new("claim-cdx6-launch").build();
+            let plan = facts.plan.as_mut().expect("plan");
+            let skill_list_digest = plan.skill_list_digest;
+            let stage = &mut plan.stages[0];
+            stage.persona = Persona::Planner;
+            let job = Job {
+                r#ref: JobRef {
+                    job: JobId::from("job-cdx6-launch"),
+                    attempt: 1,
+                },
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: Persona::Planner,
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "gpt-6-luna".into(),
+                },
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: InputManifest {
+                    child_inputs: Default::default(),
+                    skill_list_digest,
+                    required_skill_digests: BTreeSet::new(),
+                    seed_inputs: BTreeMap::new(),
+                    candidate_input: None,
+                    ship_candidate_input: None,
+                    memory_bundle: None,
+                    expected_build: None,
+                },
+                reservation: ReservationId::from("res-cdx6-launch"),
+                generation: 1,
+                state: JobState::Ready,
+                last_runtime_envelope: None,
+                current: true,
+            };
+            facts.authorization.same_uid_opt_in = true;
+            facts.authorization.max_concurrent_jobs_global = 8;
+            facts.authorization.max_concurrent_jobs_per_subscription = 8;
+            if !facts
+                .authorization
+                .allowed_agent_models
+                .contains(&job.agent_model)
+            {
+                facts
+                    .authorization
+                    .allowed_agent_models
+                    .push(job.agent_model.clone());
+            }
+            facts.budgets.push(
+                Budget::new(
+                    BudgetId::from("budget-cdx6-launch"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(10),
+                )
+                .expect("budget"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("reserve-cdx6-launch"),
+                budget: BudgetId::from("budget-cdx6-launch"),
+                reservation: job.reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(1),
+            });
+            facts.jobs.push(job);
+            let facts = write_claim_facts_fixture(&connection, &facts).expect("persist fixture");
+            let job = facts.jobs.last().expect("job").clone();
+
+            let _owner_guard = super::override_container_root_owner_for_test(Some((uid, gid)));
+            let _lease_guard = super::override_local_uid_lease_for_test(Some(true));
+            let process_tree = Capture(RefCell::new(None));
+            let mut wrappers = Vec::new();
+            let mut doctor = Vec::new();
+            let _result = super::launch_one_inner(
+                &config,
+                &connection,
+                "runtime-cdx6",
+                isolation,
+                &job,
+                &facts,
+                Some(&table),
+                &mut doctor,
+                &mut wrappers,
+                &process_tree,
+                Duration::from_millis(1),
+            );
+            let leases: Vec<(String, u32, u32)> = connection
+                .prepare("SELECT pool, uid, gid FROM uid_leases WHERE job_id = ?1 AND attempt = ?2")
+                .unwrap()
+                .query_map(
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            if expected == 1 {
+                assert_eq!(leases, vec![("planner".to_string(), 39_971, 39_971)]);
+                let captured = process_tree.0.borrow();
+                let launch = captured.as_ref().expect("spawn");
+                assert_eq!(launch.uid_gid, Some((39_971, 39_971)));
+                assert_eq!(launch.env.get("USER").map(String::as_str), Some("39971"));
+                assert_eq!(launch.env.get("LOGNAME").map(String::as_str), Some("39971"));
+            } else {
+                assert!(leases.is_empty(), "{leases:?}");
+                if expected == 2 {
+                    assert!(process_tree.0.borrow().is_none());
+                    assert!(
+                        doctor
+                            .iter()
+                            .any(|entry| entry.kind == DoctorKind::UidPoolExhausted),
+                        "{doctor:?}"
+                    );
+                    let pending: Option<i64> = connection.query_row("SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2", rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt], |row| row.get(0)).unwrap();
+                    assert!(pending.is_none());
+                } else {
+                    assert!(process_tree.0.borrow().is_some(), "{_result:?} {doctor:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leased_launch_requires_active_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let connection = thala_store::connection::open_path(&temp.path().join("state.db")).unwrap();
+        let job = JobRef {
+            job: JobId::from("missing-lease"),
+            attempt: 1,
+        };
+        assert!(super::launch_lease_identity(&connection, &job, true).is_err());
+        assert_eq!(
+            super::launch_lease_identity(&connection, &job, false).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn local_uid_lease_decision_matrix() {
+        use thala_domain::job::{JobIsolation, UidPoolKind};
+        let temp = tempfile::tempdir().unwrap();
+        for deployment in [DeploymentKind::Container, DeploymentKind::Local] {
+            for isolation in [JobIsolation::UidSeparated, JobIsolation::SameUidOptIn] {
+                for populated in [false, true] {
+                    for enabled in [false, true] {
+                        let mut config = test_config(temp.path(), deployment);
+                        config.uid_pools.clear();
+                        if populated {
+                            config
+                                .uid_pools
+                                .insert(UidPoolKind::Planner, vec![(39_971, 39_971)]);
+                        }
+                        let _guard = super::override_local_uid_lease_for_test(Some(enabled));
+                        assert_eq!(
+                            super::local_uid_lease_applies(&config, isolation),
+                            enabled
+                                && deployment == DeploymentKind::Local
+                                && isolation == JobIsolation::UidSeparated
+                                && populated
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

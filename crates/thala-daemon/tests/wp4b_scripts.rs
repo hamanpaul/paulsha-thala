@@ -969,3 +969,63 @@ fn s17c_ctl_sync_creds_claude_quota_snapshot_credential_ok_toggle() {
         .unwrap();
     assert!(!final_claude.credential_ok);
 }
+
+// restore-backup 四案：首行保留具體結論，退出碼依序 2／3／3／4。
+#[test]
+fn s17c_ctl_restore_backup_first_line_keeps_specific_reason() {
+    let illegal = run(&[], "300000000000", &["restore-backup", "../bad"]);
+    assert_verdict(&illegal, 2, "FAILED");
+    assert!(
+        first_line(&illegal.stdout).contains("備份檔名不合法"),
+        "{}",
+        illegal.stdout
+    );
+
+    let running = run(
+        &[("DOCKER_CONTAINER_EXISTS", "1"), ("DOCKER_RUNNING", "true")],
+        "300000000000",
+        &["restore-backup", "fixture.sqlite"],
+    );
+    assert_verdict(&running, 3, "REFUSED");
+    assert!(
+        first_line(&running.stdout).contains("容器仍在執行"),
+        "{}",
+        running.stdout
+    );
+
+    let no_image = run(
+        &[
+            ("DOCKER_CONTAINER_EXISTS", "1"),
+            ("DOCKER_RUNNING", "false"),
+            ("THALA_IMAGE", ""),
+        ],
+        "300000000000",
+        &["restore-backup", "fixture.sqlite"],
+    );
+    assert_verdict(&no_image, 3, "REFUSED");
+    assert!(
+        first_line(&no_image.stdout).contains("缺少 THALA_IMAGE"),
+        "{}",
+        no_image.stdout
+    );
+
+    let failed = run(
+        &[
+            ("DOCKER_CONTAINER_EXISTS", "1"),
+            ("DOCKER_RUNNING", "false"),
+        ],
+        "300000000000",
+        &["restore-backup", "fixture.sqlite"],
+    );
+    assert_verdict(&failed, 4, "FAILED");
+    assert!(
+        first_line(&failed.stdout).contains("備份還原失敗（docker run 退出碼 1）"),
+        "{}",
+        failed.stdout
+    );
+    assert!(
+        failed.stdout.contains("  unexpected docker run"),
+        "{}",
+        failed.stdout
+    );
+}

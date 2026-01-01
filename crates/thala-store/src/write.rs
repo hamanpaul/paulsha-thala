@@ -1867,6 +1867,31 @@ pub fn insert_claim(connection: &rusqlite::Connection, claim: &Claim) -> Result<
     immediate(connection, |tx| insert_claim_tx(tx, claim))
 }
 
+/// 以單一交易寫入夾具 claim 與授權，避免讀取到不完整的 claim。
+#[cfg(feature = "test-support")]
+pub fn insert_claim_with_authorization_for_fixture(
+    connection: &rusqlite::Connection,
+    claim: &Claim,
+    authorization: &Authorization,
+    latest: Option<&Authorization>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        require_no_release_switch(tx)?;
+        insert_claim_tx(tx, claim)?;
+        insert_authorization_version_tx(tx, &claim.id, claim.authorization_version, authorization)?;
+        if let Some(latest) = latest.filter(|latest| latest.version != authorization.version) {
+            insert_authorization_tx(tx, &claim.id, latest)?;
+        }
+        insert_notification_tx(
+            tx,
+            Some(&claim.id),
+            NotificationKind::NextStepChanged,
+            current_facts_seq(tx)?,
+            current_unix_seconds(),
+        )
+    })
+}
+
 pub(crate) fn insert_claim_tx(tx: &Transaction<'_>, claim: &Claim) -> Result<(), StoreError> {
     let created_seq = allocate_seq(tx)?;
     insert_claim_at_seq_tx(tx, claim, created_seq)

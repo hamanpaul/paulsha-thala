@@ -19,12 +19,12 @@ pub fn initial_sync(source_dir: &Path, cache_dir: &Path) -> io::Result<()> {
     sync_from_source(source_dir, cache_dir)
 }
 
-/// Local retains M3's HOME source, but only declared credential files enter the private cache.
-/// Container sources are already dedicated credential directories.
+/// 非受管 Local 沿用 M3 的 HOME 來源，只複製宣告的憑證。
+/// 受管部署（Container 或 managed_release 為真的 Local）使用專用來源。
 pub fn sync_config(config: &crate::config::DaemonConfig) -> io::Result<()> {
     let source = Path::new(&config.paths.credential_source_dir);
     let cache = Path::new(&config.paths.credential_cache_dir);
-    if config.deployment == crate::config::DeploymentKind::Container {
+    if config.seeds_builtin_release() {
         return initial_sync(source, cache);
     }
     sync_generation(source, cache, |staging| {
@@ -63,7 +63,7 @@ pub(crate) fn revoke_cache(cache_dir: &Path) -> io::Result<()> {
     create_private_dir(cache_dir)
 }
 
-/// Container source paths use §3.3 names; the command tables describe paths inside HOME.
+/// 受管部署的來源使用 §3.3 名稱；指令表描述 HOME 中的路徑。
 pub(crate) fn credential_home_path(relative: &Path) -> PathBuf {
     for (source, destination) in [
         ("codex", ".codex"),
@@ -92,7 +92,7 @@ pub fn missing_config_source_files(
             let Ok(mut relative) = relative_path(file) else {
                 return true;
             };
-            if config.deployment == crate::config::DeploymentKind::Container {
+            if config.seeds_builtin_release() {
                 for (home, source) in [
                     (".codex", "codex"),
                     (".claude", "claude"),
@@ -390,6 +390,75 @@ mod tests {
     use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn managed_local_dedicated_source_and_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("source");
+        let cache = root.join("cache");
+        fs::create_dir_all(&source).unwrap();
+        let mut paths = crate::config::runtime_paths_from(&source, root);
+        paths.credential_source_dir = source.to_string_lossy().into_owned();
+        paths.credential_cache_dir = cache.to_string_lossy().into_owned();
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .unwrap();
+        let mut config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "paths": paths, "repo_dir": root, "harness_tables": tables,
+            "persona_uids": {}, "core_uid": null, "same_uid_execution_enabled": false,
+            "discovery_concurrency": 2, "launch_quota_max_age_secs": 3600,
+            "job_timeout_secs": {}, "gate_timeout_secs": 60, "straggler_grace_secs": 1,
+            "kill_grace_secs": 1, "retention_secs": 3600, "tick_interval_ms": 10,
+            "worktree_capacity": 2, "job_git_identity": ["Test", "test@example.invalid"],
+            "powershell_bin": "pwsh", "inherited_env": {}, "toolchain_executables": {}
+        }))
+        .unwrap();
+        let pairs = [
+            ("codex/auth.json", ".codex/auth.json"),
+            ("claude/.credentials.json", ".claude/.credentials.json"),
+            (
+                "gemini/antigravity-cli/antigravity-oauth-token",
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+            ),
+            ("pi/key", "pi/key"),
+            ("pi/vertex-key", "pi/vertex-key"),
+            ("pi/workspace-id", "pi/workspace-id"),
+            ("copilot/token", "copilot/token"),
+        ];
+        for (from, _) in pairs {
+            let path = source.join(from);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"synthetic").unwrap();
+        }
+        config.managed_release = true;
+        super::sync_config(&config).unwrap();
+        let names: Vec<String> = pairs.iter().map(|(_, to)| (*to).into()).collect();
+        let destination = root.join("delivery");
+        copy_cached_files(&cache, &destination, &names).unwrap();
+        for name in &names {
+            assert!(destination.join(name).is_file());
+        }
+        assert!(
+            super::missing_config_source_files(&config, &[".codex/auth.json".into()]).is_empty()
+        );
+        fs::remove_file(source.join("codex/auth.json")).unwrap();
+        fs::create_dir_all(source.join(".codex")).unwrap();
+        fs::write(source.join(".codex/auth.json"), b"synthetic").unwrap();
+        assert_eq!(
+            super::missing_config_source_files(&config, &[".codex/auth.json".into()]).len(),
+            1
+        );
+        config.managed_release = false;
+        super::sync_config(&config).unwrap();
+        assert!(cache.join(".codex/auth.json").is_file());
+        assert!(!cache.join("pi/vertex-key").exists());
+        assert!(
+            super::missing_config_source_files(&config, &[".codex/auth.json".into()]).is_empty()
+        );
+    }
 
     #[test]
     fn s11_12_credential_dir_rename_replace_detected() {

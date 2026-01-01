@@ -320,6 +320,11 @@ fn isolation_halt_applies(config: &crate::config::DaemonConfig, isolation: JobIs
         || local_uid_lease_applies(config, isolation)
 }
 
+fn reject_forge_gate(leased: bool, kind: &LaunchKind) -> bool {
+    leased
+        && matches!(kind, LaunchKind::Gate { required_environment, .. } if required_environment.eq_ignore_ascii_case("forge"))
+}
+
 fn daemon_shutdown_requested() -> bool {
     #[cfg(unix)]
     {
@@ -1579,28 +1584,20 @@ fn launch_one_inner(
         )?;
         return Ok(LaunchStep::Continue);
     }
-    if config.deployment == crate::config::DeploymentKind::Container {
-        if let LaunchKind::Gate {
-            required_environment,
-            ..
-        } = &launch.kind
-        {
-            if required_environment.eq_ignore_ascii_case("forge") {
-                doctor_entries.push(DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::CredentialNotCopied,
-                    claim: Some(job.claim.clone()),
-                    job: Some(job.r#ref.clone()),
-                    detail: "容器模式的 gate 宣告需要 forge 憑證，拒絕啟動".to_owned(),
-                });
-                isolate_unlaunched(
-                    connection,
-                    config,
-                    job,
-                    &[&runtime_dir, &job_home, &skill_mount],
-                )?;
-                return Ok(LaunchStep::Continue);
-            }
-        }
+    if reject_forge_gate(leased, &launch.kind) {
+        doctor_entries.push(DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::CredentialNotCopied,
+            claim: Some(job.claim.clone()),
+            job: Some(job.r#ref.clone()),
+            detail: "UID 隔離模式的 gate 宣告需要 forge 憑證，拒絕啟動".to_owned(),
+        });
+        isolate_unlaunched(
+            connection,
+            config,
+            job,
+            &[&runtime_dir, &job_home, &skill_mount],
+        )?;
+        return Ok(LaunchStep::Continue);
     }
     // 儲存故障閂（§11.2、m4-g4-r1-rulings (d)）觸發期間不 launch，走與 gate 拒絕相同的「不 launch」路徑。
     if !crate::storage_fault::launch_allowed(config) {
@@ -5536,6 +5533,27 @@ mod tests {
     use crate::agents::{load_harness_command_table, HarnessCommandTable};
     use crate::config::{DaemonConfig, DeploymentKind};
     use crate::harness_config::config_root_for;
+
+    #[test]
+    fn forge_gate_rejection_matrix() {
+        use thala_domain::job::LaunchKind;
+        let gate = |required: &str| LaunchKind::Gate {
+            gate: thala_domain::gate::GateIdentity(Digest::of("gate")),
+            command: String::new(),
+            required_environment: required.to_owned(),
+            runner: None,
+        };
+        for required in ["forge", "FORGE", "Forge"] {
+            assert!(super::reject_forge_gate(true, &gate(required)));
+        }
+        assert!(!super::reject_forge_gate(false, &gate("forge")));
+        assert!(!super::reject_forge_gate(true, &gate("runner=cargo-test")));
+        assert!(!super::reject_forge_gate(
+            true,
+            &gate("forge\nrunner=cargo-test")
+        ));
+        assert!(!super::reject_forge_gate(true, &LaunchKind::Harness));
+    }
 
     fn test_config(root: &Path, deployment: DeploymentKind) -> DaemonConfig {
         let path = |name: &str| root.join(name).to_string_lossy().into_owned();

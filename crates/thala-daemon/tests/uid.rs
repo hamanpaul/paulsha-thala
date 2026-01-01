@@ -1656,6 +1656,15 @@ mod local_root {
         );
     }
 
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
+    fn local_forge_gate_rejected() {
+        require_deployment_cgroup();
+        let _guard = thala_daemon::launch::override_local_uid_lease_for_test(Some(true));
+        super::m4_wp8::forge_gate_rejected(thala_daemon::config::DeploymentKind::Local);
+    }
+
     #[test]
     #[ignore = "需要 Linux root、CI 池帳號與非根 cgroup v2；只在主機第 14 步與 CI root-mode 步驟執行"]
     fn local_candidate_daemon_uses_isolated_state_and_socket() {
@@ -1860,6 +1869,58 @@ mod m4_wp8 {
             job: "wp8".into(),
             attempt,
         }
+    }
+
+    #[test]
+    #[ignore = "requires root and CI UID pools; production wrapper with job-private TMPDIR"]
+    fn container_forge_gate_rejected() {
+        forge_gate_rejected(DeploymentKind::Container);
+    }
+
+    pub(super) fn forge_gate_rejected(deployment: DeploymentKind) {
+        let (runtime, config, connection) = setup_deployment(deployment);
+        mode(Path::new(&config.paths.state_db), 0o600);
+        let job = ready_gate(&runtime, &connection, "true", "forge", None);
+        let mut wrappers = Vec::new();
+        let mut doctor = Vec::new();
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "wp8-runtime",
+            Some(JobIsolation::UidSeparated),
+            &BTreeMap::new(),
+            &mut doctor,
+            &mut wrappers,
+            &common::launch::TestProcessTree::new(),
+        )
+        .unwrap();
+        assert!(wrappers.is_empty(), "{doctor:?}");
+        assert_eq!(
+            doctor
+                .iter()
+                .filter(|entry| entry.kind
+                    == thala_domain::projection::DoctorKind::CredentialNotCopied
+                    && entry.job.as_ref() == Some(&job.r#ref))
+                .count(),
+            1
+        );
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM uid_leases WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let key = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+        assert!(!Path::new(&config.paths.runtime_root)
+            .join(format!("job-{key}"))
+            .join("launch.json")
+            .exists());
+        assert!(!Path::new(&config.paths.candidate_test_root)
+            .join(key)
+            .join("home")
+            .exists());
     }
 
     fn run_as(uid: u32, operation: impl FnOnce() -> std::io::Result<bool>) -> bool {

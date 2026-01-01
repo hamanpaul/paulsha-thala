@@ -335,3 +335,166 @@ fn selection_reason_names_are_snake_case() {
         assert_eq!(kind, serde_json::from_value(value).unwrap());
     }
 }
+
+mod concurrency_slots_tests {
+    use super::*;
+    use thala_domain::scheduling::{
+        concurrency_slots, ConcurrencyRuleRecord, ConcurrencySlotOutcome, SelectionReasonKind,
+    };
+
+    const NOW: u64 = 1_000_000;
+
+    fn claude_rules() -> Vec<ConcurrencyRuleRecord> {
+        let p = SchedulingPolicyRecord::parse(EXAMPLE).unwrap();
+        p.subscriptions["claude"].concurrency_rules.clone()
+    }
+
+    fn rule(rem: Option<u8>, exp: Option<u64>, slots: u32) -> ConcurrencyRuleRecord {
+        ConcurrencyRuleRecord {
+            remaining_gte_pct: rem,
+            expires_within_secs: exp,
+            slots,
+        }
+    }
+
+    fn m(rule_index: usize, slots: u32) -> ConcurrencySlotOutcome {
+        ConcurrencySlotOutcome::Matched { rule_index, slots }
+    }
+
+    #[test]
+    fn claude_rules_from_example() {
+        let r = claude_rules();
+        let day = 86_400;
+        assert_eq!(
+            concurrency_slots(&r, Some(60), Some(NOW + 2 * day), NOW),
+            m(1, 3)
+        );
+        assert_eq!(
+            concurrency_slots(&r, Some(10), Some(NOW + 12 * 3600), NOW),
+            m(0, 3)
+        );
+        assert_eq!(
+            concurrency_slots(&r, Some(30), Some(NOW + 2 * day), NOW),
+            m(2, 2)
+        );
+        assert_eq!(
+            concurrency_slots(&r, Some(0), Some(NOW + 2 * day), NOW),
+            m(3, 1)
+        );
+    }
+
+    #[test]
+    fn boundaries_are_inclusive() {
+        let r = [rule(Some(50), None, 3)];
+        assert_eq!(concurrency_slots(&r, Some(50), None, NOW), m(0, 3));
+        assert_eq!(
+            concurrency_slots(&r, Some(49), None, NOW),
+            ConcurrencySlotOutcome::Fixed
+        );
+        let r = [rule(None, Some(100), 2)];
+        assert_eq!(concurrency_slots(&r, None, Some(NOW + 100), NOW), m(0, 2));
+        assert_eq!(
+            concurrency_slots(&r, None, Some(NOW + 101), NOW),
+            ConcurrencySlotOutcome::Fixed
+        );
+    }
+
+    #[test]
+    fn expired_reset_is_unknown() {
+        let r = [rule(None, Some(100), 2), rule(Some(0), None, 1)];
+        for reset in [NOW, NOW - 1] {
+            assert_eq!(
+                concurrency_slots(&r, Some(90), Some(reset), NOW),
+                ConcurrencySlotOutcome::Fixed
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_first_rule_value_returns_fixed_without_fallthrough() {
+        let r = claude_rules();
+        assert_eq!(
+            concurrency_slots(&r, Some(60), None, NOW),
+            ConcurrencySlotOutcome::Fixed
+        );
+        let r = [rule(Some(50), None, 3), rule(None, Some(10), 2)];
+        assert_eq!(
+            concurrency_slots(&r, None, Some(NOW + 5), NOW),
+            ConcurrencySlotOutcome::Fixed
+        );
+    }
+
+    #[test]
+    fn both_conditions_must_hold() {
+        let r = [rule(Some(50), Some(100), 3), rule(Some(0), None, 1)];
+        assert_eq!(
+            concurrency_slots(&r, Some(60), Some(NOW + 50), NOW),
+            m(0, 3)
+        );
+        assert_eq!(
+            concurrency_slots(&r, Some(40), Some(NOW + 50), NOW),
+            m(1, 1)
+        );
+        assert_eq!(
+            concurrency_slots(&r, Some(60), Some(NOW + 500), NOW),
+            m(1, 1)
+        );
+    }
+
+    #[test]
+    fn empty_and_unmatched_return_fixed() {
+        assert_eq!(
+            concurrency_slots(&[], Some(90), Some(NOW + 1), NOW),
+            ConcurrencySlotOutcome::Fixed
+        );
+        let r = [rule(Some(80), None, 3)];
+        assert_eq!(
+            concurrency_slots(&r, Some(10), None, NOW),
+            ConcurrencySlotOutcome::Fixed
+        );
+    }
+
+    #[test]
+    fn capacity_reason_kinds_roundtrip() {
+        for (kind, s) in [
+            (
+                SelectionReasonKind::SubscriptionSlotsFull,
+                "subscription_slots_full",
+            ),
+            (
+                SelectionReasonKind::GlobalCapacityFull,
+                "global_capacity_full",
+            ),
+            (
+                SelectionReasonKind::ProviderCapacityFull,
+                "provider_capacity_full",
+            ),
+            (
+                SelectionReasonKind::WorktreeCapacityFull,
+                "worktree_capacity_full",
+            ),
+            (
+                SelectionReasonKind::ConcurrencyRuleMatched,
+                "concurrency_rule_matched",
+            ),
+        ] {
+            let j = serde_json::to_string(&kind).unwrap();
+            assert_eq!(j, format!("\"{s}\""));
+            assert_eq!(
+                serde_json::from_str::<SelectionReasonKind>(&j).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_trace_without_capacity_reasons_still_parses() {
+        let json = r#"{"policy":{"revision":"r","policy_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","profile":"balanced","activated_seq":1},"reasons":[{"agent_model":null,"subscription":null,"kind":"rate_limited","detail":null}],"order":[]}"#;
+        let t: thala_domain::scheduling::SchedulingSelectionTrace = match serde_json::from_str(json)
+        {
+            Ok(t) => t,
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(t.reasons[0].kind, SelectionReasonKind::RateLimited);
+    }
+}

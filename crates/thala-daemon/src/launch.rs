@@ -367,17 +367,15 @@ pub fn rediscover_ready_jobs(
         .into_iter()
         .map(|(_, _, claim, _)| claim)
         .collect::<BTreeSet<_>>();
-    // ISO-4：容器模式下尚待清理的隔離事故 attempt。重啟時要把「事故已記錄但封存或清除 launch 中登記尚未
-    // 完成」的狀態補完（local gate 的 candidate-test 目錄也屬封存範圍），root daemon 的未啟動清理才會接手。
-    let incident_attempts = if config.deployment == crate::config::DeploymentKind::Container {
-        thala_store::facts::load_isolation_incidents_pending_cleanup(connection)
-            .map_err(store_io)?
-            .into_iter()
-            .map(|incident| incident.1)
-            .collect::<BTreeSet<_>>()
-    } else {
-        BTreeSet::new()
-    };
+    // ISO-4：補完受保護的事故 attempt 尚未完成的封存與 launch 中登記清除。
+    let mut incident_attempts = BTreeSet::new();
+    for (_, job, ..) in thala_store::facts::load_isolation_incidents_pending_cleanup(connection)
+        .map_err(store_io)?
+    {
+        if protect_unlaunched(connection, config, &job)? {
+            incident_attempts.insert(job);
+        }
+    }
 
     let mut jobs = Vec::new();
     for claim_id in claim_ids {
@@ -3339,14 +3337,24 @@ fn set_private_file(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
     Ok(())
 }
 
+fn protect_unlaunched(
+    connection: &Connection,
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+) -> io::Result<bool> {
+    Ok(
+        config.deployment == crate::config::DeploymentKind::Container
+            || crate::uid_lease::active_lease_identity(connection, job)?.is_some(),
+    )
+}
+
 fn isolate_unlaunched(
     connection: &Connection,
     config: &crate::config::DaemonConfig,
     job: &Job,
     paths: &[&Path],
 ) -> io::Result<()> {
-    let protect = config.deployment == crate::config::DeploymentKind::Container
-        || crate::uid_lease::active_lease_identity(connection, &job.r#ref)?.is_some();
+    let protect = protect_unlaunched(connection, config, &job.r#ref)?;
     if protect {
         crate::cred_grant::revoke(connection, config, &job.r#ref)?;
         if !crate::cred_grant::revoked(connection, &job.r#ref)? {

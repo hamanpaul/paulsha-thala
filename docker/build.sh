@@ -141,5 +141,25 @@ while IFS= read -r label; do
   build_args+=(--label "$label")
 done <<< "$labels"
 
-docker build --platform "$platform" --file "$script_dir/Dockerfile" --target "$target" --tag "$tag" \
-  "${build_args[@]}" "$repo_root"
+if ! docker build --platform "$platform" --file "$script_dir/Dockerfile" --target "$target" --iidfile "$build_info_dir/image-id" \
+  "${build_args[@]}" "$repo_root"; then
+  echo "image build failed" >&2; exit 3
+fi
+if ! image_id="$(cat "$build_info_dir/image-id")" || [[ -z "$image_id" ]]; then
+  echo "cannot read image id" >&2; exit 3
+fi
+if ! image_labels="$(docker image inspect --format '{{json .Config.Labels}}' "$image_id")"; then
+  echo "cannot inspect image labels" >&2; exit 3
+fi
+if ! image_info="$(docker run --rm --network none --read-only --entrypoint /opt/thala/bin/thala-daemon "$image_id" --build-info)"; then
+  echo "cannot read image build-info" >&2; exit 3
+fi
+if ! manifest="$(docker run --rm --network none --read-only --entrypoint /bin/cat "$image_id" /opt/thala/builtin-release/manifest.json)"; then
+  echo "cannot read image builtin manifest" >&2; exit 3
+fi
+if ! python3 -I "$repo_root/scripts/container/thala-ctl.d/image-contract.py" verify "$image_labels" "$image_info" "$manifest"; then
+  echo "image contract verification failed" >&2; exit 3
+fi
+if ! docker tag "$image_id" "$tag"; then
+  echo "image tag failed" >&2; exit 3
+fi

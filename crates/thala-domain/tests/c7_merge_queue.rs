@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use proptest::prelude::*;
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::candidate::{
@@ -31,9 +32,15 @@ use thala_domain::plan::StageInput;
 use thala_domain::ports::{
     DeterministicFallback, GitHistoryPort, GitOperationPort, MergePreview, Relation,
 };
-use thala_domain::ship_candidate::{MergeStrategy, ResolutionDiff, ShipCandidate, TargetTip};
+use thala_domain::ship_candidate::{
+    approval_applicability, ship_eligibility, ApprovalApplicability, MergeStrategy, ResolutionDiff,
+    ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
+};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_testkit::builders::{assert_both_paths, assert_both_paths_with_git, ClaimFactsBuilder};
+use thala_testkit::builders::{
+    assert_both_paths, assert_both_paths_with_git, store_merge_queue_view_after_events,
+    ClaimFactsBuilder,
+};
 use thala_testkit::git_sim::SimGit;
 
 const T0: &str = "T0";
@@ -415,7 +422,15 @@ fn c7_base_abc_only_head_ships() {
         NextAction::GitOperation(GitOperationIntent::Merge(_))
     )));
 
-    let b = ClaimFactsBuilder::scenario_b();
+    let mut b = ClaimFactsBuilder::scenario_b();
+    let old_b_ship = add_ship(&mut b, T0, "result-b-t0", 106);
+    add_integration_evidence(
+        &mut b,
+        &old_b_ship,
+        "integration-b-t0",
+        EvidenceVerdict::Pass,
+    );
+    add_final_approval(&mut b);
     let b_step = assert_both_paths(&b, &DeterministicFallback);
     let Derivation::Continue(b_step) = b_step else {
         unreachable!()
@@ -425,6 +440,10 @@ fn c7_base_abc_only_head_ships() {
         NextAction::Waiting(WaitingCondition::MergeQueueTurn { ahead })
             if ahead == &[ClaimId::from("claim-a")]
     )));
+    assert_eq!(
+        b_step.trace.reconciled.active_ship,
+        Some(old_b_ship.clone())
+    );
     assert!(!b_step.actions().iter().any(|action| matches!(
         action,
         NextAction::GitOperation(
@@ -444,20 +463,33 @@ fn c7_base_abc_only_head_ships() {
     )));
 
     queue = merge_queue_apply(&queue, &MergeQueueEvent::HeadMerged);
-    let mut b_after_a = basic_facts("claim-b", 0, &[]);
-    set_queue_view(&mut b_after_a, Some(0), &[], T1);
+    let mut b_after_a = b;
+    set_queue_view(&mut b_after_a, Some(1), &["claim-a"], T1);
+    b_after_a.merge_queue =
+        store_merge_queue_view_after_events(&b_after_a, &[MergeQueueEvent::HeadMerged])
+            .expect("B view is loaded after A leaves the persisted queue");
+    assert!(b_after_a.merge_queue.is_head);
     let b_after_a_step = assert_both_paths(&b_after_a, &DeterministicFallback);
     let Derivation::Continue(b_after_a_step) = b_after_a_step else {
         unreachable!()
     };
+    assert_eq!(b_after_a_step.trace.reconciled.active_ship, None);
+    assert_eq!(
+        b_after_a_step.trace.reconciled.current_tip,
+        CommitId::from(T1)
+    );
     assert!(b_after_a_step.actions().iter().any(|action| matches!(
         action,
         NextAction::GitOperation(GitOperationIntent::FormShipCandidate { target, .. })
             if target.commit == CommitId::from(T1)
     )));
 
-    let mut c_after_a = basic_facts("claim-c", 1, &["claim-b"]);
-    set_queue_view(&mut c_after_a, Some(1), &["claim-b"], T1);
+    let mut c_after_a = ClaimFactsBuilder::scenario_c();
+    set_queue_view(&mut c_after_a, Some(2), &["claim-a", "claim-b"], T1);
+    c_after_a.merge_queue =
+        store_merge_queue_view_after_events(&c_after_a, &[MergeQueueEvent::HeadMerged])
+            .expect("C remains behind B in the persisted queue");
+    assert_eq!(c_after_a.merge_queue.ahead, vec![ClaimId::from("claim-b")]);
     let c_after_a_step = assert_both_paths(&c_after_a, &DeterministicFallback);
     let Derivation::Continue(c_after_a_step) = c_after_a_step else {
         unreachable!()
@@ -571,6 +603,17 @@ fn c7_a_integration_fail_blocks_merge_review_reused() {
         ),
         Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
     );
+    assert_eq!(
+        ship_eligibility(
+            &facts,
+            &d1,
+            CommitId::from("source-b"),
+            &step.trace.criteria,
+        ),
+        ShipEligibility::NotEligible(vec![ShipBlocker::IntegrationEvidenceFailed(
+            failed_evidence.clone(),
+        )])
+    );
 
     let mut queue = queue_abc();
     queue = merge_queue_apply(&queue, &MergeQueueEvent::HeadMerged);
@@ -583,8 +626,17 @@ fn c7_a_integration_fail_blocks_merge_review_reused() {
             .view_for(&ClaimId::from("claim-c"), CommitId::from(T1))
             .is_head
     );
-    let mut c = basic_facts("claim-c", 0, &[]);
-    set_queue_view(&mut c, Some(0), &[], T1);
+    let mut c = basic_facts("claim-c", 2, &["claim-a", "claim-b"]);
+    set_queue_view(&mut c, Some(2), &["claim-a", "claim-b"], T1);
+    c.merge_queue = store_merge_queue_view_after_events(
+        &c,
+        &[
+            MergeQueueEvent::HeadMerged,
+            MergeQueueEvent::ClaimNotReady(ClaimId::from("claim-b")),
+        ],
+    )
+    .expect("C view is loaded after persisted queue events");
+    assert!(c.merge_queue.is_head);
     let c_step = assert_both_paths(&c, &DeterministicFallback);
     let Derivation::Continue(c_step) = c_step else {
         unreachable!()
@@ -678,6 +730,8 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
         Seq(facts.observed_seq.0 + 10),
     );
     let t2 = git.advance(&facts.claim.repo, &facts.claim.target_branch, T2);
+    assert_eq!(git.tip(&facts.claim.repo, &facts.claim.target_branch), t2);
+    let stale_expected_result = stale_op.expected_result.clone().unwrap();
     let cas = git.execute(&stale_op).expect("CAS mismatch is definitive");
     assert!(matches!(
         &cas,
@@ -686,6 +740,16 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
             ..
         } if actual == &t2
     ));
+    assert_eq!(git.tip(&facts.claim.repo, &facts.claim.target_branch), t2);
+    assert_eq!(
+        git.find_by_expected_result(
+            &facts.claim.repo,
+            &facts.claim.target_branch,
+            &stale_expected_result,
+        ),
+        None,
+        "CAS failure leaves the expected merge result out of history"
+    );
     facts.git_operations.push(GitOperation {
         result: Some(cas),
         ..stale_op
@@ -760,6 +824,34 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
     assert_eq!(d2_binding.expected_target().commit, t2);
     assert_eq!(d2_binding.approval(), &approval);
     assert_eq!(
+        d2_binding.approval_applicability(),
+        &ApprovalApplicability::Reusable
+    );
+    let final_approval = facts
+        .decisions
+        .iter()
+        .find_map(|decision| match &decision.kind {
+            DecisionKind::FinalApproval(approval) => Some(approval),
+            _ => None,
+        })
+        .expect("fixture retains its original final approval");
+    let d2_source = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == d2.source)
+        .unwrap();
+    assert_eq!(
+        approval_applicability(
+            final_approval,
+            d2_source,
+            &facts.candidates,
+            facts.spec.version,
+            Ok(()),
+        ),
+        ApprovalApplicability::Reusable
+    );
+    assert_eq!(d2_step.trace.derived_approval, None);
+    assert_eq!(
         facts
             .decisions
             .iter()
@@ -767,7 +859,6 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
             .count(),
         0
     );
-    assert_eq!(facts.decisions.len(), 1);
 }
 
 #[test]
@@ -791,21 +882,31 @@ fn c7_c_strategy_or_tree_mismatch_not_done() {
         operation.result = Some(git.execute(&operation).expect("merge produced a receipt"));
         let reconciliation =
             reconcile_merge(&operation, facts.ship_candidates.last().unwrap(), &git);
-        assert!(matches!(
-            reconciliation,
-            MergeReconciliation::StrategyMismatch { .. } | MergeReconciliation::TreeMismatch { .. }
-        ));
+        let expected_reconciliation = if mismatch == "strategy" {
+            MergeReconciliation::StrategyMismatch {
+                expected: MergeStrategy::MergeCommit,
+                actual: MergeStrategy::Squash,
+            }
+        } else {
+            MergeReconciliation::TreeMismatch {
+                expected: facts.ship_candidates.last().unwrap().result_tree.clone(),
+                actual: TreeId::from("tampered-tree"),
+            }
+        };
+        assert_eq!(reconciliation, expected_reconciliation);
         facts.git_operations.push(operation);
         let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
         let Derivation::Continue(step) = derivation else {
             panic!("mismatched merge must not close")
         };
-        assert!(step.actions().iter().any(|action| matches!(
-            action,
-            NextAction::AskMainAgent(Question::ResolveBlocked(
-                thala_domain::next_step::BlockedReason::MergeResultMismatch(_)
-            ))
-        )));
+        assert!(step.actions().iter().any(|action| {
+            action
+                == &NextAction::AskMainAgent(Question::ResolveBlocked(
+                    thala_domain::next_step::BlockedReason::MergeResultMismatch(
+                        expected_reconciliation.clone(),
+                    ),
+                ))
+        }));
         assert!(!matches!(facts.claim.closure, Some(Closure::Done(_))));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -879,7 +980,10 @@ fn v8_r2_unknown_outcome_stays_pending_then_done_without_remerge() {
         Seq(facts.observed_seq.0 + 10),
     );
     git.inject_outcome_unknown();
-    assert!(git.execute(&operation).is_err());
+    assert_eq!(
+        git.execute(&operation),
+        Err(thala_domain::git_operation::OutcomeUnknown)
+    );
     facts.git_operations.push(operation.clone());
 
     let hidden_history = HistoryLookup {
@@ -922,6 +1026,60 @@ fn v8_r2_unknown_outcome_stays_pending_then_done_without_remerge() {
         Derivation::Close(Closure::Done(_))
     ));
     assert_eq!(git.execute_calls(), 1);
+
+    let (mut rejected_facts, mut rejected_git, rejected_target, rejected_source) =
+        ready_facts_with_sim_git("claim-v8-r2-provider-rejected");
+    add_ready_ship(
+        &mut rejected_facts,
+        &rejected_git,
+        &rejected_target,
+        &rejected_source,
+    );
+    let rejected_binding = merge_action(&rejected_facts, &rejected_git);
+    let mut rejected_operation = GitOperation::merge(
+        OperationId::from("merge-v8-r2-provider-rejected"),
+        rejected_facts.claim.id.clone(),
+        &rejected_binding,
+        Seq(rejected_facts.observed_seq.0 + 10),
+    );
+    rejected_git.reject_next("provider_rejected", "fixture rejection");
+    rejected_operation.result = Some(
+        rejected_git
+            .execute(&rejected_operation)
+            .expect("provider rejection is a definitive result"),
+    );
+    assert!(matches!(
+        rejected_operation.result,
+        Some(GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { .. },
+            ..
+        })
+    ));
+    assert_eq!(
+        reconcile_merge(
+            &rejected_operation,
+            rejected_facts.ship_candidates.last().unwrap(),
+            &rejected_git,
+        ),
+        MergeReconciliation::NotInHistory
+    );
+    rejected_facts.git_operations.push(rejected_operation);
+    let Derivation::Continue(rejected_step) =
+        assert_both_paths_with_git(&rejected_facts, &rejected_git, &DeterministicFallback)
+    else {
+        panic!("definitive provider rejection returns claim to the queue")
+    };
+    assert_eq!(
+        rejected_step.trace.queue_event,
+        Some(MergeQueueEvent::ClaimNotReady(
+            rejected_facts.claim.id.clone()
+        ))
+    );
+    assert!(rejected_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::FormShipCandidate { target, .. })
+            if target.commit == rejected_target
+    )));
 }
 
 #[test]
@@ -971,39 +1129,57 @@ fn s7_4_done_requires_closing_operations() {
     ));
 }
 
-#[test]
-fn s12a_queue_order_fifo() {
-    let key = MergeQueueKey {
-        repo: RepoId::from("repo"),
-        branch: BranchName::from("main"),
-    };
-    let mut queue = MergeQueue {
-        key,
-        entries: Vec::new(),
-    };
-    for (claim, seq) in [("claim-c", 30), ("claim-a", 10), ("claim-b", 20)] {
-        queue = merge_queue_apply(
-            &queue,
-            &MergeQueueEvent::ClaimReady {
-                claim: ClaimId::from(claim),
-                seq: Seq(seq),
+proptest! {
+    #[test]
+    fn s12a_queue_order_fifo(
+        ready_sequences in prop::collection::btree_set(1u64..10_000, 3),
+        insertion_order in any::<[u8; 3]>(),
+        sequence_assignment in any::<[u8; 3]>()
+    ) {
+        let ready_sequences = ready_sequences.into_iter().collect::<Vec<_>>();
+        let mut claim_order = [0usize, 1, 2];
+        claim_order.sort_by_key(|index| (insertion_order[*index], *index));
+        let mut sequence_order = [0usize, 1, 2];
+        sequence_order.sort_by_key(|index| (sequence_assignment[*index], *index));
+        let claims = ["claim-a", "claim-b", "claim-c"];
+        let mut assigned_sequences = [0u64; 3];
+        for (claim_index, seq) in sequence_order.iter().copied().zip(ready_sequences.iter().copied()) {
+            assigned_sequences[claim_index] = seq;
+        }
+
+        let mut queue = MergeQueue {
+            key: MergeQueueKey {
+                repo: RepoId::from("repo"),
+                branch: BranchName::from("main"),
             },
+            entries: Vec::new(),
+        };
+        for claim_index in claim_order {
+            queue = merge_queue_apply(
+                &queue,
+                &MergeQueueEvent::ClaimReady {
+                    claim: ClaimId::from(claims[claim_index]),
+                    seq: Seq(assigned_sequences[claim_index]),
+                },
+            );
+        }
+
+        let minimum_claim = claims[
+            assigned_sequences
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, seq)| *seq)
+                .unwrap()
+                .0
+        ];
+        for claim in claims {
+            let view = queue.view_for(&ClaimId::from(claim), CommitId::from(T0));
+            prop_assert_eq!(view.is_head, claim == minimum_claim);
+        }
+        prop_assert_eq!(
+            queue.entries.first().map(|entry| entry.claim.clone()),
+            Some(ClaimId::from(minimum_claim))
         );
-    }
-    assert_eq!(
-        queue
-            .entries
-            .iter()
-            .map(|entry| (&entry.claim, entry.ready_seq))
-            .collect::<Vec<_>>(),
-        [
-            (&ClaimId::from("claim-a"), Seq(10)),
-            (&ClaimId::from("claim-b"), Seq(20)),
-            (&ClaimId::from("claim-c"), Seq(30)),
-        ]
-    );
-    for pair in queue.entries.windows(2) {
-        assert!(pair[0].ready_seq <= pair[1].ready_seq);
     }
 }
 

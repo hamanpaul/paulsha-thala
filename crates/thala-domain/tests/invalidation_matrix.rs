@@ -1,3 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
+
 use thala_domain::authorization::{AgentModel, ApiFallback, Authorization};
 use thala_domain::budget::{
     balance, ledger_apply, Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind,
@@ -10,7 +14,8 @@ use thala_domain::candidate::{
 use thala_domain::decision::FinalApproval;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
-    evidence_applicability, Applicability, EvidenceSubject, NotApplicableReason,
+    evidence_applicability, Applicability, Evidence, EvidenceProducer, EvidenceSubject,
+    EvidenceVerdict, NotApplicableReason, Provenance,
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
@@ -18,7 +23,10 @@ use thala_domain::ids::{
     TreeId, WorkDiffId,
 };
 use thala_domain::job::{generation_after, JobRef, JobState, RuntimeEnvelope, RuntimeEvent};
-use thala_domain::next_step::{CriterionVerdict, Derivation, GitOperationIntent, NextAction};
+use thala_domain::next_step::{
+    AuthorizedProducer, BlockedReason, CriterionVerdict, Derivation, GitOperationIntent,
+    NextAction, Producer, WaitingCondition,
+};
 use thala_domain::plan::PlanTask;
 use thala_domain::ports::DeterministicFallback;
 use thala_domain::resource::SubscriptionAvailability;
@@ -29,7 +37,7 @@ use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{FreshnessClass, Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
     assert_both_paths, assert_both_paths_with_git, assert_both_paths_with_snapshot_history,
-    builder_model, ClaimFactsBuilder,
+    builder_model, reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -97,23 +105,138 @@ fn add_candidate(
     candidate
 }
 
+fn launch_job(facts: &mut ClaimFacts, index: usize) -> JobRef {
+    let runtime_instance_id = facts.current_runtime_instance_id.clone();
+    let job = &mut facts.jobs[index];
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id,
+        pid: 42 + index as u64,
+        process_start_time: 7,
+        process_group_id: 42 + index as u64,
+        nonce: format!("runtime-nonce-{index}"),
+    };
+    job.state = JobState::Launched(envelope.clone());
+    job.last_runtime_envelope = Some(envelope);
+    job.current = true;
+    job.r#ref.clone()
+}
+
+fn add_claim_budget(facts: &mut ClaimFacts, id: &str) {
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from(id),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(20),
+        )
+        .expect("claim budget matches its owner"),
+    );
+}
+
+fn remove_criterion_evidence(facts: &mut ClaimFacts, criterion: &str) {
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from(criterion))
+    });
+}
+
+fn add_integration_gate_evidence(
+    facts: &mut ClaimFacts,
+    subject: EvidenceSubject,
+    required_surfaces: BTreeMap<Surface, Digest>,
+    id: &str,
+) -> Evidence {
+    let gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id.as_ref() == "integration")
+        .expect("fixture has integration gate");
+    let evidence = Evidence::new(
+        Evidence {
+            id: id.into(),
+            claim: facts.claim.id.clone(),
+            subject,
+            producer: EvidenceProducer::Gate {
+                identity: gate.identity(),
+            },
+            criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-3")]),
+            required_surfaces,
+            verdict: EvidenceVerdict::Pass,
+            origin: JobRef {
+                job: JobId::from(format!("origin-{id}")),
+                attempt: 1,
+            },
+            provenance: Provenance {
+                agent_model: builder_model(),
+                persona: thala_domain::persona::Persona::Reviewer,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        },
+        thala_domain::persona::Persona::Reviewer,
+    )
+    .expect("reviewer-origin gate evidence is valid");
+    facts.evidence.push(evidence.clone());
+    evidence
+}
+
+fn correctness_snapshot(kind: SnapshotKind, revision: u64) -> Snapshot {
+    let body = match kind {
+        SnapshotKind::GitTargetTip => SnapshotBody::GitTargetTip(TargetTip {
+            repo: "snapshot-repo".into(),
+            branch: "main".into(),
+            commit: format!("target-{revision}").into(),
+        }),
+        SnapshotKind::PullRequest => SnapshotBody::PullRequest {
+            number: 42,
+            head: format!("pull-head-{revision}").into(),
+            reviews: vec![format!("review-{revision}")],
+            comments: vec![],
+            state: "open".into(),
+        },
+        SnapshotKind::SkillList => SnapshotBody::SkillList(SkillListSnapshot {
+            entries: vec![SkillListEntry {
+                name: "fixture-skill".into(),
+                description: "fixture skill snapshot".into(),
+                digest: Digest::of(&format!("skill-content-{revision}")),
+                validation: SkillValidation::Valid,
+            }],
+            scanned_seq: Seq(revision),
+        }),
+        _ => unreachable!("only correctness snapshots are used here"),
+    };
+    Snapshot::new(kind, Seq(revision), body).expect("snapshot body matches its kind")
+}
+
 #[test]
 fn s12_2_row_01_budget_increase() {
     let mut facts = facts();
+    remove_criterion_evidence(&mut facts, "AC-2");
+    add_claim_budget(&mut facts, "row-01-budget");
+    let running_job = launch_job(&mut facts, 0);
     let before_plan = facts.plan.clone();
     let before_candidates = facts.candidates.clone();
     let before_authority =
         thala_domain::claim::Claim::authority_digest(&facts.spec, &facts.authorization);
     let before_evidence = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    assert!(before_evidence
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let mut latest = facts.authorization.clone();
     latest.version += 1;
-    latest.allowed_agent_models.push(AgentModel {
+    let newly_allowed = AgentModel {
         harness: "agy".into(),
         model: "extra".into(),
-    });
+    };
+    latest.allowed_agent_models = vec![newly_allowed.clone(), reviewer_model(), builder_model()];
     set_latest_authorization(&mut facts, latest);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(facts.plan, before_plan);
     assert_eq!(facts.candidates, before_candidates);
     assert_eq!(
@@ -124,30 +247,54 @@ fn s12_2_row_01_budget_increase() {
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         before_evidence
     );
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(step.trace.authorized.iter().any(|producer| matches!(
+        producer,
+        AuthorizedProducer::Stage { stage, agent_model, .. }
+            if stage == &StageId::from("review") && agent_model == &newly_allowed
+    )));
+    assert!(step.trace.removed.is_empty());
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 }
 
 #[test]
 fn s12_2_row_02_authorization_tighten() {
     let mut facts = facts();
+    remove_criterion_evidence(&mut facts, "AC-2");
+    add_claim_budget(&mut facts, "row-02-budget");
+    let running_job = launch_job(&mut facts, 0);
     let before_plan = facts.plan.clone();
     let before_candidates = facts.candidates.clone();
     let before_evidence = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    assert!(before_evidence
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let mut latest = facts.authorization.clone();
     latest.version += 1;
-    latest
-        .allowed_agent_models
-        .retain(|model| model.harness == "codex");
+    latest.allowed_agent_models = vec![builder_model()];
     set_latest_authorization(&mut facts, latest);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(facts.plan, before_plan);
     assert_eq!(facts.candidates, before_candidates);
     assert_eq!(
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         before_evidence
     );
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(step.trace.removed.iter().any(|(producer, reason)| matches!(
+        (producer, reason),
+        (
+            Producer::Stage { stage, .. },
+            BlockedReason::NoEligibleAgentModel
+        ) if stage == &StageId::from("review")
+    )));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+    )));
+    assert!(!facts.authorization.cancel_running_on_tighten);
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 }
 
 #[test]
@@ -155,11 +302,10 @@ fn s12_2_row_03_spec_changed() {
     let mut facts = facts();
     let historical_candidate = facts.candidates[0].clone();
     let plan_before = facts.plan.clone();
+    let affected_job = launch_job(&mut facts, 0);
     facts.spec.scope.push_str(" revised");
     facts.spec_latest_version += 1;
-    for job in &mut facts.jobs {
-        job.current = false;
-    }
+    facts.jobs[0].current = false;
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
@@ -179,7 +325,11 @@ fn s12_2_row_03_spec_changed() {
                     ))
             })
     );
-    assert!(facts.jobs.iter().all(|job| !job.current));
+    assert!(!step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&affected_job));
     assert_eq!(facts.candidates, [historical_candidate]);
     assert_eq!(facts.plan, plan_before);
 }
@@ -187,10 +337,14 @@ fn s12_2_row_03_spec_changed() {
 #[test]
 fn s12_2_row_04_plan_revision_same_pins() {
     let mut facts = facts();
+    let running_job = launch_job(&mut facts, 0);
     let candidates_before = facts.candidates.clone();
     let pins_before = facts.plan.as_ref().unwrap().gate_pins.clone();
     let authority = thala_domain::claim::Claim::authority_digest(&facts.spec, &facts.authorization);
     let evidence_before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    assert!(evidence_before
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let plan = facts.plan.as_mut().unwrap();
     plan.revision += 1;
     plan.tasks.push(PlanTask {
@@ -198,7 +352,9 @@ fn s12_2_row_04_plan_revision_same_pins() {
         done: true,
     });
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(
         thala_domain::claim::Claim::authority_digest(&facts.spec, &facts.authorization),
         authority
@@ -207,35 +363,52 @@ fn s12_2_row_04_plan_revision_same_pins() {
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         evidence_before
     );
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
     assert_eq!(facts.candidates, candidates_before);
     assert_eq!(facts.plan.as_ref().unwrap().gate_pins, pins_before);
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 }
 
 #[test]
 fn s12_2_row_05_new_gate_available() {
     let mut facts = facts();
+    let running_job = launch_job(&mut facts, 0);
     let plan_before = facts.plan.clone();
     let candidates_before = facts.candidates.clone();
     let evidence_before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    assert!(evidence_before
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let mut newer = facts.gates[0].clone();
     newer.revision = thala_domain::ids::GateRevision(2);
     facts.gates.push(newer);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         evidence_before
     );
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 }
 
 #[test]
 fn s12_2_row_06_gate_pin_changed() {
     let mut facts = facts();
     let candidates_before = facts.candidates.clone();
+    let affected_job = launch_job(&mut facts, 0);
     let mut newer = facts
         .gates
         .iter()
@@ -250,11 +423,11 @@ fn s12_2_row_06_gate_pin_changed() {
         .find(|pin| pin.gate.as_ref() == "unit")
         .unwrap()
         .revision = thala_domain::ids::GateRevision(2);
-    for job in &mut facts.jobs {
-        job.current = false;
-    }
+    facts.jobs[0].current = false;
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert!(
         candidate_evidence_applicability(&facts, &facts.candidates[0])
             .iter()
@@ -265,7 +438,11 @@ fn s12_2_row_06_gate_pin_changed() {
                 )
             })
     );
-    assert!(facts.jobs.iter().all(|job| !job.current));
+    assert!(!step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&affected_job));
     assert_eq!(facts.candidates, candidates_before);
 }
 
@@ -274,6 +451,8 @@ fn s12_2_row_07_work_diff_changed() {
     let mut facts = facts();
     let plan_before = facts.plan.clone();
     let old = facts.candidates[0].clone();
+    let affected_job = launch_job(&mut facts, 0);
+    facts.jobs[0].input.candidate_input = Some(old.id.clone());
     let base = match &old.identity {
         CandidateIdentity::Git { base, .. } => base.clone(),
         CandidateIdentity::Blob { .. } => unreachable!(),
@@ -289,11 +468,10 @@ fn s12_2_row_07_work_diff_changed() {
         CandidateOrigin::JobOutput(old.accepted.as_ref().unwrap().by_job.clone()),
     );
     assert_ne!(candidate.id, old.id);
-    for job in &mut facts.jobs {
-        job.current = false;
-    }
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert!(candidate_evidence_applicability(&facts, &candidate)
         .iter()
         .all(|result| {
@@ -302,13 +480,19 @@ fn s12_2_row_07_work_diff_changed() {
                 Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
             )
         }));
-    assert!(facts.jobs.iter().all(|job| !job.current));
+    assert!(!step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&affected_job));
     assert_eq!(facts.plan, plan_before);
 }
 
 #[test]
 fn s12_2_row_08_base_resync() {
     let mut facts = facts();
+    let old_job = launch_job(&mut facts, 0);
+    facts.jobs[0].input.candidate_input = Some(facts.candidates[0].id.clone());
     let plan_before = facts.plan.clone();
     let old = facts.candidates[0].clone();
     let (tree, work_diff) = match &old.identity {
@@ -333,6 +517,17 @@ fn s12_2_row_08_base_resync() {
     );
     facts.candidates.last_mut().unwrap().lineage.parent = Some(old.id.clone());
     let old_surfaces = old.surfaces(facts.spec.content_digest()).surfaces;
+    let mut old_integration_surfaces = old_surfaces.clone();
+    old_integration_surfaces.insert(
+        Surface::IntegrationTree,
+        Digest::of("integration-before-resync"),
+    );
+    let integration_evidence = add_integration_gate_evidence(
+        &mut facts,
+        EvidenceSubject::Candidate(resync.id.clone()),
+        old_integration_surfaces,
+        "row-08-integration-before-resync",
+    );
     let review = facts
         .evidence
         .iter_mut()
@@ -380,7 +575,23 @@ fn s12_2_row_08_base_resync() {
         ApprovalApplicability::ReusableByLineage { .. }
     ));
     assert_eq!(facts.plan, plan_before);
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert_eq!(
+        evidence_applicability(
+            &integration_evidence,
+            &EvidenceSubject::Candidate(resync.id.clone()),
+            &resync.surfaces(facts.spec.content_digest()),
+            &facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .gate_pins
+                .iter()
+                .map(|pin| pin.identity())
+                .collect::<Vec<_>>(),
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::Base))
+    );
+    assert!(!step.trace.reconciled.running_current.contains(&old_job));
 }
 
 #[test]
@@ -451,6 +662,13 @@ fn s12_2_row_09_target_advanced() {
         Seq(facts.observed_seq.0 + 1),
     );
     facts.ship_candidates.push(old_ship.clone());
+    let old_ship_surfaces = old_ship.surfaces(&replacement, facts.spec.content_digest());
+    let integration_evidence = add_integration_gate_evidence(
+        &mut facts,
+        EvidenceSubject::ShipCandidate(old_ship.id.clone()),
+        old_ship_surfaces.surfaces,
+        "row-09-integration-old-target",
+    );
     let mut old_ship_job = facts.jobs[0].clone();
     old_ship_job.r#ref = JobRef {
         job: JobId::from("job-old-ship-candidate"),
@@ -461,6 +679,7 @@ fn s12_2_row_09_target_advanced() {
     old_ship_job.input.ship_candidate_input = Some(old_ship.id.clone());
     let old_ship_job_index = facts.jobs.len();
     facts.jobs.push(old_ship_job);
+    let old_ship_job_ref = launch_job(&mut facts, old_ship_job_index);
     let before_move = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let Derivation::Continue(before_move) = before_move else {
         unreachable!()
@@ -469,9 +688,17 @@ fn s12_2_row_09_target_advanced() {
         before_move.trace.reconciled.active_ship,
         Some(old_ship.clone())
     );
+    assert!(before_move
+        .trace
+        .reconciled
+        .running_current
+        .contains(&old_ship_job_ref));
     let plan_before = facts.plan.clone();
     let candidates_before = facts.candidates.clone();
     let evidence_before = candidate_evidence_applicability(&facts, &replacement);
+    assert!(evidence_before
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let old_job_input = facts.jobs[old_ship_job_index].input.clone();
 
     let advanced = git.advance(&repo, &branch, "main-advanced");
@@ -488,7 +715,6 @@ fn s12_2_row_09_target_advanced() {
     )
     .unwrap();
     facts.snapshots.insert(SnapshotKind::GitTargetTip, snapshot);
-    facts.jobs[old_ship_job_index].current = false;
     let new_ship = ShipCandidate::new(
         facts.claim.id.clone(),
         replacement.id.clone(),
@@ -503,6 +729,24 @@ fn s12_2_row_09_target_advanced() {
         Seq(facts.observed_seq.0 + 1),
     );
     assert_ne!(old_ship.id, new_ship.id);
+    // wp13-gap-01: §8.3 asks for SurfaceChanged(IntegrationTree), but §8.2 and C7-A
+    // require exact subject matching first. Pin the current implementation's SubjectMismatch.
+    assert_eq!(
+        evidence_applicability(
+            &integration_evidence,
+            &EvidenceSubject::ShipCandidate(new_ship.id.clone()),
+            &new_ship.surfaces(&replacement, facts.spec.content_digest()),
+            &facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .gate_pins
+                .iter()
+                .map(|pin| pin.identity())
+                .collect::<Vec<_>>(),
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
+    );
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
@@ -518,8 +762,15 @@ fn s12_2_row_09_target_advanced() {
         candidate_evidence_applicability(&facts, &replacement),
         evidence_before
     );
+    assert!(candidate_evidence_applicability(&facts, &replacement)
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     assert_eq!(step.trace.reconciled.active_ship, None);
-    assert!(!facts.jobs[old_ship_job_index].current);
+    assert!(!step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&old_ship_job_ref));
     assert_eq!(
         facts.jobs[old_ship_job_index].input, old_job_input,
         "old job remains bound to its original ship candidate"
@@ -532,7 +783,8 @@ fn s12_2_row_09_target_advanced() {
 
 #[test]
 fn s12_2_row_10_memory_bundle_changed() {
-    let facts = facts();
+    let mut facts = facts();
+    let running_job = launch_job(&mut facts, 0);
     let plan_before = facts.plan.clone();
     let candidates_before = facts.candidates.clone();
     let evidence_before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
@@ -542,7 +794,9 @@ fn s12_2_row_10_memory_bundle_changed() {
     assert_eq!(old_manifest.memory_bundle, None);
     assert_ne!(new_manifest.digest(), old_manifest.digest());
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(facts.jobs[0].input, old_manifest);
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
@@ -550,15 +804,19 @@ fn s12_2_row_10_memory_bundle_changed() {
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         evidence_before
     );
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 }
 
 #[test]
 fn s12_2_row_11_reviewer_model_changed() {
     let mut facts = facts();
+    let running_job = launch_job(&mut facts, 0);
     let plan_before = facts.plan.clone();
     let candidates_before = facts.candidates.clone();
     let before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    assert!(before
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let mut latest = facts.authorization.clone();
     latest.version += 1;
     latest.allowed_agent_models = vec![
@@ -583,11 +841,18 @@ fn s12_2_row_11_reviewer_model_changed() {
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         before
     );
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 
     let mut launch_facts = facts.clone();
     launch_facts.evidence.retain(|evidence| {
@@ -618,10 +883,14 @@ fn s12_2_row_11_reviewer_model_changed() {
 #[test]
 fn s12_2_row_12_skill_list_changed() {
     let mut facts = facts();
+    let running_job = launch_job(&mut facts, 0);
     let old_snapshot = facts.snapshots[&SnapshotKind::SkillList].clone();
     let plan_before = facts.plan.clone();
     let candidates_before = facts.candidates.clone();
     let evidence_before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    assert!(evidence_before
+        .iter()
+        .all(|result| *result == Applicability::Applicable));
     let old_digest = facts.plan.as_ref().unwrap().skill_list_digest;
     let old_job_input = facts.jobs[0].input.clone();
     let old_list = match &facts.snapshots[&SnapshotKind::SkillList].body {
@@ -655,7 +924,9 @@ fn s12_2_row_12_skill_list_changed() {
     assert_eq!(facts.jobs[0].input, old_job_input);
     let derivation =
         assert_both_paths_with_snapshot_history(&facts, &[old_snapshot], &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
     assert_eq!(facts.jobs[0].input, old_job_input);
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
@@ -663,36 +934,58 @@ fn s12_2_row_12_skill_list_changed() {
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         evidence_before
     );
-    assert!(facts.jobs.iter().all(|job| job.current));
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
 }
 
 #[test]
 fn s12_2_row13_generation_identity_on_restart() {
     let mut facts = facts();
+    remove_criterion_evidence(&mut facts, "AC-2");
     let plan_before = facts.plan.clone();
     let candidates_before = facts.candidates.clone();
     let evidence_before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
-    let runtime_instance_id = facts.current_runtime_instance_id.clone();
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let candidate_id = facts.candidates[0].id.clone();
+    let running_job = launch_job(&mut facts, 0);
     let job = &mut facts.jobs[0];
-    let envelope = RuntimeEnvelope {
-        runtime_instance_id,
-        pid: 42,
-        process_start_time: 7,
-        process_group_id: 42,
-        nonce: "runtime-nonce".into(),
-    };
-    job.state = JobState::Launched(envelope.clone());
-    job.last_runtime_envelope = Some(envelope);
+    job.stage = review_stage.id.clone();
+    job.persona = thala_domain::persona::Persona::Reviewer;
+    job.agent_model = reviewer_model();
+    job.stage_contract_digest = review_stage.contract_digest();
+    job.input.candidate_input = Some(candidate_id);
+    job.input.ship_candidate_input = None;
     job.generation = 5;
-    let old_job = job.clone();
     assert_eq!(generation_after(5, &RuntimeEvent::CoreRestart), 5);
     assert_eq!(generation_after(5, &RuntimeEvent::DaemonRestart), 5);
     assert_eq!(generation_after(5, &RuntimeEvent::ConfirmedAbsent), 6);
-    assert_eq!(job.generation, old_job.generation);
-    assert_eq!(job.state, old_job.state);
     assert!(job.current);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    let Derivation::Continue(step) = derivation else {
+        unreachable!()
+    };
+    assert!(step.trace.reconciled.running_current.contains(&running_job));
+    assert!(step
+        .actions()
+        .contains(&NextAction::Waiting(WaitingCondition::RunningJob(
+            running_job.clone()
+        ))));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(ready) if ready.stage == review_stage.id
+    )));
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
     assert_eq!(
@@ -710,24 +1003,28 @@ fn s12_4_freshness_class_correctness_requires_recheck() {
         SnapshotKind::SkillList,
     ] {
         assert_eq!(kind.freshness_class(), FreshnessClass::Correctness);
+        let pinned_snapshot = correctness_snapshot(kind, 1);
+        let changed_snapshot = correctness_snapshot(kind, 2);
+        assert_ne!(pinned_snapshot.body, changed_snapshot.body);
         let changed = thala_domain::job::LaunchRecheck {
             job_current: true,
             authorization_applies: true,
             agent_model_eligible: true,
             reservation_valid: true,
-            pinned_snapshots_present: false,
+            pinned_snapshots_present: pinned_snapshot.id == changed_snapshot.id,
         };
         assert!(
             changed.may_launch().is_err(),
             "{kind:?} change blocks launch"
         );
     }
+    let pinned = correctness_snapshot(SnapshotKind::GitTargetTip, 1);
     let unchanged = thala_domain::job::LaunchRecheck {
         job_current: true,
         authorization_applies: true,
         agent_model_eligible: true,
         reservation_valid: true,
-        pinned_snapshots_present: true,
+        pinned_snapshots_present: pinned.id == pinned.clone().id,
     };
     assert!(unchanged.may_launch().is_ok());
     assert_eq!(
@@ -868,81 +1165,118 @@ fn next_step_both_paths(facts: &ClaimFacts) -> thala_domain::next_step::NextStep
     }
 }
 
-#[test]
-fn s12_6_ledger_no_overspend_no_double_settle() {
-    let mut facts = facts();
-    let claim = facts.claim.id.clone();
-    let budget = Budget::new(
-        BudgetId::from("ledger-budget"),
-        BudgetScope::Claim,
-        BudgetOwner::Claim(claim),
-        Units(10),
-    )
-    .unwrap();
-    let reservation = ReservationId::from("reservation");
-    let mut history = Vec::<LedgerEntry>::new();
-    let add = |kind, amount, seq, job, settlement_key| LedgerEntry {
-        id: LedgerEntryId::from(format!("entry-{seq}")),
-        budget: budget.id.clone(),
-        reservation: reservation.clone(),
-        kind,
-        amount: Units(amount),
-        job,
-        settlement_key,
-        seq: Seq(seq),
-    };
-    let estimate = add(LedgerKind::Estimate, 10, 1, None, None);
-    assert_eq!(ledger_apply(&budget, &history, &estimate), Ok(()));
-    history.push(estimate);
-    let reserve = add(LedgerKind::Reserve, 10, 2, None, None);
-    assert_eq!(ledger_apply(&budget, &history, &reserve), Ok(()));
-    history.push(reserve);
-    let job = facts.jobs[0].r#ref.clone();
-    let bind = add(LedgerKind::Bind, 10, 3, Some(job.clone()), None);
-    assert_eq!(ledger_apply(&budget, &history, &bind), Ok(()));
-    history.push(bind);
-    let settle = add(
-        LedgerKind::Settle,
-        5,
-        4,
-        Some(job.clone()),
-        Some(SettlementKey::new("job-ledger:1:terminal")),
-    );
-    assert_eq!(ledger_apply(&budget, &history, &settle), Ok(()));
-    history.push(settle.clone());
-    assert_eq!(
-        ledger_apply(&budget, &history, &settle),
-        Err(thala_domain::budget::LedgerError::DuplicateSettlement)
-    );
-    let overspend = add(LedgerKind::Reserve, 1, 5, None, None);
-    let other_reservation = LedgerEntry {
-        reservation: ReservationId::from("reservation-over-limit"),
-        id: LedgerEntryId::from("entry-over-limit-estimate"),
-        kind: LedgerKind::Estimate,
-        amount: Units(1),
-        seq: Seq(5),
-        ..overspend.clone()
-    };
-    assert_eq!(ledger_apply(&budget, &history, &other_reservation), Ok(()));
-    let mut overspend_history = history.clone();
-    overspend_history.push(other_reservation.clone());
-    let over_reserve = LedgerEntry {
-        id: LedgerEntryId::from("entry-over-limit-reserve"),
-        kind: LedgerKind::Reserve,
-        amount: Units(1),
-        seq: Seq(6),
-        ..other_reservation
-    };
-    assert_eq!(
-        ledger_apply(&budget, &overspend_history, &over_reserve),
-        Err(thala_domain::budget::LedgerError::Overspend)
-    );
-    facts.budgets.push(budget.clone());
-    facts.ledger.extend(history.clone());
-    assert!(
-        balance(&budget, &history).reserved.0 + balance(&budget, &history).settled.0
-            <= budget.limit.0
-    );
-    let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+proptest! {
+    #[test]
+    fn s12_6_ledger_no_overspend_no_double_settle(
+        reserve_and_settle in prop::collection::vec((1u64..=150, 1u64..=150), 1..=8)
+    ) {
+        let mut facts = facts();
+        let budget = Budget::new(
+            BudgetId::from("ledger-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        ).unwrap();
+        let job = facts.jobs[0].r#ref.clone();
+        let mut history = Vec::<LedgerEntry>::new();
+        let mut seq = 1u64;
+
+        for (index, (reserve_amount, settlement_amount)) in
+            reserve_and_settle.into_iter().enumerate()
+        {
+            let reservation = ReservationId::from(format!("reservation-{index}"));
+            let estimate = LedgerEntry {
+                id: LedgerEntryId::from(format!("entry-{seq}")),
+                budget: budget.id.clone(),
+                reservation: reservation.clone(),
+                kind: LedgerKind::Estimate,
+                amount: Units(reserve_amount),
+                job: None,
+                settlement_key: None,
+                seq: Seq(seq),
+            };
+            prop_assert_eq!(ledger_apply(&budget, &history, &estimate), Ok(()));
+            history.push(estimate);
+            let current = balance(&budget, &history);
+            prop_assert!(current.reserved.0 + current.settled.0 <= budget.limit.0);
+            seq += 1;
+
+            let reserve = LedgerEntry {
+                id: LedgerEntryId::from(format!("entry-{seq}")),
+                budget: budget.id.clone(),
+                reservation: reservation.clone(),
+                kind: LedgerKind::Reserve,
+                amount: Units(reserve_amount),
+                job: None,
+                settlement_key: None,
+                seq: Seq(seq),
+            };
+            match ledger_apply(&budget, &history, &reserve) {
+                Ok(()) => history.push(reserve),
+                Err(error) => {
+                    prop_assert_eq!(error, thala_domain::budget::LedgerError::Overspend);
+                    seq += 1;
+                    continue;
+                }
+            }
+            let current = balance(&budget, &history);
+            prop_assert!(current.reserved.0 + current.settled.0 <= budget.limit.0);
+            seq += 1;
+
+            let bind = LedgerEntry {
+                id: LedgerEntryId::from(format!("entry-{seq}")),
+                budget: budget.id.clone(),
+                reservation: reservation.clone(),
+                kind: LedgerKind::Bind,
+                amount: Units(reserve_amount),
+                job: Some(job.clone()),
+                settlement_key: None,
+                seq: Seq(seq),
+            };
+            prop_assert_eq!(ledger_apply(&budget, &history, &bind), Ok(()));
+            history.push(bind);
+            let current = balance(&budget, &history);
+            prop_assert!(current.reserved.0 + current.settled.0 <= budget.limit.0);
+            seq += 1;
+
+            let settlement_key = SettlementKey::new(format!("settlement-{index}"));
+            let settle = LedgerEntry {
+                id: LedgerEntryId::from(format!("entry-{seq}")),
+                budget: budget.id.clone(),
+                reservation,
+                kind: LedgerKind::Settle,
+                amount: Units(settlement_amount.min(reserve_amount)),
+                job: Some(job.clone()),
+                settlement_key: Some(settlement_key.clone()),
+                seq: Seq(seq),
+            };
+            prop_assert_eq!(ledger_apply(&budget, &history, &settle), Ok(()));
+            history.push(settle.clone());
+            let current = balance(&budget, &history);
+            prop_assert!(current.reserved.0 + current.settled.0 <= budget.limit.0);
+            seq += 1;
+
+            let duplicate = LedgerEntry {
+                id: LedgerEntryId::from(format!("duplicate-settlement-{index}")),
+                seq: Seq(seq),
+                ..settle
+            };
+            prop_assert_eq!(
+                ledger_apply(&budget, &history, &duplicate),
+                Err(thala_domain::budget::LedgerError::DuplicateSettlement)
+            );
+            let current = balance(&budget, &history);
+            prop_assert!(current.reserved.0 + current.settled.0 <= budget.limit.0);
+            seq += 1;
+        }
+
+        facts.budgets.push(budget.clone());
+        facts.ledger.extend(history.clone());
+        let current = balance(&budget, &history);
+        prop_assert!(current.reserved.0 + current.settled.0 <= budget.limit.0);
+        prop_assert!(matches!(
+            assert_both_paths(&facts, &DeterministicFallback),
+            Derivation::Continue(_)
+        ));
+    }
 }

@@ -872,6 +872,25 @@ pub fn write_claim_facts_fixture(
     Ok(materialized)
 }
 
+/// Apply queue events through SQLite and return the persisted view for the fixture claim.
+pub fn store_merge_queue_view_after_events(
+    facts: &ClaimFacts,
+    events: &[thala_domain::merge_queue::MergeQueueEvent],
+) -> Result<MergeQueueView, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    let materialized = write_claim_facts_fixture(&connection, facts)?;
+    let key = thala_domain::merge_queue::MergeQueueKey {
+        repo: materialized.claim.repo.clone(),
+        branch: materialized.claim.target_branch.clone(),
+    };
+    for event in events {
+        thala_store::merge_queue::apply_event(&connection, &key, event)?;
+    }
+    let tx = connection.unchecked_transaction()?;
+    let queue = thala_store::merge_queue::load(&tx, &key)?;
+    Ok(queue.view_for(&materialized.claim.id, materialized.merge_queue.current_tip))
+}
+
 fn materialize_schema_resources(facts: &mut ClaimFacts) {
     let running = facts
         .jobs

@@ -251,6 +251,14 @@
       "gap": "§8.3 row 9 expects old integration evidence against the new ship candidate to report SurfaceChanged(IntegrationTree), while §8.2 requires exact subject matching before surface checks and C7-A expects old-ship evidence against D1 to report SubjectMismatch. ShipCandidate identity includes expected target, so target movement changes the ship candidate id.",
       "current_behavior": "ship_eligibility selects integration evidence by exact ShipCandidate subject first; the existing C7-A fixture therefore classifies T0 evidence against D1 as SubjectMismatch.",
       "needed_from_orchestrator": "Choose the normative applicability reason for evidence from an earlier ship candidate after target movement, then align §8.2, §8.3 row 9, and the C7 fixture expectation."
+    },
+    {
+      "id": "wp13-gap-02",
+      "spec_ref": "§11 D platform_contract.rs / §12 frozen Cargo.toml",
+      "topic": "Platform fixture temporary directory dependency",
+      "gap": "The platform fixture requests tempfile, but thala-domain has no tempfile dev-dependency and this work package may not modify Cargo.toml.",
+      "current_behavior": "platform_contract.rs uses a small process-scoped temporary-directory helper and best-effort cleanup without adding a dependency.",
+      "needed_from_orchestrator": "Confirm the local temporary-directory helper or allow tempfile in a later dependency-owning work package."
     }
   ]
 }

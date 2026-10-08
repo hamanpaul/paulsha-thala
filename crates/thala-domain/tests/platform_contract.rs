@@ -39,35 +39,60 @@ const WORKFLOWS: [(&str, &str, &str); 6] = [
 #[test]
 fn platform_contract() {
     let directory = TempDirectory::new();
-    let migration_digest = Digest::of(include_str!("../../thala-store/migrations/0001_init.sql"));
+    let migration_sql = include_str!("../../thala-store/migrations/0001_init.sql");
+    let migration_digest = Digest::of(migration_sql);
+    let alternate_migration_digest = Digest::of(&format!("{migration_sql}\n-- alternate bytes"));
+    assert_ne!(
+        migration_digest, alternate_migration_digest,
+        "changing migration SQL bytes changes its digest"
+    );
     let mut identities = Vec::new();
 
     for (name, fixture, expected_hex) in WORKFLOWS {
-        let parsed: Workflow = serde_json::from_str(fixture).expect("fixture workflow parses");
-        parsed.validate().expect("fixture workflow validates");
+        let parsed: Workflow = serde_json::from_str(fixture)
+            .unwrap_or_else(|error| panic!("{name} fixture workflow parses: {error}"));
+        parsed
+            .validate()
+            .unwrap_or_else(|errors| panic!("{name} fixture workflow validates: {errors:?}"));
         let identity = identity_hex(&parsed);
+        assert_eq!(
+            identity,
+            Digest::of(&parsed).to_string(),
+            "{name} identity hashes the parsed workflow value"
+        );
         assert_eq!(
             identity, expected_hex,
             "{name} identity is a fixed contract"
         );
-        assert_ne!(identity, migration_digest.to_string());
+        assert_ne!(
+            identity,
+            migration_digest.to_string(),
+            "{name} workflow identity is not the shipped migration digest"
+        );
+        assert_ne!(
+            identity,
+            alternate_migration_digest.to_string(),
+            "{name} workflow identity is not a changed migration digest"
+        );
 
         let crlf = fixture.replace('\n', "\r\n");
         let path = directory.0.join(format!("{name}.json"));
-        fs::write(&path, crlf).expect("write CRLF fixture under tempdir");
-        let read_back = fs::read_to_string(path).expect("read CRLF fixture");
-        let parsed_crlf: Workflow =
-            serde_json::from_str(&read_back).expect("CRLF workflow JSON parses");
+        fs::write(&path, crlf)
+            .unwrap_or_else(|error| panic!("{name} CRLF fixture writes under tempdir: {error}"));
+        let read_back = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{name} CRLF fixture reads from tempdir: {error}"));
+        let parsed_crlf: Workflow = serde_json::from_str(&read_back)
+            .unwrap_or_else(|error| panic!("{name} CRLF workflow JSON parses: {error}"));
         assert_eq!(
             identity_hex(&parsed_crlf),
             expected_hex,
             "{name} CRLF identity"
         );
 
-        let round_trip: Workflow = serde_json::from_str(
-            &serde_json::to_string(&parsed_crlf).expect("workflow serializes"),
-        )
-        .expect("serialized workflow parses");
+        let serialized = serde_json::to_string(&parsed_crlf)
+            .unwrap_or_else(|error| panic!("{name} workflow serializes: {error}"));
+        let round_trip: Workflow = serde_json::from_str(&serialized)
+            .unwrap_or_else(|error| panic!("{name} serialized workflow parses: {error}"));
         assert_eq!(round_trip, parsed_crlf, "{name} round trip is value based");
         identities.push(identity);
     }
@@ -113,6 +138,6 @@ impl TempDirectory {
 
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).expect("remove temporary fixture directory");
+        let _ = fs::remove_dir_all(&self.0);
     }
 }

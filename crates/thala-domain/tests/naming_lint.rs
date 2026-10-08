@@ -212,3 +212,52 @@ fn markdown_docs_pass_naming_lint() {
         "naming lint (markdown): {violations:#?}"
     );
 }
+
+/// 抽出規格 §4（「## 4. 核心型別」到「## 5. SQLite schema」之間）code block 內的 pub struct／enum／trait 名稱。
+fn spec_section4_type_names() -> Vec<String> {
+    let text = normalize(
+        &fs::read_to_string(repo_root().join("docs").join("m1-spec.md")).expect("read spec"),
+    );
+    let re = pub_type_regex();
+    let mut in_section = false;
+    let mut in_fence = false;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("## 4. ") {
+            in_section = true;
+            continue;
+        }
+        if line.starts_with("## 5. ") {
+            break;
+        }
+        if !in_section {
+            continue;
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            for cap in re.captures_iter(line) {
+                names.push(cap[1].to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[test]
+fn spec_section4_types_are_whitelisted() {
+    let names = spec_section4_type_names();
+    assert!(!names.is_empty(), "spec §4 code block 抽不到任何 pub 型別");
+    let rejected: Vec<String> = names
+        .iter()
+        .filter_map(|name| check_rust_name(name).map(|reason| format!("{name}: {reason}")))
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "spec §4 型別未被 naming 規則接受: {rejected:#?}"
+    );
+}

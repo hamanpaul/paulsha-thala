@@ -7,7 +7,7 @@ use crate::decision::Decision;
 use crate::evidence::Evidence;
 use crate::gate::Gate;
 use crate::git_operation::GitOperation;
-use crate::ids::{CandidateId, ChildName, ClaimId};
+use crate::ids::{CandidateId, ChildName, ClaimId, Seq};
 use crate::job::{Job, JobResult};
 use crate::judgment::Judgment;
 use crate::merge_queue::MergeQueueView;
@@ -39,6 +39,8 @@ pub struct ClaimFacts {
     pub git_operations: Vec<GitOperation>,
     /// The latest snapshot of each kind.
     pub snapshots: BTreeMap<SnapshotKind, Snapshot>,
+    /// Store sequence observed while assembling these facts; the caller supplies this value.
+    pub observed_seq: Seq,
     pub decisions: Vec<Decision>,
     pub judgments: Vec<Judgment>,
     pub ledger: Vec<LedgerEntry>,
@@ -221,6 +223,7 @@ pub(crate) mod tests {
             pending_results: Vec::new(),
             git_operations: Vec::new(),
             snapshots,
+            observed_seq: Seq(8),
             decisions: Vec::new(),
             judgments: Vec::new(),
             ledger: Vec::new(),
@@ -247,6 +250,7 @@ pub(crate) mod tests {
     #[test]
     fn claim_facts_serialization_roundtrip() {
         let mut facts = test_claim_facts();
+        facts.observed_seq = Seq(15);
         let source = facts.candidates[0].clone();
         let gate = crate::gate::Gate {
             id: crate::ids::GateId::from("integration"),
@@ -420,6 +424,7 @@ pub(crate) mod tests {
             terminal_candidate: None,
         }];
         let value = serde_json::to_value(&facts).unwrap();
+        assert_eq!(value["observed_seq"], 15);
         assert!(value["snapshots"].get("git_target_tip").is_some());
         assert!(value["snapshots"].get("provider_status").is_some());
         assert_eq!(value["plan"]["id"], "plan");

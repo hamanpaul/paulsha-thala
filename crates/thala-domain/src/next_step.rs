@@ -166,7 +166,7 @@ pub enum Diagnostic {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum DiagnosticWire {
     NonApplicableEvidence {
         evidence: EvidenceId,
@@ -381,9 +381,13 @@ pub struct DerivationTrace {
 #[cfg(test)]
 mod wp7_tests {
     use super::{
-        BlockedReason, DefinitionStatus, DerivationTrace, NextAction, NextStep, ReconcileSummary,
+        BlockedReason, DefinitionProblem, DefinitionStatus, DerivationTrace, Diagnostic,
+        NextAction, NextStep, ReconcileSummary, WaitingCondition,
     };
-    use crate::ids::CommitId;
+    use crate::budget::BudgetScope;
+    use crate::evidence::NotApplicableReason;
+    use crate::git_operation::{GitOperationKind, MergeReconciliation};
+    use crate::ids::{CommitId, EvidenceId, StageId};
     use std::collections::BTreeMap;
 
     fn empty_trace() -> DerivationTrace {
@@ -458,6 +462,84 @@ mod wp7_tests {
         assert_eq!(
             classify(&BlockedReason::NoEligibleAgentModel),
             "no_eligible_agent_model"
+        );
+    }
+
+    #[test]
+    fn next_step_and_blocked_reason_json_roundtrip() {
+        let step = NextStep::new(
+            NextAction::Waiting(WaitingCondition::AgentCapacity),
+            vec![NextAction::Blocked {
+                reason: BlockedReason::BudgetExhausted(BudgetScope::Claim),
+            }],
+            Vec::new(),
+            empty_trace(),
+        );
+        let step_json = serde_json::to_value(&step).unwrap();
+        assert_eq!(step_json["actions"].as_array().unwrap().len(), 2);
+        assert_eq!(step_json["actions"][0]["waiting"], "agent_capacity");
+
+        let reasons = [
+            BlockedReason::SpecContradiction("conflicting constraints".into()),
+            BlockedReason::AdversarialReviewExhausted { rounds: 8 },
+            BlockedReason::RetryExhausted(StageId::from("build")),
+            BlockedReason::AuthorizationInsufficient(GitOperationKind::Merge),
+            BlockedReason::NoEligibleAgentModel,
+            BlockedReason::BudgetExhausted(BudgetScope::Claim),
+            BlockedReason::MergeResultMismatch(MergeReconciliation::Pending),
+            BlockedReason::RequiredSkillInvalid {
+                name: "domain-modeling".into(),
+            },
+            BlockedReason::RequiredSkillMissing {
+                name: "domain-modeling".into(),
+            },
+            BlockedReason::NoLegalPath {
+                diagnostics: vec![Diagnostic::ResourcePolicy("unavailable".into())],
+            },
+        ];
+        for reason in reasons {
+            let value = serde_json::to_value(&reason).unwrap();
+            let decoded: BlockedReason = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded, reason);
+        }
+    }
+
+    #[test]
+    fn handwritten_diagnostic_and_definition_status_deserializers_validate_wire_data() {
+        let diagnostic = Diagnostic::NonApplicableEvidence {
+            evidence: EvidenceId::from("evidence"),
+            reason: NotApplicableReason::FreshnessExpired,
+        };
+        let diagnostic_value = serde_json::to_value(&diagnostic).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Diagnostic>(diagnostic_value.clone()).unwrap(),
+            diagnostic
+        );
+        let mut diagnostic_with_unknown_field = diagnostic_value;
+        diagnostic_with_unknown_field["non_applicable_evidence"]["unexpected"] =
+            serde_json::json!(true);
+        assert!(serde_json::from_value::<Diagnostic>(diagnostic_with_unknown_field).is_err());
+
+        let status = DefinitionStatus {
+            ok: false,
+            problems: vec![DefinitionProblem::PlanInvalid],
+            low_confidence: vec!["task_class", "uncertainty"],
+        };
+        let status_value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DefinitionStatus>(status_value.clone()).unwrap(),
+            status
+        );
+        let mut status_with_unknown_field = status_value;
+        status_with_unknown_field["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<DefinitionStatus>(status_with_unknown_field).is_err());
+        assert!(
+            serde_json::from_value::<DefinitionStatus>(serde_json::json!({
+                "ok": true,
+                "problems": [],
+                "low_confidence": ["not_a_spec_field"]
+            }))
+            .is_err()
         );
     }
 }

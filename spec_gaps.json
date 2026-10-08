@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "work_package": "wp11-store-write-facts",
+  "work_package": "wp12-fixtures-c1-c3-p4-s8-s9",
   "additive_changes": [
     {
       "id": "wp9-type-01",
@@ -229,6 +229,22 @@
       "gap": "PullRequest snapshot bodies contain a number but no repo, branch, or claim identity, unlike GitTargetTip bodies which carry repo and branch.",
       "current_behavior": "load_claim_facts includes a PullRequest snapshot only when its number matches a successful CreatePullRequest result for that claim; target-tip snapshots are matched directly by repo and branch.",
       "needed_from_orchestrator": "Confirm the operation-result number as the ownership binding or add an explicit repo/branch/claim association to PullRequest snapshot data."
+    },
+    {
+      "id": "wp12-gap-01",
+      "spec_ref": "§4 ClaimFacts.snapshots / §5 snapshots and jobs / §11.B s9_skill_pinning",
+      "topic": "Historical skill-list snapshots for immutable jobs",
+      "gap": "ClaimFacts stores snapshots in a map keyed by SnapshotKind, so it can represent only one SkillList snapshot, while an existing immutable Job.input.skill_list_digest must continue to resolve to its launch-time snapshot after a newer skill scan.",
+      "current_behavior": "The fixture asserts the original job remains unchanged in the source facts. For assert_both_paths, its copied fixture rebinds that job manifest to the current SkillList digest because the historical snapshot cannot be represented; the store roundtrip therefore does not verify historical manifest retention.",
+      "needed_from_orchestrator": "Define how ClaimFacts and the store represent append-only skill-list snapshot history and bind existing jobs to the snapshot used at launch."
+    },
+    {
+      "id": "wp12-gap-02",
+      "spec_ref": "§5 DerivedApproval CHECKs and triggers / §11.B p4_derived_approval_six_bindings and p4_conflict_scope_judgment_branches / §12 crate dependency freeze",
+      "topic": "Domain fixture access to SQLite approval constraints",
+      "gap": "The WP12 thala-domain integration tests cannot open a store connection or exercise SQLite CHECKs/triggers because thala-store is not a direct test dependency, Cargo manifests are frozen, and assert_both_paths exposes only a derivation result.",
+      "current_behavior": "p4_derived_approval_six_bindings checks all six required serde fields, but cannot prove the corresponding SQL constraints or trigger rejection; p4_conflict_scope_judgment_branches checks the derived approval projection but cannot admit it and reload the persisted decision.",
+      "needed_from_orchestrator": "Provide an allowed store test-support API or assign these persistence assertions to a store test package with direct SQLite access."
     }
   ]
 }

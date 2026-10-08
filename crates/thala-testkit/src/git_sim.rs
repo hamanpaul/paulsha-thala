@@ -258,6 +258,9 @@ fn reject_result(code: &str, message: &str, completed_seq: Seq) -> GitOperationR
 }
 
 impl GitHistoryPort for SimGit {
+    /// `GitHistoryPort::tip` 的回傳型別不是 `Result`，因此未知 branch 以帶訊息的 panic 處理，
+    /// 不靜默回傳假 commit。測試替身的呼叫端必須先 `create_branch`；WP12 若需要「branch 不存在」情境，
+    /// 須改由 port 契約表達，不在此處吞掉。
     fn tip(&self, repo: &RepoId, branch: &BranchName) -> CommitId {
         self.branches
             .get(&(repo.clone(), branch.clone()))

@@ -575,9 +575,18 @@ pub fn assert_facts_well_formed(facts: &ClaimFacts) {
 
 /// 純推導路與 store 路的一致性斷言（§11）。
 ///
-/// WP8 階段：`derive_next_step` 尚未存在（WP9），因此純推導路暫以 facts 的 JSON 往返代替，
-/// 斷言資料本身可無損序列化；store 路（`open_in_memory()`→`load_claim_facts()`）留 stub 回 `Ok`，
-/// WP11 接上真實 store 後改為比對推導結果。
+/// **目前是占位，不得當成兩路已驗證相等的證據。** 現況只做三件事：
+/// 1. `assert_facts_well_formed`；
+/// 2. facts 的 JSON 往返不變；
+/// 3. `_judgment` 參數未使用。
+///
+/// 交接點（須由後續工作包消除占位）：
+/// - **WP9（`domain-next-step`）**：`derive_next_step` 存在後，在此以 `_judgment` 推導純路結果，
+///   並與 store 路結果比對；參數改名為 `judgment` 並實際傳入。
+/// - **WP11（`store-write-facts`）**：`open_in_memory()`→`write`→`load_claim_facts()` 接上後，
+///   store 路回傳的 facts 必須與純路 facts 相等，並以推導結果比對。
+///
+/// WP8 階段 store 路留 stub，不回報為已驗證。
 pub fn assert_both_paths(facts: &ClaimFacts, _judgment: &dyn JudgmentPort) {
     assert_facts_well_formed(facts);
     let json = serde_json::to_string(facts).expect("facts serialize");

@@ -390,7 +390,7 @@ mod tests {
         let repo = RepoId::from("repo");
         let branch = BranchName::from("main");
         let t0 = git.create_branch(&repo, &branch, "tree-t0");
-        let source = git.commit(&[t0.clone()], TreeId::from("tree-source"));
+        let source = git.commit(std::slice::from_ref(&t0), TreeId::from("tree-source"));
         Fixture {
             git,
             repo,
@@ -482,7 +482,7 @@ mod tests {
         let mut f = fixture();
         let honest = expected_merge_tree(&f);
         f.git.tamper_next_merge_tree(TreeId::from("tree-tampered"));
-        let op = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, &honest.to_string());
+        let op = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, honest.as_ref());
 
         let GitOperationResult::Succeeded {
             receipt: Some(receipt),
@@ -504,7 +504,7 @@ mod tests {
         let mut f = fixture();
         let tree = expected_merge_tree(&f);
         f.git.drop_receipt();
-        let op = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, &tree.to_string());
+        let op = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, tree.as_ref());
 
         let result = f.git.execute(&op).expect("result");
 
@@ -662,7 +662,7 @@ mod tests {
             None,
             Seq(1),
         );
-        let mut op = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, &tree.to_string());
+        let mut op = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, tree.as_ref());
         op.result = f.git.execute(&op).ok();
         f.git.advance(&f.repo, &f.branch, "tree-unrelated-writer");
 

@@ -1606,6 +1606,16 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP1 | Release 金額必須等於 reserved−settled（計畫 §12.6「release remainder」） | 採用，錯誤沿用 `InvalidTransition` |
 | WP1 | ids.rs 多出 JudgmentId／SnapshotId／LedgerEntryId／ReservationId／ChildName／GateRevision 等 | 採用（合併包內後續模組會用到）；WP14 補進 §4 |
 | WP1 | Codex sandbox 不可寫 `.git`，無法自行 commit | 由 `scripts/codex-harvest.sh` 在每輪回收時提交一次；merge 走 `--no-ff`，merge commit 訊息描述整包 |
+| WP1～5 | WP0 的 `EXACT_WHITELIST` 只抽 §4，§7 等其他章節定義的 23 個型別（WorkflowKind、TaskClass、FanIn、KindParams、ProducerRole…）不在白名單；builder 用宣告巨集包住 `pub` 型別繞過 lint | 不採用巨集：白名單改為抽取**整份規格所有 code block** 的 `pub struct|enum|trait`（同步測試亦改為全規格）；新增 lint：`crates/*/src` 內禁止含 `pub`＋`struct|enum|trait` 或 `$vis` 的 `macro_rules!`。本輪授權 builder 修改 `naming.rs` 與 `naming_lint.rs` |
+| WP1～5 | `FanInMember` 為規格外自創名、`FanInSet` 被改成 alias | 不採用：依 §7，`FanInSet` 是 `Children｜Producers｜Reviews` 列舉，刪除 `FanInMember` |
+| WP1～5 | `evidence_applicability` 加第五參數 `current_seq`（§8.2 的 freshness 需要觀測 seq，但 V2 寫「恰四項」） | 維持四項：觀測 seq 併入第三項 `current`（`SubjectSurfaces` 增 `observed_seq: Seq`）；WP14 對齊 §4／§8.2 文字 |
+| WP1～5 | `validate_plan` 未檢查 `workflow.bindings.satisfies` 的 criterion id 存在於 spec（§7 有要求，§4 的 `PlanValidationError` 無對應變體） | 採用：新增變體 `PlanValidationError::BindingCriterionUnknown`（WP14 補進 §4） |
+| WP1～5 | `WaitingCondition` 暫放 job.rs；`FailureClass::recovery` 對 RateLimited 回空字串 subscription 佔位值 | `WaitingCondition` 依 §4 放 next_step.rs（本輪允許在該檔先定義此型別，WP7 續寫）；`recovery()` 對 RateLimited 回不帶 payload 的 `Recovery::Wait(WaitKind::RateLimit)`（或等價、不含假值的形狀），真正的 `WaitingCondition` 由 WP9 以實際資料組出 |
+| WP1～5 | `Evidence`／`Snapshot`／`Candidate` 反序列化可繞過建構檢查（provenance persona、kind/body 一致、id＝Digest::of） | 採用 wire struct 模式：反序列化即驗證（與 `AcceptanceRecord`／`Budget` 一致），壞 observation 不得進入型別 |
+| WP1～5 | `Digest` 序列化為 32 個數字陣列 | 改為 hex 字串（§5 digest 欄存 hex），重算 8 個 workflow fixture 的 identity hex |
+| WP1～5 | `accept_job_result` 只在 `JobState::Launched` 取得 runtime envelope，Terminal／Ready 一律 RuntimeInstance mismatch | `Job` 保留最近一次 launch 的 `RuntimeEnvelope`（與 jobs.runtime_* 欄一致），`accept_job_result` 不因狀態丟失 envelope |
+| WP1～5 | 錯誤訊息用「候選」等非統一名稱 | 對外字串一律用統一名稱（candidate） |
+| WP1～5 | 提前寫了部分 `git_operation.rs`（WP6 範圍）且無測試 | 保留編譯所需的最小型別；WP6 負責完整實作與測試 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

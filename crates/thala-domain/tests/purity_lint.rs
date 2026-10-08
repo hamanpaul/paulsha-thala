@@ -12,8 +12,9 @@ const FORBIDDEN: &[(&str, &str)] = &[
     (r"std::process\b", "std::process"),
     (r"std::time\b", "std::time"),
     (r"std::env\b", "std::env"),
+    // 匯入可跨行、可巢狀：比對到該 use 語句結束的 `;` 為止（不能逐行比對）。
     (
-        r"std::\{[^}]*\b(?:fs|process|time|env)\b",
+        r"std::\{[^;]*\b(?:fs|process|time|env)\b",
         "std::{...} 匯入禁用模組",
     ),
     (r"\brusqlite\b", "rusqlite"),
@@ -36,11 +37,11 @@ fn scan_text(label: &str, text: &str) -> Vec<String> {
         .map(|(pat, what)| (Regex::new(pat).expect("valid regex"), *what))
         .collect();
     let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        for (re, what) in &patterns {
-            if re.is_match(line) {
-                out.push(format!("{label}:{}: 禁用 {what}", idx + 1));
-            }
+    // 整檔比對（不逐行），行號由匹配起點之前的換行數推得。
+    for (re, what) in &patterns {
+        for m in re.find_iter(&text) {
+            let line = text[..m.start()].matches('\n').count() + 1;
+            out.push(format!("{label}:{line}: 禁用 {what}"));
         }
     }
     out
@@ -85,6 +86,23 @@ fn reports_line_number_with_crlf_input() {
     let v = scan_text("t.rs", "fn a() {}\r\nuse std::fs;\r\n");
     assert_eq!(v.len(), 1, "got {v:?}");
     assert!(v[0].contains(":2:"));
+}
+
+#[test]
+fn detects_multiline_std_brace_import() {
+    // rustfmt 會把過長的 use 拆成多行，禁用模組可能落在第二行以後。
+    let v = scan_text(
+        "t.rs",
+        "use std::{\n    collections::BTreeMap,\n    fs,\n};\n",
+    );
+    assert_eq!(v.len(), 1, "got {v:?}");
+    assert!(v[0].contains(":1:"), "got {v:?}");
+}
+
+#[test]
+fn detects_nested_brace_std_import() {
+    let v = scan_text("t.rs", "use std::{collections::{BTreeMap}, process};\n");
+    assert_eq!(v.len(), 1, "got {v:?}");
 }
 
 #[test]

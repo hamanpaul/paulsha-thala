@@ -995,7 +995,7 @@ fn load_claim_facts_in_transaction(
     let snapshots = load_latest_snapshots(connection, &claim, &git_operations)?;
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
-    let resources = load_resources(connection, &authorization, &jobs, &budgets, &ledger)?;
+    let resources = load_resources(connection, &authorization, &budgets, &ledger)?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
@@ -1244,7 +1244,6 @@ fn assemble_gates(plan: Option<&Plan>, evidence: &[Evidence]) -> Vec<Gate> {
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
-    _jobs: &[Job],
     budgets: &[Budget],
     ledger: &[LedgerEntry],
 ) -> Result<ResourceFacts, StoreError> {

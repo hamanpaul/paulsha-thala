@@ -983,11 +983,43 @@ pub fn assert_both_paths(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,
 ) -> thala_domain::next_step::Derivation {
+    assert_both_paths_inner(facts, judgment, None, &[])
+}
+
+/// Compare the pure-facts and SQLite-loaded derivations against the same external Git history.
+/// This supports fixtures where `SimGit` has state not represented by a receipt in `ClaimFacts`.
+pub fn assert_both_paths_with_git(
+    facts: &ClaimFacts,
+    git: &dyn GitHistoryPort,
+    judgment: &dyn JudgmentPort,
+) -> thala_domain::next_step::Derivation {
+    assert_both_paths_inner(facts, judgment, Some(git), &[])
+}
+
+/// Compare both paths while materializing historical snapshots referenced by immutable job input.
+pub fn assert_both_paths_with_snapshot_history(
+    facts: &ClaimFacts,
+    historical_snapshots: &[thala_domain::snapshot::Snapshot],
+    judgment: &dyn JudgmentPort,
+) -> thala_domain::next_step::Derivation {
+    assert_both_paths_inner(facts, judgment, None, historical_snapshots)
+}
+
+fn assert_both_paths_inner(
+    facts: &ClaimFacts,
+    judgment: &dyn JudgmentPort,
+    git_override: Option<&dyn GitHistoryPort>,
+    historical_snapshots: &[thala_domain::snapshot::Snapshot],
+) -> thala_domain::next_step::Derivation {
     assert_facts_well_formed(facts);
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");
     assert_eq!(&back, facts, "facts must round-trip through JSON unchanged");
     let connection = thala_store::connection::open_in_memory().expect("open in-memory store");
+    for snapshot in historical_snapshots {
+        thala_store::write::insert_snapshot(&connection, snapshot)
+            .expect("insert immutable historical snapshot");
+    }
     let expected = write_claim_facts_fixture(&connection, &back).expect("write fixture facts");
     let mut stored = thala_store::facts::load_claim_facts(&connection, &expected.claim.id)
         .expect("load fixture facts");
@@ -1101,10 +1133,15 @@ pub fn assert_both_paths(
             expected.authorization_latest_version
         );
     }
-    let pure_git = FactsGit::new(&expected);
+    let default_git = git_override.is_none().then(|| FactsGit::new(&expected));
+    let git: &dyn GitHistoryPort = git_override.unwrap_or_else(|| {
+        default_git
+            .as_ref()
+            .expect("default Git history exists when no override is supplied")
+    });
     // Git history is an external authority shared by both derivations.
-    let pure = thala_domain::next_step::derive_next_step(&expected, &pure_git, judgment);
-    let persisted = thala_domain::next_step::derive_next_step(&stored, &pure_git, judgment);
+    let pure = thala_domain::next_step::derive_next_step(&expected, git, judgment);
+    let persisted = thala_domain::next_step::derive_next_step(&stored, git, judgment);
     assert_eq!(
         persisted, pure,
         "SQLite roundtrip must preserve derived next step"

@@ -1,17 +1,19 @@
-use crate::candidate::{Candidate, SubjectSurfaces, Surface};
-use crate::decision::FinalApproval;
+use crate::candidate::{Candidate, CandidateOrigin, SubjectSurfaces, Surface};
+use crate::decision::{DecisionKind, FinalApproval};
 use crate::digest::Digest;
 use crate::evidence::{
     evidence_applicability, Applicability, Evidence, EvidenceProducer, EvidenceSubject,
     EvidenceVerdict,
 };
+use crate::facts::ClaimFacts;
 use crate::gate::GateIdentity;
 use crate::ids::{
     AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, DecisionId, EvidenceId,
     RepoId, Seq, ShipCandidateId, TreeId,
 };
+use crate::next_step::{AcceptanceCriterionEvaluation, CriterionVerdict};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -337,10 +339,8 @@ pub fn resolution_within_hunks(
     ResolutionSurface::WithinHunks
 }
 
-// WP3-only input adapter; WP7 replaces it with the public ClaimFacts signature.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShipEligibilityInputs {
+struct EligibilityContext {
     pub required_criteria: BTreeSet<AcceptanceCriterionId>,
     pub satisfied_criteria: BTreeSet<AcceptanceCriterionId>,
     pub required_integration_gates: BTreeSet<GateIdentity>,
@@ -354,9 +354,183 @@ pub(crate) struct ShipEligibilityInputs {
     pub actual_target: CommitId,
 }
 
-#[allow(dead_code)]
-pub(crate) fn ship_eligibility(
-    inputs: &ShipEligibilityInputs,
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShipEligibilityInputs {
+    pub required_criteria: BTreeSet<AcceptanceCriterionId>,
+    pub satisfied_criteria: BTreeSet<AcceptanceCriterionId>,
+    pub required_integration_gates: BTreeSet<GateIdentity>,
+    pub integration_evidence: Vec<Evidence>,
+    pub current_surfaces: SubjectSurfaces,
+    pub pinned_gates: Vec<GateIdentity>,
+    pub approval: Option<(DecisionId, ApprovalApplicability)>,
+    pub is_queue_head: bool,
+    pub has_approved_conflict_resolution_child: bool,
+    pub actual_target: CommitId,
+}
+
+pub fn ship_eligibility(
+    facts: &ClaimFacts,
+    sc: &ShipCandidate,
+    source_commit: CommitId,
+    evals: &[AcceptanceCriterionEvaluation],
+) -> ShipEligibility {
+    evaluate_ship_eligibility(&eligibility_context(facts, sc, evals), sc, source_commit)
+}
+
+fn eligibility_context(
+    facts: &ClaimFacts,
+    sc: &ShipCandidate,
+    evals: &[AcceptanceCriterionEvaluation],
+) -> EligibilityContext {
+    let required_criteria = facts
+        .spec
+        .acceptance_criteria
+        .iter()
+        .map(|criterion| criterion.id.clone())
+        .collect();
+    let satisfied_criteria = evals
+        .iter()
+        .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. }))
+        .map(|evaluation| evaluation.id.clone())
+        .collect();
+    let pinned_gates: Vec<GateIdentity> = facts
+        .plan
+        .as_ref()
+        .map(|plan| plan.gate_pins.iter().map(|pin| pin.identity()).collect())
+        .unwrap_or_default();
+    let required_integration_gates = facts
+        .gates
+        .iter()
+        .filter(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
+        .map(|gate| gate.identity())
+        .filter(|identity| pinned_gates.contains(identity))
+        .collect();
+    let observed_seq = facts
+        .snapshots
+        .values()
+        .map(|snapshot| snapshot.observed_seq)
+        .max()
+        .unwrap_or(Seq(0));
+    let current_surfaces = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == sc.source)
+        .map(|source| {
+            let projected = sc.surfaces(source, facts.spec.content_digest());
+            SubjectSurfaces::new(projected.surfaces, observed_seq)
+        })
+        .unwrap_or_else(|| SubjectSurfaces::new(BTreeMap::new(), observed_seq));
+    let approval = latest_approval(
+        facts,
+        sc,
+        &required_integration_gates,
+        &current_surfaces,
+        &pinned_gates,
+    );
+    let has_approved_conflict_resolution_child = facts.children.iter().any(|child| {
+        let Some(candidate_id) = &child.terminal_candidate else {
+            return false;
+        };
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == candidate_id)
+        else {
+            return false;
+        };
+        if !matches!(
+            &candidate.lineage.origin,
+            CandidateOrigin::ConflictResolution { ship_candidate, .. } if ship_candidate == &sc.id
+        ) {
+            return false;
+        }
+        facts.decisions.iter().any(|decision| {
+            (decision.claim == Some(child.id.clone())
+                && matches!(
+                    &decision.kind,
+                    DecisionKind::FinalApproval(approval)
+                        if approval.source_candidate == candidate.id
+                ))
+                || matches!(
+                    &decision.kind,
+                    DecisionKind::DerivedApproval { new_source, .. }
+                        if new_source == &candidate.id
+                )
+        })
+    });
+    EligibilityContext {
+        required_criteria,
+        satisfied_criteria,
+        required_integration_gates,
+        integration_evidence: facts.evidence.clone(),
+        current_surfaces,
+        pinned_gates,
+        approval,
+        is_queue_head: facts.merge_queue.is_head,
+        has_approved_conflict_resolution_child,
+        actual_target: facts.merge_queue.current_tip.clone(),
+    }
+}
+
+fn latest_approval(
+    facts: &ClaimFacts,
+    sc: &ShipCandidate,
+    required_gates: &BTreeSet<GateIdentity>,
+    current_surfaces: &SubjectSurfaces,
+    pinned_gates: &[GateIdentity],
+) -> Option<(DecisionId, ApprovalApplicability)> {
+    let decision = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter(|decision| match &decision.kind {
+            DecisionKind::FinalApproval(_) => true,
+            DecisionKind::DerivedApproval { new_source, .. } => new_source == &sc.source,
+            _ => false,
+        })
+        .max_by_key(|decision| decision.seq)?;
+    match &decision.kind {
+        DecisionKind::FinalApproval(approval) => {
+            let source = facts
+                .candidates
+                .iter()
+                .find(|candidate| candidate.id == sc.source)?;
+            let first_unpassed_gate = required_gates.iter().find(|gate| {
+                !facts.evidence.iter().rev().any(|evidence| {
+                    evidence.accepted
+                        && evidence.subject == EvidenceSubject::ShipCandidate(sc.id.clone())
+                        && evidence.producer == (EvidenceProducer::Gate { identity: **gate })
+                        && evidence_applicability(
+                            evidence,
+                            &EvidenceSubject::ShipCandidate(sc.id.clone()),
+                            current_surfaces,
+                            pinned_gates,
+                        ) == Applicability::Applicable
+                        && matches!(evidence.verdict, EvidenceVerdict::Pass)
+                })
+            });
+            let integration_all_pass = first_unpassed_gate.map_or(Ok(()), |gate| Err(*gate));
+            Some((
+                decision.id.clone(),
+                approval_applicability(
+                    approval,
+                    source,
+                    &facts.candidates,
+                    facts.spec.version,
+                    integration_all_pass,
+                ),
+            ))
+        }
+        DecisionKind::DerivedApproval { .. } => {
+            Some((decision.id.clone(), ApprovalApplicability::Reusable))
+        }
+        _ => None,
+    }
+}
+
+fn evaluate_ship_eligibility(
+    inputs: &EligibilityContext,
     sc: &ShipCandidate,
     source_commit: CommitId,
 ) -> ShipEligibility {
@@ -439,6 +613,30 @@ pub(crate) fn ship_eligibility(
         approval,
         approval_applicability,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn ship_eligibility_from_inputs(
+    inputs: &ShipEligibilityInputs,
+    sc: &ShipCandidate,
+    source_commit: CommitId,
+) -> ShipEligibility {
+    evaluate_ship_eligibility(
+        &EligibilityContext {
+            required_criteria: inputs.required_criteria.clone(),
+            satisfied_criteria: inputs.satisfied_criteria.clone(),
+            required_integration_gates: inputs.required_integration_gates.clone(),
+            integration_evidence: inputs.integration_evidence.clone(),
+            current_surfaces: inputs.current_surfaces.clone(),
+            pinned_gates: inputs.pinned_gates.clone(),
+            approval: inputs.approval.clone(),
+            is_queue_head: inputs.is_queue_head,
+            has_approved_conflict_resolution_child: inputs.has_approved_conflict_resolution_child,
+            actual_target: inputs.actual_target.clone(),
+        },
+        sc,
+        source_commit,
+    )
 }
 
 #[cfg(test)]
@@ -545,7 +743,7 @@ mod tests {
     #[test]
     fn ship_eligibility_can_create_binding_when_all_inputs_hold() {
         let sc = ship(false);
-        let result = ship_eligibility(&inputs(&sc), &sc, CommitId::from("source"));
+        let result = ship_eligibility_from_inputs(&inputs(&sc), &sc, CommitId::from("source"));
         assert!(
             matches!(result, ShipEligibility::Eligible(binding) if binding.expected_target() == &sc.expected_target && binding.expected_result() == &crate::git_operation::ExpectedResult::ResultTree(sc.result_tree.clone()))
         );
@@ -558,7 +756,7 @@ mod tests {
         input.has_approved_conflict_resolution_child = true;
 
         assert!(matches!(
-            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ship_eligibility_from_inputs(&input, &sc, CommitId::from("source")),
             ShipEligibility::Eligible(_)
         ));
     }
@@ -635,12 +833,12 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert!(
-                matches!(ship_eligibility(&input,&sc,CommitId::from("source")), ShipEligibility::NotEligible(blockers) if blockers.contains(&expected))
+                matches!(ship_eligibility_from_inputs(&input,&sc,CommitId::from("source")), ShipEligibility::NotEligible(blockers) if blockers.contains(&expected))
             );
         }
         let conflict = ship(true);
         assert!(
-            matches!(ship_eligibility(&inputs(&conflict),&conflict,CommitId::from("source")), ShipEligibility::NotEligible(blockers) if blockers.contains(&ShipBlocker::Conflict))
+            matches!(ship_eligibility_from_inputs(&inputs(&conflict),&conflict,CommitId::from("source")), ShipEligibility::NotEligible(blockers) if blockers.contains(&ShipBlocker::Conflict))
         );
     }
 
@@ -659,7 +857,7 @@ mod tests {
         let cases = [surface_changed, unpinned, stale];
         for input in cases {
             assert_eq!(
-                ship_eligibility(&input, &sc, CommitId::from("source")),
+                ship_eligibility_from_inputs(&input, &sc, CommitId::from("source")),
                 ShipEligibility::NotEligible(vec![ShipBlocker::IntegrationEvidenceNotApplicable(
                     EvidenceId("integration".into())
                 )])
@@ -680,7 +878,7 @@ mod tests {
         input.integration_evidence[0].verdict = EvidenceVerdict::Fail { findings: vec![] };
         input.approval = None;
         assert_eq!(
-            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ship_eligibility_from_inputs(&input, &sc, CommitId::from("source")),
             ShipEligibility::NotEligible(vec![
                 ShipBlocker::TargetMoved {
                     expected: CommitId::from("target"),
@@ -704,7 +902,7 @@ mod tests {
         unaccepted.id = EvidenceId("unaccepted-pass".into());
         input.integration_evidence = vec![unaccepted];
         assert!(matches!(
-            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ship_eligibility_from_inputs(&input, &sc, CommitId::from("source")),
             ShipEligibility::NotEligible(blockers)
                 if blockers.contains(&ShipBlocker::IntegrationEvidenceMissing(GateIdentity(Digest([5; 32]))))
         ));
@@ -715,7 +913,7 @@ mod tests {
         newest_pass.id = EvidenceId("newest-pass".into());
         input.integration_evidence = vec![older_failure, newest_pass];
         assert!(matches!(
-            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ship_eligibility_from_inputs(&input, &sc, CommitId::from("source")),
             ShipEligibility::Eligible(binding)
                 if binding.integration_evidence() == [EvidenceId("newest-pass".into())]
         ));
@@ -1055,5 +1253,46 @@ mod tests {
                 lineage: LineageRelation::Unrelated
             })
         );
+    }
+
+    #[test]
+    fn ship_eligibility_uses_claim_facts_and_criterion_evaluations() {
+        let mut facts = crate::facts::tests::test_claim_facts();
+        let sc = ship(false);
+        let criterion = AcceptanceCriterionId::from("AC-1");
+        facts.spec.acceptance_criteria = vec![crate::spec::AcceptanceCriterion {
+            id: criterion.clone(),
+            statement: "criterion".into(),
+            verification: crate::spec::VerificationKind::MachineGate {
+                gate: crate::ids::GateId::from("gate"),
+            },
+            gherkin: Vec::new(),
+        }];
+
+        let missing = ship_eligibility(&facts, &sc, CommitId::from("source"), &[]);
+        assert!(matches!(
+            missing,
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::CriterionNotSatisfied(criterion.clone()))
+        ));
+
+        let satisfied = ship_eligibility(
+            &facts,
+            &sc,
+            CommitId::from("source"),
+            &[AcceptanceCriterionEvaluation {
+                id: criterion.clone(),
+                verdict: CriterionVerdict::Satisfied {
+                    evidence: EvidenceId::from("evidence"),
+                },
+            }],
+        );
+
+        assert!(matches!(
+            satisfied,
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::NotQueueHead)
+                    && !blockers.contains(&ShipBlocker::CriterionNotSatisfied(criterion))
+        ));
     }
 }

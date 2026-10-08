@@ -1557,6 +1557,8 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 
 16. **（編排者裁決，Paul 可覆核）§4 宣告的 pub 型別全部列入 `EXACT_WHITELIST`**：對抗審查後 WP0 實作發現 §4 的 139 個 pub 型別中有約 60 個不在 §3 的對照表或後綴白名單（NonEmptyString、Finding、Provenance、FailureClass、InputManifest、Question、Diagnostic…）。裁決：§4 是型別的單一來源，白名單由 §4 機械抽取；P1 的約束落在第 2 點（對外字串只用統一名稱），不是禁止內部型別存在。同時 Markdown lint 不再掃 `CLAUDE.md`（conventions 管理檔）。
 
+17. **（編排者裁決，Paul 可覆核）不設 `Store` 型別**：`Store` 不在 §3／§4，WP10 改以自由函式 `connection::open_in_memory()`／`open_path()` 回傳 `rusqlite::Connection`，開連線即套 PRAGMA 並執行 migration；`StoreError` 走 `*Error` 後綴白名單。後續 §2.3／§5／§11 C 文字中的 `Store::open_*`、`load_claim_facts(&Store, …)` 一律讀作 `&rusqlite::Connection`；WP14 對齊文字。
+
 ### 13.2 實作風險
 - **Windows cross-check**：依賴 mingw 編 bundled SQLite；本機（已實測）與 CI 皆未裝。mingw 是 workflow 前置的人工步驟（§2.2），不是工作包；workflow 第一步 ops 檢查失敗即中止。退路（`cargo check -p thala-domain -p thala-testkit`）不符 policy 的 `--workspace`，不採。
 - **Windows 真跑**：沒有 `feature/**` push trigger 與每包 push，windows-latest job 到出關 PR 才第一次跑（§2.4 已改）；殘餘風險是 bundled SQLite 在 MSVC host 的編譯時間（約 2～3 分鐘），可接受。
@@ -1585,6 +1587,17 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 - thala-init、release manifest、schema 版本範圍（§22.7）→ M4；M1 只保證 `user_version` 單調且 migration 原子。
 
 ---
+
+### 13.4 工作包回報的規格偏差（WP14 對齊文字；編排者已裁決者標「採用」）
+
+| 來源 | 偏差 | 裁決 |
+|---|---|---|
+| WP10 | §5 三處 CHECK 改為 NULL 安全（claims.closure_json 的 reject 理由、decisions reject 的 `$.reason`、derived 的 `resolution_diff_digest IS NOT NULL`） | 採用；§5 文字以 `migrations/0001_init.sql` 為準 |
+| WP10 | 7 個 trigger 的 RAISE 訊息沒有 `V1:` 前綴（claims_identity_immutable、candidates_identity_immutable、plans_content_immutable、evidence_content_immutable、git_operations_request_immutable、budget_ledger_immutable、budget_ledger_no_delete） | 由 WP11 補前綴並更新 immutability 測試，使 §11 C「訊息含 V1:」成立 |
+| WP10 | `migrate_with(conn, &[(u32,&str)])`＋`MIGRATIONS` 常數（測試縫）；整批 migration 單一交易（採 §2.3，非 §5 逐檔） | 採用 |
+| WP10 | `next_seq(&Transaction) -> i64`（store 不依賴 domain 的 `Seq`） | 採用；WP11 在 facts 組裝處包成 `Seq` |
+| WP10 | `crates/thala-store/tests/common/mod.rs` 測試種子模組；`TABLES: &[&str]` 沿用骨架簽名 | 採用 |
+| WP0 | `naming_lint` 的 Markdown 掃描只單向檢查 §4→白名單；白名單凍結後規格改名需編排者重抽 | 採用；WP14 加反向集合比對 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

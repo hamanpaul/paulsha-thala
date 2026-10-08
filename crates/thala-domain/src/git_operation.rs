@@ -99,6 +99,15 @@ pub struct OutcomeUnknown;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::candidate::{
+        Candidate, CandidateIdentity, CandidateOrigin, Lineage, SubjectSurfaces,
+    };
+    use crate::ids::{BranchName, DecisionId, RepoId, WorkDiffId};
+    use crate::ship_candidate::{
+        ship_eligibility, ApprovalApplicability, MergeStrategy, ShipCandidate, ShipEligibility,
+        ShipEligibilityInputs, TargetTip,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn git_operation_kind_serializes_all_declared_values() {
@@ -119,5 +128,78 @@ mod tests {
                 value
             );
         }
+    }
+
+    #[test]
+    fn merge_operation_copies_the_ship_binding_contract_unchanged() {
+        let source = Candidate::new(
+            ClaimId("claim".into()),
+            CandidateIdentity::Git {
+                tree: TreeId::from("source-tree"),
+                base: CommitId::from("source-base"),
+                work_diff: WorkDiffId::from("source-diff"),
+            },
+            1,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::Imported,
+            },
+            None,
+        );
+        let expected_target = TargetTip {
+            repo: RepoId("repo".into()),
+            branch: BranchName("main".into()),
+            commit: CommitId::from("target-tip"),
+        };
+        let ship = ShipCandidate::new(
+            ClaimId("claim".into()),
+            source.id.clone(),
+            expected_target.clone(),
+            MergeStrategy::Squash,
+            TreeId::from("tested-result-tree"),
+            None,
+            Seq(7),
+        );
+        let inputs = ShipEligibilityInputs {
+            required_criteria: BTreeSet::new(),
+            satisfied_criteria: BTreeSet::new(),
+            required_integration_gates: BTreeSet::new(),
+            integration_evidence: Vec::new(),
+            current_surfaces: SubjectSurfaces(BTreeMap::new()),
+            current_seq: Seq(1),
+            pinned_gates: Vec::new(),
+            approval: Some((
+                DecisionId("approval".into()),
+                ApprovalApplicability::Reusable,
+            )),
+            is_queue_head: true,
+            actual_target: expected_target.commit.clone(),
+        };
+        let binding = match ship_eligibility(&inputs, &ship, CommitId::from("source-commit")) {
+            ShipEligibility::Eligible(binding) => binding,
+            ShipEligibility::NotEligible(blockers) => panic!("unexpected blockers: {blockers:?}"),
+        };
+        let operation = GitOperation::merge(
+            crate::ids::OperationId("operation".into()),
+            ClaimId("claim".into()),
+            &binding,
+            Seq(8),
+        );
+        assert_eq!(operation.kind, GitOperationKind::Merge);
+        assert_eq!(
+            operation.expected_source,
+            Some(CommitId::from("source-commit"))
+        );
+        assert_eq!(operation.expected_target, Some(expected_target));
+        assert_eq!(operation.strategy, Some(MergeStrategy::Squash));
+        assert_eq!(
+            operation.expected_result,
+            Some(ExpectedResult::ResultTree(TreeId::from(
+                "tested-result-tree"
+            )))
+        );
+        assert_eq!(operation.ship_candidate, Some(ship.id));
+        assert_eq!(operation.requested_seq, Seq(8));
+        assert_eq!(operation.result, None);
     }
 }

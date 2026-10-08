@@ -31,41 +31,8 @@ impl Claim {
 mod tests {
     use super::*;
     use crate::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
-    use crate::ids::{AcceptanceCriterionId, PlanId, StageId};
-    use crate::persona::Persona;
-    use crate::plan::{AcceptanceProducer, Plan, PlanningRisk, Stage, StageInput, StageOutput};
     use crate::spec::{JevTypedFields, Spec};
-    use crate::workflow::{
-        FanIn, KindParams, ProducerInput, ProducerOutput, ProducerRole, Workflow, WorkflowKind,
-    };
     use std::collections::{BTreeMap, BTreeSet};
-
-    fn workflow() -> Workflow {
-        Workflow {
-            kind: WorkflowKind::SatisfyUntilDone,
-            version: 1,
-            producers: vec![
-                ProducerRole {
-                    name: "build".into(),
-                    persona: Persona::Builder,
-                    input: ProducerInput::Spec,
-                    output: ProducerOutput::Candidate,
-                },
-                ProducerRole {
-                    name: "review".into(),
-                    persona: Persona::Reviewer,
-                    input: ProducerInput::CandidateOf("build".into()),
-                    output: ProducerOutput::Review,
-                },
-            ],
-            children: Vec::new(),
-            fan_in: FanIn::AllOf {
-                of: BTreeSet::from([crate::workflow::FanInMember::Producers]),
-            },
-            params: KindParams::SatisfyUntilDone {},
-            bindings: Vec::new(),
-        }
-    }
 
     fn spec(goal: &str) -> Spec {
         Spec {
@@ -108,38 +75,8 @@ mod tests {
         }
     }
 
-    fn plan(workflow: &Workflow) -> Plan {
-        Plan {
-            id: PlanId("plan".to_owned()),
-            claim: ClaimId("claim".to_owned()),
-            revision: 1,
-            spec_version: 1,
-            workflow: workflow.identity(),
-            stages: vec![Stage {
-                id: StageId("build".to_owned()),
-                persona: Persona::Builder,
-                inputs: vec![StageInput::Spec],
-                outputs: vec![StageOutput::Plan],
-                required_skill_digests: BTreeSet::new(),
-            }],
-            gate_pins: Vec::new(),
-            acceptance_mapping: BTreeMap::<AcceptanceCriterionId, AcceptanceProducer>::new(),
-            merge_strategy: crate::ship_candidate::MergeStrategy::MergeCommit,
-            required_closing_operations: BTreeSet::new(),
-            tasks: Vec::new(),
-            planning_risk: PlanningRisk {
-                sizing_not_green: false,
-                planner_uncertainty: false,
-                privileged_git_operation: false,
-                modifies_gate_infrastructure: false,
-                crosses_repo_or_domain: false,
-            },
-            skill_list_digest: Digest([0; 32]),
-        }
-    }
-
     #[test]
-    fn c1_authority_digest_tracks_spec_and_authorization_but_not_plan_revision() {
+    fn c1_authority_digest_tracks_spec_and_authorization() {
         let base_spec = spec("goal");
         let base_authorization = authorization("model-a");
         let initial = Claim::authority_digest(&base_spec, &base_authorization);
@@ -155,14 +92,6 @@ mod tests {
         assert_ne!(
             initial,
             Claim::authority_digest(&base_spec, &authorization("model-b"))
-        );
-
-        let mut changed_plan = plan(&workflow());
-        changed_plan.revision += 1;
-        assert_eq!(changed_plan.revision, 2);
-        assert_eq!(
-            initial,
-            Claim::authority_digest(&base_spec, &base_authorization)
         );
     }
 }

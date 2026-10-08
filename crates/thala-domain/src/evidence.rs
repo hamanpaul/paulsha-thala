@@ -111,13 +111,15 @@ pub enum NotApplicableReason {
     FreshnessExpired,
 }
 
+/// Evaluates freshness at `current_seq`; the spec's four-argument signature omits this input.
 pub fn evidence_applicability(
     ev: &Evidence,
     subject: &EvidenceSubject,
     current: &SubjectSurfaces,
     pins: &[GateIdentity],
+    current_seq: Seq,
 ) -> Applicability {
-    applicability_at(ev, subject, current, pins, None)
+    applicability_at(ev, subject, current, pins, current_seq)
 }
 
 fn applicability_at(
@@ -125,7 +127,7 @@ fn applicability_at(
     subject: &EvidenceSubject,
     current: &SubjectSurfaces,
     pins: &[GateIdentity],
-    current_seq: Option<Seq>,
+    current_seq: Seq,
 ) -> Applicability {
     if !ev.accepted {
         return Applicability::NotApplicable(NotApplicableReason::NotAccepted);
@@ -144,11 +146,8 @@ fn applicability_at(
         }
     }
     if let Some(FreshnessRule::ValidUntilSeq(valid_until)) = &ev.freshness {
-        match current_seq {
-            Some(now) if now.0 <= valid_until.0 => {}
-            Some(_) | None => {
-                return Applicability::NotApplicable(NotApplicableReason::FreshnessExpired);
-            }
+        if current_seq.0 > valid_until.0 {
+            return Applicability::NotApplicable(NotApplicableReason::FreshnessExpired);
         }
     }
     Applicability::Applicable
@@ -202,13 +201,13 @@ mod tests {
     fn evidence_applicability_covers_five_not_applicable_reasons_and_applicable() {
         let ev = evidence();
         assert_eq!(
-            evidence_applicability(&ev, &subject(), &surfaces(), &pins()),
+            evidence_applicability(&ev, &subject(), &surfaces(), &pins(), Seq(1)),
             Applicability::Applicable
         );
         let mut changed = ev.clone();
         changed.accepted = false;
         assert_eq!(
-            evidence_applicability(&changed, &subject(), &surfaces(), &pins()),
+            evidence_applicability(&changed, &subject(), &surfaces(), &pins(), Seq(1)),
             Applicability::NotApplicable(NotApplicableReason::NotAccepted)
         );
         assert_eq!(
@@ -216,7 +215,8 @@ mod tests {
                 &ev,
                 &EvidenceSubject::Candidate(CandidateId("other".into())),
                 &surfaces(),
-                &pins()
+                &pins(),
+                Seq(1)
             ),
             Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
         );
@@ -225,24 +225,30 @@ mod tests {
             identity: GateIdentity(Digest([8; 32])),
         };
         assert_eq!(
-            evidence_applicability(&changed, &subject(), &surfaces(), &[]),
+            evidence_applicability(&changed, &subject(), &surfaces(), &[], Seq(1)),
             Applicability::NotApplicable(NotApplicableReason::GateNotPinned(GateIdentity(Digest(
                 [8; 32]
             ))))
         );
         assert_eq!(
-            evidence_applicability(&ev, &subject(), &SubjectSurfaces(BTreeMap::new()), &pins()),
+            evidence_applicability(
+                &ev,
+                &subject(),
+                &SubjectSurfaces(BTreeMap::new()),
+                &pins(),
+                Seq(1)
+            ),
             Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::Base))
         );
         let mut expired = ev;
         expired.freshness = Some(FreshnessRule::ValidUntilSeq(Seq(3)));
         assert_eq!(
-            evidence_applicability(&expired, &subject(), &surfaces(), &pins()),
+            evidence_applicability(&expired, &subject(), &surfaces(), &pins(), Seq(4)),
             Applicability::NotApplicable(NotApplicableReason::FreshnessExpired)
         );
         assert_eq!(
-            applicability_at(&expired, &subject(), &surfaces(), &pins(), Some(Seq(4))),
-            Applicability::NotApplicable(NotApplicableReason::FreshnessExpired)
+            evidence_applicability(&expired, &subject(), &surfaces(), &pins(), Seq(3)),
+            Applicability::Applicable
         );
     }
 
@@ -254,8 +260,8 @@ mod tests {
         changed.provenance.persona = Persona::Planner;
         changed.provenance.workflow_kind = WorkflowKind::CrossValidation;
         assert_eq!(
-            evidence_applicability(&original, &subject(), &surfaces(), &pins()),
-            evidence_applicability(&changed, &subject(), &surfaces(), &pins())
+            evidence_applicability(&original, &subject(), &surfaces(), &pins(), Seq(1)),
+            evidence_applicability(&changed, &subject(), &surfaces(), &pins(), Seq(1))
         );
     }
 

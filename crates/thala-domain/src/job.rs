@@ -151,6 +151,8 @@ pub enum BindingMismatch {
     AgentModel,
 }
 
+/// Compares immutable result bindings; callers turn an AgentModel mismatch into a
+/// `ContractViolation` and refuse evidence acceptance.
 pub fn accept_job_result(job: &Job, result: &JobResult) -> ResultAcceptance {
     let binding = &result.binding;
     let mut mismatches = Vec::new();
@@ -217,6 +219,8 @@ pub enum Recovery {
 impl FailureClass {
     pub fn recovery(&self) -> Recovery {
         match self {
+            // This static classification has no observed subscription or retry-after value;
+            // next-step derivation must replace these placeholders from resource facts.
             Self::RateLimited => Recovery::Wait(WaitingCondition::RateLimitRetryAfter {
                 subscription: String::new(),
                 retry_after_secs: None,
@@ -347,7 +351,6 @@ mod tests {
     use super::*;
     use crate::ids::JobId;
     use crate::skill::{SkillListEntry, SkillValidation};
-    use crate::snapshot::SnapshotKind;
 
     fn model() -> AgentModel {
         AgentModel {
@@ -481,6 +484,25 @@ mod tests {
     }
 
     #[test]
+    fn accept_job_result_requires_launched_runtime_and_keeps_model_mismatch_history_only() {
+        let launched = job();
+        let mut terminal = launched.clone();
+        terminal.state = JobState::Terminal { collected: false };
+        assert_eq!(
+            accept_job_result(&terminal, &result(binding(&launched))),
+            ResultAcceptance::HistoryOnly(vec![BindingMismatch::RuntimeInstance])
+        );
+
+        let mut wrong_model = binding(&launched);
+        wrong_model.resolved_agent_model.model = "other".into();
+        // WP9 consumes this mismatch as a ContractViolation and rejects its evidence.
+        assert_eq!(
+            accept_job_result(&launched, &result(wrong_model)),
+            ResultAcceptance::HistoryOnly(vec![BindingMismatch::AgentModel])
+        );
+    }
+
+    #[test]
     fn launch_recheck_has_five_independent_refusals() {
         let valid = LaunchRecheck {
             job_current: true,
@@ -558,6 +580,16 @@ mod tests {
             };
             assert_eq!(actual, expected);
         }
-        let _ = SnapshotKind::Quota;
+        assert_eq!(
+            FailureClass::RateLimited.recovery(),
+            Recovery::Wait(WaitingCondition::RateLimitRetryAfter {
+                subscription: String::new(),
+                retry_after_secs: None,
+            })
+        );
+        assert_eq!(
+            FailureClass::Capacity.recovery(),
+            Recovery::Wait(WaitingCondition::AgentCapacity)
+        );
     }
 }

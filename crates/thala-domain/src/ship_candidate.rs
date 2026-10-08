@@ -91,8 +91,9 @@ impl ShipCandidate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
+/// The checked merge contract is only constructible through `ship_eligibility`.
 pub struct ShipBinding {
     ship_candidate: ShipCandidateId,
     source: CandidateId,
@@ -135,7 +136,7 @@ impl ShipBinding {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum ShipEligibility {
@@ -192,15 +193,15 @@ pub fn approval_applicability(
     spec_version: u32,
     integration_all_pass: Result<(), GateIdentity>,
 ) -> ApprovalApplicability {
-    if spec_version != approval.spec_version {
-        return ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SpecChanged);
-    }
     let source_work_diff = match &src.identity {
         crate::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff,
         _ => return ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::WorkDiffChanged),
     };
     if source_work_diff != &approval.work_diff {
         return ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::WorkDiffChanged);
+    }
+    if spec_version != approval.spec_version {
+        return ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SpecChanged);
     }
     if src.id != approval.source_candidate {
         match resync_lineage(&approval.source_candidate, src, lineage) {
@@ -238,8 +239,12 @@ fn resync_lineage(
     lineage: &[Candidate],
 ) -> Option<Vec<CandidateId>> {
     let mut path = Vec::new();
+    let mut visited = Vec::new();
     let mut cursor = src;
     loop {
+        if visited.contains(&cursor.id) {
+            return None;
+        }
         if &cursor.id == ancestor {
             return Some(path);
         }
@@ -250,6 +255,7 @@ fn resync_lineage(
         ) {
             return None;
         }
+        visited.push(cursor.id.clone());
         path.push(cursor.id.clone());
         cursor = lineage.iter().find(|candidate| &candidate.id == parent)?;
     }
@@ -299,8 +305,11 @@ pub(crate) struct ShipEligibilityInputs {
     pub required_criteria: BTreeSet<AcceptanceCriterionId>,
     pub satisfied_criteria: BTreeSet<AcceptanceCriterionId>,
     pub required_integration_gates: BTreeSet<GateIdentity>,
+    /// Ordered oldest to newest; `Evidence` itself has no sequence field.
     pub integration_evidence: Vec<Evidence>,
     pub current_surfaces: SubjectSurfaces,
+    /// Current observed sequence used by evidence freshness checks.
+    pub current_seq: Seq,
     pub pinned_gates: Vec<GateIdentity>,
     pub approval: Option<(DecisionId, ApprovalApplicability)>,
     pub is_queue_head: bool,
@@ -322,8 +331,9 @@ pub(crate) fn ship_eligibility(
     }
     let mut evidence_ids = Vec::new();
     for gate in &inputs.required_integration_gates {
-        let evidence = inputs.integration_evidence.iter().find(|ev| {
-            ev.subject == EvidenceSubject::ShipCandidate(sc.id.clone())
+        let evidence = inputs.integration_evidence.iter().rev().find(|ev| {
+            ev.accepted
+                && ev.subject == EvidenceSubject::ShipCandidate(sc.id.clone())
                 && ev.producer == (EvidenceProducer::Gate { identity: *gate })
         });
         match evidence {
@@ -333,6 +343,7 @@ pub(crate) fn ship_eligibility(
                 &EvidenceSubject::ShipCandidate(sc.id.clone()),
                 &inputs.current_surfaces,
                 &inputs.pinned_gates,
+                inputs.current_seq,
             ) {
                 Applicability::NotApplicable(_) => blockers.push(
                     ShipBlocker::IntegrationEvidenceNotApplicable(evidence.id.clone()),
@@ -478,6 +489,7 @@ mod tests {
                 Surface::Base,
                 Digest::of(&sc.expected_target.commit),
             )])),
+            current_seq: Seq(1),
             pinned_gates: vec![GateIdentity(Digest([5; 32]))],
             approval: Some((
                 DecisionId("approval".into()),
@@ -531,7 +543,7 @@ mod tests {
                 x.integration_evidence[0] = integration(&sc, true, false);
                 (
                     x,
-                    ShipBlocker::IntegrationEvidenceNotApplicable(EvidenceId("integration".into())),
+                    ShipBlocker::IntegrationEvidenceMissing(GateIdentity(Digest([5; 32]))),
                 )
             },
             {
@@ -576,6 +588,143 @@ mod tests {
         assert!(
             matches!(ship_eligibility(&inputs(&conflict),&conflict,CommitId::from("source")), ShipEligibility::NotEligible(blockers) if blockers.contains(&ShipBlocker::Conflict))
         );
+    }
+
+    #[test]
+    fn ship_eligibility_uses_latest_accepted_integration_evidence() {
+        let sc = ship(false);
+        let mut input = inputs(&sc);
+        let mut unaccepted = integration(&sc, true, false);
+        unaccepted.id = EvidenceId("unaccepted-pass".into());
+        input.integration_evidence = vec![unaccepted];
+        assert!(matches!(
+            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::IntegrationEvidenceMissing(GateIdentity(Digest([5; 32]))))
+        ));
+
+        let mut older_failure = integration(&sc, false, true);
+        older_failure.id = EvidenceId("older-failure".into());
+        let mut newest_pass = integration(&sc, true, true);
+        newest_pass.id = EvidenceId("newest-pass".into());
+        input.integration_evidence = vec![older_failure, newest_pass];
+        assert!(matches!(
+            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ShipEligibility::Eligible(binding)
+                if binding.integration_evidence() == [EvidenceId("newest-pass".into())]
+        ));
+    }
+
+    #[test]
+    fn approval_applicability_checks_work_diff_before_spec_version() {
+        let src = source();
+        let approval = FinalApproval {
+            work_diff: WorkDiffId::from("old-diff"),
+            spec_version: 1,
+            source_candidate: src.id.clone(),
+        };
+        assert_eq!(
+            approval_applicability(&approval, &src, &[], 2, Ok(())),
+            ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::WorkDiffChanged)
+        );
+    }
+
+    #[test]
+    fn approval_applicability_reports_conflict_resolution_descendant() {
+        let ancestor = source();
+        let approval = FinalApproval {
+            work_diff: WorkDiffId::from("diff"),
+            spec_version: 1,
+            source_candidate: ancestor.id.clone(),
+        };
+        let descendant = Candidate::new(
+            ClaimId("claim".into()),
+            CandidateIdentity::Git {
+                tree: TreeId::from("resolved-tree"),
+                base: CommitId::from("base"),
+                work_diff: WorkDiffId::from("diff"),
+            },
+            1,
+            Lineage {
+                parent: Some(ancestor.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: ancestor.id.clone(),
+                    ship_candidate: ShipCandidateId("ship".into()),
+                },
+            },
+            None,
+        );
+        assert_eq!(
+            approval_applicability(
+                &approval,
+                &descendant,
+                std::slice::from_ref(&ancestor),
+                1,
+                Ok(())
+            ),
+            ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SourceCandidateChanged {
+                lineage: LineageRelation::ConflictResolutionDescendant,
+            })
+        );
+    }
+
+    #[test]
+    fn resync_lineage_rejects_parent_cycles() {
+        let mut first = source();
+        let second = Candidate::new(
+            ClaimId("claim".into()),
+            CandidateIdentity::Git {
+                tree: TreeId::from("second-tree"),
+                base: CommitId::from("base"),
+                work_diff: WorkDiffId::from("diff"),
+            },
+            1,
+            Lineage {
+                parent: Some(first.id.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: first.id.clone(),
+                    new_base: CommitId::from("base"),
+                },
+            },
+            None,
+        );
+        first.lineage = Lineage {
+            parent: Some(second.id.clone()),
+            origin: CandidateOrigin::Resync {
+                from: second.id.clone(),
+                new_base: CommitId::from("base"),
+            },
+        };
+        assert_eq!(
+            resync_lineage(
+                &CandidateId("not-in-cycle".into()),
+                &first,
+                &[first.clone(), second]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ship_candidate_identity_and_surfaces_are_deterministic() {
+        let src = source();
+        let first = ship(false);
+        let second = ship(false);
+        assert_eq!(first.id, second.id);
+        let surfaces = first.surfaces(&src, Digest([9; 32]));
+        assert_eq!(
+            surfaces.0[&Surface::IntegrationTree],
+            Digest::of(&first.result_tree)
+        );
+        assert_eq!(
+            surfaces.0[&Surface::Base],
+            Digest::of(&first.expected_target.commit)
+        );
+        assert_eq!(
+            surfaces.0[&Surface::WorkDiff],
+            Digest::of(&WorkDiffId::from("diff"))
+        );
+        assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
     }
 
     #[test]

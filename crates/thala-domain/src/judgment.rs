@@ -223,6 +223,62 @@ mod tests {
     }
 
     #[test]
+    fn deterministic_points_fallback_for_every_non_adopted_reply() {
+        let points = [
+            JudgmentPoint::TaskTypeAndDefaultWorkflow,
+            JudgmentPoint::AgentModelSelection,
+            JudgmentPoint::ReviewFindingClassification,
+            JudgmentPoint::FailureClassification,
+        ];
+        for point in points {
+            let authorized = auth(point, Some(key("approved")));
+            let without_authorization = auth(point, None);
+            let cases = [
+                (
+                    JudgmentReply::Unavailable,
+                    authorized.clone(),
+                    JudgmentOutcome::Fallback,
+                ),
+                (
+                    JudgmentReply::NotQualified,
+                    authorized.clone(),
+                    JudgmentOutcome::Fallback,
+                ),
+                (
+                    JudgmentReply::Answer {
+                        value: serde_json::json!(true),
+                        qualification: key("different"),
+                    },
+                    authorized.clone(),
+                    JudgmentOutcome::Fallback,
+                ),
+                (
+                    JudgmentReply::Answer {
+                        value: serde_json::json!(true),
+                        qualification: key("approved"),
+                    },
+                    without_authorization,
+                    JudgmentOutcome::Fallback,
+                ),
+            ];
+            for (reply, authorization, expected) in cases {
+                assert_eq!(promote(&reply, &authorization, point), expected);
+            }
+            assert_eq!(
+                promote(
+                    &JudgmentReply::Answer {
+                        value: serde_json::json!(true),
+                        qualification: key("approved"),
+                    },
+                    &authorized,
+                    point
+                ),
+                JudgmentOutcome::Adopted
+            );
+        }
+    }
+
+    #[test]
     fn deterministic_rule_table_matches_m1_only_rules() {
         let cases = [
             (JudgmentPoint::ClaimOrSkip, false),

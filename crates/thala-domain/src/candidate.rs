@@ -206,6 +206,28 @@ mod tests {
     }
 
     #[test]
+    fn blob_candidate_surfaces_include_content_and_spec() {
+        let content_hash = Digest([4; 32]);
+        let candidate = Candidate::new(
+            ClaimId("claim".into()),
+            CandidateIdentity::Blob {
+                content_hash,
+                artifact_type: "text/plain".into(),
+            },
+            1,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::Imported,
+            },
+            None,
+        );
+        let surfaces = candidate.surfaces(Digest([9; 32]));
+        assert_eq!(surfaces.0.len(), 2);
+        assert_eq!(surfaces.0[&Surface::Content], content_hash);
+        assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
+    }
+
+    #[test]
     fn acceptance_record_requires_all_five_checks() {
         let job = JobRef {
             job: JobId("job".into()),

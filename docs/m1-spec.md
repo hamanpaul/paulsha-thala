@@ -716,6 +716,70 @@ pub struct DeterministicFallback;   // ask → Unavailable
 
 ---
 
+### 4.X WP7 補定義（編排者裁決，10-09）：facts／next_step 型別層的五個名稱
+
+這五個名稱在本檔只出現於註解、行內 code 或散文，白名單抽不到；依 WP7 實作定稿如下（欄位形狀為 WP7 推定、編排者採用）。
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildClaimFact {
+    pub id: ClaimId,
+    pub name: ChildName,
+    pub closure: Option<Closure>,
+    pub terminal_candidate: Option<CandidateId>,
+}
+
+/// §6.3 七條定義檢查的失敗原因；§4 的 `CriterionVerdict::Unknown(UnknownReason)` 中 `UnknownReason` 是它的別名。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefinitionProblem {
+    SpecInvalid, SpecStale, AuthorizationVersionMismatch, PlanMissing, PlanStale, PlanInvalid,
+    GatePinUnresolved, SkillSnapshotMissing, WorkflowMismatch,
+}
+pub type UnknownReason = DefinitionProblem;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]   // Deserialize 以 wire struct 手寫（low_confidence 為 &'static str，欄位名白名單）
+pub struct DefinitionStatus {
+    pub ok: bool,
+    pub problems: Vec<DefinitionProblem>,
+    pub low_confidence: Vec<&'static str>,
+}
+
+/// §6.5 第 4 段找出的可產出者（授權與排程前）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Producer {
+    Stage { stage: StageId, input: StageInput, reason: ProduceReason },
+    WaitChildren(Vec<ClaimId>),
+    WaitGit(OperationId),
+    WaitQueueTurn,
+    Ask(Question),
+    Git(GitOperationIntent),
+    EnqueueMergeQueue,
+    Close(DoneRecord),
+}
+
+/// §6.2 第 1 段對帳摘要
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileSummary {
+    pub applied_results: Vec<JobResult>,
+    pub history_only: Vec<(JobRef, Vec<BindingMismatch>)>,
+    pub pending_git_ops: Vec<OperationId>,
+    pub target_moved_to: Option<CommitId>,
+    pub merge_reconciliation: Option<MergeReconciliation>,
+    pub current_tip: CommitId,
+    pub current_source: Option<CandidateId>,
+    pub active_ship: Option<ShipCandidate>,
+    pub children_terminal: BTreeMap<ChildName, Option<CandidateId>>,
+    pub running_current: Vec<JobRef>,
+    pub retry_counts: BTreeMap<StageId, u32>,
+    pub adversarial_rounds: u32,
+}
+```
+
+
 ## 5. SQLite schema
 
 `crates/thala-store/migrations/0001_init.sql`。runner 在 `BEGIN IMMEDIATE … COMMIT` 內執行並以 `PRAGMA user_version = 1` 收尾。**per-connection 設定不在 migration 檔內**：`PRAGMA foreign_keys = ON` 寫在交易內會被 SQLite 忽略且不報錯、也不持久化到檔案，所以它與 `journal_mode = WAL`、`busy_timeout` 一律由 `connection.rs` 在每條連線開啟時、任何交易之前設定（§2.3）。16 張 §12.1 表名逐字照抄（claims、specs、authorization、budgets、plans、workflows、candidates、candidate_edges、jobs、evidence、snapshots、judgements、decisions、git_operations、notifications、preparations）＋§12.6 允許的小表（sequence、ship_candidates、job_results、budget_ledger、merge_queue）。JSON 欄存 canonical JSON；digest 欄存 hex。
@@ -1616,6 +1680,15 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP1～5 | `accept_job_result` 只在 `JobState::Launched` 取得 runtime envelope，Terminal／Ready 一律 RuntimeInstance mismatch | `Job` 保留最近一次 launch 的 `RuntimeEnvelope`（與 jobs.runtime_* 欄一致），`accept_job_result` 不因狀態丟失 envelope |
 | WP1～5 | 錯誤訊息用「候選」等非統一名稱 | 對外字串一律用統一名稱（candidate） |
 | WP1～5 | 提前寫了部分 `git_operation.rs`（WP6 範圍）且無測試 | 保留編譯所需的最小型別；WP6 負責完整實作與測試 |
+| WP7 | `ChildClaimFact`／`DefinitionProblem`／`DefinitionStatus`／`Producer`／`ReconcileSummary` 只出現在註解或散文，白名單抽不到 | 採用：§4.X 補正式宣告（形狀依 WP7 實作），編排者同步把五個名稱加進 `EXACT_WHITELIST` |
+| WP7 | freshness 的「目前觀測 seq」沒有權威來源（實作取 snapshots 最大 observed_seq） | 採用：`ClaimFacts` 增欄位 `observed_seq: Seq`（store 載入 facts 時的序號；純推導路由 builder 提供），freshness 一律用它；移除取最大值的推定 |
+| WP7 | source candidate 不在 facts 時以空 surfaces 降級，誤報為 IntegrationEvidenceNotApplicable／ApprovalMissing | 採用：新增 `ShipBlocker::SourceCandidateMissing`，明確表達，不靜默降級 |
+| WP7 | 「ship 前 criterion」邊界未定義；實作排除 `VerificationKind::GitSnapshot` 與映射為 `AcceptanceProducer::GitSnapshot` 的 criterion | 採用（WP14 寫進 §9.3） |
+| WP7 | `ship_eligibility(facts, sc, source_commit, evals)` 四參數 vs §9.3 偽碼三參數 | 採用四參數（§4／§6.5 已如此）；WP14 對齊 §9.3 |
+| WP7 | `NextStep`／`Derivation`／`DerivationTrace`／`Producer` 系列只 derive Serialize（含 `ShipBinding`），含 `JobResult`／`Judgment` 的聚合型別無 `Eq` | 採用：§4「全部 Serialize＋Deserialize＋Eq」的前提對這些型別放寬；`Diagnostic`／`DefinitionStatus` 的手寫 Deserialize 必須有測試（未知欄位 Err、往返） |
+| WP7 | `TargetMoved` 取 `facts.merge_queue.current_tip` 而非 git port | 採用；WP9 以 `git.tip()` 填入 `current_tip` 後才推導（§6.2 第 3 點） |
+| WP7 | `DefinitionProblem` 九變體、`ProduceReason`、`AuthorizedProducer::Stage` 欄位、`ReconcileSummary` 十二欄為推定 | 採用（見 §4.X）；WP9 不得再改型別，有需要走 spec_gaps |
+| WP7 | git_operation.rs 測試改呼叫 `ship_eligibility_from_inputs`（WP3 的 inputs 版保留為 `#[cfg(test)]`） | 採用 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

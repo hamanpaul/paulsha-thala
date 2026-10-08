@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use rusqlite::Connection;
+pub use rusqlite::Connection;
 
 use crate::migrate::migrate;
 

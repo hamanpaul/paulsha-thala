@@ -339,7 +339,7 @@ pub fn load_decisions(
 
 pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT job_id, attempt, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_json, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce FROM jobs WHERE claim_id = ?1 AND reservation_id NOT LIKE 'historic-%' ORDER BY created_seq, job_id, attempt",
+        "SELECT job_id, attempt, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_json, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce FROM jobs WHERE claim_id = ?1 ORDER BY created_seq, job_id, attempt",
     )?;
     let rows = statement.query_map([claim.as_ref()], job_row)?;
     rows.map(|row| {
@@ -1064,7 +1064,12 @@ fn load_queue(
             }
             _ => None,
         })
-        .unwrap_or_else(|| CommitId::from("unknown"));
+        .ok_or_else(|| {
+            StoreError::InvalidData(format!(
+                "缺少 GitTargetTip snapshot：{}/{}",
+                claim.repo, claim.target_branch
+            ))
+        })?;
     Ok(queue.view_for(&claim.id, tip))
 }
 
@@ -1074,32 +1079,58 @@ fn load_children(
     workflow: &Workflow,
 ) -> Result<Vec<ChildClaimFact>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT claim_id, workflow_identity, closure_json FROM claims WHERE parent_claim_id = ?1 ORDER BY claim_id",
+        "SELECT claim_id, workflow_identity, closure_kind, closure_json FROM claims WHERE parent_claim_id = ?1 ORDER BY claim_id",
     )?;
     let rows = statement.query_map([claim.id.as_ref()], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
         ))
     })?;
     let declarations = &workflow.children;
     rows.map(|row| {
-        let (id, identity, closure_json) = row?;
+        let (id, identity, closure_kind, closure_json) = row?;
         let child_workflow: WorkflowIdentity = decode(&format!("\"{identity}\""))?;
-        let declaration = declarations
+        let mut matching = declarations
             .iter()
-            .find(|declaration| declaration.workflow == child_workflow)
-            .ok_or_else(|| StoreError::InvalidData(format!("child claim 沒有 workflow declaration：{id}")))?;
+            .filter(|declaration| declaration.workflow == child_workflow);
+        let declaration = matching.next().ok_or_else(|| {
+            StoreError::InvalidData(format!("child claim 沒有 workflow declaration：{id}"))
+        })?;
+        if matching.next().is_some() {
+            return Err(StoreError::InvalidData(format!(
+                "child workflow identity 對應多個名稱，無法判定 child name：{id}"
+            )));
+        }
         let candidate: Option<String> = connection.query_row(
             "SELECT candidate_id FROM candidates WHERE claim_id = ?1 AND accepted_seq IS NOT NULL ORDER BY accepted_seq DESC LIMIT 1",
             [&id],
             |row| row.get(0),
         ).optional()?;
+        let closure = match (closure_kind.as_deref(), closure_json.as_deref()) {
+            (None, None) => None,
+            (Some("reject"), Some(source)) => {
+                let payload: serde_json::Value = decode(source)?;
+                Some(decode(&serde_json::json!({"reject": payload}).to_string())?)
+            }
+            (Some("done"), Some(source)) => Some(decode(source)?),
+            (Some(kind), Some(_)) => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 child closure kind：{kind}"
+                )))
+            }
+            _ => {
+                return Err(StoreError::InvalidData(format!(
+                    "child closure kind 與 JSON 不完整：{id}"
+                )))
+            }
+        };
         Ok(ChildClaimFact {
             id: ClaimId::from(id),
             name: declaration.name.clone(),
-            closure: closure_json.as_deref().map(decode).transpose()?,
+            closure,
             terminal_candidate: candidate.map(CandidateId::from),
         })
     })

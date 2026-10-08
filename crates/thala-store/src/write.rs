@@ -1009,13 +1009,26 @@ pub fn admit(
     })
 }
 
-/// Write a complete fact fixture in dependency order for the store/testkit roundtrip.
-/// Production callers normally use the per-type operations above.
+/// Write a complete, fully materialized fact fixture in dependency order for store roundtrips.
+///
+/// This bulk fixture helper does not invent origin jobs or queue claims. Referenced rows must be
+/// supplied explicitly, and queue fixture events are written by thala-testkit.
+#[doc(hidden)]
 pub fn insert_claim_facts(
     connection: &rusqlite::Connection,
     facts: &ClaimFacts,
-) -> Result<(), StoreError> {
-    immediate(connection, |tx| insert_claim_facts_tx(tx, facts))
+) -> Result<Seq, StoreError> {
+    immediate(connection, |tx| {
+        insert_claim_facts_tx(tx, facts)?;
+        let value: i64 = tx.query_row(
+            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )?;
+        u64::try_from(value)
+            .map(Seq)
+            .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{value}")))
+    })
 }
 
 fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(), StoreError> {
@@ -1048,34 +1061,33 @@ fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(),
         insert_job_tx(tx, job)?;
     }
     for candidate in &facts.candidates {
-        insert_candidate_tx(tx, candidate)?;
+        let mut identity = candidate.clone();
+        identity.accepted = None;
+        insert_candidate_tx(tx, &identity)?;
     }
     for ship in &facts.ship_candidates {
         insert_ship_candidate_tx(tx, ship)?;
     }
-    // The initial fixture contract requires evidence origins to exist. A testkit fixture may
-    // intentionally omit historic job details, so add terminal, non-producing bindings for those
-    // references. These rows cannot satisfy a planned stage or change job scheduling.
     for evidence in &facts.evidence {
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
-            params![evidence.origin.job.as_ref(), evidence.origin.attempt],
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND claim_id = ?3)",
+            params![evidence.origin.job.as_ref(), evidence.origin.attempt, facts.claim.id.as_ref()],
             |row| row.get(0),
         )?;
         if !exists {
-            insert_evidence_origin_job_tx(tx, facts, evidence)?;
+            return Err(StoreError::InvalidData(format!(
+                "evidence {} 的 origin job {}#{} 未寫入 facts",
+                evidence.id, evidence.origin.job, evidence.origin.attempt
+            )));
         }
     }
-    let observed = sqlite_seq(facts.observed_seq)?;
-    let evidence_count = i64::try_from(facts.evidence.len())
-        .map_err(|_| StoreError::InvalidData("evidence 數量超出 SQLite INTEGER 範圍".into()))?;
-    let first_evidence_seq = observed
-        .saturating_sub(evidence_count.saturating_sub(1))
-        .max(1);
-    for (index, evidence) in facts.evidence.iter().enumerate() {
-        let created_seq = first_evidence_seq + index as i64;
-        let accepted = evidence.accepted.then_some(created_seq);
-        insert_evidence_at_seq_tx(tx, evidence, created_seq, accepted)?;
+    for evidence in &facts.evidence {
+        insert_evidence_tx(tx, evidence)?;
+    }
+    for candidate in &facts.candidates {
+        if let Some(acceptance) = &candidate.accepted {
+            accept_candidate_tx(tx, &candidate.id, acceptance)?;
+        }
     }
     for result in &facts.pending_results {
         let job = facts
@@ -1102,91 +1114,11 @@ fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(),
     for entry in &facts.ledger {
         insert_ledger_entry_tx(tx, entry)?;
     }
-    persist_fixture_queue_tx(tx, facts)?;
-    bump_sequence(tx, facts.observed_seq)?;
-    Ok(())
-}
-
-fn insert_evidence_origin_job_tx(
-    tx: &Transaction<'_>,
-    facts: &ClaimFacts,
-    evidence: &Evidence,
-) -> Result<(), StoreError> {
-    let skill_list_digest = facts
-        .snapshots
-        .get(&thala_domain::snapshot::SnapshotKind::SkillList)
-        .and_then(|snapshot| match &snapshot.body {
-            SnapshotBody::SkillList(list) => Some(list.list_digest()),
-            _ => None,
-        })
-        .ok_or_else(|| StoreError::InvalidData("facts 缺少 skill_list snapshot".into()))?;
-    let stage = thala_domain::ids::StageId::from("external-evidence");
-    let stage_digest = Digest::of(&stage);
-    let input = thala_domain::job::InputManifest {
-        skill_list_digest,
-        required_skill_digests: Default::default(),
-        seed_inputs: Default::default(),
-        candidate_input: None,
-        ship_candidate_input: None,
-        memory_bundle: None,
-    };
-    let persona = evidence.provenance.persona;
-    tx.execute(
-        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id, generation, state, is_current, terminal_collected, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'bash', ?8, ?9, ?10, ?11, ?12, 0, 'terminal', 0, 1, ?13)",
-        params![evidence.origin.job.as_ref(), evidence.origin.attempt, facts.claim.id.as_ref(), stage.as_ref(), enum_tag(&persona)?, evidence.provenance.agent_model.harness, evidence.provenance.agent_model.model, stage_digest.to_string(), input.digest().to_string(), json(&input)?, skill_list_digest.to_string(), format!("historic-{}", evidence.origin.job), sqlite_seq(facts.observed_seq)?],
-    )?;
-    Ok(())
-}
-
-fn persist_fixture_queue_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(), StoreError> {
-    let Some(position) = facts.merge_queue.position else {
-        return Ok(());
-    };
-    for (index, ahead) in facts.merge_queue.ahead.iter().enumerate() {
-        ensure_queue_claim_tx(tx, facts, ahead)?;
-        merge_queue::apply(
-            tx,
-            &merge_queue::key_for(facts.claim.repo.clone(), facts.claim.target_branch.clone()),
-            &thala_domain::merge_queue::MergeQueueEvent::ClaimReady {
-                claim: ahead.clone(),
-                seq: Seq(index as u64 + 1),
-            },
-        )?;
-    }
-    if position != facts.merge_queue.ahead.len() {
+    if facts.merge_queue.position.is_some() || !facts.merge_queue.ahead.is_empty() {
         return Err(StoreError::InvalidData(
-            "merge queue fixture 的 position 與 ahead 長度不一致".into(),
+            "insert_claim_facts 不建立 synthetic merge queue claims；請由 testkit 明確寫入 queue fixture".into(),
         ));
     }
-    merge_queue::apply(
-        tx,
-        &merge_queue::key_for(facts.claim.repo.clone(), facts.claim.target_branch.clone()),
-        &thala_domain::merge_queue::MergeQueueEvent::ClaimReady {
-            claim: facts.claim.id.clone(),
-            seq: Seq(position as u64 + 1),
-        },
-    )?;
+    bump_sequence(tx, facts.observed_seq)?;
     Ok(())
-}
-
-fn ensure_queue_claim_tx(
-    tx: &Transaction<'_>,
-    facts: &ClaimFacts,
-    id: &ClaimId,
-) -> Result<(), StoreError> {
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1)",
-        [id.as_ref()],
-        |row| row.get(0),
-    )?;
-    if exists {
-        return Ok(());
-    }
-    let mut claim = facts.claim.clone();
-    claim.id = id.clone();
-    claim.root = id.clone();
-    claim.parent = None;
-    claim.issue = None;
-    claim.closure = None;
-    insert_claim_at_seq_tx(tx, &claim, sqlite_seq(facts.observed_seq)?)
 }

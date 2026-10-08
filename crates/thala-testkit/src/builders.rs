@@ -482,7 +482,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
             running_jobs_per_subscription: BTreeMap::new(),
             workspace_capacity: 1,
         },
-        blocked_deadline_passed: true,
+        blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),
     }
 }
@@ -758,7 +758,7 @@ mod tests {
     use super::{assert_both_paths, assert_facts_well_formed, reviewer_model, ClaimFactsBuilder};
     use proptest::strategy::{Strategy, ValueTree};
     use proptest::test_runner::{Config, TestRunner};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use thala_domain::authorization::AgentModel;
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
     use thala_domain::candidate::{
@@ -783,7 +783,10 @@ mod tests {
         FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
         JobState, RuntimeEnvelope, Shell,
     };
-    use thala_domain::judgment::{JudgmentPoint, QualificationKey};
+    use thala_domain::judgment::{
+        AskReason, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
+        JudgmentRequest, QualificationKey,
+    };
     use thala_domain::merge_queue::MergeQueueEvent;
     use thala_domain::merge_queue::MergeQueueView;
     use thala_domain::next_step::{
@@ -796,7 +799,8 @@ mod tests {
     use thala_domain::projection::{workflow_progress, WorkflowProgress};
     use thala_domain::resource::SubscriptionAvailability;
     use thala_domain::ship_candidate::{
-        ConflictHunk, ConflictInfo, MergeStrategy, ShipCandidate, TargetTip,
+        ConflictHunk, ConflictInfo, DiffRegion, MergeStrategy, ResolutionDiff, ShipCandidate,
+        TargetTip,
     };
     use thala_domain::workflow::{Workflow, WorkflowKind};
 
@@ -891,11 +895,159 @@ mod tests {
     }
 
     fn continue_step(name: &str, facts: &ClaimFacts) -> thala_domain::next_step::NextStep {
-        let derivation = assert_both_paths(facts, &DeterministicFallback);
+        continue_step_with_judgment(name, facts, &JudgmentStub::unavailable())
+    }
+
+    fn continue_step_with_judgment(
+        name: &str,
+        facts: &ClaimFacts,
+        judgment: &dyn thala_domain::ports::JudgmentPort,
+    ) -> thala_domain::next_step::NextStep {
+        let derivation = assert_both_paths(facts, judgment);
         match derivation {
             Derivation::Continue(step) => step,
             Derivation::Close(closure) => panic!("{name} unexpectedly closed: {closure:?}"),
         }
+    }
+
+    #[test]
+    fn pending_git_wait_does_not_suppress_unrelated_stage_producers() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        add_claim_budget(&mut facts, 10);
+        let operation_id = OperationId::from("pending-pr");
+        facts.git_operations.push(GitOperation {
+            id: operation_id.clone(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreatePullRequest,
+            expected_source: None,
+            expected_target: None,
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            requested_seq: Seq(facts.observed_seq.0 + 1),
+            result: None,
+        });
+
+        let step = continue_step("pending Git plus missing criterion", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(thala_domain::next_step::WaitingCondition::GitOperationPending(id))
+                if id == &operation_id
+        )));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+        )));
+    }
+
+    #[test]
+    fn agent_model_mismatch_rejects_attempt_candidate_and_evidence() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let build = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .unwrap()
+            .clone();
+        facts
+            .evidence
+            .iter_mut()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .unwrap()
+            .origin = build.r#ref.clone();
+        facts.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: build.r#ref.clone(),
+                stage_contract_digest: build.stage_contract_digest,
+                input_manifest_digest: build.input.digest(),
+                runtime_instance_id: "runtime-1".into(),
+                resolved_agent_model: reviewer_model(),
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"candidate": "must-not-be-accepted"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(facts.observed_seq.0 + 1),
+        });
+
+        let step = continue_step("agent model mismatch", &facts);
+        assert!(step
+            .trace
+            .reconciled
+            .history_only
+            .iter()
+            .any(|(job, mismatches)| {
+                job == &build.r#ref
+                    && mismatches.contains(&thala_domain::job::BindingMismatch::AgentModel)
+            }));
+        assert_eq!(step.trace.reconciled.current_source, None);
+        assert_eq!(
+            step.trace
+                .reconciled
+                .retry_counts
+                .get(&build.stage)
+                .copied(),
+            Some(1)
+        );
+        assert!(step.trace.criteria.iter().any(|evaluation| {
+            evaluation.id == AcceptanceCriterionId::from("AC-1")
+                && evaluation.verdict == thala_domain::next_step::CriterionVerdict::Missing
+        }));
+    }
+
+    #[test]
+    fn spec_stale_does_not_make_acceptance_criteria_unknown() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.spec_latest_version += 1;
+
+        let step = continue_step("stale spec criteria", &facts);
+        assert!(step.trace.criteria.iter().all(|evaluation| {
+            !matches!(
+                evaluation.verdict,
+                thala_domain::next_step::CriterionVerdict::Unknown(_)
+            )
+        }));
+    }
+
+    #[test]
+    fn definition_block_is_always_reported_and_ask_is_deadline_gated() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.authorization.version += 1;
+        facts.blocked_deadline_passed = false;
+
+        let before_deadline = continue_step("definition block before deadline", &facts);
+        assert!(before_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::SpecContradiction(_)
+            }
+        )));
+        assert!(!before_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(_))
+        )));
+
+        facts.blocked_deadline_passed = true;
+        let after_deadline = continue_step("definition block after deadline", &facts);
+        assert!(after_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::SpecContradiction(_)
+            }
+        )));
+        assert!(after_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(_))
+        )));
     }
 
     fn current_surfaces(
@@ -1008,6 +1160,7 @@ mod tests {
                     | NextAction::GitOperation(_)
                     | NextAction::AskMainAgent(_)
                     | NextAction::Waiting(_)
+                    | NextAction::Blocked { .. }
             )),
             "{name} has no actionable next step"
         );
@@ -1821,6 +1974,18 @@ mod tests {
             .actions()
             .iter()
             .any(|action| matches!(action, NextAction::Blocked { .. })));
+        assert!(blocked.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::SpecContradiction(reason)
+            } if reason.contains("Auth")
+        )));
+        assert!(!blocked.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::NoLegalPath { .. }
+            }
+        )));
     }
 
     #[test]
@@ -1967,6 +2132,271 @@ mod tests {
     }
 
     #[test]
+    fn conflict_resolution_outside_hunks_requires_final_approval_without_judgment() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut ship = ship_candidate(&facts, "T0", "outside-hunks");
+        let conflict_hunks = vec![ConflictHunk {
+            file: "src/lib.rs".into(),
+            start: 1,
+            end: 4,
+        }];
+        ship.conflict = Some(ConflictInfo {
+            hunks: conflict_hunks.clone(),
+        });
+        let ship_id = ship.id.clone();
+        integration_pass(&mut facts, &ship);
+        facts.ship_candidates.push(ship);
+        let source = facts.candidates[0].id.clone();
+        facts.candidates.push(Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("outside-resolution-tree"),
+                base: CommitId::from("T0"),
+                work_diff: WorkDiffId::from("outside-resolution-diff"),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(source.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: source,
+                    ship_candidate: ship_id.clone(),
+                },
+            },
+            None,
+        ));
+        facts.judgments.push(Judgment {
+            id: thala_domain::ids::JudgmentId::from("outside-scope"),
+            request: JudgmentRequest {
+                point: JudgmentPoint::ConflictResolutionScope,
+                claim: Some(facts.claim.id.clone()),
+                input: JudgmentInput::ConflictScope {
+                    ship_candidate: ship_id.clone(),
+                    resolution: ResolutionDiff {
+                        regions: vec![DiffRegion {
+                            file: "src/lib.rs".into(),
+                            start: 7,
+                            end: 9,
+                        }],
+                    },
+                    hunks: conflict_hunks,
+                },
+            },
+            reply: JudgmentReply::Unavailable,
+            outcome: JudgmentOutcome::AskMainAgent(AskReason::NoDeterministicRule),
+            seq: Seq(facts.observed_seq.0 + 1),
+        });
+
+        let step = continue_step("outside-hunk resolution", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::FinalApproval(id)) if id == &ship_id
+        )));
+        assert!(step.trace.judgments.is_empty());
+        assert!(step.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            thala_domain::next_step::Diagnostic::ResourcePolicy(message)
+                if message.contains("outside the original hunks")
+        )));
+    }
+
+    #[test]
+    fn conflict_resolution_reviewer_pass_records_judgment_and_derived_approval() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut ship = ship_candidate(&facts, "T0", "within-hunks");
+        let conflict_hunks = vec![ConflictHunk {
+            file: "src/lib.rs".into(),
+            start: 1,
+            end: 4,
+        }];
+        ship.conflict = Some(ConflictInfo {
+            hunks: conflict_hunks.clone(),
+        });
+        let ship_id = ship.id.clone();
+        integration_pass(&mut facts, &ship);
+        facts.ship_candidates.push(ship);
+        let parent = facts.candidates[0].clone();
+        let work_diff = match &parent.identity {
+            CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+            CandidateIdentity::Blob { .. } => unreachable!("fixture candidate is Git"),
+        };
+        facts.decisions.push(Decision {
+            id: DecisionId::from("conflict-final-approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::FinalApproval(FinalApproval {
+                work_diff: work_diff.clone(),
+                spec_version: facts.spec.version,
+                source_candidate: parent.id.clone(),
+            }),
+            seq: Seq(facts.observed_seq.0 + 2),
+        });
+        let resolution = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("within-resolution-tree"),
+                base: CommitId::from("T0"),
+                work_diff,
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: parent.id.clone(),
+                    ship_candidate: ship_id.clone(),
+                },
+            },
+            None,
+        );
+        let resolution_surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+        let resolution_id = resolution.id.clone();
+        facts.candidates.push(resolution);
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap()
+            .clone();
+        let review_job = JobRef {
+            job: JobId::from("job-resolution-review"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: review_job.clone(),
+            claim: facts.claim.id.clone(),
+            stage: review_stage.id.clone(),
+            persona: Persona::Reviewer,
+            agent_model: reviewer_model(),
+            shell: Shell::Bash,
+            stage_contract_digest: review_stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: Some(resolution_id.clone()),
+                ship_candidate_input: None,
+                memory_bundle: None,
+            },
+            reservation: ReservationId::from("resolution-review-reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: false,
+        });
+        facts.evidence.push(Evidence {
+            id: EvidenceId::from("resolution-review-pass"),
+            claim: facts.claim.id.clone(),
+            subject: thala_domain::evidence::EvidenceSubject::Candidate(resolution_id.clone()),
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: resolution_surfaces,
+            verdict: EvidenceVerdict::Pass,
+            origin: review_job,
+            provenance: Provenance {
+                agent_model: reviewer_model(),
+                persona: Persona::Reviewer,
+                workflow_kind: WorkflowKind::SatisfyUntilDone,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        });
+        let qualification = QualificationKey {
+            model_rev: "m1".into(),
+            criteria_rev: "c1".into(),
+            schema_rev: "s1".into(),
+            domain: "conflict-scope".into(),
+            dataset_rev: "d1".into(),
+        };
+        facts.authorization.auto_adopt_judgment.insert(
+            JudgmentPoint::ConflictResolutionScope,
+            qualification.clone(),
+        );
+        facts.judgments.push(Judgment {
+            id: thala_domain::ids::JudgmentId::from("diff-source"),
+            request: JudgmentRequest {
+                point: JudgmentPoint::ConflictResolutionScope,
+                claim: Some(facts.claim.id.clone()),
+                input: JudgmentInput::ConflictScope {
+                    ship_candidate: ship_id,
+                    resolution: ResolutionDiff {
+                        regions: vec![DiffRegion {
+                            file: "src/lib.rs".into(),
+                            start: 2,
+                            end: 3,
+                        }],
+                    },
+                    hunks: conflict_hunks,
+                },
+            },
+            reply: JudgmentReply::Unavailable,
+            outcome: JudgmentOutcome::AskMainAgent(AskReason::NoDeterministicRule),
+            seq: Seq(facts.observed_seq.0 + 3),
+        });
+        add_claim_budget(&mut facts, 10);
+        let stub = JudgmentStub::answer(
+            JudgmentPoint::ConflictResolutionScope,
+            serde_json::json!({"scope_unchanged": true}),
+            qualification,
+        );
+
+        let step = continue_step_with_judgment("within-hunk resolution", &facts, &stub);
+        assert!(matches!(
+            step.trace.derived_approval,
+            Some(DecisionKind::DerivedApproval { ref new_source, .. }) if new_source == &resolution_id
+        ));
+        assert_eq!(step.trace.judgments.len(), 1);
+        assert_eq!(
+            step.trace.judgments[0].request.input,
+            facts.judgments[0].request.input
+        );
+        assert!(step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Git(GitOperationIntent::FormShipCandidate { source, .. })
+                if source == &resolution_id
+        )));
+        assert_eq!(step.trace.reconciled.adversarial_rounds, 1);
+
+        let fallback = continue_step("scope judgment unavailable", &facts);
+        assert!(fallback.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+        )));
+        assert_eq!(fallback.trace.judgments.len(), 1);
+        assert!(fallback.trace.derived_approval.is_none());
+
+        let review = facts
+            .evidence
+            .iter_mut()
+            .find(|evidence| evidence.id == EvidenceId::from("resolution-review-pass"))
+            .unwrap();
+        review.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        let failed_review =
+            continue_step_with_judgment("conflict resolution review failure", &facts, &stub);
+        assert_eq!(failed_review.trace.reconciled.adversarial_rounds, 1);
+        assert!(failed_review
+            .trace
+            .producers
+            .iter()
+            .any(|producer| matches!(
+                producer,
+                Producer::Stage {
+                    stage,
+                    input: thala_domain::plan::StageInput::ShipCandidate,
+                    ..
+                } if stage == &StageId::from("build")
+            )));
+        assert!(failed_review
+            .trace
+            .judgments
+            .iter()
+            .all(|judgment| judgment.request.point != JudgmentPoint::ConflictResolutionScope));
+    }
+
+    #[test]
     fn workflow_progress_projects_specified_shape() {
         let facts = ClaimFactsBuilder::scenario_a();
         assert_eq!(
@@ -2047,9 +2477,10 @@ mod tests {
     }
 
     #[test]
-    fn authorization_definition_mismatch_does_not_schedule_planner() {
+    fn authorization_definition_mismatch_blocks_and_deadline_gates_the_question() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         facts.authorization.version += 1;
+        facts.blocked_deadline_passed = false;
 
         let step = continue_step("authorization definition mismatch", &facts);
         assert!(!step.actions().iter().any(|action| matches!(
@@ -2057,6 +2488,19 @@ mod tests {
             NextAction::ReadyJob(job) if job.stage == StageId::from("planning")
         )));
         assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::SpecContradiction(detail)
+            } if detail.contains("AuthorizationVersionMismatch")
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(_))
+        )));
+        facts.blocked_deadline_passed = true;
+        let after_deadline =
+            continue_step("authorization definition mismatch after deadline", &facts);
+        assert!(after_deadline.actions().iter().any(|action| matches!(
             action,
             NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(
                 BlockedReason::SpecContradiction(detail)
@@ -2160,14 +2604,33 @@ mod tests {
 
     #[test]
     fn c3_1170_projection_admitted() {
-        let step = continue_step("projection", &ClaimFactsBuilder::scenario_a());
-        let view = next_step_view(&step);
-        assert!(!view.actions.is_empty());
-        assert_eq!(view.actions.len(), step.actions().len());
-        for (label, action) in view.actions.iter().zip(step.actions()) {
-            assert!(!label.is_empty());
-            assert!(admit(&step, &Ok(Box::new(action.clone()))).is_ok());
+        let mut facts_set = vec![
+            ClaimFactsBuilder::scenario_a(),
+            ClaimFactsBuilder::scenario_b(),
+            ClaimFactsBuilder::scenario_c(),
+            ClaimFactsBuilder::t0(),
+        ];
+        let mut runner = TestRunner::new(Config::with_cases(64));
+        for _ in 0..64 {
+            facts_set.push(sampled(
+                crate::strategies::arb_open_claim_facts(),
+                &mut runner,
+            ));
         }
+        for (index, facts) in facts_set.iter().enumerate() {
+            let step = continue_step(&format!("projection {index}"), facts);
+            let view = next_step_view(&step);
+            assert!(!view.actions.is_empty());
+            assert_eq!(view.actions.len(), step.actions().len());
+            for (label, action) in view.actions.iter().zip(step.actions()) {
+                assert!(!label.is_empty());
+                assert!(admit(&step, &Ok(Box::new(action.clone()))).is_ok());
+            }
+        }
+        let step = continue_step(
+            "projection rejection sample",
+            &ClaimFactsBuilder::scenario_a(),
+        );
         assert!(admit(
             &step,
             &Err(NonEmptyString::new("operator declined").unwrap())

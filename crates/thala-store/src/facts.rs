@@ -1,1 +1,1189 @@
+//! Reconstruct immutable domain facts from the normalized SQLite schema.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use thala_domain::authorization::{AgentModel, Authorization};
+use thala_domain::budget::{
+    balance, Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units,
+};
+use thala_domain::candidate::{AcceptanceRecord, Candidate, CandidateIdentity, Lineage, Surface};
+use thala_domain::claim::Claim;
+use thala_domain::closure::Closure;
+use thala_domain::decision::{Decision, DecisionKind};
+use thala_domain::digest::Digest;
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, FreshnessRule,
+    Provenance,
+};
+use thala_domain::facts::{ChildClaimFact, ClaimFacts};
+use thala_domain::gate::Gate;
+use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationResult, MergeReceipt};
+use thala_domain::ids::{
+    AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ClaimId, CommitId, DecisionId,
+    EvidenceId, JobId, JudgmentId, LedgerEntryId, OperationId, RepoId, ReservationId, Seq,
+    ShipCandidateId, SnapshotId, SpecId, SpecVersionRef, StageId, TreeId, WorkDiffId,
+};
+use thala_domain::job::{
+    InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+    Shell,
+};
+use thala_domain::judgment::{
+    AskReason, Judgment, JudgmentOutcome, JudgmentReply, JudgmentRequest, QualificationKey,
+};
+use thala_domain::merge_queue::{MergeQueue, MergeQueueEntry};
+use thala_domain::persona::Persona;
+use thala_domain::plan::Plan;
+use thala_domain::resource::{ResourceFacts, SubscriptionAvailability};
+use thala_domain::ship_candidate::{ConflictInfo, MergeStrategy, ShipCandidate, TargetTip};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_domain::spec::Spec;
+use thala_domain::workflow::{Workflow, WorkflowIdentity};
+
+use crate::connection::StoreError;
+
+trait FromJson: Sized {
+    fn from_json(source: &str) -> Result<Self, StoreError>;
+}
+
+macro_rules! impl_from_json {
+    ($($value_type:ty),+ $(,)?) => {
+        $(
+            impl FromJson for $value_type {
+                fn from_json(source: &str) -> Result<Self, StoreError> {
+                    Ok(serde_json::from_str::<Self>(source)?)
+                }
+            }
+        )+
+    };
+}
+
+impl_from_json!(
+    Digest,
+    WorkflowIdentity,
+    Closure,
+    Workflow,
+    Spec,
+    Authorization,
+    Lineage,
+    AcceptanceRecord,
+    ConflictInfo,
+    DecisionKind,
+    InputManifest,
+    Persona,
+    Shell,
+    SnapshotKind,
+    SnapshotBody,
+    Plan,
+    BTreeSet<AcceptanceCriterionId>,
+    BTreeMap<Surface, Digest>,
+    Provenance,
+    FreshnessRule,
+    Vec<Finding>,
+    JudgmentRequest,
+    JudgmentOutcome,
+    QualificationKey,
+    serde_json::Value,
+    MergeStrategy,
+    thala_domain::git_operation::GitOperationKind,
+    thala_domain::git_operation::GitOperationFailure,
+    thala_domain::job::FailureClass,
+    JobResultBinding,
+    Vec<(String, Digest)>,
+    BudgetScope,
+    thala_domain::budget::LedgerKind,
+);
+
+fn decode<T: FromJson>(source: &str) -> Result<T, StoreError> {
+    T::from_json(source)
+}
+
+fn digest(source: &str) -> Result<Digest, StoreError> {
+    decode(&format!("\"{source}\""))
+}
+
+fn seq(value: i64) -> Result<Seq, StoreError> {
+    u64::try_from(value)
+        .map(Seq)
+        .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{value}")))
+}
+
+fn workflow_identity_text(identity: &WorkflowIdentity) -> Result<String, StoreError> {
+    Ok(serde_json::from_value(serde_json::to_value(identity)?)?)
+}
+
+fn load_claim_row(connection: &Connection, claim_id: &ClaimId) -> Result<Claim, StoreError> {
+    let row = connection.query_row(
+        "SELECT claim_id, issue_ref, root_claim_id, parent_claim_id, repo, target_branch, spec_id, spec_version, authorization_version, workflow_identity, closure_kind, closure_json FROM claims WHERE claim_id = ?1",
+        [claim_id.as_ref()],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?, row.get::<_, u32>(7)?,
+                row.get::<_, u32>(8)?, row.get::<_, String>(9)?,
+                row.get::<_, Option<String>>(10)?, row.get::<_, Option<String>>(11)?,
+            ))
+        },
+    )?;
+    let workflow: WorkflowIdentity = decode(&format!("\"{}\"", row.9))?;
+    Ok(Claim {
+        id: ClaimId::from(row.0),
+        issue: row.1,
+        root: ClaimId::from(row.2),
+        parent: row.3.map(ClaimId::from),
+        repo: RepoId::from(row.4),
+        target_branch: BranchName::from(row.5),
+        spec: SpecVersionRef {
+            spec_id: SpecId::from(row.6),
+            version: row.7,
+        },
+        authorization_version: row.8,
+        workflow,
+        closure: row
+            .11
+            .as_deref()
+            .map(|source| {
+                let kind = required(row.10.clone(), "closure_kind")?;
+                if kind == "reject" {
+                    let payload: serde_json::Value = decode(source)?;
+                    decode(&serde_json::json!({"reject": payload}).to_string())
+                } else {
+                    decode(source)
+                }
+            })
+            .transpose()?,
+    })
+}
+
+pub fn load_workflow(
+    connection: &Connection,
+    identity: &WorkflowIdentity,
+) -> Result<Workflow, StoreError> {
+    let key = workflow_identity_text(identity)?;
+    let source: String = connection.query_row(
+        "SELECT definition_json FROM workflows WHERE workflow_identity = ?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    let workflow: Workflow = decode(&source)?;
+    if workflow.identity() != *identity {
+        return Err(StoreError::InvalidData(format!(
+            "workflow definition 與 identity 不一致：{key}"
+        )));
+    }
+    Ok(workflow)
+}
+
+fn load_spec(connection: &Connection, id: &SpecId, version: u32) -> Result<Spec, StoreError> {
+    let source: String = connection.query_row(
+        "SELECT content_json FROM specs WHERE spec_id = ?1 AND version = ?2",
+        params![id.as_ref(), version],
+        |row| row.get(0),
+    )?;
+    let spec: Spec = decode(&source)?;
+    if spec.id != *id || spec.version != version {
+        return Err(StoreError::InvalidData("spec row identity 不一致".into()));
+    }
+    Ok(spec)
+}
+
+fn load_authorization(
+    connection: &Connection,
+    claim: &ClaimId,
+    version: u32,
+) -> Result<Authorization, StoreError> {
+    let source: String = connection.query_row(
+        "SELECT content_json FROM authorization WHERE claim_id = ?1 AND version = ?2",
+        params![claim.as_ref(), version],
+        |row| row.get(0),
+    )?;
+    decode(&source)
+}
+
+pub fn load_candidates(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<Candidate>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT candidate_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, acceptance_json FROM candidates WHERE claim_id = ?1 ORDER BY created_seq, candidate_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, u32>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, Option<String>>(9)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let identity = match row.1.as_str() {
+            "git" => CandidateIdentity::Git {
+                tree: TreeId::from(required(row.2, "candidate tree_id")?),
+                base: CommitId::from(required(row.3, "candidate base_commit")?),
+                work_diff: WorkDiffId::from(required(row.4, "candidate work_diff_id")?),
+            },
+            "blob" => CandidateIdentity::Blob {
+                content_hash: digest(&required(row.5, "candidate content_hash")?)?,
+                artifact_type: required(row.6, "candidate artifact_type")?,
+            },
+            kind => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 candidate kind：{kind}"
+                )))
+            }
+        };
+        let lineage: Lineage = decode(&row.8)?;
+        let accepted: Option<AcceptanceRecord> = row.9.as_deref().map(decode).transpose()?;
+        let candidate = Candidate::new(claim.clone(), identity, row.7, lineage, accepted);
+        if candidate.id.as_ref() != row.0 {
+            return Err(StoreError::InvalidData(format!(
+                "candidate identity digest 不一致：{}",
+                row.0
+            )));
+        }
+        Ok(candidate)
+    })
+    .collect()
+}
+
+fn required<T>(value: Option<T>, name: &str) -> Result<T, StoreError> {
+    value.ok_or_else(|| StoreError::InvalidData(format!("缺少必要欄位：{name}")))
+}
+
+pub fn load_ship_candidates(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<ShipCandidate>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT ship_candidate_id, source_candidate_id, repo, target_branch, expected_target_commit, strategy, result_tree, conflict_json, created_seq FROM ship_candidates WHERE claim_id = ?1 ORDER BY created_seq, ship_candidate_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, i64>(8)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let candidate = ShipCandidate::new(
+            claim.clone(),
+            CandidateId::from(row.1),
+            TargetTip {
+                repo: RepoId::from(row.2),
+                branch: BranchName::from(row.3),
+                commit: CommitId::from(row.4),
+            },
+            decode(&format!("\"{}\"", row.5))?,
+            TreeId::from(row.6),
+            row.7.as_deref().map(decode::<ConflictInfo>).transpose()?,
+            seq(row.8)?,
+        );
+        if candidate.id.as_ref() != row.0 {
+            return Err(StoreError::InvalidData(
+                "ship candidate identity 不一致".into(),
+            ));
+        }
+        Ok(candidate)
+    })
+    .collect()
+}
+
+pub fn load_decisions(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<Decision>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT decision_id, claim_id, kind, content_json, created_seq FROM decisions WHERE claim_id = ?1 ORDER BY created_seq, decision_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        Ok(Decision {
+            id: DecisionId::from(row.0),
+            claim: row.1.map(ClaimId::from),
+            kind: if row.2 == "reject" {
+                let payload: serde_json::Value = decode(&row.3)?;
+                decode(&serde_json::json!({"reject": payload}).to_string())?
+            } else {
+                decode::<DecisionKind>(&row.3)?
+            },
+            seq: seq(row.4)?,
+        })
+    })
+    .collect()
+}
+
+pub fn load_jobs(connection: &Connection, claim: &ClaimId) -> Result<Vec<Job>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_json, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce FROM jobs WHERE claim_id = ?1 AND reservation_id NOT LIKE 'historic-%' ORDER BY created_seq, job_id, attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], job_row)?;
+    rows.map(|row| {
+        let row = row?;
+        let input: InputManifest = decode(&row.8)?;
+        let last_runtime =
+            runtime_from_parts(row.14.clone(), row.15, row.16, row.17, row.18.clone())?;
+        let state = match row.11.as_str() {
+            "ready" => JobState::Ready,
+            "launched" => JobState::Launched(required(last_runtime.clone(), "launched runtime")?),
+            "terminal" => JobState::Terminal {
+                collected: row.13 != 0,
+            },
+            state => return Err(StoreError::InvalidData(format!("未知 job state：{state}"))),
+        };
+        let stage_contract_digest = digest(&row.7)?;
+        let job = Job {
+            r#ref: JobRef {
+                job: JobId::from(row.0),
+                attempt: row.1,
+            },
+            claim: claim.clone(),
+            stage: StageId::from(row.2),
+            persona: decode(&format!("\"{}\"", row.3))?,
+            agent_model: AgentModel {
+                harness: row.4,
+                model: row.5,
+            },
+            shell: decode(&format!("\"{}\"", row.6))?,
+            stage_contract_digest,
+            input,
+            reservation: ReservationId::from(row.9),
+            generation: row.10,
+            state,
+            last_runtime_envelope: last_runtime,
+            current: row.12 != 0,
+        };
+        Ok(job)
+    })
+    .collect()
+}
+
+type JobRow = (
+    String,
+    u32,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    u32,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+fn job_row(row: &Row<'_>) -> rusqlite::Result<JobRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+    ))
+}
+
+fn runtime_from_parts(
+    runtime: Option<String>,
+    pid: Option<i64>,
+    start: Option<i64>,
+    group: Option<i64>,
+    nonce: Option<String>,
+) -> Result<Option<RuntimeEnvelope>, StoreError> {
+    match (runtime, pid, start, group, nonce) {
+        (None, None, None, None, None) => Ok(None),
+        (
+            Some(runtime_instance_id),
+            Some(pid),
+            Some(process_start_time),
+            Some(process_group_id),
+            Some(nonce),
+        ) => Ok(Some(RuntimeEnvelope {
+            runtime_instance_id,
+            pid: u64::try_from(pid)
+                .map_err(|_| StoreError::InvalidData("runtime pid 為負值".into()))?,
+            process_start_time: u64::try_from(process_start_time)
+                .map_err(|_| StoreError::InvalidData("runtime start 為負值".into()))?,
+            process_group_id: u64::try_from(process_group_id)
+                .map_err(|_| StoreError::InvalidData("runtime group 為負值".into()))?,
+            nonce,
+        })),
+        _ => Err(StoreError::InvalidData("RuntimeEnvelope 欄位不完整".into())),
+    }
+}
+
+pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapshot, StoreError> {
+    let (kind, observed, body_json, body_digest): (String, i64, String, String) = connection
+        .query_row(
+        "SELECT kind, observed_seq, body_json, body_digest FROM snapshots WHERE snapshot_id = ?1",
+        [id.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let kind: SnapshotKind = decode(&format!("\"{kind}\""))?;
+    let body: SnapshotBody = decode(&body_json)?;
+    let snapshot = Snapshot::new(kind, seq(observed)?, body)
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    if snapshot.id != *id {
+        return Err(StoreError::InvalidData("snapshot id 不符合 body".into()));
+    }
+    let expected_digest = match &snapshot.body {
+        SnapshotBody::SkillList(list) => list.list_digest(),
+        value => Digest::of(value),
+    };
+    if expected_digest.to_string() != body_digest {
+        return Err(StoreError::InvalidData(
+            "snapshot body digest 不一致".into(),
+        ));
+    }
+    Ok(snapshot)
+}
+
+pub fn load_evidence(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<Evidence>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT evidence_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, findings_json, provenance_json, freshness_json, accepted FROM evidence WHERE claim_id = ?1 ORDER BY created_seq, evidence_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<u32>>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, u32>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
+            row.get::<_, String>(12)?,
+            row.get::<_, Option<String>>(13)?,
+            row.get::<_, i64>(14)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let subject = match row.1.as_str() {
+            "candidate" => EvidenceSubject::Candidate(CandidateId::from(row.2)),
+            "ship_candidate" => EvidenceSubject::ShipCandidate(ShipCandidateId::from(row.2)),
+            "spec" => {
+                let (id, version) = row.2.split_once(':').ok_or_else(|| {
+                    StoreError::InvalidData("spec evidence subject 無版本".into())
+                })?;
+                EvidenceSubject::Spec(SpecVersionRef {
+                    spec_id: SpecId::from(id),
+                    version: version.parse().map_err(|error| {
+                        StoreError::InvalidData(format!("spec version 無效：{error}"))
+                    })?,
+                })
+            }
+            kind => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 evidence subject kind：{kind}"
+                )))
+            }
+        };
+        let producer = match row.3.as_str() {
+            "gate" => EvidenceProducer::Gate {
+                identity: thala_domain::gate::GateIdentity(digest(&required(
+                    row.4,
+                    "gate identity",
+                )?)?),
+            },
+            "reviewer" => EvidenceProducer::Reviewer {
+                round: required(row.5, "review round")?,
+            },
+            kind => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 evidence producer kind：{kind}"
+                )))
+            }
+        };
+        let verdict = match row.10.as_str() {
+            "pass" => EvidenceVerdict::Pass,
+            "fail" => EvidenceVerdict::Fail {
+                findings: decode(&row.11)?,
+            },
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 evidence verdict：{value}"
+                )))
+            }
+        };
+        Ok(Evidence {
+            id: EvidenceId::from(row.0),
+            claim: claim.clone(),
+            subject,
+            producer,
+            criteria: decode::<BTreeSet<AcceptanceCriterionId>>(&row.8)?,
+            required_surfaces: decode::<BTreeMap<Surface, Digest>>(&row.9)?,
+            verdict,
+            origin: JobRef {
+                job: JobId::from(row.6),
+                attempt: row.7,
+            },
+            provenance: decode::<Provenance>(&row.12)?,
+            freshness: row.13.as_deref().map(decode::<FreshnessRule>).transpose()?,
+            accepted: row.14 != 0,
+        })
+    })
+    .collect()
+}
+
+pub fn load_judgments(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<Judgment>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT judgment_id, request_json, reply_kind, answer_json, qualification_json, outcome, ask_reason, created_seq FROM judgements WHERE claim_id = ?1 ORDER BY created_seq, judgment_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let request: JudgmentRequest = decode(&row.1)?;
+        let outcome = match row.5.as_str() {
+            "adopted" => JudgmentOutcome::Adopted,
+            "fallback" => JudgmentOutcome::Fallback,
+            "ask_main_agent" if row.6.as_deref() == Some("key_mismatch") => {
+                decode::<JudgmentOutcome>(
+                    required(row.4.clone(), "key mismatch outcome")?.as_str(),
+                )?
+            }
+            "ask_main_agent" => JudgmentOutcome::AskMainAgent(match row.6.as_deref() {
+                Some("unavailable") => AskReason::Unavailable,
+                Some("not_qualified") => AskReason::NotQualified,
+                Some("not_authorized") => AskReason::NotAuthorized,
+                Some("no_deterministic_rule") => AskReason::NoDeterministicRule,
+                other => {
+                    return Err(StoreError::InvalidData(format!(
+                        "未知 ask_reason：{other:?}"
+                    )))
+                }
+            }),
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 judgment outcome：{value}"
+                )))
+            }
+        };
+        let reply = match row.2.as_str() {
+            "answer" => {
+                let qualification: QualificationKey = match &outcome {
+                    JudgmentOutcome::AskMainAgent(AskReason::KeyMismatch { replied, .. }) => {
+                        replied.clone()
+                    }
+                    _ => decode(&required(row.4, "judgment qualification")?)?,
+                };
+                JudgmentReply::Answer {
+                    value: decode(&required(row.3, "judgment answer")?)?,
+                    qualification,
+                }
+            }
+            "unavailable" => JudgmentReply::Unavailable,
+            "not_qualified" => JudgmentReply::NotQualified,
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 judgment reply kind：{value}"
+                )))
+            }
+        };
+        Ok(Judgment {
+            id: JudgmentId::from(row.0),
+            request,
+            reply,
+            outcome,
+            seq: seq(row.7)?,
+        })
+    })
+    .collect()
+}
+
+pub fn load_git_operations(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<GitOperation>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, i64>(10)?,
+            row.get::<_, Option<String>>(11)?,
+            row.get::<_, Option<String>>(12)?,
+            row.get::<_, Option<String>>(13)?,
+            row.get::<_, Option<String>>(14)?,
+            row.get::<_, Option<String>>(15)?,
+            row.get::<_, Option<i64>>(16)?,
+            row.get::<_, Option<String>>(17)?,
+            row.get::<_, Option<i64>>(18)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let expected_target = match (row.3, row.4, row.5) {
+            (Some(repo), Some(branch), Some(commit)) => Some(TargetTip {
+                repo: RepoId::from(repo),
+                branch: BranchName::from(branch),
+                commit: CommitId::from(commit),
+            }),
+            (None, None, None) => None,
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "git operation expected target 欄位不完整".into(),
+                ))
+            }
+        };
+        let strategy: Option<MergeStrategy> = row
+            .6
+            .as_deref()
+            .map(|value| decode(&format!("\"{value}\"")))
+            .transpose()?;
+        let expected_result = match (row.7.as_deref(), row.8) {
+            (Some("merge_commit"), Some(value)) => {
+                Some(ExpectedResult::MergeCommit(CommitId::from(value)))
+            }
+            (Some("result_tree"), Some(value)) => {
+                Some(ExpectedResult::ResultTree(TreeId::from(value)))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "git operation expected result 欄位不完整".into(),
+                ))
+            }
+        };
+        let result = match row.11.as_deref() {
+            None => None,
+            Some("succeeded") => {
+                let receipt = match (row.12, row.13, row.14) {
+                    (Some(commit), Some(tree), Some(strategy)) => Some(MergeReceipt {
+                        commit: CommitId::from(commit),
+                        tree: TreeId::from(tree),
+                        strategy_used: decode(&format!("\"{strategy}\""))?,
+                    }),
+                    (None, None, None) => None,
+                    _ => return Err(StoreError::InvalidData("merge receipt 欄位不完整".into())),
+                };
+                Some(GitOperationResult::Succeeded {
+                    receipt,
+                    ship_candidate: row.15.map(ShipCandidateId::from),
+                    pr_number: row
+                        .16
+                        .map(|value| {
+                            u64::try_from(value)
+                                .map_err(|_| StoreError::InvalidData("PR number 為負值".into()))
+                        })
+                        .transpose()?,
+                    completed_seq: seq(required(row.18, "git operation completed_seq")?)?,
+                })
+            }
+            Some("failed") => Some(GitOperationResult::Failed {
+                failure: decode(&required(row.17, "git operation failure")?)?,
+                completed_seq: seq(required(row.18, "git operation completed_seq")?)?,
+            }),
+            Some(value) => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 git operation result：{value}"
+                )))
+            }
+        };
+        Ok(GitOperation {
+            id: OperationId::from(row.0),
+            claim: claim.clone(),
+            kind: decode(&format!("\"{}\"", row.1))?,
+            expected_source: row.2.map(CommitId::from),
+            expected_target,
+            strategy,
+            expected_result,
+            ship_candidate: row.9.map(ShipCandidateId::from),
+            requested_seq: seq(row.10)?,
+            result,
+        })
+    })
+    .collect()
+}
+
+pub fn load_job_results(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<JobResult>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.binding_json, r.outcome, r.payload_json, r.failure_class, r.used_skills_json, r.result_seq FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let outcome = match row.1.as_str() {
+            "completed" => JobOutcome::Completed {
+                payload: decode(&required(row.2, "completed job payload")?)?,
+            },
+            "failed" => JobOutcome::Failed(decode(&format!(
+                "\"{}\"",
+                required(row.3, "job failure class")?
+            ))?),
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result outcome：{value}"
+                )))
+            }
+        };
+        Ok(JobResult {
+            binding: decode::<JobResultBinding>(&row.0)?,
+            outcome,
+            used_skills: decode(&row.4)?,
+            result_seq: seq(row.5)?,
+        })
+    })
+    .collect()
+}
+
+pub fn load_budgets(connection: &Connection, claim: &ClaimId) -> Result<Vec<Budget>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT budget_id, scope, claim_id, preparation_id, round_no, provider, limit_units FROM budgets WHERE claim_id = ?1 OR scope = 'api' ORDER BY budget_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<u32>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, i64>(6)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        let scope: BudgetScope = decode(&format!("\"{}\"", row.1))?;
+        let owner = match row.1.as_str() {
+            "preparation" => BudgetOwner::Preparation(thala_domain::ids::PreparationId::from(
+                required(row.3, "preparation owner")?,
+            )),
+            "claim" => BudgetOwner::Claim(ClaimId::from(required(row.2, "claim owner")?)),
+            "round" => BudgetOwner::Round {
+                claim: ClaimId::from(required(row.2, "round claim owner")?),
+                round: required(row.4, "round owner number")?,
+            },
+            "api" => BudgetOwner::Api {
+                provider: required(row.5, "api provider")?,
+            },
+            value => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 budget scope：{value}"
+                )))
+            }
+        };
+        Budget::new(
+            BudgetId::from(row.0),
+            scope,
+            owner,
+            Units(
+                u64::try_from(row.6)
+                    .map_err(|_| StoreError::InvalidData("budget limit 為負值".into()))?,
+            ),
+        )
+        .map_err(|error| StoreError::InvalidData(error.to_string()))
+    })
+    .collect()
+}
+
+pub fn load_ledger(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<LedgerEntry>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT l.entry_id, l.budget_id, l.reservation_id, l.kind, l.amount, l.job_id, l.attempt, l.settlement_key, l.seq FROM budget_ledger l JOIN budgets b ON b.budget_id = l.budget_id WHERE b.claim_id = ?1 OR b.scope = 'api' ORDER BY l.seq, l.entry_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<u32>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, i64>(8)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let row = row?;
+        Ok(LedgerEntry {
+            id: LedgerEntryId::from(row.0),
+            budget: BudgetId::from(row.1),
+            reservation: ReservationId::from(row.2),
+            kind: decode(&format!("\"{}\"", row.3))?,
+            amount: Units(
+                u64::try_from(row.4)
+                    .map_err(|_| StoreError::InvalidData("ledger amount 為負值".into()))?,
+            ),
+            job: match (row.5, row.6) {
+                (Some(job), Some(attempt)) => Some(JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(StoreError::InvalidData(
+                        "ledger job reference 不完整".into(),
+                    ))
+                }
+            },
+            settlement_key: row.7.map(SettlementKey::new),
+            seq: seq(row.8)?,
+        })
+    })
+    .collect()
+}
+
+pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFacts, StoreError> {
+    let claim = load_claim_row(connection, id)?;
+    let spec = load_spec(connection, &claim.spec.spec_id, claim.spec.version)?;
+    let workflow = load_workflow(connection, &claim.workflow)?;
+    let authorization = load_authorization(connection, id, claim.authorization_version)?;
+    let (authorization_latest_version, latest_authorization) = connection
+        .query_row(
+            "SELECT max(version) FROM authorization WHERE claim_id = ?1",
+            [id.as_ref()],
+            |row| row.get::<_, Option<u32>>(0),
+        )?
+        .map_or(Ok((authorization.version, None)), |latest| {
+            if latest > authorization.version {
+                load_authorization(connection, id, latest).map(|value| {
+                    if value.version == latest {
+                        (latest, Some(value))
+                    } else {
+                        (latest, None)
+                    }
+                })
+            } else {
+                Ok((latest, None))
+            }
+        })?;
+    let spec_latest_version: u32 = connection.query_row(
+        "SELECT max(version) FROM specs WHERE spec_id = ?1",
+        [claim.spec.spec_id.as_ref()],
+        |row| row.get(0),
+    )?;
+    let plan_json: Option<String> = connection
+        .query_row(
+            "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+            [id.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let plan: Option<Plan> = plan_json.as_deref().map(decode).transpose()?;
+    let candidates = load_candidates(connection, id)?;
+    let ship_candidates = load_ship_candidates(connection, id)?;
+    let jobs = load_jobs(connection, id)?;
+    let evidence = load_evidence(connection, id)?;
+    let pending_results = load_job_results(connection, id)?;
+    let git_operations = load_git_operations(connection, id)?;
+    let decisions = load_decisions(connection, id)?;
+    let judgments = load_judgments(connection, id)?;
+    let budgets = load_budgets(connection, id)?;
+    let ledger = load_ledger(connection, id)?;
+    let snapshots = load_latest_snapshots(connection)?;
+    let observed_seq: i64 = connection.query_row(
+        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
+    )?;
+    let queue = load_queue(connection, &claim)?;
+    let children = load_children(connection, &claim, &workflow)?;
+    let resources = load_resources(connection, &authorization, &jobs, &budgets, &ledger)?;
+    let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
+    let current_runtime_instance_id = jobs
+        .iter()
+        .filter_map(|job| job.last_runtime_envelope.as_ref())
+        .next_back()
+        .map(|envelope| envelope.runtime_instance_id.clone())
+        .unwrap_or_else(|| "runtime".into());
+    let gates = assemble_gates(plan.as_ref(), &evidence);
+    Ok(ClaimFacts {
+        claim,
+        spec,
+        spec_latest_version,
+        authorization_latest_version,
+        latest_authorization,
+        authorization,
+        plan,
+        workflow,
+        gates,
+        candidates,
+        ship_candidates,
+        evidence,
+        jobs,
+        pending_results,
+        git_operations,
+        snapshots,
+        observed_seq: seq(observed_seq)?,
+        decisions,
+        judgments,
+        ledger,
+        budgets,
+        children,
+        merge_queue: queue,
+        resources,
+        blocked_deadline_passed,
+        current_runtime_instance_id,
+    })
+}
+
+fn load_latest_snapshots(
+    connection: &Connection,
+) -> Result<BTreeMap<SnapshotKind, Snapshot>, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT snapshot_id FROM snapshots ORDER BY observed_seq")?;
+    let ids = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut snapshots = BTreeMap::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id?))?;
+        snapshots.insert(snapshot.kind, snapshot);
+    }
+    Ok(snapshots)
+}
+
+fn load_queue(
+    connection: &Connection,
+    claim: &Claim,
+) -> Result<thala_domain::merge_queue::MergeQueueView, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id, ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 ORDER BY ready_seq",
+    )?;
+    let rows = statement.query_map(
+        params![claim.repo.as_ref(), claim.target_branch.as_ref()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let entries = rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|(id, ready_seq)| {
+            let ready_seq = u64::try_from(ready_seq).map_err(|_| {
+                StoreError::InvalidData(format!("merge queue 序號為負值：{ready_seq}"))
+            })?;
+            Ok(MergeQueueEntry {
+                claim: ClaimId::from(id),
+                ready_seq: Seq(ready_seq),
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let queue = MergeQueue {
+        key: thala_domain::merge_queue::MergeQueueKey {
+            repo: claim.repo.clone(),
+            branch: claim.target_branch.clone(),
+        },
+        entries,
+    };
+    let tip = load_latest_snapshots(connection)?
+        .get(&SnapshotKind::GitTargetTip)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::GitTargetTip(target)
+                if target.repo == claim.repo && target.branch == claim.target_branch =>
+            {
+                Some(target.commit.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| CommitId::from("unknown"));
+    Ok(queue.view_for(&claim.id, tip))
+}
+
+fn load_children(
+    connection: &Connection,
+    claim: &Claim,
+    workflow: &Workflow,
+) -> Result<Vec<ChildClaimFact>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id, workflow_identity, closure_json FROM claims WHERE parent_claim_id = ?1 ORDER BY claim_id",
+    )?;
+    let rows = statement.query_map([claim.id.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let declarations = &workflow.children;
+    rows.map(|row| {
+        let (id, identity, closure_json) = row?;
+        let child_workflow: WorkflowIdentity = decode(&format!("\"{identity}\""))?;
+        let declaration = declarations
+            .iter()
+            .find(|declaration| declaration.workflow == child_workflow)
+            .ok_or_else(|| StoreError::InvalidData(format!("child claim 沒有 workflow declaration：{id}")))?;
+        let candidate: Option<String> = connection.query_row(
+            "SELECT candidate_id FROM candidates WHERE claim_id = ?1 AND accepted_seq IS NOT NULL ORDER BY accepted_seq DESC LIMIT 1",
+            [&id],
+            |row| row.get(0),
+        ).optional()?;
+        Ok(ChildClaimFact {
+            id: ClaimId::from(id),
+            name: declaration.name.clone(),
+            closure: closure_json.as_deref().map(decode).transpose()?,
+            terminal_candidate: candidate.map(CandidateId::from),
+        })
+    })
+    .collect()
+}
+
+fn assemble_gates(plan: Option<&Plan>, evidence: &[Evidence]) -> Vec<Gate> {
+    let Some(plan) = plan else {
+        return Vec::new();
+    };
+    let mut gates = Vec::new();
+    for pin in &plan.gate_pins {
+        let mut surfaces = evidence
+            .iter()
+            .filter(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { identity } if identity == pin.identity()))
+            .flat_map(|evidence| evidence.required_surfaces.keys().copied())
+            .collect::<BTreeSet<_>>();
+        if surfaces.is_empty()
+            && plan.stages.iter().any(|stage| {
+                stage
+                    .inputs
+                    .contains(&thala_domain::plan::StageInput::ShipCandidate)
+                    && stage
+                        .outputs
+                        .contains(&thala_domain::plan::StageOutput::Evidence {
+                            gate: pin.gate.clone(),
+                        })
+            })
+        {
+            surfaces.insert(Surface::IntegrationTree);
+        }
+        gates.push(Gate {
+            id: pin.gate.clone(),
+            revision: pin.revision,
+            how_to_execute: String::new(),
+            required_environment: String::new(),
+            evidence_surfaces: surfaces,
+        });
+    }
+    gates
+}
+
+fn load_resources(
+    connection: &Connection,
+    authorization: &Authorization,
+    jobs: &[Job],
+    budgets: &[Budget],
+    ledger: &[LedgerEntry],
+) -> Result<ResourceFacts, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut subscriptions = BTreeMap::<String, SubscriptionAvailability>::new();
+    for row in rows {
+        let body: SnapshotBody = decode(&row?)?;
+        if let SnapshotBody::Quota(value) = body {
+            subscriptions
+                .entry(value.subscription.clone())
+                .or_insert(value);
+        }
+    }
+    let running: Vec<_> = jobs
+        .iter()
+        .filter(|job| matches!(job.state, JobState::Launched(_)) && job.current)
+        .collect();
+    let mut per_subscription = BTreeMap::new();
+    for job in &running {
+        *per_subscription
+            .entry(job.agent_model.harness.clone())
+            .or_insert(0u32) += 1;
+    }
+    let api_budget_remaining = budgets
+        .iter()
+        .filter(|budget| budget.scope == BudgetScope::Api)
+        .map(|budget| balance(budget, ledger).remaining.0)
+        .fold(0u64, u64::saturating_add);
+    Ok(ResourceFacts {
+        subscriptions: subscriptions.into_values().collect(),
+        api_budget_remaining: Units(api_budget_remaining),
+        running_jobs_global: u32::try_from(running.len()).unwrap_or(u32::MAX),
+        running_jobs_per_subscription: per_subscription,
+        workspace_capacity: authorization
+            .max_concurrent_jobs_global
+            .saturating_sub(u32::try_from(running.len()).unwrap_or(u32::MAX)),
+    })
+}

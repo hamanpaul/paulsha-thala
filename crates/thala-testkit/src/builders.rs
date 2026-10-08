@@ -128,6 +128,11 @@ impl FactsGit {
     }
 }
 
+/// Construct the deterministic history port used by store integration tests.
+pub fn facts_git_for_test(facts: &ClaimFacts) -> impl GitHistoryPort {
+    FactsGit::new(facts)
+}
+
 impl GitHistoryPort for FactsGit {
     fn tip(&self, _repo: &RepoId, _branch: &BranchName) -> CommitId {
         self.tip.clone()
@@ -783,9 +788,7 @@ pub fn assert_facts_well_formed(facts: &ClaimFacts) {
     }
 }
 
-/// 純推導路與 store 路的一致性斷言（§11）。
-///
-/// WP9 接通 facts round-trip 後的純推導路；store 回讀路仍留給 WP11。
+/// 純 facts 路與 SQLite 寫入、回讀路的一致性斷言（§11）。
 pub fn assert_both_paths(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,
@@ -794,9 +797,34 @@ pub fn assert_both_paths(
     let json = serde_json::to_string(facts).expect("facts serialize");
     let mut back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");
     assert_eq!(&back, facts, "facts must round-trip through JSON unchanged");
-    let git = FactsGit::new(&back);
-    back.merge_queue.current_tip = git.tip(&back.claim.repo, &back.claim.target_branch);
-    thala_domain::next_step::derive_next_step(&back, &git, judgment)
+    let pure_git = FactsGit::new(&back);
+
+    let connection = thala_store::connection::open_in_memory().expect("open in-memory store");
+    thala_store::write::insert_claim_facts(&connection, &back).expect("write fixture facts");
+    let mut stored = thala_store::facts::load_claim_facts(&connection, &back.claim.id)
+        .expect("load fixture facts");
+    // Pure facts use the sequence observed by this store read. The serialized fixture cursor can
+    // predate explicit events that the fixture adds afterward.
+    back.observed_seq = stored.observed_seq;
+    // These are caller-supplied runtime/configuration inputs absent from the M1 store schema.
+    stored.spec_latest_version = back.spec_latest_version;
+    stored.authorization_latest_version = back.authorization_latest_version;
+    stored.latest_authorization = back.latest_authorization.clone();
+    stored.gates = back.gates.clone();
+    stored.resources = back.resources.clone();
+    stored.blocked_deadline_passed = back.blocked_deadline_passed;
+    stored.current_runtime_instance_id = back.current_runtime_instance_id.clone();
+    stored.children = back.children.clone();
+    stored.merge_queue.current_tip = back.merge_queue.current_tip.clone();
+    // Git history is an external authority shared by both derivations. The store persists the
+    // last observed tip snapshot, which may intentionally lag behind this live test port.
+    let pure = thala_domain::next_step::derive_next_step(&back, &pure_git, judgment);
+    let persisted = thala_domain::next_step::derive_next_step(&stored, &pure_git, judgment);
+    assert_eq!(
+        persisted, pure,
+        "SQLite roundtrip must preserve derived next step"
+    );
+    pure
 }
 
 #[cfg(test)]
@@ -1989,6 +2017,7 @@ mod tests {
                 completed_seq: Seq(failed_at.0 + 2),
             }),
         });
+        facts.observed_seq = Seq(failed_at.0 + 2);
 
         let reenqueue = continue_step("rebuild complete", &facts);
         assert_eq!(
@@ -2271,6 +2300,12 @@ mod tests {
         newer.r#ref.job = JobId::from("unit-gate-newer");
         newer.reservation = ReservationId::from("unit-gate-newer-reservation");
         newer.state = JobState::Terminal { collected: true };
+        if let Some(runtime) = newer.last_runtime_envelope.as_mut() {
+            runtime.pid += 1;
+            runtime.process_start_time += 1;
+            runtime.process_group_id += 1;
+            runtime.nonce.push_str("-newer");
+        }
         facts.jobs.push(newer.clone());
         facts.pending_results.push(JobResult {
             binding: JobResultBinding {

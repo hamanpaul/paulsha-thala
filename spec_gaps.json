@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "work_package": "wp9-domain-next-step",
+  "work_package": "wp11-store-write-facts",
   "additive_changes": [
     {
       "id": "wp9-type-01",
@@ -55,6 +55,18 @@
       "location": "crates/thala-domain/src/ids.rs::StageId",
       "addition": "PLANNING: &'static str = \"planning\"",
       "reason": "Provide the canonical bootstrap planner identifier while StageId's owned String representation remains non-const."
+    },
+    {
+      "id": "wp11-choice-01",
+      "location": "crates/thala-store/src/facts.rs::load_ship_candidates",
+      "addition": "Persist and reconstruct only ShipCandidate. Do not serialize or deserialize ShipBinding; derive it again through ship_eligibility from the loaded facts and GitHistoryPort.",
+      "reason": "ShipBinding has private fields and no Deserialize by design; re-derivation preserves V8's single checked construction path."
+    },
+    {
+      "id": "wp11-choice-02",
+      "location": "crates/thala-store/src/write.rs::{closure_json,insert_decision_tx} and crates/thala-store/src/facts.rs::{load_claim_row,load_decisions}",
+      "addition": "Store Reject payloads in the flat JSON shape required by the DDL reason checks, then restore the tagged domain enum while loading.",
+      "reason": "The SQL checks inspect $.reason while the domain's serde representation nests Reject under its variant tag."
     }
   ],
   "open_gaps": [
@@ -113,6 +125,54 @@
       "gap": "ProducerName is String while Plan::Stage.id is StageId, and the specification defines no explicit binding between them for progress projection.",
       "current_behavior": "The projection converts the producer name to StageId and compares that typed id against plan stages; completion then follows the plan stage's outputs and originating jobs or evidence.",
       "needed_from_orchestrator": "Confirm that equal identifier values are the canonical producer-to-stage binding or add an explicit typed mapping."
+    },
+    {
+      "id": "wp11-gap-01",
+      "spec_ref": "§2.3 facts.rs / §5 store schema / §6 ClaimFacts.gates",
+      "topic": "Gate definition persistence",
+      "gap": "The M1 schema has plan gate pins and evidence surfaces but no authoritative gate-definition table for how_to_execute and required_environment.",
+      "current_behavior": "load_claim_facts synthesizes Gate values from plan pins and evidence surfaces and uses empty strings for the two missing fields; assert_both_paths carries the caller's Gate definitions across the fixture roundtrip.",
+      "needed_from_orchestrator": "Choose the canonical source and persistence contract for complete Gate definitions, or specify that these fields are runtime configuration supplied alongside ClaimFacts."
+    },
+    {
+      "id": "wp11-gap-02",
+      "spec_ref": "§2.3 facts.rs / §5 authorization and specs tables / §6 ClaimFacts version fields",
+      "topic": "Latest version observed without content",
+      "gap": "The domain facts can advertise a newer spec or authorization version whose content is not available, while the schema records only concrete version rows and has no version-watermark row.",
+      "current_behavior": "load_claim_facts reports the greatest materialized row version. assert_both_paths carries caller-provided latest-version metadata and an authorization-without-content state; no placeholder content row is written.",
+      "needed_from_orchestrator": "Define whether version-without-content is a supported persisted state and, if so, add an explicit watermark or pending-version representation."
+    },
+    {
+      "id": "wp11-gap-03",
+      "spec_ref": "§2.3 facts.rs / §5 claims and workflows tables / §6 ClaimFacts.children",
+      "topic": "Child fact fixture seeding",
+      "gap": "ChildClaimFact contains only id, name, closure, and terminal candidate; it omits the child workflow identity and other data needed to create a valid child claim row and its workflow foreign key.",
+      "current_behavior": "load_claim_facts reconstructs children already represented by claims and workflow declarations. assert_both_paths retains fixture child summaries when the fixture has no corresponding child claim rows.",
+      "needed_from_orchestrator": "Specify whether child summaries are external inputs or extend the fixture/write contract with the full child claim and workflow definitions."
+    },
+    {
+      "id": "wp11-gap-04",
+      "spec_ref": "§2.3 facts.rs / §5 merge_queue and snapshots / §9 GitHistoryPort",
+      "topic": "Merge queue current-tip authority",
+      "gap": "The store can reconstruct current_tip from the latest GitTargetTip snapshot, while GitHistoryPort may report a newer live target tip.",
+      "current_behavior": "load_claim_facts uses the persisted snapshot; assert_both_paths supplies the same live GitHistoryPort to both derivations and preserves the fixture's queue-view tip.",
+      "needed_from_orchestrator": "Clarify whether MergeQueueView.current_tip means the last persisted observation or the live Git adapter result, and which source governs derivation."
+    },
+    {
+      "id": "wp11-gap-05",
+      "spec_ref": "§2.3 facts.rs / §5 budgets and snapshots tables / §6 ClaimFacts.resources",
+      "topic": "ResourceFacts authority",
+      "gap": "The schema supports quota snapshots, budgets, ledger entries, jobs, and authorization limits, but does not persist an arbitrary ResourceFacts value such as externally imposed workspace capacity.",
+      "current_behavior": "load_claim_facts derives resources from those stored sources; assert_both_paths carries the caller's resource snapshot when a fixture intentionally supplies a different runtime view.",
+      "needed_from_orchestrator": "Confirm the derivation rules for every ResourceFacts field and identify any runtime resource authority that must be supplied separately."
+    },
+    {
+      "id": "wp11-gap-06",
+      "spec_ref": "§5 candidate_edges DDL / §6 Candidate.lineage",
+      "topic": "Candidate edge mapping",
+      "gap": "The schema defines candidate_edges kinds resync, conflict_resolution, chain_input, selection, and child_output, but the specification does not define which Candidate.lineage fields create those relational edges.",
+      "current_behavior": "Candidate lineage is persisted canonically in candidates.lineage_json and is used by domain logic; WP11 does not infer candidate_edges rows from incomplete or ambiguous lineage relationships.",
+      "needed_from_orchestrator": "Define the source and mapping for each candidate_edges kind, including whether the edge is derived from Lineage.parent, CandidateOrigin, or workflow selection."
     }
   ]
 }

@@ -370,10 +370,6 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
     (1u64..=1000)
         .prop_map(|pid| {
             let mut facts = ClaimFactsBuilder::scenario_a();
-            // This strategy owns the complete job history for the case; discard the
-            // builder job added by the accepted-candidate fixture before adding its
-            // single current running attempt.
-            facts.jobs.clear();
             let claim = facts.claim.id.clone();
             let candidate = facts.candidates[0].id.clone();
             let input = InputManifest {
@@ -704,10 +700,17 @@ mod tests {
         #[test]
         fn named_running_job_late_result_facts_are_well_formed(facts in arb_running_job_late_result()) {
             assert_facts_well_formed(&facts);
-            prop_assert_eq!(facts.jobs.len(), 1);
+            prop_assert_eq!(facts.jobs.len(), 2);
             prop_assert_eq!(facts.pending_results.len(), 1);
             // 語意：目前 attempt 仍在執行（Launched），晚到的結果屬於較舊的 attempt。
-            let running = &facts.jobs[0];
+            let source_job = match &facts.candidates[0].lineage.origin {
+                CandidateOrigin::JobOutput(job) => job,
+                _ => unreachable!("fixture candidate was produced by a builder job"),
+            };
+            prop_assert!(facts.jobs.iter().any(|job| &job.r#ref == source_job));
+            let running = facts.jobs.iter().find(|job| {
+                job.r#ref.job == JobId::from("job-build-running")
+            }).expect("fixture contains its current running job");
             let late = &facts.pending_results[0];
             prop_assert!(matches!(running.state, JobState::Launched(_)));
             prop_assert_eq!(&late.binding.job.job, &running.r#ref.job);

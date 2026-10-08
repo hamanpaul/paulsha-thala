@@ -1,22 +1,18 @@
 //! 純讀取投影：畫面 actions 與 workflow 進度，不新增或持久化狀態。
 
 use crate::authorization::IndependenceRequirement;
-use crate::candidate::{CandidateOrigin, Surface};
-use crate::evidence::{
-    evidence_applicability, Applicability, EvidenceProducer, EvidenceSubject, EvidenceVerdict,
-};
+use crate::candidate::CandidateOrigin;
+use crate::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
 use crate::ids::CandidateId;
-use crate::job::JobRef;
+use crate::ids::NonEmptyString;
 use crate::next_step::{
-    BlockedReason, GitOperationIntent, NextAction, NextStep, Question, WaitingCondition,
+    self, BlockedReason, CriterionVerdict, GitOperationIntent, NextAction, NextStep, Question,
+    WaitingCondition,
 };
-use crate::plan::{AcceptanceProducer, StageOutput};
-use crate::ship_candidate::ShipCandidate;
-use crate::spec::VerificationKind;
 use crate::workflow::{KindParams, Workflow, WorkflowKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,13 +20,22 @@ pub struct NextStepView {
     pub actions: Vec<String>,
 }
 
-/// `Some(action)` requests that exact action; `None` means reject, which is always admitted.
-pub type RequestedAction = Option<NextAction>;
+pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
     NotAdmitted,
 }
+
+impl fmt::Display for AdmissionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAdmitted => formatter.write_str("requested action is not admitted"),
+        }
+    }
+}
+
+impl std::error::Error for AdmissionError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,9 +74,9 @@ pub fn next_step_view(step: &NextStep) -> NextStepView {
 
 pub fn admit(step: &NextStep, requested: &RequestedAction) -> Result<(), AdmissionError> {
     match requested {
-        None => Ok(()),
-        Some(action) if step.actions().contains(action) => Ok(()),
-        Some(_) => Err(AdmissionError::NotAdmitted),
+        Err(_reject_reason) => Ok(()),
+        Ok(action) if step.actions().contains(action.as_ref()) => Ok(()),
+        Ok(_) => Err(AdmissionError::NotAdmitted),
     }
 }
 
@@ -112,7 +117,7 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
                 _ => IndependenceRequirement::None,
             };
             WorkflowProgress::Reviews {
-                satisfied: reviewer_passes(facts, independence).min(required),
+                satisfied: next_step::reviewer_pass_count(facts, independence).min(required),
                 required,
             }
         }
@@ -121,7 +126,14 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             WorkflowProgress::Candidates { count, selected }
         }
         WorkflowKind::SatisfyUntilDone => {
-            let (satisfied, total) = satisfied_criteria(facts);
+            let evaluations = next_step::evaluate_criteria_for_progress(facts);
+            let satisfied = evaluations
+                .iter()
+                .filter(|evaluation| {
+                    matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
+                })
+                .count();
+            let total = facts.spec.acceptance_criteria.len();
             WorkflowProgress::Criteria { satisfied, total }
         }
         WorkflowKind::CompareTournament => {
@@ -139,7 +151,8 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             };
             // M1 evidence has no explicit comparison-pair identity; accepted reviewer results are
             // the available progress signal until the comparison evidence contract is specified.
-            let done = reviewer_passes(facts, IndependenceRequirement::None).min(required);
+            let done =
+                next_step::reviewer_pass_count(facts, IndependenceRequirement::None).min(required);
             WorkflowProgress::Comparisons { done, required }
         }
     }
@@ -164,7 +177,7 @@ fn producer_complete(
                 })
         }),
         crate::workflow::ProducerOutput::Review => {
-            let Some(source) = current_source(facts) else {
+            let Some(source) = next_step::current_source_from_facts(facts) else {
                 return false;
             };
             facts.evidence.iter().any(|evidence| {
@@ -185,7 +198,7 @@ fn producer_complete(
 }
 
 fn current_candidates(facts: &ClaimFacts) -> (usize, Option<CandidateId>) {
-    let candidates = facts
+    let count = facts
         .candidates
         .iter()
         .filter(|candidate| {
@@ -193,288 +206,13 @@ fn current_candidates(facts: &ClaimFacts) -> (usize, Option<CandidateId>) {
                 && candidate.spec_version == facts.spec.version
                 && candidate.accepted.is_some()
         })
-        .collect::<Vec<_>>();
-    let replaced = candidates
-        .iter()
-        .filter_map(|candidate| {
-            matches!(
-                candidate.lineage.origin,
-                CandidateOrigin::Resync { .. } | CandidateOrigin::ConflictResolution { .. }
-            )
-            .then(|| candidate.lineage.parent.clone())
-            .flatten()
-        })
-        .collect::<BTreeSet<_>>();
-    let selected = candidates
-        .iter()
-        .filter(|candidate| !replaced.contains(&candidate.id))
-        .max_by_key(|candidate| {
-            (
-                candidate
-                    .accepted
-                    .as_ref()
-                    .map_or(0, |accepted| accepted.seq.0),
-                &candidate.id,
-            )
-        })
-        .map(|candidate| candidate.id.clone());
-    (candidates.len(), selected)
-}
-
-fn current_source(facts: &ClaimFacts) -> Option<CandidateId> {
-    current_candidates(facts).1
-}
-
-fn current_ship<'a>(facts: &'a ClaimFacts, source: &CandidateId) -> Option<&'a ShipCandidate> {
-    facts
-        .ship_candidates
-        .iter()
-        .filter(|ship| {
-            ship.claim == facts.claim.id
-                && ship.source == *source
-                && ship.expected_target.commit == facts.merge_queue.current_tip
-        })
-        .max_by_key(|ship| (ship.created_seq, &ship.id))
-}
-
-fn reviewer_passes(facts: &ClaimFacts, independence: IndependenceRequirement) -> usize {
-    let Some(source) = current_source(facts) else {
-        return 0;
-    };
-    let Some(candidate) = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == source)
-    else {
-        return 0;
-    };
-    let current = crate::candidate::SubjectSurfaces::new(
-        candidate.surfaces(facts.spec.content_digest()).surfaces,
-        facts.observed_seq,
-    );
-    let pins = facts
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.gate_pins
-                .iter()
-                .map(|pin| pin.identity())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut reviewers = BTreeSet::new();
-    for evidence in facts.evidence.iter() {
-        if evidence.subject != EvidenceSubject::Candidate(source.clone())
-            || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-            || !matches!(evidence.verdict, EvidenceVerdict::Pass)
-            || evidence_applicability(evidence, &evidence.subject, &current, &pins)
-                != Applicability::Applicable
-            || !reviewer_is_independent(facts, &source, evidence, independence)
-        {
-            continue;
-        }
-        reviewers.insert(evidence.provenance.agent_model.clone());
-    }
-    reviewers.len()
-}
-
-fn satisfied_criteria(facts: &ClaimFacts) -> (usize, usize) {
-    let Some(plan) = facts.plan.as_ref() else {
-        return (0, facts.spec.acceptance_criteria.len());
-    };
-    let source = current_source(facts);
-    let ship = source
-        .as_ref()
-        .and_then(|source| current_ship(facts, source));
-    let pins = plan
-        .gate_pins
-        .iter()
-        .map(|pin| pin.identity())
-        .collect::<Vec<_>>();
-    let satisfied = facts
-        .spec
-        .acceptance_criteria
-        .iter()
-        .filter(|criterion| {
-            if let VerificationKind::GitSnapshot { kind } = &criterion.verification {
-                return facts.snapshots.contains_key(kind);
-            }
-            if let Some(AcceptanceProducer::GitSnapshot(kind)) =
-                plan.acceptance_mapping.get(&criterion.id)
-            {
-                return facts.snapshots.contains_key(kind);
-            }
-            let integration = match plan.acceptance_mapping.get(&criterion.id) {
-                Some(AcceptanceProducer::Stage(stage_id)) => plan
-                    .stages
-                    .iter()
-                    .find(|stage| &stage.id == stage_id)
-                    .is_some_and(|stage| {
-                        stage.outputs.iter().any(|output| match output {
-                            StageOutput::Evidence { gate } => facts
-                                .gates
-                                .iter()
-                                .find(|candidate| &candidate.id == gate)
-                                .is_some_and(|gate| {
-                                    gate.evidence_surfaces.contains(&Surface::IntegrationTree)
-                                }),
-                            StageOutput::Candidate | StageOutput::Review | StageOutput::Plan => {
-                                false
-                            }
-                        })
-                    }),
-                _ => false,
-            };
-            let subject = if integration {
-                ship.map(|ship| EvidenceSubject::ShipCandidate(ship.id.clone()))
-            } else {
-                source.clone().map(EvidenceSubject::Candidate)
-            };
-            let Some(subject) = subject else {
-                return false;
-            };
-            let current = match &subject {
-                EvidenceSubject::Candidate(id) => facts
-                    .candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == id)
-                    .map(|candidate| {
-                        crate::candidate::SubjectSurfaces::new(
-                            candidate.surfaces(facts.spec.content_digest()).surfaces,
-                            facts.observed_seq,
-                        )
-                    }),
-                EvidenceSubject::ShipCandidate(id) => facts
-                    .ship_candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == id)
-                    .and_then(|ship| {
-                        facts
-                            .candidates
-                            .iter()
-                            .find(|candidate| candidate.id == ship.source)
-                            .map(|candidate| {
-                                crate::candidate::SubjectSurfaces::new(
-                                    ship.surfaces(candidate, facts.spec.content_digest())
-                                        .surfaces,
-                                    facts.observed_seq,
-                                )
-                            })
-                    }),
-                EvidenceSubject::Spec(_) => None,
-            };
-            let Some(current) = current else {
-                return false;
-            };
-            facts.evidence.iter().any(|evidence| {
-                evidence.criteria.contains(&criterion.id)
-                    && matches!(evidence.verdict, EvidenceVerdict::Pass)
-                    && evidence_applicability(evidence, &subject, &current, &pins)
-                        == Applicability::Applicable
-                    && criterion_contract_matches(facts, criterion, &subject, evidence)
-            })
-        })
         .count();
-    (satisfied, facts.spec.acceptance_criteria.len())
-}
-
-fn criterion_contract_matches(
-    facts: &ClaimFacts,
-    criterion: &crate::spec::AcceptanceCriterion,
-    subject: &EvidenceSubject,
-    evidence: &crate::evidence::Evidence,
-) -> bool {
-    match &criterion.verification {
-        VerificationKind::MachineGate { gate } => {
-            let EvidenceProducer::Gate { identity } = evidence.producer else {
-                return false;
-            };
-            facts.plan.as_ref().is_some_and(|plan| {
-                plan.gate_pins
-                    .iter()
-                    .any(|pin| &pin.gate == gate && pin.identity() == identity)
-            })
-        }
-        VerificationKind::Review { independence } => {
-            matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                && reviewer_is_independent(
-                    facts,
-                    match subject {
-                        EvidenceSubject::Candidate(candidate) => candidate,
-                        EvidenceSubject::ShipCandidate(ship) => {
-                            let Some(ship) = facts
-                                .ship_candidates
-                                .iter()
-                                .find(|candidate| &candidate.id == ship)
-                            else {
-                                return false;
-                            };
-                            &ship.source
-                        }
-                        EvidenceSubject::Spec(_) => return false,
-                    },
-                    evidence,
-                    *independence,
-                )
-        }
-        VerificationKind::GitSnapshot { .. } => false,
-    }
-}
-
-fn reviewer_is_independent(
-    facts: &ClaimFacts,
-    candidate: &CandidateId,
-    evidence: &crate::evidence::Evidence,
-    independence: IndependenceRequirement,
-) -> bool {
-    if independence == IndependenceRequirement::None {
-        return true;
-    }
-    let Some(builder_ref) = candidate_builder_job(candidate, &facts.candidates) else {
-        return false;
-    };
-    let Some(builder) = facts.jobs.iter().find(|job| job.r#ref == builder_ref) else {
-        return false;
-    };
-    match independence {
-        IndependenceRequirement::None => true,
-        IndependenceRequirement::DifferentAgentModel => {
-            evidence.provenance.agent_model != builder.agent_model
-        }
-        IndependenceRequirement::DifferentHarness => {
-            evidence.provenance.agent_model.harness != builder.agent_model.harness
-        }
-    }
-}
-
-fn candidate_builder_job(
-    candidate_id: &CandidateId,
-    candidates: &[crate::candidate::Candidate],
-) -> Option<JobRef> {
-    let mut candidate = candidates
-        .iter()
-        .find(|candidate| &candidate.id == candidate_id)?;
-    let mut seen = BTreeSet::new();
-    loop {
-        match &candidate.lineage.origin {
-            CandidateOrigin::JobOutput(job) => return Some(job.clone()),
-            CandidateOrigin::Resync { .. } | CandidateOrigin::ConflictResolution { .. } => {
-                let parent = candidate.lineage.parent.as_ref()?;
-                if !seen.insert(parent.clone()) {
-                    return None;
-                }
-                candidate = candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == parent)?;
-            }
-            CandidateOrigin::ChildOutput(_) | CandidateOrigin::Imported => return None,
-        }
-    }
+    (count, next_step::current_source_from_facts(facts))
 }
 
 fn action_label(action: &NextAction) -> String {
     match action {
-        NextAction::ReadyJob(job) => format!("啟動工作 {}", job.stage),
+        NextAction::ReadyJob(job) => format!("啟動 job {}", job.stage),
         NextAction::Waiting(condition) => match condition {
             WaitingCondition::RateLimitRetryAfter { subscription, .. } => {
                 format!("等待訂閱 {subscription} 的速率限制重置")
@@ -488,7 +226,7 @@ fn action_label(action: &NextAction) -> String {
             WaitingCondition::MergeQueueTurn { .. } => "等待 merge queue 輪次".into(),
             WaitingCondition::ChildClaims(_) => "等待子 claim 完成".into(),
             WaitingCondition::GitOperationPending(_) => "等待 git 操作結果".into(),
-            WaitingCondition::RunningJob(_) => "等待執行中的工作".into(),
+            WaitingCondition::RunningJob(_) => "等待執行中的 job".into(),
             WaitingCondition::ExternalSnapshot(_) => "等待外部 snapshot".into(),
             WaitingCondition::AgentCapacity => "等待 agent 容量".into(),
             WaitingCondition::WorkspaceCapacity => "等待 workspace 容量".into(),
@@ -501,14 +239,14 @@ fn action_label(action: &NextAction) -> String {
 
 fn blocked_label(reason: &BlockedReason) -> String {
     match reason {
-        BlockedReason::SpecContradiction(detail) => format!("規格互相矛盾：{detail}"),
+        BlockedReason::SpecContradiction(detail) => format!("spec 定義互相矛盾：{detail}"),
         BlockedReason::AdversarialReviewExhausted { rounds } => {
             format!("對抗審查已達 {rounds} 輪上限")
         }
-        BlockedReason::RetryExhausted(stage) => format!("工作 {} 已達重試上限", stage),
+        BlockedReason::RetryExhausted(stage) => format!("job {} 已達重試上限", stage),
         BlockedReason::AuthorizationInsufficient(_) => "授權不足".into(),
         BlockedReason::NoEligibleAgentModel => "沒有可用的 agent model".into(),
-        BlockedReason::BudgetExhausted(_) => "預算不足".into(),
+        BlockedReason::BudgetExhausted(_) => "budget 不足".into(),
         BlockedReason::MergeResultMismatch(_) => "merge 結果與預期不符".into(),
         BlockedReason::RequiredSkillInvalid { name } => format!("必要 skill {name} 無效"),
         BlockedReason::RequiredSkillMissing { name } => format!("缺少必要 skill {name}"),
@@ -518,7 +256,7 @@ fn blocked_label(reason: &BlockedReason) -> String {
 
 fn question_label(question: &Question) -> String {
     match question {
-        Question::ApproveSpecChange { .. } => "請主 agent 核准規格變更".into(),
+        Question::ApproveSpecChange { .. } => "請主 agent 核准 spec 變更".into(),
         Question::ResolveBlocked(reason) => {
             format!("請主 agent 處理阻塞：{}", blocked_label(reason))
         }

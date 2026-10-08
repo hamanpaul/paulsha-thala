@@ -84,12 +84,7 @@ impl FactsGit {
                 Some(thala_domain::git_operation::GitOperationResult::Succeeded {
                     receipt: None,
                     ..
-                }) => match operation.expected_result.as_ref()? {
-                    thala_domain::git_operation::ExpectedResult::ResultTree(tree) => {
-                        Some((facts.merge_queue.current_tip.clone(), tree.clone()))
-                    }
-                    thala_domain::git_operation::ExpectedResult::MergeCommit(_) => None,
-                },
+                }) => None,
                 None | Some(thala_domain::git_operation::GitOperationResult::Failed { .. }) => None,
             })
             .collect();
@@ -762,7 +757,7 @@ pub fn assert_both_paths(
 mod tests {
     use super::{assert_both_paths, assert_facts_well_formed, reviewer_model, ClaimFactsBuilder};
     use proptest::strategy::{Strategy, ValueTree};
-    use proptest::test_runner::TestRunner;
+    use proptest::test_runner::{Config, TestRunner};
     use std::collections::BTreeSet;
     use thala_domain::authorization::AgentModel;
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -781,8 +776,8 @@ mod tests {
         MergeReceipt,
     };
     use thala_domain::ids::{
-        AcceptanceCriterionId, ClaimId, CommitId, DecisionId, EvidenceId, JobId, OperationId,
-        ReservationId, Seq, StageId, TreeId, WorkDiffId,
+        AcceptanceCriterionId, ClaimId, CommitId, DecisionId, EvidenceId, JobId, NonEmptyString,
+        OperationId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
     };
     use thala_domain::job::{
         FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
@@ -792,7 +787,8 @@ mod tests {
     use thala_domain::merge_queue::MergeQueueEvent;
     use thala_domain::merge_queue::MergeQueueView;
     use thala_domain::next_step::{
-        BlockedReason, Derivation, GitOperationIntent, NextAction, ProduceReason, Producer,
+        BlockedReason, Derivation, GitOperationIntent, NextAction, NextStep, ProduceReason,
+        Producer, Question,
     };
     use thala_domain::persona::Persona;
     use thala_domain::ports::DeterministicFallback;
@@ -912,6 +908,20 @@ mod tests {
 
     fn stage_failure_facts(failure: FailureClass) -> ClaimFacts {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        if failure == FailureClass::RateLimited {
+            facts
+                .resources
+                .subscriptions
+                .push(SubscriptionAvailability {
+                    subscription: "reviewer-subscription".into(),
+                    agent_model: reviewer_model(),
+                    weekly_remaining_pct: Some(50),
+                    five_hour_exhausted: false,
+                    rate_limited_retry_after_secs: Some(30),
+                    credential_ok: true,
+                    cli_present: true,
+                });
+        }
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
@@ -1198,24 +1208,27 @@ mod tests {
 
     #[test]
     fn s7_2_next_step_nonempty() {
-        let mut runner = TestRunner::default();
-        for strategy in [
-            crate::strategies::arb_definition_invalid(),
-            crate::strategies::arb_all_evidence_not_applicable(),
-            crate::strategies::arb_zero_budget(),
-            crate::strategies::arb_empty_authorization(),
-            crate::strategies::arb_eight_rounds_exhausted(),
-            crate::strategies::arb_running_job_late_result(),
-        ] {
-            let facts = sampled(strategy, &mut runner);
-            assert!(!continue_step("generated scenario", &facts)
-                .actions()
-                .is_empty());
-        }
+        let mut runner = TestRunner::new(Config::with_cases(128));
+        runner
+            .run(&crate::strategies::arb_open_claim_facts(), |facts| {
+                assert!(!continue_step("generated scenario", &facts)
+                    .actions()
+                    .is_empty());
+                Ok(())
+            })
+            .expect("128 generated open claim facts must have a next step");
     }
 
     #[test]
     fn s7_2_no_legal_path_unreachable_in_named_scenarios() {
+        let mut property_runner = TestRunner::new(Config::with_cases(128));
+        property_runner
+            .run(&crate::strategies::arb_open_claim_facts(), |facts| {
+                check_no_legal_path("generated open claim", &facts);
+                Ok(())
+            })
+            .expect("128 generated open claim facts must not hit NoLegalPath");
+
         let mut runner = TestRunner::default();
         for (name, facts) in [
             (
@@ -1257,7 +1270,7 @@ mod tests {
                 facts
             }),
             ("C7-B target moved", {
-                let mut facts = ClaimFactsBuilder::scenario_b();
+                let mut facts = ClaimFactsBuilder::scenario_a();
                 let ship = ship_candidate(&facts, "T1", "c7-b");
                 let ship_id = ship.id.clone();
                 facts.ship_candidates.push(ship);
@@ -1360,7 +1373,7 @@ mod tests {
 
     #[test]
     fn c7_b_target_move_forms_a_ship_candidate_for_the_new_tip() {
-        let mut facts = ClaimFactsBuilder::scenario_b();
+        let mut facts = ClaimFactsBuilder::scenario_a();
         let ship = ship_candidate(&facts, "T1", "c7-b-asserted");
         let ship_id = ship.id.clone();
         facts.ship_candidates.push(ship);
@@ -1408,6 +1421,48 @@ mod tests {
     }
 
     #[test]
+    fn c7_b_non_head_waits_before_forming_ship_candidate() {
+        let mut facts = ClaimFactsBuilder::scenario_b();
+        let ship = ship_candidate(&facts, "T1", "c7-b-non-head");
+        let ship_id = ship.id.clone();
+        facts.ship_candidates.push(ship);
+        facts.merge_queue.current_tip = CommitId::from("T2");
+        facts.git_operations.push(GitOperation {
+            id: OperationId::from("merge-cas-non-head"),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::Merge,
+            expected_source: Some(CommitId::from("source")),
+            expected_target: Some(TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: CommitId::from("T1"),
+            }),
+            strategy: Some(MergeStrategy::MergeCommit),
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from(
+                "result-c7-b-non-head",
+            ))),
+            ship_candidate: Some(ship_id),
+            requested_seq: Seq(facts.observed_seq.0),
+            result: Some(GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedTargetMismatch {
+                    actual: CommitId::from("T2"),
+                },
+                completed_seq: Seq(facts.observed_seq.0 + 1),
+            }),
+        });
+
+        let step = continue_step("target moved while not head", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(thala_domain::next_step::WaitingCondition::MergeQueueTurn { .. })
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::FormShipCandidate { .. })
+        )));
+    }
+
+    #[test]
     fn v8_r2_pending_merge_waits_without_reissuing_merge() {
         let mut facts = ClaimFactsBuilder::scenario_c();
         facts.merge_queue.position = Some(0);
@@ -1447,6 +1502,130 @@ mod tests {
     }
 
     #[test]
+    fn v8_r2_missing_receipt_and_unfindable_result_stays_pending() {
+        let mut facts = completed_merge_facts(false);
+        facts.merge_queue.current_tip = CommitId::from("T0");
+        let operation = facts
+            .git_operations
+            .iter_mut()
+            .find(|operation| operation.kind == GitOperationKind::Merge)
+            .unwrap();
+        let ship = operation.ship_candidate.clone();
+        operation.expected_result =
+            Some(ExpectedResult::MergeCommit(CommitId::from("never-found")));
+        operation.result = Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: ship,
+            pr_number: None,
+            completed_seq: Seq(facts.observed_seq.0 + 3),
+        });
+        let operation_id = operation.id.clone();
+
+        let step = continue_step("succeeded without receipt", &facts);
+        assert!(step.actions().contains(&NextAction::Waiting(
+            thala_domain::next_step::WaitingCondition::GitOperationPending(operation_id)
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Merge(_))
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::NoLegalPath { .. }
+            }
+        )));
+    }
+
+    #[test]
+    fn definitive_merge_failure_requeues_then_resumes_merge_after_ship_rebuild() {
+        let mut facts = completed_merge_facts(false);
+        facts.merge_queue.current_tip = CommitId::from("T0");
+        let failed_merge = facts
+            .git_operations
+            .iter_mut()
+            .find(|operation| operation.kind == GitOperationKind::Merge)
+            .unwrap();
+        let failed_merge_id = failed_merge.id.clone();
+        let failed_at = Seq(facts.observed_seq.0 + 3);
+        failed_merge.result = Some(GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected {
+                code: "rejected".into(),
+                message: "try again after rebuilding".into(),
+            },
+            completed_seq: failed_at,
+        });
+
+        let retry = continue_step("definitive merge failure", &facts);
+        assert_eq!(
+            retry.trace.queue_event,
+            Some(MergeQueueEvent::ClaimNotReady(facts.claim.id.clone()))
+        );
+        assert!(retry.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::FormShipCandidate { .. })
+        )));
+
+        let ship = facts.ship_candidates[0].clone();
+        let source = &facts.candidates[0];
+        let source_commit = CommitId::from(format!(
+            "candidate-{}",
+            thala_domain::digest::Digest::of(&source.identity)
+        ));
+        facts.merge_queue.position = None;
+        facts.merge_queue.is_head = false;
+        facts.merge_queue.ahead.clear();
+        facts.git_operations.push(GitOperation {
+            id: OperationId::from("rebuild-ship"),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::FormShipCandidate,
+            expected_source: Some(source_commit),
+            expected_target: Some(TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: CommitId::from("T0"),
+            }),
+            strategy: Some(MergeStrategy::MergeCommit),
+            expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
+            ship_candidate: Some(ship.id.clone()),
+            requested_seq: Seq(failed_at.0 + 1),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: Some(ship.id),
+                pr_number: None,
+                completed_seq: Seq(failed_at.0 + 2),
+            }),
+        });
+
+        let reenqueue = continue_step("rebuild complete", &facts);
+        assert_eq!(
+            reenqueue.trace.queue_event,
+            Some(MergeQueueEvent::ClaimReady {
+                claim: facts.claim.id.clone(),
+                seq: facts.observed_seq,
+            })
+        );
+        assert!(!reenqueue.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::NoLegalPath { .. }
+            }
+        )));
+
+        facts.merge_queue.position = Some(0);
+        facts.merge_queue.is_head = true;
+        let resumed = continue_step("requeued after rebuild", &facts);
+        assert!(
+            resumed.actions().iter().any(|action| matches!(
+                action,
+                NextAction::GitOperation(GitOperationIntent::Merge(_))
+            )),
+            "claim did not return to merge eligibility: {:?}; failed merge: {failed_merge_id}",
+            resumed.actions()
+        );
+    }
+
+    #[test]
     fn blocked_is_always_reported_and_main_agent_is_asked_only_after_deadline() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         facts.evidence.retain(|evidence| {
@@ -1470,6 +1649,64 @@ mod tests {
 
         facts.blocked_deadline_passed = true;
         let after_deadline = continue_step("blocked after deadline", &facts);
+        assert!(after_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::NoEligibleAgentModel
+            }
+        )));
+        assert!(after_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(
+                BlockedReason::NoEligibleAgentModel
+            ))
+        )));
+    }
+
+    #[test]
+    fn unavailable_subscriptions_block_and_only_ask_after_deadline() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        add_claim_budget(&mut facts, 10);
+        let initial = continue_step("identify selected model", &facts);
+        let model = initial
+            .actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(job) => Some(job.agent_model.clone()),
+                _ => None,
+            })
+            .expect("the missing criterion schedules an eligible model");
+        facts.authorization.allowed_agent_models = vec![model.clone()];
+        facts.resources.subscriptions = vec![SubscriptionAvailability {
+            subscription: "weekly-empty".into(),
+            agent_model: model,
+            weekly_remaining_pct: Some(5),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+        }];
+
+        facts.blocked_deadline_passed = false;
+        let before_deadline = continue_step("no eligible subscription", &facts);
+        assert!(before_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::NoEligibleAgentModel
+            }
+        )));
+        assert!(!before_deadline.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(_))
+        )));
+
+        facts.blocked_deadline_passed = true;
+        let after_deadline = continue_step("deadline passed", &facts);
         assert!(after_deadline.actions().iter().any(|action| matches!(
             action,
             NextAction::Blocked {
@@ -1580,11 +1817,36 @@ mod tests {
         )));
 
         let blocked = continue_step("blocked recovery", &stage_failure_facts(FailureClass::Auth));
-        assert!(blocked.actions().iter().any(|action| matches!(
+        assert!(blocked
+            .actions()
+            .iter()
+            .any(|action| matches!(action, NextAction::Blocked { .. })));
+    }
+
+    #[test]
+    fn rate_limited_failure_without_subscription_snapshot_has_no_placeholder() {
+        let mut facts = stage_failure_facts(FailureClass::RateLimited);
+        facts.resources.subscriptions.clear();
+        let step = continue_step("rate-limited job without subscription mapping", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
             action,
             NextAction::Blocked {
-                reason: BlockedReason::NoLegalPath { .. }
+                reason: BlockedReason::NoEligibleAgentModel
             }
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(
+                thala_domain::next_step::WaitingCondition::RateLimitRetryAfter {
+                    subscription,
+                    ..
+                }
+            ) if subscription == "agent subscription"
+        )));
+        assert!(step.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            thala_domain::next_step::Diagnostic::ResourcePolicy(message)
+                if message.contains("no matching subscription snapshot")
         )));
     }
 
@@ -1602,6 +1864,53 @@ mod tests {
                     .contains(&OperationId::from("close-issue")));
             }
             other => panic!("required closing operation did not permit done: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn required_pull_request_operation_is_scheduled_and_successful_kinds_satisfy_done() {
+        let mut facts = completed_merge_facts(false);
+        facts.plan.as_mut().unwrap().required_closing_operations =
+            BTreeSet::from([GitOperationKind::CreatePullRequest]);
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreatePullRequest);
+
+        let missing = continue_step("required PR operation missing", &facts);
+        assert!(missing.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::CreatePullRequest { source })
+                if source == &facts.ship_candidates[0].source
+        )));
+
+        for (kind, id) in [
+            (GitOperationKind::CreatePullRequest, "required-pr"),
+            (GitOperationKind::DeleteBranch, "required-delete-branch"),
+        ] {
+            let mut completed = facts.clone();
+            completed.plan.as_mut().unwrap().required_closing_operations = BTreeSet::from([kind]);
+            completed.git_operations.push(GitOperation {
+                id: OperationId::from(id),
+                claim: completed.claim.id.clone(),
+                kind,
+                expected_source: None,
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                requested_seq: Seq(completed.observed_seq.0 + 10),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: Some(17),
+                    completed_seq: Seq(completed.observed_seq.0 + 11),
+                }),
+            });
+            assert!(matches!(
+                assert_both_paths(&completed, &DeterministicFallback),
+                Derivation::Close(thala_domain::closure::Closure::Done(_))
+            ));
         }
     }
 
@@ -1670,8 +1979,172 @@ mod tests {
     }
 
     #[test]
+    fn workflow_progress_uses_the_conservative_criterion_verdict() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut failed = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .unwrap()
+            .clone();
+        failed.id = EvidenceId::from("ac1-fail");
+        failed.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        facts.evidence.push(failed);
+
+        let step = continue_step("criterion fail is conservative", &facts);
+        assert!(matches!(
+            step.trace
+                .criteria
+                .iter()
+                .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
+                .map(|criterion| &criterion.verdict),
+            Some(thala_domain::next_step::CriterionVerdict::Failed { evidence, .. })
+                if evidence == &EvidenceId::from("ac1-fail")
+        ));
+        assert_eq!(
+            workflow_progress(&facts.workflow, &facts),
+            WorkflowProgress::Criteria {
+                satisfied: 1,
+                total: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn rejected_evidence_does_not_create_non_applicable_diagnostic() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut rejected = facts.evidence[0].clone();
+        rejected.id = EvidenceId::from("rejected-evidence");
+        rejected.accepted = false;
+        facts.evidence.push(rejected);
+
+        let step = continue_step("rejected evidence is ignored", &facts);
+        assert!(!step.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            thala_domain::next_step::Diagnostic::NonApplicableEvidence { evidence, .. }
+                if evidence == &EvidenceId::from("rejected-evidence")
+        )));
+    }
+
+    #[test]
+    fn newer_authorization_version_without_content_is_reported_in_diagnostics() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.authorization_latest_version = facts.claim.authorization_version + 1;
+
+        let step = continue_step("authorization snapshot is stale", &facts);
+        assert!(step.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            thala_domain::next_step::Diagnostic::ResourcePolicy(message)
+                if message.contains("authorization_latest_version")
+                    && message.contains("authorization content unavailable")
+        )));
+    }
+
+    #[test]
+    fn authorization_definition_mismatch_does_not_schedule_planner() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.authorization.version += 1;
+
+        let step = continue_step("authorization definition mismatch", &facts);
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from("planning")
+        )));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(
+                BlockedReason::SpecContradiction(detail)
+            )) if detail.contains("AuthorizationVersionMismatch")
+        )));
+    }
+
+    #[test]
+    fn projection_labels_keep_unified_job_spec_and_budget_terms() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        add_claim_budget(&mut facts, 10);
+        let base = continue_step("label fixture", &facts);
+        let job = base
+            .actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(job) => Some(job.clone()),
+                _ => None,
+            })
+            .expect("scenario has a ready job");
+        let step = NextStep::new(
+            NextAction::ReadyJob(job),
+            vec![
+                NextAction::Blocked {
+                    reason: BlockedReason::BudgetExhausted(BudgetScope::Claim),
+                },
+                NextAction::AskMainAgent(Question::ApproveSpecChange {
+                    evidence: EvidenceId::from("spec-evidence"),
+                }),
+            ],
+            Vec::new(),
+            base.trace.clone(),
+        );
+        let labels = next_step_view(&step).actions.join(" ");
+        assert!(labels.contains("job"), "{labels}");
+        assert!(labels.contains("spec"), "{labels}");
+        assert!(labels.contains("budget"), "{labels}");
+        assert!(!labels.contains("工作"), "{labels}");
+        assert!(!labels.contains("規格"), "{labels}");
+        assert!(!labels.contains("預算"), "{labels}");
+    }
+
+    #[test]
     fn s4_3_deterministic() {
-        let facts = ClaimFactsBuilder::scenario_a();
+        let mut facts = ClaimFactsBuilder::new("determinism")
+            .accepted_candidate("tree-a", "T0")
+            .accepted_candidate("tree-b", "T0")
+            .build();
+        for (index, job) in facts.jobs.iter().enumerate() {
+            facts.pending_results.push(JobResult {
+                binding: JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: format!("history-only-{index}"),
+                    resolved_agent_model: job.agent_model.clone(),
+                },
+                outcome: JobOutcome::Failed(FailureClass::Timeout),
+                used_skills: Vec::new(),
+                result_seq: Seq(facts.observed_seq.0 + index as u64 + 1),
+            });
+        }
+        for (id, kind, seq) in [
+            ("pending-pr", GitOperationKind::CreatePullRequest, 1),
+            ("pending-delete", GitOperationKind::DeleteBranch, 2),
+        ] {
+            facts.git_operations.push(GitOperation {
+                id: OperationId::from(id),
+                claim: facts.claim.id.clone(),
+                kind,
+                expected_source: None,
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                requested_seq: Seq(facts.observed_seq.0 + seq),
+                result: None,
+            });
+        }
+        assert!(facts.candidates.len() >= 2);
+        assert!(facts.jobs.len() >= 2);
+        assert!(facts.pending_results.len() >= 2);
+        assert!(facts.git_operations.len() >= 2);
         let first = continue_step("first derivation", &facts);
         assert_eq!(first, continue_step("repeat derivation", &facts));
 
@@ -1681,6 +2154,7 @@ mod tests {
         shuffled.jobs.reverse();
         shuffled.pending_results.reverse();
         shuffled.git_operations.reverse();
+        shuffled.ship_candidates.reverse();
         assert_eq!(first, continue_step("shuffled derivation", &shuffled));
     }
 
@@ -1689,16 +2163,34 @@ mod tests {
         let step = continue_step("projection", &ClaimFactsBuilder::scenario_a());
         let view = next_step_view(&step);
         assert!(!view.actions.is_empty());
-        for action in step.actions() {
-            assert!(admit(&step, &Some(action.clone())).is_ok());
+        assert_eq!(view.actions.len(), step.actions().len());
+        for (label, action) in view.actions.iter().zip(step.actions()) {
+            assert!(!label.is_empty());
+            assert!(admit(&step, &Ok(Box::new(action.clone()))).is_ok());
         }
-        assert!(admit(&step, &None).is_ok());
+        assert!(admit(
+            &step,
+            &Err(NonEmptyString::new("operator declined").unwrap())
+        )
+        .is_ok());
+        assert_eq!(
+            admit(
+                &step,
+                &Ok(Box::new(NextAction::GitOperation(
+                    GitOperationIntent::Archive
+                )))
+            )
+            .unwrap_err()
+            .to_string(),
+            "requested action is not admitted"
+        );
     }
 
     #[test]
     fn c1_authority_invariant_under_legal_evolution() {
         let original = ClaimFactsBuilder::scenario_a();
         let authority = Claim::authority_digest(&original.spec, &original.authorization);
+        let original_step = continue_step("authority baseline", &original);
         let applicability = |facts: &ClaimFacts| {
             facts
                 .evidence
@@ -1737,7 +2229,15 @@ mod tests {
                 Claim::authority_digest(&evolved.spec, &evolved.authorization)
             );
             assert_eq!(before, applicability(&evolved));
-            let _ = continue_step("legal evolution", &evolved);
+            let evolved_step = continue_step("legal evolution", &evolved);
+            assert_eq!(
+                original_step.trace.criteria, evolved_step.trace.criteria,
+                "legal evolution changed claim acceptance results"
+            );
+            assert_eq!(
+                original_step.trace.producers, evolved_step.trace.producers,
+                "legal evolution changed the claim's derived work"
+            );
         }
     }
 
@@ -1772,5 +2272,18 @@ mod tests {
                 evidence_applicability(&evidence, &evidence.subject, &current, &pins)
             );
         }
+
+        let mut runner = TestRunner::new(Config::with_cases(128));
+        runner
+            .run(&crate::strategies::arb_provenance(), |provenance| {
+                let mut varied = evidence.clone();
+                varied.provenance = provenance;
+                assert_eq!(
+                    expected,
+                    evidence_applicability(&varied, &varied.subject, &current, &pins)
+                );
+                Ok(())
+            })
+            .expect("provenance variations must not affect V2 applicability");
     }
 }

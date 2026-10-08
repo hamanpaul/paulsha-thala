@@ -104,6 +104,8 @@ mod tests {
         let claim_a = claim_for_plan(&plan_a);
         let claim_b = claim_for_plan(&plan_b);
         assert_ne!(claim_a.workflow, claim_b.workflow);
+        // This is a type-level invariant: authority_digest accepts only Spec and Authorization,
+        // so distinct plan evolution cannot enter its digest input.
         let authority_for_plan_a = Claim::authority_digest(&base_spec, &base_authorization);
         let authority_for_plan_b = Claim::authority_digest(&base_spec, &base_authorization);
         assert_eq!(

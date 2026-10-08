@@ -176,6 +176,21 @@ mod tests {
         .unwrap();
         encoded["kind"] = serde_json::json!("quota");
         assert!(serde_json::from_value::<Snapshot>(encoded).is_err());
+
+        let mut encoded = serde_json::to_value(
+            Snapshot::new(
+                SnapshotKind::ProviderStatus,
+                Seq(3),
+                SnapshotBody::ProviderStatus {
+                    provider: "p".into(),
+                    healthy: true,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        encoded["id"] = serde_json::json!("00".repeat(32));
+        assert!(serde_json::from_value::<Snapshot>(encoded).is_err());
     }
 
     #[test]

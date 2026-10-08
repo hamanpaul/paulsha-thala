@@ -83,6 +83,7 @@ impl ShipCandidate {
         let mut surfaces = src.surfaces(spec_digest).surfaces;
         surfaces.insert(Surface::IntegrationTree, Digest::of(&self.result_tree));
         surfaces.insert(Surface::Base, Digest::of(&self.expected_target.commit));
+        // This projection has no observed-sequence input; Seq(0) marks it unavailable.
         SubjectSurfaces::new(surfaces, crate::ids::Seq(0))
     }
 }
@@ -877,6 +878,7 @@ mod tests {
             Digest::of(&WorkDiffId::from("diff"))
         );
         assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
+        assert_eq!(surfaces.observed_seq, Seq(0));
     }
 
     #[test]

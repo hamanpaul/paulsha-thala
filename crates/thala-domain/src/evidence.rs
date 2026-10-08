@@ -170,7 +170,9 @@ pub fn evidence_applicability(
         }
     }
     if let Some(FreshnessRule::ValidUntilSeq(valid_until)) = &ev.freshness {
-        if current.observed_seq.0 > valid_until.0 {
+        // Seq(0) is the projection helpers' unavailable-observation sentinel. Without an
+        // observed sequence we cannot prove freshness, so reject the evidence closed.
+        if current.observed_seq.0 == 0 || current.observed_seq.0 > valid_until.0 {
             return Applicability::NotApplicable(NotApplicableReason::FreshnessExpired);
         }
     }
@@ -303,6 +305,18 @@ mod tests {
         assert_eq!(
             evidence_applicability(&original, &subject(), &surfaces(), &pins()),
             evidence_applicability(&changed, &subject(), &surfaces(), &pins())
+        );
+    }
+
+    #[test]
+    fn evidence_applicability_fails_closed_without_an_observed_sequence() {
+        let mut ev = evidence();
+        ev.freshness = Some(FreshnessRule::ValidUntilSeq(Seq(100)));
+        let current = SubjectSurfaces::new(surfaces().surfaces, Seq(0));
+
+        assert_eq!(
+            evidence_applicability(&ev, &subject(), &current, &pins()),
+            Applicability::NotApplicable(NotApplicableReason::FreshnessExpired)
         );
     }
 

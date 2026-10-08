@@ -79,7 +79,7 @@ pub enum JobState {
     Terminal { collected: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Job {
     pub r#ref: JobRef,
@@ -93,8 +93,58 @@ pub struct Job {
     pub reservation: ReservationId,
     pub generation: u32,
     pub state: JobState,
+    /// Most recent launch envelope, retained after state transitions to Terminal.
     pub last_runtime_envelope: Option<RuntimeEnvelope>,
     pub current: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobWire {
+    r#ref: JobRef,
+    claim: ClaimId,
+    stage: StageId,
+    persona: Persona,
+    agent_model: AgentModel,
+    shell: Shell,
+    stage_contract_digest: Digest,
+    input: InputManifest,
+    reservation: ReservationId,
+    generation: u32,
+    state: JobState,
+    last_runtime_envelope: Option<RuntimeEnvelope>,
+    current: bool,
+}
+
+impl<'de> Deserialize<'de> for Job {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = JobWire::deserialize(deserializer)?;
+        if let JobState::Launched(envelope) = &wire.state {
+            if wire.last_runtime_envelope.as_ref() != Some(envelope) {
+                return Err(serde::de::Error::custom(
+                    "launched job state must match last runtime envelope",
+                ));
+            }
+        }
+        Ok(Self {
+            r#ref: wire.r#ref,
+            claim: wire.claim,
+            stage: wire.stage,
+            persona: wire.persona,
+            agent_model: wire.agent_model,
+            shell: wire.shell,
+            stage_contract_digest: wire.stage_contract_digest,
+            input: wire.input,
+            reservation: wire.reservation,
+            generation: wire.generation,
+            state: wire.state,
+            last_runtime_envelope: wire.last_runtime_envelope,
+            current: wire.current,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,10 +208,17 @@ pub fn accept_job_result(job: &Job, result: &JobResult) -> ResultAcceptance {
     if job.input.digest() != binding.input_manifest_digest {
         mismatches.push(BindingMismatch::InputManifest);
     }
-    let expected_runtime = job
-        .last_runtime_envelope
-        .as_ref()
-        .map(|env| env.runtime_instance_id.as_str());
+    let expected_runtime = match &job.state {
+        JobState::Launched(envelope) => job
+            .last_runtime_envelope
+            .as_ref()
+            .filter(|last| *last == envelope)
+            .map(|last| last.runtime_instance_id.as_str()),
+        JobState::Ready | JobState::Terminal { .. } => job
+            .last_runtime_envelope
+            .as_ref()
+            .map(|env| env.runtime_instance_id.as_str()),
+    };
     if expected_runtime != Some(binding.runtime_instance_id.as_str()) {
         mismatches.push(BindingMismatch::RuntimeInstance);
     }
@@ -471,6 +528,34 @@ mod tests {
             accept_job_result(&launched, &result(wrong_model)),
             ResultAcceptance::HistoryOnly(vec![BindingMismatch::AgentModel])
         );
+    }
+
+    #[test]
+    fn accept_job_result_rejects_ready_or_inconsistent_runtime_envelopes() {
+        let launched = job();
+        let mut ready = launched.clone();
+        ready.state = JobState::Ready;
+        ready.last_runtime_envelope = None;
+        assert_eq!(
+            accept_job_result(&ready, &result(binding(&launched))),
+            ResultAcceptance::HistoryOnly(vec![BindingMismatch::RuntimeInstance])
+        );
+
+        let mut inconsistent = launched.clone();
+        let mut other_envelope = match &launched.state {
+            JobState::Launched(envelope) => envelope.clone(),
+            _ => unreachable!(),
+        };
+        other_envelope.runtime_instance_id = "other-instance".into();
+        inconsistent.state = JobState::Launched(other_envelope);
+        assert_eq!(
+            accept_job_result(&inconsistent, &result(binding(&launched))),
+            ResultAcceptance::HistoryOnly(vec![BindingMismatch::RuntimeInstance])
+        );
+
+        let mut wire = serde_json::to_value(&launched).unwrap();
+        wire["last_runtime_envelope"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Job>(wire).is_err());
     }
 
     #[test]

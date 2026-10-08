@@ -102,6 +102,8 @@ impl Candidate {
                 surfaces.insert(Surface::Spec, spec_digest);
             }
         }
+        // This projection has no observed-sequence input; Seq(0) marks it unavailable.
+        // Freshness checks fail closed until the caller supplies an observed sequence.
         SubjectSurfaces {
             surfaces,
             observed_seq: crate::ids::Seq(0),
@@ -278,6 +280,7 @@ mod tests {
             Digest::of(&CommitId::from("base"))
         );
         assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
+        assert_eq!(surfaces.observed_seq, crate::ids::Seq(0));
     }
 
     #[test]
@@ -300,6 +303,7 @@ mod tests {
         assert_eq!(surfaces.surfaces.len(), 2);
         assert_eq!(surfaces.surfaces[&Surface::Content], content_hash);
         assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
+        assert_eq!(surfaces.observed_seq, crate::ids::Seq(0));
     }
 
     #[test]

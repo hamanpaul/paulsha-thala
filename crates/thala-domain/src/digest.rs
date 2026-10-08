@@ -33,6 +33,15 @@ impl<'de> Deserialize<'de> for Digest {
             where
                 E: de::Error,
             {
+                if value.len() != 64
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                {
+                    return Err(E::custom(
+                        "digest must be 64 lowercase hexadecimal characters",
+                    ));
+                }
                 let bytes = hex::decode(value).map_err(E::custom)?;
                 let bytes: [u8; 32] = bytes
                     .try_into()
@@ -118,5 +127,6 @@ mod tests {
         assert_eq!(serde_json::from_str::<Digest>(&encoded).unwrap(), digest);
         assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "gg".repeat(32))).is_err());
         assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "ab".repeat(31))).is_err());
+        assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "AB".repeat(32))).is_err());
     }
 }

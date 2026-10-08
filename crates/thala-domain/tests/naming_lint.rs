@@ -138,34 +138,183 @@ fn rust_sources() -> Vec<(String, String)> {
 }
 
 fn declaration_macros(source: &str) -> Vec<String> {
-    let declaration =
-        Regex::new(r"\bpub\s+(?:struct|enum|trait)\b|\$vis").expect("valid declaration pattern");
-    let macro_start =
-        Regex::new(r"macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").expect("valid macro pattern");
+    let declaration = Regex::new(r"\bpub(?:\s*\([^)]*\))?\s+(?:struct|enum|trait)\b|\$vis")
+        .expect("valid declaration pattern");
+    let macro_start = Regex::new(r"macro_rules!\s*([A-Za-z_][A-Za-z0-9_]*)\s*([\{\(\[])")
+        .expect("valid macro pattern");
     let mut violations = Vec::new();
     for found in macro_start.captures_iter(source) {
         let whole = found.get(0).expect("whole macro match");
         let name = found.get(1).expect("macro name").as_str();
-        let mut depth = 1usize;
-        let mut end = whole.end();
-        for (offset, ch) in source[whole.end()..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = whole.end() + offset;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if declaration.is_match(&source[whole.end()..end]) {
+        let open_index = whole.end() - 1;
+        let Some(end) = matching_group_end(source, open_index) else {
+            violations.push(name.to_owned());
+            continue;
+        };
+        if declaration.is_match(&mask_comments_and_literals(&source[whole.end()..end])) {
             violations.push(name.to_owned());
         }
     }
     violations
+}
+
+fn matching_group_end(source: &str, open_index: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let opener = *bytes.get(open_index)?;
+    let mut stack = vec![opener];
+    let mut cursor = open_index + 1;
+    while cursor < bytes.len() {
+        if let Some(end) = skip_comment_or_literal(source, cursor) {
+            cursor = end;
+            continue;
+        }
+        match bytes[cursor] {
+            b'{' | b'(' | b'[' => stack.push(bytes[cursor]),
+            b'}' | b')' | b']' => {
+                let expected = match bytes[cursor] {
+                    b'}' => b'{',
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => unreachable!(),
+                };
+                if stack.pop() != Some(expected) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(cursor);
+                }
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn mask_comments_and_literals(source: &str) -> String {
+    let mut bytes = source.as_bytes().to_vec();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if let Some(end) = skip_comment_or_literal(source, cursor) {
+            for byte in &mut bytes[cursor..end] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
+                }
+            }
+            cursor = end;
+        } else {
+            cursor += 1;
+        }
+    }
+    String::from_utf8(bytes).expect("masking preserves valid UTF-8")
+}
+
+fn skip_comment_or_literal(source: &str, cursor: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(cursor..cursor + 2) == Some(b"//") {
+        return Some(
+            bytes[cursor..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| cursor + offset),
+        );
+    }
+    if bytes.get(cursor..cursor + 2) == Some(b"/*") {
+        let mut depth = 1usize;
+        let mut index = cursor + 2;
+        while index + 1 < bytes.len() {
+            match &bytes[index..index + 2] {
+                b"/*" => {
+                    depth += 1;
+                    index += 2;
+                }
+                b"*/" => {
+                    depth -= 1;
+                    index += 2;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        return Some(bytes.len());
+    }
+    if let Some(end) = raw_string_end(bytes, cursor) {
+        return Some(end);
+    }
+    match bytes.get(cursor).copied()? {
+        b'"' => quoted_end(bytes, cursor, b'"'),
+        b'\'' => char_literal_end(source, cursor),
+        _ => None,
+    }
+}
+
+fn raw_string_end(bytes: &[u8], cursor: usize) -> Option<usize> {
+    let raw_start = match bytes.get(cursor..cursor + 2) {
+        Some(b"br") | Some(b"cr") => cursor + 1,
+        _ if bytes.get(cursor) == Some(&b'r') => cursor,
+        _ => return None,
+    };
+    let mut quote = raw_start + 1;
+    while bytes.get(quote) == Some(&b'#') {
+        quote += 1;
+    }
+    if bytes.get(quote) != Some(&b'"') {
+        return None;
+    }
+    let hash_count = quote - raw_start - 1;
+    let mut index = quote + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            let suffix_end = index + 1 + hash_count;
+            if suffix_end <= bytes.len()
+                && bytes[index + 1..suffix_end]
+                    .iter()
+                    .all(|byte| *byte == b'#')
+            {
+                return Some(suffix_end);
+            }
+        }
+        index += 1;
+    }
+    Some(bytes.len())
+}
+
+fn quoted_end(bytes: &[u8], quote: usize, delimiter: u8) -> Option<usize> {
+    let mut cursor = quote + 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => cursor += 2,
+            byte if byte == delimiter => return Some(cursor + 1),
+            b'\n' if delimiter == b'"' => return None,
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn char_literal_end(source: &str, quote: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut cursor = quote + 1;
+    if bytes.get(cursor) == Some(&b'\\') {
+        cursor += 1;
+        match bytes.get(cursor).copied()? {
+            b'u' if bytes.get(cursor + 1) == Some(&b'{') => {
+                cursor += 2;
+                while bytes.get(cursor).is_some_and(|byte| *byte != b'}') {
+                    cursor += 1;
+                }
+                cursor += 1;
+            }
+            b'x' => cursor += 3,
+            _ => cursor += 1,
+        }
+    } else {
+        let character = source.get(cursor..)?.chars().next()?;
+        cursor += character.len_utf8();
+    }
+    (bytes.get(cursor) == Some(&b'\'')).then_some(cursor + 1)
 }
 
 // ---- 規則單元測試（以字串直接驗證掃描器本身）----
@@ -196,6 +345,37 @@ fn rust_checks_whole_name_not_camel_components() {
 #[test]
 fn rust_ignores_non_pub_items() {
     assert!(scan_rust_source("t.rs", "struct WorkSpec;\nfn Frobnicator() {}\n").is_empty());
+}
+
+#[test]
+fn declaration_macro_scanner_rejects_public_and_visibility_type_declarations() {
+    let source = r#"
+        macro_rules! public_struct { ($name:ident) => { pub struct $name; } }
+        macro_rules! restricted_enum ( ($name:ident) => { pub(crate) enum $name {} } );
+        macro_rules! forwarded_trait [ ($vis:vis $name:ident) => { $vis trait $name {} } ];
+        macro_rules! quoted_delimiters { () => { const TEXT: &str = "}}])"; pub struct Hidden; }; }
+    "#;
+    let violations = declaration_macros(source);
+    assert_eq!(
+        violations,
+        vec![
+            "public_struct",
+            "restricted_enum",
+            "forwarded_trait",
+            "quoted_delimiters"
+        ]
+    );
+}
+
+#[test]
+fn declaration_macro_scanner_allows_harmless_macros_with_each_delimiter() {
+    let source = r#"
+        macro_rules! add_one { ($value:expr) => { $value + 1 }; }
+        macro_rules! add_two ( ($value:expr) => { $value + 2 }; );
+        macro_rules! add_three [ ($value:expr) => { $value + 3 }; ];
+        macro_rules! literal_and_comment { () => { /* } pub struct Hidden */ const TEXT: &str = "pub struct AlsoHidden }"; }; }
+    "#;
+    assert!(declaration_macros(source).is_empty());
 }
 
 #[test]

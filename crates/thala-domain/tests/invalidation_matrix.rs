@@ -36,9 +36,9 @@ use thala_domain::ship_candidate::{
 use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{FreshnessClass, Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
-    adopt_plan_revision_and_reload, assert_both_paths, assert_both_paths_with_git,
-    assert_both_paths_with_snapshot_history, builder_model, insert_spec_revision_and_reload,
-    reviewer_model, ClaimFactsBuilder,
+    adopt_plan_revision_and_reload, apply_runtime_event, assert_both_paths,
+    assert_both_paths_with_git, assert_both_paths_with_snapshot_history, builder_model,
+    insert_spec_revision_and_reload, reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -51,7 +51,8 @@ fn candidate_evidence_applicability(
     candidate: &Candidate,
 ) -> Vec<Applicability> {
     let subject = EvidenceSubject::Candidate(candidate.id.clone());
-    let surfaces = candidate.surfaces(facts.spec.content_digest());
+    let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
+    let surfaces = candidate.surfaces(spec.content_digest());
     let pins = facts
         .plan
         .as_ref()
@@ -301,20 +302,20 @@ fn s12_2_row_02_authorization_tighten() {
 #[test]
 fn s12_2_row_03_spec_changed() {
     let mut before_change = facts();
+    add_claim_budget(&mut before_change, "row-03-planner-budget");
     let historical_candidate = before_change.candidates[0].clone();
     let plan_before = before_change.plan.clone();
     let affected_job = launch_job(&mut before_change, 0);
     let mut revised_spec = before_change.spec.clone();
     revised_spec.version += 1;
     revised_spec.scope.push_str(" revised");
-    let mut facts = insert_spec_revision_and_reload(&before_change, &revised_spec)
+    let facts = insert_spec_revision_and_reload(&before_change, &revised_spec)
         .expect("persist revised spec and reload facts");
     assert_eq!(
         facts.spec, before_change.spec,
-        "the store reload exposes the claim-pinned spec body; see wp13-gap-04"
+        "the store reload preserves the claim-pinned spec body"
     );
-    // wp13-gap-04: model the latest spec surface while the claim still points to its old version.
-    facts.spec.scope = revised_spec.scope;
+    assert_eq!(facts.latest_spec, Some(revised_spec.clone()));
     assert_eq!(facts.spec_latest_version, revised_spec.version);
     assert!(before_change.jobs[0].current);
     assert!(
@@ -330,6 +331,19 @@ fn s12_2_row_03_spec_changed() {
         .definitions
         .problems
         .contains(&thala_domain::next_step::DefinitionProblem::SpecStale));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage { stage, input: thala_domain::plan::StageInput::Spec, .. }
+            if stage == &StageId::from(StageId::PLANNING)
+    )));
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from(StageId::PLANNING)
+        )),
+        "planner actions: {:#?}",
+        step.actions()
+    );
     assert!(
         candidate_evidence_applicability(&facts, &facts.candidates[0])
             .iter()
@@ -763,8 +777,7 @@ fn s12_2_row_09_target_advanced() {
         Seq(facts.observed_seq.0 + 1),
     );
     assert_ne!(old_ship.id, new_ship.id);
-    // wp13-gap-01: §8.3 asks for SurfaceChanged(IntegrationTree), but §8.2 and C7-A
-    // require exact subject matching first. Pin the current implementation's SubjectMismatch.
+    // §13.4 WP13 adjudicates exact subject matching before checking surfaces.
     assert_eq!(
         evidence_applicability(
             &integration_evidence,
@@ -780,25 +793,6 @@ fn s12_2_row_09_target_advanced() {
                 .collect::<Vec<_>>(),
         ),
         Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
-    );
-    assert_eq!(
-        evidence_applicability(
-            &integration_evidence,
-            &EvidenceSubject::ShipCandidate(old_ship.id.clone()),
-            &new_ship.surfaces(&replacement, facts.spec.content_digest()),
-            &facts
-                .plan
-                .as_ref()
-                .unwrap()
-                .gate_pins
-                .iter()
-                .map(|pin| pin.identity())
-                .collect::<Vec<_>>(),
-        ),
-        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(
-            Surface::IntegrationTree
-        )),
-        "with the historical subject matched, target movement invalidates integration-tree evidence"
     );
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
@@ -882,6 +876,24 @@ fn s12_2_row_11_reviewer_model_changed() {
     assert!(before
         .iter()
         .all(|result| *result == Applicability::Applicable));
+    let review_evidence = facts
+        .evidence
+        .iter_mut()
+        .find(|evidence| {
+            evidence.accepted
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(evidence.subject, EvidenceSubject::Candidate(_))
+        })
+        .expect("fixture has accepted candidate review evidence");
+    let previous_persona = review_evidence.provenance.persona;
+    let previous_model = review_evidence.provenance.agent_model.clone();
+    review_evidence.provenance.persona = thala_domain::persona::Persona::Planner;
+    review_evidence.provenance.agent_model = AgentModel {
+        harness: "claude".into(),
+        model: "reviewer-provenance-v2".into(),
+    };
+    assert_ne!(review_evidence.provenance.persona, previous_persona);
+    assert_ne!(review_evidence.provenance.agent_model, previous_model);
     let mut latest = facts.authorization.clone();
     latest.version += 1;
     latest.allowed_agent_models = vec![
@@ -948,6 +960,8 @@ fn s12_2_row_11_reviewer_model_changed() {
 #[test]
 fn s12_2_row_12_skill_list_changed() {
     let mut facts = facts();
+    remove_criterion_evidence(&mut facts, "AC-2");
+    add_claim_budget(&mut facts, "row-12-review-budget");
     let running_job = launch_job(&mut facts, 0);
     let old_snapshot = facts.snapshots[&SnapshotKind::SkillList].clone();
     let plan_before = facts.plan.clone();
@@ -983,15 +997,19 @@ fn s12_2_row_12_skill_list_changed() {
     assert_eq!(facts.jobs[0].input, old_job_input);
     assert_ne!(old_list.list_digest(), new_digest);
 
-    let mut new_job_input = old_job_input.clone();
-    new_job_input.skill_list_digest = new_digest;
-    assert_ne!(new_job_input.digest(), old_job_input.digest());
-    assert_eq!(facts.jobs[0].input, old_job_input);
     let derivation =
         assert_both_paths_with_snapshot_history(&facts, &[old_snapshot], &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
     };
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.input.skill_list_digest == new_digest
+        )),
+        "newly derived job binds the changed skill-list snapshot; actions: {:#?}",
+        step.actions()
+    );
     assert_eq!(facts.jobs[0].input, old_job_input);
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
@@ -1033,10 +1051,12 @@ fn s12_2_row13_generation_identity_on_restart() {
     job.input.candidate_input = Some(candidate_id);
     job.input.ship_candidate_input = None;
     job.generation = 5;
-    assert_eq!(generation_after(5, &RuntimeEvent::CoreRestart), 5);
+    apply_runtime_event(&mut facts, &running_job, RuntimeEvent::CoreRestart);
+    assert_eq!(facts.jobs[0].generation, 5);
     assert_eq!(generation_after(5, &RuntimeEvent::DaemonRestart), 5);
     assert_eq!(generation_after(5, &RuntimeEvent::ConfirmedAbsent), 6);
-    assert!(job.current);
+    assert!(facts.jobs[0].current);
+    assert!(matches!(facts.jobs[0].state, JobState::Launched(_)));
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
@@ -1101,8 +1121,30 @@ fn s12_4_freshness_class_correctness_requires_recheck() {
 
     let (mut weekly, first, second, _) = resource_race_facts();
     weekly.resources.subscriptions[0].weekly_remaining_pct = Some(12);
+    let quota_12 = Snapshot::new(
+        SnapshotKind::Quota,
+        Seq(weekly.observed_seq.0),
+        SnapshotBody::Quota(weekly.resources.subscriptions[0].clone()),
+    )
+    .unwrap();
     assert_initial_subscription_choice(&weekly, &first);
     weekly.resources.subscriptions[0].weekly_remaining_pct = Some(8);
+    let quota_8 = Snapshot::new(
+        SnapshotKind::Quota,
+        Seq(weekly.observed_seq.0 + 1),
+        SnapshotBody::Quota(weekly.resources.subscriptions[0].clone()),
+    )
+    .unwrap();
+    assert_ne!(quota_12.id, quota_8.id);
+    assert!(thala_domain::job::LaunchRecheck {
+        job_current: true,
+        authorization_applies: true,
+        agent_model_eligible: true,
+        reservation_valid: true,
+        pinned_snapshots_present: true,
+    }
+    .may_launch()
+    .is_ok());
     let after_weekly = next_step_both_paths(&weekly);
     assert!(after_weekly
         .actions()

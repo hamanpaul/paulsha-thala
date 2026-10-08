@@ -468,7 +468,12 @@ fn eligibility_context(
         .iter()
         .find(|candidate| candidate.id == sc.source && candidate.claim == facts.claim.id)
         .ok_or(ShipBlocker::SourceCandidateMissing)?;
-    let projected = sc.surfaces(source_candidate, facts.spec.content_digest());
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    let projected = sc.surfaces(source_candidate, spec_digest);
     let current_surfaces = SubjectSurfaces::new(projected.surfaces, facts.observed_seq);
     let approval = latest_approval(
         facts,
@@ -804,7 +809,15 @@ fn derived_approval_is_valid(
         return false;
     }
     let candidate_surfaces = SubjectSurfaces::new(
-        candidate.surfaces(facts.spec.content_digest()).surfaces,
+        candidate
+            .surfaces(
+                facts
+                    .latest_spec
+                    .as_ref()
+                    .unwrap_or(&facts.spec)
+                    .content_digest(),
+            )
+            .surfaces,
         facts.observed_seq,
     );
     evidence_applicability(

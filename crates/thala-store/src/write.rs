@@ -1141,6 +1141,14 @@ pub fn insert_claim_facts(
 
 fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(), StoreError> {
     insert_spec_tx(tx, &facts.spec)?;
+    if let Some(latest) = &facts.latest_spec {
+        if latest.id != facts.claim.spec.spec_id || latest.version <= facts.claim.spec.version {
+            return Err(StoreError::InvalidData(
+                "latest_spec 必須是 claim 所綁 spec 的更新版本".into(),
+            ));
+        }
+        insert_spec_tx(tx, latest)?;
+    }
     insert_workflow_tx(tx, &facts.workflow)?;
     insert_claim_tx(tx, &facts.claim)?;
     insert_authorization_version_tx(

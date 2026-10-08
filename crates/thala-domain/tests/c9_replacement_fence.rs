@@ -1,3 +1,6 @@
+//! §13.4 WP13: the C9 replacement fence is a pure state machine with no ClaimFacts path, so
+//! assert_both_paths is not applicable to these fixtures.
+
 use std::collections::BTreeSet;
 
 use proptest::prelude::*;

@@ -1,3 +1,6 @@
+//! §13.4 WP13: s12a_queue_order_fifo is a pure queue property and has no ClaimFacts path, so
+//! assert_both_paths is not applicable to that fixture.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;

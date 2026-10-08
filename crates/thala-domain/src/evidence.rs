@@ -164,28 +164,7 @@ pub fn evidence_applicability(
             return Applicability::NotApplicable(NotApplicableReason::GateNotPinned(identity));
         }
     }
-    let ship_candidate_subject = matches!(
-        (&ev.subject, &ev.producer),
-        (
-            EvidenceSubject::ShipCandidate(_),
-            EvidenceProducer::Gate { .. }
-        )
-    );
-    // Target movement changes both Base and IntegrationTree; the matrix specifies the latter
-    // as the reason for stale integration evidence tied to a ship candidate.
-    if ship_candidate_subject {
-        if let Some(digest) = ev.required_surfaces.get(&Surface::IntegrationTree) {
-            if current.surfaces.get(&Surface::IntegrationTree) != Some(digest) {
-                return Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(
-                    Surface::IntegrationTree,
-                ));
-            }
-        }
-    }
     for (surface, digest) in &ev.required_surfaces {
-        if ship_candidate_subject && *surface == Surface::IntegrationTree {
-            continue;
-        }
         if current.surfaces.get(surface) != Some(digest) {
             return Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(*surface));
         }

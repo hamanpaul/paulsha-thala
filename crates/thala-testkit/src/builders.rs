@@ -27,7 +27,9 @@ use thala_domain::ids::{
     GateId, GateRevision, JobId, PlanId, RepoId, ReservationId, Seq, SpecId, SpecVersionRef,
     StageId, TreeId, WorkDiffId,
 };
-use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+use thala_domain::job::{
+    generation_after, InputManifest, Job, JobRef, JobState, RuntimeEvent, Shell,
+};
 use thala_domain::merge_queue::MergeQueueView;
 use thala_domain::persona::Persona;
 use thala_domain::plan::{
@@ -498,6 +500,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         },
         spec,
         spec_latest_version: 1,
+        latest_spec: None,
         authorization: authorization(),
         authorization_latest_version: 1,
         latest_authorization: None,
@@ -883,6 +886,17 @@ pub fn insert_spec_revision_and_reload(
     thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
 }
 
+/// Apply a runtime event to a materialized fixture job using the domain generation rule.
+/// Core and daemon restarts retain a launched job so derivation can reattach it.
+pub fn apply_runtime_event(facts: &mut ClaimFacts, job_ref: &JobRef, event: RuntimeEvent) {
+    let job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| &job.r#ref == job_ref)
+        .expect("runtime event references a fixture job");
+    job.generation = generation_after(job.generation, &event);
+}
+
 /// Adopt a plan revision in SQLite and reload facts after the persisted transition.
 pub fn adopt_plan_revision_and_reload(
     facts: &ClaimFacts,
@@ -1102,6 +1116,7 @@ fn assert_both_paths_inner(
         .expect("load fixture facts");
     assert_eq!(stored.observed_seq, expected.observed_seq);
     assert_eq!(stored.spec, expected.spec);
+    assert_eq!(stored.latest_spec, expected.latest_spec);
     assert_eq!(stored.authorization, expected.authorization);
     assert_eq!(stored.latest_authorization, expected.latest_authorization);
     assert_eq!(stored.merge_queue.position, expected.merge_queue.position);

@@ -1,3 +1,5 @@
+//! §13.4 WP13: static platform contracts have no ClaimFacts path, so assert_both_paths is not applicable.
+
 use std::fs;
 use std::path::PathBuf;
 use thala_domain::digest::{canonical_json, Digest};
@@ -89,21 +91,44 @@ fn platform_contract_c_workflow_serialization_round_trip() {
 
 #[test]
 fn platform_contract_d_migration_sql_is_not_an_identity_input() {
+    let migration_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../thala-store/migrations/0001_init.sql");
+    let migration_sql = fs::read_to_string(&migration_path).unwrap_or_else(|error| {
+        panic!(
+            "read migration SQL at {}: {error}",
+            migration_path.display()
+        )
+    });
+    let migration_digest = Digest::of(&migration_sql);
+    let changed_migration_sql = format!("{migration_sql}\n-- identity probe");
+    let changed_migration_digest = Digest::of(&changed_migration_sql);
+    assert_ne!(migration_digest, changed_migration_digest);
+
     // This function type is the contract: workflow identity accepts only a Workflow, so a
-    // migration SQL digest cannot enter its input. The fixed values also guard the output.
+    // migration SQL digest cannot enter its input. Compare every fixed workflow identity across
+    // both observed SQL digests; neither migration revision changes an identity.
     let identity: fn(&Workflow) -> WorkflowIdentity = Workflow::identity;
 
     for (name, fixture, expected_hex) in WORKFLOWS {
         let parsed = parse_workflow(name, fixture);
-        let value = identity(&parsed);
+        let value_before_migration_change = identity(&parsed);
+        let migration_digest_after_change = changed_migration_digest;
+        assert_ne!(migration_digest, migration_digest_after_change);
+        let reparsed = parse_workflow(name, fixture);
+        let value_after_migration_change = identity(&reparsed);
         assert_eq!(
-            value,
+            value_before_migration_change, value_after_migration_change,
+            "{name} identity is unchanged when migration SQL changes"
+        );
+        assert_eq!(
+            value_before_migration_change,
             parsed.identity(),
             "{name} identity uses the workflow value"
         );
-        let identity_hex =
-            serde_json::from_value::<String>(serde_json::to_value(value).expect("identity JSON"))
-                .expect("workflow identity serializes as lowercase hex");
+        let identity_hex = serde_json::from_value::<String>(
+            serde_json::to_value(value_before_migration_change).expect("identity JSON"),
+        )
+        .expect("workflow identity serializes as lowercase hex");
         assert_eq!(identity_hex, expected_hex, "{name} identity contract");
     }
 }

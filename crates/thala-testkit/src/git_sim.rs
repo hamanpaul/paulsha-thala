@@ -121,7 +121,8 @@ impl SimGit {
         self.receipts_to_drop += 1;
     }
 
-    /// 下一次 `execute` 會完成合入，但回傳 `Err(OutcomeUnknown)`（回應遺失）。
+    /// 下一次「實際完成合入」的 `execute` 會完成合入，但回傳 `Err(OutcomeUnknown)`（回應遺失）。
+    /// 定義失敗（CAS 不符、source 缺失）未合入，不是結果不明，因此不消耗此注入，留待下一次成功合入。
     pub fn inject_outcome_unknown(&mut self) {
         self.outcome_unknown_pending += 1;
     }
@@ -355,7 +356,8 @@ impl GitOperationPort for SimGit {
                 completed_seq: Seq(seq.0 + 1),
             },
         };
-        if self.outcome_unknown_pending > 0 {
+        let applied = matches!(result, GitOperationResult::Succeeded { .. });
+        if applied && self.outcome_unknown_pending > 0 {
             self.outcome_unknown_pending -= 1;
             return Err(OutcomeUnknown);
         }
@@ -539,6 +541,31 @@ mod tests {
             "the merge did happen"
         );
         assert_eq!(f.git.execute_calls(), 1);
+    }
+
+    #[test]
+    fn outcome_unknown_waits_for_an_applied_operation() {
+        let mut f = fixture();
+        f.git.inject_outcome_unknown();
+        let moved = f
+            .git
+            .commit(std::slice::from_ref(&f.t0), TreeId::from("tree-moved"));
+        f.git.move_tip(&f.repo, &f.branch, &moved);
+        let stale = merge_op(&f, &f.t0, MergeStrategy::MergeCommit, "tree-any");
+
+        assert!(
+            matches!(f.git.execute(&stale), Ok(GitOperationResult::Failed { .. })),
+            "CAS mismatch is a definitive failure, not an unknown outcome"
+        );
+        let before = f.git.tip(&f.repo, &f.branch);
+        let current = merge_op(&f, &before, MergeStrategy::MergeCommit, "tree-any");
+        assert_eq!(f.git.execute(&current), Err(OutcomeUnknown));
+        assert_ne!(
+            f.git.tip(&f.repo, &f.branch),
+            before,
+            "the merge did happen"
+        );
+        assert_eq!(f.git.execute_calls(), 2);
     }
 
     #[test]

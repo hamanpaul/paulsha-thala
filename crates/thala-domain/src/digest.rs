@@ -7,8 +7,8 @@ use std::fmt::{Display, Formatter};
 pub struct Digest(pub [u8; 32]);
 
 impl Digest {
-    pub fn of<T: Serialize>(value: T) -> Self {
-        let bytes = canonical_json(&value);
+    pub fn of<T: Serialize + ?Sized>(value: &T) -> Self {
+        let bytes = canonical_json(value);
         let digest = Sha256::digest(bytes);
         Self(digest.into())
     }

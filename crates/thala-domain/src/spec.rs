@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
+/// The spec describes this as `Complete | Incomplete { missing }`, but that enum name is
+/// absent from the frozen naming whitelist. Keep the representable result shape until that
+/// contract is reconciled by the organizer.
 pub type Completeness = Result<(), Vec<&'static str>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

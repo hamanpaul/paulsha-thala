@@ -16,7 +16,7 @@ pub struct AgentModel {
 pub struct Authorization {
     pub version: u32,
     #[serde(deserialize_with = "deserialize_unique_agent_models")]
-    pub allowed_agent_models: Vec<AgentModel>,
+    allowed_agent_models: Vec<AgentModel>,
     pub retry_limit: u32,
     pub adversarial_review_limit: u32,
     pub allowed_git_operations: BTreeSet<GitOperationKind>,
@@ -78,6 +78,10 @@ impl Authorization {
             require_plan_review_on_risk,
             blocked_ask_after_secs,
         }
+    }
+
+    pub fn allowed_agent_models(&self) -> &[AgentModel] {
+        &self.allowed_agent_models
     }
 
     pub fn content_digest(&self) -> Digest {
@@ -146,11 +150,11 @@ mod tests {
         let first = model("codex", "model-a");
         let second = model("claude", "model-b");
         let auth = authorization(vec![first.clone(), second.clone(), first.clone()]);
-        assert_eq!(auth.allowed_agent_models, vec![first.clone(), second]);
+        assert_eq!(auth.allowed_agent_models(), &[first.clone(), second]);
 
         let mut encoded = serde_json::to_value(auth).unwrap();
         encoded["allowed_agent_models"] = serde_json::json!([first.clone(), first.clone()]);
         let decoded: Authorization = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded.allowed_agent_models, vec![first]);
+        assert_eq!(decoded.allowed_agent_models(), &[first]);
     }
 }

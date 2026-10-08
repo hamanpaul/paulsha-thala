@@ -20,7 +20,7 @@ pub struct Gate {
 
 impl Gate {
     pub fn identity(&self) -> GateIdentity {
-        GateIdentity(Digest::of((&self.id, self.revision)))
+        GateIdentity(Digest::of(&(&self.id, self.revision)))
     }
 }
 

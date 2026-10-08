@@ -23,6 +23,6 @@ pub struct Claim {
 impl Claim {
     /// Computes authority from only the current spec and authorization content.
     pub fn authority_digest(spec: &crate::spec::Spec, auth: &Authorization) -> Digest {
-        Digest::of((spec.content_digest(), auth.content_digest()))
+        Digest::of(&(spec.content_digest(), auth.content_digest()))
     }
 }

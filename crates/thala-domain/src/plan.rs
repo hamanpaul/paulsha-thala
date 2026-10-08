@@ -10,7 +10,7 @@ use crate::ship_candidate::MergeStrategy;
 use crate::snapshot::SnapshotKind;
 use crate::spec::{Spec, VerificationKind};
 use crate::workflow::{Workflow, WorkflowIdentity};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +89,7 @@ pub struct GatePin {
 
 impl GatePin {
     pub fn identity(&self) -> GateIdentity {
-        GateIdentity(Digest::of((&self.gate, self.revision)))
+        GateIdentity(Digest::of(&(&self.gate, self.revision)))
     }
 }
 
@@ -121,6 +121,42 @@ pub enum PlanValidation {
         missing_jev_fields: Vec<&'static str>,
     },
     Invalid(Vec<PlanValidationError>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanValidationWire {
+    Valid,
+    ValidLowConfidence { missing_jev_fields: Vec<String> },
+    Invalid(Vec<PlanValidationError>),
+}
+
+impl<'de> Deserialize<'de> for PlanValidation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match PlanValidationWire::deserialize(deserializer)? {
+            PlanValidationWire::Valid => Ok(Self::Valid),
+            PlanValidationWire::ValidLowConfidence { missing_jev_fields } => {
+                let missing_jev_fields = missing_jev_fields
+                    .into_iter()
+                    .map(|field| match field.as_str() {
+                        "task_class" => Ok("task_class"),
+                        "sizing_inputs" => Ok("sizing_inputs"),
+                        "uncertainty" => Ok("uncertainty"),
+                        "candidate_context" => Ok("candidate_context"),
+                        "agent_model_context" => Ok("agent_model_context"),
+                        _ => Err(serde::de::Error::custom(format!(
+                            "unknown missing JEV field: {field}"
+                        ))),
+                    })
+                    .collect::<Result<Vec<_>, D::Error>>()?;
+                Ok(Self::ValidLowConfidence { missing_jev_fields })
+            }
+            PlanValidationWire::Invalid(errors) => Ok(Self::Invalid(errors)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +476,22 @@ mod tests {
             validate_plan(&plan, &spec, &workflow),
             PlanValidation::Valid
         );
+    }
+
+    #[test]
+    fn plan_validation_round_trips_jev_field_names() {
+        let validation = PlanValidation::ValidLowConfidence {
+            missing_jev_fields: vec!["task_class", "candidate_context"],
+        };
+
+        let encoded = serde_json::to_string(&validation).unwrap();
+        let decoded: PlanValidation = serde_json::from_str(&encoded).unwrap();
+
+        assert_eq!(decoded, validation);
+        assert!(serde_json::from_str::<PlanValidation>(
+            r#"{"valid_low_confidence":{"missing_jev_fields":["future_field"]}}"#
+        )
+        .is_err());
     }
 
     #[test]

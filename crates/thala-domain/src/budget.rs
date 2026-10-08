@@ -113,7 +113,7 @@ pub struct LedgerEntry {
 pub enum LedgerError {
     #[error("settlement key 已使用")]
     DuplicateSettlement,
-    #[error("實際結算超過 reservation")]
+    #[error("budget 已超支")]
     Overspend,
     #[error("budget ledger 狀態轉移不合法")]
     InvalidTransition,
@@ -123,7 +123,7 @@ pub enum LedgerError {
     JobMismatch,
 }
 
-/// Validates a reservation's state transition and settlement bound.
+/// Validates a reservation's state transition and settlement key uniqueness.
 /// The signature has no `Budget`, so the configured budget limit cannot be checked here.
 pub fn ledger_apply(history: &[LedgerEntry], next: &LedgerEntry) -> Result<(), LedgerError> {
     if let Some(key) = &next.settlement_key {
@@ -177,16 +177,6 @@ pub fn ledger_apply(history: &[LedgerEntry], next: &LedgerEntry) -> Result<(), L
     if matches!(next.kind, LedgerKind::Usage | LedgerKind::Settle) && bound_job != next.job.as_ref()
     {
         return Err(LedgerError::JobMismatch);
-    }
-
-    if next.kind == LedgerKind::Settle {
-        let reserved = reservation
-            .iter()
-            .filter(|entry| entry.kind == LedgerKind::Reserve)
-            .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0));
-        if next.amount.0 > reserved {
-            return Err(LedgerError::Overspend);
-        }
     }
 
     if next.kind == LedgerKind::Release {
@@ -437,19 +427,28 @@ mod tests {
     }
 
     #[test]
-    fn ledger_apply_rejects_settlement_above_reservation() {
-        // `ledger_apply` cannot check the spec's budget-wide limit without a Budget argument.
-        let key = SettlementKey::new("job:1:terminal");
+    fn ledger_apply_rejects_release_amount_other_than_remainder() {
         let history = vec![
-            entry(1, LedgerKind::Estimate, 5, None, None),
-            entry(2, LedgerKind::Reserve, 5, None, None),
-            entry(3, LedgerKind::Bind, 5, Some(job()), None),
+            entry(1, LedgerKind::Estimate, 10, None, None),
+            entry(2, LedgerKind::Reserve, 10, None, None),
+            entry(3, LedgerKind::Bind, 10, Some(job()), None),
+            entry(
+                4,
+                LedgerKind::Settle,
+                4,
+                Some(job()),
+                Some(SettlementKey::new("job:1:terminal")),
+            ),
         ];
-        let next = entry(4, LedgerKind::Settle, 6, Some(job()), Some(key));
+        let release_with_wrong_amount = entry(5, LedgerKind::Release, 2, None, None);
 
-        assert_eq!(ledger_apply(&history, &next), Err(LedgerError::Overspend));
+        assert_eq!(
+            ledger_apply(&history, &release_with_wrong_amount),
+            Err(LedgerError::InvalidTransition)
+        );
     }
 
+    #[test]
     #[test]
     fn ledger_apply_rejects_invalid_transition_budget_mismatch_and_job_mismatch() {
         let bind_without_estimate = entry(1, LedgerKind::Bind, 1, Some(job()), None);

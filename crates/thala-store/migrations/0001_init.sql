@@ -47,7 +47,7 @@ CREATE INDEX claims_open_by_target ON claims(repo, target_branch) WHERE closure_
 CREATE TRIGGER claims_closure_immutable BEFORE UPDATE OF closure_kind, closure_json, closure_seq ON claims
   WHEN OLD.closure_kind IS NOT NULL BEGIN SELECT RAISE(ABORT, 'V1: 結案不可改寫'); END;
 CREATE TRIGGER claims_identity_immutable BEFORE UPDATE OF claim_id, root_claim_id, parent_claim_id, repo, target_branch, workflow_identity ON claims
-  BEGIN SELECT RAISE(ABORT, 'claim 身分不可改寫'); END;
+  BEGIN SELECT RAISE(ABORT, 'V1: claim 身分不可改寫'); END;
 
 CREATE TABLE authorization (
   claim_id       TEXT NOT NULL REFERENCES claims(claim_id),
@@ -98,7 +98,7 @@ CREATE INDEX plans_claim ON plans(claim_id, revision);
 CREATE TRIGGER plans_immutable_once_adopted BEFORE UPDATE ON plans
   WHEN OLD.adopted_decision_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'V1: 已採信 plan 不可變'); END;
 CREATE TRIGGER plans_content_immutable BEFORE UPDATE OF content_json, content_digest, spec_version, workflow_identity ON plans
-  BEGIN SELECT RAISE(ABORT, 'plan 內容不可改寫；請建新 revision'); END;
+  BEGIN SELECT RAISE(ABORT, 'V1: plan 內容不可改寫；請建新 revision'); END;
 
 CREATE TABLE candidates (
   candidate_id   TEXT PRIMARY KEY,
@@ -123,7 +123,7 @@ CREATE UNIQUE INDEX candidates_blob_identity ON candidates(claim_id, content_has
 CREATE TRIGGER candidates_immutable_when_accepted BEFORE UPDATE ON candidates
   WHEN OLD.accepted_seq IS NOT NULL BEGIN SELECT RAISE(ABORT, 'V1: 已接受 candidate 不可變'); END;
 CREATE TRIGGER candidates_identity_immutable BEFORE UPDATE OF candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq ON candidates
-  BEGIN SELECT RAISE(ABORT, 'candidate 身分不可改寫'); END;
+  BEGIN SELECT RAISE(ABORT, 'V1: candidate 身分不可改寫'); END;
 CREATE TRIGGER candidates_no_delete BEFORE DELETE ON candidates BEGIN SELECT RAISE(ABORT, 'V1: candidates append-only'); END;
 
 CREATE TABLE candidate_edges (
@@ -219,7 +219,7 @@ CREATE INDEX evidence_claim_round ON evidence(claim_id, producer_kind, review_ro
 CREATE TRIGGER evidence_immutable_when_accepted BEFORE UPDATE ON evidence
   WHEN OLD.accepted = 1 BEGIN SELECT RAISE(ABORT, 'V1: 已接受 evidence 不可變'); END;
 CREATE TRIGGER evidence_content_immutable BEFORE UPDATE OF evidence_id, claim_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, findings_json, provenance_json, freshness_json, created_seq ON evidence
-  BEGIN SELECT RAISE(ABORT, 'evidence 內容不可改寫'); END;
+  BEGIN SELECT RAISE(ABORT, 'V1: evidence 內容不可改寫'); END;
 CREATE TRIGGER evidence_no_delete BEFORE DELETE ON evidence BEGIN SELECT RAISE(ABORT, 'V1: evidence append-only'); END;
 
 CREATE TABLE snapshots (
@@ -310,7 +310,7 @@ CREATE INDEX git_operations_claim ON git_operations(claim_id, requested_seq);
 CREATE TRIGGER git_operations_result_immutable BEFORE UPDATE ON git_operations
   WHEN OLD.result_kind IS NOT NULL BEGIN SELECT RAISE(ABORT, 'V1: git 操作結果不可改寫'); END;
 CREATE TRIGGER git_operations_request_immutable BEFORE UPDATE OF operation_id, claim_id, kind, repo, target_branch, expected_source_commit, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq ON git_operations
-  BEGIN SELECT RAISE(ABORT, 'git 操作請求不可改寫'); END;
+  BEGIN SELECT RAISE(ABORT, 'V1: git 操作請求不可改寫'); END;
 CREATE TRIGGER git_operations_no_delete BEFORE DELETE ON git_operations BEGIN SELECT RAISE(ABORT, 'V1: git 操作 append-only'); END;
 
 CREATE TABLE budget_ledger (
@@ -327,8 +327,8 @@ CREATE TABLE budget_ledger (
   FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
 );
 CREATE INDEX budget_ledger_reservation ON budget_ledger(reservation_id, seq);
-CREATE TRIGGER budget_ledger_immutable BEFORE UPDATE ON budget_ledger BEGIN SELECT RAISE(ABORT, 'ledger append-only'); END;
-CREATE TRIGGER budget_ledger_no_delete BEFORE DELETE ON budget_ledger BEGIN SELECT RAISE(ABORT, 'ledger append-only'); END;
+CREATE TRIGGER budget_ledger_immutable BEFORE UPDATE ON budget_ledger BEGIN SELECT RAISE(ABORT, 'V1: ledger append-only'); END;
+CREATE TRIGGER budget_ledger_no_delete BEFORE DELETE ON budget_ledger BEGIN SELECT RAISE(ABORT, 'V1: ledger append-only'); END;
 
 CREATE TABLE merge_queue (                    -- 不是歷史表；critical section 由順序推導，無狀態欄
   repo TEXT NOT NULL, target_branch TEXT NOT NULL,

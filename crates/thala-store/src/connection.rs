@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use rusqlite::Connection;
+pub use rusqlite::Connection;
 
 use crate::migrate::migrate;
 
@@ -37,6 +37,12 @@ pub enum StoreError {
         #[source]
         source: rusqlite::Error,
     },
+    /// JSON data persisted in the schema is malformed or cannot be encoded.
+    #[error("JSON 資料錯誤：{0}")]
+    Json(#[from] serde_json::Error),
+    /// A persisted row violates a domain-level invariant.
+    #[error("持久化資料不符合領域契約：{0}")]
+    InvalidData(String),
 }
 
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。

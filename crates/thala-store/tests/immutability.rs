@@ -50,7 +50,7 @@ const CASES: &[Case] = &[
         trigger: "claims_identity_immutable",
         setup: "",
         action: "UPDATE claims SET repo = 'org/other' WHERE claim_id = 'claim-1';",
-        needle: "claim 身分不可改寫",
+        needle: "V1: claim 身分不可改寫",
     },
     Case {
         trigger: "authorization_immutable",
@@ -73,7 +73,7 @@ const CASES: &[Case] = &[
                                     content_json, content_digest, adopted_decision_id, created_seq)
                   VALUES ('plan-b', 1, 'claim-1', 1, 'wf-1', '{}', 'd-plan-b', NULL, 7);"#,
         action: r#"UPDATE plans SET content_json = '{"x":1}' WHERE plan_id = 'plan-b';"#,
-        needle: "plan 內容不可改寫；請建新 revision",
+        needle: "V1: plan 內容不可改寫；請建新 revision",
     },
     Case {
         trigger: "candidates_immutable_when_accepted",
@@ -89,7 +89,7 @@ const CASES: &[Case] = &[
         trigger: "candidates_identity_immutable",
         setup: "",
         action: "UPDATE candidates SET tree_id = 'tree-x' WHERE candidate_id = 'cand-1';",
-        needle: "candidate 身分不可改寫",
+        needle: "V1: candidate 身分不可改寫",
     },
     Case {
         trigger: "candidates_no_delete",
@@ -150,7 +150,7 @@ const CASES: &[Case] = &[
         trigger: "evidence_content_immutable",
         setup: "",
         action: "UPDATE evidence SET verdict = 'fail' WHERE evidence_id = 'ev-1';",
-        needle: "evidence 內容不可改寫",
+        needle: "V1: evidence 內容不可改寫",
     },
     Case {
         trigger: "evidence_no_delete",
@@ -212,7 +212,7 @@ const CASES: &[Case] = &[
         setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
                 VALUES ('op-2', 'claim-1', 'archive', 18);",
         action: "UPDATE git_operations SET requested_seq = 99 WHERE operation_id = 'op-2';",
-        needle: "git 操作請求不可改寫",
+        needle: "V1: git 操作請求不可改寫",
     },
     Case {
         trigger: "git_operations_no_delete",
@@ -226,14 +226,14 @@ const CASES: &[Case] = &[
         setup: "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
                 VALUES ('l-1', 'b-1', 'res-1', 'estimate', 10, 19);",
         action: "UPDATE budget_ledger SET amount = 11 WHERE entry_id = 'l-1';",
-        needle: "ledger append-only",
+        needle: "V1: ledger append-only",
     },
     Case {
         trigger: "budget_ledger_no_delete",
         setup: "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
                 VALUES ('l-2', 'b-1', 'res-1', 'estimate', 10, 19);",
         action: "DELETE FROM budget_ledger WHERE entry_id = 'l-2';",
-        needle: "ledger append-only",
+        needle: "V1: ledger append-only",
     },
 ];
 

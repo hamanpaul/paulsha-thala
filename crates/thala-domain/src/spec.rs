@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
-/// `Ok(())` means complete; `Err` lists the required fields that are absent.
-/// The specification names this result type but does not define its variants.
-pub type Completeness = Result<(), Vec<&'static str>>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Completeness {
+    Complete,
+    Incomplete { missing: Vec<&'static str> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,9 +145,9 @@ impl JevTypedFields {
         }
 
         if missing.is_empty() {
-            Ok(())
+            Completeness::Complete
         } else {
-            Err(missing)
+            Completeness::Incomplete { missing }
         }
     }
 }
@@ -224,5 +226,37 @@ mod tests {
                 then: "result appears".to_owned(),
             }])
         );
+    }
+
+    #[test]
+    fn jev_completeness_reports_missing_fields_and_complete_state() {
+        let missing = spec(Vec::new()).jev_fields.completeness();
+        assert_eq!(
+            missing,
+            Completeness::Incomplete {
+                missing: vec![
+                    "task_class",
+                    "sizing_inputs",
+                    "uncertainty",
+                    "candidate_context",
+                    "agent_model_context",
+                ]
+            }
+        );
+
+        let mut complete = spec(Vec::new()).jev_fields;
+        complete.task_class =
+            Some(serde_json::from_value(serde_json::json!("normal_development")).unwrap());
+        complete.sizing_inputs = Some(SizingInputs {
+            criteria_count: 1,
+            touched_areas: vec!["domain".to_owned()],
+        });
+        complete.uncertainty = Some("low".to_owned());
+        complete.candidate_context = Some("candidate".to_owned());
+        complete.agent_model_context = vec![AgentModel {
+            harness: "codex".to_owned(),
+            model: "gpt-6-luna".to_owned(),
+        }];
+        assert_eq!(complete.completeness(), Completeness::Complete);
     }
 }

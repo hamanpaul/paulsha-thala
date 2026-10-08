@@ -9,9 +9,8 @@ use crate::ids::{
 use crate::persona::Persona;
 use crate::ship_candidate::MergeStrategy;
 use crate::snapshot::SnapshotKind;
-use crate::spec::{Spec, VerificationKind};
+use crate::spec::{Completeness, Spec, VerificationKind};
 use crate::workflow::Workflow;
-use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -125,41 +124,6 @@ pub enum PlanValidation {
     Invalid(Vec<PlanValidationError>),
 }
 
-impl<'de> Deserialize<'de> for PlanValidation {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Wire {
-            Valid,
-            ValidLowConfidence { missing_jev_fields: Vec<String> },
-            Invalid(Vec<PlanValidationError>),
-        }
-
-        let wire = Wire::deserialize(deserializer)?;
-        match wire {
-            Wire::Valid => Ok(Self::Valid),
-            Wire::ValidLowConfidence { missing_jev_fields } => {
-                let missing_jev_fields = missing_jev_fields
-                    .into_iter()
-                    .map(|field| match field.as_str() {
-                        "task_class" => Ok("task_class"),
-                        "sizing_inputs" => Ok("sizing_inputs"),
-                        "uncertainty" => Ok("uncertainty"),
-                        "candidate_context" => Ok("candidate_context"),
-                        "agent_model_context" => Ok("agent_model_context"),
-                        _ => Err(de::Error::custom("unknown JEV field")),
-                    })
-                    .collect::<Result<Vec<_>, D::Error>>()?;
-                Ok(Self::ValidLowConfidence { missing_jev_fields })
-            }
-            Wire::Invalid(errors) => Ok(Self::Invalid(errors)),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanValidationError {
@@ -247,21 +211,24 @@ pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValid
     }
 
     match spec.jev_fields.completeness() {
-        Ok(()) => PlanValidation::Valid,
-        Err(missing_jev_fields) => PlanValidation::ValidLowConfidence { missing_jev_fields },
+        Completeness::Complete => PlanValidation::Valid,
+        Completeness::Incomplete { missing } => PlanValidation::ValidLowConfidence {
+            missing_jev_fields: missing,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authorization::AgentModel;
     use crate::digest::Digest;
     use crate::ids::{
         AcceptanceCriterionId, ClaimId, GateId, GateRevision, PlanId, SpecId, StageId,
         WorkflowIdentity,
     };
     use crate::persona::Persona;
-    use crate::spec::{AcceptanceCriterion, GherkinScenario, JevTypedFields, Spec};
+    use crate::spec::{AcceptanceCriterion, GherkinScenario, JevTypedFields, SizingInputs, Spec};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn workflow() -> Workflow {
@@ -452,6 +419,60 @@ mod tests {
         assert!(matches!(
             validate_plan(&plan, &spec, &workflow),
             PlanValidation::ValidLowConfidence { missing_jev_fields } if !missing_jev_fields.is_empty()
+        ));
+    }
+
+    #[test]
+    fn s8_validate_plan_returns_valid_when_criteria_and_jev_fields_are_complete() {
+        let (plan, mut spec, workflow) = valid_pair();
+        spec.jev_fields.task_class =
+            Some(serde_json::from_value(serde_json::json!("normal_development")).unwrap());
+        spec.jev_fields.sizing_inputs = Some(SizingInputs {
+            criteria_count: 1,
+            touched_areas: vec!["domain".to_owned()],
+        });
+        spec.jev_fields.uncertainty = Some("low".to_owned());
+        spec.jev_fields.candidate_context = Some("candidate".to_owned());
+        spec.jev_fields.agent_model_context = vec![AgentModel {
+            harness: "codex".to_owned(),
+            model: "gpt-6-luna".to_owned(),
+        }];
+
+        assert_eq!(
+            validate_plan(&plan, &spec, &workflow),
+            PlanValidation::Valid
+        );
+    }
+
+    #[test]
+    fn s8_validate_plan_rejects_empty_ids_in_gherkin_mapping_consistently() {
+        let (plan, mut spec, workflow) = valid_pair();
+        spec.acceptance_criteria[0].id = AcceptanceCriterionId(String::new());
+        spec.acceptance_criteria[0].gherkin.push(GherkinScenario {
+            title: "empty criterion id".to_owned(),
+            given: Vec::new(),
+            when: Vec::new(),
+            then: vec![(
+                "result appears".to_owned(),
+                AcceptanceCriterionId(String::new()),
+            )],
+        });
+
+        let spec_errors = spec.validate().unwrap_err();
+        assert!(spec_errors.contains(&crate::spec::SpecError::CriterionIdEmpty));
+        assert!(
+            spec_errors.contains(&crate::spec::SpecError::GherkinThenUnmapped {
+                criterion: AcceptanceCriterionId(String::new()),
+                then: "result appears".to_owned(),
+            })
+        );
+
+        assert!(has_error(
+            validate_plan(&plan, &spec, &workflow),
+            PlanValidationError::GherkinThenUnmapped {
+                criterion: AcceptanceCriterionId(String::new()),
+                then: "result appears".to_owned(),
+            }
         ));
     }
 }

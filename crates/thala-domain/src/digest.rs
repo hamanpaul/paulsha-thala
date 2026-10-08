@@ -23,7 +23,9 @@ impl Display for Digest {
 /// Serializes a value without whitespace using serde_json's deterministic map ordering.
 /// String contents are serialized as-is; line ending bytes are never normalized.
 pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
-    serde_json::to_vec(value).expect("JSON serialization must succeed for domain values")
+    let value =
+        serde_json::to_value(value).expect("JSON serialization must succeed for domain values");
+    serde_json::to_vec(&value).expect("JSON serialization must succeed for domain values")
 }
 
 #[cfg(test)]
@@ -34,6 +36,17 @@ mod tests {
     fn canonical_json_sorts_object_keys() {
         let value = serde_json::json!({"z": 1, "a": 2});
         assert_eq!(canonical_json(&value), br#"{"a":2,"z":1}"#);
+    }
+
+    #[test]
+    fn canonical_json_sorts_struct_fields_independent_of_declaration_order() {
+        #[derive(Serialize)]
+        struct Fields {
+            z: u8,
+            a: u8,
+        }
+
+        assert_eq!(canonical_json(&Fields { z: 1, a: 2 }), br#"{"a":2,"z":1}"#);
     }
 
     #[test]

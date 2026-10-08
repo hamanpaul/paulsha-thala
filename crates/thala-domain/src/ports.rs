@@ -6,28 +6,20 @@ use crate::judgment::{JudgmentReply, JudgmentRequest};
 use crate::ship_candidate::{ConflictHunk, MergeStrategy, TargetTip};
 use serde::{Deserialize, Serialize};
 
-macro_rules! public_enum {
-    ($name:ident { $($body:tt)* }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($body)* }
-    };
-}
-
-macro_rules! public_struct {
-    ($name:ident { $($field:tt)* }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name { $($field)* }
-    };
-}
-
-public_enum!(Relation {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum Relation {
     IsTip,
     Ancestor,
-    NotInHistory
-});
-public_struct!(MergePreview { pub result_tree: TreeId, pub conflicts: Vec<ConflictHunk>, });
+    NotInHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergePreview {
+    pub result_tree: TreeId,
+    pub conflicts: Vec<ConflictHunk>,
+}
 
 pub trait GitHistoryPort {
     fn tip(&self, repo: &RepoId, branch: &BranchName) -> CommitId;

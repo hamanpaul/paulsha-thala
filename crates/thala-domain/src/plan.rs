@@ -174,6 +174,7 @@ pub enum PlanValidationError {
     WorkflowMismatch,
     StageIdDuplicate(StageId),
     UnknownStageInMapping(StageId),
+    BindingCriterionUnknown(AcceptanceCriterionId),
 }
 
 pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValidation {
@@ -191,6 +192,16 @@ pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValid
         .filter(|criterion| !criterion.id.0.trim().is_empty())
         .map(|criterion| criterion.id.clone())
         .collect();
+    for binding in &workflow.bindings {
+        for criterion in &binding.satisfies {
+            if !criterion_ids.contains(criterion) {
+                errors.push(PlanValidationError::BindingCriterionUnknown(
+                    criterion.clone(),
+                ));
+            }
+        }
+    }
+
     let pinned_gates: BTreeSet<_> = plan.gate_pins.iter().map(|pin| pin.gate.clone()).collect();
 
     for criterion in &spec.acceptance_criteria {
@@ -347,6 +358,29 @@ mod tests {
     }
 
     #[test]
+    fn planning_risk_is_high_when_any_risk_flag_is_set() {
+        let base = PlanningRisk {
+            sizing_not_green: false,
+            planner_uncertainty: false,
+            privileged_git_operation: false,
+            modifies_gate_infrastructure: false,
+            crosses_repo_or_domain: false,
+        };
+        assert!(!base.is_high());
+        for index in 0..5 {
+            let mut risk = base.clone();
+            match index {
+                0 => risk.sizing_not_green = true,
+                1 => risk.planner_uncertainty = true,
+                2 => risk.privileged_git_operation = true,
+                3 => risk.modifies_gate_infrastructure = true,
+                _ => risk.crosses_repo_or_domain = true,
+            }
+            assert!(risk.is_high(), "risk flag {index}");
+        }
+    }
+
+    #[test]
     fn s8_validate_plan_reports_nine_errors_individually() {
         let (plan, mut spec, workflow) = valid_pair();
         spec.acceptance_criteria[0].id = AcceptanceCriterionId(String::new());
@@ -464,6 +498,21 @@ mod tests {
             validate_plan(&plan, &spec, &workflow),
             PlanValidation::Valid
         );
+    }
+
+    #[test]
+    fn s8_validate_plan_rejects_unknown_binding_criterion() {
+        let (plan, spec, mut workflow) = valid_pair();
+        workflow
+            .bindings
+            .push(crate::workflow::ArtifactEvidenceBinding {
+                from: crate::workflow::BindingSource::Producer("build".into()),
+                satisfies: vec![AcceptanceCriterionId("unknown".into())],
+            });
+        assert!(has_error(
+            validate_plan(&plan, &spec, &workflow),
+            PlanValidationError::BindingCriterionUnknown(AcceptanceCriterionId("unknown".into()))
+        ));
     }
 
     #[test]

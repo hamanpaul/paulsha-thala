@@ -22,7 +22,7 @@ pub enum CandidateIdentity {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     pub id: CandidateId,
@@ -31,6 +31,39 @@ pub struct Candidate {
     pub spec_version: u32,
     pub lineage: Lineage,
     pub accepted: Option<AcceptanceRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateWire {
+    id: CandidateId,
+    claim: ClaimId,
+    identity: CandidateIdentity,
+    spec_version: u32,
+    lineage: Lineage,
+    accepted: Option<AcceptanceRecord>,
+}
+
+impl<'de> Deserialize<'de> for Candidate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = CandidateWire::deserialize(deserializer)?;
+        let candidate = Self::new(
+            wire.claim,
+            wire.identity,
+            wire.spec_version,
+            wire.lineage,
+            wire.accepted,
+        );
+        if wire.id != candidate.id {
+            return Err(serde::de::Error::custom(
+                "candidate id does not match claim and identity",
+            ));
+        }
+        Ok(candidate)
+    }
 }
 
 impl Candidate {
@@ -69,7 +102,10 @@ impl Candidate {
                 surfaces.insert(Surface::Spec, spec_digest);
             }
         }
-        SubjectSurfaces(surfaces)
+        SubjectSurfaces {
+            surfaces,
+            observed_seq: crate::ids::Seq(0),
+        }
     }
 }
 
@@ -172,8 +208,20 @@ pub enum Surface {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SubjectSurfaces(pub BTreeMap<Surface, Digest>);
+#[serde(deny_unknown_fields)]
+pub struct SubjectSurfaces {
+    pub surfaces: BTreeMap<Surface, Digest>,
+    pub observed_seq: crate::ids::Seq,
+}
+
+impl SubjectSurfaces {
+    pub fn new(surfaces: BTreeMap<Surface, Digest>, observed_seq: crate::ids::Seq) -> Self {
+        Self {
+            surfaces,
+            observed_seq,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -210,18 +258,26 @@ mod tests {
     }
 
     #[test]
+    fn candidate_deserialization_rejects_an_id_that_does_not_match_identity() {
+        let candidate = git_candidate("patch", "base");
+        let mut value = serde_json::to_value(candidate).unwrap();
+        value["id"] = serde_json::json!("forged");
+        assert!(serde_json::from_value::<Candidate>(value).is_err());
+    }
+
+    #[test]
     fn candidate_surfaces_separate_work_diff_and_base() {
         let candidate = git_candidate("patch", "base");
         let surfaces = candidate.surfaces(Digest([9; 32]));
         assert_eq!(
-            surfaces.0[&Surface::WorkDiff],
+            surfaces.surfaces[&Surface::WorkDiff],
             Digest::of(&WorkDiffId::from("patch"))
         );
         assert_eq!(
-            surfaces.0[&Surface::Base],
+            surfaces.surfaces[&Surface::Base],
             Digest::of(&CommitId::from("base"))
         );
-        assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
+        assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
     }
 
     #[test]
@@ -241,9 +297,9 @@ mod tests {
             None,
         );
         let surfaces = candidate.surfaces(Digest([9; 32]));
-        assert_eq!(surfaces.0.len(), 2);
-        assert_eq!(surfaces.0[&Surface::Content], content_hash);
-        assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
+        assert_eq!(surfaces.surfaces.len(), 2);
+        assert_eq!(surfaces.surfaces[&Surface::Content], content_hash);
+        assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
     }
 
     #[test]

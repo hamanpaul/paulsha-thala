@@ -13,14 +13,6 @@ use crate::ids::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-macro_rules! public_struct {
-    ($name:ident { $($field:tt)* }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name { $($field)* }
-    };
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeStrategy {
@@ -37,15 +29,19 @@ pub struct TargetTip {
     pub commit: CommitId,
 }
 
-public_struct!(ConflictHunk {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictHunk {
     pub file: String,
     pub start: u32,
     pub end: u32,
-});
+}
 
-public_struct!(ConflictInfo {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictInfo {
     pub hunks: Vec<ConflictHunk>,
-});
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,10 +80,10 @@ impl ShipCandidate {
     }
 
     pub fn surfaces(&self, src: &Candidate, spec_digest: Digest) -> SubjectSurfaces {
-        let mut surfaces = src.surfaces(spec_digest).0;
+        let mut surfaces = src.surfaces(spec_digest).surfaces;
         surfaces.insert(Surface::IntegrationTree, Digest::of(&self.result_tree));
         surfaces.insert(Surface::Base, Digest::of(&self.expected_target.commit));
-        SubjectSurfaces(surfaces)
+        SubjectSurfaces::new(surfaces, crate::ids::Seq(0))
     }
 }
 
@@ -350,8 +346,6 @@ pub(crate) struct ShipEligibilityInputs {
     /// Ordered oldest to newest; `Evidence` itself has no sequence field.
     pub integration_evidence: Vec<Evidence>,
     pub current_surfaces: SubjectSurfaces,
-    /// Current observed sequence used by evidence freshness checks.
-    pub current_seq: Seq,
     pub pinned_gates: Vec<GateIdentity>,
     pub approval: Option<(DecisionId, ApprovalApplicability)>,
     pub is_queue_head: bool,
@@ -399,7 +393,6 @@ pub(crate) fn ship_eligibility(
                     &EvidenceSubject::ShipCandidate(sc.id.clone()),
                     &inputs.current_surfaces,
                     &inputs.pinned_gates,
-                    inputs.current_seq,
                 );
                 if applicable != Applicability::Applicable {
                     blockers.push(ShipBlocker::IntegrationEvidenceNotApplicable(
@@ -533,11 +526,10 @@ mod tests {
             satisfied_criteria: BTreeSet::from([AcceptanceCriterionId("AC-1".into())]),
             required_integration_gates: BTreeSet::from([GateIdentity(Digest([5; 32]))]),
             integration_evidence: vec![integration(sc, true, true)],
-            current_surfaces: SubjectSurfaces(BTreeMap::from([(
-                Surface::Base,
-                Digest::of(&sc.expected_target.commit),
-            )])),
-            current_seq: Seq(1),
+            current_surfaces: SubjectSurfaces::new(
+                BTreeMap::from([(Surface::Base, Digest::of(&sc.expected_target.commit))]),
+                Seq(1),
+            ),
             pinned_gates: vec![GateIdentity(Digest([5; 32]))],
             approval: Some((
                 DecisionId("approval".into()),
@@ -656,7 +648,8 @@ mod tests {
         let sc = ship(false);
         let base = inputs(&sc);
         let mut surface_changed = base.clone();
-        surface_changed.current_surfaces = SubjectSurfaces(BTreeMap::new());
+        surface_changed.current_surfaces =
+            SubjectSurfaces::new(BTreeMap::from([(Surface::Base, Digest([99; 32]))]), Seq(1));
         let mut unpinned = base.clone();
         unpinned.pinned_gates.clear();
         let mut stale = base.clone();
@@ -872,18 +865,18 @@ mod tests {
         assert_eq!(first.id, second.id);
         let surfaces = first.surfaces(&src, Digest([9; 32]));
         assert_eq!(
-            surfaces.0[&Surface::IntegrationTree],
+            surfaces.surfaces[&Surface::IntegrationTree],
             Digest::of(&first.result_tree)
         );
         assert_eq!(
-            surfaces.0[&Surface::Base],
+            surfaces.surfaces[&Surface::Base],
             Digest::of(&first.expected_target.commit)
         );
         assert_eq!(
-            surfaces.0[&Surface::WorkDiff],
+            surfaces.surfaces[&Surface::WorkDiff],
             Digest::of(&WorkDiffId::from("diff"))
         );
-        assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
+        assert_eq!(surfaces.surfaces[&Surface::Spec], Digest([9; 32]));
     }
 
     #[test]

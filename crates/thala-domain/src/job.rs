@@ -1,22 +1,11 @@
 use crate::authorization::AgentModel;
 use crate::digest::Digest;
 use crate::ids::CandidateId;
-use crate::ids::{
-    ClaimId, DomainError, JobId, OperationId, ReservationId, Seq, ShipCandidateId, StageId,
-};
+use crate::ids::{ClaimId, DomainError, JobId, ReservationId, Seq, ShipCandidateId, StageId};
 use crate::persona::Persona;
 use crate::skill::SkillListSnapshot;
-use crate::snapshot::SnapshotKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-
-macro_rules! public_copy_enum {
-    ($name:ident { $($body:tt)* }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($body)* }
-    };
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +93,7 @@ pub struct Job {
     pub reservation: ReservationId,
     pub generation: u32,
     pub state: JobState,
+    pub last_runtime_envelope: Option<RuntimeEnvelope>,
     pub current: bool,
 }
 
@@ -168,10 +158,10 @@ pub fn accept_job_result(job: &Job, result: &JobResult) -> ResultAcceptance {
     if job.input.digest() != binding.input_manifest_digest {
         mismatches.push(BindingMismatch::InputManifest);
     }
-    let expected_runtime = match &job.state {
-        JobState::Launched(env) => Some(env.runtime_instance_id.as_str()),
-        _ => None,
-    };
+    let expected_runtime = job
+        .last_runtime_envelope
+        .as_ref()
+        .map(|env| env.runtime_instance_id.as_str());
     if expected_runtime != Some(binding.runtime_instance_id.as_str()) {
         mismatches.push(BindingMismatch::RuntimeInstance);
     }
@@ -211,25 +201,27 @@ pub enum FailureClass {
 pub enum Recovery {
     Retry,
     Reassign,
-    Wait(WaitingCondition),
+    Wait(WaitKind),
     Semantic,
     Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    RateLimit,
+    AgentCapacity,
 }
 
 impl FailureClass {
     pub fn recovery(&self) -> Recovery {
         match self {
-            // This static classification has no observed subscription or retry-after value;
-            // next-step derivation must replace these placeholders from resource facts.
-            Self::RateLimited => Recovery::Wait(WaitingCondition::RateLimitRetryAfter {
-                subscription: String::new(),
-                retry_after_secs: None,
-            }),
+            Self::RateLimited => Recovery::Wait(WaitKind::RateLimit),
             Self::WeeklyQuotaLow
             | Self::WeeklyQuotaExhausted
             | Self::ModelUnavailable
             | Self::ModelMismatch => Recovery::Reassign,
-            Self::Capacity => Recovery::Wait(WaitingCondition::AgentCapacity),
+            Self::Capacity => Recovery::Wait(WaitKind::AgentCapacity),
             Self::Auth | Self::Sandbox | Self::ExecutorConfig => Recovery::Blocked,
             Self::Timeout | Self::ProcessCrash => Recovery::Retry,
             Self::ContractViolation
@@ -239,31 +231,6 @@ impl FailureClass {
             | Self::Unknown => Recovery::Semantic,
         }
     }
-}
-
-// This value is needed by FailureClass::recovery before the later next-step module is built.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WaitingCondition {
-    RateLimitRetryAfter {
-        subscription: String,
-        retry_after_secs: Option<u64>,
-    },
-    WindowReset {
-        subscription: String,
-    },
-    WeeklyReset {
-        subscription: String,
-    },
-    MergeQueueTurn {
-        ahead: Vec<ClaimId>,
-    },
-    ChildClaims(Vec<ClaimId>),
-    GitOperationPending(OperationId),
-    RunningJob(JobRef),
-    ExternalSnapshot(SnapshotKind),
-    AgentCapacity,
-    WorkspaceCapacity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,13 +269,15 @@ pub fn liveness(envelope: &RuntimeEnvelope, current_instance: &str) -> Liveness 
     }
 }
 
-public_copy_enum!(LaunchRefusal {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum LaunchRefusal {
     JobNotCurrent,
     AuthorizationDoesNotApply,
     AgentModelIneligible,
     ReservationInvalid,
     PinnedSnapshotMissing,
-});
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -380,6 +349,13 @@ mod tests {
         }
     }
     fn job() -> Job {
+        let envelope = RuntimeEnvelope {
+            runtime_instance_id: "instance".into(),
+            pid: 1,
+            process_start_time: 1,
+            process_group_id: 1,
+            nonce: "n".into(),
+        };
         Job {
             r#ref: JobRef {
                 job: JobId("job".into()),
@@ -394,13 +370,8 @@ mod tests {
             input: manifest(BTreeSet::new()),
             reservation: ReservationId("r".into()),
             generation: 3,
-            state: JobState::Launched(RuntimeEnvelope {
-                runtime_instance_id: "instance".into(),
-                pid: 1,
-                process_start_time: 1,
-                process_group_id: 1,
-                nonce: "n".into(),
-            }),
+            state: JobState::Launched(envelope.clone()),
+            last_runtime_envelope: Some(envelope),
             current: true,
         }
     }
@@ -484,13 +455,13 @@ mod tests {
     }
 
     #[test]
-    fn accept_job_result_requires_launched_runtime_and_keeps_model_mismatch_history_only() {
+    fn accept_job_result_uses_last_runtime_after_terminal_transition() {
         let launched = job();
         let mut terminal = launched.clone();
         terminal.state = JobState::Terminal { collected: false };
         assert_eq!(
             accept_job_result(&terminal, &result(binding(&launched))),
-            ResultAcceptance::HistoryOnly(vec![BindingMismatch::RuntimeInstance])
+            ResultAcceptance::Applied
         );
 
         let mut wrong_model = binding(&launched);
@@ -582,14 +553,11 @@ mod tests {
         }
         assert_eq!(
             FailureClass::RateLimited.recovery(),
-            Recovery::Wait(WaitingCondition::RateLimitRetryAfter {
-                subscription: String::new(),
-                retry_after_secs: None,
-            })
+            Recovery::Wait(WaitKind::RateLimit)
         );
         assert_eq!(
             FailureClass::Capacity.recovery(),
-            Recovery::Wait(WaitingCondition::AgentCapacity)
+            Recovery::Wait(WaitKind::AgentCapacity)
         );
     }
 }

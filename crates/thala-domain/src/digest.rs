@@ -1,10 +1,49 @@
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest as ShaDigest, Sha256};
 use std::fmt::{Display, Formatter};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Digest(pub [u8; 32]);
+
+impl Serialize for Digest {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for Digest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DigestVisitor;
+
+        impl Visitor<'_> for DigestVisitor {
+            type Value = Digest;
+
+            fn expecting(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a 64-character hexadecimal digest")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let bytes = hex::decode(value).map_err(E::custom)?;
+                let bytes: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| E::custom("digest must contain exactly 32 bytes"))?;
+                Ok(Digest(bytes))
+            }
+        }
+
+        deserializer.deserialize_str(DigestVisitor)
+    }
+}
 
 impl Digest {
     pub fn of<T: Serialize + ?Sized>(value: &T) -> Self {
@@ -69,5 +108,15 @@ mod tests {
     fn digest_display_is_lowercase_hex() {
         let digest = Digest([0xab; 32]);
         assert_eq!(digest.to_string(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn digest_serde_uses_hex_strings_and_rejects_invalid_hex() {
+        let digest = Digest([0xab; 32]);
+        let encoded = serde_json::to_string(&digest).unwrap();
+        assert_eq!(encoded, format!("\"{}\"", "ab".repeat(32)));
+        assert_eq!(serde_json::from_str::<Digest>(&encoded).unwrap(), digest);
+        assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "gg".repeat(32))).is_err());
+        assert!(serde_json::from_str::<Digest>(&format!("\"{}\"", "ab".repeat(31))).is_err());
     }
 }

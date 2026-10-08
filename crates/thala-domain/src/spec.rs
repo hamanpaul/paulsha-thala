@@ -7,17 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
-macro_rules! completeness_enum {
-    ($name:ident) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name {
-            Complete,
-            Incomplete { missing: Vec<&'static str> },
-        }
-    };
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum Completeness {
+    Complete,
+    Incomplete { missing: Vec<&'static str> },
 }
-completeness_enum!(Completeness);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]

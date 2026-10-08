@@ -4,18 +4,12 @@ use crate::job::JobRef;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-macro_rules! public_enum {
-    ($name:ident { $($body:tt)* }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($body)* }
-    };
-}
-
-public_enum!(SkillValidation {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum SkillValidation {
     Valid,
     Invalid { reason: String },
-});
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

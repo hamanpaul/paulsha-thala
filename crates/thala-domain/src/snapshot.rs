@@ -57,13 +57,39 @@ pub enum SnapshotBody {
     SkillList(SkillListSnapshot),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub id: SnapshotId,
     pub kind: SnapshotKind,
     pub observed_seq: Seq,
     pub body: SnapshotBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotWire {
+    id: SnapshotId,
+    kind: SnapshotKind,
+    observed_seq: Seq,
+    body: SnapshotBody,
+}
+
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = SnapshotWire::deserialize(deserializer)?;
+        let snapshot =
+            Self::new(wire.kind, wire.observed_seq, wire.body).map_err(serde::de::Error::custom)?;
+        if snapshot.id != wire.id {
+            return Err(serde::de::Error::custom(
+                "snapshot id does not match kind, observed sequence, and body",
+            ));
+        }
+        Ok(snapshot)
+    }
 }
 
 impl Snapshot {
@@ -123,6 +149,33 @@ mod tests {
             Snapshot::new(SnapshotKind::Quota, Seq(1), SnapshotBody::GitTargetTip(tip)),
             Err(DomainError::SnapshotKindBodyMismatch)
         );
+        assert_eq!(
+            Snapshot::new(
+                SnapshotKind::ProviderStatus,
+                Seq(1),
+                SnapshotBody::AgentCapability { available: vec![] },
+            ),
+            Err(DomainError::SnapshotKindBodyMismatch)
+        );
+
+        let mut encoded = serde_json::to_value(valid).unwrap();
+        encoded["kind"] = serde_json::json!("provider_status");
+        assert!(serde_json::from_value::<Snapshot>(encoded).is_err());
+
+        let mut encoded = serde_json::to_value(
+            Snapshot::new(
+                SnapshotKind::SkillList,
+                Seq(2),
+                SnapshotBody::SkillList(SkillListSnapshot {
+                    entries: vec![],
+                    scanned_seq: Seq(2),
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        encoded["kind"] = serde_json::json!("quota");
+        assert!(serde_json::from_value::<Snapshot>(encoded).is_err());
     }
 
     #[test]

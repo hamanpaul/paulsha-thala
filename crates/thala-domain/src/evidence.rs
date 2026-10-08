@@ -12,19 +12,13 @@ use crate::workflow::WorkflowKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-macro_rules! public_enum {
-    ($name:ident { $($body:tt)* }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($body)* }
-    };
-}
-
-public_enum!(EvidenceSubject {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum EvidenceSubject {
     Candidate(CandidateId),
     ShipCandidate(ShipCandidateId),
     Spec(SpecVersionRef),
-});
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,7 +34,7 @@ pub enum EvidenceVerdict {
     Fail { findings: Vec<Finding> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub id: EvidenceId,
@@ -54,6 +48,46 @@ pub struct Evidence {
     pub provenance: Provenance,
     pub freshness: Option<FreshnessRule>,
     pub accepted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceWire {
+    id: EvidenceId,
+    claim: ClaimId,
+    subject: EvidenceSubject,
+    producer: EvidenceProducer,
+    criteria: BTreeSet<AcceptanceCriterionId>,
+    required_surfaces: BTreeMap<Surface, Digest>,
+    verdict: EvidenceVerdict,
+    origin: JobRef,
+    provenance: Provenance,
+    freshness: Option<FreshnessRule>,
+    accepted: bool,
+}
+
+impl<'de> Deserialize<'de> for Evidence {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = EvidenceWire::deserialize(deserializer)?;
+        let value = Self {
+            id: wire.id,
+            claim: wire.claim,
+            subject: wire.subject,
+            producer: wire.producer,
+            criteria: wire.criteria,
+            required_surfaces: wire.required_surfaces,
+            verdict: wire.verdict,
+            origin: wire.origin,
+            provenance: wire.provenance,
+            freshness: wire.freshness,
+            accepted: wire.accepted,
+        };
+        let persona = value.provenance.persona;
+        Self::new(value, persona).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Evidence {
@@ -90,9 +124,11 @@ pub struct Provenance {
     pub candidate_origin: Option<CandidateOrigin>,
 }
 
-public_enum!(FreshnessRule {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum FreshnessRule {
     ValidUntilSeq(Seq),
-});
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,13 +147,11 @@ pub enum NotApplicableReason {
     FreshnessExpired,
 }
 
-/// Evaluates freshness at `current_seq`; the spec's four-argument signature omits this input.
 pub fn evidence_applicability(
     ev: &Evidence,
     subject: &EvidenceSubject,
     current: &SubjectSurfaces,
     pins: &[GateIdentity],
-    current_seq: Seq,
 ) -> Applicability {
     if !ev.accepted {
         return Applicability::NotApplicable(NotApplicableReason::NotAccepted);
@@ -131,12 +165,12 @@ pub fn evidence_applicability(
         }
     }
     for (surface, digest) in &ev.required_surfaces {
-        if current.0.get(surface) != Some(digest) {
+        if current.surfaces.get(surface) != Some(digest) {
             return Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(*surface));
         }
     }
     if let Some(FreshnessRule::ValidUntilSeq(valid_until)) = &ev.freshness {
-        if current_seq.0 > valid_until.0 {
+        if current.observed_seq.0 > valid_until.0 {
             return Applicability::NotApplicable(NotApplicableReason::FreshnessExpired);
         }
     }
@@ -178,7 +212,7 @@ mod tests {
         }
     }
     fn surfaces() -> SubjectSurfaces {
-        SubjectSurfaces(BTreeMap::from([(Surface::Base, Digest([1; 32]))]))
+        SubjectSurfaces::new(BTreeMap::from([(Surface::Base, Digest([1; 32]))]), Seq(1))
     }
     fn subject() -> EvidenceSubject {
         EvidenceSubject::Candidate(CandidateId("candidate".into()))
@@ -191,13 +225,13 @@ mod tests {
     fn evidence_applicability_covers_five_not_applicable_reasons_and_applicable() {
         let ev = evidence();
         assert_eq!(
-            evidence_applicability(&ev, &subject(), &surfaces(), &pins(), Seq(1)),
+            evidence_applicability(&ev, &subject(), &surfaces(), &pins()),
             Applicability::Applicable
         );
         let mut changed = ev.clone();
         changed.accepted = false;
         assert_eq!(
-            evidence_applicability(&changed, &subject(), &surfaces(), &pins(), Seq(1)),
+            evidence_applicability(&changed, &subject(), &surfaces(), &pins()),
             Applicability::NotApplicable(NotApplicableReason::NotAccepted)
         );
         assert_eq!(
@@ -205,8 +239,7 @@ mod tests {
                 &ev,
                 &EvidenceSubject::Candidate(CandidateId("other".into())),
                 &surfaces(),
-                &pins(),
-                Seq(1)
+                &pins()
             ),
             Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
         );
@@ -215,7 +248,7 @@ mod tests {
             identity: GateIdentity(Digest([8; 32])),
         };
         assert_eq!(
-            evidence_applicability(&changed, &subject(), &surfaces(), &[], Seq(1)),
+            evidence_applicability(&changed, &subject(), &surfaces(), &[]),
             Applicability::NotApplicable(NotApplicableReason::GateNotPinned(GateIdentity(Digest(
                 [8; 32]
             ))))
@@ -224,20 +257,38 @@ mod tests {
             evidence_applicability(
                 &ev,
                 &subject(),
-                &SubjectSurfaces(BTreeMap::new()),
-                &pins(),
-                Seq(1)
+                &SubjectSurfaces::new(BTreeMap::new(), Seq(1)),
+                &pins()
+            ),
+            Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::Base))
+        );
+        assert_eq!(
+            evidence_applicability(
+                &ev,
+                &subject(),
+                &SubjectSurfaces::new(BTreeMap::from([(Surface::Base, Digest([2; 32]))]), Seq(1),),
+                &pins()
             ),
             Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::Base))
         );
         let mut expired = ev;
         expired.freshness = Some(FreshnessRule::ValidUntilSeq(Seq(3)));
         assert_eq!(
-            evidence_applicability(&expired, &subject(), &surfaces(), &pins(), Seq(4)),
+            evidence_applicability(
+                &expired,
+                &subject(),
+                &SubjectSurfaces::new(surfaces().surfaces, Seq(4)),
+                &pins()
+            ),
             Applicability::NotApplicable(NotApplicableReason::FreshnessExpired)
         );
         assert_eq!(
-            evidence_applicability(&expired, &subject(), &surfaces(), &pins(), Seq(3)),
+            evidence_applicability(
+                &expired,
+                &subject(),
+                &SubjectSurfaces::new(surfaces().surfaces, Seq(3)),
+                &pins()
+            ),
             Applicability::Applicable
         );
     }
@@ -250,8 +301,8 @@ mod tests {
         changed.provenance.persona = Persona::Planner;
         changed.provenance.workflow_kind = WorkflowKind::CrossValidation;
         assert_eq!(
-            evidence_applicability(&original, &subject(), &surfaces(), &pins(), Seq(1)),
-            evidence_applicability(&changed, &subject(), &surfaces(), &pins(), Seq(1))
+            evidence_applicability(&original, &subject(), &surfaces(), &pins()),
+            evidence_applicability(&changed, &subject(), &surfaces(), &pins())
         );
     }
 
@@ -269,5 +320,12 @@ mod tests {
             Evidence::new(builder_record, Persona::Reviewer),
             Err(DomainError::EvidenceBuilderOrigin)
         );
+    }
+
+    #[test]
+    fn evidence_deserialization_rejects_builder_provenance() {
+        let mut value = serde_json::to_value(evidence()).unwrap();
+        value["provenance"]["persona"] = serde_json::json!("builder");
+        assert!(serde_json::from_value::<Evidence>(value).is_err());
     }
 }

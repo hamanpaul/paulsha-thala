@@ -108,9 +108,8 @@ fn scan_markdown(label: &str, text: &str) -> Vec<String> {
     out
 }
 
-fn rust_sources() -> Vec<(String, String)> {
+fn crate_sources() -> Vec<(String, String)> {
     let crates_dir = repo_root().join("crates");
-    let skip_suffix = Path::new("thala-domain").join("src").join("naming.rs");
     let mut out = Vec::new();
     for entry in WalkDir::new(&crates_dir).into_iter().filter_map(Result::ok) {
         let path = entry.path();
@@ -123,14 +122,50 @@ fn rust_sources() -> Vec<(String, String)> {
         if rel.components().nth(1).and_then(|c| c.as_os_str().to_str()) != Some("src") {
             continue;
         }
-        if path.ends_with(&skip_suffix) {
-            continue;
-        }
         let text = fs::read_to_string(path).expect("read rust source");
         out.push((rel.display().to_string(), text));
     }
     out.sort();
     out
+}
+
+fn rust_sources() -> Vec<(String, String)> {
+    let skip_suffix = Path::new("thala-domain").join("src").join("naming.rs");
+    crate_sources()
+        .into_iter()
+        .filter(|(rel, _)| !Path::new(rel).ends_with(&skip_suffix))
+        .collect()
+}
+
+fn declaration_macros(source: &str) -> Vec<String> {
+    let declaration =
+        Regex::new(r"\bpub\s+(?:struct|enum|trait)\b|\$vis").expect("valid declaration pattern");
+    let macro_start =
+        Regex::new(r"macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{").expect("valid macro pattern");
+    let mut violations = Vec::new();
+    for found in macro_start.captures_iter(source) {
+        let whole = found.get(0).expect("whole macro match");
+        let name = found.get(1).expect("macro name").as_str();
+        let mut depth = 1usize;
+        let mut end = whole.end();
+        for (offset, ch) in source[whole.end()..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = whole.end() + offset;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if declaration.is_match(&source[whole.end()..end]) {
+            violations.push(name.to_owned());
+        }
+    }
+    violations
 }
 
 // ---- 規則單元測試（以字串直接驗證掃描器本身）----
@@ -201,6 +236,22 @@ fn rust_sources_pass_naming_lint() {
 }
 
 #[test]
+fn no_declaration_macros() {
+    let violations: Vec<_> = crate_sources()
+        .into_iter()
+        .flat_map(|(label, text)| {
+            declaration_macros(&text)
+                .into_iter()
+                .map(move |name| format!("{label}: macro_rules! {name}"))
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "declaration macros found: {violations:#?}"
+    );
+}
+
+#[test]
 fn markdown_docs_pass_naming_lint() {
     let mut violations = Vec::new();
     for rel in MARKDOWN_FILES {
@@ -213,26 +264,15 @@ fn markdown_docs_pass_naming_lint() {
     );
 }
 
-/// 抽出規格 §4（「## 4. 核心型別」到「## 5. SQLite schema」之間）code block 內的 pub struct／enum／trait 名稱。
-fn spec_section4_type_names() -> Vec<String> {
+/// 抽出整份規格所有 code block 內的 pub struct／enum／trait 名稱。
+fn spec_type_names() -> Vec<String> {
     let text = normalize(
         &fs::read_to_string(repo_root().join("docs").join("m1-spec.md")).expect("read spec"),
     );
     let re = pub_type_regex();
-    let mut in_section = false;
     let mut in_fence = false;
     let mut names = Vec::new();
     for line in text.lines() {
-        if line.starts_with("## 4. ") {
-            in_section = true;
-            continue;
-        }
-        if line.starts_with("## 5. ") {
-            break;
-        }
-        if !in_section {
-            continue;
-        }
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             continue;
@@ -249,15 +289,19 @@ fn spec_section4_type_names() -> Vec<String> {
 }
 
 #[test]
-fn spec_section4_types_are_whitelisted() {
-    let names = spec_section4_type_names();
-    assert!(!names.is_empty(), "spec §4 code block 抽不到任何 pub 型別");
+fn spec_types_are_whitelisted() {
+    let names = spec_type_names();
+    assert!(!names.is_empty(), "規格 code block 抽不到任何 pub 型別");
+    assert_eq!(
+        names, EXACT_WHITELIST,
+        "白名單需等於整份規格 code block 型別集合"
+    );
     let rejected: Vec<String> = names
         .iter()
         .filter_map(|name| check_rust_name(name).map(|reason| format!("{name}: {reason}")))
         .collect();
     assert!(
         rejected.is_empty(),
-        "spec §4 型別未被 naming 規則接受: {rejected:#?}"
+        "規格型別未被 naming 規則接受: {rejected:#?}"
     );
 }

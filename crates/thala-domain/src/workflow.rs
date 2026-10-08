@@ -5,33 +5,18 @@ use crate::persona::Persona;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-macro_rules! public_enum {
-    ($name:ident { $($body:tt)* }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields, rename_all = "snake_case")]
-        pub enum $name { $($body)* }
-    };
-}
-
-macro_rules! public_struct {
-    ($name:ident { $($field:tt)* }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct $name { $($field)* }
-    };
-}
-
 pub type ProducerName = String;
 
-public_enum!(WorkflowKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum WorkflowKind {
     ClassifyChildren,
     MultiProducerIntegrate,
     CrossValidation,
     GenerateSelect,
     CompareTournament,
     SatisfyUntilDone,
-});
-impl Copy for WorkflowKind {}
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,59 +30,73 @@ pub struct Workflow {
     pub bindings: Vec<ArtifactEvidenceBinding>,
 }
 
-public_struct!(ProducerRole {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerRole {
     pub name: ProducerName,
     pub persona: Persona,
     pub input: ProducerInput,
     pub output: ProducerOutput,
-});
+}
 
-public_enum!(ProducerInput {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum ProducerInput {
     Spec,
     CandidateOf(ProducerName),
     TerminalOutputOf(ChildName),
     AllChildren,
     AllProducers,
     ShipCandidate,
-});
+}
 
-public_enum!(ProducerOutput {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum ProducerOutput {
     Candidate,
     Review,
     Plan,
-});
-impl Copy for ProducerOutput {}
+}
 
-public_struct!(ChildClaimDeclaration {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildClaimDeclaration {
     pub name: ChildName,
     pub workflow: WorkflowIdentity,
     pub spec_template: String,
-});
+}
 
-public_enum!(FanInMember {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum FanInSet {
     Children,
     Producers,
-    Reviews
-});
-impl Copy for FanInMember {}
-pub type FanInSet = BTreeSet<FanInMember>;
+    Reviews,
+}
 
-public_enum!(FanIn {
-    AllOf { of: FanInSet },
-});
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum FanIn {
+    AllOf { of: BTreeSet<FanInSet> },
+}
 
-public_struct!(SelectionContract {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectionContract {
     pub selector: ProducerName,
     pub criteria: Vec<AcceptanceCriterionId>,
-});
+}
 
-public_enum!(ComparisonSchedule {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum ComparisonSchedule {
     RoundRobin,
-    SingleElimination
-});
-impl Copy for ComparisonSchedule {}
+    SingleElimination,
+}
 
-public_enum!(KindParams {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum KindParams {
     ClassifyChildren {
         classifier: ProducerName,
     },
@@ -116,17 +115,21 @@ public_enum!(KindParams {
         comparisons: ComparisonSchedule,
     },
     SatisfyUntilDone {},
-});
+}
 
-public_enum!(BindingSource {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum BindingSource {
     Producer(ProducerName),
     Child(ChildName),
-});
+}
 
-public_struct!(ArtifactEvidenceBinding {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactEvidenceBinding {
     pub from: BindingSource,
     pub satisfies: Vec<AcceptanceCriterionId>,
-});
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -294,14 +297,15 @@ pub enum WorkflowError {
     SelectorNotProducer,
 }
 
-public_enum!(TaskClass {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum TaskClass {
     ComplexIssueDecomposition,
     Research,
     RefactorAlternatives,
     EvaluationComparison,
     NormalDevelopment,
-});
-impl Copy for TaskClass {}
+}
 
 pub fn default_workflow(task_class: TaskClass) -> WorkflowKind {
     match task_class {
@@ -313,10 +317,12 @@ pub fn default_workflow(task_class: TaskClass) -> WorkflowKind {
     }
 }
 
-public_struct!(RoutingOverride {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingOverride {
     pub proposed: WorkflowKind,
     pub reason: NonEmptyString,
-});
+}
 
 pub fn route(task_class: TaskClass, override_: Option<&RoutingOverride>) -> WorkflowKind {
     override_.map_or_else(|| default_workflow(task_class), |value| value.proposed)
@@ -343,7 +349,7 @@ pub(crate) fn test_satisfy_until_done() -> Workflow {
         ],
         children: Vec::new(),
         fan_in: FanIn::AllOf {
-            of: BTreeSet::from([FanInMember::Producers]),
+            of: BTreeSet::from([FanInSet::Producers]),
         },
         params: KindParams::SatisfyUntilDone {},
         bindings: vec![ArtifactEvidenceBinding {
@@ -380,7 +386,7 @@ mod tests {
             (
                 "classify_children",
                 include_str!("../tests/fixtures/workflow/classify_children.json"),
-                "1f97a4b9499fe2545a078e9ff0bec59d7f0245f98c88a7c04914341db0a4aad5",
+                "efc60c4f54b6b6f9da066eaf5719f35c0796de58b543039b90958ff928b8a760",
             ),
             (
                 "multi_producer_integrate",
@@ -410,7 +416,7 @@ mod tests {
             (
                 "nested",
                 include_str!("../tests/fixtures/workflow/nested.json"),
-                "2ee98ff7cf84dce7c329913a066daa9c022dc83c73aff9b391ad7717c1ff6dfb",
+                "5da3bce93cdd5b0e7470d5a36e0b2ad8641e351f3ee9391cd8b3d5c44324db5f",
             ),
             (
                 "chained",

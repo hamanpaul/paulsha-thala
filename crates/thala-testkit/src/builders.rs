@@ -789,7 +789,9 @@ pub fn assert_facts_well_formed(facts: &ClaimFacts) {
 }
 
 /// Write a deterministic store fixture, including rows that the domain fixture intentionally
-/// summarizes (evidence origin jobs and merge-queue claims).
+/// summarizes (evidence origin jobs and merge-queue claims). The returned facts are the
+/// materialized projection: they include fixture dependency rows, the store cursor, and resource
+/// values derived from persisted jobs, budgets, and snapshots.
 ///
 /// This helper lives in testkit so the public store fixture writer never invents historical rows.
 pub fn write_claim_facts_fixture(
@@ -974,7 +976,9 @@ fn materialize_evidence_origin_jobs(
     Ok(())
 }
 
-/// 純 facts 路與 SQLite 寫入、回讀路的一致性斷言（§11）。
+/// Compare derivation over materialized facts with derivation over SQLite-loaded facts (§11).
+/// Caller-only configuration/runtime inputs are supplied to both paths where the schema has no
+/// authoritative row; persisted fields remain asserted against the loaded values.
 pub fn assert_both_paths(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,

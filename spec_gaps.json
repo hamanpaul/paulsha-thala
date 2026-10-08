@@ -180,7 +180,7 @@
       "topic": "Child name persistence",
       "gap": "The classify_children fixture gives child_a and child_b the same workflow identity, while the claims schema stores a workflow identity and parent_claim_id but no ChildName binding.",
       "current_behavior": "load_claim_facts returns InvalidData when more than one child declaration matches a persisted child workflow identity; it does not silently assign the first declaration name.",
-      "needed_from_orchestrator": "Specify the authoritative persisted mapping from each child ClaimId to its declared ChildName."
+      "needed_from_orchestrator": "Specify the authoritative persisted mapping from each child ClaimId to its declared ChildName before WP12/WP13 seed real classify_children child rows."
     },
     {
       "id": "wp11-gap-08",
@@ -205,6 +205,30 @@
       "gap": "Cross-crate store roundtrip fixtures need a bulk writer, while testkit must create valid evidence-origin job and merge-queue claim rows that ClaimFacts does not fully describe.",
       "current_behavior": "The store bulk writer is doc-hidden and does not fabricate historical rows; testkit explicitly materializes fixture-only evidence-origin jobs and queue claims/events before comparing loaded facts.",
       "needed_from_orchestrator": "Define the supported test-fixture API boundary, including whether this cross-crate bulk writer remains doc-hidden public API or moves behind a dedicated test support mechanism."
+    },
+    {
+      "id": "wp11-gap-11",
+      "spec_ref": "§2.3 facts.rs / §4 facts.rs ClaimFacts.current_runtime_instance_id / §13.4 WP7",
+      "topic": "Current runtime instance authority",
+      "gap": "The schema has no daemon runtime identity row, but ClaimFacts requires a current_runtime_instance_id used when comparing a job result's runtime binding.",
+      "current_behavior": "load_claim_facts leaves current_runtime_instance_id empty to represent unavailable external state; assert_both_paths supplies the fixture's runtime identity to both derivations.",
+      "needed_from_orchestrator": "Define a caller-injected runtime input or change the domain field to represent absence explicitly before production admission uses this fact."
+    },
+    {
+      "id": "wp11-gap-12",
+      "spec_ref": "§2.3 thala-testkit builders.rs / §11 C facts_assembly.rs",
+      "topic": "assert_both_paths materialized-facts semantics",
+      "gap": "The SQLite fixture writer adds required origin-job and queue rows, allocates the observed sequence, and derives resource counts; some runtime/configuration facts have no schema authority.",
+      "current_behavior": "assert_both_paths runs the pure derivation over the materialized fixture facts used for the store write, compares every reconstructable field, and overlays only recorded schema gaps on the loaded facts before deriving both paths.",
+      "needed_from_orchestrator": "Confirm this materialized-facts comparison contract and align §11 or WP14 wording; callers must represent persisted running jobs with rows rather than setting count-only resource values."
+    },
+    {
+      "id": "wp11-gap-13",
+      "spec_ref": "§4 SnapshotBody::PullRequest / §5 snapshots / §6 ClaimFacts.snapshots",
+      "topic": "Pull request snapshot ownership",
+      "gap": "PullRequest snapshot bodies contain a number but no repo, branch, or claim identity, unlike GitTargetTip bodies which carry repo and branch.",
+      "current_behavior": "load_claim_facts includes a PullRequest snapshot only when its number matches a successful CreatePullRequest result for that claim; target-tip snapshots are matched directly by repo and branch.",
+      "needed_from_orchestrator": "Confirm the operation-result number as the ownership binding or add an explicit repo/branch/claim association to PullRequest snapshot data."
     }
   ]
 }

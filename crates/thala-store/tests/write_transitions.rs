@@ -179,11 +179,13 @@ fn git_job_result_and_ledger_writes_persist_once() {
         used_skills: Vec::new(),
         result_seq: Seq(112),
     };
+    let mut stale_job = job.clone();
+    stale_job.stage_contract_digest = Digest::of("stale-stage-contract");
     assert_eq!(
-        thala_store::write::accept_job_result(&connection, &job, &result).unwrap(),
+        thala_store::write::accept_job_result(&connection, &stale_job, &result).unwrap(),
         thala_domain::job::ResultAcceptance::Applied
     );
-    assert!(thala_store::write::accept_job_result(&connection, &job, &result).is_err());
+    assert!(thala_store::write::accept_job_result(&connection, &stale_job, &result).is_err());
     assert_eq!(
         load_job_results(&connection, &facts.claim.id).unwrap(),
         [result]
@@ -365,7 +367,7 @@ fn admit_atomically_persists_queue_event_and_derived_approval() {
     let (connection, facts, derived) = derived_approval_fixture();
     let step = admitted_step(&facts, derived);
     let requested = Ok(Box::new(step.actions()[0].clone()));
-    thala_store::write::admit(&connection, &facts, &step, &requested, &step.trace).unwrap();
+    thala_store::write::admit(&connection, &facts, &step, &requested).unwrap();
 
     let decisions = load_decisions(&connection, &facts.claim.id).unwrap();
     let persisted = decisions
@@ -385,8 +387,7 @@ fn admit_rolls_back_queue_event_when_p4_rejects_derived_approval() {
     }
     let step = admitted_step(&facts, derived);
     let requested = Ok(Box::new(step.actions()[0].clone()));
-    let error =
-        thala_store::write::admit(&connection, &facts, &step, &requested, &step.trace).unwrap_err();
+    let error = thala_store::write::admit(&connection, &facts, &step, &requested).unwrap_err();
     assert!(
         error.to_string().contains("P4"),
         "unexpected error: {error}"

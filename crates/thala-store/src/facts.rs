@@ -18,7 +18,9 @@ use thala_domain::evidence::{
 };
 use thala_domain::facts::{ChildClaimFact, ClaimFacts};
 use thala_domain::gate::Gate;
-use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationResult, MergeReceipt};
+use thala_domain::git_operation::{
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult, MergeReceipt,
+};
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ClaimId, CommitId, DecisionId,
     EvidenceId, JobId, JudgmentId, LedgerEntryId, OperationId, RepoId, ReservationId, Seq,
@@ -453,7 +455,7 @@ fn runtime_from_parts(
                 .map_err(|_| StoreError::InvalidData("runtime group 為負值".into()))?,
             nonce,
         })),
-        _ => Err(StoreError::InvalidData("RuntimeEnvelope 欄位不完整".into())),
+        _ => Err(StoreError::InvalidData("執行環境資料欄位不完整".into())),
     }
 }
 
@@ -916,6 +918,22 @@ pub fn load_ledger(
 }
 
 pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFacts, StoreError> {
+    let transaction = connection.unchecked_transaction()?;
+    let facts = load_claim_facts_in_transaction(&transaction, id)?;
+    transaction.commit()?;
+    Ok(facts)
+}
+
+fn load_claim_facts_in_transaction(
+    connection: &Connection,
+    id: &ClaimId,
+) -> Result<ClaimFacts, StoreError> {
+    // The first read pins a single WAL snapshot for every fact assembled below.
+    let observed_seq: i64 = connection.query_row(
+        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
+    )?;
     let claim = load_claim_row(connection, id)?;
     let spec = load_spec(connection, &claim.spec.spec_id, claim.spec.version)?;
     let workflow = load_workflow(connection, &claim.workflow)?;
@@ -962,22 +980,14 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
     let judgments = load_judgments(connection, id)?;
     let budgets = load_budgets(connection, id)?;
     let ledger = load_ledger(connection, id)?;
-    let snapshots = load_latest_snapshots(connection)?;
-    let observed_seq: i64 = connection.query_row(
-        "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-        [],
-        |row| row.get(0),
-    )?;
-    let queue = load_queue(connection, &claim)?;
+    let snapshots = load_latest_snapshots(connection, &claim, &git_operations)?;
+    let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
     let resources = load_resources(connection, &authorization, &jobs, &budgets, &ledger)?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
-    let current_runtime_instance_id = jobs
-        .iter()
-        .filter_map(|job| job.last_runtime_envelope.as_ref())
-        .next_back()
-        .map(|envelope| envelope.runtime_instance_id.clone())
-        .unwrap_or_else(|| "runtime".into());
+    // The schema has no daemon runtime authority. The empty value marks this external fact as
+    // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
+    let current_runtime_instance_id = String::new();
     let gates = assemble_gates(plan.as_ref(), &evidence);
     Ok(ClaimFacts {
         claim,
@@ -1011,21 +1021,66 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
 
 fn load_latest_snapshots(
     connection: &Connection,
+    claim: &Claim,
+    git_operations: &[GitOperation],
 ) -> Result<BTreeMap<SnapshotKind, Snapshot>, StoreError> {
-    let mut statement =
-        connection.prepare("SELECT snapshot_id FROM snapshots ORDER BY observed_seq")?;
-    let ids = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut statement = connection.prepare(
+        "SELECT snapshot_id, kind, body_json FROM snapshots ORDER BY observed_seq, snapshot_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
     let mut snapshots = BTreeMap::new();
-    for id in ids {
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id?))?;
+    for row in rows {
+        let (id, kind, body_json) = row?;
+        let kind: SnapshotKind = decode(&format!("\"{kind}\""))?;
+        let body: SnapshotBody = decode(&body_json)?;
+        if !snapshot_belongs_to_claim(kind, &body, claim, git_operations) {
+            continue;
+        }
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id))?;
         snapshots.insert(snapshot.kind, snapshot);
     }
     Ok(snapshots)
 }
 
+fn snapshot_belongs_to_claim(
+    kind: SnapshotKind,
+    body: &SnapshotBody,
+    claim: &Claim,
+    git_operations: &[GitOperation],
+) -> bool {
+    match (kind, body) {
+        (SnapshotKind::GitTargetTip, SnapshotBody::GitTargetTip(target)) => {
+            target.repo == claim.repo && target.branch == claim.target_branch
+        }
+        (SnapshotKind::PullRequest, SnapshotBody::PullRequest { number, .. }) => {
+            git_operations.iter().any(|operation| {
+                if operation.kind != GitOperationKind::CreatePullRequest {
+                    return false;
+                }
+                matches!(
+                    &operation.result,
+                    Some(GitOperationResult::Succeeded {
+                        pr_number: Some(pr_number),
+                        ..
+                    }) if pr_number == number
+                )
+            })
+        }
+        (SnapshotKind::GitTargetTip | SnapshotKind::PullRequest, _) => false,
+        _ => true,
+    }
+}
+
 fn load_queue(
     connection: &Connection,
     claim: &Claim,
+    snapshots: &BTreeMap<SnapshotKind, Snapshot>,
 ) -> Result<thala_domain::merge_queue::MergeQueueView, StoreError> {
     let mut statement = connection.prepare(
         "SELECT claim_id, ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 ORDER BY ready_seq",
@@ -1054,7 +1109,7 @@ fn load_queue(
         },
         entries,
     };
-    let tip = load_latest_snapshots(connection)?
+    let tip = snapshots
         .get(&SnapshotKind::GitTargetTip)
         .and_then(|snapshot| match &snapshot.body {
             SnapshotBody::GitTargetTip(target)
@@ -1066,7 +1121,7 @@ fn load_queue(
         })
         .ok_or_else(|| {
             StoreError::InvalidData(format!(
-                "缺少 GitTargetTip snapshot：{}/{}",
+                "缺少目標分支 snapshot：{}/{}",
                 claim.repo, claim.target_branch
             ))
         })?;

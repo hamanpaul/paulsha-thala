@@ -1,9 +1,12 @@
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
-use thala_domain::git_operation::{GitOperation, GitOperationKind};
-use thala_domain::ids::{BudgetId, LedgerEntryId, OperationId, ReservationId, Seq};
+use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+use thala_domain::ids::{
+    BranchName, BudgetId, CommitId, LedgerEntryId, OperationId, RepoId, ReservationId, Seq,
+};
 use thala_domain::next_step::derive_next_step;
 use thala_domain::ports::DeterministicFallback;
-use thala_domain::snapshot::SnapshotKind;
+use thala_domain::ship_candidate::TargetTip;
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts::load_claim_facts;
 use thala_testkit::builders::{
@@ -126,6 +129,99 @@ fn missing_target_tip_snapshot_is_an_explicit_store_error() {
     let error = load_claim_facts(&connection, &facts.claim.id).unwrap_err();
     assert!(matches!(
         error,
-        StoreError::InvalidData(message) if message.contains("GitTargetTip")
+        StoreError::InvalidData(message) if message.contains("目標分支 snapshot")
     ));
+}
+
+#[test]
+fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
+    let own_tip = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
+    for (repo, branch, commit, seq) in [
+        ("other/repo", "main", "foreign-repo", 900),
+        ("org/repo", "release", "foreign-branch", 901),
+    ] {
+        let snapshot = Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            Seq(seq),
+            SnapshotBody::GitTargetTip(TargetTip {
+                repo: RepoId::from(repo),
+                branch: BranchName::from(branch),
+                commit: CommitId::from(commit),
+            }),
+        )
+        .unwrap();
+        thala_store::write::insert_snapshot(&connection, &snapshot).unwrap();
+    }
+    let own_pull_request = Snapshot::new(
+        SnapshotKind::PullRequest,
+        Seq(902),
+        SnapshotBody::PullRequest {
+            number: 78,
+            head: CommitId::from("own-pr-head"),
+            reviews: Vec::new(),
+            comments: Vec::new(),
+            state: "open".into(),
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &own_pull_request).unwrap();
+    let foreign_pull_request = Snapshot::new(
+        SnapshotKind::PullRequest,
+        Seq(903),
+        SnapshotBody::PullRequest {
+            number: 77,
+            head: CommitId::from("foreign-pr-head"),
+            reviews: Vec::new(),
+            comments: Vec::new(),
+            state: "open".into(),
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &foreign_pull_request).unwrap();
+    thala_store::write::insert_git_operation(
+        &connection,
+        &GitOperation {
+            id: OperationId::from("claim-pull-request"),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreatePullRequest,
+            expected_source: None,
+            expected_target: None,
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            requested_seq: Seq(904),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: Some(78),
+                completed_seq: Seq(905),
+            }),
+        },
+    )
+    .unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(
+        loaded.snapshots.get(&SnapshotKind::GitTargetTip),
+        Some(&own_tip)
+    );
+    assert_eq!(loaded.merge_queue.current_tip, CommitId::from("T0"));
+    assert!(matches!(
+        loaded
+            .snapshots
+            .get(&SnapshotKind::PullRequest)
+            .map(|snapshot| &snapshot.body),
+        Some(SnapshotBody::PullRequest { number: 78, .. })
+    ));
+}
+
+#[test]
+fn store_does_not_infer_current_runtime_instance_from_historical_jobs() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert!(loaded.current_runtime_instance_id.is_empty());
 }

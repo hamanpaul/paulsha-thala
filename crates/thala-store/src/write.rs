@@ -198,7 +198,7 @@ pub(crate) fn insert_workflow_tx(
 ) -> Result<(), StoreError> {
     workflow
         .validate()
-        .map_err(|errors| StoreError::InvalidData(format!("workflow 無效：{errors:?}")))?;
+        .map_err(|_| StoreError::InvalidData("workflow 定義不符合領域規則".into()))?;
     let identity = identity_text(&workflow.identity())?;
     let definition = json(workflow)?;
     let existing: Option<String> = tx
@@ -885,15 +885,27 @@ pub fn accept_job_result(
     job: &Job,
     result: &JobResult,
 ) -> Result<ResultAcceptance, StoreError> {
-    immediate(connection, |tx| accept_job_result_tx(tx, job, result))
+    immediate(connection, |tx| {
+        accept_job_result_tx(tx, &job.r#ref, result)
+    })
 }
 
 pub(crate) fn accept_job_result_tx(
     tx: &Transaction<'_>,
-    job: &Job,
+    job_ref: &thala_domain::job::JobRef,
     result: &JobResult,
 ) -> Result<ResultAcceptance, StoreError> {
-    let acceptance = compare_job_result(job, result);
+    let claim_id: String = tx.query_row(
+        "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+        params![job_ref.job.as_ref(), job_ref.attempt],
+        |row| row.get(0),
+    )?;
+    let claim_id = ClaimId::from(claim_id);
+    let stored_job = crate::facts::load_jobs(tx, &claim_id)?
+        .into_iter()
+        .find(|stored| stored.r#ref == *job_ref)
+        .ok_or_else(|| StoreError::InvalidData("job 不存在".into()))?;
+    let acceptance = compare_job_result(&stored_job, result);
     let (outcome, payload, failure) = match &result.outcome {
         JobOutcome::Completed { payload } => ("completed", Some(json(payload)?), None),
         JobOutcome::Failed(class) => ("failed", None, Some(enum_tag(class)?)),
@@ -985,17 +997,16 @@ pub fn admit(
     facts: &ClaimFacts,
     step: &thala_domain::next_step::NextStep,
     requested: &thala_domain::projection::RequestedAction,
-    trace: &thala_domain::next_step::DerivationTrace,
 ) -> Result<(), StoreError> {
     thala_domain::projection::admit(step, requested)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     immediate(connection, |tx| {
-        if let Some(event) = &trace.queue_event {
+        if let Some(event) = &step.trace.queue_event {
             let key =
                 merge_queue::key_for(facts.claim.repo.clone(), facts.claim.target_branch.clone());
             merge_queue::apply(tx, &key, event)?;
         }
-        if let Some(kind) = &trace.derived_approval {
+        if let Some(kind) = &step.trace.derived_approval {
             let seq = Seq(allocate_seq(tx)? as u64);
             let decision = Decision {
                 id: DecisionId::from(format!("derived-approval-{}", seq.0)),
@@ -1100,7 +1111,7 @@ fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(),
                     result.binding.job.job, result.binding.job.attempt
                 ))
             })?;
-        accept_job_result_tx(tx, job, result)?;
+        accept_job_result_tx(tx, &job.r#ref, result)?;
     }
     for judgment in &facts.judgments {
         insert_judgment_tx(tx, judgment)?;

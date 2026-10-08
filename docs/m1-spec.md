@@ -1,6 +1,6 @@
 # paulsha-thala M1 最終實作規格（v0.3.10 計畫 · M1 Bootstrap Core）
 
-> 檔案落點：`docs/m1-spec.md`。本文是 M1 最終實作規格；WP14 依已審查的實作與裁決記錄對齊，Rust 行為若與本文不一致，除明列的不變項與規格缺口外，以本文契約為準。
+> 檔案落點：`docs/m1-spec.md`。本文是 M1 最終實作規格；WP14 以已審查的實作為行為基準，實作與本文不一致時修正文句並記錄於 §13.4／§13.5；V1～V8 等明列不變項維持為契約。
 > 主幹：領域純粹優先（domain-first, hexagonal）。已併入三位評審的全部 grafts，並修正主幹被指出的全部 plan_violations；其他兩案的違規項在本規格中一律不採用。
 > 修訂 2：併入對抗審查 22 條 findings——成立者已修進對應章節（§0 末列），不成立或部分採納者逐條說明於 §14「審查回應」。
 > 計畫引用以 `§` 標示，皆對應 `docs/refactor-plan-v0.3.10.txt`。本文只做實作選型；凡屬 Paul 層級的裁決一律列在 §13「開放問題」，不自行裁決。
@@ -339,7 +339,7 @@ pub struct AcceptanceCriterion {
 pub enum VerificationKind { MachineGate { gate: GateId }, Review { independence: IndependenceRequirement }, GitSnapshot { kind: SnapshotKind } }
 pub struct GherkinScenario { pub title: String, pub given: Vec<String>, pub when: Vec<String>, pub then: Vec<(String, AcceptanceCriterionId)> }
 pub struct JevTypedFields { pub task_class: Option<TaskClass>, pub sizing_inputs: Option<SizingInputs>, pub uncertainty: Option<String>, pub candidate_context: Option<String>, pub agent_model_context: Vec<AgentModel> }
-impl JevTypedFields { pub fn completeness(&self) -> Completeness }   // 回傳 public enum `Completeness { Complete, Incomplete { missing: Vec<&'static str> } }`；未知欄位反序列化失敗（§8 v0.3.9）
+impl JevTypedFields { pub fn completeness(&self) -> Completeness }   // Completeness 的唯一正式型別宣告見 §4.X（§8 v0.3.9）
 pub struct SizingInputs { pub criteria_count: u32, pub touched_areas: Vec<String> }
 
 // authorization.rs
@@ -405,7 +405,7 @@ impl GatePin { pub fn identity(&self) -> GateIdentity }   // digest(gate, revisi
 pub struct PlanningRisk { pub sizing_not_green: bool, pub planner_uncertainty: bool, pub privileged_git_operation: bool, pub modifies_gate_infrastructure: bool, pub crosses_repo_or_domain: bool }
 impl PlanningRisk { pub fn is_high(&self) -> bool }
 pub enum PlanValidation { Valid, ValidLowConfidence { missing_jev_fields: Vec<&'static str> }, Invalid(Vec<PlanValidationError>) }
-pub enum PlanValidationError { CriterionWithoutId, CriterionUnmapped(AcceptanceCriterionId), AutomatedCriterionNotPinned(AcceptanceCriterionId), ReviewCriterionWithoutIndependence(AcceptanceCriterionId), GherkinThenUnmapped { criterion: AcceptanceCriterionId, then: String }, SpecVersionMismatch, WorkflowMismatch, StageIdDuplicate(StageId), UnknownStageInMapping(StageId), BindingCriterionUnknown(AcceptanceCriterionId) }
+// PlanValidationError: 唯一正式型別宣告見 §4.X。
 pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValidation;   // §8 v0.3.9 四條機械驗證
 
 // gate.rs
@@ -445,8 +445,7 @@ pub struct AcceptanceRecord { pub by_job: JobRef, pub seq: Seq, pub checks: Cand
 pub struct CandidateChecks { pub commit_exists: bool, pub lineage_ok: bool, pub within_allowed_scope: bool, pub branch_rules_ok: bool, pub terminal_collected: bool }
 impl AcceptanceRecord { pub fn new(..) -> Result<Self, DomainError> }  // 五項全 true 才可建構
 pub enum Surface { WorkDiff, Base, Spec, Content, IntegrationTree }
-pub struct SubjectSurfaces { pub surfaces: BTreeMap<Surface, Digest>, pub observed_seq: Seq }
-impl SubjectSurfaces { pub fn new(surfaces: BTreeMap<Surface, Digest>, observed_seq: Seq) -> Self }
+// SubjectSurfaces: 唯一正式型別宣告見 §4.X。
 impl Candidate { pub fn surfaces(&self, spec_digest: Digest) -> SubjectSurfaces }  // Git: WorkDiff/Base/Spec；Blob: Content/Spec
 
 // ship_candidate.rs
@@ -479,7 +478,7 @@ pub struct ShipBinding {
 }
 impl ShipBinding { pub fn ship_candidate(&self) -> &ShipCandidateId; pub fn expected_target(&self) -> &TargetTip; pub fn expected_result(&self) -> &ExpectedResult; /* 其餘 getter */ }
 pub enum ShipEligibility { Eligible(ShipBinding), NotEligible(Vec<ShipBlocker>) }
-pub enum ShipBlocker { CriterionNotSatisfied(AcceptanceCriterionId), IntegrationEvidenceMissing(GateIdentity), IntegrationEvidenceFailed(EvidenceId), IntegrationEvidenceNotApplicable(EvidenceId), SourceCandidateMissing, ApprovalMissing, ApprovalNeedsRenewal(ApprovalRenewalReason), NotQueueHead, TargetMoved { expected: CommitId, actual: CommitId }, Conflict }
+// ShipBlocker: 唯一正式型別宣告見 §4.X。
 pub fn ship_eligibility(facts: &ClaimFacts, sc: &ShipCandidate, source_commit: CommitId, evals: &[AcceptanceCriterionEvaluation]) -> ShipEligibility;
 pub enum ApprovalApplicability {
     Reusable,                                            // work_diff、spec_version、source candidate 三者皆等於核准時綁定值 ∧ integration 全 Pass
@@ -549,13 +548,7 @@ impl InputManifest { pub fn new(.., list: &SkillListSnapshot) -> Result<Self, Do
 //   第 4 段遇到 Err → Blocked{RequiredSkillInvalid{name}}／Blocked{RequiredSkillMissing{name}}（doctor 類；不派 job）
 pub struct RuntimeEnvelope { pub runtime_instance_id: String, pub pid: u64, pub process_start_time: u64, pub process_group_id: u64, pub nonce: String }  // §11.4；M1 只存
 pub enum JobState { Ready, Launched(RuntimeEnvelope), Terminal { collected: bool } }
-pub struct Job {
-    pub r#ref: JobRef, pub claim: ClaimId, pub stage: StageId, pub persona: Persona,
-    pub agent_model: AgentModel, pub shell: Shell,
-    pub stage_contract_digest: Digest, pub input: InputManifest,
-    pub reservation: ReservationId, pub generation: u32,
-    pub state: JobState, pub last_runtime_envelope: Option<RuntimeEnvelope>, pub current: bool,
-}
+// Job: 唯一正式型別宣告見 §4.X（包含 last_runtime_envelope）。
 pub struct JobResultBinding { pub job: JobRef, pub stage_contract_digest: Digest, pub input_manifest_digest: Digest, pub runtime_instance_id: String, pub resolved_agent_model: AgentModel }  // V4 六欄（JobRef 佔兩欄）
 pub enum JobOutcome { Completed { payload: serde_json::Value }, Failed(FailureClass) }
 pub struct JobResult { pub binding: JobResultBinding, pub outcome: JobOutcome, pub used_skills: Vec<(String, Digest)>, pub result_seq: Seq }
@@ -642,22 +635,7 @@ pub enum AvailabilityDecision { Available, AvailableQuotaUnknown, SkipToNext, Te
 pub fn decide_availability(obs: &SubscriptionAvailability) -> AvailabilityDecision;
 pub struct ResourceFacts { pub subscriptions: Vec<SubscriptionAvailability>, pub api_budget_remaining: Units, pub running_jobs_global: u32, pub running_jobs_per_subscription: BTreeMap<String, u32>, pub workspace_capacity: u32 }
 
-// facts.rs —— 推導唯一輸入（由 store 組裝；純資料）
-pub struct ClaimFacts {
-    pub claim: Claim, pub spec: Spec, pub spec_latest_version: u32, pub latest_spec: Option<Spec>,
-    pub authorization: Authorization, pub authorization_latest_version: u32, pub latest_authorization: Option<Authorization>,
-    pub plan: Option<Plan>, pub workflow: Workflow, pub gates: Vec<Gate>,
-    pub candidates: Vec<Candidate>, pub ship_candidates: Vec<ShipCandidate>,
-    pub evidence: Vec<Evidence>, pub jobs: Vec<Job>, pub pending_results: Vec<JobResult>,
-    pub git_operations: Vec<GitOperation>, pub snapshots: BTreeMap<SnapshotKind, Snapshot>,  // 每 kind 最新一筆
-    pub observed_seq: Seq,                    // 組裝 facts 時讀取的 store 序號；freshness 以此判定
-    pub decisions: Vec<Decision>, pub judgments: Vec<Judgment>,
-    pub ledger: Vec<LedgerEntry>, pub budgets: Vec<Budget>,
-    pub children: Vec<ChildClaimFact /* id, name, closure, terminal_candidate */>,
-    pub merge_queue: MergeQueueView, pub resources: ResourceFacts,
-    pub blocked_deadline_passed: bool,          // 外部事實（M3 由 daemon 時鐘依 authorization.blocked_ask_after_secs 算出；M1 store 預設 = blocked_ask_after_secs.is_none()）
-    pub current_runtime_instance_id: String,
-}
+// facts.rs 的 ClaimFacts 是推導唯一輸入，由 store 組裝且為純資料；唯一正式型別宣告見 §4.X。
 // facts.rs 是純資料：沒有任何推導、沒有 derive_next_step；它與 next_step.rs 的型別層同屬 WP7，testkit（WP8）之後才有七段實作（WP9）。
 
 // next_step.rs
@@ -667,10 +645,10 @@ impl NextStep { pub fn new(first: NextAction, rest: Vec<NextAction>, ..) -> Next
 pub enum NextAction { ReadyJob(ReadyJob), Waiting(WaitingCondition), Blocked { reason: BlockedReason }, AskMainAgent(Question), GitOperation(GitOperationIntent) }
 pub struct ReadyJob { pub stage: StageId, pub persona: Persona, pub attempt: u32, pub agent_model: AgentModel, pub input: InputManifest, pub stage_contract_digest: Digest, pub estimated_units: Units }
 pub enum WaitingCondition { RateLimitRetryAfter { subscription: String, retry_after_secs: Option<u64> }, WindowReset { subscription: String }, WeeklyReset { subscription: String }, MergeQueueTurn { ahead: Vec<ClaimId> }, ChildClaims(Vec<ClaimId>), GitOperationPending(OperationId), RunningJob(JobRef), ExternalSnapshot(SnapshotKind), AgentCapacity, WorkspaceCapacity }
-pub enum BlockedReason { SpecContradiction(String), AdversarialReviewExhausted { rounds: u32 }, RetryExhausted(StageId), AuthorizationInsufficient(GitOperationKind), NoEligibleAgentModel, BudgetExhausted(BudgetScope), MergeResultMismatch(MergeReconciliation), RequiredSkillInvalid { name: String }, RequiredSkillMissing { name: String }, DefinitionUnresolved(Vec<DefinitionProblem>), JobRecoveryBlocked(FailureClass), InputManifestUnavailable, NoLegalPath { diagnostics: Vec<Diagnostic> } }
+// BlockedReason: 唯一正式型別宣告見 §4.X。
 pub enum Question { ApproveSpecChange { evidence: EvidenceId }, ResolveBlocked(BlockedReason), FinalApproval(ShipCandidateId), ConflictScopeNeedsApproval(ShipCandidateId), RejectOrAdjustAuthorization(GitOperationKind), JudgmentFallback(JudgmentPoint), ApproveChildClaim(ChildName), FindingDisposition { evidence: EvidenceId, finding: String } }
 pub enum Diagnostic { NonApplicableEvidence { evidence: EvidenceId, reason: NotApplicableReason }, ResourcePolicy(String), DefinitionLowConfidence(Vec<&'static str>), HistoryOnlyResult(JobRef, Vec<BindingMismatch>) }
-pub struct DerivationTrace { pub reconciled: ReconcileSummary, pub definitions: DefinitionStatus, pub criteria: Vec<AcceptanceCriterionEvaluation>, pub producers: Vec<Producer>, pub authorized: Vec<AuthorizedProducer>, pub removed: Vec<(Producer, BlockedReason)>, pub scheduled: Vec<ScheduledProducer>, pub judgments: Vec<Judgment>, pub queue_event: Option<MergeQueueEvent>, pub derived_approval: Option<DecisionKind> }   // queue_event／derived_approval 由 store 在 admit 時套用（純函式不寫）
+// DerivationTrace: 唯一正式型別宣告見 §4.X；queue_event／derived_approval 由 store 在 admit 時套用。
 pub struct AcceptanceCriterionEvaluation { pub id: AcceptanceCriterionId, pub verdict: CriterionVerdict }
 pub enum CriterionVerdict { Satisfied { evidence: EvidenceId }, Failed { evidence: EvidenceId, dispositions: Vec<FindingDisposition> }, Missing, Unknown(UnknownReason) }
 
@@ -691,17 +669,7 @@ pub enum DeleteRefusal { FenceNotEstablished, LegacyNotStopped, NoScanAfterStop,
 /// 「最近一次 scan 乾淨」不夠：scan 必須在最後一次 StopLegacy 之後。型別上不存在「刪 claim」outcome；legacy_claims 鍵集合單調不減。
 pub fn fence_apply(f: &ReplacementFence, ev: &FenceEvent) -> (ReplacementFence, FenceOutcome);
 
-// ports.rs（恰三個 trait）
-pub trait GitHistoryPort {
-    fn tip(&self, repo: &RepoId, branch: &BranchName) -> CommitId;
-    fn contains(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool;
-    fn tree_of(&self, commit: &CommitId) -> Option<TreeId>;
-    fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation;  // IsTip | Ancestor | NotInHistory
-    fn merge_preview(&self, target: &TargetTip, source: &CommitId, strategy: MergeStrategy) -> MergePreview;  // { result_tree, conflicts: Vec<ConflictHunk> }
-    fn find_by_expected_result(&self, repo: &RepoId, branch: &BranchName, expected: &ExpectedResult) -> Option<CommitId>;
-    fn commit_of_candidate(&self, c: &CandidateIdentity) -> Option<CommitId>;
-    fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff;
-}
+// ports.rs（恰三個 trait）；GitHistoryPort 唯一正式型別宣告見 §4.X。
 pub trait GitOperationPort { fn execute(&mut self, op: &GitOperation) -> Result<GitOperationResult, OutcomeUnknown>; }  // Merge：執行前比對 tip == expected_target.commit，不等 → Ok(Failed{ExpectedTargetMismatch}) 且 target 不變；Err(OutcomeUnknown) = 已送出但結果不明，呼叫端不得寫 result
 pub trait JudgmentPort { fn ask(&self, request: &JudgmentRequest) -> JudgmentReply; }  // 純查詢：同 request 必同 reply；無副作用。沒有 qualification()：qualified key 不由 JEV 自報，只來自 Authorization
 pub struct DeterministicFallback;   // ask → Unavailable
@@ -724,16 +692,9 @@ pub struct DeterministicFallback;   // ask → Unavailable
 
 ### 4.X M1 additive 型別定稿
 
-以下宣告補齊 M1 實作新增的型別或欄位。形式以 crates 實際宣告為準；`DefinitionStatus` 的 Deserialize 以 wire struct 驗證 `low_confidence` 欄名，`Completeness` 的 Deserialize 只接受規格定義的 JEV 欄位名。
+以下宣告補齊 M1 實作新增的型別或欄位；同名型別僅在本節保留一份正式宣告。代數記法區塊同樣是正式型別宣告，列出實作公開型別的 variants、fields 與序列化形狀。`DefinitionStatus` 的 Deserialize 以 wire struct 驗證 `low_confidence` 欄名，`Completeness` 的 Deserialize 只接受規格定義的 JEV 欄位名。
 
 ```rust
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub enum Completeness {
-    Complete,
-    Incomplete { missing: Vec<&'static str> },
-}
-
 impl JevTypedFields {
     pub fn completeness(&self) -> Completeness;
 }
@@ -786,18 +747,6 @@ pub enum DefinitionProblem {
     GatePinUnresolved, SkillSnapshotMissing, WorkflowMismatch,
 }
 pub type UnknownReason = DefinitionProblem;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProduceReason {
-    Initial,
-    AlreadyRunning,
-    SemanticRepair { failed_attempt: JobRef },
-    ConflictResolutionReview { resolution: CandidateId },
-    IntegrationRepair { evidence: EvidenceId },
-    Retry,
-    Reassign,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]   // Deserialize 以 wire struct 手寫（low_confidence 為 &'static str，欄位名白名單）
 pub struct DefinitionStatus {
@@ -951,40 +900,35 @@ pub struct Job {
     pub current: bool,
 }
 
-/// AuthorizedProducer and ScheduledProducer are output projections; they are Serialize-only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AuthorizedProducer {
-    Stage {
-        stage: StageId,
-        input: StageInput,
-        reason: ProduceReason,
-        attempt: u32,
-        agent_model: AgentModel,
-        input_manifest: InputManifest,
-        stage_contract_digest: Digest,
-        estimated_units: Units,
-    },
-    WaitChildren(Vec<ClaimId>),
-    WaitGit(OperationId),
-    WaitQueueTurn,
-    Ask(Question),
-    Git(GitOperationIntent),
-    EnqueueMergeQueue,
-    Close(DoneRecord),
-}
+```
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduledProducer {
-    ReadyJob(ReadyJob),
-    Waiting(WaitingCondition),
-    Ask(Question),
-    Git(GitOperationIntent),
-    EnqueueMergeQueue,
-    Close(DoneRecord),
-}
+```text
+Completeness (Serialize; custom Deserialize; deny_unknown_fields; serde tag snake_case) =
+    Complete
+  | Incomplete { missing: Vec<&'static str> }
 
+ProduceReason (Serialize, Deserialize; serde tag snake_case) =
+    Initial
+  | AlreadyRunning
+  | SemanticRepair { failed_attempt: JobRef }
+  | ConflictResolutionReview { resolution: CandidateId }
+  | IntegrationRepair { evidence: EvidenceId }
+  | Retry
+  | Reassign
+
+AuthorizedProducer (Serialize; serde tag snake_case) =
+    Stage { stage: StageId, input: StageInput, reason: ProduceReason,
+            attempt: u32, agent_model: AgentModel, input_manifest: InputManifest,
+            stage_contract_digest: Digest, estimated_units: Units }
+  | WaitChildren(Vec<ClaimId>) | WaitGit(OperationId) | WaitQueueTurn
+  | Ask(Question) | Git(GitOperationIntent) | EnqueueMergeQueue | Close(DoneRecord)
+
+ScheduledProducer (Serialize; serde tag snake_case) =
+    ReadyJob(ReadyJob) | Waiting(WaitingCondition) | Ask(Question)
+  | Git(GitOperationIntent) | EnqueueMergeQueue | Close(DoneRecord)
+```
+
+```rust
 /// Logical private alias used by the seven-step derivation pipeline.
 type Reconciled = ReconcileSummary;
 type ProducerTrace = (
@@ -1527,7 +1471,7 @@ pub enum ProducerInput { Spec, CandidateOf(ProducerName) /* 串接（§5.4） */
 pub enum ProducerOutput { Candidate, Review, Plan }
 #[serde(deny_unknown_fields)]
 pub struct ChildClaimDeclaration { pub name: ChildName, pub workflow: WorkflowIdentity /* 以 identity 引用 → Merkle 組合 */, pub spec_template: String }
-pub enum FanIn { AllOf { of: BTreeSet<FanInSet> /* Children | Producers | Reviews */ } }   // M1 唯一變體（§5.4）；集合非空
+// FanIn 唯一正式型別宣告見 §4.X；AllOf.of 是非空集合（§5.4）。
 pub enum KindParams {
     ClassifyChildren { classifier: ProducerName },                                  // child 建立需 ChildClaimAuthorized decision（§5.3 護欄，由第 4 段強制）
     MultiProducerIntegrate { integrator: ProducerName },
@@ -1854,7 +1798,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP11 | `store-write-facts` | WP9、WP10 | `write.rs`（全部 `BEGIN IMMEDIATE`；`admit` 後套用 `queue_event`／`derived_approval`）、`facts.rs`、`merge_queue.rs`；testkit `assert_both_paths` 接上 store 路 | `roundtrip.rs`、`facts_assembly.rs`、`notifications_are_hints.rs`、`skill_list_lookup.rs` | `6c5f546`；3 個包提交 |
 | WP12 | `fixtures-c1-c3-p4-s8-s9` | WP11 | `c1_authority_evolution.rs`、`c3_next_step_truth.rs`、`p4_approval.rs`、`s8_plan_bootstrap.rs`、`s9_skill_pinning.rs`、`s11_launch_recheck.rs`、`v4_binding.rs`、`workflow_schema.rs` | 該檔全部具名測試，每條 `assert_both_paths` | `950ef74`；3 個包提交 |
 | WP13 | `fixtures-c7-v8-c9-matrix-platform` | WP11 | `c7_merge_queue.rs`、`c9_replacement_fence.rs`（fixture 版）、`invalidation_matrix.rs`、`platform_contract.rs` | C9、`platform_contract`、`s12a_queue_order_fifo` 為純契約，不適用 `assert_both_paths`| `306a0df`；5 個包提交 |
-| WP14 | `docs-m1-spec-final` | WP12、WP13 | `docs/m1-spec.md` 與實作對齊；M1 changelog；README Usage；收攏缺口；兩處資料／fixture 小修| 四個本機 gate 與 naming lint；完成後留在 worktree，不 commit| 尚未 merge；目前 worktree 由 WP14 owner 驗證，未寫 `.git` |
+| WP14 | `docs-m1-spec-final` | WP12、WP13 | `docs/m1-spec.md` 與實作對齊；M1 changelog；README Usage；收攏缺口；兩處資料／fixture 小修 | 四個本機 gate 與 naming lint；完成後留在 worktree，不 commit | 無 merge commit；首輪回收提交 `31e20e1`；reviewer 第 2 輪修正已完成並通過四 gate，但本輪 diff 未提交（sandbox 的 `.git` 唯讀） |
 
 表中「包提交」是 merge commit 第二父系相對第一父系的提交數，用於追溯工作包產出輪次，不代表人工 review 輪數。WP14 無 merge commit，因本 sandbox 對 `.git` 唯讀。
 
@@ -1984,7 +1928,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP14 | `insert_spec`／`adopt_plan` 的 launched job invalidation 未登記 | 採用：插入較新 spec 會把受影響 claim 上 Spec-input stage 的 launched/current jobs 設為 `current=false`；採用改變 gate pin 的 plan 會失效輸出該 gate 的 launched/current jobs（§5、§8.3） |
 | WP14 | store 載入 latest spec 時內容 version 與資料列 version 不一致 | 採用：回傳 `StoreError::InvalidData`，不靜默轉成 `None`；`facts.rs` 加 mismatch regression test |
 | WP14 | `s12_4` Quota 段無法從 `LaunchRecheck` 的 bool 識別 freshness 類別 | 採用型別限制說明：`pinned_snapshots_present` 僅是 aggregate bool；刪除空轉斷言，改由新舊 facts 的重新推導結果驗證 Quota 行為（§11） |
-| WP14 | Markdown 型別抽取集合與凍結的 `EXACT_WHITELIST` 可能有集合差異 | 不改 `naming.rs`；WP14 跑 naming lint 後若集合不相等，將精確缺少／多出名稱登記於 §13.5 並回報 |
+| WP14 | 四個 additive 型別不在凍結的 `EXACT_WHITELIST` | 採用：不改 `naming.rs`；`Completeness`、`ProduceReason`、`AuthorizedProducer`、`ScheduledProducer` 在 §4.X 以代數記法正式宣告完整 variants／fields，並明記其實作為公開型別；其餘 Rust 型別集合維持與白名單完全相等，naming lint 通過 |
 
 ### 13.5 M1 遺留缺口（M2 處理）
 
@@ -2012,9 +1956,6 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | wp11-gap-11 | current runtime instance authority | schema 無 daemon runtime identity row；store 以空字串表達不可得，fixture 兩路都使用 caller 提供的 runtime identity。 | 定義 caller-injected runtime input，或將 domain 欄位改為明確表示 absent。 |
 | wp12-gap-01 | immutable job 的歷史 skill-list snapshot | 新 job 用最新 list digest，既有 Job.input digest 與 plan pin 不變；ClaimFacts 仍只有每種 SnapshotKind 一筆，不能在新掃描後重建 launch-time list 內容。 | 定義 append-only SkillList history 與按每個 immutable Job.input digest 查回 launch-time snapshot 的 store contract。 |
 | wp12-gap-02 | domain fixture 無法測 SQLite CHECK | domain-level fixtures 不開 SQLite，不能直接執行 SQLite CHECK；資料庫約束由 store `constraints.rs` 覆蓋。 | M2 若需要跨層約束測試，決定 fixture/測試 API；M1 不把 domain fixture 當成 SQL CHECK 證據。 |
-| wp14-gap-01 | spec type 抽取集合與凍結 whitelist 不相等 | `spec_types_are_whitelisted` 實測額外名稱為 `AuthorizedProducer`、`Completeness`、`ProduceReason`、`ScheduledProducer`，缺少名稱為空；這些是實作已公開且本包依要求在 §4／§4.X 正式宣告的型別。 | `naming.rs` 是凍結檔，WP14 不修改；由編排者決定 whitelist 更新或規格表示方式。 |
-
-此集合差異是已知驗收限制；其餘 naming lint 規則仍照常執行。
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

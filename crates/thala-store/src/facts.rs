@@ -1297,9 +1297,9 @@ fn load_resources(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_latest_spec_version;
-    use crate::connection::StoreError;
-    use thala_testkit::builders::ClaimFactsBuilder;
+    use super::{load_claim_facts, validate_latest_spec_version};
+    use crate::connection::{open_in_memory, StoreError};
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
     #[test]
     fn latest_spec_version_mismatch_is_invalid_data() {
@@ -1312,5 +1312,30 @@ mod tests {
             StoreError::InvalidData(message)
                 if message.contains("latest spec content version mismatch")
         ));
+    }
+
+    #[test]
+    fn load_claim_facts_rejects_latest_spec_content_version_mismatch() {
+        let facts = ClaimFactsBuilder::t0();
+        let connection = open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+
+        let content_json = serde_json::to_string(&facts.spec).unwrap();
+        let latest_version = facts.spec.version + 1;
+        connection
+            .execute(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                rusqlite::params![
+                    facts.spec.id.as_ref(),
+                    latest_version,
+                    content_json,
+                    facts.spec.content_digest().to_string(),
+                    999_i64
+                ],
+            )
+            .unwrap();
+
+        let error = load_claim_facts(&connection, &facts.claim.id).unwrap_err();
+        assert!(matches!(error, StoreError::InvalidData(_)), "{error:?}");
     }
 }

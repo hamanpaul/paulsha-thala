@@ -351,7 +351,8 @@ struct EligibilityContext {
     pub pinned_gates: Vec<GateIdentity>,
     pub approval: Option<(DecisionId, ApprovalApplicability)>,
     pub is_queue_head: bool,
-    pub has_approved_conflict_resolution_child: bool,
+    pub source_candidate_found: bool,
+    pub has_approved_conflict_resolution_candidate: bool,
     pub actual_target: CommitId,
 }
 
@@ -428,16 +429,13 @@ fn eligibility_context(
         .map(|gate| gate.identity())
         .filter(|identity| pinned_gates.contains(identity))
         .collect();
-    let observed_seq = facts
-        .snapshots
-        .values()
-        .map(|snapshot| snapshot.observed_seq)
-        .max()
-        .unwrap_or(Seq(0));
-    let current_surfaces = facts
+    let observed_seq = snapshot_observed_seq_or_unavailable(facts);
+    let source_candidate = facts
         .candidates
         .iter()
-        .find(|candidate| candidate.id == sc.source)
+        .find(|candidate| candidate.id == sc.source);
+    let source_candidate_found = source_candidate.is_some();
+    let current_surfaces = source_candidate
         .map(|source| {
             let projected = sc.surfaces(source, facts.spec.content_digest());
             SubjectSurfaces::new(projected.surfaces, observed_seq)
@@ -450,37 +448,14 @@ fn eligibility_context(
         &current_surfaces,
         &pinned_gates,
     );
-    let has_approved_conflict_resolution_child = facts.children.iter().any(|child| {
-        let Some(candidate_id) = &child.terminal_candidate else {
-            return false;
-        };
-        let Some(candidate) = facts
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == candidate_id)
-        else {
-            return false;
-        };
-        if !matches!(
-            &candidate.lineage.origin,
-            CandidateOrigin::ConflictResolution { ship_candidate, .. } if ship_candidate == &sc.id
-        ) {
-            return false;
-        }
-        facts.decisions.iter().any(|decision| match &decision.kind {
-            DecisionKind::FinalApproval(approval)
-                if decision.claim.as_ref() == Some(&child.id)
-                    && approval.source_candidate == candidate.id =>
-            {
-                final_approval_matches_candidate(approval, candidate, facts.spec.version)
-            }
-            DecisionKind::DerivedApproval { new_source, .. } if new_source == &candidate.id => {
-                decision.claim.as_ref().is_some_and(|claim| {
-                    derived_approval_is_valid(facts, decision, claim, &candidate.id)
-                })
-            }
-            _ => false,
-        })
+    let has_approved_conflict_resolution_candidate = facts.candidates.iter().any(|candidate| {
+        candidate.claim == facts.claim.id
+            && matches!(
+                &candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { ship_candidate, .. }
+                    if ship_candidate == &sc.id
+            )
+            && conflict_resolution_candidate_is_approved(facts, candidate)
     });
     EligibilityContext {
         required_criteria,
@@ -491,9 +466,37 @@ fn eligibility_context(
         pinned_gates,
         approval,
         is_queue_head: facts.merge_queue.is_head,
-        has_approved_conflict_resolution_child,
+        source_candidate_found,
+        has_approved_conflict_resolution_candidate,
         actual_target: facts.merge_queue.current_tip.clone(),
     }
+}
+
+fn conflict_resolution_candidate_is_approved(facts: &ClaimFacts, candidate: &Candidate) -> bool {
+    let latest_final = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter(|decision| matches!(decision.kind, DecisionKind::FinalApproval(_)))
+        .max_by_key(|decision| decision.seq);
+    if let Some(Decision {
+        kind: DecisionKind::FinalApproval(approval),
+        ..
+    }) = latest_final
+    {
+        if final_approval_matches_candidate(approval, candidate, facts.spec.version) {
+            return true;
+        }
+    }
+    facts.decisions.iter().any(|decision| {
+        decision.claim.as_ref() == Some(&facts.claim.id)
+            && matches!(
+                &decision.kind,
+                DecisionKind::DerivedApproval { new_source, .. }
+                    if new_source == &candidate.id
+            )
+            && derived_approval_is_valid(facts, decision, &facts.claim.id, &candidate.id)
+    })
 }
 
 fn latest_approval(
@@ -574,6 +577,18 @@ fn latest_integration_evidence_passes(
                 == Applicability::Applicable
                 && matches!(evidence.verdict, EvidenceVerdict::Pass)
         })
+}
+
+/// `ClaimFacts` has no global current sequence. The latest snapshot sequence is the available
+/// observation; zero explicitly means unavailable and `evidence_applicability` fails freshness
+/// checks closed for that sentinel. The authoritative current-sequence source remains a spec gap.
+fn snapshot_observed_seq_or_unavailable(facts: &ClaimFacts) -> Seq {
+    facts
+        .snapshots
+        .values()
+        .map(|snapshot| snapshot.observed_seq)
+        .max()
+        .unwrap_or(Seq(0))
 }
 
 fn integration_evidence_applicability(
@@ -665,7 +680,7 @@ fn derived_approval_is_valid(
     let Some(candidate) = facts
         .candidates
         .iter()
-        .find(|candidate| candidate.id == *new_source)
+        .find(|candidate| candidate.id == *new_source && candidate.claim == *claim)
     else {
         return false;
     };
@@ -768,12 +783,7 @@ fn derived_approval_is_valid(
     {
         return false;
     }
-    let observed_seq = facts
-        .snapshots
-        .values()
-        .map(|snapshot| snapshot.observed_seq)
-        .max()
-        .unwrap_or(Seq(0));
+    let observed_seq = snapshot_observed_seq_or_unavailable(facts);
     let candidate_surfaces = SubjectSurfaces::new(
         candidate.surfaces(facts.spec.content_digest()).surfaces,
         observed_seq,
@@ -801,7 +811,7 @@ fn evaluate_ship_eligibility(
     if !inputs.is_queue_head {
         blockers.push(ShipBlocker::NotQueueHead);
     }
-    if sc.conflict.is_some() && !inputs.has_approved_conflict_resolution_child {
+    if sc.conflict.is_some() && !inputs.has_approved_conflict_resolution_candidate {
         blockers.push(ShipBlocker::Conflict);
     }
     for criterion in inputs
@@ -811,7 +821,14 @@ fn evaluate_ship_eligibility(
         blockers.push(ShipBlocker::CriterionNotSatisfied(criterion.clone()));
     }
     let mut evidence_ids = Vec::new();
-    for gate in &inputs.required_integration_gates {
+    // Without the bound source candidate there are no current surfaces to compare. The current
+    // ShipBlocker set has no source-missing variant, so fail closed through ApprovalMissing and
+    // avoid misreporting integration evidence as stale or absent.
+    for gate in inputs
+        .required_integration_gates
+        .iter()
+        .filter(|_| inputs.source_candidate_found)
+    {
         let evidence = inputs.integration_evidence.iter().rev().find(|ev| {
             ev.accepted
                 && ev.subject == EvidenceSubject::ShipCandidate(sc.id.clone())
@@ -888,7 +905,9 @@ pub(crate) fn ship_eligibility_from_inputs(
             pinned_gates: inputs.pinned_gates.clone(),
             approval: inputs.approval.clone(),
             is_queue_head: inputs.is_queue_head,
-            has_approved_conflict_resolution_child: inputs.has_approved_conflict_resolution_child,
+            source_candidate_found: true,
+            has_approved_conflict_resolution_candidate: inputs
+                .has_approved_conflict_resolution_child,
             actual_target: inputs.actual_target.clone(),
         },
         sc,
@@ -1079,7 +1098,7 @@ mod tests {
         facts.evidence.push(evidence);
     }
 
-    fn conflict_resolution_facts() -> (ClaimFacts, ShipCandidate, Candidate, ClaimId) {
+    fn conflict_resolution_facts() -> (ClaimFacts, ShipCandidate, Candidate) {
         let mut sc = ship(true);
         let hunks = vec![ConflictHunk {
             file: "src/lib.rs".into(),
@@ -1112,15 +1131,8 @@ mod tests {
             },
             None,
         );
-        let child_id = ClaimId::from("child-claim");
         facts.candidates.push(candidate.clone());
         facts.ship_candidates.push(sc.clone());
-        facts.children.push(crate::facts::ChildClaimFact {
-            id: child_id.clone(),
-            name: crate::ids::ChildName::from("conflict-resolution"),
-            closure: None,
-            terminal_candidate: Some(candidate.id.clone()),
-        });
 
         let resolution = ResolutionDiff {
             regions: vec![DiffRegion {
@@ -1202,7 +1214,7 @@ mod tests {
             },
             seq: Seq(3),
         });
-        (facts, sc, candidate, child_id)
+        (facts, sc, candidate)
     }
 
     #[test]
@@ -1905,28 +1917,72 @@ mod tests {
                     EvidenceId::from("integration")
                 ))
         ));
+
+        let mut freshness_unknown = facts_for(&sc);
+        let required = integration_gate(&mut freshness_unknown, "freshness", true);
+        attach_integration_evidence(&mut freshness_unknown, &sc, required, true);
+        freshness_unknown.evidence[0].freshness =
+            Some(crate::evidence::FreshnessRule::ValidUntilSeq(Seq(99)));
+        freshness_unknown.snapshots.clear();
+        assert!(matches!(
+            ship_eligibility(&freshness_unknown, &sc, CommitId::from("source"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::IntegrationEvidenceNotApplicable(
+                    EvidenceId::from("integration")
+                ))
+        ));
     }
 
     #[test]
-    fn ship_eligibility_from_facts_accepts_final_approval_for_conflict_child() {
-        let (mut facts, sc, candidate, child_id) = conflict_resolution_facts();
+    fn ship_eligibility_from_facts_does_not_report_evidence_for_a_missing_source_candidate() {
+        let sc = ship(false);
+        let mut facts = facts_for(&sc);
+        integration_gate(&mut facts, "required", true);
+        facts.candidates.clear();
+
+        assert_eq!(
+            ship_eligibility(&facts, &sc, CommitId::from("source"), &[]),
+            ShipEligibility::NotEligible(vec![ShipBlocker::ApprovalMissing])
+        );
+    }
+
+    #[test]
+    fn ship_eligibility_from_facts_accepts_conflict_resolution_candidate_final_approval() {
+        let (mut facts, prior_sc, candidate) = conflict_resolution_facts();
         facts
             .decisions
             .retain(|decision| !matches!(decision.kind, DecisionKind::DerivedApproval { .. }));
+        let sc = ShipCandidate::new(
+            prior_sc.claim.clone(),
+            candidate.id.clone(),
+            prior_sc.expected_target.clone(),
+            prior_sc.strategy,
+            prior_sc.result_tree.clone(),
+            prior_sc.conflict.clone(),
+            prior_sc.created_seq,
+        );
+        let CandidateOrigin::ConflictResolution { from, .. } = &candidate.lineage.origin else {
+            unreachable!();
+        };
+        let tracked_candidate = facts
+            .candidates
+            .iter_mut()
+            .find(|tracked| tracked.id == candidate.id)
+            .unwrap();
+        tracked_candidate.lineage.origin = CandidateOrigin::ConflictResolution {
+            from: from.clone(),
+            ship_candidate: sc.id.clone(),
+        };
+        facts.ship_candidates = vec![sc.clone()];
         let work_diff = match &candidate.identity {
             crate::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
             crate::candidate::CandidateIdentity::Blob { .. } => unreachable!(),
         };
-        facts.decisions.push(crate::decision::Decision {
-            id: DecisionId::from("child-final-approval"),
-            claim: Some(child_id),
-            kind: DecisionKind::FinalApproval(FinalApproval {
-                work_diff,
-                spec_version: facts.spec.version,
-                source_candidate: candidate.id,
-            }),
-            seq: Seq(4),
-        });
+        if let DecisionKind::FinalApproval(approval) = &mut facts.decisions[0].kind {
+            approval.work_diff = work_diff;
+            approval.spec_version = facts.spec.version;
+            approval.source_candidate = candidate.id;
+        }
 
         assert!(matches!(
             ship_eligibility(&facts, &sc, CommitId::from("source"), &[]),
@@ -1936,7 +1992,7 @@ mod tests {
 
     #[test]
     fn ship_eligibility_from_facts_checks_derived_approval_bindings() {
-        let (facts, sc, candidate, _) = conflict_resolution_facts();
+        let (facts, sc, candidate) = conflict_resolution_facts();
         let derived = facts
             .decisions
             .iter()

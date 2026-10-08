@@ -63,17 +63,17 @@ pub struct ChildClaimFact {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::ClaimFacts;
+    use super::{ChildClaimFact, ClaimFacts};
     use crate::authorization::{AgentModel, ApiFallback, Authorization, IndependenceRequirement};
-    use crate::budget::Units;
+    use crate::budget::{Budget, LedgerEntry, Units};
     use crate::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
     use crate::claim::Claim;
     use crate::digest::Digest;
     use crate::ids::{
-        BranchName, ClaimId, CommitId, JobId, RepoId, ReservationId, Seq, SpecId, SpecVersionRef,
-        StageId, TreeId, WorkDiffId,
+        BranchName, ChildName, ClaimId, CommitId, JobId, RepoId, ReservationId, Seq, SpecId,
+        SpecVersionRef, StageId, TreeId, WorkDiffId,
     };
-    use crate::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use crate::job::{InputManifest, Job, JobRef, JobResult, JobState, Shell};
     use crate::merge_queue::MergeQueueView;
     use crate::persona::Persona;
     use crate::resource::ResourceFacts;
@@ -246,10 +246,197 @@ pub(crate) mod tests {
 
     #[test]
     fn claim_facts_serialization_roundtrip() {
-        let facts = test_claim_facts();
+        let mut facts = test_claim_facts();
+        let source = facts.candidates[0].clone();
+        let gate = crate::gate::Gate {
+            id: crate::ids::GateId::from("integration"),
+            revision: crate::ids::GateRevision(2),
+            how_to_execute: "cargo test".into(),
+            required_environment: "rust".into(),
+            evidence_surfaces: BTreeSet::from([crate::candidate::Surface::IntegrationTree]),
+        };
+        let gate_pin = crate::plan::GatePin {
+            gate: gate.id.clone(),
+            revision: gate.revision,
+        };
+        let ship_candidate = crate::ship_candidate::ShipCandidate::new(
+            facts.claim.id.clone(),
+            source.id.clone(),
+            TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: CommitId::from("target"),
+            },
+            crate::ship_candidate::MergeStrategy::Squash,
+            TreeId::from("result-tree"),
+            Some(crate::ship_candidate::ConflictInfo {
+                hunks: vec![crate::ship_candidate::ConflictHunk {
+                    file: "src/lib.rs".into(),
+                    start: 3,
+                    end: 8,
+                }],
+            }),
+            Seq(9),
+        );
+        let plan = crate::plan::Plan {
+            id: crate::ids::PlanId::from("plan"),
+            claim: facts.claim.id.clone(),
+            revision: 1,
+            spec_version: facts.spec.version,
+            workflow: facts.workflow.identity(),
+            stages: Vec::new(),
+            gate_pins: vec![gate_pin],
+            acceptance_mapping: BTreeMap::new(),
+            merge_strategy: crate::ship_candidate::MergeStrategy::Squash,
+            required_closing_operations: BTreeSet::new(),
+            tasks: vec![crate::plan::PlanTask {
+                text: "verify facts serialization".into(),
+                done: true,
+            }],
+            planning_risk: crate::plan::PlanningRisk {
+                sizing_not_green: false,
+                planner_uncertainty: false,
+                privileged_git_operation: false,
+                modifies_gate_infrastructure: false,
+                crosses_repo_or_domain: false,
+            },
+            skill_list_digest: Digest([4; 32]),
+        };
+        let source_work_diff = match &source.identity {
+            CandidateIdentity::Git { work_diff, .. } => work_diff,
+            CandidateIdentity::Blob { .. } => unreachable!(),
+        };
+        let reviewer_evidence = crate::evidence::Evidence {
+            id: crate::ids::EvidenceId::from("review-evidence"),
+            claim: facts.claim.id.clone(),
+            subject: crate::evidence::EvidenceSubject::Candidate(source.id.clone()),
+            producer: crate::evidence::EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::from([
+                (
+                    crate::candidate::Surface::WorkDiff,
+                    Digest::of(source_work_diff),
+                ),
+                (crate::candidate::Surface::Spec, facts.spec.content_digest()),
+            ]),
+            verdict: crate::evidence::EvidenceVerdict::Pass,
+            origin: facts.jobs[0].r#ref.clone(),
+            provenance: crate::evidence::Provenance {
+                agent_model: AgentModel {
+                    harness: "reviewer".into(),
+                    model: "test-model".into(),
+                },
+                persona: Persona::Reviewer,
+                workflow_kind: crate::workflow::WorkflowKind::SatisfyUntilDone,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        };
+        let budget = Budget::new(
+            crate::ids::BudgetId::from("claim-budget"),
+            crate::budget::BudgetScope::Claim,
+            crate::budget::BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap();
+        let decision = crate::decision::Decision {
+            id: crate::ids::DecisionId::from("approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: crate::decision::DecisionKind::FinalApproval(crate::decision::FinalApproval {
+                work_diff: source_work_diff.clone(),
+                spec_version: facts.spec.version,
+                source_candidate: source.id.clone(),
+            }),
+            seq: Seq(10),
+        };
+        let judgment = crate::judgment::Judgment {
+            id: crate::ids::JudgmentId::from("judgment"),
+            request: crate::judgment::JudgmentRequest {
+                point: crate::judgment::JudgmentPoint::ConflictResolutionScope,
+                claim: Some(facts.claim.id.clone()),
+                input: crate::judgment::JudgmentInput::Opaque(serde_json::json!({
+                    "ship_candidate": ship_candidate.id.clone(),
+                    "scope_unchanged": true
+                })),
+            },
+            reply: crate::judgment::JudgmentReply::Unavailable,
+            outcome: crate::judgment::JudgmentOutcome::AskMainAgent(
+                crate::judgment::AskReason::Unavailable,
+            ),
+            seq: Seq(11),
+        };
+        let job = &facts.jobs[0];
+        let pending_result = JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: "runtime".into(),
+                resolved_agent_model: job.agent_model.clone(),
+            },
+            outcome: crate::job::JobOutcome::Completed {
+                payload: serde_json::json!({ "candidate": source.id.clone() }),
+            },
+            used_skills: vec![("review".into(), Digest([5; 32]))],
+            result_seq: Seq(12),
+        };
+        facts.plan = Some(plan);
+        facts.gates = vec![gate];
+        facts.ship_candidates = vec![ship_candidate.clone()];
+        facts.evidence = vec![reviewer_evidence];
+        facts.pending_results = vec![pending_result];
+        facts.git_operations = vec![crate::git_operation::GitOperation {
+            id: crate::ids::OperationId::from("merge-op"),
+            claim: facts.claim.id.clone(),
+            kind: crate::git_operation::GitOperationKind::Merge,
+            expected_source: Some(CommitId::from("source-commit")),
+            expected_target: Some(ship_candidate.expected_target.clone()),
+            strategy: Some(ship_candidate.strategy),
+            expected_result: Some(crate::git_operation::ExpectedResult::ResultTree(
+                ship_candidate.result_tree.clone(),
+            )),
+            ship_candidate: Some(ship_candidate.id.clone()),
+            requested_seq: Seq(13),
+            result: None,
+        }];
+        facts.decisions = vec![decision];
+        facts.judgments = vec![judgment];
+        facts.budgets = vec![budget.clone()];
+        facts.ledger = vec![LedgerEntry {
+            id: crate::ids::LedgerEntryId::from("estimate"),
+            budget: budget.id,
+            reservation: ReservationId::from("reservation"),
+            kind: crate::budget::LedgerKind::Estimate,
+            amount: Units(20),
+            job: None,
+            settlement_key: None,
+            seq: Seq(14),
+        }];
+        facts.children = vec![ChildClaimFact {
+            id: ClaimId::from("child-claim"),
+            name: ChildName::from("integration-child"),
+            closure: None,
+            terminal_candidate: None,
+        }];
         let value = serde_json::to_value(&facts).unwrap();
         assert!(value["snapshots"].get("git_target_tip").is_some());
         assert!(value["snapshots"].get("provider_status").is_some());
+        assert_eq!(value["plan"]["id"], "plan");
+        assert_eq!(
+            value["ship_candidates"][0]["conflict"]["hunks"][0]["file"],
+            "src/lib.rs"
+        );
+        assert_eq!(value["git_operations"][0]["kind"], "merge");
+        assert_eq!(
+            value["decisions"][0]["kind"]["final_approval"]["spec_version"],
+            1
+        );
+        assert_eq!(
+            value["judgments"][0]["request"]["point"],
+            "conflict_resolution_scope"
+        );
+        assert_eq!(value["children"][0]["name"], "integration-child");
         assert_eq!(value["merge_queue"]["ahead"][0], "earlier-claim");
         let encoded = serde_json::to_vec(&value).unwrap();
         let decoded: ClaimFacts = serde_json::from_slice(&encoded).unwrap();
@@ -257,6 +444,16 @@ pub(crate) mod tests {
         assert_eq!(decoded.candidates.len(), 1);
         assert_eq!(decoded.jobs.len(), 1);
         assert_eq!(decoded.snapshots.len(), 2);
+        assert_eq!(decoded.gates.len(), 1);
+        assert_eq!(decoded.ship_candidates.len(), 1);
+        assert_eq!(decoded.evidence.len(), 1);
+        assert_eq!(decoded.pending_results.len(), 1);
+        assert_eq!(decoded.git_operations.len(), 1);
+        assert_eq!(decoded.decisions.len(), 1);
+        assert_eq!(decoded.judgments.len(), 1);
+        assert_eq!(decoded.budgets.len(), 1);
+        assert_eq!(decoded.ledger.len(), 1);
+        assert_eq!(decoded.children.len(), 1);
         assert_eq!(
             decoded.merge_queue.ahead,
             vec![ClaimId("earlier-claim".into())]

@@ -343,6 +343,11 @@ impl Display for PlanId {
 #[serde(transparent)]
 pub struct StageId(pub String);
 
+impl StageId {
+    /// Canonical stage identifier for the bootstrap planner stage.
+    pub const PLANNING: &'static str = "planning";
+}
+
 impl From<String> for StageId {
     fn from(value: String) -> Self {
         Self(value)

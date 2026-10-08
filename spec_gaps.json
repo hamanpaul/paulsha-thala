@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "work_package": "wp9-domain-next-step",
+  "additive_changes": [
+    {
+      "id": "wp9-type-01",
+      "location": "crates/thala-domain/src/next_step.rs::BlockedReason",
+      "addition": "DefinitionUnresolved(Vec<DefinitionProblem>)",
+      "reason": "Keep unresolved definition details typed and render a fixed spec label without Rust Debug names."
+    },
+    {
+      "id": "wp9-type-02",
+      "location": "crates/thala-domain/src/next_step.rs::BlockedReason",
+      "addition": "JobRecoveryBlocked(FailureClass)",
+      "reason": "Represent non-recoverable job outcomes without overloading NoLegalPath or leaking Debug output."
+    },
+    {
+      "id": "wp9-type-03",
+      "location": "crates/thala-domain/src/next_step.rs::BlockedReason",
+      "addition": "InputManifestUnavailable",
+      "reason": "Represent non-skill input manifest failures without overloading NoLegalPath or embedding implementation errors in the view."
+    },
+    {
+      "id": "wp9-type-04",
+      "location": "crates/thala-domain/src/next_step.rs::ProduceReason",
+      "addition": "SemanticRepair { failed_attempt: JobRef }",
+      "reason": "Carry the previous attempt identity so semantic repair reuses its authorized agent and model."
+    },
+    {
+      "id": "wp9-type-05",
+      "location": "crates/thala-domain/src/next_step.rs::ProduceReason",
+      "addition": "ConflictResolutionReview { resolution: CandidateId }",
+      "reason": "Bind the reviewer stage input to the conflict resolution candidate."
+    },
+    {
+      "id": "wp9-type-06",
+      "location": "crates/thala-domain/src/facts.rs::ClaimFacts",
+      "addition": "latest_authorization: Option<Authorization> with serde default",
+      "reason": "Provide the content needed to re-run stage authorization when the latest authorization version is newer."
+    },
+    {
+      "id": "wp9-type-07",
+      "location": "crates/thala-domain/src/ports.rs::GitHistoryPort",
+      "addition": "resolution_diff(&TreeId, &TreeId) -> ResolutionDiff",
+      "reason": "Supply conflict resolution regions from the Git adapter so the domain can evaluate WithinHunks."
+    },
+    {
+      "id": "wp9-type-08",
+      "location": "crates/thala-domain/src/next_step.rs::GitOperationIntent",
+      "addition": "CreateCandidateRef, RecycleCandidateRef, DeleteBranch",
+      "reason": "Construct required closing operations for every existing GitOperationKind that can be required by a plan."
+    },
+    {
+      "id": "wp9-type-09",
+      "location": "crates/thala-domain/src/ids.rs::StageId",
+      "addition": "PLANNING: &'static str = \"planning\"",
+      "reason": "Provide the canonical bootstrap planner identifier while StageId's owned String representation remains non-const."
+    }
+  ],
+  "open_gaps": [
+    {
+      "id": "wp9-gap-01",
+      "spec_ref": "§7 workflow progress / §13.4 WP9 item 4",
+      "topic": "Candidate selection decision",
+      "gap": "DecisionKind has no selection decision that identifies a selected CandidateId. FinalApproval is a different authority decision and cannot safely stand in for selection.",
+      "current_behavior": "WorkflowProgress::Candidates.selected is None until a selection decision type and write path are specified.",
+      "needed_from_orchestrator": "Define the selection decision variant, its claim/candidate binding, and its persistence lifecycle."
+    },
+    {
+      "id": "wp9-gap-02",
+      "spec_ref": "§7 workflow progress / §13.4 WP9 item 4",
+      "topic": "Comparison evidence identity",
+      "gap": "EvidenceSubject has no comparison-pair identity or comparison evidence kind, so accepted evidence cannot be attributed to a required tournament comparison.",
+      "current_behavior": "Comparisons.required follows the configured schedule and current candidate count; Comparisons.done remains zero rather than counting unrelated reviewer evidence.",
+      "needed_from_orchestrator": "Define comparison pair identity, evidence producer/subject binding, and accepted-result counting rules."
+    },
+    {
+      "id": "wp9-gap-03",
+      "spec_ref": "§6.1 facts inputs / §13.4 WP9 item 14",
+      "topic": "Evidence sequence authority",
+      "gap": "Evidence has no seq field. Ordering currently derives seq from the originating JobResult, then the candidate AcceptanceRecord, and uses zero only when neither source exists.",
+      "current_behavior": "Applicable evidence is ordered by derived source seq and EvidenceId.",
+      "needed_from_orchestrator": "Confirm the authoritative sequence source for imported evidence without a JobResult or candidate acceptance record."
+    },
+    {
+      "id": "wp9-gap-04",
+      "spec_ref": "§5.3 ChildClaimAuthorized / §6.5 ChildClaim producer",
+      "topic": "Child name to claim ID binding",
+      "gap": "ChildClaimAuthorized stores ClaimId, while an uncreated child is referenced by ChildName; no deterministic mapping between these identifiers is specified.",
+      "current_behavior": "The producer checks a same-claim authorization whose child ClaimId equals the ChildName string; established children continue to use ClaimFacts.children by name.",
+      "needed_from_orchestrator": "Specify the canonical child ClaimId derivation or include ChildName in the authorization decision binding."
+    },
+    {
+      "id": "wp9-gap-05",
+      "spec_ref": "§6.6 latest authorization / Authorization.cancel_running_on_tighten",
+      "topic": "Running job cancellation on authorization tighten",
+      "gap": "The pure next-step producer model has no cancellation action for already-running jobs when cancel_running_on_tighten is true.",
+      "current_behavior": "The adjudicated default is false; the latest authorization is applied to new stage launches and resource scheduling. Existing running jobs remain represented as Waiting(RunningJob).",
+      "needed_from_orchestrator": "Define the cancellation intent, executor interaction, and result reconciliation for the true setting."
+    },
+    {
+      "id": "wp9-gap-06",
+      "spec_ref": "§6.1 evaluate_criteria / §7 workflow_progress",
+      "topic": "Git-aware progress projection",
+      "gap": "workflow_progress receives only Workflow and ClaimFacts, while merge recovery and completed_ship classification require GitHistoryPort queries.",
+      "current_behavior": "The projection reuses reconcile and evaluate_criteria without fabricating a GitHistoryPort; facts-only progress has no merge reconciliation result.",
+      "needed_from_orchestrator": "Choose whether projection input should include the already-derived ReconcileSummary/evaluations or whether facts-only progress intentionally omits Git-derived completion."
+    },
+    {
+      "id": "wp9-gap-07",
+      "spec_ref": "§7 workflow progress / §13.4 WP9 item 4",
+      "topic": "Workflow producer to plan stage identity",
+      "gap": "ProducerName is String while Plan::Stage.id is StageId, and the specification defines no explicit binding between them for progress projection.",
+      "current_behavior": "The projection converts the producer name to StageId and compares that typed id against plan stages; completion then follows the plan stage's outputs and originating jobs or evidence.",
+      "needed_from_orchestrator": "Confirm that equal identifier values are the canonical producer-to-stage binding or add an explicit typed mapping."
+    }
+  ]
+}

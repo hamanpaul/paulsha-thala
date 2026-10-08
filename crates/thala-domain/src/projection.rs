@@ -122,8 +122,13 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             }
         }
         WorkflowKind::GenerateSelect => {
-            let (count, selected) = current_candidates(facts);
-            WorkflowProgress::Candidates { count, selected }
+            let count = next_step::current_candidate_ids_from_facts(facts).len();
+            // DecisionKind has no candidate-selection decision shape yet; do not confuse a
+            // final approval with selection.
+            WorkflowProgress::Candidates {
+                count,
+                selected: None,
+            }
         }
         WorkflowKind::SatisfyUntilDone => {
             let evaluations = next_step::evaluate_criteria_for_progress(facts);
@@ -137,7 +142,7 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
             WorkflowProgress::Criteria { satisfied, total }
         }
         WorkflowKind::CompareTournament => {
-            let (count, _) = current_candidates(facts);
+            let count = next_step::current_candidate_ids_from_facts(facts).len();
             let required = match workflow.params {
                 KindParams::CompareTournament { comparisons } => match comparisons {
                     crate::workflow::ComparisonSchedule::RoundRobin => {
@@ -149,10 +154,9 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
                 },
                 _ => 0,
             };
-            // M1 evidence has no explicit comparison-pair identity; accepted reviewer results are
-            // the available progress signal until the comparison evidence contract is specified.
-            let done =
-                next_step::reviewer_pass_count(facts, IndependenceRequirement::None).min(required);
+            // EvidenceSubject has no comparison-pair identity, so unrelated review evidence
+            // cannot safely be counted as tournament comparisons.
+            let done = 0;
             WorkflowProgress::Comparisons { done, required }
         }
     }
@@ -163,13 +167,22 @@ fn producer_complete(
     output: crate::workflow::ProducerOutput,
     facts: &ClaimFacts,
 ) -> bool {
+    let Some(stage) = facts.plan.as_ref().and_then(|plan| {
+        plan.stages
+            .iter()
+            .find(|stage| stage.id == crate::ids::StageId::from(name))
+    }) else {
+        return false;
+    };
     match output {
-        crate::workflow::ProducerOutput::Plan => facts.plan.is_some(),
+        crate::workflow::ProducerOutput::Plan => {
+            stage.outputs.contains(&crate::plan::StageOutput::Plan)
+        }
         crate::workflow::ProducerOutput::Candidate => facts.candidates.iter().any(|candidate| {
             candidate.accepted.is_some()
                 && candidate.spec_version == facts.spec.version
                 && facts.jobs.iter().any(|job| {
-                    job.stage.0 == name
+                    job.stage == stage.id
                         && matches!(
                             &candidate.lineage.origin,
                             CandidateOrigin::JobOutput(origin) if origin == &job.r#ref
@@ -177,6 +190,14 @@ fn producer_complete(
                 })
         }),
         crate::workflow::ProducerOutput::Review => {
+            if !stage.outputs.iter().any(|output| {
+                matches!(
+                    output,
+                    crate::plan::StageOutput::Review | crate::plan::StageOutput::Evidence { .. }
+                )
+            }) {
+                return false;
+            }
             let Some(source) = next_step::current_source_from_facts(facts) else {
                 return false;
             };
@@ -192,22 +213,13 @@ fn producer_complete(
                                 .iter()
                                 .any(|criterion| evidence.criteria.contains(criterion))
                     })
+                    && facts
+                        .jobs
+                        .iter()
+                        .any(|job| job.r#ref == evidence.origin && job.stage == stage.id)
             })
         }
     }
-}
-
-fn current_candidates(facts: &ClaimFacts) -> (usize, Option<CandidateId>) {
-    let count = facts
-        .candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.claim == facts.claim.id
-                && candidate.spec_version == facts.spec.version
-                && candidate.accepted.is_some()
-        })
-        .count();
-    (count, next_step::current_source_from_facts(facts))
 }
 
 fn action_label(action: &NextAction) -> String {
@@ -239,7 +251,10 @@ fn action_label(action: &NextAction) -> String {
 
 fn blocked_label(reason: &BlockedReason) -> String {
     match reason {
-        BlockedReason::SpecContradiction(detail) => format!("spec 定義互相矛盾：{detail}"),
+        BlockedReason::SpecContradiction(_) => "spec 定義需要釐清".into(),
+        BlockedReason::DefinitionUnresolved(_) => "spec 定義尚未解決".into(),
+        BlockedReason::JobRecoveryBlocked(_) => "job recovery 受阻".into(),
+        BlockedReason::InputManifestUnavailable => "job 輸入資料不可用".into(),
         BlockedReason::AdversarialReviewExhausted { rounds } => {
             format!("對抗審查已達 {rounds} 輪上限")
         }
@@ -281,6 +296,9 @@ fn git_intent_label(intent: &GitOperationIntent) -> String {
         GitOperationIntent::FormShipCandidate { .. } => "建立 ship candidate".into(),
         GitOperationIntent::Merge(_) => "合併 ship candidate".into(),
         GitOperationIntent::CreatePullRequest { .. } => "建立 pull request".into(),
+        GitOperationIntent::CreateCandidateRef => "建立 candidate ref".into(),
+        GitOperationIntent::RecycleCandidateRef => "回收 candidate ref".into(),
+        GitOperationIntent::DeleteBranch => "刪除 branch".into(),
         GitOperationIntent::CloseIssue => "關閉 issue".into(),
         GitOperationIntent::Archive => "封存 claim".into(),
     }

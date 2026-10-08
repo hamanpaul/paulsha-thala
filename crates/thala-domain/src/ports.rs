@@ -3,7 +3,7 @@ use crate::git_operation::{ExpectedResult, GitOperation, GitOperationResult, Out
 use crate::ids::TreeId;
 use crate::ids::{BranchName, CommitId, RepoId};
 use crate::judgment::{JudgmentReply, JudgmentRequest};
-use crate::ship_candidate::{ConflictHunk, MergeStrategy, TargetTip};
+use crate::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, TargetTip};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +39,7 @@ pub trait GitHistoryPort {
         expected: &ExpectedResult,
     ) -> Option<CommitId>;
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId>;
+    fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff;
 }
 
 pub trait GitOperationPort {

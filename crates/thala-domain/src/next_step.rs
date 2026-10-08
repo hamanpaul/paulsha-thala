@@ -20,7 +20,7 @@ use crate::ids::{
 };
 use crate::job::{
     accept_job_result, BindingMismatch, FailureClass, InputManifest, JobOutcome, JobRef, JobResult,
-    JobState, Recovery, WaitKind,
+    JobState, Recovery,
 };
 use crate::judgment::{
     promote, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
@@ -139,6 +139,9 @@ pub enum GitOperationIntent {
     CreatePullRequest {
         source: CandidateId,
     },
+    CreateCandidateRef,
+    RecycleCandidateRef,
+    DeleteBranch,
     CloseIssue,
     Archive,
 }
@@ -147,6 +150,9 @@ pub enum GitOperationIntent {
 #[serde(rename_all = "snake_case")]
 pub enum BlockedReason {
     SpecContradiction(String),
+    DefinitionUnresolved(Vec<DefinitionProblem>),
+    JobRecoveryBlocked(FailureClass),
+    InputManifestUnavailable,
     AdversarialReviewExhausted { rounds: u32 },
     RetryExhausted(StageId),
     AuthorizationInsufficient(crate::git_operation::GitOperationKind),
@@ -314,6 +320,8 @@ pub enum CriterionVerdict {
 pub enum ProduceReason {
     Initial,
     AlreadyRunning,
+    SemanticRepair { failed_attempt: JobRef },
+    ConflictResolutionReview { resolution: CandidateId },
     IntegrationRepair { evidence: EvidenceId },
     Retry,
     Reassign,
@@ -440,19 +448,39 @@ pub fn derive_next_step(
             definitions.low_confidence.clone(),
         ));
     }
+    let mut effective_facts = facts.clone();
     if facts.authorization_latest_version > facts.claim.authorization_version {
-        diagnostics.push(Diagnostic::ResourcePolicy(format!(
-            "authorization_latest_version {} exceeds claim authorization version {}; latest authorization content unavailable for re-evaluation",
-            facts.authorization_latest_version, facts.claim.authorization_version
-        )));
+        if let Some(latest) = facts
+            .latest_authorization
+            .as_ref()
+            .filter(|authorization| authorization.version == facts.authorization_latest_version)
+        {
+            effective_facts.authorization = latest.clone();
+            diagnostics.push(Diagnostic::ResourcePolicy(
+                "latest authorization applied to stage authorization and resource scheduling"
+                    .into(),
+            ));
+        } else {
+            diagnostics.push(Diagnostic::ResourcePolicy(
+                "latest authorization version is available but its content is missing".into(),
+            ));
+        }
     }
 
     let (producers, queue_event, derived_approval, producer_judgments, producer_diagnostics) =
-        find_producers_with_trace(facts, &reconciled, &definitions, &criteria, git, judgment);
+        find_producers_with_trace(
+            &effective_facts,
+            &reconciled,
+            &definitions,
+            &criteria,
+            git,
+            judgment,
+        );
     diagnostics.extend(producer_diagnostics);
-    let authorized = apply_authorization(facts, &reconciled, producers.clone(), judgment);
+    let authorized =
+        apply_authorization(&effective_facts, &reconciled, producers.clone(), judgment);
     diagnostics.extend(authorized.diagnostics.clone());
-    let scheduled = schedule_resources(facts, authorized.kept.clone());
+    let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
     diagnostics.extend(scheduled.diagnostics.clone());
     let mut removed = authorized.removed.clone();
     removed.extend(scheduled.removed.clone());
@@ -593,16 +621,8 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                     .as_ref()
                     .and_then(|id| facts.ship_candidates.iter().find(|ship| &ship.id == id));
                 if let Some(ship) = ship {
-                    merge_reconciliation = git.map_or_else(
-                        || {
-                            reconcile_merge_from_facts(
-                                operation,
-                                ship,
-                                &facts.merge_queue.current_tip,
-                            )
-                        },
-                        |history| Some(reconcile_merge(operation, ship, history)),
-                    );
+                    merge_reconciliation =
+                        git.map(|history| reconcile_merge(operation, ship, history));
                 } else {
                     pending_git_ops.push(operation.id.clone());
                 }
@@ -616,41 +636,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     }
     pending_git_ops.sort();
 
-    let mut candidates = facts
-        .candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.claim == facts.claim.id
-                && candidate.spec_version == facts.spec.version
-                && candidate.accepted.is_some()
-                && !candidate_depends_on_contract_violation(
-                    candidate,
-                    &facts.candidates,
-                    &contract_violation_jobs,
-                )
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| {
-        let left_seq = left.accepted.as_ref().map_or(0, |accepted| accepted.seq.0);
-        let right_seq = right.accepted.as_ref().map_or(0, |accepted| accepted.seq.0);
-        (left_seq, &left.id).cmp(&(right_seq, &right.id))
-    });
-    let replaced = candidates
-        .iter()
-        .filter_map(|candidate| {
-            matches!(
-                candidate.lineage.origin,
-                CandidateOrigin::Resync { .. } | CandidateOrigin::ConflictResolution { .. }
-            )
-            .then(|| candidate.lineage.parent.clone())
-            .flatten()
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    let current_source = candidates
-        .iter()
-        .rev()
-        .find(|candidate| !replaced.contains(&candidate.id))
-        .map(|candidate| candidate.id.clone());
+    let current_source = current_source_for(facts, &contract_violation_jobs);
     let active_ship = current_source.as_ref().and_then(|source| {
         let mut ships = facts
             .ship_candidates
@@ -783,44 +769,6 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     }
 }
 
-fn reconcile_merge_from_facts(
-    operation: &GitOperation,
-    ship: &ShipCandidate,
-    current_tip: &CommitId,
-) -> Option<MergeReconciliation> {
-    match &operation.result {
-        None | Some(GitOperationResult::Succeeded { receipt: None, .. }) => {
-            Some(MergeReconciliation::Pending)
-        }
-        Some(GitOperationResult::Succeeded {
-            receipt: Some(receipt),
-            ..
-        }) if receipt.strategy_used != ship.strategy => {
-            Some(MergeReconciliation::StrategyMismatch {
-                expected: ship.strategy,
-                actual: receipt.strategy_used,
-            })
-        }
-        Some(GitOperationResult::Succeeded {
-            receipt: Some(receipt),
-            ..
-        }) if receipt.tree != ship.result_tree => Some(MergeReconciliation::TreeMismatch {
-            expected: ship.result_tree.clone(),
-            actual: receipt.tree.clone(),
-        }),
-        Some(GitOperationResult::Succeeded {
-            receipt: Some(receipt),
-            ..
-        }) if &receipt.commit == current_tip => Some(MergeReconciliation::Done {
-            merge_commit: receipt.commit.clone(),
-        }),
-        Some(GitOperationResult::Succeeded {
-            receipt: Some(_), ..
-        }) => None,
-        Some(GitOperationResult::Failed { .. }) => Some(MergeReconciliation::NotInHistory),
-    }
-}
-
 pub(crate) fn check_definitions(facts: &ClaimFacts, _reconciled: &Reconciled) -> DefinitionStatus {
     let mut problems = Vec::new();
     let mut low_confidence = Vec::new();
@@ -839,15 +787,12 @@ pub(crate) fn check_definitions(facts: &ClaimFacts, _reconciled: &Reconciled) ->
             if plan.spec_version != facts.spec.version {
                 problems.push(DefinitionProblem::PlanStale);
             }
-            if matches!(
-                validate_plan(plan, &facts.spec, &facts.workflow),
-                PlanValidation::Invalid(_)
-            ) {
-                problems.push(DefinitionProblem::PlanInvalid);
-            } else if let PlanValidation::ValidLowConfidence { missing_jev_fields } =
-                validate_plan(plan, &facts.spec, &facts.workflow)
-            {
-                low_confidence = missing_jev_fields;
+            match validate_plan(plan, &facts.spec, &facts.workflow) {
+                PlanValidation::Invalid(_) => problems.push(DefinitionProblem::PlanInvalid),
+                PlanValidation::ValidLowConfidence { missing_jev_fields } => {
+                    low_confidence = missing_jev_fields;
+                }
+                PlanValidation::Valid => {}
             }
             for pin in &plan.gate_pins {
                 if !facts
@@ -1020,7 +965,7 @@ fn evaluate_criteria_with_diagnostics(
                     })
             })
             .collect::<Vec<_>>();
-        seen_evidence.sort_by_key(|evidence| evidence_order(evidence));
+        seen_evidence.sort_by_key(|evidence| evidence_order(facts, evidence));
         for evidence in seen_evidence {
             let applicability_subject = if evidence.provenance.persona == Persona::Reviewer
                 && !integration
@@ -1123,7 +1068,7 @@ fn find_producers_inner(
     definitions: &DefinitionStatus,
     evaluations: &[AcceptanceCriterionEvaluation],
     git: &dyn GitHistoryPort,
-    _judgment: &dyn JudgmentPort,
+    judgment: &dyn JudgmentPort,
 ) -> ProducerTrace {
     let mut producers = Vec::new();
     let mut queue_event = None;
@@ -1238,7 +1183,7 @@ fn find_producers_inner(
     }
 
     if !definitions.ok {
-        if definitions.problems.iter().all(|problem| {
+        if definitions.problems.iter().any(|problem| {
             matches!(
                 problem,
                 DefinitionProblem::PlanMissing
@@ -1253,16 +1198,8 @@ fn find_producers_inner(
                 reason: ProduceReason::Initial,
             });
         } else {
-            let detail = definitions
-                .problems
-                .iter()
-                .map(|problem| format!("{problem:?}"))
-                .collect::<Vec<_>>()
-                .join(", ");
             producers.push(Producer::Ask(Question::ResolveBlocked(
-                BlockedReason::SpecContradiction(format!(
-                    "definition checks need resolution: {detail}"
-                )),
+                BlockedReason::DefinitionUnresolved(definitions.problems.clone()),
             )));
         }
         return (
@@ -1287,6 +1224,46 @@ fn find_producers_inner(
             diagnostics,
         );
     };
+
+    for (job_ref, mismatches) in &reconciled.history_only {
+        if !mismatches.contains(&BindingMismatch::AgentModel) {
+            continue;
+        }
+        let Some(job) = facts.jobs.iter().find(|job| &job.r#ref == job_ref) else {
+            continue;
+        };
+        if latest_stage_failure(facts, &job.stage)
+            != Some((FailureClass::ContractViolation, job_ref.clone()))
+        {
+            continue;
+        }
+        if let Some(stage) = plan.stages.iter().find(|stage| stage.id == job.stage) {
+            producers.push(Producer::Stage {
+                stage: stage.id.clone(),
+                input: preferred_stage_input(stage),
+                reason: ProduceReason::SemanticRepair {
+                    failed_attempt: job_ref.clone(),
+                },
+            });
+        }
+    }
+    if producers.iter().any(|producer| {
+        matches!(
+            producer,
+            Producer::Stage {
+                reason: ProduceReason::SemanticRepair { .. },
+                ..
+            }
+        )
+    }) {
+        return (
+            producers,
+            queue_event,
+            derived_approval,
+            judgments,
+            diagnostics,
+        );
+    }
 
     let mut ship_front_missing = false;
     let mut integration_missing = false;
@@ -1515,25 +1492,12 @@ fn find_producers_inner(
                 diagnostics,
             );
         };
-        let scope = facts
-            .judgments
-            .iter()
-            .filter(|entry| {
-                entry.request.claim.as_ref() == Some(&facts.claim.id)
-                    && entry.request.point == JudgmentPoint::ConflictResolutionScope
-                    && matches!(
-                        &entry.request.input,
-                        JudgmentInput::ConflictScope {
-                            ship_candidate,
-                            hunks,
-                            ..
-                        } if ship_candidate == &ship.id && hunks == &conflict.hunks
-                    )
-            })
-            .max_by_key(|entry| (entry.seq, &entry.id));
-        let Some(scope) = scope else {
+        let Some(resolved_tree) = (match &resolution.identity {
+            CandidateIdentity::Git { tree, .. } => Some(tree),
+            CandidateIdentity::Blob { .. } => None,
+        }) else {
             diagnostics.push(Diagnostic::ResourcePolicy(
-                "conflict resolution diff is unavailable; approval remains fail-closed".into(),
+                "conflict resolution candidate has no Git tree".into(),
             ));
             producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
             return (
@@ -1544,38 +1508,8 @@ fn find_producers_inner(
                 diagnostics,
             );
         };
-        let (resolution_diff, hunks) = match &scope.request.input {
-            JudgmentInput::ConflictScope {
-                resolution, hunks, ..
-            } => (resolution, hunks),
-            _ => {
-                diagnostics.push(Diagnostic::ResourcePolicy(
-                    "conflict resolution diff is unavailable; approval remains fail-closed".into(),
-                ));
-                producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
-                return (
-                    producers,
-                    queue_event,
-                    derived_approval,
-                    judgments,
-                    diagnostics,
-                );
-            }
-        };
-        if resolution_diff.regions.is_empty() {
-            diagnostics.push(Diagnostic::ResourcePolicy(
-                "conflict resolution diff has no regions; approval remains fail-closed".into(),
-            ));
-            producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
-            return (
-                producers,
-                queue_event,
-                derived_approval,
-                judgments,
-                diagnostics,
-            );
-        }
-        match resolution_within_hunks(resolution_diff, hunks) {
+        let resolution_diff = git.resolution_diff(&ship.result_tree, resolved_tree);
+        match resolution_within_hunks(&resolution_diff, &conflict.hunks) {
             ResolutionSurface::OutsideHunks { .. } => {
                 diagnostics.push(Diagnostic::ResourcePolicy(
                     "conflict resolution changes content outside the original hunks".into(),
@@ -1620,13 +1554,22 @@ fn find_producers_inner(
                     && review_is_independent(facts, &reviewer_subject, evidence, independence)
             })
             .collect::<Vec<_>>();
-        reviewer_evidence.sort_by_key(|evidence| evidence_order(evidence));
+        reviewer_evidence.sort_by_key(|evidence| evidence_order(facts, evidence));
         let Some(reviewer_evidence) = reviewer_evidence.last().copied() else {
-            diagnostics.push(Diagnostic::ResourcePolicy(
-                "conflict resolution reviewer evidence is unavailable; approval remains fail-closed"
-                    .into(),
-            ));
-            producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+            if let Some(stage) = review_stage(plan) {
+                producers.push(Producer::Stage {
+                    stage: stage.id.clone(),
+                    input: StageInput::CurrentCandidate,
+                    reason: ProduceReason::ConflictResolutionReview {
+                        resolution: resolution.id.clone(),
+                    },
+                });
+            } else {
+                diagnostics.push(Diagnostic::ResourcePolicy(
+                    "conflict resolution reviewer stage is missing".into(),
+                ));
+                producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+            }
             return (
                 producers,
                 queue_event,
@@ -1655,21 +1598,32 @@ fn find_producers_inner(
         let request = JudgmentRequest {
             point: JudgmentPoint::ConflictResolutionScope,
             claim: Some(facts.claim.id.clone()),
-            input: scope.request.input.clone(),
+            input: JudgmentInput::ConflictScope {
+                ship_candidate: ship.id.clone(),
+                resolution: resolution_diff.clone(),
+                hunks: conflict.hunks.clone(),
+            },
         };
-        let reply = _judgment.ask(&request);
-        let outcome = promote(
+        let reply = judgment.ask(&request);
+        let mut outcome = promote(
             &reply,
             &facts.authorization,
             JudgmentPoint::ConflictResolutionScope,
         );
+        let scope_unchanged = match &reply {
+            JudgmentReply::Answer { value, .. } => value
+                .get("scope_unchanged")
+                .and_then(serde_json::Value::as_bool),
+            JudgmentReply::Unavailable | JudgmentReply::NotQualified => None,
+        };
+        if outcome == JudgmentOutcome::Adopted && scope_unchanged.is_none() {
+            outcome = JudgmentOutcome::Fallback;
+            diagnostics.push(Diagnostic::ResourcePolicy(
+                "conflict scope judgment value was invalid; deterministic fallback used".into(),
+            ));
+        }
         let judgment = judgment_record(request, reply, outcome.clone(), facts.observed_seq);
-        let scope_unchanged = matches!(
-            &judgment.reply,
-            JudgmentReply::Answer { value, .. }
-                if value.get("scope_unchanged").and_then(serde_json::Value::as_bool)
-                    == Some(true)
-        );
+        let scope_unchanged = scope_unchanged == Some(true);
         if outcome == JudgmentOutcome::Adopted && scope_unchanged {
             let parent = facts
                 .candidates
@@ -1699,10 +1653,10 @@ fn find_producers_inner(
                 derived_approval = Some(DecisionKind::DerivedApproval {
                     original,
                     new_source: resolution.id.clone(),
-                    resolution_diff: Digest::of(resolution_diff),
+                    resolution_diff: Digest::of(&resolution_diff),
                     reviewer_evidence: reviewer_evidence.id.clone(),
                     judgment: judgment.id.clone(),
-                    authorization_version: facts.claim.authorization_version,
+                    authorization_version: facts.authorization.version,
                 });
                 judgments.push(judgment);
                 if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
@@ -1900,14 +1854,7 @@ pub(crate) fn apply_authorization(
                 if let Some((class, _)) = latest_stage_failure(facts, &stage)
                     .filter(|(class, _)| class.recovery() == Recovery::Blocked)
                 {
-                    // The frozen WP7 reason set has no runtime-recovery reason. Keep this known
-                    // block out of NoLegalPath, which is reserved for a missing producer.
-                    removed.push((
-                        producer,
-                        BlockedReason::SpecContradiction(format!(
-                            "job recovery is blocked by {class:?}"
-                        )),
-                    ));
+                    removed.push((producer, BlockedReason::JobRecoveryBlocked(class)));
                     continue;
                 }
                 if stage_definition.persona == Persona::Reviewer
@@ -1922,6 +1869,14 @@ pub(crate) fn apply_authorization(
                     ));
                     continue;
                 }
+                let semantic_model = match &reason {
+                    ProduceReason::SemanticRepair { failed_attempt } => facts
+                        .jobs
+                        .iter()
+                        .find(|job| &job.r#ref == failed_attempt)
+                        .map(|job| job.agent_model.clone()),
+                    _ => None,
+                };
                 let reassign_from = if reason == ProduceReason::Reassign {
                     facts
                         .jobs
@@ -1938,6 +1893,9 @@ pub(crate) fn apply_authorization(
                     .iter()
                     .filter(|model| {
                         reassign_from.as_ref() != Some(*model)
+                            && semantic_model
+                                .as_ref()
+                                .map_or(true, |previous| *model == previous)
                             && model_independent(facts, reconciled, stage_definition.persona, model)
                     })
                     .cloned()
@@ -1958,24 +1916,36 @@ pub(crate) fn apply_authorization(
                         },
                     };
                     let reply = judgment.ask(&request);
-                    let outcome = promote(
+                    let mut outcome = promote(
                         &reply,
                         &facts.authorization,
                         JudgmentPoint::AgentModelSelection,
                     );
-                    let record = judgment_record(
+                    let selected = match (&outcome, &reply) {
+                        (JudgmentOutcome::Adopted, JudgmentReply::Answer { value, .. }) => {
+                            serde_json::from_value::<AgentModel>(value.clone())
+                                .ok()
+                                .filter(|selected| eligible.contains(selected))
+                        }
+                        _ => None,
+                    };
+                    if outcome == JudgmentOutcome::Adopted && selected.is_none() {
+                        outcome = JudgmentOutcome::Fallback;
+                        diagnostics.push(Diagnostic::ResourcePolicy(
+                            "agent model judgment value was invalid; deterministic fallback used"
+                                .into(),
+                        ));
+                    }
+                    judgments.push(judgment_record(
                         request,
                         reply.clone(),
                         outcome.clone(),
                         facts.observed_seq,
-                    );
-                    judgments.push(record);
+                    ));
                     match (outcome, reply) {
                         (JudgmentOutcome::Adopted, JudgmentReply::Answer { value, .. }) => {
-                            match serde_json::from_value::<AgentModel>(value) {
-                                Ok(selected) if eligible.contains(&selected) => selected,
-                                _ => eligible[0].clone(),
-                            }
+                            let _ = value;
+                            selected.unwrap_or_else(|| eligible[0].clone())
                         }
                         (JudgmentOutcome::AskMainAgent(reason), _) => {
                             kept.push(AuthorizedProducer::Ask(Question::JudgmentFallback(
@@ -2000,7 +1970,7 @@ pub(crate) fn apply_authorization(
                     removed.push((producer, BlockedReason::BudgetExhausted(BudgetScope::Claim)));
                     continue;
                 }
-                let input_manifest =
+                let mut input_manifest =
                     match input_manifest(facts, &stage_definition, &input, reconciled) {
                         Ok(input) => input,
                         Err(crate::ids::DomainError::RequiredSkillInvalid { name, .. }) => {
@@ -2011,18 +1981,15 @@ pub(crate) fn apply_authorization(
                             removed.push((producer, BlockedReason::RequiredSkillMissing { name }));
                             continue;
                         }
-                        Err(error) => {
-                            // NoLegalPath is reserved for a missing producer; WP7 lacks a
-                            // dedicated reason for non-skill input-manifest failures.
-                            removed.push((
-                                producer,
-                                BlockedReason::SpecContradiction(format!(
-                                    "stage input manifest could not be constructed: {error}"
-                                )),
-                            ));
+                        Err(_error) => {
+                            removed.push((producer, BlockedReason::InputManifestUnavailable));
                             continue;
                         }
                     };
+                if let ProduceReason::ConflictResolutionReview { resolution } = &reason {
+                    input_manifest.candidate_input = Some(resolution.clone());
+                    input_manifest.ship_candidate_input = None;
+                }
                 kept.push(AuthorizedProducer::Stage {
                     stage: stage.clone(),
                     input,
@@ -2049,6 +2016,11 @@ pub(crate) fn apply_authorization(
             }
             Producer::WaitGit(operation) => kept.push(AuthorizedProducer::WaitGit(operation)),
             Producer::WaitQueueTurn => kept.push(AuthorizedProducer::WaitQueueTurn),
+            Producer::Ask(Question::ResolveBlocked(
+                reason @ BlockedReason::MergeResultMismatch(_),
+            )) => {
+                kept.push(AuthorizedProducer::Ask(Question::ResolveBlocked(reason)));
+            }
             Producer::Ask(Question::ResolveBlocked(reason)) => removed.push((
                 Producer::Ask(Question::ResolveBlocked(reason.clone())),
                 reason,
@@ -2101,42 +2073,6 @@ pub(crate) fn schedule_resources(
                         continue;
                     }
                 }
-                if let Some((class, failed_job)) = latest_stage_failure(facts, &stage) {
-                    match class.recovery() {
-                        Recovery::Wait(WaitKind::RateLimit) => {
-                            let subscription = facts
-                                .jobs
-                                .iter()
-                                .find(|job| job.r#ref == failed_job)
-                                .and_then(|job| {
-                                    facts.resources.subscriptions.iter().find(|subscription| {
-                                        subscription.agent_model == job.agent_model
-                                    })
-                                });
-                            if let Some(subscription) = subscription {
-                                waits.push(WaitingCondition::RateLimitRetryAfter {
-                                    subscription: subscription.subscription.clone(),
-                                    retry_after_secs: subscription.rate_limited_retry_after_secs,
-                                });
-                            } else {
-                                diagnostics.push(Diagnostic::ResourcePolicy(
-                                    "rate-limited job has no matching subscription snapshot".into(),
-                                ));
-                                removed
-                                    .push((source_producer, BlockedReason::NoEligibleAgentModel));
-                            }
-                            continue;
-                        }
-                        Recovery::Wait(WaitKind::AgentCapacity) => {
-                            waits.push(WaitingCondition::AgentCapacity);
-                            continue;
-                        }
-                        Recovery::Retry
-                        | Recovery::Reassign
-                        | Recovery::Semantic
-                        | Recovery::Blocked => {}
-                    }
-                }
                 let matched = facts
                     .resources
                     .subscriptions
@@ -2173,7 +2109,9 @@ pub(crate) fn schedule_resources(
                     | AvailabilityDecision::TemporarilyUnavailable
                     | AvailabilityDecision::UnavailableDoctor => {
                         let persona = stage_persona(facts, &stage);
-                        if let Some(alternative) =
+                        if matches!(&reason, ProduceReason::SemanticRepair { .. }) {
+                            removed.push((source_producer, BlockedReason::NoEligibleAgentModel));
+                        } else if let Some(alternative) =
                             next_available_model(facts, &agent_model, persona)
                         {
                             if let Some(waiting) = resource_capacity_wait(facts, &alternative) {
@@ -2382,12 +2320,24 @@ fn lineage_ids(
     ids
 }
 
-fn evidence_order(evidence: &Evidence) -> (u32, EvidenceId) {
-    let round = match evidence.producer {
-        EvidenceProducer::Reviewer { round } => round,
-        EvidenceProducer::Gate { .. } => 0,
-    };
-    (round, evidence.id.clone())
+fn evidence_order(facts: &ClaimFacts, evidence: &Evidence) -> (u64, EvidenceId) {
+    let result_seq = facts
+        .pending_results
+        .iter()
+        .filter(|result| result.binding.job == evidence.origin)
+        .map(|result| result.result_seq.0)
+        .max();
+    let accepted_seq = facts
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.accepted.as_ref())
+        .filter(|accepted| accepted.by_job == evidence.origin)
+        .map(|accepted| accepted.seq.0)
+        .max();
+    (
+        result_seq.or(accepted_seq).unwrap_or_default(),
+        evidence.id.clone(),
+    )
 }
 
 fn completed_ship<'a>(facts: &'a ClaimFacts, reconciled: &Reconciled) -> Option<&'a ShipCandidate> {
@@ -2482,8 +2432,6 @@ fn successful_closing_operations(facts: &ClaimFacts) -> Vec<&GitOperation> {
     operations
 }
 
-// WP9 spec_gaps: CreateCandidateRef, RecycleCandidateRef, and DeleteBranch have no
-// GitOperationIntent variants or plan parameters, so an absent operation cannot be constructed.
 fn closing_intent(kind: GitOperationKind, source: &CandidateId) -> Option<GitOperationIntent> {
     match kind {
         GitOperationKind::CreatePullRequest => Some(GitOperationIntent::CreatePullRequest {
@@ -2491,11 +2439,10 @@ fn closing_intent(kind: GitOperationKind, source: &CandidateId) -> Option<GitOpe
         }),
         GitOperationKind::CloseIssue => Some(GitOperationIntent::CloseIssue),
         GitOperationKind::Archive => Some(GitOperationIntent::Archive),
-        GitOperationKind::FormShipCandidate
-        | GitOperationKind::Merge
-        | GitOperationKind::CreateCandidateRef
-        | GitOperationKind::RecycleCandidateRef
-        | GitOperationKind::DeleteBranch => None,
+        GitOperationKind::CreateCandidateRef => Some(GitOperationIntent::CreateCandidateRef),
+        GitOperationKind::RecycleCandidateRef => Some(GitOperationIntent::RecycleCandidateRef),
+        GitOperationKind::DeleteBranch => Some(GitOperationIntent::DeleteBranch),
+        GitOperationKind::FormShipCandidate | GitOperationKind::Merge => None,
     }
 }
 
@@ -2832,7 +2779,20 @@ fn producers_for_criterion(
                     reason: stage_reason_for_facts(facts, reconciled, &stage.id),
                 }];
             }
-            vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
+            let declared_child_id = ClaimId::from(name.as_ref());
+            let authorized = facts.decisions.iter().any(|decision| {
+                decision.claim.as_ref() == Some(&facts.claim.id)
+                    && matches!(
+                        &decision.kind,
+                        DecisionKind::ChildClaimAuthorized { child }
+                            if child == &declared_child_id
+                    )
+            });
+            if authorized {
+                Vec::new()
+            } else {
+                vec![Producer::Ask(Question::ApproveChildClaim(name.clone()))]
+            }
         }
         AcceptanceProducer::Stage(stage_id) => {
             if let CriterionVerdict::Failed {
@@ -2891,31 +2851,46 @@ fn stage_reason_for_facts(
     }) {
         return ProduceReason::AlreadyRunning;
     }
-    match latest_stage_failure(facts, stage).map(|(class, _)| class.recovery()) {
-        Some(Recovery::Retry | Recovery::Semantic) => ProduceReason::Retry,
-        Some(Recovery::Reassign) => ProduceReason::Reassign,
-        Some(Recovery::Wait(_) | Recovery::Blocked) | None => ProduceReason::Initial,
+    match latest_stage_failure(facts, stage) {
+        Some((class, _)) if class.recovery() == Recovery::Retry => ProduceReason::Retry,
+        Some((class, failed_attempt)) if class.recovery() == Recovery::Semantic => {
+            ProduceReason::SemanticRepair { failed_attempt }
+        }
+        Some((class, _)) if class.recovery() == Recovery::Reassign => ProduceReason::Reassign,
+        Some((_, _)) | None => ProduceReason::Initial,
     }
 }
 
 fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureClass, JobRef)> {
-    facts
+    let latest = facts
         .pending_results
         .iter()
         .filter_map(|result| {
-            let job = facts.jobs.iter().find(|job| {
-                job.r#ref == result.binding.job && job.stage == *stage && job.current
-            })?;
-            if accept_job_result(job, result) != crate::job::ResultAcceptance::Applied {
-                return None;
-            }
-            match &result.outcome {
-                JobOutcome::Failed(class) => Some((job.r#ref.attempt, *class, job.r#ref.clone())),
-                JobOutcome::Completed { .. } => None,
-            }
+            let job = facts
+                .jobs
+                .iter()
+                .find(|job| job.r#ref == result.binding.job && job.stage == *stage)?;
+            let failure = match accept_job_result(job, result) {
+                crate::job::ResultAcceptance::Applied => match &result.outcome {
+                    JobOutcome::Failed(class) => Some(*class),
+                    JobOutcome::Completed { .. } => None,
+                },
+                crate::job::ResultAcceptance::HistoryOnly(mismatches)
+                    if mismatches.contains(&BindingMismatch::AgentModel) =>
+                {
+                    Some(FailureClass::ContractViolation)
+                }
+                crate::job::ResultAcceptance::HistoryOnly(_) => return None,
+            };
+            Some((
+                job.r#ref.attempt,
+                result.result_seq,
+                job.r#ref.clone(),
+                failure,
+            ))
         })
-        .max_by_key(|(attempt, _, _)| *attempt)
-        .map(|(_, class, job)| (class, job))
+        .max_by_key(|(attempt, seq, job, _)| (*attempt, *seq, job.clone()))?;
+    latest.3.map(|failure| (failure, latest.2))
 }
 
 fn planner_stage(facts: &ClaimFacts) -> Stage {
@@ -2928,8 +2903,7 @@ fn planner_stage(facts: &ClaimFacts) -> Stage {
             })
         })
         .cloned()
-        // StageId::PLANNING is named by §6.5, but WP7's frozen StageId has no such constant.
-        .unwrap_or_else(|| bootstrap_stage(StageId::from("planning")))
+        .unwrap_or_else(|| bootstrap_stage(StageId::from(StageId::PLANNING)))
 }
 
 fn bootstrap_stage(id: StageId) -> Stage {
@@ -3168,7 +3142,7 @@ fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
                 && subject_candidate(&evidence.subject)
                     .is_some_and(|candidate| lineage.contains(&candidate))
         })
-        .max_by_key(|evidence| evidence_order(evidence))
+        .max_by_key(|evidence| evidence_order(facts, evidence))
         .is_some_and(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
 }
 
@@ -3177,6 +3151,9 @@ fn intent_kind(intent: &GitOperationIntent) -> GitOperationKind {
         GitOperationIntent::FormShipCandidate { .. } => GitOperationKind::FormShipCandidate,
         GitOperationIntent::Merge(_) => GitOperationKind::Merge,
         GitOperationIntent::CreatePullRequest { .. } => GitOperationKind::CreatePullRequest,
+        GitOperationIntent::CreateCandidateRef => GitOperationKind::CreateCandidateRef,
+        GitOperationIntent::RecycleCandidateRef => GitOperationKind::RecycleCandidateRef,
+        GitOperationIntent::DeleteBranch => GitOperationKind::DeleteBranch,
         GitOperationIntent::CloseIssue => GitOperationKind::CloseIssue,
         GitOperationIntent::Archive => GitOperationKind::Archive,
     }
@@ -3235,6 +3212,21 @@ fn next_available_model(
 
 pub(crate) fn current_source_from_facts(facts: &ClaimFacts) -> Option<CandidateId> {
     let contract_violation_jobs = agent_model_contract_violation_jobs(facts);
+    current_source_for(facts, &contract_violation_jobs)
+}
+
+pub(crate) fn current_candidate_ids_from_facts(facts: &ClaimFacts) -> Vec<CandidateId> {
+    let contract_violation_jobs = agent_model_contract_violation_jobs(facts);
+    candidates_current_for_facts(facts, &contract_violation_jobs)
+        .into_iter()
+        .map(|candidate| candidate.id.clone())
+        .collect()
+}
+
+fn candidates_current_for_facts<'a>(
+    facts: &'a ClaimFacts,
+    contract_violation_jobs: &BTreeSet<JobRef>,
+) -> Vec<&'a Candidate> {
     let mut candidates = facts
         .candidates
         .iter()
@@ -3245,7 +3237,7 @@ pub(crate) fn current_source_from_facts(facts: &ClaimFacts) -> Option<CandidateI
                 && !candidate_depends_on_contract_violation(
                     candidate,
                     &facts.candidates,
-                    &contract_violation_jobs,
+                    contract_violation_jobs,
                 )
         })
         .collect::<Vec<_>>();
@@ -3259,6 +3251,14 @@ pub(crate) fn current_source_from_facts(facts: &ClaimFacts) -> Option<CandidateI
                 &right.id,
             ))
     });
+    candidates
+}
+
+fn current_source_for(
+    facts: &ClaimFacts,
+    contract_violation_jobs: &BTreeSet<JobRef>,
+) -> Option<CandidateId> {
+    let candidates = candidates_current_for_facts(facts, contract_violation_jobs);
     let replaced = candidates
         .iter()
         .filter_map(|candidate| {
@@ -3348,6 +3348,7 @@ mod wp7_tests {
     use crate::evidence::NotApplicableReason;
     use crate::git_operation::{GitOperationKind, MergeReconciliation};
     use crate::ids::{CommitId, EvidenceId, StageId};
+    use crate::job::FailureClass;
     use std::collections::BTreeMap;
 
     fn empty_trace() -> DerivationTrace {
@@ -3407,6 +3408,9 @@ mod wp7_tests {
         fn classify(reason: &BlockedReason) -> &'static str {
             match reason {
                 BlockedReason::SpecContradiction(_) => "spec_contradiction",
+                BlockedReason::DefinitionUnresolved(_) => "definition_unresolved",
+                BlockedReason::JobRecoveryBlocked(_) => "job_recovery_blocked",
+                BlockedReason::InputManifestUnavailable => "input_manifest_unavailable",
                 BlockedReason::AdversarialReviewExhausted { .. } => "adversarial_review_exhausted",
                 BlockedReason::RetryExhausted(_) => "retry_exhausted",
                 BlockedReason::AuthorizationInsufficient(_) => "authorization_insufficient",
@@ -3441,6 +3445,9 @@ mod wp7_tests {
 
         let reasons = [
             BlockedReason::SpecContradiction("conflicting constraints".into()),
+            BlockedReason::DefinitionUnresolved(vec![DefinitionProblem::PlanMissing]),
+            BlockedReason::JobRecoveryBlocked(FailureClass::Auth),
+            BlockedReason::InputManifestUnavailable,
             BlockedReason::AdversarialReviewExhausted { rounds: 8 },
             BlockedReason::RetryExhausted(StageId::from("build")),
             BlockedReason::AuthorizationInsufficient(GitOperationKind::Merge),

@@ -309,6 +309,16 @@ mod tests {
         fn commit_of_candidate(&self, _candidate: &CandidateIdentity) -> Option<CommitId> {
             None
         }
+
+        fn resolution_diff(
+            &self,
+            _auto_merge: &TreeId,
+            _resolved: &TreeId,
+        ) -> crate::ship_candidate::ResolutionDiff {
+            crate::ship_candidate::ResolutionDiff {
+                regions: Vec::new(),
+            }
+        }
     }
 
     fn ship_candidate() -> ShipCandidate {

@@ -56,6 +56,7 @@ struct FactsGit {
     tip: CommitId,
     candidates: Vec<(CandidateIdentity, CommitId, Option<TreeId>)>,
     merge_results: Vec<(CommitId, TreeId)>,
+    resolution_diffs: BTreeMap<(TreeId, TreeId), thala_domain::ship_candidate::ResolutionDiff>,
 }
 
 impl FactsGit {
@@ -88,10 +89,41 @@ impl FactsGit {
                 None | Some(thala_domain::git_operation::GitOperationResult::Failed { .. }) => None,
             })
             .collect();
+        let mut resolution_diffs = BTreeMap::new();
+        for judgment in &facts.judgments {
+            let thala_domain::judgment::JudgmentInput::ConflictScope {
+                ship_candidate,
+                resolution,
+                ..
+            } = &judgment.request.input
+            else {
+                continue;
+            };
+            let Some(ship) = facts
+                .ship_candidates
+                .iter()
+                .find(|ship| &ship.id == ship_candidate)
+            else {
+                continue;
+            };
+            for candidate in &facts.candidates {
+                if matches!(
+                    &candidate.lineage.origin,
+                    CandidateOrigin::ConflictResolution { ship_candidate: candidate_ship, .. }
+                        if candidate_ship == ship_candidate
+                ) {
+                    if let CandidateIdentity::Git { tree, .. } = &candidate.identity {
+                        resolution_diffs
+                            .insert((ship.result_tree.clone(), tree.clone()), resolution.clone());
+                    }
+                }
+            }
+        }
         Self {
             tip: facts.merge_queue.current_tip.clone(),
             candidates,
             merge_results,
+            resolution_diffs,
         }
     }
 }
@@ -162,6 +194,19 @@ impl GitHistoryPort for FactsGit {
             .iter()
             .find(|(identity, _, _)| identity == candidate)
             .map(|(_, commit, _)| commit.clone())
+    }
+
+    fn resolution_diff(
+        &self,
+        auto_merge: &TreeId,
+        resolved: &TreeId,
+    ) -> thala_domain::ship_candidate::ResolutionDiff {
+        self.resolution_diffs
+            .get(&(auto_merge.clone(), resolved.clone()))
+            .cloned()
+            .unwrap_or_else(|| thala_domain::ship_candidate::ResolutionDiff {
+                regions: Vec::new(),
+            })
     }
 }
 
@@ -450,6 +495,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         spec_latest_version: 1,
         authorization: authorization(),
         authorization_latest_version: 1,
+        latest_authorization: None,
         plan: Some(plan),
         workflow,
         gates: gates(),
@@ -759,7 +805,7 @@ mod tests {
     use proptest::strategy::{Strategy, ValueTree};
     use proptest::test_runner::{Config, TestRunner};
     use std::collections::{BTreeMap, BTreeSet};
-    use thala_domain::authorization::AgentModel;
+    use thala_domain::authorization::{AgentModel, IndependenceRequirement};
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
     use thala_domain::candidate::{
         Candidate, CandidateIdentity, CandidateOrigin, Lineage, SubjectSurfaces, Surface,
@@ -794,6 +840,7 @@ mod tests {
         Producer, Question,
     };
     use thala_domain::persona::Persona;
+    use thala_domain::plan::AcceptanceProducer;
     use thala_domain::ports::DeterministicFallback;
     use thala_domain::projection::{admit, next_step_view};
     use thala_domain::projection::{workflow_progress, WorkflowProgress};
@@ -802,8 +849,10 @@ mod tests {
         ConflictHunk, ConflictInfo, DiffRegion, MergeStrategy, ResolutionDiff, ShipCandidate,
         TargetTip,
     };
+    use thala_domain::spec::VerificationKind;
     use thala_domain::workflow::{Workflow, WorkflowKind};
 
+    use crate::git_sim::SimGit;
     use crate::judgment_stub::JudgmentStub;
 
     #[test]
@@ -1065,6 +1114,7 @@ mod tests {
             used_skills: Vec::new(),
             result_seq: Seq(facts.observed_seq.0 + 1),
         });
+        add_claim_budget(&mut facts, 10);
 
         let step = continue_step("agent model mismatch", &facts);
         assert!(step
@@ -1085,6 +1135,22 @@ mod tests {
                 .copied(),
             Some(1)
         );
+        assert!(step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage {
+                stage,
+                reason: ProduceReason::SemanticRepair { failed_attempt },
+                ..
+            } if stage == &build.stage && failed_attempt == &build.r#ref
+        )));
+        assert!(step.trace.authorized.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::AuthorizedProducer::Stage {
+                stage,
+                agent_model,
+                ..
+            } if stage == &build.stage && agent_model == &build.agent_model
+        )));
         assert!(step.trace.criteria.iter().any(|evaluation| {
             evaluation.id == AcceptanceCriterionId::from("AC-1")
                 && evaluation.verdict == thala_domain::next_step::CriterionVerdict::Missing
@@ -1115,7 +1181,7 @@ mod tests {
         assert!(before_deadline.actions().iter().any(|action| matches!(
             action,
             NextAction::Blocked {
-                reason: BlockedReason::SpecContradiction(_)
+                reason: BlockedReason::DefinitionUnresolved(_)
             }
         )));
         assert!(!before_deadline.actions().iter().any(|action| matches!(
@@ -1128,12 +1194,36 @@ mod tests {
         assert!(after_deadline.actions().iter().any(|action| matches!(
             action,
             NextAction::Blocked {
-                reason: BlockedReason::SpecContradiction(_)
+                reason: BlockedReason::DefinitionUnresolved(_)
             }
         )));
         assert!(after_deadline.actions().iter().any(|action| matches!(
             action,
             NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(_))
+        )));
+    }
+
+    #[test]
+    fn any_plan_definition_problem_routes_to_the_planner_stage() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.spec_latest_version = facts.claim.spec.version + 1;
+        facts.authorization.version += 1;
+        add_claim_budget(&mut facts, 10);
+        let step = continue_step("stale spec with another definition problem", &facts);
+        assert!(step
+            .trace
+            .definitions
+            .problems
+            .contains(&thala_domain::next_step::DefinitionProblem::SpecStale));
+        assert!(step
+            .trace
+            .definitions
+            .problems
+            .contains(&thala_domain::next_step::DefinitionProblem::AuthorizationVersionMismatch));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job)
+                if job.stage == StageId::from(StageId::PLANNING)
         )));
     }
 
@@ -1257,6 +1347,9 @@ mod tests {
                     action,
                     NextAction::Blocked {
                         reason: BlockedReason::SpecContradiction(_)
+                            | BlockedReason::DefinitionUnresolved(_)
+                            | BlockedReason::JobRecoveryBlocked(_)
+                            | BlockedReason::InputManifestUnavailable
                             | BlockedReason::AdversarialReviewExhausted { .. }
                             | BlockedReason::RetryExhausted(_)
                             | BlockedReason::AuthorizationInsufficient(_)
@@ -1268,6 +1361,19 @@ mod tests {
                     }
                 )
             });
+        if deadline_gated_block {
+            let mut expired = facts.clone();
+            expired.blocked_deadline_passed = true;
+            let after_deadline = continue_step(name, &expired);
+            assert!(
+                after_deadline.actions().iter().any(|action| matches!(
+                    action,
+                    NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(_))
+                )),
+                "{name} did not ask after its blocked deadline: {:?}",
+                after_deadline.actions()
+            );
+        }
         assert!(
             actionable || deadline_gated_block,
             "{name} has neither an actionable producer/wait nor a valid blocker before its ask deadline: {actions:?}"
@@ -1799,6 +1905,32 @@ mod tests {
     }
 
     #[test]
+    fn merge_result_mismatch_asks_immediately_without_waiting_for_deadline() {
+        let mut facts = completed_merge_facts(true);
+        facts.blocked_deadline_passed = false;
+        let merge = facts
+            .git_operations
+            .iter_mut()
+            .find(|operation| operation.kind == GitOperationKind::Merge)
+            .unwrap();
+        if let Some(GitOperationResult::Succeeded {
+            receipt: Some(receipt),
+            ..
+        }) = merge.result.as_mut()
+        {
+            receipt.tree = TreeId::from("different-tree");
+        }
+
+        let step = continue_step("merge result mismatch", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::ResolveBlocked(
+                BlockedReason::MergeResultMismatch(_)
+            ))
+        )));
+    }
+
+    #[test]
     fn definitive_merge_failure_requeues_then_resumes_merge_after_ship_rebuild() {
         let mut facts = completed_merge_facts(false);
         facts.merge_queue.current_tip = CommitId::from("T0");
@@ -2069,10 +2201,12 @@ mod tests {
             )
         )));
 
-        let capacity = continue_step(
-            "capacity recovery",
-            &stage_failure_facts(FailureClass::Capacity),
-        );
+        let capacity_facts = {
+            let mut facts = stage_failure_facts(FailureClass::Capacity);
+            facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
+            facts
+        };
+        let capacity = continue_step("capacity recovery", &capacity_facts);
         assert!(capacity.actions().contains(&NextAction::Waiting(
             thala_domain::next_step::WaitingCondition::AgentCapacity
         )));
@@ -2085,8 +2219,8 @@ mod tests {
         assert!(blocked.actions().iter().any(|action| matches!(
             action,
             NextAction::Blocked {
-                reason: BlockedReason::SpecContradiction(reason)
-            } if reason.contains("Auth")
+                reason: BlockedReason::JobRecoveryBlocked(FailureClass::Auth)
+            }
         )));
         assert!(!blocked.actions().iter().any(|action| matches!(
             action,
@@ -2097,15 +2231,115 @@ mod tests {
     }
 
     #[test]
+    fn rate_limit_failure_is_retried_when_current_subscription_is_available() {
+        let mut facts = stage_failure_facts(FailureClass::RateLimited);
+        let subscription = facts
+            .resources
+            .subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.agent_model == reviewer_model())
+            .expect("rate limited subscription snapshot exists");
+        subscription.rate_limited_retry_after_secs = None;
+
+        let step = continue_step("cleared rate limit", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(
+                thala_domain::next_step::WaitingCondition::RateLimitRetryAfter { .. }
+            )
+        )));
+    }
+
+    #[test]
+    fn newer_successful_attempt_clears_wait_class_failure() {
+        let mut facts = stage_failure_facts(FailureClass::RateLimited);
+        if let Some(subscription) = facts
+            .resources
+            .subscriptions
+            .iter_mut()
+            .find(|subscription| subscription.agent_model == reviewer_model())
+        {
+            subscription.rate_limited_retry_after_secs = None;
+        }
+        let previous = facts.jobs.last().unwrap().clone();
+        let mut newer = previous.clone();
+        newer.r#ref.attempt = 2;
+        newer.r#ref.job = JobId::from("unit-gate-newer");
+        newer.reservation = ReservationId::from("unit-gate-newer-reservation");
+        newer.state = JobState::Terminal { collected: true };
+        facts.jobs.push(newer.clone());
+        facts.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: newer.r#ref,
+                stage_contract_digest: newer.stage_contract_digest,
+                input_manifest_digest: newer.input.digest(),
+                runtime_instance_id: facts.current_runtime_instance_id.clone(),
+                resolved_agent_model: newer.agent_model,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(facts.observed_seq.0 + 2),
+        });
+
+        let step = continue_step("newer success", &facts);
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(
+                thala_domain::next_step::WaitingCondition::RateLimitRetryAfter { .. }
+                    | thala_domain::next_step::WaitingCondition::AgentCapacity
+            )
+        )));
+    }
+
+    #[test]
+    fn semantic_repair_keeps_the_failed_attempt_agent_model() {
+        for failure in [
+            FailureClass::Unknown,
+            FailureClass::OutputInvalid,
+            FailureClass::InputMutation,
+            FailureClass::BranchMutation,
+            FailureClass::ContractViolation,
+        ] {
+            let mut facts = stage_failure_facts(failure);
+            facts.authorization.allowed_agent_models.insert(
+                0,
+                AgentModel {
+                    harness: "other".into(),
+                    model: "first-choice".into(),
+                },
+            );
+            let previous_model = facts.jobs.last().unwrap().agent_model.clone();
+            let step = continue_step("semantic model continuity", &facts);
+            let authorized = step
+                .trace
+                .authorized
+                .iter()
+                .find_map(|producer| match producer {
+                    thala_domain::next_step::AuthorizedProducer::Stage {
+                        stage,
+                        agent_model,
+                        ..
+                    } if stage == &StageId::from("unit-gate") => Some(agent_model),
+                    _ => None,
+                });
+            assert_eq!(authorized, Some(&previous_model), "failure={failure:?}");
+        }
+    }
+
+    #[test]
     fn rate_limited_failure_without_subscription_snapshot_has_no_placeholder() {
         let mut facts = stage_failure_facts(FailureClass::RateLimited);
         facts.resources.subscriptions.clear();
         let step = continue_step("rate-limited job without subscription mapping", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::Blocked {
-                reason: BlockedReason::NoEligibleAgentModel
-            }
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -2116,11 +2350,10 @@ mod tests {
                 }
             ) if subscription == "agent subscription"
         )));
-        assert!(step.diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic,
-            thala_domain::next_step::Diagnostic::ResourcePolicy(message)
-                if message.contains("no matching subscription snapshot")
-        )));
+        assert!(!step
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic, thala_domain::next_step::Diagnostic::ResourcePolicy(message) if message.contains("agent subscription"))));
     }
 
     #[test]
@@ -2188,7 +2421,31 @@ mod tests {
     }
 
     #[test]
-    fn conflict_resolution_without_diff_evidence_fails_closed() {
+    fn required_candidate_reference_and_branch_operations_have_intents() {
+        for (kind, expected) in [
+            (
+                GitOperationKind::CreateCandidateRef,
+                GitOperationIntent::CreateCandidateRef,
+            ),
+            (
+                GitOperationKind::RecycleCandidateRef,
+                GitOperationIntent::RecycleCandidateRef,
+            ),
+            (
+                GitOperationKind::DeleteBranch,
+                GitOperationIntent::DeleteBranch,
+            ),
+        ] {
+            let mut facts = completed_merge_facts(false);
+            facts.plan.as_mut().unwrap().required_closing_operations = BTreeSet::from([kind]);
+            facts.authorization.allowed_git_operations.insert(kind);
+            let step = continue_step("required closing intent", &facts);
+            assert!(step.actions().contains(&NextAction::GitOperation(expected)));
+        }
+    }
+
+    #[test]
+    fn conflict_resolution_within_empty_reported_diff_still_schedules_reviewer() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let mut ship = ship_candidate(&facts, "T0", "conflict-flow");
         ship.conflict = Some(ConflictInfo {
@@ -2231,12 +2488,21 @@ mod tests {
             },
             None,
         ));
-        let needs_approval = continue_step("conflict range unavailable", &facts);
-        assert!(needs_approval.actions().iter().any(|action| matches!(
+        let resolution_id = facts.candidates.last().unwrap().id.clone();
+        let review = continue_step("conflict diff is within the reported hunks", &facts);
+        assert!(review.actions().iter().any(|action| matches!(
             action,
-            NextAction::AskMainAgent(thala_domain::next_step::Question::FinalApproval(_))
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
-        assert!(needs_approval.trace.judgments.is_empty());
+        assert!(review.trace.authorized.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::AuthorizedProducer::Stage {
+                input_manifest,
+                reason: ProduceReason::ConflictResolutionReview { .. },
+                ..
+            } if input_manifest.candidate_input.as_ref() == Some(&resolution_id)
+        )));
+        assert!(review.trace.judgments.is_empty());
     }
 
     #[test]
@@ -2505,6 +2771,204 @@ mod tests {
     }
 
     #[test]
+    fn conflict_resolution_uses_sim_git_and_runs_reviewer_then_jev_without_preloaded_judgment() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut git = SimGit::new();
+        let base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
+        facts.merge_queue.current_tip = base.clone();
+        let mut ship = ship_candidate(&facts, "T0", "sim-git-conflict");
+        ship.expected_target.commit = base.clone();
+        ship.conflict = Some(ConflictInfo {
+            hunks: vec![ConflictHunk {
+                file: "src/lib.rs".into(),
+                start: 1,
+                end: 4,
+            }],
+        });
+        let ship_id = ship.id.clone();
+        integration_pass(&mut facts, &ship);
+        facts.ship_candidates.push(ship.clone());
+
+        let parent = facts.candidates[0].clone();
+        let work_diff = match &parent.identity {
+            CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+            CandidateIdentity::Blob { .. } => unreachable!("scenario candidate is Git"),
+        };
+        facts.decisions.push(Decision {
+            id: DecisionId::from("conflict-flow-final-approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::FinalApproval(FinalApproval {
+                work_diff,
+                spec_version: facts.spec.version,
+                source_candidate: parent.id.clone(),
+            }),
+            seq: Seq(facts.observed_seq.0 + 1),
+        });
+
+        let resolution_tree = TreeId::from("sim-resolution-tree");
+        let resolution_commit = git.commit(std::slice::from_ref(&base), resolution_tree.clone());
+        let resolution_work_diff = git.patch_id(&resolution_commit).unwrap();
+        let resolution = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: resolution_tree.clone(),
+                base,
+                work_diff: resolution_work_diff,
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: parent.id.clone(),
+                    ship_candidate: ship_id,
+                },
+            },
+            None,
+        );
+        let resolution_id = resolution.id.clone();
+        let resolution_surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+        facts.candidates.push(resolution);
+        git.set_resolution_diff(
+            &ship.result_tree,
+            &resolution_tree,
+            ResolutionDiff {
+                regions: vec![DiffRegion {
+                    file: "src/lib.rs".into(),
+                    start: 2,
+                    end: 3,
+                }],
+            },
+        );
+        add_claim_budget(&mut facts, 10);
+
+        let first =
+            thala_domain::next_step::derive_next_step(&facts, &git, &JudgmentStub::unavailable());
+        let Derivation::Continue(first) = first else {
+            panic!("conflict resolution unexpectedly closed")
+        };
+        assert!(first.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage {
+                stage,
+                reason: ProduceReason::ConflictResolutionReview { resolution: candidate },
+                ..
+            } if stage == &StageId::from("review") && candidate == &resolution_id
+        )));
+        assert!(first.trace.authorized.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::AuthorizedProducer::Stage {
+                input_manifest,
+                reason: ProduceReason::ConflictResolutionReview { .. },
+                ..
+            } if input_manifest.candidate_input.as_ref() == Some(&resolution_id)
+        )));
+        assert!(
+            facts.judgments.is_empty(),
+            "input facts must not contain a preloaded JEV judgment"
+        );
+
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap()
+            .clone();
+        let review_job = JobRef {
+            job: JobId::from("sim-resolution-review"),
+            attempt: 1,
+        };
+        facts.jobs.push(Job {
+            r#ref: review_job.clone(),
+            claim: facts.claim.id.clone(),
+            stage: review_stage.id.clone(),
+            persona: Persona::Reviewer,
+            agent_model: reviewer_model(),
+            shell: Shell::Bash,
+            stage_contract_digest: review_stage.contract_digest(),
+            input: InputManifest {
+                skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: Some(resolution_id.clone()),
+                ship_candidate_input: None,
+                memory_bundle: None,
+            },
+            reservation: ReservationId::from("sim-resolution-review-reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: None,
+            current: false,
+        });
+        facts.evidence.push(Evidence {
+            id: EvidenceId::from("sim-resolution-review-pass"),
+            claim: facts.claim.id.clone(),
+            subject: EvidenceSubject::Candidate(resolution_id.clone()),
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: resolution_surfaces,
+            verdict: EvidenceVerdict::Pass,
+            origin: review_job,
+            provenance: Provenance {
+                agent_model: reviewer_model(),
+                persona: Persona::Reviewer,
+                workflow_kind: WorkflowKind::SatisfyUntilDone,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        });
+        let qualification = QualificationKey {
+            model_rev: "m1".into(),
+            criteria_rev: "c1".into(),
+            schema_rev: "s1".into(),
+            domain: "conflict-scope".into(),
+            dataset_rev: "d1".into(),
+        };
+        facts.authorization.auto_adopt_judgment.insert(
+            JudgmentPoint::ConflictResolutionScope,
+            qualification.clone(),
+        );
+        let second = thala_domain::next_step::derive_next_step(
+            &facts,
+            &git,
+            &JudgmentStub::answer(
+                JudgmentPoint::ConflictResolutionScope,
+                serde_json::json!({"scope_unchanged": true}),
+                qualification,
+            ),
+        );
+        let Derivation::Continue(second) = second else {
+            panic!("conflict resolution unexpectedly closed after review")
+        };
+        assert!(matches!(
+            second.trace.derived_approval,
+            Some(DecisionKind::DerivedApproval { ref new_source, .. }) if new_source == &resolution_id
+        ));
+        assert_eq!(second.trace.judgments.len(), 1);
+        assert!(matches!(
+            second.trace.judgments[0].request.input,
+            JudgmentInput::ConflictScope { .. }
+        ));
+        assert!(
+            second.trace.producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Git(GitOperationIntent::FormShipCandidate { source, .. })
+                    if source == &resolution_id
+            )),
+            "producers={:?}; diagnostics={:?}",
+            second.trace.producers,
+            second.diagnostics
+        );
+        assert!(
+            facts.judgments.is_empty(),
+            "derive must not mutate or rely on preloaded judgments"
+        );
+    }
+
+    #[test]
     fn workflow_progress_projects_specified_shape() {
         let facts = ClaimFactsBuilder::scenario_a();
         assert_eq!(
@@ -2555,6 +3019,89 @@ mod tests {
     }
 
     #[test]
+    fn workflow_progress_covers_all_six_kinds_and_does_not_infer_selection_or_comparisons() {
+        let fixtures = [
+            (
+                include_str!("../../thala-domain/tests/fixtures/workflow/classify_children.json"),
+                WorkflowKind::ClassifyChildren,
+            ),
+            (
+                include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"
+                ),
+                WorkflowKind::MultiProducerIntegrate,
+            ),
+            (
+                include_str!("../../thala-domain/tests/fixtures/workflow/cross_validation.json"),
+                WorkflowKind::CrossValidation,
+            ),
+            (
+                include_str!("../../thala-domain/tests/fixtures/workflow/generate_select.json"),
+                WorkflowKind::GenerateSelect,
+            ),
+            (
+                include_str!("../../thala-domain/tests/fixtures/workflow/compare_tournament.json"),
+                WorkflowKind::CompareTournament,
+            ),
+            (
+                include_str!("../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"),
+                WorkflowKind::SatisfyUntilDone,
+            ),
+        ];
+        for (fixture, expected_kind) in fixtures {
+            let mut workflow: Workflow = serde_json::from_str(fixture).unwrap();
+            assert_eq!(workflow.kind, expected_kind);
+            let mut facts = ClaimFactsBuilder::scenario_a();
+            if expected_kind == WorkflowKind::MultiProducerIntegrate {
+                workflow.producers[0].name = "build".into();
+            }
+            facts.workflow = workflow.clone();
+            if let Some(plan) = facts.plan.as_mut() {
+                plan.workflow = workflow.identity();
+            }
+            facts.claim.workflow = workflow.identity();
+            if expected_kind == WorkflowKind::CompareTournament {
+                let other = ClaimFactsBuilder::new(facts.claim.id.as_ref())
+                    .accepted_candidate("comparison-tree", "T0")
+                    .build();
+                facts.candidates.extend(other.candidates);
+            }
+            let progress = workflow_progress(&workflow, &facts);
+            match expected_kind {
+                WorkflowKind::ClassifyChildren => assert!(matches!(
+                    progress,
+                    WorkflowProgress::Children { done: 0, total: 2 }
+                )),
+                WorkflowKind::MultiProducerIntegrate => assert!(matches!(
+                    progress,
+                    WorkflowProgress::Producers { done: 1, total: 3 }
+                )),
+                WorkflowKind::CrossValidation => assert!(matches!(
+                    progress,
+                    WorkflowProgress::Reviews { required: 2, .. }
+                )),
+                WorkflowKind::GenerateSelect => assert!(matches!(
+                    progress,
+                    WorkflowProgress::Candidates {
+                        count: 1,
+                        selected: None
+                    }
+                )),
+                WorkflowKind::SatisfyUntilDone => {
+                    assert!(matches!(progress, WorkflowProgress::Criteria { .. }))
+                }
+                WorkflowKind::CompareTournament => assert!(matches!(
+                    progress,
+                    WorkflowProgress::Comparisons {
+                        done: 0,
+                        required: 1
+                    }
+                )),
+            }
+        }
+    }
+
+    #[test]
     fn rejected_evidence_does_not_create_non_applicable_diagnostic() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let mut rejected = facts.evidence[0].clone();
@@ -2571,6 +3118,75 @@ mod tests {
     }
 
     #[test]
+    fn evidence_order_uses_source_sequence_before_identifier() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let template = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .unwrap()
+            .clone();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        let base_job = facts.jobs[0].clone();
+        for (id, seq) in [("z-older", 110), ("a-newer", 120)] {
+            let mut job = base_job.clone();
+            job.r#ref = JobRef {
+                job: JobId::from(format!("evidence-{id}")),
+                attempt: 1,
+            };
+            job.current = false;
+            let envelope = RuntimeEnvelope {
+                runtime_instance_id: facts.current_runtime_instance_id.clone(),
+                pid: seq,
+                process_start_time: seq,
+                process_group_id: seq,
+                nonce: id.into(),
+            };
+            job.state = JobState::Terminal { collected: true };
+            job.last_runtime_envelope = Some(envelope.clone());
+            let origin = job.r#ref.clone();
+            facts.jobs.push(job.clone());
+            facts.pending_results.push(JobResult {
+                binding: JobResultBinding {
+                    job: origin.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: envelope.runtime_instance_id,
+                    resolved_agent_model: job.agent_model.clone(),
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::json!({}),
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(seq),
+            });
+            let mut evidence = template.clone();
+            evidence.id = EvidenceId::from(id);
+            evidence.origin = origin;
+            facts.evidence.push(evidence);
+        }
+
+        let step = continue_step("evidence sequence order", &facts);
+        assert!(matches!(
+            step.trace
+                .criteria
+                .iter()
+                .find(|evaluation| evaluation.id == AcceptanceCriterionId::from("AC-1"))
+                .map(|evaluation| &evaluation.verdict),
+            Some(thala_domain::next_step::CriterionVerdict::Satisfied { evidence })
+                if evidence == &EvidenceId::from("a-newer")
+        ));
+    }
+
+    #[test]
     fn newer_authorization_version_without_content_is_reported_in_diagnostics() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         facts.authorization_latest_version = facts.claim.authorization_version + 1;
@@ -2579,8 +3195,120 @@ mod tests {
         assert!(step.diagnostics.iter().any(|diagnostic| matches!(
             diagnostic,
             thala_domain::next_step::Diagnostic::ResourcePolicy(message)
-                if message.contains("authorization_latest_version")
-                    && message.contains("authorization content unavailable")
+                if message.contains("latest authorization version")
+                    && message.contains("content is missing")
+        )));
+    }
+
+    #[test]
+    fn newer_authorization_is_applied_before_a_stage_launch() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        add_claim_budget(&mut facts, 10);
+        let before = continue_step("before authorization tighten", &facts);
+        let removed_model = before
+            .actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(job) => Some(job.agent_model.clone()),
+                _ => None,
+            })
+            .expect("baseline authorization permits a stage");
+
+        let mut latest = facts.authorization.clone();
+        latest.version += 1;
+        latest
+            .allowed_agent_models
+            .retain(|model| model != &removed_model);
+        facts.authorization_latest_version = latest.version;
+        facts.latest_authorization = Some(latest);
+
+        let after = continue_step("after authorization tighten", &facts);
+        assert!(!after.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.agent_model == removed_model
+        )));
+    }
+
+    #[test]
+    fn adopted_agent_selection_with_invalid_value_records_fallback() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        add_claim_budget(&mut facts, 10);
+        facts.authorization.independence = IndependenceRequirement::None;
+        let qualification = QualificationKey {
+            model_rev: "m1".into(),
+            criteria_rev: "c1".into(),
+            schema_rev: "s1".into(),
+            domain: "agent-selection".into(),
+            dataset_rev: "d1".into(),
+        };
+        facts
+            .authorization
+            .auto_adopt_judgment
+            .insert(JudgmentPoint::AgentModelSelection, qualification.clone());
+        let stub = JudgmentStub::answer(
+            JudgmentPoint::AgentModelSelection,
+            serde_json::json!({"unexpected": "shape"}),
+            qualification,
+        );
+        let step = continue_step_with_judgment("invalid adopted model", &facts, &stub);
+        assert!(step.trace.judgments.iter().any(|judgment| {
+            judgment.request.point == JudgmentPoint::AgentModelSelection
+                && judgment.outcome == JudgmentOutcome::Fallback
+        }));
+        assert!(step.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            thala_domain::next_step::Diagnostic::ResourcePolicy(message)
+                if message.contains("judgment value was invalid")
+        )));
+    }
+
+    #[test]
+    fn child_authorization_decision_prevents_a_duplicate_approval_question() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let name = thala_domain::ids::ChildName::from("child-a");
+        if let Some(criterion) = facts
+            .spec
+            .acceptance_criteria
+            .iter_mut()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
+        {
+            criterion.verification = VerificationKind::Review {
+                independence: IndependenceRequirement::DifferentAgentModel,
+            };
+        }
+        facts.plan.as_mut().unwrap().acceptance_mapping.insert(
+            AcceptanceCriterionId::from("AC-1"),
+            AcceptanceProducer::ChildClaim(name.clone()),
+        );
+        let workflow: Workflow = serde_json::from_str(include_str!(
+            "../../thala-domain/tests/fixtures/workflow/classify_children.json"
+        ))
+        .unwrap();
+        facts.workflow = workflow.clone();
+        facts.plan.as_mut().unwrap().workflow = workflow.identity();
+        facts.claim.workflow = workflow.identity();
+        facts.decisions.push(Decision {
+            id: DecisionId::from("child-authorized"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::ChildClaimAuthorized {
+                child: ClaimId::from(name.as_ref()),
+            },
+            seq: Seq(facts.observed_seq.0 + 1),
+        });
+        let step = continue_step("authorized child", &facts);
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::ApproveChildClaim(child)) if child == &name
         )));
     }
 
@@ -2598,8 +3326,8 @@ mod tests {
         assert!(step.actions().iter().any(|action| matches!(
             action,
             NextAction::Blocked {
-                reason: BlockedReason::SpecContradiction(detail)
-            } if detail.contains("AuthorizationVersionMismatch")
+                reason: BlockedReason::DefinitionUnresolved(problems)
+            } if problems.contains(&thala_domain::next_step::DefinitionProblem::AuthorizationVersionMismatch)
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -2611,8 +3339,8 @@ mod tests {
         assert!(after_deadline.actions().iter().any(|action| matches!(
             action,
             NextAction::AskMainAgent(thala_domain::next_step::Question::ResolveBlocked(
-                BlockedReason::SpecContradiction(detail)
-            )) if detail.contains("AuthorizationVersionMismatch")
+                BlockedReason::DefinitionUnresolved(problems)
+            )) if problems.contains(&thala_domain::next_step::DefinitionProblem::AuthorizationVersionMismatch)
         )));
     }
 
@@ -2659,6 +3387,69 @@ mod tests {
     }
 
     #[test]
+    fn rendered_blocked_labels_do_not_leak_rust_type_or_variant_names() {
+        let facts = ClaimFactsBuilder::scenario_a();
+        let base = continue_step("blocked labels", &facts);
+        let step = NextStep::new(
+            NextAction::Blocked {
+                reason: BlockedReason::DefinitionUnresolved(vec![
+                    thala_domain::next_step::DefinitionProblem::PlanMissing,
+                ]),
+            },
+            vec![
+                BlockedReason::SpecContradiction("SpecContradiction".into()),
+                BlockedReason::DefinitionUnresolved(Vec::new()),
+                BlockedReason::JobRecoveryBlocked(FailureClass::Auth),
+                BlockedReason::InputManifestUnavailable,
+                BlockedReason::AdversarialReviewExhausted { rounds: 8 },
+                BlockedReason::RetryExhausted(StageId::from("build")),
+                BlockedReason::AuthorizationInsufficient(GitOperationKind::Merge),
+                BlockedReason::NoEligibleAgentModel,
+                BlockedReason::BudgetExhausted(BudgetScope::Claim),
+                BlockedReason::MergeResultMismatch(
+                    thala_domain::git_operation::MergeReconciliation::Pending,
+                ),
+                BlockedReason::RequiredSkillInvalid {
+                    name: "unit-check".into(),
+                },
+                BlockedReason::RequiredSkillMissing {
+                    name: "unit-check".into(),
+                },
+                BlockedReason::NoLegalPath {
+                    diagnostics: Vec::new(),
+                },
+            ]
+            .into_iter()
+            .map(|reason| NextAction::Blocked { reason })
+            .collect(),
+            Vec::new(),
+            base.trace.clone(),
+        );
+        let rendered = next_step_view(&step).actions.join(" ");
+        for forbidden in [
+            "BlockedReason",
+            "SpecContradiction",
+            "DefinitionUnresolved",
+            "JobRecoveryBlocked",
+            "InputManifestUnavailable",
+            "AdversarialReviewExhausted",
+            "RetryExhausted",
+            "AuthorizationInsufficient",
+            "NoEligibleAgentModel",
+            "BudgetExhausted",
+            "MergeResultMismatch",
+            "RequiredSkillInvalid",
+            "RequiredSkillMissing",
+            "NoLegalPath",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "{forbidden} leaked in {rendered}"
+            );
+        }
+    }
+
+    #[test]
     fn s4_3_deterministic() {
         let mut facts = ClaimFactsBuilder::new("determinism")
             .accepted_candidate("tree-a", "T0")
@@ -2695,10 +3486,66 @@ mod tests {
                 result: None,
             });
         }
+        for (index, child) in ["child-order-a", "child-order-b"].into_iter().enumerate() {
+            facts.children.push(thala_domain::facts::ChildClaimFact {
+                id: ClaimId::from(child),
+                name: thala_domain::ids::ChildName::from(child),
+                closure: None,
+                terminal_candidate: None,
+            });
+            facts.decisions.push(Decision {
+                id: DecisionId::from(format!("blocked-resolved-{index}")),
+                claim: Some(facts.claim.id.clone()),
+                kind: DecisionKind::BlockedResolved {
+                    reason_resolved: format!("fixture-{index}"),
+                },
+                seq: Seq(facts.observed_seq.0 + 20 + index as u64),
+            });
+            let budget_id = thala_domain::ids::BudgetId::from(format!("api-budget-{index}"));
+            facts.budgets.push(
+                Budget::new(
+                    budget_id.clone(),
+                    BudgetScope::Api,
+                    BudgetOwner::Api {
+                        provider: format!("provider-{index}"),
+                    },
+                    Units(10),
+                )
+                .unwrap(),
+            );
+            facts.ledger.push(thala_domain::budget::LedgerEntry {
+                id: thala_domain::ids::LedgerEntryId::from(format!("api-ledger-{index}")),
+                budget: budget_id,
+                reservation: ReservationId::from(format!("api-reservation-{index}")),
+                kind: thala_domain::budget::LedgerKind::Reserve,
+                amount: Units(0),
+                job: None,
+                settlement_key: None,
+                seq: Seq(facts.observed_seq.0 + 30 + index as u64),
+            });
+            facts.judgments.push(Judgment {
+                id: thala_domain::ids::JudgmentId::from(format!("unrelated-judgment-{index}")),
+                request: JudgmentRequest {
+                    point: JudgmentPoint::AgentModelSelection,
+                    claim: Some(facts.claim.id.clone()),
+                    input: JudgmentInput::Opaque(serde_json::json!({"fixture": index})),
+                },
+                reply: JudgmentReply::Unavailable,
+                outcome: JudgmentOutcome::Fallback,
+                seq: Seq(facts.observed_seq.0 + 40 + index as u64),
+            });
+        }
+        facts.gates.push(facts.gates[0].clone());
         assert!(facts.candidates.len() >= 2);
         assert!(facts.jobs.len() >= 2);
         assert!(facts.pending_results.len() >= 2);
         assert!(facts.git_operations.len() >= 2);
+        assert!(facts.decisions.len() >= 2);
+        assert!(facts.judgments.len() >= 2);
+        assert!(facts.children.len() >= 2);
+        assert!(facts.gates.len() >= 2);
+        assert!(facts.budgets.len() >= 2);
+        assert!(facts.ledger.len() >= 2);
         let first = continue_step("first derivation", &facts);
         assert_eq!(first, continue_step("repeat derivation", &facts));
 
@@ -2709,6 +3556,12 @@ mod tests {
         shuffled.pending_results.reverse();
         shuffled.git_operations.reverse();
         shuffled.ship_candidates.reverse();
+        shuffled.decisions.reverse();
+        shuffled.judgments.reverse();
+        shuffled.children.reverse();
+        shuffled.gates.reverse();
+        shuffled.budgets.reverse();
+        shuffled.ledger.reverse();
         assert_eq!(first, continue_step("shuffled derivation", &shuffled));
     }
 

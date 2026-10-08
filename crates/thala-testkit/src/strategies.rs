@@ -596,30 +596,76 @@ mod tests {
     use super::*;
     use crate::builders::{assert_facts_well_formed, ClaimFactsBuilder};
     use thala_domain::claim::Claim;
+    use thala_domain::evidence::{
+        evidence_applicability, Applicability, EvidenceSubject, NotApplicableReason,
+    };
     use thala_domain::replacement_fence::{fence_apply, ReplacementFence};
+
+    /// 依現行 candidate 的 surfaces 與 gate pins 重新判定一筆 evidence 的 applicability。
+    fn applicability_now(facts: &ClaimFacts, evidence: &Evidence) -> Applicability {
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|c| EvidenceSubject::Candidate(c.id.clone()) == evidence.subject)
+            .expect("evidence subject must be an existing candidate");
+        let current = candidate.surfaces(facts.spec.content_digest());
+        let pins: Vec<_> = facts
+            .plan
+            .as_ref()
+            .map(|plan| plan.gate_pins.iter().map(|pin| pin.identity()).collect())
+            .unwrap_or_default();
+        evidence_applicability(evidence, &evidence.subject, &current, &pins)
+    }
 
     proptest! {
         #[test]
         fn named_definition_invalid_facts_are_well_formed(facts in arb_definition_invalid()) {
             assert_facts_well_formed(&facts);
-            prop_assert!(facts.spec_latest_version > facts.spec.version);
+            // 語意：spec 或授權的 latest 版本超前於 claim 所綁定的版本（定義失效）。
+            prop_assert!(facts.spec_latest_version > facts.claim.spec.version);
+            prop_assert!(facts.authorization_latest_version > facts.claim.authorization_version);
         }
 
         #[test]
         fn named_all_evidence_not_applicable_facts_are_well_formed(facts in arb_all_evidence_not_applicable()) {
             assert_facts_well_formed(&facts);
+            // 語意：每筆 evidence 都因 surface 已變而判定為 NotApplicable（不是 NotAccepted／SubjectMismatch）。
+            prop_assert!(!facts.evidence.is_empty());
+            for evidence in &facts.evidence {
+                let verdict = applicability_now(&facts, evidence);
+                prop_assert!(
+                    matches!(
+                        verdict,
+                        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(_))
+                    ),
+                    "evidence {} expected SurfaceChanged, got {:?}",
+                    evidence.id,
+                    verdict
+                );
+            }
         }
 
         #[test]
         fn named_zero_budget_facts_are_well_formed(facts in arb_zero_budget()) {
             assert_facts_well_formed(&facts);
             prop_assert_eq!(facts.budgets.len(), 1);
+            // 語意：claim 範圍預算上限為 0，且尚無任何 ledger 紀錄（沒有 settle）。
+            let budget = &facts.budgets[0];
+            prop_assert_eq!(budget.limit, Units(0));
+            prop_assert_eq!(budget.scope, BudgetScope::Claim);
+            prop_assert!(
+                matches!(&budget.owner, BudgetOwner::Claim(id) if *id == facts.claim.id),
+                "budget must be owned by the claim"
+            );
+            prop_assert!(facts.ledger.is_empty());
         }
 
         #[test]
         fn named_empty_authorization_facts_are_well_formed(facts in arb_empty_authorization()) {
             assert_facts_well_formed(&facts);
+            // 語意：沒有任何可用 agent+model，也沒有任何允許的 git 操作。
             prop_assert!(facts.authorization.allowed_agent_models.is_empty());
+            prop_assert!(facts.authorization.allowed_git_operations.is_empty());
         }
 
         #[test]
@@ -641,6 +687,14 @@ mod tests {
                 .iter()
                 .all(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }));
             prop_assert!(all_fail, "every reviewer evidence must be Fail");
+            // 語意：失敗次數恰等於授權的 adversarial review 上限（用完），且 AC-2 沒有任何採信的 Pass。
+            prop_assert_eq!(fails as u32, facts.authorization.adversarial_review_limit);
+            let accepted_ac2_pass = facts.evidence.iter().any(|e| {
+                e.accepted
+                    && matches!(e.verdict, EvidenceVerdict::Pass)
+                    && e.criteria.contains(&criterion("AC-2"))
+            });
+            prop_assert!(!accepted_ac2_pass, "no accepted AC-2 Pass may remain");
         }
 
         #[test]
@@ -648,6 +702,17 @@ mod tests {
             assert_facts_well_formed(&facts);
             prop_assert_eq!(facts.jobs.len(), 1);
             prop_assert_eq!(facts.pending_results.len(), 1);
+            // 語意：目前 attempt 仍在執行（Launched），晚到的結果屬於較舊的 attempt。
+            let running = &facts.jobs[0];
+            let late = &facts.pending_results[0];
+            prop_assert!(matches!(running.state, JobState::Launched(_)));
+            prop_assert_eq!(&late.binding.job.job, &running.r#ref.job);
+            prop_assert!(
+                late.binding.job.attempt < running.r#ref.attempt,
+                "late result attempt {} must be older than running attempt {}",
+                late.binding.job.attempt,
+                running.r#ref.attempt
+            );
         }
 
         #[test]

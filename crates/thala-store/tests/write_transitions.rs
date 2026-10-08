@@ -375,21 +375,66 @@ fn replayed_and_stale_head_merged_events_preserve_the_new_head() {
         repo: facts.claim.repo.clone(),
         branch: facts.claim.target_branch.clone(),
     };
-    let first_head_seq: i64 = connection
-        .query_row(
-            "SELECT ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 AND claim_id = 'claim-a'",
-            rusqlite::params![key.repo.as_ref(), key.branch.as_ref()],
-            |row| row.get(0),
+    let entries = connection
+        .prepare(
+            "SELECT claim_id, ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 ORDER BY ready_seq",
         )
+        .unwrap()
+        .query_map(rusqlite::params![key.repo.as_ref(), key.branch.as_ref()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
         .unwrap();
+    let first_head_seq = entries[0].1;
+    let head_seq = |claim: &str| {
+        Seq(u64::try_from(
+            entries
+                .iter()
+                .find(|(candidate, _)| candidate == claim)
+                .unwrap()
+                .1,
+        )
+        .unwrap())
+    };
+    assert!(
+        entries.len() >= 3,
+        "fixture has two queued callers behind the head"
+    );
     let merged = MergeQueueEvent::HeadMerged {
         claim: ClaimId::from("claim-a"),
         ready_seq: Seq(u64::try_from(first_head_seq).unwrap()),
     };
-    let stale_caller_one = merged.clone();
-    let stale_caller_two = merged;
-    thala_store::merge_queue::apply_event(&connection, &key, &stale_caller_one).unwrap();
-    thala_store::merge_queue::apply_event(&connection, &key, &stale_caller_two).unwrap();
+    let (after_merge, applied) =
+        thala_store::merge_queue::apply_event(&connection, &key, &merged).unwrap();
+    assert!(applied);
+    let (after_replay, replayed) =
+        thala_store::merge_queue::apply_event(&connection, &key, &merged).unwrap();
+    assert!(!replayed);
+    assert_eq!(after_replay, after_merge);
+
+    let stale_sequence = MergeQueueEvent::HeadMerged {
+        claim: ClaimId::from("claim-b"),
+        ready_seq: Seq(head_seq("claim-b").0 + 1),
+    };
+    let wrong_sequence =
+        thala_store::merge_queue::apply_event(&connection, &key, &stale_sequence).unwrap_err();
+    assert!(matches!(
+        wrong_sequence,
+        StoreError::MergeQueueHeadMismatch { .. }
+    ));
+
+    let stale_non_head = MergeQueueEvent::HeadMerged {
+        claim: ClaimId::from("claim-c"),
+        ready_seq: head_seq("claim-c"),
+    };
+    let non_head =
+        thala_store::merge_queue::apply_event(&connection, &key, &stale_non_head).unwrap_err();
+    assert!(matches!(
+        non_head,
+        StoreError::MergeQueueHeadMismatch { .. }
+    ));
+
     let remaining = connection
         .prepare("SELECT claim_id, ready_seq FROM merge_queue ORDER BY ready_seq")
         .unwrap()
@@ -403,7 +448,7 @@ fn replayed_and_stale_head_merged_events_preserve_the_new_head() {
     assert_eq!(
         remaining.len(),
         2,
-        "replay must remove only the original head"
+        "replay and mismatched stale callers must preserve every unmerged queue entry"
     );
     assert_eq!(remaining[0].0, "claim-b");
 }

@@ -40,9 +40,30 @@ pub fn apply(
     tx: &Transaction<'_>,
     key: &MergeQueueKey,
     event: &MergeQueueEvent,
-) -> Result<MergeQueue, StoreError> {
+) -> Result<(MergeQueue, bool), StoreError> {
     let current = load(tx, key)?;
-    let next = merge_queue_apply(&current, event);
+    let (next, applied) = match merge_queue_apply(&current, event) {
+        Ok(result) => result,
+        Err(MergeQueueEvent::HeadMerged { claim, ready_seq }) => {
+            let actual_head = current
+                .entries
+                .first()
+                .map(|entry| (entry.claim.to_string(), entry.ready_seq.0));
+            return Err(StoreError::MergeQueueHeadMismatch {
+                claim: claim.to_string(),
+                ready_seq: ready_seq.0,
+                actual_head,
+            });
+        }
+        Err(event) => {
+            return Err(StoreError::InvalidData(format!(
+                "merge queue reducer rejected unexpected event: {event:?}"
+            )))
+        }
+    };
+    if !applied {
+        return Ok((next, false));
+    }
     tx.execute(
         "DELETE FROM merge_queue WHERE repo = ?1 AND target_branch = ?2",
         params![key.repo.as_ref(), key.branch.as_ref()],
@@ -60,7 +81,7 @@ pub fn apply(
             ],
         )?;
     }
-    Ok(next)
+    Ok((next, true))
 }
 
 /// Persist one event in a fresh `BEGIN IMMEDIATE` transaction.
@@ -68,7 +89,7 @@ pub fn apply_event(
     connection: &Connection,
     key: &MergeQueueKey,
     event: &MergeQueueEvent,
-) -> Result<MergeQueue, StoreError> {
+) -> Result<(MergeQueue, bool), StoreError> {
     let tx =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
     let queue = apply(&tx, key, event)?;

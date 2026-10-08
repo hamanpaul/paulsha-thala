@@ -26,7 +26,9 @@ use thala_domain::ids::{
     OperationId, RepoId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
-use thala_domain::merge_queue::{merge_queue_apply, MergeQueue, MergeQueueEvent, MergeQueueKey};
+use thala_domain::merge_queue::{
+    merge_queue_apply as merge_queue_reduce, MergeQueue, MergeQueueEvent, MergeQueueKey,
+};
 use thala_domain::next_step::{
     Derivation, GitOperationIntent, NextAction, Question, WaitingCondition,
 };
@@ -1367,6 +1369,11 @@ fn queue_abc() -> MergeQueue {
         );
     }
     queue
+}
+
+fn merge_queue_apply(queue: &MergeQueue, event: &MergeQueueEvent) -> MergeQueue {
+    let (next, _) = merge_queue_reduce(queue, event).expect("test event matches queue head");
+    next
 }
 
 fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {

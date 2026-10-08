@@ -1252,12 +1252,12 @@ fn load_resources(
         "SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC",
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    let mut subscriptions = BTreeMap::<String, SubscriptionAvailability>::new();
+    let mut subscriptions = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
     for row in rows {
         let body: SnapshotBody = decode(&row?)?;
         if let SnapshotBody::Quota(value) = body {
             subscriptions
-                .entry(value.agent_model.harness.clone())
+                .entry((value.subscription.clone(), value.agent_model.clone()))
                 .or_insert(value);
         }
     }

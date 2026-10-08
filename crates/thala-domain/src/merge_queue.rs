@@ -31,16 +31,22 @@ pub enum MergeQueueEvent {
     ClaimNotReady(ClaimId),
 }
 
-pub fn merge_queue_apply(q: &MergeQueue, ev: &MergeQueueEvent) -> MergeQueue {
+pub fn merge_queue_apply(
+    q: &MergeQueue,
+    ev: &MergeQueueEvent,
+) -> Result<(MergeQueue, bool), MergeQueueEvent> {
     let mut queue = q.clone();
-    match ev {
+    let applied = match ev {
         MergeQueueEvent::ClaimReady { claim, seq } => {
-            if !queue.entries.iter().any(|entry| &entry.claim == claim) {
+            if queue.entries.iter().any(|entry| &entry.claim == claim) {
+                false
+            } else {
                 queue.entries.push(MergeQueueEntry {
                     claim: claim.clone(),
                     ready_seq: *seq,
                 });
                 queue.entries.sort_by_key(|entry| entry.ready_seq);
+                true
             }
         }
         MergeQueueEvent::HeadMerged { claim, ready_seq } => {
@@ -50,13 +56,20 @@ pub fn merge_queue_apply(q: &MergeQueue, ev: &MergeQueueEvent) -> MergeQueue {
                 .is_some_and(|head| &head.claim == claim && head.ready_seq == *ready_seq)
             {
                 queue.entries.remove(0);
+            } else if !queue.entries.iter().any(|entry| &entry.claim == claim) {
+                return Ok((queue, false));
+            } else {
+                return Err(ev.clone());
             }
+            true
         }
         MergeQueueEvent::ClaimClosed(claim) | MergeQueueEvent::ClaimNotReady(claim) => {
+            let original_len = queue.entries.len();
             queue.entries.retain(|entry| &entry.claim != claim);
+            queue.entries.len() != original_len
         }
-    }
-    queue
+    };
+    Ok((queue, applied))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +131,8 @@ mod tests {
             claim: ClaimId::from("c"),
             seq: Seq(5),
         };
-        let applied = merge_queue_apply(&q, &ev);
+        let (applied, changed) = merge_queue_apply(&q, &ev).unwrap();
+        assert!(changed);
         assert_eq!(
             applied
                 .entries
@@ -127,20 +141,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "c", "b"]
         );
-        assert_eq!(merge_queue_apply(&applied, &ev), applied);
-        assert_eq!(merge_queue_apply(&q, &ev).entries.len(), 3);
+        let (replayed, replayed_change) = merge_queue_apply(&applied, &ev).unwrap();
+        assert_eq!(replayed, applied);
+        assert!(!replayed_change);
+        assert_eq!(merge_queue_apply(&q, &ev).unwrap().0.entries.len(), 3);
     }
 
     #[test]
     fn merge_queue_apply_head_merged_removes_only_the_head() {
         let q = queue();
-        let applied = merge_queue_apply(
+        let (applied, changed) = merge_queue_apply(
             &q,
             &MergeQueueEvent::HeadMerged {
                 claim: ClaimId::from("a"),
                 ready_seq: Seq(3),
             },
-        );
+        )
+        .unwrap();
+        assert!(changed);
         assert_eq!(
             applied
                 .entries
@@ -158,18 +176,40 @@ mod tests {
             claim: ClaimId::from("a"),
             ready_seq: Seq(3),
         };
-        let first = merge_queue_apply(&q, &event);
-        let replayed = merge_queue_apply(&first, &event);
+        let (first, first_change) = merge_queue_apply(&q, &event).unwrap();
+        assert!(first_change);
+        let (replayed, replayed_change) = merge_queue_apply(&first, &event).unwrap();
         assert_eq!(
             replayed.entries, first.entries,
             "a stale replay must not remove the new head"
         );
+        assert!(!replayed_change);
+    }
+
+    #[test]
+    fn stale_head_merged_distinguishes_sequence_and_non_head_mismatches() {
+        let q = queue();
+        let wrong_sequence_event = MergeQueueEvent::HeadMerged {
+            claim: ClaimId::from("a"),
+            ready_seq: Seq(4),
+        };
+        let sequence_outcome = merge_queue_apply(&q, &wrong_sequence_event);
+        assert_eq!(sequence_outcome.unwrap_err(), wrong_sequence_event);
+
+        let non_head_event = MergeQueueEvent::HeadMerged {
+            claim: ClaimId::from("b"),
+            ready_seq: Seq(7),
+        };
+        let non_head_outcome = merge_queue_apply(&q, &non_head_event);
+        assert_eq!(non_head_outcome.unwrap_err(), non_head_event);
     }
 
     #[test]
     fn merge_queue_apply_claim_closed_removes_that_claim() {
         let q = queue();
-        let applied = merge_queue_apply(&q, &MergeQueueEvent::ClaimClosed(ClaimId::from("a")));
+        let (applied, changed) =
+            merge_queue_apply(&q, &MergeQueueEvent::ClaimClosed(ClaimId::from("a"))).unwrap();
+        assert!(changed);
         assert_eq!(applied.entries.len(), 1);
         assert_eq!(applied.entries[0].claim, ClaimId::from("b"));
     }
@@ -177,7 +217,9 @@ mod tests {
     #[test]
     fn merge_queue_apply_claim_not_ready_removes_that_claim() {
         let q = queue();
-        let applied = merge_queue_apply(&q, &MergeQueueEvent::ClaimNotReady(ClaimId::from("b")));
+        let (applied, changed) =
+            merge_queue_apply(&q, &MergeQueueEvent::ClaimNotReady(ClaimId::from("b"))).unwrap();
+        assert!(changed);
         assert_eq!(applied.entries.len(), 1);
         assert_eq!(applied.entries[0].claim, ClaimId::from("a"));
     }

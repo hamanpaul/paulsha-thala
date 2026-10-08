@@ -1,3 +1,4 @@
+use thala_domain::authorization::{AgentModel, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
@@ -5,6 +6,7 @@ use thala_domain::ids::{
 };
 use thala_domain::next_step::derive_next_step;
 use thala_domain::ports::DeterministicFallback;
+use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::ship_candidate::TargetTip;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::connection::{open_in_memory, StoreError};
@@ -246,7 +248,16 @@ fn store_does_not_infer_current_runtime_instance_from_historical_jobs() {
 }
 
 #[test]
-fn running_jobs_from_other_claims_consume_global_capacity() {
+fn running_jobs_from_other_claims_consume_global_capacity_independently() {
+    assert_other_claim_job_blocks_with_limits(1, 8);
+}
+
+#[test]
+fn running_jobs_from_other_claims_consume_harness_subscription_capacity() {
+    assert_other_claim_job_blocks_with_limits(8, 1);
+}
+
+fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_limit: u32) {
     let connection = open_in_memory().unwrap();
     let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
     seed.budgets.push(
@@ -258,8 +269,8 @@ fn running_jobs_from_other_claims_consume_global_capacity() {
         )
         .unwrap(),
     );
-    seed.authorization.max_concurrent_jobs_global = 1;
-    seed.authorization.max_concurrent_jobs_per_subscription = 1;
+    seed.authorization.max_concurrent_jobs_global = global_limit;
+    seed.authorization.max_concurrent_jobs_per_subscription = subscription_limit;
     let baseline_git = facts_git_for_test(&seed);
     let baseline = derive_next_step(&seed, &baseline_git, &DeterministicFallback);
     let thala_domain::next_step::Derivation::Continue(baseline_step) = baseline else {
@@ -270,7 +281,7 @@ fn running_jobs_from_other_claims_consume_global_capacity() {
             .actions()
             .iter()
             .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
-        "without claim B's running job, claim A should be schedulable: {:?}",
+        "without claim A's running job, claim B should be schedulable: {:?}",
         baseline_step.actions()
     );
     write_claim_facts_fixture(&connection, &seed).unwrap();
@@ -320,6 +331,133 @@ fn running_jobs_from_other_claims_consume_global_capacity() {
         "global capacity must stop the otherwise schedulable claim: {:?}",
         step.actions()
     );
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))));
+}
+
+#[test]
+fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
+    let connection = open_in_memory().unwrap();
+    let astra = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-astra".into(),
+    };
+    let luna = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-luna".into(),
+    };
+    let mut astra_facts = ClaimFactsBuilder::new("claim-quota-astra").build();
+    astra_facts.authorization.allowed_agent_models = vec![astra.clone()];
+    astra_facts.authorization.independence = IndependenceRequirement::None;
+    astra_facts.authorization.max_concurrent_jobs_global = 8;
+    astra_facts
+        .authorization
+        .max_concurrent_jobs_per_subscription = 8;
+    astra_facts.budgets.push(
+        Budget::new(
+            BudgetId::from("quota-claim-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(astra_facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    let astra_quota = SubscriptionAvailability {
+        subscription: "codex-primary".into(),
+        agent_model: astra.clone(),
+        weekly_remaining_pct: Some(60),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: Some(30),
+        credential_ok: true,
+        cli_present: true,
+    };
+    astra_facts.snapshots.insert(
+        SnapshotKind::Quota,
+        Snapshot::new(
+            SnapshotKind::Quota,
+            Seq(100),
+            SnapshotBody::Quota(astra_quota),
+        )
+        .unwrap(),
+    );
+    write_claim_facts_fixture(&connection, &astra_facts).unwrap();
+
+    let mut luna_facts = ClaimFactsBuilder::new("claim-quota-luna").build();
+    let target_snapshot = luna_facts
+        .snapshots
+        .get(&SnapshotKind::GitTargetTip)
+        .unwrap();
+    let observed_seq = target_snapshot.observed_seq;
+    let SnapshotBody::GitTargetTip(mut target) = target_snapshot.body.clone() else {
+        panic!("target-tip snapshot has the matching body");
+    };
+    target.commit = CommitId::from("quota-luna-target");
+    luna_facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            observed_seq,
+            SnapshotBody::GitTargetTip(target.clone()),
+        )
+        .unwrap(),
+    );
+    let skill_body = luna_facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .unwrap()
+        .body
+        .clone();
+    luna_facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(SnapshotKind::SkillList, Seq(201), skill_body).unwrap(),
+    );
+    luna_facts.merge_queue.current_tip = target.commit;
+    let luna_quota = SubscriptionAvailability {
+        subscription: "codex-primary".into(),
+        agent_model: luna.clone(),
+        weekly_remaining_pct: Some(60),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+    };
+    luna_facts.snapshots.insert(
+        SnapshotKind::Quota,
+        Snapshot::new(
+            SnapshotKind::Quota,
+            Seq(200),
+            SnapshotBody::Quota(luna_quota),
+        )
+        .unwrap(),
+    );
+    write_claim_facts_fixture(&connection, &luna_facts).unwrap();
+
+    let loaded = load_claim_facts(&connection, &astra_facts.claim.id).unwrap();
+    assert!(loaded.resources.subscriptions.iter().any(|subscription| {
+        subscription.agent_model == astra && subscription.rate_limited_retry_after_secs == Some(30)
+    }));
+    assert!(loaded
+        .resources
+        .subscriptions
+        .iter()
+        .any(|subscription| subscription.agent_model == luna));
+
+    let git = facts_git_for_test(&loaded);
+    let derivation = derive_next_step(&loaded, &git, &DeterministicFallback);
+    let thala_domain::next_step::Derivation::Continue(step) = derivation else {
+        panic!("quota-limited claim should remain open");
+    };
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::Waiting(
+            thala_domain::next_step::WaitingCondition::RateLimitRetryAfter {
+                subscription,
+                retry_after_secs: Some(30),
+            }
+        ) if subscription == "codex-primary"
+    )));
     assert!(!step
         .actions()
         .iter()

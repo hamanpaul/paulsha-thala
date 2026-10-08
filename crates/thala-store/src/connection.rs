@@ -47,6 +47,13 @@ pub enum StoreError {
     /// A persisted row violates a domain-level invariant.
     #[error("持久化資料不符合領域契約：{0}")]
     InvalidData(String),
+    /// A HeadMerged event did not identify the current queue head.
+    #[error("merge queue head mismatch：預期 {claim}@{ready_seq}，目前 head={actual_head:?}")]
+    MergeQueueHeadMismatch {
+        claim: String,
+        ready_seq: u64,
+        actual_head: Option<(String, u64)>,
+    },
 }
 
 /// 開啟 in-memory 資料庫，套用連線契約與全部 migration。

@@ -1,6 +1,6 @@
 //! naming lint（規格 §3 第 5 點）。
 //!
-//! - Rust：掃 `crates/*/src/**/*.rs`（排除 `thala-domain/src/naming.rs`）的 `pub struct|pub enum|pub trait` 名稱，
+//! - Rust：掃 `crates/*/src/**/*.rs`（排除 `thala-domain/src/naming.rs`）的 `pub struct|pub enum|pub trait` 名稱（thala-testkit 只查黑名單），
 //!   名稱必須在 `UNIFIED_NAMES` 的 Rust 識別字欄、`EXACT_WHITELIST`，或以 `SUFFIX_WHITELIST` 結尾；
 //!   黑名單名稱（整名比對）一律失敗。
 //! - Markdown：掃 `docs/m1-spec.md`、`README.md` 的非 code-fence 行（`CLAUDE.md` 由 paulsha-conventions 管理、不掃），跳過表格列、
@@ -46,19 +46,37 @@ fn check_rust_name(name: &str) -> Option<String> {
     Some(format!("不在統一名稱或後綴白名單 `{name}`"))
 }
 
+fn check_blacklist_only(name: &str) -> Option<String> {
+    if BLACKLIST.contains(&name) {
+        return Some(format!("黑名單名稱 `{name}`"));
+    }
+    None
+}
+
 fn pub_type_regex() -> Regex {
     Regex::new(r"\bpub\s+(?:struct|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)").expect("valid regex")
 }
 
 /// 掃單一 Rust 來源文字，回傳違規訊息（含行號）。
 fn scan_rust_source(label: &str, text: &str) -> Vec<String> {
+    scan_rust_source_mode(label, text, true)
+}
+
+/// `require_whitelist=false` 時只查黑名單：thala-testkit 是測試基礎設施（SimGit、JudgmentStub、
+/// CounterSeq、ClaimFactsBuilder…），型別名不受統一名稱白名單約束，但仍不得使用黑名單名稱（規格 §3 第 5 點）。
+fn scan_rust_source_mode(label: &str, text: &str, require_whitelist: bool) -> Vec<String> {
     let re = pub_type_regex();
     let text = normalize(text);
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         for cap in re.captures_iter(line) {
             let name = &cap[1];
-            if let Some(reason) = check_rust_name(name) {
+            let verdict = if require_whitelist {
+                check_rust_name(name)
+            } else {
+                check_blacklist_only(name)
+            };
+            if let Some(reason) = verdict {
                 out.push(format!("{label}:{}: {reason}", idx + 1));
             }
         }
@@ -410,9 +428,16 @@ fn markdown_normalizes_crlf() {
 fn rust_sources_pass_naming_lint() {
     let mut violations = Vec::new();
     for (label, text) in rust_sources() {
-        violations.extend(scan_rust_source(&label, &text));
+        let require_whitelist = !label.starts_with("thala-testkit/");
+        violations.extend(scan_rust_source_mode(&label, &text, require_whitelist));
     }
     assert!(violations.is_empty(), "naming lint (rust): {violations:#?}");
+
+    // testkit 仍受黑名單約束：造一個黑名單名稱確認 blacklist-only 模式會抓到
+    let bad = scan_rust_source_mode("thala-testkit/src/x.rs", "pub struct WorkSpec;", false);
+    assert_eq!(bad.len(), 1, "testkit 黑名單名稱必須被攔下");
+    let ok = scan_rust_source_mode("thala-testkit/src/x.rs", "pub struct SimGit;", false);
+    assert!(ok.is_empty(), "testkit 非黑名單名稱不受白名單約束");
 }
 
 #[test]

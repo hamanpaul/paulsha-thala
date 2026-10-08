@@ -273,7 +273,7 @@ WP0 首個 commit 前先 `cargo fetch`（proptest、tempfile、regex、walkdir �
 2. 對外字串（`Display`、`thiserror` 訊息、`NextStepView`）只用統一名稱；lint 對 `NextStepView` 全變體 render 後斷言不含任何 Rust 型別名字串。
 3. 名詞裁決（見 §13）集中記在本檔 §13，不另建 ADR 檔（避免第二份規範檔）。
 4. **白名單凍結**：`naming.rs` 的對照表、後綴白名單與黑名單由 WP0 依本規格一次寫定；WP1～WP13 不得修改 `naming.rs`（§12 RULES）。實作中發現需要新名稱 → 在回覆的 `spec_gaps` 回報，由編排者更新本規格 §13.1 後再放行，lint 不由發明者自審。
-5. **lint 掃描範圍與豁免**（避免黑名單列舉文字自打紅）：Rust 來源（`crates/*/src/**/*.rs`）全掃 `pub struct|pub enum|pub trait` 名稱，`naming.rs` 自身排除。Markdown（`docs/m1-spec.md`、`README.md`；`CLAUDE.md` 由 paulsha-conventions 管理、不掃）只掃非 code-fence 行，且跳過：Markdown 表格列（以 `|` 開頭）、含「黑名單」「禁止」「禁用」「不得」字樣的行、前一行為 `<!-- naming-lint: allow -->` 的行。讀檔先把 `\r\n` 正規化為 `\n` 再比對；regex 不用 `$` 錨點依賴行尾。 本檔列舉黑名單字詞作為例子的行，由編排者加 `<!-- naming-lint: allow -->` 前置行豁免（v0.3.10-m1 修訂：編排者裁決）。
+5. **lint 掃描範圍與豁免**（避免黑名單列舉文字自打紅）：Rust 來源（`crates/*/src/**/*.rs`）全掃 `pub struct|pub enum|pub trait` 名稱，`naming.rs` 自身排除。Markdown（`docs/m1-spec.md`、`README.md`；`CLAUDE.md` 由 paulsha-conventions 管理、不掃）只掃非 code-fence 行，且跳過：Markdown 表格列（以 `|` 開頭）、含「黑名單」「禁止」「禁用」「不得」字樣的行、前一行為 `<!-- naming-lint: allow -->` 的行。讀檔先把 `\r\n` 正規化為 `\n` 再比對；regex 不用 `$` 錨點依賴行尾。 本檔列舉黑名單字詞作為例子的行，由編排者加 `<!-- naming-lint: allow -->` 前置行豁免（v0.3.10-m1 修訂：編排者裁決）。 **v0.3.10-m1 修訂（10-09）：`thala-testkit` 是測試基礎設施，其 `pub` 型別（SimGit、JudgmentStub、CounterSeq、ClaimFactsBuilder…）只受黑名單約束，不受統一名稱白名單約束；thala-domain 與 thala-store 照舊。**
 
 ---
 
@@ -1689,6 +1689,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP7 | `TargetMoved` 取 `facts.merge_queue.current_tip` 而非 git port | 採用；WP9 以 `git.tip()` 填入 `current_tip` 後才推導（§6.2 第 3 點） |
 | WP7 | `DefinitionProblem` 九變體、`ProduceReason`、`AuthorizedProducer::Stage` 欄位、`ReconcileSummary` 十二欄為推定 | 採用（見 §4.X）；WP9 不得再改型別，有需要走 spec_gaps |
 | WP7 | git_operation.rs 測試改呼叫 `ship_eligibility_from_inputs`（WP3 的 inputs 版保留為 `#[cfg(test)]`） | 採用 |
+| WP8 | testkit 的 SimGit／JudgmentStub／CounterSeq／ClaimFactsBuilder 只在 §2.3 表格出現，白名單抽不到 | 採用：naming lint 對 `thala-testkit` 只查黑名單（§3 第 5 點修訂）；testkit 內規格未列的 pub 輔助 API（SimGit::advance／commit／set_conflicts／inject_outcome_unknown…、builders 的輔助函式、strategies 的 evolution）視為測試工具，WP14 在 §2.3 補一行說明 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

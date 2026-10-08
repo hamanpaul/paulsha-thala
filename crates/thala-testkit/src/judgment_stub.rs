@@ -35,7 +35,7 @@ impl JudgmentStub {
     }
 
     /// 在既有替身上追加另一個判斷點的答覆（可鏈式呼叫）。
-    pub fn with_answer(
+    fn with_answer(
         mut self,
         point: JudgmentPoint,
         value: serde_json::Value,

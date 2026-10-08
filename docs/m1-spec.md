@@ -1690,6 +1690,20 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP7 | `DefinitionProblem` 九變體、`ProduceReason`、`AuthorizedProducer::Stage` 欄位、`ReconcileSummary` 十二欄為推定 | 採用（見 §4.X）；WP9 不得再改型別，有需要走 spec_gaps |
 | WP7 | git_operation.rs 測試改呼叫 `ship_eligibility_from_inputs`（WP3 的 inputs 版保留為 `#[cfg(test)]`） | 採用 |
 | WP8 | testkit 的 SimGit／JudgmentStub／CounterSeq／ClaimFactsBuilder 只在 §2.3 表格出現，白名單抽不到 | 採用：naming lint 對 `thala-testkit` 只查黑名單（§3 第 5 點修訂）；testkit 內規格未列的 pub 輔助 API（SimGit::advance／commit／set_conflicts／inject_outcome_unknown…、builders 的輔助函式、strategies 的 evolution）視為測試工具，WP14 在 §2.3 補一行說明 |
+| WP9 | Wait 類失敗（RateLimited／AgentCapacity）一律 Waiting，永遠離不開；latest_stage_failure 不看較新 attempt | 採用修正：只計該 stage **最新 attempt** 的結果；Wait 類只在目前 resource facts 仍不可用時 Waiting，否則走 decide_availability／capacity 重新派工（§6.5 第 4 點、§6.7） |
+| WP9 | Semantic 類失敗沒有釘住上一個 agent＋model | 採用修正：Semantic 類 repair 必須沿用上一個 attempt 的 agent＋model（§6.5 第 4 點「不換模型」）；若需區分，允許在 `ProduceReason` 加 additive 變體（WP14 補 §4.X） |
+| WP9 | BlockedReason 文字以 Debug 格式塞 Rust 識別字，`SpecContradiction` 當萬用桶 | 不採用：對外字串只用統一名稱的固定文字；允許 `BlockedReason` 加 additive 變體（例如 DefinitionUnresolved、JobRecoveryBlocked、InputManifestUnavailable），`NeedsHuman` 仍禁止；projection 的 render 不得含 Rust 識別字 |
+| WP9 | workflow_progress 六種 kind 只測 Criteria；Comparisons／Candidates 語意為推定 | 採用：六種 kind 各有測試；Candidates.selected 取 selection 類 decision，無則 None；Comparisons 的 required 取 plan／KindParams 的 schedule，done 取 accepted 的比較 evidence；語意仍不明處寫 spec_gaps |
+| WP9 | conflict flow 的 WithinHunks／reviewer／JEV 分支不可達：沒有 ResolutionDiff 來源 | 採用：`GitHistoryPort` 增方法 `resolution_diff(auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff`（SimGit 實作）；推導：有 ConflictResolution 子 candidate → 以 port 取 diff → `resolution_within_hunks` → WithinHunks 且無 reviewer Pass → `Stage{reviewer}`；reviewer Pass → 問 JEV ConflictResolutionScope → Adopted → DerivedApproval；OutsideHunks → Ask(FinalApproval) |
+| WP9 | TreeMismatch／StrategyMismatch 只 Blocked，Ask 要等 deadline；§6.5-6／C7-C 要求 actions 含 Ask | 採用例外：`MergeResultMismatch` 立即 `AskMainAgent(ResolveBlocked)`，不等 deadline（它不是等得到的狀態）；其餘 Blocked 照 §6.8 |
+| WP9 | 九情境活性斷言放寬為接受「只有 Blocked（deadline 未到）」 | 採用，但每個只會 Blocked 的情境必須再以 blocked_deadline_passed=true 跑一次並斷言 Ask 出現 |
+| WP9 | `find_producers` 為私有且簽名含 git／judgment；`StageId::PLANNING` 不存在 | 採用：保留私有簽名（WP14 對齊 §6.1）；ids.rs 加 `StageId::PLANNING` 常數（"planning"） |
+| WP9 | 授權收緊無法重算：ClaimFacts 只有最新版號 | 採用：`ClaimFacts` 增 `latest_authorization: Option<Authorization>`（store 載入時帶最新版）；版號較新時以它重跑第 5 段，`cancel_running_on_tighten` 預設 false |
+| WP9 | 定義失敗只在「全部問題屬 PlanMissing／PlanStale／SpecStale」才派 planner | 不採用：依 §6.5-2，命中任一即派 planner |
+| WP9 | ApproveChildClaim 未檢查 `ChildClaimAuthorized` decision | 採用修正 |
+| WP9 | JEV 採用值解析失敗時靜默取第一個候選 | 不採用：記 Diagnostic 並把該 Judgment outcome 記為 fallback |
+| WP9 | `required_closing_operations` 含 CreateCandidateRef／RecycleCandidateRef／DeleteBranch 時無 intent | 採用：`GitOperationIntent` 加這三個 additive 變體 |
+| WP9 | current_source／merge 對帳／validate_plan 重複實作；s4_3 打亂範圍不全、evidence 排序鍵不是 (seq, id) | 採用修正 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

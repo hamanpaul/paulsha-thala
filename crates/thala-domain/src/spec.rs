@@ -7,10 +7,55 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
-/// The spec describes this as `Complete | Incomplete { missing }`, but that enum name is
-/// absent from the frozen naming whitelist. Keep the representable result shape until that
-/// contract is reconciled by the organizer.
-pub type Completeness = Result<(), Vec<&'static str>>;
+macro_rules! completeness_enum {
+    ($name:ident) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            Complete,
+            Incomplete { missing: Vec<&'static str> },
+        }
+    };
+}
+completeness_enum!(Completeness);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CompletenessWire {
+    Complete,
+    Incomplete { missing: Vec<String> },
+}
+
+impl<'de> Deserialize<'de> for Completeness {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let missing_names = [
+            "task_class",
+            "sizing_inputs",
+            "uncertainty",
+            "candidate_context",
+            "agent_model_context",
+        ];
+        match CompletenessWire::deserialize(deserializer)? {
+            CompletenessWire::Complete => Ok(Self::Complete),
+            CompletenessWire::Incomplete { missing } => {
+                let missing = missing
+                    .into_iter()
+                    .map(|name| {
+                        missing_names
+                            .iter()
+                            .copied()
+                            .find(|known| *known == name)
+                            .ok_or_else(|| serde::de::Error::custom("unknown JEV field"))
+                    })
+                    .collect::<Result<Vec<_>, D::Error>>()?;
+                Ok(Self::Incomplete { missing })
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,9 +189,9 @@ impl JevTypedFields {
         }
 
         if missing.is_empty() {
-            Ok(())
+            Completeness::Complete
         } else {
-            Err(missing)
+            Completeness::Incomplete { missing }
         }
     }
 }
@@ -232,13 +277,15 @@ mod tests {
         let missing = spec(Vec::new()).jev_fields.completeness();
         assert_eq!(
             missing,
-            Err(vec![
-                "task_class",
-                "sizing_inputs",
-                "uncertainty",
-                "candidate_context",
-                "agent_model_context",
-            ])
+            Completeness::Incomplete {
+                missing: vec![
+                    "task_class",
+                    "sizing_inputs",
+                    "uncertainty",
+                    "candidate_context",
+                    "agent_model_context",
+                ]
+            }
         );
 
         let mut complete = spec(Vec::new()).jev_fields;
@@ -254,6 +301,20 @@ mod tests {
             harness: "codex".to_owned(),
             model: "gpt-6-luna".to_owned(),
         }];
-        assert_eq!(complete.completeness(), Ok(()));
+        assert_eq!(complete.completeness(), Completeness::Complete);
+    }
+
+    #[test]
+    fn jev_completeness_round_trips() {
+        let incomplete = Completeness::Incomplete {
+            missing: vec!["task_class", "sizing_inputs"],
+        };
+        let encoded = serde_json::to_string(&incomplete).unwrap();
+        let decoded: Completeness = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, incomplete);
+        assert!(serde_json::from_str::<Completeness>(
+            r#"{"incomplete":{"missing":["future_field"]}}"#
+        )
+        .is_err());
     }
 }

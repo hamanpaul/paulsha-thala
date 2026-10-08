@@ -246,8 +246,10 @@ pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValid
     }
 
     match spec.jev_fields.completeness() {
-        Ok(()) => PlanValidation::Valid,
-        Err(missing_jev_fields) => PlanValidation::ValidLowConfidence { missing_jev_fields },
+        crate::spec::Completeness::Complete => PlanValidation::Valid,
+        crate::spec::Completeness::Incomplete { missing } => PlanValidation::ValidLowConfidence {
+            missing_jev_fields: missing,
+        },
     }
 }
 
@@ -264,20 +266,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     fn workflow() -> Workflow {
-        // This minimal value follows §7's SatisfyUntilDone schema; it is not a WP2 fixture.
-        serde_json::from_value(serde_json::json!({
-            "kind": "satisfy_until_done",
-            "version": 1,
-            "producers": [
-                {"name": "build", "persona": "builder", "input": "spec", "output": "candidate"},
-                {"name": "review", "persona": "reviewer", "input": {"candidate_of": "build"}, "output": "review"}
-            ],
-            "children": [],
-            "fan_in": {"all_of": {"of": "producers"}},
-            "params": {"satisfy_until_done": {}},
-            "bindings": []
-        }))
-        .unwrap()
+        crate::workflow::test_satisfy_until_done()
     }
 
     fn criterion(id: &str, verification: VerificationKind) -> AcceptanceCriterion {
@@ -420,9 +409,8 @@ mod tests {
             PlanValidationError::SpecVersionMismatch
         ));
 
-        let (mut plan, spec, workflow) = valid_pair();
-        plan.workflow =
-            serde_json::from_value(serde_json::to_value(Digest([1; 32])).unwrap()).unwrap();
+        let (plan, spec, mut workflow) = valid_pair();
+        workflow.version += 1;
         assert!(has_error(
             validate_plan(&plan, &spec, &workflow),
             PlanValidationError::WorkflowMismatch

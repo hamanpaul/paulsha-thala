@@ -123,9 +123,15 @@ pub enum LedgerError {
     JobMismatch,
 }
 
-/// Validates a reservation's state transition and settlement key uniqueness.
-/// The signature has no `Budget`, so the configured budget limit cannot be checked here.
-pub fn ledger_apply(history: &[LedgerEntry], next: &LedgerEntry) -> Result<(), LedgerError> {
+/// Validates a reservation transition, settlement uniqueness, and aggregate budget limit.
+pub fn ledger_apply(
+    budget: &Budget,
+    history: &[LedgerEntry],
+    next: &LedgerEntry,
+) -> Result<(), LedgerError> {
+    if next.budget != budget.id {
+        return Err(LedgerError::BudgetMismatch);
+    }
     if let Some(key) = &next.settlement_key {
         if history
             .iter()
@@ -191,6 +197,18 @@ pub fn ledger_apply(history: &[LedgerEntry], next: &LedgerEntry) -> Result<(), L
         if next.amount.0 != reserved.saturating_sub(settled) {
             return Err(LedgerError::InvalidTransition);
         }
+    }
+
+    let mut projected = history.to_vec();
+    projected.push(next.clone());
+    let projected_balance = balance(budget, &projected);
+    if projected_balance
+        .reserved
+        .0
+        .saturating_add(projected_balance.settled.0)
+        > budget.limit.0
+    {
+        return Err(LedgerError::Overspend);
     }
 
     Ok(())
@@ -321,6 +339,16 @@ mod tests {
         }
     }
 
+    fn claim_budget(limit: u64) -> Budget {
+        Budget::new(
+            BudgetId("budget".to_owned()),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(ClaimId("claim".to_owned())),
+            Units(limit),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn s12_6_budget_scope_four_values() {
         assert_eq!(
@@ -402,8 +430,9 @@ mod tests {
         let release = entry(6, LedgerKind::Release, 6, None, None);
 
         let mut history = Vec::new();
+        let budget = claim_budget(10);
         for next in [estimate, reserve, bind, usage, settle, release] {
-            assert_eq!(ledger_apply(&history, &next), Ok(()));
+            assert_eq!(ledger_apply(&budget, &history, &next), Ok(()));
             history.push(next);
         }
     }
@@ -421,7 +450,7 @@ mod tests {
         let next = entry(2, LedgerKind::Settle, 1, Some(job()), Some(key));
 
         assert_eq!(
-            ledger_apply(&history, &next),
+            ledger_apply(&claim_budget(10), &history, &next),
             Err(LedgerError::DuplicateSettlement)
         );
     }
@@ -443,17 +472,31 @@ mod tests {
         let release_with_wrong_amount = entry(5, LedgerKind::Release, 2, None, None);
 
         assert_eq!(
-            ledger_apply(&history, &release_with_wrong_amount),
+            ledger_apply(&claim_budget(10), &history, &release_with_wrong_amount),
             Err(LedgerError::InvalidTransition)
         );
     }
 
     #[test]
+    fn ledger_apply_rejects_aggregate_reservations_over_budget_limit() {
+        let history = vec![
+            entry_for(1, "budget", "first", LedgerKind::Estimate, 4, None, None),
+            entry_for(2, "budget", "first", LedgerKind::Reserve, 4, None, None),
+            entry_for(3, "budget", "second", LedgerKind::Estimate, 2, None, None),
+        ];
+        let next = entry_for(4, "budget", "second", LedgerKind::Reserve, 2, None, None);
+
+        assert_eq!(
+            ledger_apply(&claim_budget(5), &history, &next),
+            Err(LedgerError::Overspend)
+        );
+    }
+
     #[test]
     fn ledger_apply_rejects_invalid_transition_budget_mismatch_and_job_mismatch() {
         let bind_without_estimate = entry(1, LedgerKind::Bind, 1, Some(job()), None);
         assert_eq!(
-            ledger_apply(&[], &bind_without_estimate),
+            ledger_apply(&claim_budget(10), &[], &bind_without_estimate),
             Err(LedgerError::InvalidTransition)
         );
 
@@ -468,7 +511,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            ledger_apply(&[estimate], &reserve_in_other_budget),
+            ledger_apply(&claim_budget(10), &[estimate], &reserve_in_other_budget),
             Err(LedgerError::BudgetMismatch)
         );
 
@@ -483,7 +526,7 @@ mod tests {
         };
         let usage = entry(4, LedgerKind::Usage, 1, Some(mismatched_job), None);
         assert_eq!(
-            ledger_apply(&history, &usage),
+            ledger_apply(&claim_budget(10), &history, &usage),
             Err(LedgerError::JobMismatch)
         );
     }

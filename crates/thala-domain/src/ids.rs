@@ -159,6 +159,18 @@ pub enum DomainError {
     EmptyString,
     #[error("budget scope 與 owner 不一致")]
     BudgetScopeOwnerMismatch,
+    #[error("allowed agent/model 清單含重複項")]
+    DuplicateAgentModel,
+    #[error("候選驗收檢查未全部通過")]
+    CandidateChecksInvalid,
+    #[error("builder 不可自行產生 evidence")]
+    EvidenceBuilderOrigin,
+    #[error("snapshot kind 與 body 不一致")]
+    SnapshotKindBodyMismatch,
+    #[error("required skill 不存在：{name}")]
+    RequiredSkillMissing { name: String },
+    #[error("required skill 無效：{name}: {reason}")]
+    RequiredSkillInvalid { name: String, reason: String },
 }
 
 #[cfg(test)]

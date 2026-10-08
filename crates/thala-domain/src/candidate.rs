@@ -1,1 +1,237 @@
+use crate::digest::Digest;
+use crate::ids::{
+    CandidateId, ClaimId, CommitId, DomainError, Seq, ShipCandidateId, TreeId, WorkDiffId,
+};
+use crate::job::JobRef;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
+pub type ArtifactType = String;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateIdentity {
+    Git {
+        tree: TreeId,
+        base: CommitId,
+        work_diff: WorkDiffId,
+    },
+    Blob {
+        content_hash: Digest,
+        artifact_type: ArtifactType,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub id: CandidateId,
+    pub claim: ClaimId,
+    pub identity: CandidateIdentity,
+    pub spec_version: u32,
+    pub lineage: Lineage,
+    pub accepted: Option<AcceptanceRecord>,
+}
+
+impl Candidate {
+    pub fn new(
+        claim: ClaimId,
+        identity: CandidateIdentity,
+        spec_version: u32,
+        lineage: Lineage,
+        accepted: Option<AcceptanceRecord>,
+    ) -> Self {
+        let id = candidate_id(&claim, &identity);
+        Self {
+            id: CandidateId(id.to_string()),
+            claim,
+            identity,
+            spec_version,
+            lineage,
+            accepted,
+        }
+    }
+
+    pub fn surfaces(&self, spec_digest: Digest) -> SubjectSurfaces {
+        let mut surfaces = BTreeMap::new();
+        match &self.identity {
+            CandidateIdentity::Git {
+                tree: _,
+                base,
+                work_diff,
+            } => {
+                surfaces.insert(Surface::WorkDiff, Digest::of(work_diff));
+                surfaces.insert(Surface::Base, Digest::of(base));
+                surfaces.insert(Surface::Spec, spec_digest);
+            }
+            CandidateIdentity::Blob { content_hash, .. } => {
+                surfaces.insert(Surface::Content, *content_hash);
+                surfaces.insert(Surface::Spec, spec_digest);
+            }
+        }
+        SubjectSurfaces(surfaces)
+    }
+}
+
+fn candidate_id(claim: &ClaimId, identity: &CandidateIdentity) -> Digest {
+    match identity {
+        CandidateIdentity::Git { tree, base, .. } => Digest::of(&(claim, tree, base)),
+        CandidateIdentity::Blob {
+            content_hash,
+            artifact_type,
+        } => Digest::of(&(claim, content_hash, artifact_type)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lineage {
+    pub parent: Option<CandidateId>,
+    pub origin: CandidateOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateOrigin {
+    JobOutput(JobRef),
+    Resync {
+        from: CandidateId,
+        new_base: CommitId,
+    },
+    ConflictResolution {
+        from: CandidateId,
+        ship_candidate: ShipCandidateId,
+    },
+    ChildOutput(ClaimId),
+    Imported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptanceRecord {
+    pub by_job: JobRef,
+    pub seq: Seq,
+    pub checks: CandidateChecks,
+}
+
+impl AcceptanceRecord {
+    pub fn new(by_job: JobRef, seq: Seq, checks: CandidateChecks) -> Result<Self, DomainError> {
+        if !checks.commit_exists
+            || !checks.lineage_ok
+            || !checks.within_allowed_scope
+            || !checks.branch_rules_ok
+            || !checks.terminal_collected
+        {
+            return Err(DomainError::CandidateChecksInvalid);
+        }
+        Ok(Self {
+            by_job,
+            seq,
+            checks,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateChecks {
+    pub commit_exists: bool,
+    pub lineage_ok: bool,
+    pub within_allowed_scope: bool,
+    pub branch_rules_ok: bool,
+    pub terminal_collected: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    WorkDiff,
+    Base,
+    Spec,
+    Content,
+    IntegrationTree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SubjectSurfaces(pub BTreeMap<Surface, Digest>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::JobId;
+
+    fn git_candidate(work_diff: &str, base: &str) -> Candidate {
+        Candidate::new(
+            ClaimId("claim".into()),
+            CandidateIdentity::Git {
+                tree: TreeId::from("tree"),
+                base: CommitId::from(base),
+                work_diff: WorkDiffId::from(work_diff),
+            },
+            1,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::Imported,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn candidate_git_identity_uses_tree_and_base_not_work_diff() {
+        assert_eq!(
+            git_candidate("diff-a", "base").id,
+            git_candidate("diff-b", "base").id
+        );
+        assert_ne!(
+            git_candidate("diff-a", "base").id,
+            git_candidate("diff-a", "other-base").id
+        );
+    }
+
+    #[test]
+    fn candidate_surfaces_separate_work_diff_and_base() {
+        let candidate = git_candidate("patch", "base");
+        let surfaces = candidate.surfaces(Digest([9; 32]));
+        assert_eq!(
+            surfaces.0[&Surface::WorkDiff],
+            Digest::of(&WorkDiffId::from("patch"))
+        );
+        assert_eq!(
+            surfaces.0[&Surface::Base],
+            Digest::of(&CommitId::from("base"))
+        );
+        assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
+    }
+
+    #[test]
+    fn acceptance_record_requires_all_five_checks() {
+        let job = JobRef {
+            job: JobId("job".into()),
+            attempt: 1,
+        };
+        let all_pass = CandidateChecks {
+            commit_exists: true,
+            lineage_ok: true,
+            within_allowed_scope: true,
+            branch_rules_ok: true,
+            terminal_collected: true,
+        };
+        assert!(AcceptanceRecord::new(job.clone(), Seq(1), all_pass.clone()).is_ok());
+        for field in 0..5 {
+            let mut checks = all_pass.clone();
+            match field {
+                0 => checks.commit_exists = false,
+                1 => checks.lineage_ok = false,
+                2 => checks.within_allowed_scope = false,
+                3 => checks.branch_rules_ok = false,
+                _ => checks.terminal_collected = false,
+            }
+            assert_eq!(
+                AcceptanceRecord::new(job.clone(), Seq(1), checks),
+                Err(DomainError::CandidateChecksInvalid)
+            );
+        }
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "kind":"compare_tournament","version":1,
+  "producers":[
+    {"name":"gen","persona":"builder","input":"spec","output":"candidate"},
+    {"name":"compare","persona":"reviewer","input":"all_producers","output":"review"}
+  ],
+  "children":[],"fan_in":{"all_of":{"of":["reviews"]}},
+  "params":{"compare_tournament":{"comparisons":"round_robin"}},
+  "bindings":[]
+}

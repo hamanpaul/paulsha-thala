@@ -1,0 +1,8 @@
+{
+  "kind":"classify_children","version":1,
+  "producers":[{"name":"classifier","persona":"planner","input":"spec","output":"plan"}],
+  "children":[{"name":"child","workflow":[126,29,182,16,24,199,76,149,137,44,33,62,98,129,110,223,111,35,41,201,115,181,169,135,233,198,215,151,189,17,48,230],"spec_template":"nested"}],
+  "fan_in":{"all_of":{"of":["children"]}},
+  "params":{"classify_children":{"classifier":"classifier"}},
+  "bindings":[{"from":{"child":"child"},"satisfies":["AC-1"]}]
+}

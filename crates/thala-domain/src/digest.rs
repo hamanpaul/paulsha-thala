@@ -58,8 +58,16 @@ mod tests {
         let lf_json = canonical_json(&lf);
         let crlf_json = canonical_json(&crlf);
 
+        assert_eq!(lf_json, br#""first\nsecond""#);
+        assert_eq!(crlf_json, br#""first\r\nsecond""#);
         assert_eq!(serde_json::from_slice::<String>(&lf_json).unwrap(), lf);
         assert_eq!(serde_json::from_slice::<String>(&crlf_json).unwrap(), crlf);
         assert_ne!(lf_json, crlf_json);
+    }
+
+    #[test]
+    fn digest_display_is_lowercase_hex() {
+        let digest = Digest([0xab; 32]);
+        assert_eq!(digest.to_string(), "ab".repeat(32));
     }
 }

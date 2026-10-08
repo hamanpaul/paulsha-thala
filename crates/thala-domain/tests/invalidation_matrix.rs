@@ -27,7 +27,7 @@ use thala_domain::next_step::{
     AuthorizedProducer, BlockedReason, CriterionVerdict, Derivation, GitOperationIntent,
     NextAction, Producer, WaitingCondition,
 };
-use thala_domain::plan::PlanTask;
+use thala_domain::plan::{PlanTask, StageOutput};
 use thala_domain::ports::DeterministicFallback;
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::ship_candidate::{
@@ -36,8 +36,9 @@ use thala_domain::ship_candidate::{
 use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{FreshnessClass, Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
-    assert_both_paths, assert_both_paths_with_git, assert_both_paths_with_snapshot_history,
-    builder_model, reviewer_model, ClaimFactsBuilder,
+    adopt_plan_revision_and_reload, assert_both_paths, assert_both_paths_with_git,
+    assert_both_paths_with_snapshot_history, builder_model, insert_spec_revision_and_reload,
+    reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -299,13 +300,22 @@ fn s12_2_row_02_authorization_tighten() {
 
 #[test]
 fn s12_2_row_03_spec_changed() {
-    let mut facts = facts();
-    let historical_candidate = facts.candidates[0].clone();
-    let plan_before = facts.plan.clone();
-    let affected_job = launch_job(&mut facts, 0);
-    facts.spec.scope.push_str(" revised");
-    facts.spec_latest_version += 1;
-    facts.jobs[0].current = false;
+    let mut before_change = facts();
+    let historical_candidate = before_change.candidates[0].clone();
+    let plan_before = before_change.plan.clone();
+    let affected_job = launch_job(&mut before_change, 0);
+    let mut revised_spec = before_change.spec.clone();
+    revised_spec.version += 1;
+    revised_spec.scope.push_str(" revised");
+    let mut facts = insert_spec_revision_and_reload(&before_change, &revised_spec)
+        .expect("persist revised spec and reload facts");
+    facts.spec.scope = revised_spec.scope;
+    assert_eq!(facts.spec_latest_version, revised_spec.version);
+    assert!(before_change.jobs[0].current);
+    assert!(
+        !facts.jobs[0].current,
+        "the spec revision write invalidates its running input job"
+    );
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
@@ -406,24 +416,43 @@ fn s12_2_row_05_new_gate_available() {
 
 #[test]
 fn s12_2_row_06_gate_pin_changed() {
-    let mut facts = facts();
-    let candidates_before = facts.candidates.clone();
-    let affected_job = launch_job(&mut facts, 0);
-    let mut newer = facts
-        .gates
+    let mut before_change = facts();
+    let unit_stage = before_change
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
         .iter()
-        .find(|gate| gate.id.as_ref() == "unit")
+        .find(|stage| {
+            stage.outputs.contains(&StageOutput::Evidence {
+                gate: thala_domain::ids::GateId::from("unit"),
+            })
+        })
         .unwrap()
         .clone();
-    newer.revision = thala_domain::ids::GateRevision(2);
-    facts.gates.push(newer);
-    let plan = facts.plan.as_mut().unwrap();
-    plan.gate_pins
+    before_change.jobs[0].stage = unit_stage.id.clone();
+    before_change.jobs[0].persona = thala_domain::persona::Persona::Reviewer;
+    before_change.jobs[0].agent_model = reviewer_model();
+    before_change.jobs[0].stage_contract_digest = unit_stage.contract_digest();
+    before_change.jobs[0].input.candidate_input = Some(before_change.candidates[0].id.clone());
+    before_change.jobs[0].input.ship_candidate_input = None;
+    let affected_job = launch_job(&mut before_change, 0);
+    let mut revised_plan = before_change.plan.clone().unwrap();
+    revised_plan.revision += 1;
+    revised_plan
+        .gate_pins
         .iter_mut()
         .find(|pin| pin.gate.as_ref() == "unit")
         .unwrap()
         .revision = thala_domain::ids::GateRevision(2);
-    facts.jobs[0].current = false;
+    let candidates_before = before_change.candidates.clone();
+    let facts = adopt_plan_revision_and_reload(&before_change, &revised_plan)
+        .expect("adopt revised plan and reload facts");
+    assert!(before_change.jobs[0].current);
+    assert!(
+        !facts.jobs[0].current,
+        "adopting a changed gate pin invalidates its running gate job"
+    );
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
@@ -747,6 +776,25 @@ fn s12_2_row_09_target_advanced() {
         ),
         Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
     );
+    assert_eq!(
+        evidence_applicability(
+            &integration_evidence,
+            &EvidenceSubject::ShipCandidate(old_ship.id.clone()),
+            &new_ship.surfaces(&replacement, facts.spec.content_digest()),
+            &facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .gate_pins
+                .iter()
+                .map(|pin| pin.identity())
+                .collect::<Vec<_>>(),
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(
+            Surface::IntegrationTree
+        )),
+        "with the historical subject matched, target movement invalidates integration-tree evidence"
+    );
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
@@ -793,11 +841,23 @@ fn s12_2_row_10_memory_bundle_changed() {
     new_manifest.memory_bundle = Some(Digest::of("new-memory-bundle"));
     assert_eq!(old_manifest.memory_bundle, None);
     assert_ne!(new_manifest.digest(), old_manifest.digest());
+    let mut new_job = facts.jobs[0].clone();
+    new_job.r#ref = JobRef {
+        job: JobId::from("job-new-memory-bundle"),
+        attempt: 1,
+    };
+    new_job.reservation = ReservationId::from("reservation-new-memory-bundle");
+    new_job.state = JobState::Ready;
+    new_job.last_runtime_envelope = None;
+    new_job.current = false;
+    new_job.input = new_manifest;
+    facts.jobs.push(new_job);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let Derivation::Continue(step) = derivation else {
         unreachable!()
     };
     assert_eq!(facts.jobs[0].input, old_manifest);
+    assert_ne!(facts.jobs[1].input.digest(), facts.jobs[0].input.digest());
     assert_eq!(facts.plan, plan_before);
     assert_eq!(facts.candidates, candidates_before);
     assert_eq!(

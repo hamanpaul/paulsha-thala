@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 use thala_domain::replacement_fence::{
-    fence_apply, DeleteRefusal, FenceEvent, FenceOutcome, ReplacementFence,
+    fence_apply, DeleteRefusal, FenceEvent, FenceOutcome, FenceState, ReplacementFence,
 };
 
 fn apply(fence: &ReplacementFence, event: FenceEvent) -> (ReplacementFence, FenceOutcome) {
@@ -132,6 +132,7 @@ fn c9_delete_requires_post_shutdown_scan() {
 
 proptest! {
     #![proptest_config(ProptestConfig {
+        cases: 512,
         failure_persistence: Some(Box::new(
             proptest::test_runner::FileFailurePersistence::Direct(
                 concat!(
@@ -145,22 +146,15 @@ proptest! {
 
     #[test]
     fn c9_bounded_model_check(
-        event_codes in prop::collection::vec(0u8..13, 0..=6),
+        event_codes in prop::collection::vec(0u8..13, 0..=10),
         pending_attempts in 0u32..=2,
         unreconciled_git_ops in 0u32..=2
     ) {
         let alphabet = event_alphabet();
-        let mut events = event_codes
+        let events = event_codes
             .into_iter()
             .map(|code| alphabet[usize::from(code)].clone())
             .collect::<Vec<_>>();
-        // These final transitions guarantee every generated sequence exercises the monitor.
-        events.extend([
-            FenceEvent::StopLegacy,
-            FenceEvent::AuthorityScan,
-            FenceEvent::Establish,
-            FenceEvent::RequestDestructiveDelete,
-        ]);
         prop_assert!(events.len() <= 10);
 
         let initial = ReplacementFence {
@@ -177,6 +171,12 @@ proptest! {
             let (next, outcome) = fence_apply(&state, event);
             let new_claim_ids = next.legacy_claims.keys().cloned().collect::<BTreeSet<_>>();
             prop_assert!(old_claim_ids.is_subset(&new_claim_ids));
+            if state.state == FenceState::Established
+                && matches!(event, FenceEvent::LegacyCreateClaim { .. })
+            {
+                prop_assert_eq!(&outcome, &FenceOutcome::CreateRejected);
+                prop_assert_eq!(new_claim_ids, old_claim_ids);
+            }
 
             if matches!(event, FenceEvent::RequestDestructiveDelete) {
                 let expected = delete_allowed_by_sequence(&initial, &history);

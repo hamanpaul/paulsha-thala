@@ -181,6 +181,43 @@ pub(crate) fn insert_spec_tx(tx: &Transaction<'_>, spec: &Spec) -> Result<(), St
         "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![spec.id.as_ref(), spec.version, content_json, digest, spec.derived_from.as_ref().map(CandidateId::as_ref), created_seq],
     )?;
+    invalidate_spec_input_jobs_tx(tx, spec)?;
+    Ok(())
+}
+
+fn invalidate_spec_input_jobs_tx(tx: &Transaction<'_>, spec: &Spec) -> Result<(), StoreError> {
+    let mut statement =
+        tx.prepare("SELECT claim_id FROM claims WHERE spec_id = ?1 AND spec_version < ?2")?;
+    let claim_ids = statement
+        .query_map(params![spec.id.as_ref(), spec.version], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    for claim_id in claim_ids {
+        let plan_json: Option<String> = tx
+            .query_row(
+                "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
+                [&claim_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(plan_json) = plan_json else {
+            continue;
+        };
+        let plan: Plan = serde_json::from_str(&plan_json)?;
+        for stage in plan
+            .stages
+            .iter()
+            .filter(|stage| stage.inputs.contains(&thala_domain::plan::StageInput::Spec))
+        {
+            tx.execute(
+                "UPDATE jobs SET is_current = 0 WHERE claim_id = ?1 AND stage_id = ?2 AND state = 'launched' AND is_current = 1",
+                params![claim_id, stage.id.as_ref()],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -400,6 +437,25 @@ pub fn adopt_plan(
     decision: &DecisionId,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
+        let target: Option<(String, String)> = tx
+            .query_row(
+                "SELECT claim_id, content_json FROM plans WHERE plan_id = ?1 AND revision = ?2 AND adopted_decision_id IS NULL",
+                params![plan_id.as_ref(), revision],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((claim_id, target_json)) = target else {
+            return Err(StoreError::InvalidData(
+                "plan revision 不存在或已採信".into(),
+            ));
+        };
+        let previous_json: Option<String> = tx
+            .query_row(
+                "SELECT content_json FROM plans WHERE claim_id = ?1 AND adopted_decision_id IS NOT NULL ORDER BY revision DESC LIMIT 1",
+                [&claim_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         let changed = tx.execute(
             "UPDATE plans SET adopted_decision_id = ?1 WHERE plan_id = ?2 AND revision = ?3 AND adopted_decision_id IS NULL",
             params![decision.as_ref(), plan_id.as_ref(), revision],
@@ -409,8 +465,49 @@ pub fn adopt_plan(
                 "plan revision 不存在或已採信".into(),
             ));
         }
+        if let Some(previous_json) = previous_json {
+            let previous: Plan = serde_json::from_str(&previous_json)?;
+            let target: Plan = serde_json::from_str(&target_json)?;
+            invalidate_changed_gate_jobs_tx(tx, &claim_id, &previous, &target)?;
+        }
         Ok(())
     })
+}
+
+fn invalidate_changed_gate_jobs_tx(
+    tx: &Transaction<'_>,
+    claim_id: &str,
+    previous: &Plan,
+    target: &Plan,
+) -> Result<(), StoreError> {
+    let previous_pins = previous
+        .gate_pins
+        .iter()
+        .map(|pin| (pin.gate.clone(), pin.revision))
+        .collect::<BTreeMap<_, _>>();
+    let target_pins = target
+        .gate_pins
+        .iter()
+        .map(|pin| (pin.gate.clone(), pin.revision))
+        .collect::<BTreeMap<_, _>>();
+    let changed_gates = previous_pins
+        .keys()
+        .chain(target_pins.keys())
+        .filter(|gate| previous_pins.get(*gate) != target_pins.get(*gate))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+
+    for stage in previous.stages.iter().filter(|stage| {
+        stage.outputs.iter().any(|output| {
+            matches!(output, thala_domain::plan::StageOutput::Evidence { gate } if changed_gates.contains(gate))
+        })
+    }) {
+        tx.execute(
+            "UPDATE jobs SET is_current = 0 WHERE claim_id = ?1 AND stage_id = ?2 AND state = 'launched' AND is_current = 1",
+            params![claim_id, stage.id.as_ref()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Insert a candidate identity. Acceptance is recorded in the same row at insertion when present.

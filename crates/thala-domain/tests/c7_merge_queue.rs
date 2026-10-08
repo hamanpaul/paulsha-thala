@@ -39,7 +39,7 @@ use thala_domain::ship_candidate::{
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
     assert_both_paths, assert_both_paths_with_git, store_merge_queue_view_after_events,
-    ClaimFactsBuilder,
+    with_store_decision_counts, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -106,10 +106,30 @@ fn basic_facts(claim: &str, position: usize, ahead: &[&str]) -> ClaimFacts {
 }
 
 fn set_queue_view(facts: &mut ClaimFacts, position: Option<usize>, ahead: &[&str], tip: &str) {
+    set_queue_view_at(facts, position, ahead, CommitId::from(tip));
+}
+
+fn set_queue_view_at(
+    facts: &mut ClaimFacts,
+    position: Option<usize>,
+    ahead: &[&str],
+    tip: CommitId,
+) {
     facts.merge_queue.position = position;
     facts.merge_queue.is_head = position == Some(0);
     facts.merge_queue.ahead = ahead.iter().map(|claim| ClaimId::from(*claim)).collect();
-    facts.merge_queue.current_tip = CommitId::from(tip);
+    facts.merge_queue.current_tip = tip.clone();
+    let snapshot = Snapshot::new(
+        SnapshotKind::GitTargetTip,
+        facts.observed_seq,
+        SnapshotBody::GitTargetTip(TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: tip,
+        }),
+    )
+    .expect("target-tip snapshot matches its kind");
+    facts.snapshots.insert(SnapshotKind::GitTargetTip, snapshot);
 }
 
 fn add_ship(
@@ -409,18 +429,17 @@ fn c7_base_abc_only_head_ships() {
             .is_head
     );
 
-    let mut a = basic_facts("claim-a", 0, &[]);
-    let a_ship = add_ship(&mut a, T0, "result-a", 105);
-    add_integration_evidence(&mut a, &a_ship, "integration-a", EvidenceVerdict::Pass);
-    add_final_approval(&mut a);
-    let a_step = assert_both_paths(&a, &DeterministicFallback);
-    let Derivation::Continue(a_step) = a_step else {
-        unreachable!()
+    let (mut a, mut a_git, a_target, a_source) = ready_facts_with_sim_git("claim-a");
+    add_ready_ship(&mut a, &a_git, &a_target, &a_source);
+    let a_merge = run_merge(&mut a, &mut a_git, &a_target, &a_source, "merge-claim-a");
+    let a_tip = match a_merge.result.as_ref().unwrap() {
+        GitOperationResult::Succeeded {
+            receipt: Some(receipt),
+            ..
+        } => receipt.commit.clone(),
+        other => panic!("A must merge with a receipt, got {other:?}"),
     };
-    assert!(a_step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::GitOperation(GitOperationIntent::Merge(_))
-    )));
+    assert_eq!(a_git.tip(&a.claim.repo, &a.claim.target_branch), a_tip);
 
     let mut b = ClaimFactsBuilder::scenario_b();
     let old_b_ship = add_ship(&mut b, T0, "result-b-t0", 106);
@@ -464,7 +483,7 @@ fn c7_base_abc_only_head_ships() {
 
     queue = merge_queue_apply(&queue, &MergeQueueEvent::HeadMerged);
     let mut b_after_a = b;
-    set_queue_view(&mut b_after_a, Some(1), &["claim-a"], T1);
+    set_queue_view_at(&mut b_after_a, Some(1), &["claim-a"], a_tip.clone());
     b_after_a.merge_queue =
         store_merge_queue_view_after_events(&b_after_a, &[MergeQueueEvent::HeadMerged])
             .expect("B view is loaded after A leaves the persisted queue");
@@ -474,18 +493,20 @@ fn c7_base_abc_only_head_ships() {
         unreachable!()
     };
     assert_eq!(b_after_a_step.trace.reconciled.active_ship, None);
-    assert_eq!(
-        b_after_a_step.trace.reconciled.current_tip,
-        CommitId::from(T1)
-    );
+    assert_eq!(b_after_a_step.trace.reconciled.current_tip, a_tip);
     assert!(b_after_a_step.actions().iter().any(|action| matches!(
         action,
         NextAction::GitOperation(GitOperationIntent::FormShipCandidate { target, .. })
-            if target.commit == CommitId::from(T1)
+            if target.commit == a_tip
     )));
 
     let mut c_after_a = ClaimFactsBuilder::scenario_c();
-    set_queue_view(&mut c_after_a, Some(2), &["claim-a", "claim-b"], T1);
+    set_queue_view_at(
+        &mut c_after_a,
+        Some(2),
+        &["claim-a", "claim-b"],
+        a_tip.clone(),
+    );
     c_after_a.merge_queue =
         store_merge_queue_view_after_events(&c_after_a, &[MergeQueueEvent::HeadMerged])
             .expect("C remains behind B in the persisted queue");
@@ -499,11 +520,7 @@ fn c7_base_abc_only_head_ships() {
         NextAction::Waiting(WaitingCondition::MergeQueueTurn { ahead })
             if ahead == &[ClaimId::from("claim-b")]
     )));
-    assert!(
-        queue
-            .view_for(&ClaimId::from("claim-b"), CommitId::from(T1))
-            .is_head
-    );
+    assert!(queue.view_for(&ClaimId::from("claim-b"), a_tip).is_head);
 }
 
 #[test]
@@ -809,7 +826,16 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
         ),
         Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
     );
-    let d2_derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let (d2_derivation, decision_count_before, decision_count_after) =
+        with_store_decision_counts(&facts, |stored_facts| {
+            assert_both_paths_with_git(stored_facts, &git, &DeterministicFallback)
+        })
+        .expect("derive against store-loaded facts while observing decisions");
+    assert_eq!(
+        decision_count_before, 1,
+        "the fixture persists its final approval"
+    );
+    assert_eq!(decision_count_after, decision_count_before);
     let Derivation::Continue(d2_step) = d2_derivation else {
         unreachable!()
     };

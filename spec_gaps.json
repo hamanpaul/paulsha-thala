@@ -259,6 +259,14 @@
       "gap": "The platform fixture requests tempfile, but thala-domain has no tempfile dev-dependency and this work package may not modify Cargo.toml.",
       "current_behavior": "platform_contract.rs uses a small process-scoped temporary-directory helper and best-effort cleanup without adding a dependency.",
       "needed_from_orchestrator": "Confirm the local temporary-directory helper or allow tempfile in a later dependency-owning work package."
+    },
+    {
+      "id": "wp13-gap-03",
+      "spec_ref": "§11 A / §11 B / §8.3 row 13",
+      "topic": "Core restart invalidation-matrix fixture name",
+      "gap": "§11 A and the WP13 work-package acceptance text name the fixture s12_2_row13_generation_identity_on_restart, while §11 B names s12_2_row_13_core_restart.",
+      "current_behavior": "The fixture keeps s12_2_row13_generation_identity_on_restart, matching §11 A and the WP13 acceptance text; its assertions verify unchanged generation, running_current reattachment, and Waiting(RunningJob).",
+      "needed_from_orchestrator": "Choose one canonical fixture id and align the §11 A / §11 B lists in WP14."
     }
   ]
 }

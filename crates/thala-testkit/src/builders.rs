@@ -23,9 +23,9 @@ use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::Gate;
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{
-    AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, EvidenceId, GateId,
-    GateRevision, JobId, PlanId, RepoId, ReservationId, Seq, SpecId, SpecVersionRef, StageId,
-    TreeId, WorkDiffId,
+    AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, DecisionId, EvidenceId,
+    GateId, GateRevision, JobId, PlanId, RepoId, ReservationId, Seq, SpecId, SpecVersionRef,
+    StageId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
 use thala_domain::merge_queue::MergeQueueView;
@@ -870,6 +870,66 @@ pub fn write_claim_facts_fixture(
     materialized.observed_seq = observed_seq;
     materialized.merge_queue = queue;
     Ok(materialized)
+}
+
+/// Persist a newer spec revision and reload the claim facts after the store transition.
+pub fn insert_spec_revision_and_reload(
+    facts: &ClaimFacts,
+    revised_spec: &Spec,
+) -> Result<ClaimFacts, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    write_claim_facts_fixture(&connection, facts)?;
+    thala_store::write::insert_spec(&connection, revised_spec)?;
+    thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+}
+
+/// Adopt a plan revision in SQLite and reload facts after the persisted transition.
+pub fn adopt_plan_revision_and_reload(
+    facts: &ClaimFacts,
+    revised_plan: &Plan,
+) -> Result<ClaimFacts, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    write_claim_facts_fixture(&connection, facts)?;
+    let previous = facts.plan.as_ref().ok_or_else(|| {
+        thala_store::connection::StoreError::InvalidData("fixture 缺少初始 plan".into())
+    })?;
+    thala_store::write::adopt_plan(
+        &connection,
+        &previous.id,
+        previous.revision,
+        &DecisionId::from("matrix-plan-adoption-v1"),
+    )?;
+    thala_store::write::insert_plan(&connection, revised_plan)?;
+    thala_store::write::adopt_plan(
+        &connection,
+        &revised_plan.id,
+        revised_plan.revision,
+        &DecisionId::from("matrix-plan-adoption-v2"),
+    )?;
+    thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+}
+
+/// Run an observation against store-loaded facts and return decision-row counts around it.
+pub fn with_store_decision_counts<T>(
+    facts: &ClaimFacts,
+    observe: impl FnOnce(&ClaimFacts) -> T,
+) -> Result<(T, i64, i64), thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    write_claim_facts_fixture(&connection, facts)?;
+    let stored = thala_store::facts::load_claim_facts(&connection, &facts.claim.id)?;
+    let count = || {
+        connection
+            .query_row(
+                "SELECT count(*) FROM decisions WHERE claim_id = ?1",
+                [facts.claim.id.as_ref()],
+                |row| row.get(0),
+            )
+            .map_err(thala_store::connection::StoreError::from)
+    };
+    let before = count()?;
+    let observed = observe(&stored);
+    let after = count()?;
+    Ok((observed, before, after))
 }
 
 /// Apply queue events through SQLite and return the persisted view for the fixture claim.

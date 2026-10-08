@@ -370,6 +370,10 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
     (1u64..=1000)
         .prop_map(|pid| {
             let mut facts = ClaimFactsBuilder::scenario_a();
+            // This strategy owns the complete job history for the case; discard the
+            // builder job added by the accepted-candidate fixture before adding its
+            // single current running attempt.
+            facts.jobs.clear();
             let claim = facts.claim.id.clone();
             let candidate = facts.candidates[0].id.clone();
             let input = InputManifest {

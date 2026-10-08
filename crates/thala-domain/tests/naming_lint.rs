@@ -2,7 +2,7 @@
 //!
 //! - Rust：掃 `crates/*/src/**/*.rs`（排除 `thala-domain/src/naming.rs`）的 `pub struct|pub enum|pub trait` 名稱，
 //!   名稱必須在 `UNIFIED_NAMES` 的 Rust 識別字欄、`EXACT_WHITELIST`，或以 `SUFFIX_WHITELIST` 結尾；
-//!   黑名單名稱或 CamelCase 組成詞命中黑名單者一律失敗。
+//!   黑名單名稱（整名比對）一律失敗。
 //! - Markdown：掃 `docs/m1-spec.md`、`CLAUDE.md`、`README.md` 的非 code-fence 行，跳過表格列、
 //!   含「黑名單／禁止／禁用／不得」的行，以及前一行為 `<!-- naming-lint: allow -->` 的行。
 //!   讀檔先把 `\r\n` 正規化為 `\n`。
@@ -26,30 +26,10 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// 把 CamelCase 拆成組成詞，例如 `PolicyRef` → `["Policy", "Ref"]`。
-fn camel_components(name: &str) -> Vec<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for ch in name.chars() {
-        if ch.is_ascii_uppercase() || parts.is_empty() {
-            parts.push(String::new());
-        }
-        if let Some(last) = parts.last_mut() {
-            last.push(ch);
-        }
-    }
-    parts
-}
-
 /// 回傳 `None` 表示合法，`Some(原因)` 表示違規。
 fn check_rust_name(name: &str) -> Option<String> {
     if BLACKLIST.contains(&name) {
         return Some(format!("黑名單名稱 `{name}`"));
-    }
-    if camel_components(name)
-        .iter()
-        .any(|part| BLACKLIST.contains(&part.as_str()))
-    {
-        return Some(format!("名稱含黑名單組成詞 `{name}`"));
     }
     if UNIFIED_NAMES.iter().any(|(_, rust, _)| *rust == name) {
         return None;
@@ -163,12 +143,19 @@ fn rust_accepts_unified_and_suffixed_names() {
 
 #[test]
 fn rust_rejects_blacklisted_and_unknown_names() {
-    let src = "pub struct WorkSpec;\npub struct PolicyRef;\npub struct Frobnicator;\n";
+    let src = "pub struct WorkSpec;\npub struct Frobnicator;\n";
     let v = scan_rust_source("t.rs", src);
-    assert_eq!(v.len(), 3, "got {v:?}");
+    assert_eq!(v.len(), 2, "got {v:?}");
     assert!(v[0].contains("t.rs:1"));
-    assert!(v[1].contains("組成詞"));
-    assert!(v[2].contains("白名單"));
+    assert!(v[0].contains("黑名單"));
+    assert!(v[1].contains("白名單"));
+}
+
+#[test]
+fn rust_checks_whole_name_not_camel_components() {
+    // 規格 §3 只要求「名稱必在統一名稱或後綴白名單」；不拆組成詞比對黑名單（YAGNI）。
+    let src = "pub struct PolicyRef;\npub struct PhaseKind;\n";
+    assert!(scan_rust_source("t.rs", src).is_empty());
 }
 
 #[test]

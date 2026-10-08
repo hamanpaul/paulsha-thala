@@ -22,6 +22,16 @@ fn in_memory_connection_has_foreign_keys_on() {
 }
 
 #[test]
+fn every_open_connection_enables_recursive_triggers() {
+    let memory = open_in_memory().expect("open_in_memory");
+    assert_eq!(pragma_i64(&memory, "recursive_triggers"), 1);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = open_path(&dir.path().join("recursive.db")).expect("open_path");
+    assert_eq!(pragma_i64(&file, "recursive_triggers"), 1);
+}
+
+#[test]
 fn file_connection_has_foreign_keys_on_and_wal_journal() {
     let dir = tempfile::tempdir().expect("tempdir");
     let conn = open_path(&dir.path().join("thala.db")).expect("open_path");

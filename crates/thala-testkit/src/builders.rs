@@ -58,6 +58,7 @@ struct FactsGit {
     tip: CommitId,
     candidates: Vec<(CandidateIdentity, CommitId, Option<TreeId>)>,
     merge_results: Vec<(CommitId, TreeId)>,
+    merge_parents: BTreeMap<CommitId, Vec<CommitId>>,
     resolution_diffs: BTreeMap<(TreeId, TreeId), thala_domain::ship_candidate::ResolutionDiff>,
 }
 
@@ -89,6 +90,28 @@ impl FactsGit {
                     ..
                 }) => None,
                 None | Some(thala_domain::git_operation::GitOperationResult::Failed { .. }) => None,
+            })
+            .collect();
+        let merge_parents = facts
+            .git_operations
+            .iter()
+            .filter_map(|operation| {
+                let thala_domain::git_operation::GitOperationResult::Succeeded {
+                    receipt: Some(receipt),
+                    ..
+                } = operation.result.as_ref()?
+                else {
+                    return None;
+                };
+                if operation.kind != GitOperationKind::Merge {
+                    return None;
+                }
+                let target = operation.expected_target.as_ref()?.commit.clone();
+                let mut parents = vec![target];
+                if operation.strategy == Some(MergeStrategy::MergeCommit) {
+                    parents.push(operation.expected_source.clone()?);
+                }
+                Some((receipt.commit.clone(), parents))
             })
             .collect();
         let mut resolution_diffs = BTreeMap::new();
@@ -125,6 +148,7 @@ impl FactsGit {
             tip: facts.merge_queue.current_tip.clone(),
             candidates,
             merge_results,
+            merge_parents,
             resolution_diffs,
         }
     }
@@ -157,6 +181,10 @@ impl GitHistoryPort for FactsGit {
             })
     }
 
+    fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>> {
+        self.merge_parents.get(commit).cloned()
+    }
+
     fn relation_to_tip(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> Relation {
         if commit == &self.tip {
             Relation::IsTip
@@ -183,15 +211,34 @@ impl GitHistoryPort for FactsGit {
         &self,
         _repo: &RepoId,
         _branch: &BranchName,
+        expected_target: &CommitId,
+        expected_source: Option<&CommitId>,
+        strategy: MergeStrategy,
         expected: &thala_domain::git_operation::ExpectedResult,
     ) -> Option<CommitId> {
         self.merge_results
             .iter()
-            .find(|(commit, tree)| match expected {
-                thala_domain::git_operation::ExpectedResult::MergeCommit(wanted) => {
-                    commit == wanted
-                }
-                thala_domain::git_operation::ExpectedResult::ResultTree(wanted) => tree == wanted,
+            .find(|(commit, tree)| {
+                let matches_expected = match expected {
+                    thala_domain::git_operation::ExpectedResult::MergeCommit(wanted) => {
+                        commit == wanted
+                    }
+                    thala_domain::git_operation::ExpectedResult::ResultTree(wanted) => {
+                        tree == wanted
+                    }
+                };
+                let Some(parents) = self.merge_parents.get(commit) else {
+                    return false;
+                };
+                let target_is_parent = parents.contains(expected_target);
+                let source_is_parent =
+                    expected_source.is_some_and(|source| parents.contains(source));
+                let topology_matches = match strategy {
+                    MergeStrategy::MergeCommit => target_is_parent && source_is_parent,
+                    MergeStrategy::Squash => parents.as_slice() == [expected_target.clone()],
+                    MergeStrategy::Rebase => target_is_parent,
+                };
+                matches_expected && topology_matches
             })
             .map(|(commit, _)| commit.clone())
     }
@@ -1208,9 +1255,8 @@ fn assert_both_paths_inner(
     stored.gates = expected.gates.clone();
     stored.blocked_deadline_passed = expected.blocked_deadline_passed;
     stored.current_runtime_instance_id = expected.current_runtime_instance_id.clone();
-    // The Git adapter supplies a live target tip after store assembly. First assert that the
-    // store read matches its persisted snapshot, then apply the same live value to both derivations.
-    stored.merge_queue.current_tip = expected.merge_queue.current_tip.clone();
+    // The persisted target-tip snapshot remains a hint. Derivation reads the live Git tip from
+    // the shared port, so do not rewrite the stored view before comparing both paths.
     // Version watermarks without a corresponding content row are the explicit WP11 schema gap.
     if expected.spec_latest_version > stored.spec_latest_version {
         stored.spec_latest_version = expected.spec_latest_version;
@@ -1294,6 +1340,7 @@ mod tests {
         ConflictHunk, ConflictInfo, DiffRegion, MergeStrategy, ResolutionDiff, ShipCandidate,
         TargetTip,
     };
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
     use thala_domain::spec::VerificationKind;
     use thala_domain::workflow::{Workflow, WorkflowKind};
 
@@ -1832,6 +1879,26 @@ mod tests {
             .current()
     }
 
+    fn set_target_tip_hint(facts: &mut ClaimFacts, commit: CommitId) {
+        let kind = SnapshotKind::GitTargetTip;
+        let existing = facts
+            .snapshots
+            .get(&kind)
+            .expect("fixture has a target-tip snapshot");
+        let observed_seq = existing.observed_seq;
+        let mut target = match existing.body.clone() {
+            SnapshotBody::GitTargetTip(target) => target,
+            _ => panic!("target-tip snapshot has the matching body"),
+        };
+        target.commit = commit.clone();
+        facts.snapshots.insert(
+            kind,
+            Snapshot::new(kind, observed_seq, SnapshotBody::GitTargetTip(target))
+                .expect("target-tip snapshot matches its kind"),
+        );
+        facts.merge_queue.current_tip = commit;
+    }
+
     fn add_claim_budget(facts: &mut ClaimFacts, limit: u64) {
         facts.budgets.push(
             Budget::new(
@@ -1951,6 +2018,8 @@ mod tests {
             .authorization
             .allowed_git_operations
             .insert(GitOperationKind::CloseIssue);
+        let merge_commit = CommitId::from("merge-result");
+        set_target_tip_hint(&mut facts, merge_commit.clone());
         let source = &facts.candidates[0];
         let work_diff = match &source.identity {
             CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
@@ -1966,8 +2035,6 @@ mod tests {
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });
-        let merge_commit = CommitId::from("merge-result");
-        facts.merge_queue.current_tip = merge_commit.clone();
         facts.git_operations.push(GitOperation {
             id: OperationId::from("merge-done"),
             claim: facts.claim.id.clone(),
@@ -2086,7 +2153,7 @@ mod tests {
                 let ship = ship_candidate(&facts, "T1", "c7-b");
                 let ship_id = ship.id.clone();
                 facts.ship_candidates.push(ship);
-                facts.merge_queue.current_tip = CommitId::from("T2");
+                set_target_tip_hint(&mut facts, CommitId::from("T2"));
                 facts.git_operations.push(GitOperation {
                     id: OperationId::from("merge-cas"),
                     claim: facts.claim.id.clone(),
@@ -2189,7 +2256,7 @@ mod tests {
         let ship = ship_candidate(&facts, "T1", "c7-b-asserted");
         let ship_id = ship.id.clone();
         facts.ship_candidates.push(ship);
-        facts.merge_queue.current_tip = CommitId::from("T2");
+        set_target_tip_hint(&mut facts, CommitId::from("T2"));
         facts.git_operations.push(GitOperation {
             id: OperationId::from("merge-cas"),
             claim: facts.claim.id.clone(),
@@ -2238,7 +2305,7 @@ mod tests {
         let ship = ship_candidate(&facts, "T1", "c7-b-non-head");
         let ship_id = ship.id.clone();
         facts.ship_candidates.push(ship);
-        facts.merge_queue.current_tip = CommitId::from("T2");
+        set_target_tip_hint(&mut facts, CommitId::from("T2"));
         facts.git_operations.push(GitOperation {
             id: OperationId::from("merge-cas-non-head"),
             claim: facts.claim.id.clone(),
@@ -2316,7 +2383,7 @@ mod tests {
     #[test]
     fn v8_r2_missing_receipt_and_unfindable_result_stays_pending() {
         let mut facts = completed_merge_facts(false);
-        facts.merge_queue.current_tip = CommitId::from("T0");
+        set_target_tip_hint(&mut facts, CommitId::from("T0"));
         let operation = facts
             .git_operations
             .iter_mut()
@@ -2378,7 +2445,7 @@ mod tests {
     #[test]
     fn definitive_merge_failure_requeues_then_resumes_merge_after_ship_rebuild() {
         let mut facts = completed_merge_facts(false);
-        facts.merge_queue.current_tip = CommitId::from("T0");
+        set_target_tip_hint(&mut facts, CommitId::from("T0"));
         let failed_merge = facts
             .git_operations
             .iter_mut()
@@ -3214,7 +3281,7 @@ mod tests {
             Producer::Git(GitOperationIntent::FormShipCandidate { source, .. })
                 if source == &resolution_id
         )));
-        assert_eq!(step.trace.reconciled.adversarial_rounds, 1);
+        assert_eq!(step.trace.reconciled.adversarial_rounds, 0);
 
         let fallback = continue_step("scope judgment unavailable", &facts);
         assert!(fallback.actions().iter().any(|action| matches!(
@@ -3259,7 +3326,7 @@ mod tests {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let mut git = SimGit::new();
         let base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
-        facts.merge_queue.current_tip = base.clone();
+        set_target_tip_hint(&mut facts, base.clone());
         let mut ship = ship_candidate(&facts, "T0", "sim-git-conflict");
         ship.expected_target.commit = base.clone();
         ship.conflict = Some(ConflictInfo {
@@ -3465,7 +3532,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_progress_uses_the_conservative_criterion_verdict() {
+    fn workflow_progress_uses_the_latest_criterion_verdict() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let mut failed = facts
             .evidence
@@ -3490,13 +3557,13 @@ mod tests {
                 .iter()
                 .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
                 .map(|criterion| &criterion.verdict),
-            Some(thala_domain::next_step::CriterionVerdict::Failed { evidence, .. })
-                if evidence == &EvidenceId::from("ac1-fail")
+            Some(thala_domain::next_step::CriterionVerdict::Satisfied { evidence })
+                if evidence == &EvidenceId::from("ev-unit-1")
         ));
         assert_eq!(
             workflow_progress(&facts.workflow, &facts),
             WorkflowProgress::Criteria {
-                satisfied: 1,
+                satisfied: 2,
                 total: 3,
             }
         );

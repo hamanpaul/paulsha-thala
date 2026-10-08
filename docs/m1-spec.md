@@ -594,8 +594,8 @@ pub fn reconcile_merge(op: &GitOperation, sc: &ShipCandidate, history: &dyn GitH
 pub struct MergeQueueKey { pub repo: RepoId, pub branch: BranchName }
 pub struct MergeQueueEntry { pub claim: ClaimId, pub ready_seq: Seq }
 pub struct MergeQueue { pub key: MergeQueueKey, pub entries: Vec<MergeQueueEntry> }   // 依 ready_seq 升冪
-pub enum MergeQueueEvent { ClaimReady { claim: ClaimId, seq: Seq }, HeadMerged, ClaimClosed(ClaimId), ClaimNotReady(ClaimId) }
-pub fn merge_queue_apply(q: &MergeQueue, ev: &MergeQueueEvent) -> MergeQueue;
+pub enum MergeQueueEvent { ClaimReady { claim: ClaimId, seq: Seq }, HeadMerged { claim: ClaimId, ready_seq: Seq }, ClaimClosed(ClaimId), ClaimNotReady(ClaimId) }
+pub fn merge_queue_apply(q: &MergeQueue, ev: &MergeQueueEvent) -> Result<(MergeQueue, bool), MergeQueueEvent>;
 pub struct MergeQueueView { pub position: Option<usize>, pub is_head: bool, pub ahead: Vec<ClaimId>, pub current_tip: CommitId }
 impl MergeQueue { pub fn view_for(&self, claim: &ClaimId, tip: CommitId) -> MergeQueueView }
 
@@ -634,6 +634,8 @@ pub struct SubscriptionAvailability { pub subscription: String, pub agent_model:
 pub enum AvailabilityDecision { Available, AvailableQuotaUnknown, SkipToNext, TemporarilyUnavailable, WaitingOnly { retry_after_secs: Option<u64> }, UnavailableDoctor }
 pub fn decide_availability(obs: &SubscriptionAvailability) -> AvailabilityDecision;
 pub struct ResourceFacts { pub subscriptions: Vec<SubscriptionAvailability>, pub api_budget_remaining: Units, pub running_jobs_global: u32, pub running_jobs_per_subscription: BTreeMap<String, u32>, pub workspace_capacity: u32 }
+
+// `running_jobs_per_subscription` 以 agent harness 為 key；M1 一個 harness 對應一個 subscription。
 
 // facts.rs 的 ClaimFacts 是推導唯一輸入，由 store 組裝且為純資料；唯一正式型別宣告見 §4.X。
 // facts.rs 是純資料：沒有任何推導、沒有 derive_next_step；它與 next_step.rs 的型別層同屬 WP7，testkit（WP8）之後才有七段實作（WP9）。
@@ -713,6 +715,8 @@ impl StageId {
     pub const PLANNING: &'static str = "planning";
 }
 
+pub fn merge_queue_apply(q: &MergeQueue, ev: &MergeQueueEvent) -> Result<(MergeQueue, bool), MergeQueueEvent>; // Ok((queue, true)) applied; Ok((queue, false)) already processed; Err(HeadMerged) means head mismatch
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum FanIn {
@@ -723,9 +727,10 @@ pub trait GitHistoryPort {
     fn tip(&self, repo: &RepoId, branch: &BranchName) -> CommitId;
     fn contains(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool;
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId>;
+    fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>>; // direct parents; unknown commit returns None
     fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation;
     fn merge_preview(&self, target: &TargetTip, source: &CommitId, strategy: MergeStrategy) -> MergePreview;
-    fn find_by_expected_result(&self, repo: &RepoId, branch: &BranchName, expected: &ExpectedResult) -> Option<CommitId>;
+    fn find_by_expected_result(&self, repo: &RepoId, branch: &BranchName, expected_target: &CommitId, expected_source: Option<&CommitId>, strategy: MergeStrategy, expected: &ExpectedResult) -> Option<CommitId>;
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId>;
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff;
 }
@@ -1392,12 +1397,12 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
 輸入 facts；輸出 `Reconciled { applied_results, history_only, pending_git_ops, target_moved_to, merge_reconciliation, current_tip, current_source, active_ship, children_terminal, running_current, retry_counts, adversarial_rounds }`。
 1. **job 結果**：每筆 `pending_results` 找 `jobs[(job_id, attempt)]`；`accept_job_result` → `Applied` 併入本輪有效結果；`HistoryOnly(mismatch)` 進 `history_only` 並加 `Diagnostic::HistoryOnlyResult`（late result／舊 attempt／跨 runtime instance 皆在此隔離，C3-#1338）；mismatch 含 `AgentModel` → 該 attempt 標 ContractViolation，其產出 candidate／evidence 不得接受（C5）。
 2. **git 操作**：kind=Merge 且 `result ∈ {None, Succeeded}` → `merge_reconciliation = reconcile_merge(op, sc, git)`（`None` 時 reconcile 以 `find_by_expected_result` 重查：找到 → `ReceiptMissingRecovered`，找不到 → `Pending`）；其他 kind 的 `result == None` → `pending_git_ops`；`Failed{ExpectedTargetMismatch{actual}}` 且 kind=Merge → `target_moved_to = Some(actual)`；kind=FormShipCandidate 成功 → 其 `result_ship_candidate` 已在 `facts.ship_candidates`。
-3. **current_tip**：`git.tip(repo, branch)`（query 是 authority）；`GitTargetTip` snapshot 只用來在 trace 記錄不一致。
+3. **current_tip**：`derive_next_step` 入口對 `(repo, branch)` 呼叫一次 `git.tip()`；這個 live 值是本輪 reconcile、active ship、eligibility 與 git intent 的 authority。`facts.merge_queue.current_tip` 和 `GitTargetTip` snapshot 只作提示；任一與 live 值不一致都加入 `Diagnostic::ResourcePolicy`，不改寫傳入 facts。
 4. **current_source**：`candidates` 中 `accepted.is_some()` 且 `spec_version == spec.version` 且無 `Resync`／`ConflictResolution` 子代取代者，取 `accepted.seq` 最大。
 5. **active_ship**：`ship_candidates.iter().filter(|s| s.expected_target.commit == current_tip && s.source == current_source).max_by(created_seq)`；其餘視為失效（§12.2 R9；推導，不是狀態）。
 6. **children_terminal**：`facts.children` 整理成 `BTreeMap<ChildName, Option<CandidateId>>`。
 7. **running_current**：`jobs.filter(Launched && current && stage_contract_digest == plan.stage(..).contract_digest() && input digest 相符)`。Core restart 不是事件，無 interrupted 轉移（§12.2 第 13 列）。
-8. **retry_counts[stage]**：同 stage `Terminal` 且 `Failed(class)` 且 `class.recovery() ∈ {Retry, Semantic}` 的 attempt 數；**adversarial_rounds**：`evidence.filter(producer==Reviewer && accepted && subject ∈ current lineage).map(round).max()`（由 evidence 推導，不存計數器，R22）。
+8. **retry_counts[stage]**：同 stage `Terminal` 且 `Failed(class)` 且 `class.recovery() ∈ {Retry, Semantic}` 的 attempt 數；**adversarial_rounds**：current lineage／conflict-resolution subjects 上 accepted reviewer Fail evidence 的筆數（由 evidence 推導，不存計數器，R22）。此計數保留所有 Fail 歷史；criterion verdict 則依第 3 段每個 `(gate identity, subject)` 的最新 evidence 判定。
 
 ### 6.3 第 2 段 檢查定義 `check_definitions`（§7.1-2）
 輸出 `DefinitionStatus { ok, problems: Vec<DefinitionProblem>, low_confidence: Vec<&'static str> }`。
@@ -1416,14 +1421,14 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
 2. 取 `plan.acceptance_mapping[c.id]` 決定 subject：ship 前 criterion → `current_source`；integration gate criterion（gate 的 `evidence_surfaces ∋ IntegrationTree`）→ `active_ship`（無 → `Missing`）。**integration 類驗收標準永遠以現行 ship candidate 的 evidence 評估**：D1 上的 Fail evidence 就是該驗收標準的 `Failed{evidence, dispositions}`，T0 ship candidate 的舊 evidence 因 subject 不同而 `SubjectMismatch`（C7-A「舊 T0 integration evidence 不可沿用」是 V2 的直接後果）。
 3. 收集 `facts.evidence` 中 `accepted && criteria.contains(c.id)`，對每筆呼叫 `evidence_applicability(ev, &subject, &current_surfaces, &plan.pinned_identities())`。
 4. 契約過濾：`MachineGate{gate}` 只接受 `producer == Gate{identity ∈ pins 且 gate == gate}`；`Review{independence}` 只接受 `producer == Reviewer` 且 `provenance.agent_model` 相對於產出 subject 的 builder job 滿足 independence（不滿足視同 NotApplicable(SubjectMismatch)）；`GitSnapshot{kind}` 以 `snapshots[kind]` 存在且與 criterion 要求一致判 Satisfied／Missing。
-5. 可沿用集合非空：任一 `Fail` → `Failed{evidence, dispositions}`（保守）；全 Pass → `Satisfied{evidence: 最新}`。
+5. 可沿用集合非空：先按 `(gate identity, subject)` 分組，每組只取 accepted applicable evidence 中依 evidence seq 最新的一筆（同 seq 以 EvidenceId 穩定排序）；任何一組最新 verdict 為 `Fail` → `Failed{evidence, dispositions}`；所有組的最新 verdict 都是 `Pass` → `Satisfied{evidence: 最新}`。舊 Fail 仍是不可變歷史並計入 `adversarial_rounds`，但不覆蓋同組較新的 Pass。
 6. 可沿用集合為空：存在 evidence 但全 NotApplicable → `Missing`，每筆加 `Diagnostic::NonApplicableEvidence`；完全沒有 → `Missing`。
 
 ### 6.5 第 4 段 找可產出者 `find_producers`（§7.1-4）
 `enum Producer { Stage { stage: StageId, input: StageInput, reason: ProduceReason }, WaitChildren(Vec<ClaimId>), WaitGit(OperationId), WaitQueueTurn, Ask(Question), Git(GitOperationIntent), EnqueueMergeQueue, Close(DoneRecord) }`
 1. 若 `pending_git_ops` 非空 → 對每筆 `WaitGit(op)`（§11 對帳可重入：不重發同一 git 操作），並跳過會重發同 kind 的規則。
 2. `PlanMissing`／`PlanStale`／`SpecStale` → `Stage{ stage: planner stage, input: Spec }`（plan 缺時 stage id 為 workflow 的 bootstrap planner stage `StageId::PLANNING`，見 §13 裁決點）；本段結束。
-3. 對每條 `Failed`／`Missing`／`Unknown` 的 criterion，依 mapping：
+3. 對每條 `Failed`／`Missing`／`Unknown` 的 criterion，依 mapping。`Failed` 只代表該 `(gate identity, subject)` 的最新可沿用 evidence 為 Fail；較新的 Pass 可結束 ReReview 並使 criterion `Satisfied`，舊 Fail 仍保留並計入 adversarial 輪數：
    - `Stage(s)`：`Failed{dispositions}`：含 `SpecIssue` → `Ask(Question::ApproveSpecChange{evidence})`；否則全為 `Repair`／`Dismissed` → `Stage{builder stage that outputs Candidate, input: CurrentCandidate}`（C3-#1139／#1206 repair）；含 `ReReview` → `Stage{reviewer stage}`；disposition 來源唯一：reviewer evidence 的 typed `Finding.disposition`，或較新的 `Decision::FindingDispositionOverride`。gate evidence 的 `Fail` 無 typed finding 時視同 `Repair`。`Missing` → `Stage(s)`；若該 stage 有 `running_current` job → 記為 `Producer::Stage` 帶 `reason: AlreadyRunning`，第 5 段轉 `WaitingCondition::RunningJob`。
    - **integration 驗收標準 `Failed`（subject = active_ship，C7-A）**：→ `Stage{builder stage, input: ShipCandidate, reason: IntegrationRepair{evidence}}`（輸入含 D1 的 Fail evidence）；同時 `trace.queue_event = Some(ClaimNotReady(claim))`：此 claim 的 ready-to-ship 已為 false（§9.1），head 讓位，修復後以新 `ready_seq` 重新入列。integration 驗收標準只是 `Missing`（evidence 需在新 ship candidate 重跑）不讓位——這是計畫 C7「B 自動 re-evaluate、只重跑失效的 evidence；C 不搶 merge」的情形。
    - `InputManifest::new` 對該 stage 的 required skills 回 `Err(RequiredSkillInvalid|Missing)` → 第 5 段記 `BlockedReason::RequiredSkillInvalid|Missing`（不派 job；§9.6 不得靜默吞掉）。
@@ -1456,9 +1461,9 @@ fn find_producers_inner(facts: &ClaimFacts, reconciled: &Reconciled, definitions
 
 ### 6.7 第 6 段 排資源 `schedule_resources`（§7.1-6；§7 v0.3.9 Resource scheduling）
 對每個 `AuthorizedProducer::Stage`：
-1. 找該 agent_model 的 `SubscriptionAvailability`（依 `resources.subscriptions` 順序）→ `decide_availability`：`Available`／`AvailableQuotaUnknown`（記 diagnostic `quota_unknown`）→ 保留；`WaitingOnly{retry_after}` → `Waiting(RateLimitRetryAfter)`（RPM/TPM 只 waiting，不換訂閱、不切 API）；`SkipToNext`（weekly <10%）／`TemporarilyUnavailable`（5h 耗盡）→ 換下一個合格 agent＋model（同第 5 段過濾；**不原地等待**，P2）；`UnavailableDoctor` → 跳過該訂閱；無 snapshot → 視為 Available 並記 diagnostic。§12.4 resource race：ResourceRace 類 snapshot 在判定與 launch 之間變舊，不是 `LaunchRecheck` 的失敗條件（`may_launch` 不 Err），而是「失敗後重新判下一步」——下一輪 `derive_next_step` 以新 snapshot 重跑本段，結果依 §17.2 表：RPM/TPM → Waiting；weekly <10%／5h 耗盡 → 下一訂閱的 ReadyJob、pi 或 Blocked。
+1. 找該 agent_model 的 `SubscriptionAvailability`（依 `resources.subscriptions` 順序）→ `decide_availability`：`Available`／`AvailableQuotaUnknown`（記 diagnostic `quota_unknown`）→ 保留；`WaitingOnly{retry_after}` → `Waiting(RateLimitRetryAfter)`（RPM/TPM 只 waiting，不換訂閱、不切 API）；`SkipToNext`（weekly <10%）／`TemporarilyUnavailable`（5h 耗盡）→ 換下一個合格 agent＋model（同第 5 段過濾；**不原地等待**，P2）；`UnavailableDoctor` → 跳過該訂閱；無 snapshot → 視為 Available 並記 diagnostic。Quota rows 依 `(subscription, agent_model)` 各自保留最新觀測；同 harness 的不同 model 不合併，以免一個 model 的 snapshot 掩蓋另一個 model。§12.4 resource race：ResourceRace 類 snapshot 在判定與 launch 之間變舊，不是 `LaunchRecheck` 的失敗條件（`may_launch` 不 Err），而是「失敗後重新判下一步」——下一輪 `derive_next_step` 以新 snapshot 重跑本段，結果依 §17.2 表：RPM/TPM → Waiting；weekly <10%／5h 耗盡 → 下一訂閱的 ReadyJob、pi 或 Blocked。
 2. 全部訂閱不可用：`api_fallback == AllowedAfterSubscriptions && api_budget_remaining > 0` → 改用 API agent（`allowed_agent_models` 中 harness == "pi" 者）；否則 `BlockedReason::NoEligibleAgentModel`。
-3. 並行上限：`running_jobs_global >= max_concurrent_jobs_global` → `Waiting(AgentCapacity)`；`running_jobs_per_subscription[sub] >= max_concurrent_jobs_per_subscription` 同理。
+3. 並行上限：`running_jobs_global >= max_concurrent_jobs_global` → `Waiting(AgentCapacity)`；`running_jobs_per_subscription[agent_model.harness] >= max_concurrent_jobs_per_subscription` 同理。兩個計數都涵蓋所有 claim；此處的 per-subscription 並行計數與查詢都以 `agent_model.harness` 為鍵，不改變 quota snapshot 依 `(subscription, agent_model)` 保留及依完整 `AgentModel` 配對的規則。
 4. `workspace_capacity == 0` → `Waiting(WorkspaceCapacity)`。
 5. `Git`／`Ask`／`Wait*`／`EnqueueMergeQueue`／`Close` 不佔資源直接通過。
 
@@ -1590,10 +1595,10 @@ fn evidence_applicability(ev, subject, current: &SubjectSurfaces, pins: &[GateId
 ### 9.1 merge queue（`merge_queue.rs`）
 - key = `(repo, target_branch)`；條目依 `ready_seq` FIFO（排序鍵＝首次 ready-to-ship 的序號；計畫未定，M1 選型，§13）。
 - ready-to-ship 的機械定義（M1；待確認 §13.1）：(a) 第 3 段對 current_source 的所有 ship 前 criteria 皆 `Satisfied`；且 (b) 現行 ship candidate（若有）上沒有任何 integration 驗收標準為 `Failed`。(b) 為 false 表示這張 claim 需要 builder 修復（新 candidate）才可能 ship，不再是「ready」：`trace.queue_event = ClaimNotReady` → 離開 queue、head 讓位；修復後 (a) 重新成立時以新 `ready_seq` 重新入列（排到當時隊尾）。integration evidence 只是 `Missing`（target 前進後需在新 ship candidate 重跑）不影響 ready：head 不讓位、C 不搶 merge（計畫 C7 基本情境）。
-- `merge_queue_apply(q, ev) -> MergeQueue`：
+- `merge_queue_apply(q, ev) -> Result<(MergeQueue, bool), MergeQueueEvent>`：
   1. `ClaimReady{claim, seq}`：不在 queue → push（依 seq 排序）；已在 → 不動（冪等）。
-  2. `HeadMerged`：移除 head；下一張自動成為 head。
-  3. `ClaimClosed(c)`／`ClaimNotReady(c)`：移除（`ClaimNotReady` 後再次 `ClaimReady` 取得新 seq）。
+  2. `HeadMerged{claim, ready_seq}`：只有 head 的 claim 與 ready_seq 都相符時才回 `Ok((queue, true))` 並移除；claim 已不在 queue 回 `Ok((queue, false))`（已處理，不變更 queue）；claim 仍在 queue 但不是該 head，或 ready_seq 不符，回 `Err(event)` 且拒絕修改 queue。store 將此 mismatch 轉為 `StoreError::MergeQueueHeadMismatch`，並在 transaction 內保持 queue rows 不變。
+  3. `ClaimClosed(c)`／`ClaimNotReady(c)`：移除（`ClaimNotReady` 後再次 `ClaimReady` 取得新 seq）；有列移除時回 `Ok((queue, true))`，否則回 `Ok((queue, false))`。
   <!-- naming-lint: allow -->
   4. 沒有「operator 重排」事件、沒有 autosync 次數參數、沒有 re-evaluate 上限（C7：無上限，持續重建）。
 - **critical section 是推導不是狀態**：`view_for(claim, tip).is_head`；只有 head 的推導會產出 `FormShipCandidate`／`Merge` intent（§7 v0.3.9「只有 queue head 可以進 ship critical section」）。target 前進對 queue 無事件：head 的 `active_ship` 由第 1 段因 `expected_target != tip` 推導為 None → 重建（§12.2 R9）。
@@ -1636,12 +1641,12 @@ ship_eligibility(facts, sc, source_commit, evals) -> ShipEligibility:
 1. 取 merge commit：
    op.result == Succeeded{receipt: Some(r)} → commit = r.commit, strategy_used = Some(r.strategy_used)
    op.result == None（已送出、結果不明）或 Succeeded{receipt: None}（紀錄遺失／Core 崩潰）
-       → history.find_by_expected_result(op.expected_result)：找到 → commit，標 ReceiptMissingRecovered，不重做 merge；找不到 → Pending
+       → history.find_by_expected_result(op.expected_result)：只可回傳符合下述 parent topology 的 commit；找到 → commit，標 ReceiptMissingRecovered，不重做 merge；找不到 → Pending
    op.result == Failed{..}（definitive） → NotInHistory（由第 4 段重建）
-2. 步驟 (1)：history.contains(branch, commit) 否 → NotInHistory
-   strategy_used == Some(s) ∧ s != sc.strategy → StrategyMismatch
-   history.tree_of(commit) != sc.result_tree → TreeMismatch{expected, actual}
-3. 步驟 (2)：history.relation_to_tip(commit)：IsTip | Ancestor → Done{commit}（或 ReceiptMissingRecovered）；NotInHistory → NotInHistory
+2. 策略檢查：operation.strategy 必須等於 sc.strategy；receipt 的 strategy_used 若存在且不等於 sc.strategy → StrategyMismatch。
+3. Parent topology：commit 必須在 branch history 且 `history.parents(commit)` 可得；expected target commit 必須是 direct parent。`MergeCommit` 另要求 expected source commit 是 direct parent；`Squash` 要求唯一 parent 恰為 expected target，且 commit tree 等於 sc.result_tree；`Rebase` 至少要求 expected target 是 direct parent。receipt 已存在但 topology 不符 → NotInHistory；receipt 遺失且 topology 無法證明 → Pending。`find_by_expected_result` 只在符合這些條件的結果中搜尋，不能以較早的同 tree 提交恢復。
+4. `history.tree_of(commit) != sc.result_tree` → TreeMismatch{expected, actual}。
+5. `history.relation_to_tip(commit)`：IsTip | Ancestor → Done{commit}（或 ReceiptMissingRecovered）；NotInHistory → NotInHistory。
 ```
 五種結果與第 4 段的處置（單元測試五案例）：`Done` → closing operations／Close；`ReceiptMissingRecovered` → 同 Done，`execute_calls` 不增；`Pending` → `WaitGit(op)`，不重發；`NotInHistory` → `ClaimNotReady` 重入 queue、重建 ship candidate；`TreeMismatch`／`StrategyMismatch` → `Ask(ResolveBlocked(MergeResultMismatch))`。done 判定只看 `MergeReconciliation::{Done, ReceiptMissingRecovered}`，從不比較當下 HEAD tree（V8-R1：merge 後外部又合入別的 claim 仍 done；V8-R2：紀錄遺失重查、`SimGit.execute_calls == 1`；V8-R2′：結果不明保持 pending，之後 receipt 可查即 Done，全程 `execute_calls == 1`）。
 
@@ -1699,20 +1704,17 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 
 `assert_both_paths` 不適用於沒有 `ClaimFacts` 推導路徑的純契約：C9 replacement-fence state machine、`platform_contract` 的 workflow identity／行尾／序列化契約，以及 `s12a_queue_order_fifo` merge-queue property；這些 fixture 直接檢查各自的純狀態轉移或性質。
 
-### A. domain 單元／property（`crates/thala-domain/src/**` `#[cfg(test)]`＋`tests/properties.rs`）
-- `s7_2_next_step_nonempty`：`arb_open_claim_facts()`（六種具名子策略：定義失效、evidence 全 NotApplicable、budget 0、授權空集合、8 輪用完、running job＋late result；各自另有單元 fixture）× `JudgmentStub::unavailable()` → `Derivation::Continue(ns)`，`ns.actions()` 非空。
-- `s7_2_no_legal_path_unreachable_in_named_scenarios`：對上述六種具名情境＋C7-A（head 的 ship candidate integration Fail）＋C7-B（approval 後 target 再前進、CAS 失敗）＋V8-R2′（merge 結果不明 pending）逐一跑，斷言 `Blocked{NoLegalPath}` 出現次數為 0，且每個情境的 `actions()` 至少含一個 `ReadyJob`／`GitOperation`／`AskMainAgent`，或條件可變的 `Waiting`（兜底分支是第 4 段漏產出者的偵測器；7.2「下一步不得為空」）。
-- `s4_3_deterministic`：同 facts 兩次相等；facts 內 Vec 打亂後相等。
-- `c3_1170_projection_admitted`：∀ a ∈ `next_step_view(ns).actions` ⇒ `admit(ns, a).is_ok()`；`Reject` 永遠 admitted。
-- `v2_v3_applicability_ignores_provenance_and_workflow`：固定四項輸入，隨機變異 provenance／persona／workflow kind／stage → 輸出不變。
-- `c1_authority_invariant_under_legal_evolution`：`arb_legal_evolution()`（PlanRevisionSamePins、PrCreated、Archived、PrSnapshotUpdated）套用後 `authority_digest` 相等、accepted evidence 的 applicability 集合相等。
-- `s12_2_row13_generation_identity_on_restart`：`generation_after(g, CoreRestart|DaemonRestart) == g`；`ConfirmedAbsent` +1。
-- `s11_liveness_different_instance_impossible`。
-- `s12_6_ledger_no_overspend_no_double_settle`：隨機 reserve/settle 序列 → reserved+settled ≤ limit；同 `SettlementKey` 第二次 `Err(DuplicateSettlement)`。
-- `v5_workflow_roundtrip_identity`：`arb_workflow()` 序列化往返 identity 不變；`arb_json_with_runtime_keys()`（`current_node`、`round`、`retry`、`next_action`、`recovery`、`agent`、`model`、`harness`）反序列化必失敗。
-- `v5_workflow_does_not_affect_applicability`（§18 出關第 3 條）。
-- `c9_bounded_model_check`：proptest 窮舉 ≤10 步 `FenceEvent` 序列，明示性質：(i) `legacy_claims` 鍵集合單調不減；(ii) `live_writers` 非空或存在 non-terminal／pending attempt／unreconciled git op 時 `RequestDestructiveDelete` 永遠 `DeleteRefused`；(iii) **`DeleteAllowed` ⇔ Established ∧ 序列中存在 `StopLegacy`，且最後一次 `StopLegacy` 之後存在一次 `AuthorityScan` 其當下 non_terminal = attempts = unreconciled_git_ops = writers = 0，且該 scan 之後沒有 `WriterRestart`／`LegacyCreateClaim`**；(iv) `Establish` 之前的 `LegacyCreateClaim` 一定被之後的 scan 列為 non-terminal。`proptest-regressions/` 進版控。
-- 表驅動：`s5_5_default_workflow`（五列）、`s17_2_decide_availability`（八列）、`s13_3_promote`（真值表全五列，含 `authorized == Some(a) ∧ a != k → AskMainAgent(KeyMismatch)` 與 `authorized == None → AskMainAgent(NotAuthorized)`）、`s12_2_failure_class_recovery`（16 列）、`s8_validate_plan`（九種錯誤各一＋ValidLowConfidence）、`s7_4_reject_requires_reason`（`NonEmptyString::new("")` Err）、`s8_4_persona_three_values`／`s5_3_workflow_six_kinds`／`s12_6_budget_scope_four_values`／`s7_4_closure_two_variants`（`fn all()` 常數陣列長度）、`p4_resolution_within_hunks_table`（純函式：完全包含／hunk 外／部分重疊 [10,30] vs [20,40]／跨檔同區段／多區段其一越界 → 只有第一列 WithinHunks）、`s12_3_approval_applicability_four_cases`（純函式四態）、`s9_input_manifest_required_skill`（Missing／Invalid／Valid 三案例）、`reconcile_merge` 五種結果各一。
+### A. domain 單元／property（實際測試位置：`crates/thala-domain/src/**`、`crates/thala-domain/tests/*.rs`；跨 crate fixture/property 測試在 `crates/thala-testkit/src/builders.rs`）
+`crates/thala-domain/tests/properties.rs` 不存在；以下名稱逐一對應實際 Rust `fn`：
+- `crates/thala-testkit/src/builders.rs`：`s7_2_next_step_nonempty` 使用 `arb_open_claim_facts()`（定義失效、evidence 全 NotApplicable、budget 0、授權空集合、8 輪用完、running job＋late result）和 `JudgmentStub::unavailable()`，斷言下一步非空；`s7_2_no_legal_path_unreachable_in_named_scenarios` 再覆蓋 C7-A、C7-B、V8-R2′ 並斷言具名情境不產生 `Blocked{NoLegalPath}`；`s4_3_deterministic` 檢查重複推導及打亂 facts Vec 後結果相同；`c3_1170_projection_admitted` 檢查每個投影 action 都可 admit；`c1_authority_invariant_under_legal_evolution` 檢查 PlanRevisionSamePins、PrCreated、Archived、PrSnapshotUpdated 不改變 authority digest 與 accepted evidence applicability；`v2_v3_applicability_ignores_provenance_and_workflow` 檢查 provenance／persona／workflow kind／stage 變化不影響 applicability；`workflow_progress_covers_all_six_kinds_and_does_not_infer_selection_or_comparisons` 覆蓋六種 workflow kind 的 progress projection。
+- `crates/thala-domain/src/job.rs`：`generation_and_liveness_follow_runtime_identity_rules`；`failure_class_recovery_table_has_sixteen_cases`。
+- `crates/thala-domain/tests/invalidation_matrix.rs`：`s12_2_row13_generation_identity_on_restart`；proptest `s12_6_ledger_no_overspend_no_double_settle` 檢查 reserve／settle 不超支且 SettlementKey 不重複。
+- `crates/thala-domain/src/workflow.rs`：`workflow_fixture_identities_are_stable_and_round_trip`；`workflow_default_and_override_routes_are_deterministic`。
+- `crates/thala-domain/src/plan.rs`：`s8_validate_plan_reports_nine_errors_individually`、`s8_validate_plan_returns_valid_low_confidence_when_jev_fields_are_missing`、`s8_validate_plan_returns_valid_when_criteria_and_jev_fields_are_complete`、`s8_validate_plan_rejects_unknown_binding_criterion`、`s8_validate_plan_rejects_empty_ids_in_gherkin_mapping_consistently`。
+- 其他表驅動單元測試：`crates/thala-domain/src/resource.rs::decide_availability_table_covers_eight_cases`、`judgment.rs::promote_truth_table_has_five_adjudicated_cases`、`persona.rs::s8_4_persona_three_values`、`budget.rs::s12_6_budget_scope_four_values`、`closure.rs::s7_4_closure_two_variants`、`ids.rs::s7_4_reject_requires_reason`、`ship_candidate.rs::resolution_within_hunks_table_has_five_cases`、`job.rs::input_manifest_missing_invalid_and_valid_required_skills`。
+- `crates/thala-domain/tests/p4_approval.rs::s12_3_approval_applicability_four_cases` 與 `crates/thala-domain/tests/s9_skill_pinning.rs::s9_required_skill_invalid_rejected` 覆蓋 fixture 路徑。
+- `crates/thala-domain/src/git_operation.rs` 的 `reconcile_merge_done_from_receipt_when_commit_is_ancestor`、`reconcile_merge_recovers_missing_receipt_without_repeating_merge`、`reconcile_merge_pending_when_expected_result_is_not_found`、`reconcile_merge_definitive_failure_is_not_in_history`、`reconcile_merge_reports_tree_and_strategy_mismatches` 覆蓋五種 reconciliation 結果。
+- `crates/thala-domain/tests/c9_replacement_fence.rs::c9_bounded_model_check`：proptest 窮舉 ≤10 步 `FenceEvent` 序列，斷言 legacy_claims 單調、live writers／未解 authority 阻止刪除、`DeleteAllowed` 必須有停止後 clean scan，且 fence 前建立的 claim 會被後續 scan 看見。`proptest-regressions/` 進版控。
 
 ### B. merge-gate fixtures（`crates/thala-domain/tests/`，用 `SimGit`＋`ClaimFactsBuilder`）
 `c1_authority_evolution.rs`：
@@ -1721,7 +1723,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 - `c1_1259_archive_keeps_authority_and_repair_path`：`Archive` 成功＋Failed criterion（Repair）→ actions 含 `ReadyJob(builder)`，無 Blocked。
 - `c1_1339_pr_snapshot_changes_no_mismatch`：三筆 `PullRequest` snapshot（reviews／comments／head）→ authority 不變；`diagnostics` 無 `NonApplicableEvidence`。
 
-`c3_next_step_truth.rs`：
+`crates/thala-domain/tests/c3_next_step_truth.rs`：
 - `c3_1139_disposition_repair_vs_rereview_vs_spec_issue`：Repair → 唯一 `ReadyJob(builder)`；ReReview → `ReadyJob(reviewer)`；SpecIssue → `AskMainAgent(ApproveSpecChange)`；投影文字與 action 一致。
 <!-- naming-lint: allow -->
 - `c3_1170_projected_action_is_admitted`、`c3_1184_single_action_list`：`NextStep` 無第二份清單欄位（編譯期：`naming_lint` 禁 `next_actions`）。
@@ -1729,11 +1731,12 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 <!-- naming-lint: allow -->
 - `c3_1306_mechanical_failure_not_blocked`：對 `recovery() ∈ {Retry, Reassign, Wait}` 的每個 class 注入 `Failed` → actions ∈ {ReadyJob(attempt+1 或換 agent), Waiting}，無 Blocked；`Semantic` 類 → 不換 agent（trace.authorized 的 agent 不變）；`BlockedReason` 無 NeedsHuman 變體（編譯期）。
 - `c3_1338_restart_reconcile_has_exit`：launched job（`generation` 不變）＋late result（舊 attempt）＋pending git op → `HistoryOnly` 隔離、actions 含 `Waiting(RunningJob|GitOperationPending)`、非空。
+- `c3_rereview_then_new_pass_satisfies_the_same_subject`：同 subject 的 Fail(ReReview) 後新增 Pass → criterion `Satisfied`，不再派 reviewer 重審；舊 Fail 仍計入 adversarial 輪數。
 - `s7_4_r22_eight_rounds_blocked`：8 筆 accepted reviewer evidence 全 Fail → `Blocked{AdversarialReviewExhausted}`；`blocked_deadline_passed=true` 時另有 `AskMainAgent(ResolveBlocked)`，`false` 時沒有；無第 9 輪 ReadyJob。
 - `s7_4_cancel_is_reject_with_reason`：`Decision::Reject` 後 `Derivation::Close`。
 - `s17_2_blocked_ask_only_after_deadline`：同一 Blocked facts 切換 `blocked_deadline_passed` → AskMainAgent 出現與否。
 
-`c7_merge_queue.rs`：
+`crates/thala-domain/tests/c7_merge_queue.rs`：
 - `c7_base_abc_only_head_ships`：A/B/C `ClaimReady`；A 的 view `is_head`；B／C 推導含 `Waiting(MergeQueueTurn{ahead})`、無 FormShipCandidate／Merge；A merge → `HeadMerged` → B 成 head，B 的舊 ship(T0) 推導失效 → `GitOperation(FormShipCandidate{target: T1})`；C 仍 Waiting；全程無排序事件、無次數參數（型別上不存在）。
 - `c7_a_integration_fail_blocks_merge_review_reused`：T0、A、B、C 皆 ready；A merge → T1；B 為 head 形成 D1；灌 integration Fail（subject=D1）→ `NotEligible([IntegrationEvidenceFailed])`、actions 不含 Merge；B 的 review evidence Applicable；T0 的 integration evidence 對 D1 `SubjectMismatch`／`SurfaceChanged(IntegrationTree)`。**B 的下一步非空且可行**：actions 含 `ReadyJob{stage: builder, input.ship_candidate_input: Some(D1)}`，`trace.producers` 含 `Stage{reason: IntegrationRepair{evidence}}`，`trace.queue_event == Some(ClaimNotReady(B))`；store 套用後 C 的 view `is_head == true`，C 的推導得 `GitOperation(FormShipCandidate{target: T1})`（C 進 critical section，無 operator 介入）；B 修復出新 candidate、ship 前 criteria 重新 Satisfied → `ClaimReady` 新 seq，排在 C 之後。
 - `c7_a_missing_integration_keeps_head`：對照：D1 integration evidence 只是 `Missing`（未跑）→ B 仍 head、actions 為 `ReadyJob{integration gate stage}`，`queue_event == None`，C 仍 `Waiting(MergeQueueTurn)`（計畫 C7「C 不搶 merge」）。
@@ -1741,6 +1744,8 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 - `c7_c_strategy_or_tree_mismatch_not_done`：`SimGit.force_strategy(Squash)` → `StrategyMismatch`；tree 篡改 → `TreeMismatch`；無 `Close(Done)`；actions 含 `AskMainAgent(ResolveBlocked(MergeResultMismatch))`。
 - `v8_r1_external_advance_after_merge_still_done`：merge 後 `SimGit` 再合入 X → `reconcile_merge == Done`，`Derivation::Close(Done)`。
 - `v8_r2_receipt_lost_recovered_without_remerge`：`drop_receipt()` → `ReceiptMissingRecovered` → Done；`execute_calls == 1`；trace.producers 不含 Merge。
+- `v8_receipt_missing_same_tree_before_expected_target_stays_pending`：歷史提交 A 的 tree 與預期結果相同，但 A 不以 expected target 為 parent；後續撤銷後本次 merge 未發生，結果必須維持 `Pending`。
+- `derive_uses_live_tip_when_snapshot_and_simulated_git_diverge`：stored snapshot tip=T0、SimGit 前進到 T1 → 重建目標為 T1 的 ship candidate，T0 integration evidence 不沿用。
 - `v8_r2_unknown_outcome_stays_pending_then_done_without_remerge`（§11「合入成功但回應遺失」）：`SimGit.execute` 回 `Err(OutcomeUnknown)` 但實際已合入 M → store 不寫 result（型別上無法寫 Timeout）；推導 → `Pending` → `Waiting(GitOperationPending(op))`、不含第二個 Merge intent；`find_by_expected_result` 可查後再推導 → `ReceiptMissingRecovered` → Done；全程 `execute_calls == 1`。對照：若 provider 回 definitive `Failed{ProviderRejected}` → `NotInHistory` → `ClaimNotReady`＋`FormShipCandidate`。
 - `s7_4_done_requires_closing_operations`：`required_closing_operations = {CloseIssue}` 且未執行 → actions = `GitOperation(CloseIssue)`，非 Close；執行成功後 → Close(Done)。
 - `s12a_queue_order_fifo`：property：任意 ready_seq 排列，head 永遠最小 seq。
@@ -1772,12 +1777,14 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 
 ### C. store 測試（`crates/thala-store/tests/`）
 - `migration.rs`：空 DB → `user_version 1`；`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'` 的集合 == `schema::TABLES`（21 名；不以數字硬編）；`type='trigger'` 的名稱集合 == `schema::TRIGGERS`；`workflows` 欄位集合恰四欄；注入 `0002_broken.sql` → Err、`user_version` 仍 1、表集合不變。
-- `connection.rs`（新）：`open_in_memory()`／`open_path(tempdir)` 後 `PRAGMA foreign_keys` 回 1、檔案時 `PRAGMA journal_mode` 回 `wal`；插入指向不存在 claim 的 evidence → `SqliteFailure(ConstraintViolation, "FOREIGN KEY constraint failed")`（證明 FK 真的啟用，而非空 DB 上永遠為空的 `foreign_key_check`）；第二條連線同樣回 1（per-connection）。
-- `immutability.rs`：對 §5 每個 V1 trigger 各一個 insert→UPDATE／DELETE 期望 `ConstraintViolation` 且訊息含 `V1:`／`V8:`／`V5:`／`P4:`；evidence accepted 0→1 一次成功、第二次 ABORT；candidates 同理；git_operations 結果寫一次成功、再寫 ABORT；`record_git_operation_result` 的參數型別是 `GitOperationResult`（模糊結果在編譯期不可表達；測試以 `Err(OutcomeUnknown)` 路徑斷言列仍 `result_kind IS NULL`）；plans 採信後 UPDATE ABORT；claims 結案二次 ABORT。
+- `crates/thala-store/tests/connection.rs::every_open_connection_enables_recursive_triggers`：in-memory 與 file connection 都驗 `PRAGMA recursive_triggers == 1`；同檔其他案例驗 foreign keys、WAL 與 timeout。
+- `crates/thala-store/tests/immutability.rs::every_update_or_delete_guard_aborts_with_its_own_message`：每個 UPDATE／DELETE guard 都由自身錯誤訊息驗證；`replace_cannot_rewrite_historical_rows_by_primary_or_unique_conflict` 覆蓋 snapshot body_digest old→new、evidence／job 主鍵衝突與 candidate UNIQUE 衝突，且確認原列不變；同檔正向案例驗 evidence、candidate、git operation、plan、claim 的一次性轉移。
+- `crates/thala-store/tests/write_transitions.rs::replayed_and_stale_head_merged_events_preserve_the_new_head`：回放結果為 `AlreadyProcessed`；錯 seq 的 head caller 與 queue 內非 head caller 各得 `HeadMismatch`，均不改 persisted queue。
 - `constraints.rs`：`settlement_key` UNIQUE 擋重複 settle；`merge_queue` UNIQUE ready_seq；`derived_approval` 缺綁定 CHECK 失敗、非 adopted conflict judgment trigger ABORT、非 conflict_resolution candidate trigger ABORT；`judgements` `outcome='adopted'` 但 `reply_kind != 'answer'` CHECK 失敗；`claims` reject 無 reason CHECK 失敗；`candidates` git identity UNIQUE。
 - `roundtrip.rs`：六種 workflow、兩種 candidate、Decision 全 kind、Job 含 RuntimeEnvelope、Snapshot 六 kind 寫入再讀回等值。
 - `notifications_are_hints.rs`：寫 facts＋notifications → 推導；`DELETE FROM notifications` 後重組推導相等（V7）。
-- `facts_assembly.rs`：store 組出的 `ClaimFacts` 餵 `derive_next_step` 與 testkit 直建相等（`assert_both_paths` 的獨立版本）。
+- `crates/thala-store/tests/facts_assembly.rs::store_assembles_claim_facts_for_scenarios_a_b_and_c` 驗證 store 組裝的 facts；`::running_jobs_from_other_claims_consume_global_capacity_independently` 以 global=1／per-harness=8 證明跨 claim job 觸發全域上限；`::running_jobs_from_other_claims_consume_harness_subscription_capacity` 以 global=8／per-harness=1 證明同 harness 訂閱上限；`::quota_snapshots_keep_each_agent_model_for_a_shared_harness` 驗同 harness 的多 model quota 各自保留並套用 availability。
+- `crates/thala-store/src/facts.rs::load_claim_facts_rejects_latest_spec_content_version_mismatch` 端對端載入 latest spec row，並斷言內容 version 不符時的 `InvalidData` 訊息。
 - `skill_list_lookup.rs`：`insert_job` 的 `skill_list_digest` 無對應 `snapshots(kind='skill_list')` → Err。
 
 ### D. 雙平台與 lint
@@ -1811,7 +1818,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP0 | `workspace-skeleton` | — | 根 `Cargo.toml`（三 crate 全部 deps／dev-deps 一次宣告）、`.cargo/config.toml`、`rust-toolchain.toml`、`.gitattributes`、三 crate 空殼（`lib.rs` 含全部 `pub mod` stub、每個模組空檔）、`schema.rs` 常數骨架、`tests.yml`（trigger `feature/**`、mingw、`cargo tree` 步驟）、README 前置註記、`naming.rs`（對照表＋白／黑名單，之後凍結）、`purity_lint.rs`、`naming_lint.rs`（含 §3 第 5 點的掃描範圍）、`cargo fetch`。**不產出 `docs/m1-spec.md`、不安裝 mingw** | preflight 四步在空 workspace 全綠；兩個 lint 通過（含對已存在的 `docs/m1-spec.md`／`CLAUDE.md` 掃描通過）；push 後 Linux＋Windows job 綠 | `7ffce2b`；12 個包提交 |
 | WP1 | `domain-core-types` | WP0 | `ids.rs`、`digest.rs`、`claim.rs`、`closure.rs`、`spec.rs`、`authorization.rs`、`plan.rs`、`gate.rs`、`persona.rs`、`budget.rs` | 單元：`canonical_json`（key 排序、`\n` 不轉換、`\r\n` 字串 bytes）、`Spec::validate` 三種錯誤、`validate_plan` 九種錯誤＋ValidLowConfidence、`NonEmptyString::new("")` Err、`Persona::all().len()==3`、`BudgetScope::all().len()==4`、`ledger_apply` 狀態鏈／`DuplicateSettlement`／`Overspend`、`Closure` 兩變體、`Budget::new` scope/owner 不一致 Err | 同一合併包 `a539653`；11 個提交（WP1～5 合併） |
 | WP2 | `domain-workflow` | WP1 | `workflow.rs`、六＋二 fixture JSON | 單元：`validate()` 每種 `WorkflowError` 各一、六＋二 fixture `identity()` 等於寫死 hex、往返值相等、含 runtime key 的 JSON 反序列化失敗、`default_workflow` 五列、`route` 無 reason 不可 override | 同一合併包 `a539653`；11 個提交（WP1～5 合併） |
-| WP3 | `domain-candidate-evidence-ship` | WP1 | `candidate.rs`、`evidence.rs`、`ship_candidate.rs`（`ShipBinding`、`ship_eligibility`、`approval_applicability`、`resolution_within_hunks`）、`skill.rs` | 單元：`evidence_applicability` 五種 NotApplicable 各一＋Applicable、provenance 變異不影響輸出、`Evidence::new` 拒 Builder、`Candidate` id 同 (tree,base) 同 id、`approval_applicability` 四態（`s12_3_approval_applicability_four_cases` 純函式版）、`p4_resolution_within_hunks_table` 五列、`list_digest()` 含 Invalid 項可重現、`valid_digests()` 只含 Valid；`ship_eligibility` 以手建 facts 覆蓋每種 `ShipBlocker`（需 `ClaimFacts` 的部分改用 `ship_eligibility_inputs` 結構，WP7 再接 facts） | 同一合併包 `a539653`；11 個提交（WP1～5 合併） |
+| WP3 | `domain-candidate-evidence-ship` | WP1 | `candidate.rs`、`evidence.rs`、`ship_candidate.rs`（`ShipBinding`、`ship_eligibility`、`approval_applicability`、`resolution_within_hunks`）、`skill.rs` | 單元：`evidence_applicability` 五種 NotApplicable 各一＋Applicable、provenance 變異不影響輸出、`Evidence::new` 拒 Builder、`Candidate` id 同 (tree,base) 同 id、`approval_applicability` 四態（`s12_3_approval_applicability_four_cases` 純函式版）、`resolution_within_hunks_table_has_five_cases` 五列、`list_digest()` 含 Invalid 項可重現、`valid_digests()` 只含 Valid；`ship_eligibility` 以手建 facts 覆蓋每種 `ShipBlocker`（需 `ClaimFacts` 的部分改用 `ship_eligibility_inputs` 結構，WP7 再接 facts） | 同一合併包 `a539653`；11 個提交（WP1～5 合併） |
 | WP4 | `domain-job-snapshot-resource` | WP1 | `job.rs`、`snapshot.rs`、`resource.rs` | 單元：`accept_job_result` 六欄逐一 mismatch／全吻合／payload 無 hash、`InputManifest::new` Missing／Invalid／Valid、`LaunchRecheck.may_launch` 五條件逐一失效、`generation_after`、`liveness`、`FailureClass::recovery` 16 列、`decide_availability` 八列、`Snapshot::new` kind/body 不一致 Err、`freshness_class` 六 kind | 同一合併包 `a539653`；11 個提交（WP1～5 合併） |
 | WP5 | `domain-judgment-decision` | WP1 | `judgment.rs`、`decision.rs`、`preparation.rs`（純資料）、`ports.rs`（三 trait＋`DeterministicFallback`） | 單元：`promote` 真值表五列（含 `KeyMismatch`、`NotAuthorized`）、`has_deterministic_rule` 表、`DecisionKind` 全 kind 序列化往返 | 同一合併包 `a539653`；11 個提交（WP1～5 合併） |
 | WP6 | `domain-git-merge-queue-fence` | WP3、WP5 | `git_operation.rs`（`reconcile_merge`）、`merge_queue.rs`、`replacement_fence.rs` | 單元：`reconcile_merge` 五種結果各一（以 `GitHistoryPort` 的最小 fake）、`GitOperationResult` 無 Timeout 變體（編譯期）、`merge_queue_apply` 四種事件＋冪等、`view_for`、`fence_apply` 的 `c9_r1_*`／`c9_r2_*`／`c9_delete_requires_post_shutdown_scan` 四條（純狀態機，不需 facts） | `a94636f`；2 個包提交 |
@@ -1914,7 +1921,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP7 | 「ship 前 criterion」邊界未定義；實作排除 `VerificationKind::GitSnapshot` 與映射為 `AcceptanceProducer::GitSnapshot` 的 criterion | 採用（WP14 寫進 §9.3） |
 | WP7 | `ship_eligibility(facts, sc, source_commit, evals)` 四參數 vs §9.3 偽碼三參數 | 採用四參數（§4／§6.5 已如此）；WP14 對齊 §9.3 |
 | WP7 | `NextStep`／`Derivation`／`DerivationTrace`／`Producer` 系列只 derive Serialize（含 `ShipBinding`），含 `JobResult`／`Judgment` 的聚合型別無 `Eq` | 採用：§4「全部 Serialize＋Deserialize＋Eq」的前提對這些型別放寬；`Diagnostic`／`DefinitionStatus` 的手寫 Deserialize 必須有測試（未知欄位 Err、往返） |
-| WP7 | `TargetMoved` 取 `facts.merge_queue.current_tip` 而非 git port | 採用；WP9 以 `git.tip()` 填入 `current_tip` 後才推導（§6.2 第 3 點） |
+| WP7 | `TargetMoved` 取 `facts.merge_queue.current_tip` 而非 git port | WP15 已修：`derive_next_step` 入口讀一次 live `git.tip()`；facts/snapshot 只作提示且不一致時記 diagnostic，testkit 不覆寫 stored tip（§6.2 第 3 點） |
 | WP7 | `DefinitionProblem` 九變體、`ProduceReason`、`AuthorizedProducer::Stage` 欄位、`ReconcileSummary` 十二欄為推定 | 採用（見 §4.X）；WP9 不得再改型別，有需要走 spec_gaps |
 | WP7 | git_operation.rs 測試改呼叫 `ship_eligibility_from_inputs`（WP3 的 inputs 版保留為 `#[cfg(test)]`） | 採用 |
 | WP8 | testkit 的 SimGit／JudgmentStub／CounterSeq／ClaimFactsBuilder 只在 §2.3 表格出現，白名單抽不到 | 採用：naming lint 對 `thala-testkit` 只查黑名單（§3 第 5 點修訂）；testkit 內規格未列的 pub 輔助 API（SimGit::advance／commit／set_conflicts／inject_outcome_unknown…、builders 的輔助函式、strategies 的 evolution）視為測試工具，WP14 在 §2.3 補一行說明 |
@@ -1939,12 +1946,13 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP13 | spec 過期轉換期：ClaimFacts 只有 claim 綁定版本的 Spec 內容，row 3 無法用真實 store 路徑驗 SurfaceChanged(Spec) | 採用：`ClaimFacts` 增 `latest_spec: Option<Spec>`（store 載入最新版 spec 內容，與 latest_authorization 同模式）；evidence 的 Spec surface 以最新內容比對；row 3 改走真實 store 路徑，不得手改 facts.spec |
 | WP13 | assert_both_paths 不適用於 C9 純狀態機、platform_contract 靜態契約、s12a merge queue property | 採用：這三類登記為「不適用」，直接測純函式 |
 | WP13 | WP12／WP13 的 testkit 輔助 API 說明與缺口清單分支合併時有差異 | 採用：WP14 已將 testkit 輔助 API 說明收進 §2.3、已裁決項收進本表及 §4.X，未裁決項收進 §13.5；工作包追蹤檔已移除 |
-| astra 程式碼審查 1 | V1 trigger 擋 UPDATE／DELETE，但 `INSERT OR REPLACE` 的隱含刪除不觸發 trigger，可改寫歷史 | 採用修正（WP15）：每條連線 `PRAGMA recursive_triggers = ON` 並以測試驗證；所有歷史表補 DELETE guard；補 REPLACE／UNIQUE 衝突回歸測試，原列必須完全不變 |
-| astra 程式碼審查 2 | receipt 遺失時以 ResultTree 搜 history，會把更早的同 tree 提交當成本次 merge（revert 循環） | 採用修正（WP15）：`find_by_expected_result` 必須綁 expected target 為 parent（merge-commit 策略另要求 source commit 為 parent；squash 要求 parent == expected target 且 tree 相同），否則維持 pending；§9.5 同步；補「歷史同 tree、此次未合入」反例 |
-| astra 程式碼審查 3 | derive_next_step 用 facts.merge_queue.current_tip（snapshot），未呼叫 `git.tip()`；testkit 預先覆寫 tip 掩蓋真實路徑 | 採用修正（WP15）：derive 入口讀一次 live `git.tip(target)` 供 reconcile／active_ship／eligibility／操作 target；facts 的 current_tip 只是提示，不一致時用 live 並記 Diagnostic；assert_both_paths 不得預先覆寫 stored tip；補「snapshot T0、SimGit 前進到 T1」測試。撤回 §13.4 WP7「由呼叫端填 current_tip」 |
-| astra 程式碼審查 4 | §6.4-5「任一 applicable Fail 即 Failed」使 ReReview 後的新 Pass 永遠救不回（活鎖） | 採用修正（WP15，規格同步）：判定改用每個 (gate identity, subject) **最新一筆** accepted applicable evidence；舊 Fail 保留為歷史（V1）；adversarial 輪數仍按 Fail 筆數計；補 Fail(ReReview)→同 subject Pass→可前進的序列測試 |
-| astra 程式碼審查 5 | `MergeQueueEvent::HeadMerged` 無身分，重放會移除下一張 claim | 採用修正（WP15）：事件攜帶 claim id 與 ready_seq；store 交易內比對；已處理事件重放 no-op，head 不符拒絕；補連續重放與 stale caller 測試 |
-| astra 程式碼審查 6 | `running_jobs_global` 只計當前 claim；訂閱計數鍵（harness）與查詢鍵（subscription）不一致 | 採用修正（WP15）：load_resources 在同一讀取 snapshot 內統計全部 claim 的 running job；M1 訂閱身分＝harness 字串（一個 harness 一個訂閱），計數與查詢同鍵；補兩張 claim 共用容量、以及 subscription 上限生效的 store→derive 測試 |
+| astra 程式碼審查 1 | V1 trigger 擋 UPDATE／DELETE，但 `INSERT OR REPLACE` 的隱含刪除不觸發 trigger，可改寫歷史 | 已修（WP15）：每條連線啟用並驗證 `PRAGMA recursive_triggers = ON`；所有歷史表補 DELETE guard；REPLACE／UNIQUE 衝突測試確認原列完全不變 |
+| astra 程式碼審查 2 | receipt 遺失時以 ResultTree 搜 history，會把更早的同 tree 提交當成本次 merge（revert 循環） | 已修（WP15）：`find_by_expected_result` 綁 expected target direct parent；MergeCommit 另要求 source direct parent，Squash 要求唯一 parent 為 expected target 且 tree 相同；無法證明時維持 Pending（§9.5） |
+| astra 程式碼審查 3 | derive_next_step 用 facts.merge_queue.current_tip（snapshot），未呼叫 `git.tip()`；testkit 預先覆寫 tip 掩蓋真實路徑 | 已修（WP15）：derive 入口讀一次 live `git.tip(target)` 供 reconcile／active_ship／eligibility／操作 target；facts tip 只作提示，不一致時用 live 並記 Diagnostic；assert_both_paths 不覆寫 stored tip；T0 snapshot／T1 SimGit regression test。撤回 WP7「由呼叫端填 current_tip」 |
+| astra 程式碼審查 4 | §6.4-5「任一 applicable Fail 即 Failed」使 ReReview 後的新 Pass 永遠救不回（活鎖） | 已修（WP15）：判定使用每個 `(gate identity, subject)` 最新一筆 accepted applicable evidence；舊 Fail 保留為歷史，adversarial 輪數仍按 Fail 筆數計；Fail(ReReview)→同 subject Pass 序列測試 |
+| astra 程式碼審查 5 | `MergeQueueEvent::HeadMerged` 無身分，重放會移除下一張 claim | 已修（WP15）：事件帶 claim id 與 ready_seq；domain reducer 回 `Ok((queue, changed))` 表示已套用或已處理，claim 仍排隊但 head／seq 不符回 `Err(event)`；store 對 mismatch 回 `StoreError::MergeQueueHeadMismatch` 並保持 rows 不變；補連續重放、錯 seq 與 queue 內非 head claim 的 stale caller 測試 |
+| astra 程式碼審查 6 | `running_jobs_global` 只計當前 claim；訂閱計數鍵（harness）與查詢鍵（subscription）不一致 | 已修（WP15）：load_resources 在同一讀取 snapshot 統計全部 claim 的 running job；並行計數與查詢同用 harness 字串；quota snapshot 仍依 `(subscription, AgentModel)` 保留最新資料，同 harness 的多 model 各自套用 availability；補 quota 多 model store→derive 及分開限制 global／subscription 的跨 claim 測試 |
+| WP14 | §11 A 把測試位置寫成不存在的 `tests/properties.rs`，且多個測試名與實際 `fn` 漂移；`validate_latest_spec_version` 與 `load_spec` 重複驗證 | 已修（WP15）：§11 A 改列實際檔名與 function 名，標明 testkit `builders.rs` 中的跨 crate fixture；移除重複 helper，端對端測試斷言 `load_spec` 的錯誤訊息 |
 | WP11 | `load_ship_candidates` 可能持久化／回讀 `ShipBinding` | 採用：只持久化與重建 `ShipCandidate`；`ShipBinding` 欄位私有且不 Deserialize，載入後由 `ship_eligibility` 重新推導，維持 V8 唯一建構路徑（§4、§9.3） |
 | WP11 | Reject JSON 的 domain serde 標籤與 SQLite `$.reason` CHECK 形狀不同 | 採用：store 寫入符合 DDL 的 flat Reject payload，載入時還原 tagged domain enum；SQL CHECK 不變（§5） |
 | WP11 | `assert_both_paths` 的 materialized facts、schema gaps 與 fixture 補列語意未寫清 | 採用：§11 明定比較可重建欄位、只疊回登記的 schema-gap 欄位；要表達 launched job 必須寫 job row，不得只改 resource count |
@@ -1956,13 +1964,13 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP14 | `check_definitions` 的 `SkillSnapshotMissing` 是否比較 plan digest 未登記 | 採用：只檢查 `SkillList` snapshot 存在且 body kind 正確；不比較 `plan.skill_list_digest`（§6.3）；新 job manifest 仍使用最新 snapshot digest（§6.5） |
 | WP14 | 新 job 使用新 skill list 對 immutable job 的影響未登記 | 採用：`input_manifest` 建立新 job 時使用最新 `SkillList.list_digest()`；既有 `Job.input` 與 launch digest 不變（§6.5，符合 §12.2 R12） |
 | WP14 | `insert_spec`／`adopt_plan` 的 launched job invalidation 未登記 | 採用：插入較新 spec 會把受影響 claim 上 Spec-input stage 的 launched/current jobs 設為 `current=false`；採用改變 gate pin 的 plan 會失效輸出該 gate 的 launched/current jobs（§5、§8.3） |
-| WP14 | store 載入 latest spec 時內容 version 與資料列 version 不一致 | 採用：回傳 `StoreError::InvalidData`，不靜默轉成 `None`；`facts.rs` 加 mismatch regression test |
+| WP14 | store 載入 latest spec 時內容 version 與資料列 version 不一致 | 已修（WP15）：由 `load_spec` 的 identity/version 驗證回傳 `StoreError::InvalidData`，端對端測試斷言具體錯誤訊息；不保留重複 validator |
 | WP14 | `s12_4` Quota 段無法從 `LaunchRecheck` 的 bool 識別 freshness 類別 | 採用型別限制說明：`pinned_snapshots_present` 僅是 aggregate bool；刪除空轉斷言，改由新舊 facts 的重新推導結果驗證 Quota 行為（§11） |
 | WP14 | 四個 additive 型別不在凍結的 `EXACT_WHITELIST` | 採用：不改 `naming.rs`；`Completeness`、`ProduceReason`、`AuthorizedProducer`、`ScheduledProducer` 在 §4.X 以代數記法正式宣告完整 variants／fields，並明記其實作為公開型別；其餘 Rust 型別集合維持與白名單完全相等，naming lint 通過 |
 
 ### 13.5 M1 遺留缺口（M2 處理）
 
-下列項目是 M1 已知的資料模型或持久化邊界；目前行為固定如表，M2 再決定擴充。已在 §13.4 裁決並對齊的 WP13 fixture／eligibility／testkit 項目不列為開放缺口。
+下列項目是 M1 已知的資料模型或持久化邊界；目前行為固定如表，M2 再決定擴充。已關閉列保留供追溯，不再是待辦缺口；已在 §13.4 裁決並對齊的 WP13 fixture／eligibility／testkit 項目不列為開放缺口。
 
 | ID | 遺留缺口 | M1 目前行為 | M2 需決定 |
 |---|---|---|---|
@@ -1976,7 +1984,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | wp11-gap-01 | 完整 Gate definition 持久化 | schema 無權威 gate definition 表；store 由 plan pins 與 evidence surfaces 合成 Gate，`how_to_execute`／`required_environment` 為空字串，fixture roundtrip 保留 caller 提供值。 | 定義 gate 完整內容的權威來源與持久化契約，或規定為 runtime configuration。 |
 | wp11-gap-02 | 沒有內容的 latest version watermark | store 回報最大 materialized spec／authorization row version；roundtrip 只在內容 row 不存在時保留 caller watermark，不寫 placeholder row。 | 決定無內容版本是否為支援狀態；若支援，增加 watermark／pending-version 表示。 |
 | wp11-gap-03 | child facts fixture seeding | store 從 claim rows 與 workflow declarations 重建 children；多個 declaration name 對應同 child workflow 時回 InvalidData。缺 child rows 時 roundtrip 保留 fixture summaries。 | 決定 child summary 是外部輸入，或擴充 fixture/write contract 加入完整 child claim/workflow。 |
-| wp11-gap-04 | merge queue current-tip authority | `load_claim_facts` 要求匹配 repo／branch 的 GitTargetTip snapshot；testkit roundtrip 對照 persisted tip 後再向兩路提供同一 live GitHistoryPort。 | 確認 `MergeQueueView.current_tip` 是最後觀測值或 live adapter 值，以及推導權威來源。 |
+| wp11-gap-04（已關閉：WP15） | merge queue current-tip authority | 已由 WP15 關閉：`derive_next_step` 每次讀取 live `GitHistoryPort::tip` 作為本輪權威；`GitTargetTip` snapshot／`MergeQueueView.current_tip` 僅作提示，不一致記 diagnostic；testkit 不改寫載入後的 persisted tip。 | 不再有 M2 決策；live Git tip 是推導權威，snapshot 是觀測提示。 |
 | wp11-gap-05 | ResourceFacts authority | store 推導 running-job count、有 API budget rows 時的 API budget、quota snapshot subscriptions；無 schema authority 的 workspace capacity 仍可由 caller 提供。 | 定義每個 ResourceFacts 欄位的來源與需外部注入的 runtime resource authority。 |
 | wp11-gap-06 | candidate_edges 對應 | `Candidate.lineage` 存在 lineage_json 並供 domain 使用；WP11 不從不完整 lineage 推測關係列。 | 定義 `resync`、`conflict_resolution`、`chain_input`、`selection`、`child_output` 各 edge 的來源映射。 |
 | wp11-gap-07 | ChildName 持久化 | child claim row 只有 workflow identity／parent claim；重建遇多個符合 declaration 時回 InvalidData，不取第一筆。 | 定義每個 child ClaimId 到宣告 ChildName 的權威持久化 mapping。 |
@@ -1986,6 +1994,8 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | wp11-gap-11 | current runtime instance authority | schema 無 daemon runtime identity row；store 以空字串表達不可得，fixture 兩路都使用 caller 提供的 runtime identity。 | 定義 caller-injected runtime input，或將 domain 欄位改為明確表示 absent。 |
 | wp12-gap-01 | immutable job 的歷史 skill-list snapshot | 新 job 用最新 list digest，既有 Job.input digest 與 plan pin 不變；ClaimFacts 仍只有每種 SnapshotKind 一筆，不能在新掃描後重建 launch-time list 內容。 | 定義 append-only SkillList history 與按每個 immutable Job.input digest 查回 launch-time snapshot 的 store contract。 |
 | wp12-gap-02 | domain fixture 無法測 SQLite CHECK | domain-level fixtures 不開 SQLite，不能直接執行 SQLite CHECK；資料庫約束由 store `constraints.rs` 覆蓋。 | M2 若需要跨層約束測試，決定 fixture/測試 API；M1 不把 domain fixture 當成 SQL CHECK 證據。 |
+| wp15-gap-01 | Git history parent topology authority | `GitHistoryPort::find_by_expected_result` 收到 expected target、source 與 strategy，且以 `parents(commit)` 過濾結果；缺 receipt 的 merge 只有 topology 相符時才恢復，否則 Pending。M1 對 Rebase 按 §9.5 的 direct-parent 規則，要求 expected target 為結果 commit 的 direct parent；多 commit rebase 的最終 commit 通常不符合，receipt 會成為 `NotInHistory`、缺 receipt 則維持 `Pending`。 | 每個 M2 Git adapter 必須提供完整 direct-parent 資料；若 provider 只回傳截斷 history，定義明確的 unavailable semantics，維持 fail-closed，不以 tree 相同替代 topology 證據；並定義多 commit Rebase 的 parent-chain 證據與恢復規則，再決定是否支援。 |
+| wp15-gap-02 | MergeQueue apply outcome history | M1 reducer 以 `Ok((queue, true))` 表示已套用、`Ok((queue, false))` 表示已處理；head identity／seq mismatch 回 `Err(HeadMerged)`，store 轉為 `StoreError::MergeQueueHeadMismatch` 並不改 queue rows。Outcome 只回傳呼叫端，不持久化。 | 若 M2 需要事後稽核 stale caller 或 queue event，定義 append-only event history 的 schema 與 authority；M1 不保存 event log。 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

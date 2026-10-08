@@ -11,6 +11,7 @@ CREATE TABLE specs (
   PRIMARY KEY (spec_id, version)
 );
 CREATE TRIGGER specs_immutable BEFORE UPDATE ON specs BEGIN SELECT RAISE(ABORT, 'V1: spec 版本不可就地修改'); END;
+CREATE TRIGGER specs_no_delete BEFORE DELETE ON specs BEGIN SELECT RAISE(ABORT, 'V1: spec versions append-only'); END;
 
 CREATE TABLE workflows (
   workflow_identity TEXT PRIMARY KEY,
@@ -20,6 +21,7 @@ CREATE TABLE workflows (
   -- 恰四欄；migration 測試斷言欄位集合（V5：無 runtime／retry／agent／model 欄）
 );
 CREATE TRIGGER workflows_immutable BEFORE UPDATE ON workflows BEGIN SELECT RAISE(ABORT, 'V5: workflow 定義不可變'); END;
+CREATE TRIGGER workflows_no_delete BEFORE DELETE ON workflows BEGIN SELECT RAISE(ABORT, 'V1: workflows append-only'); END;
 
 CREATE TABLE claims (
   claim_id         TEXT PRIMARY KEY,
@@ -48,6 +50,7 @@ CREATE TRIGGER claims_closure_immutable BEFORE UPDATE OF closure_kind, closure_j
   WHEN OLD.closure_kind IS NOT NULL BEGIN SELECT RAISE(ABORT, 'V1: 結案不可改寫'); END;
 CREATE TRIGGER claims_identity_immutable BEFORE UPDATE OF claim_id, root_claim_id, parent_claim_id, repo, target_branch, workflow_identity ON claims
   BEGIN SELECT RAISE(ABORT, 'V1: claim 身分不可改寫'); END;
+CREATE TRIGGER claims_no_delete BEFORE DELETE ON claims BEGIN SELECT RAISE(ABORT, 'V1: claims append-only'); END;
 
 CREATE TABLE authorization (
   claim_id       TEXT NOT NULL REFERENCES claims(claim_id),
@@ -59,12 +62,14 @@ CREATE TABLE authorization (
   PRIMARY KEY (claim_id, version)
 );
 CREATE TRIGGER authorization_immutable BEFORE UPDATE ON authorization BEGIN SELECT RAISE(ABORT, 'V1: 授權版本不可就地修改'); END;
+CREATE TRIGGER authorization_no_delete BEFORE DELETE ON authorization BEGIN SELECT RAISE(ABORT, 'V1: authorization append-only'); END;
 
 CREATE TABLE preparations (                  -- §12.1 表名保留；M1 只有最小欄位（P3 邏輯在 M7，以 0002+ 追加欄位）
   preparation_id   TEXT PRIMARY KEY,
   spec_draft_json  TEXT NOT NULL,
   created_seq      INTEGER NOT NULL
 );
+CREATE TRIGGER preparations_no_delete BEFORE DELETE ON preparations BEGIN SELECT RAISE(ABORT, 'V1: preparations append-only'); END;
 
 CREATE TABLE budgets (
   budget_id      TEXT PRIMARY KEY,
@@ -81,6 +86,7 @@ CREATE TABLE budgets (
     (scope = 'api'         AND provider IS NOT NULL AND claim_id IS NULL AND preparation_id IS NULL)
   )
 );
+CREATE TRIGGER budgets_no_delete BEFORE DELETE ON budgets BEGIN SELECT RAISE(ABORT, 'V1: budgets append-only'); END;
 
 CREATE TABLE plans (
   plan_id        TEXT NOT NULL,
@@ -99,6 +105,7 @@ CREATE TRIGGER plans_immutable_once_adopted BEFORE UPDATE ON plans
   WHEN OLD.adopted_decision_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'V1: 已採信 plan 不可變'); END;
 CREATE TRIGGER plans_content_immutable BEFORE UPDATE OF content_json, content_digest, spec_version, workflow_identity ON plans
   BEGIN SELECT RAISE(ABORT, 'V1: plan 內容不可改寫；請建新 revision'); END;
+CREATE TRIGGER plans_no_delete BEFORE DELETE ON plans BEGIN SELECT RAISE(ABORT, 'V1: plans append-only'); END;
 
 CREATE TABLE candidates (
   candidate_id   TEXT PRIMARY KEY,
@@ -132,6 +139,7 @@ CREATE TABLE candidate_edges (
   kind TEXT NOT NULL CHECK (kind IN ('resync','conflict_resolution','chain_input','selection','child_output')),
   PRIMARY KEY (parent_candidate_id, child_candidate_id, kind)
 );
+CREATE TRIGGER candidate_edges_no_delete BEFORE DELETE ON candidate_edges BEGIN SELECT RAISE(ABORT, 'V1: candidate edges append-only'); END;
 
 CREATE TABLE ship_candidates (
   ship_candidate_id   TEXT PRIMARY KEY,
@@ -173,6 +181,7 @@ CREATE INDEX jobs_claim_stage ON jobs(claim_id, stage_id, attempt);
 CREATE UNIQUE INDEX jobs_runtime_identity ON jobs(runtime_instance_id, pid, process_start_time, nonce) WHERE runtime_instance_id IS NOT NULL;
 CREATE TRIGGER jobs_binding_immutable BEFORE UPDATE OF job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id ON jobs
   BEGIN SELECT RAISE(ABORT, 'V4: job 綁定欄位不可改寫'); END;
+CREATE TRIGGER jobs_no_delete BEFORE DELETE ON jobs BEGIN SELECT RAISE(ABORT, 'V1: jobs append-only'); END;
 
 CREATE TABLE job_results (
   job_id TEXT NOT NULL, attempt INTEGER NOT NULL,

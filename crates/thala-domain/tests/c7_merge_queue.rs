@@ -26,7 +26,9 @@ use thala_domain::ids::{
     OperationId, RepoId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
-use thala_domain::merge_queue::{merge_queue_apply, MergeQueue, MergeQueueEvent, MergeQueueKey};
+use thala_domain::merge_queue::{
+    merge_queue_apply as merge_queue_reduce, MergeQueue, MergeQueueEvent, MergeQueueKey,
+};
 use thala_domain::next_step::{
     Derivation, GitOperationIntent, NextAction, Question, WaitingCondition,
 };
@@ -42,7 +44,7 @@ use thala_domain::ship_candidate::{
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
     admit_with_store_decision_rows, assert_both_paths, assert_both_paths_with_git,
-    store_merge_queue_view_after_events, ClaimFactsBuilder,
+    ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -68,6 +70,10 @@ impl GitHistoryPort for HistoryLookup<'_> {
         self.git.tree_of(commit)
     }
 
+    fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>> {
+        self.git.parents(commit)
+    }
+
     fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation {
         self.git.relation_to_tip(repo, branch, commit)
     }
@@ -85,10 +91,22 @@ impl GitHistoryPort for HistoryLookup<'_> {
         &self,
         repo: &RepoId,
         branch: &BranchName,
+        expected_target: &CommitId,
+        expected_source: Option<&CommitId>,
+        strategy: MergeStrategy,
         expected: &ExpectedResult,
     ) -> Option<CommitId> {
         self.result_visible
-            .then(|| self.git.find_by_expected_result(repo, branch, expected))
+            .then(|| {
+                self.git.find_by_expected_result(
+                    repo,
+                    branch,
+                    expected_target,
+                    expected_source,
+                    strategy,
+                    expected,
+                )
+            })
             .flatten()
     }
 
@@ -484,12 +502,16 @@ fn c7_base_abc_only_head_ships() {
             if ahead == &[ClaimId::from("claim-a"), ClaimId::from("claim-b")]
     )));
 
-    queue = merge_queue_apply(&queue, &MergeQueueEvent::HeadMerged);
+    queue = merge_queue_apply(
+        &queue,
+        &MergeQueueEvent::HeadMerged {
+            claim: ClaimId::from("claim-a"),
+            ready_seq: Seq(1),
+        },
+    );
     let mut b_after_a = b;
     set_queue_view_at(&mut b_after_a, Some(1), &["claim-a"], a_tip.clone());
-    b_after_a.merge_queue =
-        store_merge_queue_view_after_events(&b_after_a, &[MergeQueueEvent::HeadMerged])
-            .expect("B view is loaded after A leaves the persisted queue");
+    b_after_a.merge_queue = queue.view_for(&b_after_a.claim.id, a_tip.clone());
     assert!(b_after_a.merge_queue.is_head);
     let b_after_a_step = assert_both_paths(&b_after_a, &DeterministicFallback);
     let Derivation::Continue(b_after_a_step) = b_after_a_step else {
@@ -510,9 +532,7 @@ fn c7_base_abc_only_head_ships() {
         &["claim-a", "claim-b"],
         a_tip.clone(),
     );
-    c_after_a.merge_queue =
-        store_merge_queue_view_after_events(&c_after_a, &[MergeQueueEvent::HeadMerged])
-            .expect("C remains behind B in the persisted queue");
+    c_after_a.merge_queue = queue.view_for(&c_after_a.claim.id, a_tip.clone());
     assert_eq!(c_after_a.merge_queue.ahead, vec![ClaimId::from("claim-b")]);
     let c_after_a_step = assert_both_paths(&c_after_a, &DeterministicFallback);
     let Derivation::Continue(c_after_a_step) = c_after_a_step else {
@@ -636,7 +656,13 @@ fn c7_a_integration_fail_blocks_merge_review_reused() {
     );
 
     let mut queue = queue_abc();
-    queue = merge_queue_apply(&queue, &MergeQueueEvent::HeadMerged);
+    queue = merge_queue_apply(
+        &queue,
+        &MergeQueueEvent::HeadMerged {
+            claim: ClaimId::from("claim-a"),
+            ready_seq: Seq(1),
+        },
+    );
     queue = merge_queue_apply(
         &queue,
         &MergeQueueEvent::ClaimNotReady(ClaimId::from("claim-b")),
@@ -648,14 +674,7 @@ fn c7_a_integration_fail_blocks_merge_review_reused() {
     );
     let mut c = basic_facts("claim-c", 2, &["claim-a", "claim-b"]);
     set_queue_view(&mut c, Some(2), &["claim-a", "claim-b"], T1);
-    c.merge_queue = store_merge_queue_view_after_events(
-        &c,
-        &[
-            MergeQueueEvent::HeadMerged,
-            MergeQueueEvent::ClaimNotReady(ClaimId::from("claim-b")),
-        ],
-    )
-    .expect("C view is loaded after persisted queue events");
+    c.merge_queue = queue.view_for(&c.claim.id, CommitId::from(T1));
     assert!(c.merge_queue.is_head);
     let c_step = assert_both_paths(&c, &DeterministicFallback);
     let Derivation::Continue(c_step) = c_step else {
@@ -707,7 +726,13 @@ fn c7_a_missing_integration_keeps_head() {
     )));
     assert_eq!(step.trace.queue_event, None);
     let mut queue = queue_abc();
-    queue = merge_queue_apply(&queue, &MergeQueueEvent::HeadMerged);
+    queue = merge_queue_apply(
+        &queue,
+        &MergeQueueEvent::HeadMerged {
+            claim: ClaimId::from("claim-a"),
+            ready_seq: Seq(1),
+        },
+    );
     assert!(
         queue
             .view_for(&ClaimId::from("claim-b"), CommitId::from(T1))
@@ -765,6 +790,9 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
         git.find_by_expected_result(
             &facts.claim.repo,
             &facts.claim.target_branch,
+            &stale_op.expected_target.as_ref().unwrap().commit,
+            stale_op.expected_source.as_ref(),
+            stale_op.strategy.unwrap(),
             &stale_expected_result,
         ),
         None,
@@ -1018,6 +1046,97 @@ fn v8_r2_receipt_lost_recovered_without_remerge() {
 }
 
 #[test]
+fn v8_receipt_missing_same_tree_before_expected_target_stays_pending() {
+    let repo = RepoId::from("astra/repo");
+    let branch = BranchName::from("main");
+    let mut git = SimGit::new();
+    let t0 = git.create_branch(&repo, &branch, "tree-base");
+    let earlier = git.commit(std::slice::from_ref(&t0), TreeId::from("tree-x"));
+    let target = git.commit(std::slice::from_ref(&earlier), TreeId::from("tree-revert"));
+    git.move_tip(&repo, &branch, &target);
+    let source = git.commit(std::slice::from_ref(&t0), TreeId::from("tree-source"));
+    let ship = ShipCandidate::new(
+        ClaimId::from("astra-claim"),
+        thala_domain::ids::CandidateId::from("astra-candidate"),
+        TargetTip {
+            repo: repo.clone(),
+            branch: branch.clone(),
+            commit: target.clone(),
+        },
+        MergeStrategy::Squash,
+        TreeId::from("tree-x"),
+        None,
+        Seq(30),
+    );
+    let operation = GitOperation {
+        id: OperationId::from("astra-merge"),
+        claim: ClaimId::from("astra-claim"),
+        kind: GitOperationKind::Merge,
+        expected_source: Some(source),
+        expected_target: Some(TargetTip {
+            repo,
+            branch,
+            commit: target,
+        }),
+        strategy: Some(MergeStrategy::Squash),
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-x"))),
+        ship_candidate: Some(ship.id.clone()),
+        requested_seq: Seq(31),
+        result: None,
+    };
+
+    assert_eq!(git.tree_of(&earlier), Some(TreeId::from("tree-x")));
+    let expected_target = operation.expected_target.as_ref().unwrap();
+    assert_eq!(
+        git.find_by_expected_result(
+            &expected_target.repo,
+            &expected_target.branch,
+            &expected_target.commit,
+            operation.expected_source.as_ref(),
+            operation.strategy.unwrap(),
+            operation.expected_result.as_ref().unwrap(),
+        ),
+        None,
+        "same tree without the expected target parent is not a merge result"
+    );
+    assert_eq!(
+        reconcile_merge(&operation, &ship, &git),
+        MergeReconciliation::Pending,
+        "an ancestor tree match whose parent is not the expected target is not this merge"
+    );
+}
+
+#[test]
+fn derive_uses_live_tip_when_snapshot_and_simulated_git_diverge() {
+    let (mut facts, mut git, t0, source) = ready_facts_with_sim_git("astra-live-tip");
+    add_ready_ship(&mut facts, &git, &t0, &source);
+    let t1 = git.advance(&facts.claim.repo, &facts.claim.target_branch, "target-T1");
+    assert_eq!(
+        facts.merge_queue.current_tip, t0,
+        "fixture keeps the stored T0 hint"
+    );
+
+    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let Derivation::Continue(step) = derivation else {
+        panic!("claim should remain open");
+    };
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::FormShipCandidate { target, .. })
+                if target.commit == t1
+        )),
+        "actions={:?}",
+        step.actions()
+    );
+    assert!(step.diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic,
+        thala_domain::next_step::Diagnostic::ResourcePolicy(message)
+            if message.contains("tip")
+    )));
+}
+
+#[test]
 fn v8_r2_unknown_outcome_stays_pending_then_done_without_remerge() {
     let (mut facts, mut git, target, source) = ready_facts_with_sim_git("claim-v8-r2-unknown");
     add_ready_ship(&mut facts, &git, &target, &source);
@@ -1250,6 +1369,11 @@ fn queue_abc() -> MergeQueue {
         );
     }
     queue
+}
+
+fn merge_queue_apply(queue: &MergeQueue, event: &MergeQueueEvent) -> MergeQueue {
+    let (next, _) = merge_queue_reduce(queue, event).expect("test event matches queue head");
+    next
 }
 
 fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {

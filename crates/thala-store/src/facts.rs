@@ -186,16 +186,9 @@ fn load_spec(connection: &Connection, id: &SpecId, version: u32) -> Result<Spec,
     )?;
     let spec: Spec = decode(&source)?;
     if spec.id != *id || spec.version != version {
-        return Err(StoreError::InvalidData("spec row identity 不一致".into()));
-    }
-    Ok(spec)
-}
-
-fn validate_latest_spec_version(spec: Spec, latest: u32) -> Result<Spec, StoreError> {
-    if spec.version != latest {
         return Err(StoreError::InvalidData(format!(
-            "latest spec content version mismatch: expected {latest}, got {}",
-            spec.version
+            "spec row 身分與版本不一致：預期 {id} v{version}，實際 {} v{}",
+            spec.id, spec.version
         )));
     }
     Ok(spec)
@@ -976,7 +969,6 @@ fn load_claim_facts_in_transaction(
         .map_or(Ok((spec.version, None)), |latest| {
             if latest > spec.version {
                 load_spec(connection, &claim.spec.spec_id, latest)
-                    .and_then(|value| validate_latest_spec_version(value, latest))
                     .map(|value| (latest, Some(value)))
             } else {
                 Ok((latest, None))
@@ -1252,7 +1244,7 @@ fn assemble_gates(plan: Option<&Plan>, evidence: &[Evidence]) -> Vec<Gate> {
 fn load_resources(
     connection: &Connection,
     authorization: &Authorization,
-    jobs: &[Job],
+    _jobs: &[Job],
     budgets: &[Budget],
     ledger: &[LedgerEntry],
 ) -> Result<ResourceFacts, StoreError> {
@@ -1260,24 +1252,31 @@ fn load_resources(
         "SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC",
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    let mut subscriptions = BTreeMap::<String, SubscriptionAvailability>::new();
+    let mut subscriptions = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
     for row in rows {
         let body: SnapshotBody = decode(&row?)?;
         if let SnapshotBody::Quota(value) = body {
             subscriptions
-                .entry(value.subscription.clone())
+                .entry((value.subscription.clone(), value.agent_model.clone()))
                 .or_insert(value);
         }
     }
-    let running: Vec<_> = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Launched(_)) && job.current)
-        .collect();
+    // This query runs inside the read transaction opened by `load_claim_facts`, so counts for
+    // every claim share the same SQLite snapshot as the rest of ClaimFacts.
+    let mut running_statement = connection.prepare(
+        "SELECT agent_harness, count(*) FROM jobs WHERE state = 'launched' AND is_current = 1 GROUP BY agent_harness",
+    )?;
+    let running_rows = running_statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
     let mut per_subscription = BTreeMap::new();
-    for job in &running {
-        *per_subscription
-            .entry(job.agent_model.harness.clone())
-            .or_insert(0u32) += 1;
+    let mut running_global = 0u32;
+    for row in running_rows {
+        let (harness, count) = row?;
+        let count = u32::try_from(count)
+            .map_err(|_| StoreError::InvalidData("running job count 超出 u32 範圍".into()))?;
+        running_global = running_global.saturating_add(count);
+        per_subscription.insert(harness, count);
     }
     let api_budget_remaining = budgets
         .iter()
@@ -1287,32 +1286,19 @@ fn load_resources(
     Ok(ResourceFacts {
         subscriptions: subscriptions.into_values().collect(),
         api_budget_remaining: Units(api_budget_remaining),
-        running_jobs_global: u32::try_from(running.len()).unwrap_or(u32::MAX),
+        running_jobs_global: running_global,
         running_jobs_per_subscription: per_subscription,
         workspace_capacity: authorization
             .max_concurrent_jobs_global
-            .saturating_sub(u32::try_from(running.len()).unwrap_or(u32::MAX)),
+            .saturating_sub(running_global),
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load_claim_facts, validate_latest_spec_version};
-    use crate::connection::{open_in_memory, StoreError};
+    use super::load_claim_facts;
+    use crate::connection::open_in_memory;
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
-
-    #[test]
-    fn latest_spec_version_mismatch_is_invalid_data() {
-        let mut spec = ClaimFactsBuilder::t0().spec;
-        spec.version += 1;
-
-        let error = validate_latest_spec_version(spec, 3).unwrap_err();
-        assert!(matches!(
-            error,
-            StoreError::InvalidData(message)
-                if message.contains("latest spec content version mismatch")
-        ));
-    }
 
     #[test]
     fn load_claim_facts_rejects_latest_spec_content_version_mismatch() {
@@ -1336,6 +1322,10 @@ mod tests {
             .unwrap();
 
         let error = load_claim_facts(&connection, &facts.claim.id).unwrap_err();
-        assert!(matches!(error, StoreError::InvalidData(_)), "{error:?}");
+        assert!(
+            matches!(&error, crate::connection::StoreError::InvalidData(message)
+                if message.contains("spec row 身分與版本不一致")),
+            "expected the load_spec identity error, got {error:?}"
+        );
     }
 }

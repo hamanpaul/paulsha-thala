@@ -25,6 +25,7 @@ pub trait GitHistoryPort {
     fn tip(&self, repo: &RepoId, branch: &BranchName) -> CommitId;
     fn contains(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool;
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId>;
+    fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>>;
     fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation;
     fn merge_preview(
         &self,
@@ -36,6 +37,9 @@ pub trait GitHistoryPort {
         &self,
         repo: &RepoId,
         branch: &BranchName,
+        expected_target: &CommitId,
+        expected_source: Option<&CommitId>,
+        strategy: MergeStrategy,
         expected: &ExpectedResult,
     ) -> Option<CommitId>;
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId>;

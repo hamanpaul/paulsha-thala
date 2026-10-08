@@ -4,21 +4,30 @@
 //! `INSERT_GUARD_TRIGGERS`：P4 的 BEFORE INSERT trigger（限定 derived approval 只能出現在 conflict flow）。
 //! 兩者合起來必須等於 `schema::TRIGGERS`；`tests/immutability.rs` 斷言此事。
 
-/// UPDATE／DELETE 守護 trigger（29 個）。
+/// UPDATE／DELETE 守護 trigger（38 個）。
 pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "specs_immutable",
+    "specs_no_delete",
     "workflows_immutable",
+    "workflows_no_delete",
     "claims_closure_immutable",
     "claims_identity_immutable",
+    "claims_no_delete",
     "authorization_immutable",
+    "authorization_no_delete",
+    "preparations_no_delete",
+    "budgets_no_delete",
     "plans_immutable_once_adopted",
     "plans_content_immutable",
+    "plans_no_delete",
     "candidates_immutable_when_accepted",
     "candidates_identity_immutable",
     "candidates_no_delete",
+    "candidate_edges_no_delete",
     "ship_candidates_immutable",
     "ship_candidates_no_delete",
     "jobs_binding_immutable",
+    "jobs_no_delete",
     "job_results_immutable",
     "job_results_no_delete",
     "evidence_immutable_when_accepted",

@@ -30,11 +30,23 @@ const CASES: &[Case] = &[
         needle: "V1: spec 版本不可就地修改",
     },
     Case {
+        trigger: "specs_no_delete",
+        setup: "",
+        action: "DELETE FROM specs WHERE spec_id = 'spec-1' AND version = 1;",
+        needle: "V1: spec versions append-only",
+    },
+    Case {
         trigger: "workflows_immutable",
         setup: r#"INSERT INTO workflows(workflow_identity, kind, version, definition_json)
                   VALUES ('wf-2', 'generate_select', 1, '{}');"#,
         action: "UPDATE workflows SET version = 2 WHERE workflow_identity = 'wf-2';",
         needle: "V5: workflow 定義不可變",
+    },
+    Case {
+        trigger: "workflows_no_delete",
+        setup: "",
+        action: "DELETE FROM workflows WHERE workflow_identity = 'wf-1';",
+        needle: "V1: workflows append-only",
     },
     Case {
         trigger: "claims_closure_immutable",
@@ -53,11 +65,37 @@ const CASES: &[Case] = &[
         needle: "V1: claim 身分不可改寫",
     },
     Case {
+        trigger: "claims_no_delete",
+        setup: "",
+        action: "DELETE FROM claims WHERE claim_id = 'claim-1';",
+        needle: "V1: claims append-only",
+    },
+    Case {
         trigger: "authorization_immutable",
         setup: "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
                 VALUES ('claim-1', 1, '{}', 'd-auth', 6);",
         action: r#"UPDATE authorization SET content_json = '{"x":1}' WHERE claim_id = 'claim-1';"#,
         needle: "V1: 授權版本不可就地修改",
+    },
+    Case {
+        trigger: "authorization_no_delete",
+        setup: "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
+                VALUES ('claim-1', 2, '{}', 'd-auth-2', 6);",
+        action: "DELETE FROM authorization WHERE claim_id = 'claim-1' AND version = 2;",
+        needle: "V1: authorization append-only",
+    },
+    Case {
+        trigger: "preparations_no_delete",
+        setup: "INSERT INTO preparations(preparation_id, spec_draft_json, created_seq)
+                VALUES ('prep-1', '{}', 6);",
+        action: "DELETE FROM preparations WHERE preparation_id = 'prep-1';",
+        needle: "V1: preparations append-only",
+    },
+    Case {
+        trigger: "budgets_no_delete",
+        setup: "",
+        action: "DELETE FROM budgets WHERE budget_id = 'b-1';",
+        needle: "V1: budgets append-only",
     },
     Case {
         trigger: "plans_immutable_once_adopted",
@@ -74,6 +112,14 @@ const CASES: &[Case] = &[
                   VALUES ('plan-b', 1, 'claim-1', 1, 'wf-1', '{}', 'd-plan-b', NULL, 7);"#,
         action: r#"UPDATE plans SET content_json = '{"x":1}' WHERE plan_id = 'plan-b';"#,
         needle: "V1: plan 內容不可改寫；請建新 revision",
+    },
+    Case {
+        trigger: "plans_no_delete",
+        setup: "INSERT INTO plans(plan_id, revision, claim_id, spec_version, workflow_identity,
+                                 content_json, content_digest, adopted_decision_id, created_seq)
+                VALUES ('plan-delete', 1, 'claim-1', 1, 'wf-1', '{}', 'd-plan-del', NULL, 7);",
+        action: "DELETE FROM plans WHERE plan_id = 'plan-delete' AND revision = 1;",
+        needle: "V1: plans append-only",
     },
     Case {
         trigger: "candidates_immutable_when_accepted",
@@ -98,6 +144,13 @@ const CASES: &[Case] = &[
         needle: "V1: candidates append-only",
     },
     Case {
+        trigger: "candidate_edges_no_delete",
+        setup: "INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind)
+                VALUES ('cand-1', 'cand-1', 'chain_input');",
+        action: "DELETE FROM candidate_edges WHERE parent_candidate_id = 'cand-1' AND child_candidate_id = 'cand-1';",
+        needle: "V1: candidate edges append-only",
+    },
+    Case {
         trigger: "ship_candidates_immutable",
         setup: "INSERT INTO ship_candidates(ship_candidate_id, claim_id, source_candidate_id, repo,
                                             target_branch, expected_target_commit, strategy,
@@ -120,6 +173,12 @@ const CASES: &[Case] = &[
         setup: "",
         action: "UPDATE jobs SET stage_id = 'stage-2' WHERE job_id = 'job-1';",
         needle: "V4: job 綁定欄位不可改寫",
+    },
+    Case {
+        trigger: "jobs_no_delete",
+        setup: "",
+        action: "DELETE FROM jobs WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "V1: jobs append-only",
     },
     Case {
         trigger: "job_results_immutable",
@@ -262,6 +321,66 @@ fn every_update_or_delete_guard_aborts_with_its_own_message() {
             case.trigger,
             case.needle
         );
+    }
+}
+
+#[test]
+fn replace_cannot_rewrite_historical_rows_by_primary_or_unique_conflict() {
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+         VALUES ('astra-snapshot', 'git_target_tip', 20, 'correctness', '{}', 'body_digest_old')",
+        [],
+    )
+    .unwrap();
+    let before: (String, String) = conn
+        .query_row(
+            "SELECT body_json, body_digest FROM snapshots WHERE snapshot_id = 'astra-snapshot'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let replace = conn.execute(
+        "INSERT OR REPLACE INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+         SELECT snapshot_id, kind, observed_seq, freshness_class, body_json || ' ', 'body_digest_new'
+         FROM snapshots WHERE snapshot_id = 'astra-snapshot'",
+        [],
+    );
+    assert!(
+        replace.is_err(),
+        "REPLACE must not replace the old snapshot"
+    );
+    let after: (String, String) = conn
+        .query_row(
+            "SELECT body_json, body_digest FROM snapshots WHERE snapshot_id = 'astra-snapshot'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before);
+
+    for (table, sql, predicate) in [
+        (
+            "evidence primary key",
+            "INSERT OR REPLACE INTO evidence SELECT evidence_id, claim_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, 'fail', findings_json, provenance_json, freshness_json, accepted, created_seq, accepted_seq FROM evidence WHERE evidence_id = 'ev-1'",
+            "SELECT count(*) FROM evidence WHERE evidence_id = 'ev-1' AND verdict = 'pass'",
+        ),
+        (
+            "candidate unique identity",
+            "INSERT OR REPLACE INTO candidates SELECT 'astra-candidate', claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq, accepted_seq, accepted_job_id, accepted_attempt, acceptance_json FROM candidates WHERE candidate_id = 'cand-1'",
+            "SELECT count(*) FROM candidates WHERE candidate_id = 'cand-1'",
+        ),
+        (
+            "job primary key",
+            "INSERT OR REPLACE INTO jobs SELECT job_id, attempt, claim_id, stage_id || '-replaced', persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce, created_seq FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
+            "SELECT count(*) FROM jobs WHERE job_id = 'job-1' AND attempt = 1 AND stage_id = 'stage-1'",
+        ),
+    ] {
+        let conn = seeded();
+        let result = conn.execute_batch(sql);
+        assert!(result.is_err(), "REPLACE bypassed the {table} guard");
+        let intact: i64 = conn.query_row(predicate, [], |row| row.get(0)).unwrap();
+        assert_eq!(intact, 1, "REPLACE changed the {table} row");
     }
 }
 

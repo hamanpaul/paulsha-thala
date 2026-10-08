@@ -4,13 +4,12 @@ use crate::gate::GateIdentity;
 use crate::git_operation::GitOperationKind;
 use crate::ids::{
     AcceptanceCriterionId, ChildName, ClaimId, GateId, GateRevision, PlanId, StageId,
-    WorkflowIdentity,
 };
 use crate::persona::Persona;
 use crate::ship_candidate::MergeStrategy;
 use crate::snapshot::SnapshotKind;
-use crate::spec::{Completeness, Spec, VerificationKind};
-use crate::workflow::Workflow;
+use crate::spec::{Spec, VerificationKind};
+use crate::workflow::{Workflow, WorkflowIdentity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -211,10 +210,8 @@ pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValid
     }
 
     match spec.jev_fields.completeness() {
-        Completeness::Complete => PlanValidation::Valid,
-        Completeness::Incomplete { missing } => PlanValidation::ValidLowConfidence {
-            missing_jev_fields: missing,
-        },
+        Ok(()) => PlanValidation::Valid,
+        Err(missing_jev_fields) => PlanValidation::ValidLowConfidence { missing_jev_fields },
     }
 }
 
@@ -225,13 +222,13 @@ mod tests {
     use crate::digest::Digest;
     use crate::ids::{
         AcceptanceCriterionId, ClaimId, GateId, GateRevision, PlanId, SpecId, StageId,
-        WorkflowIdentity,
     };
     use crate::persona::Persona;
     use crate::spec::{AcceptanceCriterion, GherkinScenario, JevTypedFields, SizingInputs, Spec};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn workflow() -> Workflow {
+        // This minimal value follows §7's SatisfyUntilDone schema; it is not a WP2 fixture.
         serde_json::from_value(serde_json::json!({
             "kind": "satisfy_until_done",
             "version": 1,
@@ -388,7 +385,8 @@ mod tests {
         ));
 
         let (mut plan, spec, workflow) = valid_pair();
-        plan.workflow = WorkflowIdentity(Digest([1; 32]));
+        plan.workflow =
+            serde_json::from_value(serde_json::to_value(Digest([1; 32])).unwrap()).unwrap();
         assert!(has_error(
             validate_plan(&plan, &spec, &workflow),
             PlanValidationError::WorkflowMismatch

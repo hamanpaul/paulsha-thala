@@ -20,7 +20,8 @@ impl Display for Digest {
     }
 }
 
-/// Serializes a value without whitespace using serde_json's deterministic map ordering.
+/// Serializes through serde_json's sorted object map (the workspace intentionally does not
+/// enable `preserve_order`); the struct-field-order test guards this canonicalization rule.
 /// String contents are serialized as-is; line ending bytes are never normalized.
 pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     let value =

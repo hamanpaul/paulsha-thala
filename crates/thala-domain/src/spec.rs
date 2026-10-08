@@ -7,11 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Completeness {
-    Complete,
-    Incomplete { missing: Vec<&'static str> },
-}
+pub type Completeness = Result<(), Vec<&'static str>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,9 +141,9 @@ impl JevTypedFields {
         }
 
         if missing.is_empty() {
-            Completeness::Complete
+            Ok(())
         } else {
-            Completeness::Incomplete { missing }
+            Err(missing)
         }
     }
 }
@@ -233,15 +229,13 @@ mod tests {
         let missing = spec(Vec::new()).jev_fields.completeness();
         assert_eq!(
             missing,
-            Completeness::Incomplete {
-                missing: vec![
-                    "task_class",
-                    "sizing_inputs",
-                    "uncertainty",
-                    "candidate_context",
-                    "agent_model_context",
-                ]
-            }
+            Err(vec![
+                "task_class",
+                "sizing_inputs",
+                "uncertainty",
+                "candidate_context",
+                "agent_model_context",
+            ])
         );
 
         let mut complete = spec(Vec::new()).jev_fields;
@@ -257,6 +251,6 @@ mod tests {
             harness: "codex".to_owned(),
             model: "gpt-6-luna".to_owned(),
         }];
-        assert_eq!(complete.completeness(), Completeness::Complete);
+        assert_eq!(complete.completeness(), Ok(()));
     }
 }

@@ -29,7 +29,7 @@ mod tests {
         let done = Closure::Done(DoneRecord {
             ship_candidate: ShipCandidateId("ship".to_owned()),
             merge_operation: OperationId("merge".to_owned()),
-            merge_commit: CommitId("commit".to_owned()),
+            merge_commit: CommitId::from("commit"),
             closing_operations: Vec::new(),
         });
         let reject = Closure::Reject {
@@ -37,7 +37,13 @@ mod tests {
             decided_by: DecisionId("decision".to_owned()),
         };
 
-        assert!(matches!(done, Closure::Done(_)));
-        assert!(matches!(reject, Closure::Reject { .. }));
+        assert!(matches!(&done, Closure::Done(_)));
+        assert!(matches!(&reject, Closure::Reject { .. }));
+
+        for closure in [done, reject] {
+            let encoded = serde_json::to_string(&closure).unwrap();
+            let decoded: Closure = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, closure);
+        }
     }
 }

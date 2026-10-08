@@ -1,7 +1,8 @@
 use crate::authorization::Authorization;
 use crate::closure::Closure;
 use crate::digest::Digest;
-use crate::ids::{BranchName, ClaimId, RepoId, SpecVersionRef, WorkflowIdentity};
+use crate::ids::{BranchName, ClaimId, RepoId, SpecVersionRef};
+use crate::workflow::WorkflowIdentity;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

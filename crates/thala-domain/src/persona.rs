@@ -20,6 +20,9 @@ mod tests {
 
     #[test]
     fn s8_4_persona_three_values() {
-        assert_eq!(Persona::all().len(), 3);
+        assert_eq!(
+            Persona::all(),
+            &[Persona::Planner, Persona::Builder, Persona::Reviewer]
+        );
     }
 }

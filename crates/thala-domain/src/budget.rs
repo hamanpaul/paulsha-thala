@@ -292,10 +292,30 @@ mod tests {
         job: Option<JobRef>,
         settlement_key: Option<SettlementKey>,
     ) -> LedgerEntry {
+        entry_for(
+            n,
+            "budget",
+            "reservation",
+            kind,
+            amount,
+            job,
+            settlement_key,
+        )
+    }
+
+    fn entry_for(
+        n: u64,
+        budget: &str,
+        reservation: &str,
+        kind: LedgerKind,
+        amount: u64,
+        job: Option<JobRef>,
+        settlement_key: Option<SettlementKey>,
+    ) -> LedgerEntry {
         LedgerEntry {
             id: LedgerEntryId(format!("entry-{n}")),
-            budget: BudgetId("budget".to_owned()),
-            reservation: ReservationId("reservation".to_owned()),
+            budget: BudgetId(budget.to_owned()),
+            reservation: ReservationId(reservation.to_owned()),
             kind,
             amount: Units(amount),
             job,
@@ -313,18 +333,67 @@ mod tests {
 
     #[test]
     fn s12_6_budget_scope_four_values() {
-        assert_eq!(BudgetScope::all().len(), 4);
+        assert_eq!(
+            BudgetScope::all(),
+            &[
+                BudgetScope::Preparation,
+                BudgetScope::Round,
+                BudgetScope::Claim,
+                BudgetScope::Api,
+            ]
+        );
     }
 
     #[test]
     fn budget_new_rejects_scope_and_owner_mismatch() {
-        assert!(Budget::new(
-            BudgetId("budget".to_owned()),
-            BudgetScope::Claim,
-            BudgetOwner::Preparation(PreparationId("preparation".to_owned())),
-            Units(10),
-        )
-        .is_err());
+        assert_eq!(
+            Budget::new(
+                BudgetId("budget".to_owned()),
+                BudgetScope::Claim,
+                BudgetOwner::Preparation(PreparationId("preparation".to_owned())),
+                Units(10),
+            ),
+            Err(DomainError::BudgetScopeOwnerMismatch)
+        );
+    }
+
+    #[test]
+    fn budget_new_accepts_each_matching_scope_and_owner() {
+        let cases = [
+            (
+                BudgetScope::Preparation,
+                BudgetOwner::Preparation(PreparationId("preparation".to_owned())),
+            ),
+            (
+                BudgetScope::Round,
+                BudgetOwner::Round {
+                    claim: ClaimId("claim".to_owned()),
+                    round: 1,
+                },
+            ),
+            (
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId("claim".to_owned())),
+            ),
+            (
+                BudgetScope::Api,
+                BudgetOwner::Api {
+                    provider: "provider".to_owned(),
+                },
+            ),
+        ];
+
+        for (scope, owner) in cases {
+            let budget = Budget::new(
+                BudgetId("budget".to_owned()),
+                scope,
+                owner.clone(),
+                Units(10),
+            )
+            .unwrap();
+            assert_eq!(budget.scope, scope);
+            assert_eq!(budget.owner, owner);
+        }
     }
 
     #[test]
@@ -368,7 +437,8 @@ mod tests {
     }
 
     #[test]
-    fn s12_6_ledger_overspend() {
+    fn ledger_apply_rejects_settlement_above_reservation() {
+        // `ledger_apply` cannot check the spec's budget-wide limit without a Budget argument.
         let key = SettlementKey::new("job:1:terminal");
         let history = vec![
             entry(1, LedgerKind::Estimate, 5, None, None),
@@ -378,5 +448,180 @@ mod tests {
         let next = entry(4, LedgerKind::Settle, 6, Some(job()), Some(key));
 
         assert_eq!(ledger_apply(&history, &next), Err(LedgerError::Overspend));
+    }
+
+    #[test]
+    fn ledger_apply_rejects_invalid_transition_budget_mismatch_and_job_mismatch() {
+        let bind_without_estimate = entry(1, LedgerKind::Bind, 1, Some(job()), None);
+        assert_eq!(
+            ledger_apply(&[], &bind_without_estimate),
+            Err(LedgerError::InvalidTransition)
+        );
+
+        let estimate = entry(1, LedgerKind::Estimate, 10, None, None);
+        let reserve_in_other_budget = entry_for(
+            2,
+            "other-budget",
+            "reservation",
+            LedgerKind::Reserve,
+            10,
+            None,
+            None,
+        );
+        assert_eq!(
+            ledger_apply(&[estimate], &reserve_in_other_budget),
+            Err(LedgerError::BudgetMismatch)
+        );
+
+        let history = vec![
+            entry(1, LedgerKind::Estimate, 10, None, None),
+            entry(2, LedgerKind::Reserve, 10, None, None),
+            entry(3, LedgerKind::Bind, 10, Some(job()), None),
+        ];
+        let mismatched_job = JobRef {
+            job: JobId("different-job".to_owned()),
+            attempt: 1,
+        };
+        let usage = entry(4, LedgerKind::Usage, 1, Some(mismatched_job), None);
+        assert_eq!(
+            ledger_apply(&history, &usage),
+            Err(LedgerError::JobMismatch)
+        );
+    }
+
+    #[test]
+    fn balance_reports_reserved_settled_and_remaining_units() {
+        let budget = Budget::new(
+            BudgetId("budget".to_owned()),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(ClaimId("claim".to_owned())),
+            Units(12),
+        )
+        .unwrap();
+        let history = vec![
+            entry(1, LedgerKind::Reserve, 10, None, None),
+            entry(2, LedgerKind::Bind, 10, Some(job()), None),
+            entry(
+                3,
+                LedgerKind::Settle,
+                4,
+                Some(job()),
+                Some(SettlementKey::new("job:1:terminal")),
+            ),
+            entry(4, LedgerKind::Release, 6, None, None),
+        ];
+
+        assert_eq!(
+            balance(&budget, &history),
+            Balance {
+                limit: Units(12),
+                reserved: Units(0),
+                settled: Units(4),
+                remaining: Units(8),
+            }
+        );
+    }
+
+    #[test]
+    fn root_cost_sums_settlements_for_root_and_descendant_claim_budgets() {
+        let workflow: crate::workflow::WorkflowIdentity =
+            serde_json::from_value(serde_json::to_value(crate::digest::Digest([0; 32])).unwrap())
+                .unwrap();
+        let make_claim = |id: &str, root: &str, parent: Option<&str>| Claim {
+            id: ClaimId(id.to_owned()),
+            issue: None,
+            root: ClaimId(root.to_owned()),
+            parent: parent.map(|id| ClaimId(id.to_owned())),
+            repo: crate::ids::RepoId("repo".to_owned()),
+            target_branch: crate::ids::BranchName("main".to_owned()),
+            spec: crate::ids::SpecVersionRef {
+                spec_id: crate::ids::SpecId("spec".to_owned()),
+                version: 1,
+            },
+            authorization_version: 1,
+            workflow: workflow.clone(),
+            closure: None,
+        };
+        let claims = vec![
+            make_claim("root", "root", None),
+            make_claim("child", "root", Some("root")),
+            make_claim("other", "other", None),
+        ];
+        let budgets = vec![
+            Budget::new(
+                BudgetId("root-budget".to_owned()),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId("root".to_owned())),
+                Units(100),
+            )
+            .unwrap(),
+            Budget::new(
+                BudgetId("child-budget".to_owned()),
+                BudgetScope::Round,
+                BudgetOwner::Round {
+                    claim: ClaimId("child".to_owned()),
+                    round: 1,
+                },
+                Units(100),
+            )
+            .unwrap(),
+            Budget::new(
+                BudgetId("other-budget".to_owned()),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId("other".to_owned())),
+                Units(100),
+            )
+            .unwrap(),
+            Budget::new(
+                BudgetId("preparation-budget".to_owned()),
+                BudgetScope::Preparation,
+                BudgetOwner::Preparation(PreparationId("preparation".to_owned())),
+                Units(100),
+            )
+            .unwrap(),
+        ];
+        let ledger = vec![
+            entry_for(
+                1,
+                "root-budget",
+                "root-reservation",
+                LedgerKind::Settle,
+                3,
+                None,
+                None,
+            ),
+            entry_for(
+                2,
+                "child-budget",
+                "child-reservation",
+                LedgerKind::Settle,
+                4,
+                None,
+                None,
+            ),
+            entry_for(
+                3,
+                "other-budget",
+                "other-reservation",
+                LedgerKind::Settle,
+                9,
+                None,
+                None,
+            ),
+            entry_for(
+                4,
+                "preparation-budget",
+                "prep-reservation",
+                LedgerKind::Settle,
+                8,
+                None,
+                None,
+            ),
+        ];
+
+        assert_eq!(
+            root_cost(&ClaimId("root".to_owned()), &claims, &budgets, &ledger),
+            Units(7)
+        );
     }
 }

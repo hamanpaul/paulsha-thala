@@ -26,7 +26,7 @@ pub struct MergeQueue {
 #[serde(rename_all = "snake_case")]
 pub enum MergeQueueEvent {
     ClaimReady { claim: ClaimId, seq: Seq },
-    HeadMerged,
+    HeadMerged { claim: ClaimId, ready_seq: Seq },
     ClaimClosed(ClaimId),
     ClaimNotReady(ClaimId),
 }
@@ -43,8 +43,12 @@ pub fn merge_queue_apply(q: &MergeQueue, ev: &MergeQueueEvent) -> MergeQueue {
                 queue.entries.sort_by_key(|entry| entry.ready_seq);
             }
         }
-        MergeQueueEvent::HeadMerged => {
-            if !queue.entries.is_empty() {
+        MergeQueueEvent::HeadMerged { claim, ready_seq } => {
+            if queue
+                .entries
+                .first()
+                .is_some_and(|head| &head.claim == claim && head.ready_seq == *ready_seq)
+            {
                 queue.entries.remove(0);
             }
         }
@@ -130,7 +134,13 @@ mod tests {
     #[test]
     fn merge_queue_apply_head_merged_removes_only_the_head() {
         let q = queue();
-        let applied = merge_queue_apply(&q, &MergeQueueEvent::HeadMerged);
+        let applied = merge_queue_apply(
+            &q,
+            &MergeQueueEvent::HeadMerged {
+                claim: ClaimId::from("a"),
+                ready_seq: Seq(3),
+            },
+        );
         assert_eq!(
             applied
                 .entries
@@ -138,6 +148,21 @@ mod tests {
                 .map(|entry| entry.claim.as_ref())
                 .collect::<Vec<_>>(),
             ["b"]
+        );
+    }
+
+    #[test]
+    fn replayed_head_merged_event_does_not_remove_the_next_claim() {
+        let q = queue();
+        let event = MergeQueueEvent::HeadMerged {
+            claim: ClaimId::from("a"),
+            ready_seq: Seq(3),
+        };
+        let first = merge_queue_apply(&q, &event);
+        let replayed = merge_queue_apply(&first, &event);
+        assert_eq!(
+            replayed.entries, first.entries,
+            "a stale replay must not remove the new head"
         );
     }
 

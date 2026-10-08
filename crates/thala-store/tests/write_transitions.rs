@@ -367,6 +367,47 @@ fn merge_queue_apply_event_persists_and_replays_queue_state() {
     assert_eq!(remaining, 1);
 }
 
+#[test]
+fn replayed_and_stale_head_merged_events_preserve_the_new_head() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_c()).unwrap();
+    let key = MergeQueueKey {
+        repo: facts.claim.repo.clone(),
+        branch: facts.claim.target_branch.clone(),
+    };
+    let first_head_seq: i64 = connection
+        .query_row(
+            "SELECT ready_seq FROM merge_queue WHERE repo = ?1 AND target_branch = ?2 AND claim_id = 'claim-a'",
+            rusqlite::params![key.repo.as_ref(), key.branch.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let merged = MergeQueueEvent::HeadMerged {
+        claim: ClaimId::from("claim-a"),
+        ready_seq: Seq(u64::try_from(first_head_seq).unwrap()),
+    };
+    let stale_caller_one = merged.clone();
+    let stale_caller_two = merged;
+    thala_store::merge_queue::apply_event(&connection, &key, &stale_caller_one).unwrap();
+    thala_store::merge_queue::apply_event(&connection, &key, &stale_caller_two).unwrap();
+    let remaining = connection
+        .prepare("SELECT claim_id, ready_seq FROM merge_queue ORDER BY ready_seq")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(first_head_seq > 0);
+    assert_eq!(
+        remaining.len(),
+        2,
+        "replay must remove only the original head"
+    );
+    assert_eq!(remaining[0].0, "claim-b");
+}
+
 fn derived_approval_fixture() -> (
     thala_store::connection::Connection,
     thala_domain::facts::ClaimFacts,

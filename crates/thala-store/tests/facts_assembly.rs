@@ -244,3 +244,84 @@ fn store_does_not_infer_current_runtime_instance_from_historical_jobs() {
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert!(loaded.current_runtime_instance_id.is_empty());
 }
+
+#[test]
+fn running_jobs_from_other_claims_consume_global_capacity() {
+    let connection = open_in_memory().unwrap();
+    let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
+    seed.budgets.push(
+        Budget::new(
+            BudgetId::from("capacity-claim-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(seed.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    seed.authorization.max_concurrent_jobs_global = 1;
+    seed.authorization.max_concurrent_jobs_per_subscription = 1;
+    let baseline_git = facts_git_for_test(&seed);
+    let baseline = derive_next_step(&seed, &baseline_git, &DeterministicFallback);
+    let thala_domain::next_step::Derivation::Continue(baseline_step) = baseline else {
+        panic!("baseline claim should remain open");
+    };
+    assert!(
+        baseline_step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
+        "without claim B's running job, claim A should be schedulable: {:?}",
+        baseline_step.actions()
+    );
+    write_claim_facts_fixture(&connection, &seed).unwrap();
+    connection
+        .execute(
+            "INSERT INTO claims(claim_id, root_claim_id, repo, target_branch, spec_id, spec_version, workflow_identity, authorization_version, created_seq)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, 1, 500)",
+            rusqlite::params![
+                "claim-capacity-a",
+                seed.claim.repo.as_ref(),
+                seed.claim.target_branch.as_ref(),
+                seed.claim.spec.spec_id.as_ref(),
+                seed.claim.spec.version,
+                serde_json::to_value(&seed.claim.workflow).unwrap().as_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                              stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest,
+                              reservation_id, generation, state, is_current, terminal_collected, created_seq)
+             VALUES ('capacity-job-a', 1, 'claim-capacity-a', 'build', 'builder', 'codex', 'codex-model', 'bash',
+                     'stage', 'manifest', '{}', 'skills', 'reservation', 1, 'launched', 1, 0, 501)",
+            [],
+        )
+        .unwrap();
+
+    let loaded = load_claim_facts(&connection, &seed.claim.id).unwrap();
+    assert_eq!(loaded.resources.running_jobs_global, 1);
+    assert_eq!(
+        loaded.resources.running_jobs_per_subscription.get("codex"),
+        Some(&1)
+    );
+    let git = facts_git_for_test(&loaded);
+    let next = derive_next_step(&loaded, &git, &DeterministicFallback);
+    let thala_domain::next_step::Derivation::Continue(step) = next else {
+        panic!("claim should remain open");
+    };
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Waiting(
+                thala_domain::next_step::WaitingCondition::AgentCapacity
+            )
+        )),
+        "global capacity must stop the otherwise schedulable claim: {:?}",
+        step.actions()
+    );
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))));
+}

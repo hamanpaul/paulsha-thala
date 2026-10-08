@@ -410,10 +410,6 @@ pub struct DerivationTrace {
 }
 
 /// Reconcile immutable facts and derive the next available actions.
-///
-/// Callers that have a Git port fill `merge_queue.current_tip` from `git.tip()` before invoking
-/// this function. The domain reads that value as the current Git authority and uses the port only
-/// for read-only candidate and merge-history queries.
 pub fn derive_next_step(
     facts: &ClaimFacts,
     git: &dyn GitHistoryPort,
@@ -423,18 +419,26 @@ pub fn derive_next_step(
         return Derivation::Close(closure.clone());
     }
 
-    let reconciled = reconcile(facts, git);
-    let definitions = check_definitions(facts, &reconciled);
+    let live_tip = git.tip(&facts.claim.repo, &facts.claim.target_branch);
+    let mut current_facts = facts.clone();
+    current_facts.merge_queue.current_tip = live_tip.clone();
+    let reconciled = reconcile(&current_facts, git);
+    let definitions = check_definitions(&current_facts, &reconciled);
     let (criteria, mut diagnostics) =
-        evaluate_criteria_with_diagnostics(facts, &reconciled, &definitions);
+        evaluate_criteria_with_diagnostics(&current_facts, &reconciled, &definitions);
+    if facts.merge_queue.current_tip != live_tip {
+        diagnostics.push(Diagnostic::ResourcePolicy(
+            "Git target-tip hint differs from the live Git tip".into(),
+        ));
+    }
     if let Some(SnapshotBody::GitTargetTip(snapshot_tip)) = facts
         .snapshots
         .get(&SnapshotKind::GitTargetTip)
         .map(|snapshot| &snapshot.body)
     {
-        if snapshot_tip.commit != reconciled.current_tip {
+        if snapshot_tip.commit != live_tip {
             diagnostics.push(Diagnostic::ResourcePolicy(
-                "Git target-tip snapshot differs from the current Git tip".into(),
+                "Git target-tip snapshot differs from the live Git tip".into(),
             ));
         }
     }
@@ -448,7 +452,7 @@ pub fn derive_next_step(
             definitions.low_confidence.clone(),
         ));
     }
-    let mut effective_facts = facts.clone();
+    let mut effective_facts = current_facts.clone();
     if facts.authorization_latest_version > facts.claim.authorization_version {
         if let Some(latest) = facts
             .latest_authorization
@@ -513,7 +517,7 @@ pub fn derive_next_step(
     };
     let reconciled_for_produce = trace.reconciled.clone();
     produce(
-        facts,
+        &current_facts,
         &reconciled_for_produce,
         &criteria,
         scheduled,
@@ -745,13 +749,9 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
                         || conflict_resolution_candidates.contains(&candidate)
                 })
                 && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(evidence.verdict, EvidenceVerdict::Fail { .. })
         })
-        .filter_map(|evidence| match evidence.producer {
-            EvidenceProducer::Reviewer { round } => Some(round),
-            EvidenceProducer::Gate { .. } => None,
-        })
-        .max()
-        .unwrap_or(0);
+        .count();
 
     ReconcileSummary {
         applied_results,
@@ -765,7 +765,7 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
         children_terminal,
         running_current,
         retry_counts,
-        adversarial_rounds,
+        adversarial_rounds: u32::try_from(adversarial_rounds).unwrap_or(u32::MAX),
     }
 }
 
@@ -998,7 +998,26 @@ fn evaluate_criteria_with_diagnostics(
                 });
             }
         }
-        let failed = applicable
+        let mut latest_by_identity = BTreeMap::<(String, String), &Evidence>::new();
+        for evidence in applicable {
+            let producer_identity = match evidence.producer {
+                EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
+                EvidenceProducer::Reviewer { .. } => "reviewer".to_owned(),
+            };
+            let subject_identity = serde_json::to_string(&evidence.subject)
+                .expect("evidence subject has a canonical serde representation");
+            let identity = (producer_identity, subject_identity);
+            match latest_by_identity.get(&identity) {
+                Some(previous)
+                    if evidence_order(facts, evidence) <= evidence_order(facts, previous) => {}
+                _ => {
+                    latest_by_identity.insert(identity, evidence);
+                }
+            }
+        }
+        let mut latest = latest_by_identity.into_values().collect::<Vec<_>>();
+        latest.sort_by_key(|evidence| evidence_order(facts, evidence));
+        let failed = latest
             .iter()
             .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
         let verdict = if let Some(evidence) = failed {
@@ -1006,7 +1025,7 @@ fn evaluate_criteria_with_diagnostics(
                 evidence: evidence.id.clone(),
                 dispositions: evidence_dispositions(facts, evidence),
             }
-        } else if let Some(evidence) = applicable
+        } else if let Some(evidence) = latest
             .iter()
             .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
         {
@@ -3348,22 +3367,15 @@ fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<Wait
     if facts.resources.running_jobs_global >= facts.authorization.max_concurrent_jobs_global {
         return Some(WaitingCondition::AgentCapacity);
     }
-    if let Some(subscription) = facts
+    if facts
         .resources
-        .subscriptions
-        .iter()
-        .find(|subscription| &subscription.agent_model == model)
+        .running_jobs_per_subscription
+        .get(&model.harness)
+        .copied()
+        .unwrap_or(0)
+        >= facts.authorization.max_concurrent_jobs_per_subscription
     {
-        if facts
-            .resources
-            .running_jobs_per_subscription
-            .get(&subscription.subscription)
-            .copied()
-            .unwrap_or(0)
-            >= facts.authorization.max_concurrent_jobs_per_subscription
-        {
-            return Some(WaitingCondition::AgentCapacity);
-        }
+        return Some(WaitingCondition::AgentCapacity);
     }
     (facts.resources.workspace_capacity == 0).then_some(WaitingCondition::WorkspaceCapacity)
 }
@@ -3537,6 +3549,45 @@ mod wp7_tests {
                 "low_confidence": ["not_a_spec_field"]
             }))
             .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod wp15_resource_tests {
+    use super::resource_capacity_wait;
+    use crate::authorization::AgentModel;
+    use crate::facts::ClaimFacts;
+    use crate::next_step::WaitingCondition;
+    use crate::resource::SubscriptionAvailability;
+    use std::collections::BTreeMap;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    #[test]
+    fn per_subscription_capacity_uses_the_harness_identity_key() {
+        let encoded = serde_json::to_value(ClaimFactsBuilder::new("subscription-key").build())
+            .expect("testkit facts serialize");
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).expect("facts deserialize");
+        let model = AgentModel {
+            harness: "codex".into(),
+            model: "model-a".into(),
+        };
+        facts.authorization.max_concurrent_jobs_per_subscription = 1;
+        facts.resources.subscriptions = vec![SubscriptionAvailability {
+            subscription: "codex-pro-seat".into(),
+            agent_model: model.clone(),
+            weekly_remaining_pct: Some(100),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+        }];
+        facts.resources.running_jobs_per_subscription = BTreeMap::from([("codex".into(), 1)]);
+        facts.resources.workspace_capacity = 10;
+
+        assert_eq!(
+            resource_capacity_wait(&facts, &model),
+            Some(WaitingCondition::AgentCapacity)
         );
     }
 }

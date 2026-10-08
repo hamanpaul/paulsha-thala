@@ -153,9 +153,14 @@ pub fn reconcile_merge(
             ..
         }) => (receipt.commit.clone(), Some(receipt.strategy_used), false),
         None | Some(GitOperationResult::Succeeded { receipt: None, .. }) => {
-            let Some(commit) =
-                history.find_by_expected_result(&target.repo, &target.branch, expected_result)
-            else {
+            let Some(commit) = history.find_by_expected_result(
+                &target.repo,
+                &target.branch,
+                &target.commit,
+                operation.expected_source.as_ref(),
+                operation.strategy.unwrap_or(ship_candidate.strategy),
+                expected_result,
+            ) else {
                 return MergeReconciliation::Pending;
             };
             (commit, None, true)
@@ -165,7 +170,8 @@ pub fn reconcile_merge(
         }
     };
 
-    if !history.contains(&target.repo, &target.branch, &merge_commit) {
+    let expected_strategy = operation.strategy.unwrap_or(ship_candidate.strategy);
+    if expected_strategy != ship_candidate.strategy {
         return MergeReconciliation::NotInHistory;
     }
     if let Some(actual) = strategy_used {
@@ -175,6 +181,35 @@ pub fn reconcile_merge(
                 actual,
             };
         }
+    }
+    let parents = history.parents(&merge_commit);
+    let Some(parents) = parents else {
+        return if receipt_missing {
+            MergeReconciliation::Pending
+        } else {
+            MergeReconciliation::NotInHistory
+        };
+    };
+    let target_is_parent = parents.contains(&target.commit);
+    let source_is_parent = operation
+        .expected_source
+        .as_ref()
+        .is_some_and(|source| parents.contains(source));
+    let topology_matches = match expected_strategy {
+        MergeStrategy::MergeCommit => target_is_parent && source_is_parent,
+        MergeStrategy::Squash => parents.as_slice() == [target.commit.clone()],
+        MergeStrategy::Rebase => target_is_parent,
+    };
+    if !topology_matches {
+        return if receipt_missing {
+            MergeReconciliation::Pending
+        } else {
+            MergeReconciliation::NotInHistory
+        };
+    }
+
+    if !history.contains(&target.repo, &target.branch, &merge_commit) {
+        return MergeReconciliation::NotInHistory;
     }
     let actual_tree = history.tree_of(&merge_commit);
     debug_assert!(
@@ -272,6 +307,10 @@ mod tests {
             self.tree.clone()
         }
 
+        fn parents(&self, _commit: &CommitId) -> Option<Vec<CommitId>> {
+            Some(vec![CommitId::from("base")])
+        }
+
         fn relation_to_tip(
             &self,
             _repo: &RepoId,
@@ -297,6 +336,9 @@ mod tests {
             &self,
             repo: &RepoId,
             branch: &BranchName,
+            _expected_target: &CommitId,
+            _expected_source: Option<&CommitId>,
+            _strategy: MergeStrategy,
             expected: &ExpectedResult,
         ) -> Option<CommitId> {
             self.find_calls.set(self.find_calls.get() + 1);

@@ -84,6 +84,99 @@ fn c3_1139_disposition_repair_vs_rereview_vs_spec_issue() {
 }
 
 #[test]
+fn c3_rereview_then_new_pass_satisfies_the_same_subject() {
+    let mut fixture = fixture();
+    ensure_claim_budget(&mut fixture.facts);
+    let old_review = fixture
+        .facts
+        .evidence
+        .iter_mut()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-2"))
+        })
+        .expect("review evidence exists");
+    old_review.producer = EvidenceProducer::Reviewer { round: 1 };
+    old_review.verdict = EvidenceVerdict::Fail {
+        findings: vec![Finding {
+            id: "rereview-finding".into(),
+            disposition: FindingDisposition::ReReview,
+        }],
+    };
+    let source = fixture.facts.candidates[0].clone();
+    let accepted = Evidence::new(
+        Evidence {
+            id: EvidenceId::from("review-pass-after-rereview"),
+            claim: fixture.facts.claim.id.clone(),
+            subject: EvidenceSubject::Candidate(source.id.clone()),
+            producer: EvidenceProducer::Reviewer { round: 2 },
+            criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
+            required_surfaces: source
+                .surfaces(fixture.facts.spec.content_digest())
+                .surfaces,
+            verdict: EvidenceVerdict::Pass,
+            origin: JobRef {
+                job: JobId::from("review-job-after-rereview"),
+                attempt: 1,
+            },
+            provenance: Provenance {
+                agent_model: reviewer_model(),
+                persona: Persona::Reviewer,
+                workflow_kind: WorkflowKind::SatisfyUntilDone,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        },
+        Persona::Reviewer,
+    )
+    .expect("reviewer evidence is valid");
+    let pass_origin = accepted.origin.clone();
+    fixture.facts.evidence.push(accepted);
+    let source_job = &fixture.facts.jobs[0];
+    fixture.facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: pass_origin,
+            stage_contract_digest: source_job.stage_contract_digest,
+            input_manifest_digest: source_job.input.digest(),
+            runtime_instance_id: "review-runtime-after-rereview".into(),
+            resolved_agent_model: reviewer_model(),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(1_000),
+    });
+
+    let derivation = thala_domain::next_step::derive_next_step(
+        &fixture.facts,
+        &fixture.git,
+        &JudgmentStub::unavailable(),
+    );
+    let step = continue_step(&derivation);
+    assert!(matches!(
+        step.trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-2"))
+            .unwrap()
+            .verdict,
+        thala_domain::next_step::CriterionVerdict::Satisfied { .. }
+    ));
+    assert_eq!(step.trace.reconciled.adversarial_rounds, 1);
+    assert!(
+        !step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.persona == Persona::Reviewer
+        )),
+        "a newer Pass for the same subject must end the ReReview loop: {:?}",
+        step.actions()
+    );
+}
+
+#[test]
 fn c3_1170_projected_action_is_admitted() {
     let fixture = fixture();
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());

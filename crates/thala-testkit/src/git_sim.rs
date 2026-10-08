@@ -291,6 +291,10 @@ impl GitHistoryPort for SimGit {
         self.commits.get(commit).map(|c| c.tree.clone())
     }
 
+    fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>> {
+        self.commits.get(commit).map(|value| value.parents.clone())
+    }
+
     fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation {
         let tip = self.tip(repo, branch);
         if &tip == commit {
@@ -318,17 +322,33 @@ impl GitHistoryPort for SimGit {
         &self,
         repo: &RepoId,
         branch: &BranchName,
+        expected_target: &CommitId,
+        expected_source: Option<&CommitId>,
+        strategy: MergeStrategy,
         expected: &ExpectedResult,
     ) -> Option<CommitId> {
         let tip = self.tip(repo, branch);
-        self.ancestors_inclusive(&tip)
-            .into_iter()
-            .find(|commit| match expected {
+        self.ancestors_inclusive(&tip).into_iter().find(|commit| {
+            let matches_expected = match expected {
                 ExpectedResult::MergeCommit(wanted) => commit == wanted,
-                ExpectedResult::ResultTree(wanted) => {
-                    self.commits.get(commit).is_some_and(|c| &c.tree == wanted)
-                }
-            })
+                ExpectedResult::ResultTree(wanted) => self
+                    .commits
+                    .get(commit)
+                    .is_some_and(|value| &value.tree == wanted),
+            };
+            let Some(value) = self.commits.get(commit) else {
+                return false;
+            };
+            let target_is_parent = value.parents.contains(expected_target);
+            let source_is_parent =
+                expected_source.is_some_and(|source| value.parents.contains(source));
+            let topology_matches = match strategy {
+                MergeStrategy::MergeCommit => target_is_parent && source_is_parent,
+                MergeStrategy::Squash => value.parents.as_slice() == [expected_target.clone()],
+                MergeStrategy::Rebase => target_is_parent,
+            };
+            matches_expected && topology_matches
+        })
     }
 
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
@@ -543,6 +563,9 @@ mod tests {
             .find_by_expected_result(
                 &f.repo,
                 &f.branch,
+                &f.t0,
+                op.expected_source.as_ref(),
+                op.strategy.unwrap(),
                 &ExpectedResult::ResultTree(tree.clone()),
             )
             .expect("merge result must be recoverable without a receipt");

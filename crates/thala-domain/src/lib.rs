@@ -1,0 +1,31 @@
+#![forbid(unsafe_code)]
+
+pub mod authorization;
+pub mod budget;
+pub mod candidate;
+pub mod claim;
+pub mod closure;
+pub mod decision;
+pub mod digest;
+pub mod evidence;
+pub mod facts;
+pub mod gate;
+pub mod git_operation;
+pub mod ids;
+pub mod job;
+pub mod judgment;
+pub mod merge_queue;
+pub mod naming;
+pub mod next_step;
+pub mod persona;
+pub mod plan;
+pub mod ports;
+pub mod preparation;
+pub mod projection;
+pub mod replacement_fence;
+pub mod resource;
+pub mod ship_candidate;
+pub mod skill;
+pub mod snapshot;
+pub mod spec;
+pub mod workflow;

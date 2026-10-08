@@ -12,7 +12,7 @@ use thala_domain::git_operation::{
 };
 use thala_domain::ids::{BranchName, CommitId, RepoId, Seq, TreeId, WorkDiffId};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort, MergePreview, Relation};
-use thala_domain::ship_candidate::{ConflictHunk, MergeStrategy, TargetTip};
+use thala_domain::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, TargetTip};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SimCommit {
@@ -28,6 +28,7 @@ pub struct SimGit {
     next_commit: u64,
     /// 以 source commit 為鍵的模擬衝突 hunk（`merge_preview` 回傳）。
     conflicts: BTreeMap<CommitId, Vec<ConflictHunk>>,
+    resolution_diffs: BTreeMap<(TreeId, TreeId), ResolutionDiff>,
     /// 以 source commit 為鍵覆寫合併結果 tree（未設定時由 target／source tree 決定）。
     merge_trees: BTreeMap<CommitId, TreeId>,
     forced_strategy: Option<MergeStrategy>,
@@ -99,6 +100,17 @@ impl SimGit {
     /// 為以 `source` 為來源的合併登記模擬衝突 hunk。
     pub fn set_conflicts(&mut self, source: &CommitId, hunks: Vec<ConflictHunk>) {
         self.conflicts.insert(source.clone(), hunks);
+    }
+
+    /// 設定指定 auto-merge tree 到 resolved tree 的差異區域。
+    pub fn set_resolution_diff(
+        &mut self,
+        auto_merge: &TreeId,
+        resolved: &TreeId,
+        diff: ResolutionDiff,
+    ) {
+        self.resolution_diffs
+            .insert((auto_merge.clone(), resolved.clone()), diff);
     }
 
     /// 覆寫以 `source` 為來源的合併結果 tree（`merge_preview` 與實際合入一致）。
@@ -336,6 +348,13 @@ impl GitHistoryPort for SimGit {
                     && self.patch_id(id).as_ref() == Some(work_diff)
             })
             .map(|(id, _)| id.clone())
+    }
+
+    fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff {
+        self.resolution_diffs
+            .get(&(auto_merge.clone(), resolved.clone()))
+            .cloned()
+            .unwrap_or_else(|| panic!("SimGit: resolution diff was not injected"))
     }
 }
 

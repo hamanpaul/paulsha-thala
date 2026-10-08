@@ -28,6 +28,8 @@ pub struct ClaimFacts {
     pub spec_latest_version: u32,
     pub authorization: Authorization,
     pub authorization_latest_version: u32,
+    #[serde(default)]
+    pub latest_authorization: Option<Authorization>,
     pub plan: Option<Plan>,
     pub workflow: Workflow,
     pub gates: Vec<Gate>,
@@ -213,6 +215,7 @@ pub(crate) mod tests {
                 blocked_ask_after_secs: None,
             },
             authorization_latest_version: 1,
+            latest_authorization: None,
             plan: None,
             workflow,
             gates: Vec::new(),

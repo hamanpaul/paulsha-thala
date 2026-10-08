@@ -112,18 +112,37 @@ pub enum MergeReconciliation {
     Pending,
 }
 
+/// Reconciles a valid merge operation against the target branch history.
+///
+/// The operation kind and required expected fields are guaranteed by the
+/// `git_operations` DDL. `NotInHistory` on malformed in-memory values or a
+/// history provider without a tree is a defensive fallback, not a recovery
+/// classification for valid persisted operations.
 pub fn reconcile_merge(
     operation: &GitOperation,
     ship_candidate: &ShipCandidate,
     history: &dyn GitHistoryPort,
 ) -> MergeReconciliation {
+    debug_assert_eq!(
+        operation.kind,
+        GitOperationKind::Merge,
+        "reconcile_merge requires a merge operation"
+    );
     if operation.kind != GitOperationKind::Merge {
         return MergeReconciliation::NotInHistory;
     }
 
+    debug_assert!(
+        operation.expected_target.is_some(),
+        "merge operations require an expected target"
+    );
     let Some(target) = operation.expected_target.as_ref() else {
         return MergeReconciliation::NotInHistory;
     };
+    debug_assert!(
+        operation.expected_result.is_some(),
+        "merge operations require an expected result"
+    );
     let Some(expected_result) = operation.expected_result.as_ref() else {
         return MergeReconciliation::NotInHistory;
     };
@@ -157,7 +176,12 @@ pub fn reconcile_merge(
             };
         }
     }
-    let Some(actual_tree) = history.tree_of(&merge_commit) else {
+    let actual_tree = history.tree_of(&merge_commit);
+    debug_assert!(
+        actual_tree.is_some(),
+        "history containing a merge commit must provide its tree"
+    );
+    let Some(actual_tree) = actual_tree else {
         return MergeReconciliation::NotInHistory;
     };
     if actual_tree != ship_candidate.result_tree {
@@ -319,8 +343,8 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_merge_done_from_receipt() {
-        let history = GitHistory::with_receipt("tested-tree", Relation::IsTip);
+    fn reconcile_merge_done_from_receipt_when_commit_is_ancestor() {
+        let history = GitHistory::with_receipt("tested-tree", Relation::Ancestor);
         let op = operation(Some(GitOperationResult::Succeeded {
             receipt: Some(MergeReceipt {
                 commit: CommitId::from("merge"),
@@ -457,12 +481,44 @@ mod tests {
 
     #[test]
     fn git_operation_result_only_has_definitive_result_variants() {
-        fn assert_definitive(result: GitOperationResult) {
-            match result {
-                GitOperationResult::Succeeded { .. } | GitOperationResult::Failed { .. } => {}
+        fn assert_definitive_failure(failure: GitOperationFailure) {
+            match failure {
+                GitOperationFailure::ExpectedTargetMismatch { .. }
+                | GitOperationFailure::ExpectedSourceMissing
+                | GitOperationFailure::Conflict
+                | GitOperationFailure::ProviderRejected { .. }
+                | GitOperationFailure::NotAuthorized => {}
             }
         }
 
+        fn assert_definitive(result: GitOperationResult) {
+            match result {
+                GitOperationResult::Succeeded { .. } => {}
+                GitOperationResult::Failed { failure, .. } => assert_definitive_failure(failure),
+            }
+        }
+
+        assert_definitive(GitOperationResult::Failed {
+            failure: GitOperationFailure::ExpectedTargetMismatch {
+                actual: CommitId::from("actual"),
+            },
+            completed_seq: Seq(4),
+        });
+        assert_definitive(GitOperationResult::Failed {
+            failure: GitOperationFailure::ExpectedSourceMissing,
+            completed_seq: Seq(4),
+        });
+        assert_definitive(GitOperationResult::Failed {
+            failure: GitOperationFailure::Conflict,
+            completed_seq: Seq(4),
+        });
+        assert_definitive(GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected {
+                code: "rejected".into(),
+                message: "provider rejected merge".into(),
+            },
+            completed_seq: Seq(4),
+        });
         assert_definitive(GitOperationResult::Failed {
             failure: GitOperationFailure::NotAuthorized,
             completed_seq: Seq(4),

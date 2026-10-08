@@ -94,7 +94,6 @@ pub fn fence_apply(
         }
         FenceEvent::Establish => {
             next.state = FenceState::Established;
-            next.clean_scan_after_stop = false;
             stop_outcome(&next)
         }
         FenceEvent::StopLegacy => {
@@ -104,7 +103,6 @@ pub fn fence_apply(
         }
         FenceEvent::WriterWrite { writer } => {
             if next.state == FenceState::Established {
-                next.clean_scan_after_stop = false;
                 FenceOutcome::WriteRejected
             } else {
                 next.live_writers.insert(writer.clone());
@@ -314,6 +312,88 @@ mod tests {
         assert_eq!(
             apply(&established, FenceEvent::RequestDestructiveDelete).1,
             FenceOutcome::DeleteRefused(DeleteRefusal::LegacyNotStopped)
+        );
+
+        let (stopped_before_establish, _) =
+            apply(&ReplacementFence::default(), FenceEvent::StopLegacy);
+        let (scanned_before_establish, _) =
+            apply(&stopped_before_establish, FenceEvent::AuthorityScan);
+        let (established_after_scan, _) = apply(&scanned_before_establish, FenceEvent::Establish);
+        assert_eq!(
+            apply(
+                &established_after_scan,
+                FenceEvent::RequestDestructiveDelete
+            )
+            .1,
+            FenceOutcome::DeleteAllowed
+        );
+
+        let stopped = stop(&established);
+        let (clean_scan, _) = apply(&stopped, FenceEvent::AuthorityScan);
+        let (after_rejected_write, write_outcome) = apply(
+            &clean_scan,
+            FenceEvent::WriterWrite {
+                writer: "writer-a".into(),
+            },
+        );
+        assert_eq!(write_outcome, FenceOutcome::WriteRejected);
+        assert_eq!(
+            apply(&after_rejected_write, FenceEvent::RequestDestructiveDelete).1,
+            FenceOutcome::DeleteAllowed
+        );
+    }
+
+    #[test]
+    fn fence_stop_and_delete_report_attempts_and_git_operations() {
+        let mut fence = ReplacementFence {
+            pending_attempts: 2,
+            unreconciled_git_ops: 3,
+            ..ReplacementFence::default()
+        };
+        fence.live_writers.insert("writer-a".into());
+        let (established, outcome) = apply(&fence, FenceEvent::Establish);
+        assert_eq!(
+            outcome,
+            FenceOutcome::Stop {
+                non_terminal: vec![],
+                attempts: 2,
+                git_ops: 3,
+                writers: vec!["writer-a".into()],
+            }
+        );
+
+        let mut attempts_pending = established.clone();
+        attempts_pending.pending_attempts = 1;
+        attempts_pending.unreconciled_git_ops = 0;
+        attempts_pending.live_writers.clear();
+        attempts_pending.legacy_stopped = true;
+        attempts_pending.clean_scan_after_stop = true;
+        assert_eq!(
+            apply(&attempts_pending, FenceEvent::RequestDestructiveDelete).1,
+            FenceOutcome::DeleteRefused(DeleteRefusal::AttemptsPending)
+        );
+        let (settled, _) = apply(&attempts_pending, FenceEvent::AttemptSettled);
+        assert_eq!(settled.pending_attempts, 0);
+        assert_eq!(
+            apply(&settled, FenceEvent::RequestDestructiveDelete).1,
+            FenceOutcome::DeleteAllowed
+        );
+
+        let mut git_ops_unreconciled = established;
+        git_ops_unreconciled.pending_attempts = 0;
+        git_ops_unreconciled.unreconciled_git_ops = 1;
+        git_ops_unreconciled.live_writers.clear();
+        git_ops_unreconciled.legacy_stopped = true;
+        git_ops_unreconciled.clean_scan_after_stop = true;
+        assert_eq!(
+            apply(&git_ops_unreconciled, FenceEvent::RequestDestructiveDelete).1,
+            FenceOutcome::DeleteRefused(DeleteRefusal::GitOpsUnreconciled)
+        );
+        let (reconciled, _) = apply(&git_ops_unreconciled, FenceEvent::GitOpReconciled);
+        assert_eq!(reconciled.unreconciled_git_ops, 0);
+        assert_eq!(
+            apply(&reconciled, FenceEvent::RequestDestructiveDelete).1,
+            FenceOutcome::DeleteAllowed
         );
     }
 }

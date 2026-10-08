@@ -957,11 +957,25 @@ fn load_claim_facts_in_transaction(
                 Ok((latest, None))
             }
         })?;
-    let spec_latest_version: u32 = connection.query_row(
-        "SELECT max(version) FROM specs WHERE spec_id = ?1",
-        [claim.spec.spec_id.as_ref()],
-        |row| row.get(0),
-    )?;
+    let (spec_latest_version, latest_spec) = connection
+        .query_row(
+            "SELECT max(version) FROM specs WHERE spec_id = ?1",
+            [claim.spec.spec_id.as_ref()],
+            |row| row.get::<_, Option<u32>>(0),
+        )?
+        .map_or(Ok((spec.version, None)), |latest| {
+            if latest > spec.version {
+                load_spec(connection, &claim.spec.spec_id, latest).map(|value| {
+                    if value.version == latest {
+                        (latest, Some(value))
+                    } else {
+                        (latest, None)
+                    }
+                })
+            } else {
+                Ok((latest, None))
+            }
+        })?;
     let plan_json: Option<String> = connection
         .query_row(
             "SELECT content_json FROM plans WHERE claim_id = ?1 ORDER BY revision DESC LIMIT 1",
@@ -993,6 +1007,7 @@ fn load_claim_facts_in_transaction(
         claim,
         spec,
         spec_latest_version,
+        latest_spec,
         authorization_latest_version,
         latest_authorization,
         authorization,

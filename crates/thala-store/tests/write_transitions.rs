@@ -17,7 +17,7 @@ use thala_domain::ids::{
     LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
-    JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+    Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
 };
 use thala_domain::judgment::{
     Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply, JudgmentRequest,
@@ -38,6 +38,62 @@ fn seeded_facts() -> (
     let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
+}
+
+fn launched_stage_job(facts: &thala_domain::facts::ClaimFacts, stage_id: &str, id: &str) -> Job {
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id.as_ref() == stage_id)
+        .unwrap();
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: format!("runtime-{id}"),
+        pid: 501,
+        process_start_time: 502,
+        process_group_id: 503,
+        nonce: format!("nonce-{id}"),
+    };
+    let mut job = facts.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from(id),
+        attempt: 1,
+    };
+    job.stage = stage.id.clone();
+    job.stage_contract_digest = stage.contract_digest();
+    job.reservation = ReservationId::from(format!("reservation-{id}"));
+    job.input.candidate_input = stage
+        .inputs
+        .iter()
+        .any(|input| matches!(input, thala_domain::plan::StageInput::CurrentCandidate))
+        .then(|| facts.candidates[0].id.clone());
+    job.input.ship_candidate_input = None;
+    job.state = JobState::Launched(runtime.clone());
+    job.last_runtime_envelope = Some(runtime);
+    job.current = true;
+    job
+}
+
+fn insert_plan_adoption(
+    connection: &thala_store::connection::Connection,
+    plan: &thala_domain::plan::Plan,
+    decision_id: &str,
+    seq: u64,
+) {
+    let decision = Decision {
+        id: DecisionId::from(decision_id),
+        claim: Some(plan.claim.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(seq),
+    };
+    thala_store::write::insert_decision(connection, &decision).unwrap();
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &decision.id).unwrap();
 }
 
 #[test]
@@ -111,6 +167,73 @@ fn accept_candidate_evidence_and_plan_are_one_time_transitions() {
         )
         .unwrap();
     assert_eq!(adopted, decision.id.as_ref());
+}
+
+#[test]
+fn spec_revision_invalidates_only_launched_spec_input_jobs() {
+    let (connection, facts) = seeded_facts();
+    let spec_input_job = launched_stage_job(&facts, "build", "job-spec-input-stale");
+    let unrelated_job = launched_stage_job(&facts, "review", "job-review-stays-current");
+    thala_store::write::insert_job(&connection, &spec_input_job).unwrap();
+    thala_store::write::insert_job(&connection, &unrelated_job).unwrap();
+
+    let mut revised_spec = facts.spec.clone();
+    revised_spec.version += 1;
+    revised_spec.scope.push_str(" revised");
+    thala_store::write::insert_spec(&connection, &revised_spec).unwrap();
+
+    let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+    let affected = jobs
+        .iter()
+        .find(|job| job.r#ref == spec_input_job.r#ref)
+        .unwrap();
+    let unaffected = jobs
+        .iter()
+        .find(|job| job.r#ref == unrelated_job.r#ref)
+        .unwrap();
+    assert!(!affected.current, "Spec-input stage job is invalidated");
+    assert!(unaffected.current, "non-Spec stage job remains current");
+}
+
+#[test]
+fn changed_gate_pin_invalidates_only_its_launched_gate_jobs() {
+    let (connection, facts) = seeded_facts();
+    let old_plan = facts.plan.as_ref().unwrap().clone();
+    let changed_gate_job = launched_stage_job(&facts, "unit-gate", "job-unit-gate-stale");
+    let unaffected_gate_job =
+        launched_stage_job(&facts, "integration-gate", "job-integration-gate-current");
+    thala_store::write::insert_job(&connection, &changed_gate_job).unwrap();
+    thala_store::write::insert_job(&connection, &unaffected_gate_job).unwrap();
+    insert_plan_adoption(&connection, &old_plan, "decision-adopt-plan-v1", 120);
+
+    let mut revised_plan = old_plan.clone();
+    revised_plan.revision += 1;
+    revised_plan
+        .gate_pins
+        .iter_mut()
+        .find(|pin| pin.gate.as_ref() == "unit")
+        .unwrap()
+        .revision = thala_domain::ids::GateRevision(2);
+    thala_store::write::insert_plan(&connection, &revised_plan).unwrap();
+    insert_plan_adoption(&connection, &revised_plan, "decision-adopt-plan-v2", 121);
+
+    let jobs = thala_store::facts::load_jobs(&connection, &facts.claim.id).unwrap();
+    let affected = jobs
+        .iter()
+        .find(|job| job.r#ref == changed_gate_job.r#ref)
+        .unwrap();
+    let unaffected = jobs
+        .iter()
+        .find(|job| job.r#ref == unaffected_gate_job.r#ref)
+        .unwrap();
+    assert!(
+        !affected.current,
+        "job for the changed gate pin is invalidated"
+    );
+    assert!(
+        unaffected.current,
+        "job for the unchanged gate pin stays current"
+    );
 }
 
 #[test]

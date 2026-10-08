@@ -13,6 +13,7 @@ use crate::ids::{
 };
 use crate::judgment::{JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply};
 use crate::next_step::{AcceptanceCriterionEvaluation, CriterionVerdict};
+use crate::plan::{AcceptanceProducer, StageOutput};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -408,11 +409,41 @@ fn eligibility_context(
             },
         ));
     }
+    let integration_criteria = facts
+        .plan
+        .as_ref()
+        .map(|plan| {
+            plan.acceptance_mapping
+                .iter()
+                .filter_map(|(criterion, producer)| {
+                    let AcceptanceProducer::Stage(stage_id) = producer else {
+                        return None;
+                    };
+                    let stage = plan.stages.iter().find(|stage| &stage.id == stage_id)?;
+                    let is_integration_gate = stage.outputs.iter().any(|output| {
+                        let StageOutput::Evidence { gate } = output else {
+                            return false;
+                        };
+                        facts.gates.iter().any(|definition| {
+                            &definition.id == gate
+                                && definition
+                                    .evidence_surfaces
+                                    .contains(&Surface::IntegrationTree)
+                        })
+                    });
+                    is_integration_gate.then_some(criterion.clone())
+                })
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
     let required_criteria = facts
         .spec
         .acceptance_criteria
         .iter()
-        .filter(|criterion| !post_ship_criteria.contains(&criterion.id))
+        .filter(|criterion| {
+            !post_ship_criteria.contains(&criterion.id)
+                && !integration_criteria.contains(&criterion.id)
+        })
         .map(|criterion| criterion.id.clone())
         .collect();
     let satisfied_criteria = evals
@@ -437,7 +468,12 @@ fn eligibility_context(
         .iter()
         .find(|candidate| candidate.id == sc.source && candidate.claim == facts.claim.id)
         .ok_or(ShipBlocker::SourceCandidateMissing)?;
-    let projected = sc.surfaces(source_candidate, facts.spec.content_digest());
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    let projected = sc.surfaces(source_candidate, spec_digest);
     let current_surfaces = SubjectSurfaces::new(projected.surfaces, facts.observed_seq);
     let approval = latest_approval(
         facts,
@@ -773,7 +809,15 @@ fn derived_approval_is_valid(
         return false;
     }
     let candidate_surfaces = SubjectSurfaces::new(
-        candidate.surfaces(facts.spec.content_digest()).surfaces,
+        candidate
+            .surfaces(
+                facts
+                    .latest_spec
+                    .as_ref()
+                    .unwrap_or(&facts.spec)
+                    .content_digest(),
+            )
+            .surfaces,
         facts.observed_seq,
     );
     evidence_applicability(
@@ -846,7 +890,21 @@ fn evaluate_ship_eligibility(
             None
         }
         Some((_id, ApprovalApplicability::NeedsRenewal(reason))) => {
-            blockers.push(ShipBlocker::ApprovalNeedsRenewal(reason.clone()));
+            let already_blocked_by_failed_integration = match reason {
+                ApprovalRenewalReason::GateNotPassed(gate) => blockers.iter().any(|blocker| {
+                    let ShipBlocker::IntegrationEvidenceFailed(evidence_id) = blocker else {
+                        return false;
+                    };
+                    inputs.integration_evidence.iter().any(|evidence| {
+                        &evidence.id == evidence_id
+                            && evidence.producer == (EvidenceProducer::Gate { identity: *gate })
+                    })
+                }),
+                _ => false,
+            };
+            if !already_blocked_by_failed_integration {
+                blockers.push(ShipBlocker::ApprovalNeedsRenewal(reason.clone()));
+            }
             None
         }
         Some((id, applicability)) => Some((id.clone(), applicability.clone())),

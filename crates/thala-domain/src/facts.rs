@@ -26,6 +26,8 @@ pub struct ClaimFacts {
     pub claim: Claim,
     pub spec: Spec,
     pub spec_latest_version: u32,
+    #[serde(default)]
+    pub latest_spec: Option<Spec>,
     pub authorization: Authorization,
     pub authorization_latest_version: u32,
     #[serde(default)]
@@ -199,6 +201,7 @@ pub(crate) mod tests {
             },
             spec,
             spec_latest_version: 1,
+            latest_spec: None,
             authorization: Authorization {
                 version: 1,
                 allowed_agent_models: Vec::new(),

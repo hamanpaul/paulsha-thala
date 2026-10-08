@@ -804,16 +804,11 @@ pub(crate) fn check_definitions(facts: &ClaimFacts, _reconciled: &Reconciled) ->
                     break;
                 }
             }
-            let skill_snapshot_matches =
-                facts
-                    .snapshots
-                    .get(&SnapshotKind::SkillList)
-                    .and_then(|snapshot| match &snapshot.body {
-                        SnapshotBody::SkillList(list) => Some(list.list_digest()),
-                        _ => None,
-                    })
-                    == Some(plan.skill_list_digest);
-            if !skill_snapshot_matches {
+            let skill_snapshot_present = facts
+                .snapshots
+                .get(&SnapshotKind::SkillList)
+                .is_some_and(|snapshot| matches!(&snapshot.body, SnapshotBody::SkillList(_)));
+            if !skill_snapshot_present {
                 problems.push(DefinitionProblem::SkillSnapshotMissing);
             }
         }
@@ -1537,7 +1532,15 @@ fn find_producers_inner(
             .unwrap_or(facts.authorization.independence);
         let reviewer_subject = EvidenceSubject::Candidate(resolution.id.clone());
         let reviewer_surfaces = SubjectSurfaces::new(
-            resolution.surfaces(facts.spec.content_digest()).surfaces,
+            resolution
+                .surfaces(
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest(),
+                )
+                .surfaces,
             facts.observed_seq,
         );
         let mut reviewer_evidence = facts
@@ -2475,7 +2478,15 @@ fn subject_surfaces(
             .find(|candidate| &candidate.id == id)
             .map(|candidate| {
                 SubjectSurfaces::new(
-                    candidate.surfaces(facts.spec.content_digest()).surfaces,
+                    candidate
+                        .surfaces(
+                            facts
+                                .latest_spec
+                                .as_ref()
+                                .unwrap_or(&facts.spec)
+                                .content_digest(),
+                        )
+                        .surfaces,
                     facts.observed_seq,
                 )
             })
@@ -2491,8 +2502,15 @@ fn subject_surfaces(
                     .find(|candidate| candidate.id == ship.source)
                     .map(|candidate| {
                         SubjectSurfaces::new(
-                            ship.surfaces(candidate, facts.spec.content_digest())
-                                .surfaces,
+                            ship.surfaces(
+                                candidate,
+                                facts
+                                    .latest_spec
+                                    .as_ref()
+                                    .unwrap_or(&facts.spec)
+                                    .content_digest(),
+                            )
+                            .surfaces,
                             facts.observed_seq,
                         )
                     })
@@ -2501,7 +2519,14 @@ fn subject_surfaces(
         EvidenceSubject::Spec(_) => {
             let _ = reconciled;
             SubjectSurfaces::new(
-                BTreeMap::from([(Surface::Spec, facts.spec.content_digest())]),
+                BTreeMap::from([(
+                    Surface::Spec,
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest(),
+                )]),
                 facts.observed_seq,
             )
         }
@@ -2677,7 +2702,15 @@ pub(crate) fn reviewer_pass_count(
         return 0;
     };
     let current = SubjectSurfaces::new(
-        candidate.surfaces(facts.spec.content_digest()).surfaces,
+        candidate
+            .surfaces(
+                facts
+                    .latest_spec
+                    .as_ref()
+                    .unwrap_or(&facts.spec)
+                    .content_digest(),
+            )
+            .surfaces,
         facts.observed_seq,
     );
     let pins = facts
@@ -3067,10 +3100,7 @@ fn input_manifest(
         None
     };
     let manifest = InputManifest {
-        skill_list_digest: facts
-            .plan
-            .as_ref()
-            .map_or(list_digest, |plan| plan.skill_list_digest),
+        skill_list_digest: list_digest,
         required_skill_digests: stage.required_skill_digests.clone(),
         seed_inputs: BTreeMap::new(),
         candidate_input,

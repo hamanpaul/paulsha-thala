@@ -20,6 +20,7 @@ fn assert_materialized_facts(facts: thala_domain::facts::ClaimFacts) {
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert_eq!(loaded.observed_seq, facts.observed_seq);
     assert_eq!(loaded.spec_latest_version, facts.spec_latest_version);
+    assert_eq!(loaded.latest_spec, facts.latest_spec);
     assert_eq!(
         loaded.authorization_latest_version,
         facts.authorization_latest_version
@@ -116,6 +117,24 @@ fn store_loads_latest_authorization_content_and_version() {
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert_eq!(loaded.authorization_latest_version, 2);
     assert_eq!(loaded.latest_authorization, Some(latest));
+    assert_eq!(loaded.observed_seq, expected.observed_seq);
+}
+
+#[test]
+fn store_loads_latest_spec_content_and_version() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let mut latest = facts.spec.clone();
+    latest.version = facts.spec.version + 1;
+    latest.scope.push_str(" revised");
+    facts.spec_latest_version = latest.version;
+    facts.latest_spec = Some(latest.clone());
+    let connection = open_in_memory().unwrap();
+    let expected = write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.spec, facts.spec, "claim pin remains the old spec");
+    assert_eq!(loaded.spec_latest_version, latest.version);
+    assert_eq!(loaded.latest_spec, Some(latest));
     assert_eq!(loaded.observed_seq, expected.observed_seq);
 }
 

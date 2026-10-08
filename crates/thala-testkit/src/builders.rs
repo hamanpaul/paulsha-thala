@@ -23,11 +23,13 @@ use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::Gate;
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{
-    AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, EvidenceId, GateId,
-    GateRevision, JobId, PlanId, RepoId, ReservationId, Seq, SpecId, SpecVersionRef, StageId,
-    TreeId, WorkDiffId,
+    AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, DecisionId, EvidenceId,
+    GateId, GateRevision, JobId, PlanId, RepoId, ReservationId, Seq, SpecId, SpecVersionRef,
+    StageId, TreeId, WorkDiffId,
 };
-use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+use thala_domain::job::{
+    generation_after, InputManifest, Job, JobRef, JobState, RuntimeEvent, Shell,
+};
 use thala_domain::merge_queue::MergeQueueView;
 use thala_domain::persona::Persona;
 use thala_domain::plan::{
@@ -498,6 +500,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         },
         spec,
         spec_latest_version: 1,
+        latest_spec: None,
         authorization: authorization(),
         authorization_latest_version: 1,
         latest_authorization: None,
@@ -872,6 +875,94 @@ pub fn write_claim_facts_fixture(
     Ok(materialized)
 }
 
+/// Persist a newer spec revision and reload the claim facts after the store transition.
+pub fn insert_spec_revision_and_reload(
+    facts: &ClaimFacts,
+    revised_spec: &Spec,
+) -> Result<ClaimFacts, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    write_claim_facts_fixture(&connection, facts)?;
+    thala_store::write::insert_spec(&connection, revised_spec)?;
+    thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+}
+
+/// Apply a runtime event to a materialized fixture job using the domain generation rule.
+/// Core and daemon restarts retain a launched job so derivation can reattach it.
+pub fn apply_runtime_event(facts: &mut ClaimFacts, job_ref: &JobRef, event: RuntimeEvent) {
+    let job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| &job.r#ref == job_ref)
+        .expect("runtime event references a fixture job");
+    job.generation = generation_after(job.generation, &event);
+}
+
+/// Adopt a plan revision in SQLite and reload facts after the persisted transition.
+pub fn adopt_plan_revision_and_reload(
+    facts: &ClaimFacts,
+    revised_plan: &Plan,
+) -> Result<ClaimFacts, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    write_claim_facts_fixture(&connection, facts)?;
+    let previous = facts.plan.as_ref().ok_or_else(|| {
+        thala_store::connection::StoreError::InvalidData("fixture 缺少初始 plan".into())
+    })?;
+    thala_store::write::adopt_plan(
+        &connection,
+        &previous.id,
+        previous.revision,
+        &DecisionId::from("matrix-plan-adoption-v1"),
+    )?;
+    thala_store::write::insert_plan(&connection, revised_plan)?;
+    thala_store::write::adopt_plan(
+        &connection,
+        &revised_plan.id,
+        revised_plan.revision,
+        &DecisionId::from("matrix-plan-adoption-v2"),
+    )?;
+    thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+}
+
+/// Apply an admitted action through the store and return persisted decisions before and after.
+pub fn admit_with_store_decision_rows(
+    facts: &ClaimFacts,
+    step: &thala_domain::next_step::NextStep,
+    requested: &thala_domain::next_step::NextAction,
+) -> Result<
+    (
+        Vec<thala_domain::decision::Decision>,
+        Vec<thala_domain::decision::Decision>,
+    ),
+    thala_store::connection::StoreError,
+> {
+    let connection = thala_store::connection::open_in_memory()?;
+    let materialized = write_claim_facts_fixture(&connection, facts)?;
+    let before = thala_store::facts::load_decisions(&connection, &facts.claim.id)?;
+    let requested = Ok(Box::new(requested.clone()));
+    thala_store::write::admit(&connection, &materialized, step, &requested)?;
+    let after = thala_store::facts::load_decisions(&connection, &facts.claim.id)?;
+    Ok((before, after))
+}
+
+/// Apply queue events through SQLite and return the persisted view for the fixture claim.
+pub fn store_merge_queue_view_after_events(
+    facts: &ClaimFacts,
+    events: &[thala_domain::merge_queue::MergeQueueEvent],
+) -> Result<MergeQueueView, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    let materialized = write_claim_facts_fixture(&connection, facts)?;
+    let key = thala_domain::merge_queue::MergeQueueKey {
+        repo: materialized.claim.repo.clone(),
+        branch: materialized.claim.target_branch.clone(),
+    };
+    for event in events {
+        thala_store::merge_queue::apply_event(&connection, &key, event)?;
+    }
+    let tx = connection.unchecked_transaction()?;
+    let queue = thala_store::merge_queue::load(&tx, &key)?;
+    Ok(queue.view_for(&materialized.claim.id, materialized.merge_queue.current_tip))
+}
+
 fn materialize_schema_resources(facts: &mut ClaimFacts) {
     let running = facts
         .jobs
@@ -983,16 +1074,49 @@ pub fn assert_both_paths(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,
 ) -> thala_domain::next_step::Derivation {
+    assert_both_paths_inner(facts, judgment, None, &[])
+}
+
+/// Compare the pure-facts and SQLite-loaded derivations against the same external Git history.
+/// This supports fixtures where `SimGit` has state not represented by a receipt in `ClaimFacts`.
+pub fn assert_both_paths_with_git(
+    facts: &ClaimFacts,
+    git: &dyn GitHistoryPort,
+    judgment: &dyn JudgmentPort,
+) -> thala_domain::next_step::Derivation {
+    assert_both_paths_inner(facts, judgment, Some(git), &[])
+}
+
+/// Compare both paths while materializing historical snapshots referenced by immutable job input.
+pub fn assert_both_paths_with_snapshot_history(
+    facts: &ClaimFacts,
+    historical_snapshots: &[thala_domain::snapshot::Snapshot],
+    judgment: &dyn JudgmentPort,
+) -> thala_domain::next_step::Derivation {
+    assert_both_paths_inner(facts, judgment, None, historical_snapshots)
+}
+
+fn assert_both_paths_inner(
+    facts: &ClaimFacts,
+    judgment: &dyn JudgmentPort,
+    git_override: Option<&dyn GitHistoryPort>,
+    historical_snapshots: &[thala_domain::snapshot::Snapshot],
+) -> thala_domain::next_step::Derivation {
     assert_facts_well_formed(facts);
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");
     assert_eq!(&back, facts, "facts must round-trip through JSON unchanged");
     let connection = thala_store::connection::open_in_memory().expect("open in-memory store");
+    for snapshot in historical_snapshots {
+        thala_store::write::insert_snapshot(&connection, snapshot)
+            .expect("insert immutable historical snapshot");
+    }
     let expected = write_claim_facts_fixture(&connection, &back).expect("write fixture facts");
     let mut stored = thala_store::facts::load_claim_facts(&connection, &expected.claim.id)
         .expect("load fixture facts");
     assert_eq!(stored.observed_seq, expected.observed_seq);
     assert_eq!(stored.spec, expected.spec);
+    assert_eq!(stored.latest_spec, expected.latest_spec);
     assert_eq!(stored.authorization, expected.authorization);
     assert_eq!(stored.latest_authorization, expected.latest_authorization);
     assert_eq!(stored.merge_queue.position, expected.merge_queue.position);
@@ -1101,10 +1225,15 @@ pub fn assert_both_paths(
             expected.authorization_latest_version
         );
     }
-    let pure_git = FactsGit::new(&expected);
+    let default_git = git_override.is_none().then(|| FactsGit::new(&expected));
+    let git: &dyn GitHistoryPort = git_override.unwrap_or_else(|| {
+        default_git
+            .as_ref()
+            .expect("default Git history exists when no override is supplied")
+    });
     // Git history is an external authority shared by both derivations.
-    let pure = thala_domain::next_step::derive_next_step(&expected, &pure_git, judgment);
-    let persisted = thala_domain::next_step::derive_next_step(&stored, &pure_git, judgment);
+    let pure = thala_domain::next_step::derive_next_step(&expected, git, judgment);
+    let persisted = thala_domain::next_step::derive_next_step(&stored, git, judgment);
     assert_eq!(
         persisted, pure,
         "SQLite roundtrip must preserve derived next step"

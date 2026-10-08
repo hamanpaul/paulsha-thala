@@ -77,7 +77,13 @@ pub fn fence_apply(
         FenceEvent::AuthorityScan => {
             let clean = is_clean(&next);
             next.clean_scan_after_stop = next.legacy_stopped && clean;
-            if next.state == FenceState::Established && !next.legacy_stopped {
+            let unresolved_authority = next.legacy_claims.values().any(|terminal| !terminal)
+                || next.pending_attempts > 0
+                || next.unreconciled_git_ops > 0
+                || !next.live_writers.is_empty();
+            if next.state == FenceState::Established
+                && (!next.legacy_stopped || unresolved_authority)
+            {
                 stop_outcome(&next)
             } else {
                 FenceOutcome::Scanned { clean }

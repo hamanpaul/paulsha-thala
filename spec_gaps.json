@@ -67,6 +67,12 @@
       "location": "crates/thala-store/src/write.rs::{closure_json,insert_decision_tx} and crates/thala-store/src/facts.rs::{load_claim_row,load_decisions}",
       "addition": "Store Reject payloads in the flat JSON shape required by the DDL reason checks, then restore the tagged domain enum while loading.",
       "reason": "The SQL checks inspect $.reason while the domain's serde representation nests Reject under its variant tag."
+    },
+    {
+      "id": "wp13-type-01",
+      "location": "crates/thala-domain/src/facts.rs::ClaimFacts",
+      "addition": "latest_spec: Option<Spec> with serde default; store loading returns the newest spec body when it is newer than the claim-pinned spec.",
+      "reason": "Keep the claim-pinned Spec version while re-evaluating Spec evidence surfaces against latest content during the SpecStale transition."
     }
   ],
   "open_gaps": [
@@ -235,16 +241,32 @@
       "spec_ref": "§4 ClaimFacts.snapshots / §5 snapshots and jobs / §11.B s9_skill_pinning",
       "topic": "Historical skill-list snapshots for immutable jobs",
       "gap": "ClaimFacts stores snapshots in a map keyed by SnapshotKind, so it can represent only one SkillList snapshot, while an existing immutable Job.input.skill_list_digest must continue to resolve to its launch-time snapshot after a newer skill scan.",
-      "current_behavior": "The fixture asserts the original job remains unchanged in the source facts. For assert_both_paths, its copied fixture rebinds that job manifest to the current SkillList digest because the historical snapshot cannot be represented; the store roundtrip therefore does not verify historical manifest retention.",
-      "needed_from_orchestrator": "Define how ClaimFacts and the store represent append-only skill-list snapshot history and bind existing jobs to the snapshot used at launch."
+      "current_behavior": "A changed SkillList snapshot can now drive newly derived jobs using the latest list digest, while existing jobs retain their immutable input digest and plan pin. ClaimFacts still holds only one SkillList snapshot, so historical list content is not represented or independently reconstructed after a later scan.",
+      "needed_from_orchestrator": "Define an append-only SkillList snapshot history representation and the store contract for resolving every immutable Job.input.skill_list_digest to its launch-time snapshot."
     },
     {
-      "id": "wp12-gap-02",
-      "spec_ref": "§5 DerivedApproval CHECKs and triggers / §11.B p4_derived_approval_six_bindings and p4_conflict_scope_judgment_branches / §12 crate dependency freeze",
-      "topic": "Domain fixture access to SQLite approval constraints",
-      "gap": "The WP12 thala-domain integration tests cannot open a store connection or exercise SQLite CHECKs/triggers because thala-store is not a direct test dependency, Cargo manifests are frozen, and assert_both_paths exposes only a derivation result.",
-      "current_behavior": "p4_derived_approval_six_bindings checks all six required serde fields, but cannot prove the corresponding SQL constraints or trigger rejection; p4_conflict_scope_judgment_branches checks the derived approval projection but cannot admit it and reload the persisted decision.",
-      "needed_from_orchestrator": "Provide an allowed store test-support API or assign these persistence assertions to a store test package with direct SQLite access."
+      "id": "wp13-gap-03",
+      "spec_ref": "§11 A / §11 B / §8.3 row 13",
+      "topic": "Core restart invalidation-matrix fixture name",
+      "gap": "§11 A and the WP13 work-package acceptance text name the fixture s12_2_row13_generation_identity_on_restart, while §11 B names s12_2_row_13_core_restart.",
+      "current_behavior": "The fixture keeps s12_2_row13_generation_identity_on_restart, matching §11 A and the WP13 acceptance text; §13.4 selects this ID and asks WP14 to align the §11 B list.",
+      "needed_from_orchestrator": "Align the §11 B fixture list with the selected ID in WP14."
+    },
+    {
+      "id": "wp13-gap-05",
+      "spec_ref": "§8.2 / §9.3 / §11 B C7-A",
+      "topic": "Ship eligibility pseudo-code and evidence surface priority",
+      "gap": "ship_eligibility excludes integration-gate-produced criteria from required_criteria and suppresses ApprovalNeedsRenewal(GateNotPassed) when that gate already has IntegrationEvidenceFailed, while §9.3 pseudo-code unconditionally adds the renewal blocker. For ship-candidate gate evidence with multiple changed surfaces, evidence_applicability reports IntegrationTree first; §8.2 does not define this surface ordering.",
+      "current_behavior": "The implementation excludes integration-gate criteria from ship-front criteria and suppresses a duplicate ApprovalNeedsRenewal(GateNotPassed) when IntegrationEvidenceFailed already blocks the same gate; C7-A asserts NotEligible([IntegrationEvidenceFailed]). §13.4 adopts this behavior.",
+      "needed_from_orchestrator": "Align the §9.3 pseudocode with the adopted ship-eligibility behavior in WP14."
+    },
+    {
+      "id": "wp13-gap-06",
+      "spec_ref": "§11 B C9 fixtures / §11 D platform_contract.rs / §12 WP13 acceptance",
+      "topic": "assert_both_paths applicability for pure contracts",
+      "gap": "The blanket WP13 assert_both_paths requirement does not fit C9's pure replacement-fence state machine or platform_contract's static workflow/path/serialization contracts because neither has ClaimFacts to derive through a facts-only and SQLite-loaded path.",
+      "current_behavior": "§13.4 records pure-contract exceptions for the C9 state machine, platform_contract, and s12a_queue_order_fifo; these fixtures directly exercise their pure contracts and document why assert_both_paths is not applicable.",
+      "needed_from_orchestrator": "Align the WP13 acceptance wording with these pure-contract exceptions in WP14."
     }
   ]
 }

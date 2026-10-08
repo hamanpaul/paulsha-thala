@@ -47,7 +47,10 @@ fn foreign_key_violation_is_rejected_when_enabled() {
             [],
         )
         .expect_err("FK must reject dangling references");
-    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::ConstraintViolation));
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::ConstraintViolation)
+    );
     assert!(
         err.to_string().contains("FOREIGN KEY constraint failed"),
         "got: {err}"
@@ -63,12 +66,21 @@ fn foreign_keys_pragma_is_per_connection() {
     drop(open_path(&path).expect("first open_path"));
 
     let raw = Connection::open(&path).expect("raw open");
-    raw.pragma_update(None, "foreign_keys", "OFF").expect("turn off on raw");
+    raw.pragma_update(None, "foreign_keys", "OFF")
+        .expect("turn off on raw");
     assert_eq!(pragma_i64(&raw, "foreign_keys"), 0);
 
     let second = open_path(&path).expect("second open_path");
-    assert_eq!(pragma_i64(&second, "foreign_keys"), 1, "經契約開啟的連線必為 1");
-    assert_eq!(pragma_i64(&raw, "foreign_keys"), 0, "其他連線的設定不被改寫");
+    assert_eq!(
+        pragma_i64(&second, "foreign_keys"),
+        1,
+        "經契約開啟的連線必為 1"
+    );
+    assert_eq!(
+        pragma_i64(&raw, "foreign_keys"),
+        0,
+        "其他連線的設定不被改寫"
+    );
 }
 
 #[test]

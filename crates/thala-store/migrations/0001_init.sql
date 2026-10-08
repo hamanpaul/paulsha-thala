@@ -38,7 +38,7 @@ CREATE TABLE claims (
   closure_seq      INTEGER,
   CHECK ((closure_kind IS NULL) = (closure_seq IS NULL)),
   CHECK ((closure_kind IS NULL) = (closure_json IS NULL)),
-  CHECK (closure_kind IS NOT 'reject' OR length(trim(json_extract(closure_json, '$.reason'))) > 0),
+  CHECK (closure_kind IS NOT 'reject' OR coalesce(length(trim(json_extract(closure_json, '$.reason'))), 0) > 0),
   FOREIGN KEY (spec_id, spec_version) REFERENCES specs(spec_id, version)
 );
 CREATE INDEX claims_root ON claims(root_claim_id);
@@ -264,9 +264,9 @@ CREATE TABLE decisions (
   judgment_id          TEXT REFERENCES judgements(judgment_id),
   authorization_version INTEGER,
   created_seq INTEGER NOT NULL,
-  CHECK (kind <> 'derived_approval' OR (original_decision_id IS NOT NULL AND source_candidate_id IS NOT NULL AND length(resolution_diff_digest) = 64 AND reviewer_evidence_id IS NOT NULL AND judgment_id IS NOT NULL AND authorization_version IS NOT NULL)),  -- P4 六綁定
+  CHECK (kind <> 'derived_approval' OR (original_decision_id IS NOT NULL AND source_candidate_id IS NOT NULL AND resolution_diff_digest IS NOT NULL AND length(resolution_diff_digest) = 64 AND reviewer_evidence_id IS NOT NULL AND judgment_id IS NOT NULL AND authorization_version IS NOT NULL)),  -- P4 六綁定
   CHECK (kind <> 'final_approval' OR source_candidate_id IS NOT NULL),
-  CHECK (kind <> 'reject' OR length(trim(json_extract(content_json, '$.reason'))) > 0)
+  CHECK (kind <> 'reject' OR coalesce(length(trim(json_extract(content_json, '$.reason'))), 0) > 0)
 );
 -- P4：派生核准只能綁「已採用的 conflict_resolution_scope 判斷」；DeterministicFallback／unavailable／key 不符的判斷列都不能當綁定對象
 CREATE TRIGGER decisions_derived_requires_adopted_conflict_judgment BEFORE INSERT ON decisions

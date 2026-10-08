@@ -58,9 +58,8 @@ pub fn open_path(path: &Path) -> Result<Connection, StoreError> {
 fn configure(conn: &Connection, file_backed: bool) -> Result<(), StoreError> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     if file_backed {
-        let _mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| {
-            row.get(0)
-        })?;
+        let _mode: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
     }
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
 

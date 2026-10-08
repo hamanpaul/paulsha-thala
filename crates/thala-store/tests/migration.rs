@@ -9,7 +9,8 @@ use thala_store::migrate::{migrate, migrate_with, MIGRATIONS};
 use thala_store::schema::{TABLES, TRIGGERS};
 
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
-const BROKEN_0002_SQL: &str = "CREATE TABLE broken_extra (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
+const BROKEN_0002_SQL: &str =
+    "CREATE TABLE broken_extra (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
 
 fn user_version(conn: &Connection) -> i64 {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -93,7 +94,11 @@ fn broken_0002_migration_fails_and_leaves_version_and_tables_unchanged() {
 
     assert!(result.is_err(), "broken 0002 must fail");
     assert_eq!(user_version(&conn), 1, "user_version 仍為 1");
-    assert_eq!(names_of(&conn, "table"), tables_before, "表集合不變（0002 的 CREATE 已 rollback）");
+    assert_eq!(
+        names_of(&conn, "table"),
+        tables_before,
+        "表集合不變（0002 的 CREATE 已 rollback）"
+    );
     assert_eq!(names_of(&conn, "trigger"), triggers_before);
 }
 
@@ -103,7 +108,10 @@ fn failed_first_migration_rolls_back_everything() {
     let injected: &[(u32, &str)] = &[(1, INIT_SQL), (2, BROKEN_0002_SQL)];
     assert!(migrate_with(&mut conn, injected).is_err());
     assert_eq!(user_version(&conn), 0, "整批 rollback，版本維持 0");
-    assert!(names_of(&conn, "table").is_empty(), "0001 的表也一併 rollback");
+    assert!(
+        names_of(&conn, "table").is_empty(),
+        "0001 的表也一併 rollback"
+    );
 }
 
 #[test]

@@ -168,10 +168,12 @@ impl SimGit {
         order
     }
 
+    /// 取得 commit 的 tree 標籤；未知 commit 直接 panic，不產生假 tree（測試替身不得 silent）。
     fn tree_label(&self, commit: &CommitId) -> String {
         self.commits
             .get(commit)
-            .map_or_else(|| "unknown".to_owned(), |c| c.tree.to_string())
+            .map(|c| c.tree.to_string())
+            .unwrap_or_else(|| panic!("SimGit: unknown commit {commit}"))
     }
 
     fn merged_tree(&self, target: &CommitId, source: &CommitId) -> TreeId {
@@ -669,6 +671,27 @@ mod tests {
             artifact_type: "report".into(),
         };
         assert_eq!(f.git.commit_of_candidate(&blob), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "no-such-branch")]
+    fn tip_of_unknown_branch_panics_naming_the_branch() {
+        let f = fixture();
+        let _ = f.git.tip(&f.repo, &BranchName::from("no-such-branch"));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown commit missing-target")]
+    fn merge_preview_with_unknown_target_panics_instead_of_faking_a_tree() {
+        let f = fixture();
+        let target = TargetTip {
+            repo: f.repo.clone(),
+            branch: f.branch.clone(),
+            commit: CommitId::from("missing-target"),
+        };
+        let _ = f
+            .git
+            .merge_preview(&target, &f.source, MergeStrategy::MergeCommit);
     }
 
     #[test]

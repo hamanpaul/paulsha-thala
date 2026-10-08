@@ -1,0 +1,36 @@
+policy_profile: flat
+policy_version: 1.0.17
+tier: shareable
+code_paths:
+  - ".project-policy.yml"
+  - "VERSION"
+  - "Cargo.toml"
+  - "Cargo.lock"
+  - "crates/**"
+  - "tests/**"
+  - "**/*.md"
+  - "**/*.yml"
+  - "**/*.yaml"
+  - ".github/**"
+agent_files:
+  mode: symlink
+conventions_engine:
+  repo: hamanpaul/paulsha-conventions
+preflight:
+  steps:
+    - name: fmt
+      kind: validation
+      argv: ["cargo", "fmt", "--all", "--", "--check"]
+      timeout_seconds: 300
+    - name: clippy
+      kind: validation
+      argv: ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+      timeout_seconds: 1800
+    - name: tests
+      kind: tests
+      argv: ["cargo", "test", "--workspace"]
+      timeout_seconds: 1800
+    - name: windows-check
+      kind: validation
+      argv: ["cargo", "check", "--workspace", "--all-targets", "--target", "x86_64-pc-windows-gnu"]
+      timeout_seconds: 1800

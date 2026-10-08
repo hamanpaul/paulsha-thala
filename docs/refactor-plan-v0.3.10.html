@@ -1,0 +1,1901 @@
+html
+<html lang="zh-Hant"><head><meta charset="utf-8"/>
+<meta content="width=device-width,initial-scale=1" name="viewport"/>
+<title>paulsha-thala 重構計畫 v0.3.10 — 2026-10-08</title><style>
+:root{--bg:#0f1115;--panel:#151922;--panel2:#1a202b;--text:#e9edf3;--muted:#aab4c3;--line:#2b3442;--link:#8ec5ff}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans TC","Microsoft JhengHei",sans-serif;line-height:1.67}
+.wrap{max-width:1220px;margin:auto;padding:28px 20px 72px}header{padding:24px 0 14px;border-bottom:1px solid var(--line);margin-bottom:22px}
+h1{font-size:2.15rem;margin:.1rem 0 .4rem}h2{font-size:1.5rem;margin:2.15rem 0 .8rem;border-bottom:1px solid var(--line);padding-bottom:.35rem}h3{font-size:1.16rem;margin:1.45rem 0 .5rem}
+p,li{color:var(--text)}a{color:var(--link);text-decoration:none}nav{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:18px 0 26px}nav ul{columns:2;column-gap:28px;margin:.3rem 0;padding-left:1.1rem}@media(max-width:760px){nav ul{columns:1}}
+.card,.callout{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0}.callout{border-left:4px solid #2f6feb;background:var(--panel2)}
+.status{display:inline-block;font-size:.82rem;font-weight:700;padding:2px 8px;border-radius:999px;margin-right:6px;vertical-align:1px;white-space:nowrap}
+.confirmed{background:rgba(43,138,62,.22);color:#8ce99a;border:1px solid rgba(43,138,62,.55)}
+.derived{background:rgba(122,93,0,.25);color:#ffd166;border:1px solid rgba(122,93,0,.6)}
+.deferred{background:rgba(89,99,111,.24);color:#c5ccd6;border:1px solid rgba(89,99,111,.58)}
+.fact{background:rgba(47,111,235,.20);color:#9ec5ff;border:1px solid rgba(47,111,235,.58)}
+table{width:100%;border-collapse:collapse;margin:12px 0 18px;font-size:.93rem}th,td{border:1px solid var(--line);padding:8px 10px;vertical-align:top}th{background:#1d2430;text-align:left}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}code{background:#1b222d;padding:.12rem .28rem;border-radius:4px}pre{background:#0b0e13;border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow:auto}
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px 14px;margin:12px 0}.meta div{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.footer{margin-top:38px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:.9rem}
+
+.pending{background:rgba(156,39,176,.18);color:#e5b3ff;border:1px solid rgba(156,39,176,.55)}
+.update{display:inline-block;font-size:.80rem;font-weight:800;padding:2px 8px;border-radius:999px;margin-right:6px;background:rgba(230,126,34,.18);color:#ffbd80;border:1px solid rgba(230,126,34,.58)}
+.superseded{opacity:.78;border-left:4px solid #6b7280;padding-left:12px}
+
+.v033{display:inline-block;font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:999px;
+margin-right:6px;background:rgba(0,150,136,.18);color:#80e8d8;border:1px solid rgba(0,150,136,.55)}
+.supersedes{border-left:4px solid #00a896;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+
+.v034{display:inline-block;font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:999px;
+margin-right:6px;background:rgba(3,169,244,.16);color:#9bdfff;border:1px solid rgba(3,169,244,.55)}
+.mvpbox{border-left:4px solid #03a9f4;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+.handoff{border-left:4px solid #8bc34a;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+.security{border-left:4px solid #ff9800;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+
+.v035{display:inline-block;font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:999px;
+margin-right:6px;background:rgba(103,58,183,.18);color:#d8c7ff;border:1px solid rgba(103,58,183,.55)}
+.singlebox{border-left:4px solid #673ab7;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+.procbox{border-left:4px solid #26a69a;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+
+.v036{display:inline-block;font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:999px;
+margin-right:6px;background:rgba(233,30,99,.16);color:#ffb3cc;border:1px solid rgba(233,30,99,.55)}
+.decisionbox{border-left:4px solid #e91e63;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+.termdef{border-left:4px solid #00bcd4;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+
+.v037{display:inline-block;font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:999px;
+margin-right:6px;background:rgba(255,193,7,.16);color:#ffe082;border:1px solid rgba(255,193,7,.55)}
+.cleanbox{border-left:4px solid #ffc107;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+.parallel{border-left:4px solid #4caf50;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+
+.v038{display:inline-block;font-size:.78rem;font-weight:700;padding:2px 8px;border-radius:999px;
+margin-right:6px;background:rgba(121,85,72,.18);color:#e6c7b8;border:1px solid rgba(121,85,72,.55)}
+.skillbox{border-left:4px solid #795548;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+.restorebox{border-left:4px solid #607d8b;background:var(--panel2);padding:12px 14px;border-radius:7px;margin:12px 0}
+</style></head>
+<body><div class="wrap"><header>
+<div><span class="status confirmed">Paul 已確認</span><span class="status derived">架構推導</span><span class="status deferred">Deferred</span><span class="status fact">現況事實</span><span class="status confirmed">Paul 已確認</span></div>
+<h1>paulsha-thala 重構計畫 v0.3.10</h1>
+<p>在 v0.3 全新核心基礎上，恢復 10-07 refine 中的六種 Workflow、JEV、Skill、先 A 後 B、Monitor/paulshaclaw 契約，以 V1～V8 保證 legacy 根因不復發；v0.3.6 起依 owner 裁決統一名稱，v0.3.10 已併入 Codex（gpt-6-astra）第二次對抗審查的八項修正。</p>
+<div class="meta"><div><b>日期</b><br/>2026-10-08</div><div><b>語言</b><br/>Rust</div><div><b>Persistence</b><br/>SQLite</div><div><b>平台</b><br/>Linux + Windows</div><div><b>Workflow</b><br/>6 種一等 declarative type</div><div><b>待裁決</b><br/>無；P1～P5 與追加裁決已全部定案。v0.3.10 兩個預設值（成本上限 1.5×、candidate 保留 90 天）Paul 可調</div></div>
+</header><nav><b>章節</b><ul><li><a href="#s0">0. 文件定位與決策基準</a></li><li><a href="#s1">1. Why Thala Exists</a></li><li><a href="#s2">2. Historical Failure Chains as Architecture Merge Gates</a></li><li><a href="#s2a">2A. v0.3.2 新增 Merge Gates：C5～C8</a></li><li><a href="#s3">3. Scope / YAGNI / Platform Contract</a></li><li><a href="#s4">4. Core Domain Model</a></li><li><a href="#s4a">4A. 名詞定義</a></li><li><a href="#s5">5. Workflow — 明確、可組合的一等概念</a></li><li><a href="#s6">6. Correctness Invariants</a></li><li><a href="#s7">7. 下一步與 done/reject</a></li><li><a href="#s8">8. Planning / Persona / Gate</a></li><li><a href="#s9">9. Skill System — Canonical Store、Pinning、Harness Materialization</a></li><li><a href="#s10">10. 準備：先 A 後 B</a></li><li><a href="#s11">11. Execution Architecture</a></li><li><a href="#s12">12. Persistence、Versioning / Invalidation、Cross-platform</a></li><li><a href="#s13">13. JEV 判斷與 qualification</a></li><li><a href="#s14">14. Future Cross-host Execution Boundary</a></li><li><a href="#s15">15. Monitor 查詢與訂閱</a></li><li><a href="#s16">16. Intelligence / Memory / First-review Quality</a></li><li><a href="#s17">17. 訂閱與 API fallback</a></li><li><a href="#s18">18. M1～M8 單一完整里程碑表</a></li><li><a href="#s19">19. Replacement Install 與 Legacy Boundary</a></li><li><a href="#s19a">19A. cortex dogfood 實戰數據與產品價值 Gate</a></li><li><a href="#s20">20. v0.1 需求 R01～R28 對照</a></li><li><a href="#s21">21. Paul 已確認需求 Traceability</a></li><li><a href="#s21a">21A. P1～P5 已裁決</a></li><li><a href="#s22">22. Open Implementation Questions</a></li>
+<li><a href="#s2a">2A. C5～C9 Merge Gates</a></li>
+<li><a href="#s6">6. V1～V8 Invariants</a></li>
+<li><a href="#s19">19. Replacement Fencing</a></li>
+<li><a href="#s21a">21A. P1～P5 已裁決</a></li>
+<li><a href="#s17b">17B. Bootstrap MVP 定義</a></li>
+<li><a href="#s17c">17C. Docker MVP 部署架構</a></li>
+<li><a href="#s17d">17D. 自我開發安全邊界</a></li>
+<li><a href="#s17e">17E. Bootstrap Handoff Contract</a></li>
+<li><a href="#s12a">12A. 多線並行與 Merge Queue</a></li><li><a href="#s17f">17F. Worktree 生命週期</a></li></ul></nav>
+<section id="s0"><h2>0. 文件定位與決策基準</h2><div class="callout"><span class="update">v0.3.2 更新</span>本版保留 v0.3.1 第 0～22 章全文作骨架，只在 R15 新資料要求的地方追加或標示更新；新增 C5～C8、pi/API fallback、能力級距、成本 ledger、merge queue、execution supervisor、故障隔離、dogfood 基準與介入量測。</div>
+<div class="callout"><b>重要：</b><span class="status confirmed">Paul 已確認</span> v0.2.x「沿用現有核心補缺口」前提已被否決。v0.3.1 延續 v0.3 的 <b>全新 paulsha-thala Core＋replacement install</b>，並把 10-07 refine 中遺漏的 Workflow、JEV、Skill、A→B、Monitor/paulshaclaw 契約補回，但不讓它們重新取得 state/transition/evidence authority。</div>
+<table><tr><th>標記</th><th>意義</th></tr>
+<tr><td><span class="status confirmed">Paul 已確認</span></td><td>Paul 明確提出、接受或裁決的需求／政策。</td></tr>
+<tr><td><span class="status derived">架構推導</span></td><td>由 RF2-R01～R14 依 Paul 需求與歷史 failure 收斂的技術設計。</td></tr>
+<tr><td><span class="status deferred">Deferred</span></td><td>刻意後移到指定 milestone 或未來 use case。</td></tr>
+<tr><td><span class="status fact">現況事實</span></td><td>thread 中既有 issue/PR、讀碼、runtime state 或實驗紀錄。</td></tr><tr><td><span class="status pending">待 Paul 確認</span></td><td>只用於集中列出的待 Paul 審閱／確認事項。</td></tr></table>
+<h3>0.1 Paul 10-08 新增確認</h3><ul>
+<li><span class="status confirmed">Paul 已確認</span> 六種 Workflow 必須是 Thala 裡明確、可組合的一等概念，前提是 legacy R1～R5 不復發。</li>
+<li><span class="status confirmed">Paul 已確認</span> 在估算正確性有保證的前提下，sizing、token/usage 估算與選模都使用 JEV。</li>
+<li><span class="status confirmed">Paul 已確認</span> 所有 harness 使用 <code>~/.agents/skills</code> 的 canonical skill。</li>
+<li><span class="status confirmed">Paul 已確認</span> 監控沿用 Monitor 模式：外部 query／subscription 喚醒 agent，並持續提供資料給 paulshaclaw。</li>
+<li><span class="status derived">架構推導</span> 先 A 後 B 的具體方案採 準備 → 必要時 research claim；本方案由 agent 收斂，等待 Paul 以 plan 實作結果審閱。</li>
+</ul>
+<div class="supersedes">
+<span class="v033">v0.3.3 更新</span>
+<b>本版來源：</b>
+<span class="status fact">現況事實</span>
+  Codex（gpt-6-astra）對 v0.3.2 完整版做對抗審查，結論為 <code>needs-attention</code>，其中兩項 high：
+  replacement cutover 的 TOCTOU，以及 delivery 未綁定實際受測整合結果。
+  <span class="status derived">架構推導</span>
+  RF2-R18 將兩項 high 收斂為 replacement write/admission fence、post-shutdown revalidation、DeliveryBinding、conditional merge Effect、actual-result reconciliation，以及新增 V8／C9。
+</div>
+<div class="mvpbox">
+<span class="v034">v0.3.4 更新</span>
+<b>本版來源：</b>
+<span class="status confirmed">Paul 已確認</span>
+  「最後要補上 docker 的最小 MVP 可交付開發，由這條工作接手接下來的開發計劃」。
+  <span class="status derived">架構推導</span>
+  因此 M1～M5 定義為 bootstrap implementation，由主 agent 直接完成；M6 是 replacement install 與正式 handoff；M7、M8 改由已上線的 Thala 自己執行。
+</div>
+<div class="callout">
+<span class="status fact">現況事實</span>
+  Bootstrap 開發環境已具備 WSL2／Ubuntu 24.04 與 Docker Engine 28.4.0；Docker daemon 已可由受權限的本機使用者操作，因此 Docker MVP 的基本部署前提成立。
+</div>
+<div class="singlebox">
+<span class="v035">v0.3.5 更新</span>
+<b>本版來源：</b>
+<span class="status confirmed">Paul 已確認</span>
+  「整個 thala 放進一個 container 裡進行修正、測試及開發」。
+  因此 v0.3.4 的 Core／Supervisor／per-attempt 多容器 MVP topology 已被 Paul 否決；v0.3.5 將原 17C 多容器內容直接改寫成單一 Thala container 版本，不在正文保留兩套衝突 topology。
+</div>
+<div class="callout">
+<span class="status confirmed">Paul 已確認</span>
+  Docker 是 Thala 的部署、修改、測試與開發空間；整個 Thala runtime（Core、Supervisor、agent harness、skills、Git/toolchain、可選 Hippo 元件）放進同一個 container。
+</div>
+<div class="decisionbox">
+<span class="v036">v0.3.6 更新</span>
+<b>本版來源：</b>
+<span class="status confirmed">Paul 已確認</span>
+§21A P1～P5 全部定案。v0.3.6 依 P1 裁決統一程式碼、文件、CLI 的名稱，不再設一套「內部型別」名稱；
+manager 取消 persona 意義，改指管理單一 claim 的程式＋JEV；結案只剩 done／reject；JEV 比照其他 agent 處理 private repo；
+P2 訂閱逐一 fallback、API 最後；P3 先 A 後 B 定案；P4 選條件式沿用核准並加入 conflict 流程；P5 MVP gate 數字定案。
+</div>
+<p><span class="v036">v0.3.6 更新</span>
+本章版本紀錄允許提及被淘汰的 v0.3.5 名稱；從第 1 章開始，全文只使用 Paul 定案後的統一名稱。</p>
+<div class="cleanbox">
+<span class="v037">v0.3.7 更新</span>
+<b>本版來源：</b>
+Paul 在 v0.3.6 送出後追加四項裁決：同一 repo 多 claim 並行進 M5、多 repo 並行進 M7；worktree 生命週期與清理納入正式設計；可用 agent 自動偵測成為 M3/M4 正式交付；agy 確認納入 MVP。
+同時修正 v0.3.6 殘留舊型別名稱、§18 多版里程碑重疊、MVP 對照表的 agy 衝突與全文機械替換錯字。
+</div>
+<p><span class="v037">v0.3.7 更新</span>
+依 P1 原則，第 1 章之後不得再出現另一套內部型別名稱；若既有名稱無法清楚定義某個必要行為，應先提出討論，不得自行創造產品術語。</p>
+
+<div class="restorebox">
+<span class="v038">v0.3.8 更新</span>
+<b>本版來源：</b>
+Paul 新增「自動 skill 清單（A）」裁決；同時修復 v0.3.7 的四項文件問題：
+§0.1 舊名詞殘留、機械替換 plural 錯字、§18 里程碑整併時遺漏的既有範圍／出關條件，以及 §17B 被壓縮的 MVP 說明。
+§18 在本版依裁決重建成唯一一張完整 M1～M8 表；舊的多版疊表不再保留。
+</div>
+<div class="restorebox">
+<span class="v038">v0.3.9 還原</span>
+<b>本版來源：</b>
+逐章比對字數後發現 v0.3.6 套用 P1 統一名稱時，將 §6、§7、§8、§10、§11、§12、§13、§14、§15、§16、§17、§17C、§17D、§21A 共 14 章壓縮了 30～55%，v0.3.7、v0.3.8 沿用了壓縮後的版本。
+本版以 v0.3.5 為對照，把被刪的內容依 P1 改用統一名稱後還原，並保留 v0.3.6～v0.3.8 的全部更新；還原處標「v0.3.9 還原」。
+刻意不還原的只有 P1～P5 裁決明確取消的內容：內部型別名稱、RuntimeBackend 概念、manager persona、交付後才驗證的驗收標準、JEV 對 private repo 的退讓、Docker socket（P6）、多容器 topology，以及已被 P2 取代的 D01 denominator 選項討論。
+本版是送交 Codex（gpt-6-astra）第二次對抗審查的版本；ChatGPT 協作輪次（RF2）到此結束，後續修正由主 agent 直接進行。
+</div>
+<div class="restorebox">
+<span class="v038">v0.3.10 更新</span>
+<b>本版來源：</b><span class="status fact">現況事實</span> Codex（gpt-6-astra）對 v0.3.9 的第二次對抗審查，結論 needs-attention：4 項 high、4 項 medium。主 agent 逐項判定八項全部成立（六項設計缺陷、兩項文件不清楚），直接修正：
+<ol>
+<li><b>Cleanup Zero 會把仍需保留的 candidate 清掉</b>（違反 V1）→ §17F 區分暫存資源與 candidate 保存，新增 §17F.7 保留政策與 GC 讀回測試。</li>
+<li><b>週期清理只看 job 是否進行中，會誤刪尚未收取的成果</b> → §17F.2 兩階段登記、§17F.4 刪除資格四條件、未登記目錄先隔離、各步驟 crash injection。</li>
+<li><b>Core 熱升級沒有 DB／執行中 job 的相容門檻</b> → §17C.9 release manifest 相容範圍、不相容必 drain、migration 失敗的恢復；C8-D 補三個情境。</li>
+<li><b>tini 直接管 daemon，daemon 死容器就停</b> → §17C.1 改為 tini → thala-init（重啟迴圈）→ daemon；C8-B 補驗證。</li>
+<li><b>V8 用會移動的 target HEAD 對帳</b> → §11 git 操作保存 operation id／expected old／new tip／merge receipt，對帳不可變 merge commit。</li>
+<li><b>P4 核准沿用與 conflict 流程互斥</b> → §21A P4 補「resolution surface」機械定義與派生核准紀錄（Paul 裁決不變）。</li>
+<li><b>unknown／空集合語意不一致</b> → §17.2 單一判定表；discovery 只證明存在與登入，不證明即時可執行。</li>
+<li><b>M5 可挑 8 張成功 claim 出關</b> → §18.1 試跑前凍結 cohort、分母、介入分類、成本上限。</li>
+</ol>
+本版沒有新增領域名詞；thala-init、candidate ref、release manifest、merge receipt 都是機制層的 process／git ref／檔案名稱。兩個新預設值（成本上限 1.5× 對照組、candidate 保留 90 天）屬架構推導，Paul 可調整。
+</div>
+</section>
+<section id="s1"><h2>1. Why Thala Exists</h2>
+<p><span class="status derived">架構推導</span> Legacy 問題的共同根因不是「少幾個 recovery helper」，而是 claim intent、runtime、artifact/evidence、transition、acceptance 與 control-plane semantics 被分散在多份可變表示中。</p>
+<table><tr><th>根因</th><th>說明</th></tr>
+<tr><td><b>R1</b> authority 混合</td><td>合法 workflow 演進也會改 authority identity，導致自我 invalidation。</td></tr>
+<tr><td><b>R2</b> artifact/evidence lineage 缺失</td><td>consumer 從 job type/persona/phase/head equality 猜合法性。</td></tr>
+<tr><td><b>R3</b> transition truth 分裂</td><td>admission、next-actions、Monitor、ship response、dispatch各有一套。</td></tr>
+<tr><td><b>R4</b> acceptance/production parity 缺口</td><td>驗收標準、checks、fixture、builder自述、RC與production path不共用證明契約。</td></tr>
+<tr><td><b>R5</b> control/execution/projection 耦合</td><td>長工作堵住 control loop，服務健康與 claim authority 混在一起。</td></tr></table>
+<div class="callout"><span class="update">v0.3.2 更新</span><b>Dogfood 新證據：</b>2026-10-06～08 的 12 張 run 共需 79 次人工介入、平均 6.6 次；同批另一側每張約 10～20 次；12 張沒有一張靠舊管線自行 merge。約一成介入屬品質問題，其餘主要是狀態機／執行控制問題。這使「降低人工介入」與「優於直接 subagent」成為正式 release gate，而不只是 UX 願景。</div></section>
+<section id="s2"><h2>2. Historical Failure Chains as Architecture Merge Gates</h2>
+<h3>C1 — Authority Evolution</h3><table><tr><th>Issue</th><th>一句話</th></tr>
+<tr><td>#296</td><td>合法勾 tasks checkbox 被 planning baseline 判 drift。</td></tr>
+<tr><td>#1025</td><td>manager 自建 PR 後 claim identity 未同步，同 candidate 被清證據重驗。</td></tr>
+<tr><td>#1259</td><td>manager 自己 archive OpenSpec 後 authority digest 改變，正式 repair path 被擋。</td></tr>
+<tr><td>#1339</td><td>PR review/comment/head 正常變化就造成 claim authority mismatch。</td></tr></table>
+<h3>C2 — candidate/evidence Lineage</h3><table><tr><th>Issue</th><th>一句話</th></tr>
+<tr><td>#1311</td><td>clean-behind autosync 想只重跑 verify。</td></tr><tr><td>#1336</td><td>只補到 autosync candidate 的 verification path。</td></tr><tr><td>#1345</td><td>review harvest 與 repair base 仍不認新 candidate。</td></tr><tr><td>#1356</td><td>delivery 又要求 review subject 字面等於新 candidate。</td></tr></table>
+<h3>C3 — Recovery / Next-action Truth</h3><table><tr><th>Issue</th><th>一句話</th></tr>
+<tr><td>#1139</td><td>finding disposition UX 把 repair/re-review 指示寫反。</td></tr><tr><td>#1170</td><td>status 建議 abandon，但正式 admission 必拒。</td></tr><tr><td>#1184</td><td>另一條 ship response 又保留錯誤 next_actions。</td></tr><tr><td>#1206</td><td>真正合法 repair action 不在 next_actions。</td></tr><tr><td>#1306</td><td>可機械恢復的錯誤大量停 needs_human。</td></tr><tr><td>#1338</td><td>daemon restart 後形成所有 recovery action 都拒絕的無出口狀態。</td></tr></table>
+<h3>C4 — Fake-green / Production Parity</h3><table><tr><th>Issue/PR</th><th>一句話</th></tr>
+<tr><td>#380</td><td>Deck compiler 把 verification 寫死 pytest，與 repo/plan acceptance 脫節。</td></tr><tr><td>#379</td><td>Builder 自報 probe 綠，實際 exit 1；gate沒跑核心 probe。</td></tr><tr><td>#714</td><td>選擇一條 sandbox修法。</td></tr><tr><td>#715（PR）</td><td>固定命令 probe 看似驗收通過。</td></tr><tr><td>#716</td><td>真 agent loop仍無法執行 repo command，證明 probe≠production path。</td></tr><tr><td>#1289</td><td>RC fixture額外補 controls，正式 installer沒有，production第一個job失敗。</td></tr></table>
+</section><section id="s2a"><h2>2A. v0.3.2 新增 Merge Gates：C5～C8</h2>
+<p><span class="update">v0.3.2 更新</span><span class="status derived">架構推導</span>四條新增 gate 來自 10-07 前半段問題盤點與 2026-10-08 dogfood 紀錄；它們補上單一 claim 正確性之外的 executor parity、故障隔離、跨 claim merge ordering 與 job survivability。</p>
+<h3>C5 — 選模與實際執行一致（Selection Parity）</h3>
+<p>防止指定參數被靜默忽略、選模結果與 launcher 實際模型不一致，以及 #835／#842／#1296 類問題。</p>
+<pre>selected executor/model/profile/persona
+→ resolved launch spec
+→ runtime-observed actual identity
+→ exact match required</pre>
+<p><b>驗收情境：</b>Core 選定 executor/model/profile/persona 後，adapter 必須回報實際 resolved identity；若 actual 與 binding 不同，該 attempt 為 <code>contract_violation</code>，不得接受 candidate/evidence。unknown 或 ignored option 不得 silent success。</p>
+<h3>C6 — 故障隔離（Fault Isolation）</h3>
+<p>防止 #1319 單一壞資料拖垮 Monitor、#1313 timeout 分類錯誤、provider config 損壞或外部 API 額度耗盡凍結所有 claim。</p>
+<p><b>驗收情境：</b>同時存在一張依賴 GitHub observation 的 claim、一張本機 verify-only claim、一張另一 executor 的 review claim；注入 GitHub 403/429、executor config corruption、malformed observation、timeout misclassification。只有真正依賴該故障的 step 可 waiting/blocked；其他 claim、Monitor 與 query 必須持續運作。壞 observation 要 quarantine，而非 crash 整個 projection。</p>
+<h3>C7 — Merge Queue / Main Movement</h3>
+<p>同 repo/target branch 已 ready-to-ship 的 claims 進 Core merge queue；同一 target 一次只有 queue head 進 delivery critical section。</p>
+<p><b>驗收情境：</b>A/B/C 同時 ready。A merge 後 main 前進，B 自動 re-evaluate、必要時 sync 並只重跑失效的 evidence；C 不搶 merge。B merge 後 C 再 re-evaluate。不得需要 operator 協調順序，不使用 <code>main-moving-too-fast</code> 或固定 autosync 次數作 workaround。</p>
+<h3>C8 — Job 存活、可觀測與重接（單一容器版）</h3>
+<p><span class="v035">v0.3.5 更新</span>
+<span class="status derived">架構推導</span>
+Core process restart 本身不得等價於 attempt failure；job observability 必須不依賴一個仍存活的 parent process。</p>
+<h4>C8-A — Core process crash/restart</h4>
+<ol>
+<li>啟動長時間 build attempt。</li>
+<li>kill <code>thala-core</code> process，但 container、daemon、job 與 harness 持續。</li>
+<li>daemon 啟動新的 Core。</li>
+<li>Core 從 SQLite／runtime envelope 找到 active attempt，inspect 同一 process identity。</li>
+<li>job 正常完成並 collect，同一 generation。</li>
+</ol>
+<p><b>Pass：</b>Core restart 不增加 generation，不殺 job，不丟 stdout/stderr/terminal result。</p>
+<h4>C8-B — daemon crash/restart</h4>
+<ol>
+<li>job／harness 正在獨立 process session/process group 執行。</li>
+<li>kill daemon（SIGKILL，用正式 image 跑），但不停止 container。</li>
+<li>PID 1（tini -s）收割 orphan；thala-init 重啟 daemon；job 仍把 stdout/stderr/terminal 寫到 durable runtime directory。<span class="v038">v0.3.10 更新</span> 驗證 container runtime instance id、job 的 PID＋start time、generation 三者都不變；若 daemon 是 PID 1 的直接 child 導致容器退出，本情境直接 FAIL。</li>
+<li>新的 daemon 依 <code>attempt_id + runtime_instance_id + pid + process_start_time + process_group_id + nonce</code> rediscover。</li>
+<li>新 daemon 可 inspect／cancel／collect。</li>
+</ol>
+<p><b>Pass：</b>generation 不增加；新的 daemon 不需要成為舊 process 的 parent，也能安全重新管理。</p>
+<h4>C8-C — Full container restart / image replacement</h4>
+<ol>
+<li>attempt 執行中。</li>
+<li>整個 container stop/recreate。</li>
+<li>state/git/claim/release volumes 保留。</li>
+<li>新的 <code>runtime_instance_id</code> 與舊 instance 不同。</li>
+<li>舊 SQLite 中 running handle 不得只靠 PID 被誤認成 alive；確認 job 已不存在後，才依 policy 產生新的 generation。</li>
+</ol>
+<p><b>Pass：</b>claim/state 不丟失；不虛構「job survived container restart」。</p>
+<h4>C8-D — Core hot upgrade while job is running</h4>
+<ol>
+<li>job 正在執行。</li>
+<li>已驗證／核准的 Core binary 安裝到新的 immutable versioned release directory。</li>
+<li>切換前重新驗 build digest；以 atomic current pointer 切換。</li>
+<li>daemon只重啟 Core process。</li>
+<li>新 Core build-id正確，並 reattach 原 job。</li>
+</ol>
+<p><b>Pass：</b>job generation不增加；正式執行的binary等於核准的release digest。</p>
+<p><span class="v038">v0.3.10 更新</span> 補三個情境（§17C.9）：</p>
+<ol>
+<li><b>C8-D2 相容性拒絕：</b>release manifest 宣告的 schema／契約與現役不相容，promotion 必須拒絕熱切並要求 drain；不得「binary 正確就切」。</li>
+<li><b>C8-D3 migration 失敗回退：</b>drain 後 migration 中途失敗，daemon 切回前一 release 並還原備份；DB 可讀、無半套 schema。</li>
+<li><b>C8-D4 舊 job 跨版本收取：</b>以舊版 DB＋執行中舊版 job 升級到相容的新 Core，job 結束後新 Core 能完整 harvest，evidence 接受不失敗。</li>
+</ol>
+<div class="procbox">
+<b>C8 實作約束：</b>Job observability must not depend on a live parent process.
+logs不得依賴daemon pipe；terminal result必須可durable harvest；identity不能只靠PID；cancel不能要求原parent仍存在。
+</div>
+<h3>C7 v0.3.3 更新：Delivery / Main Movement 驗收擴充</h3>
+<p><span class="v033">v0.3.3 更新</span>
+C7 不只驗「main 前進後會重新 evaluate」，還必須證明 Thala 不會把舊 base 上的綠燈誤當成新 integration result 的綠燈。</p>
+<h4>C7-A — clean merge，但組合 integration 失敗</h4>
+<ol>
+<li>A、B 都在 target <code>T0</code> 上各自通過。</li>
+<li>A 先 merge，target 變成 <code>T1</code>。</li>
+<li>B 與 <code>T1</code> 可 clean merge，建立新的 ship candidate <code>D1 = merge(T1, B)</code>。</li>
+<li><code>D1</code> 的 integration check FAIL。</li>
+</ol>
+<p><b>必須成立：</b>B 不得 merge；B 原本只依賴 claim-diff/spec 的 review 或 local evidence 可依 V1～V4 沿用；舊 <code>T0</code> integration evidence 不可沿用。</p>
+<h4>C7-B — integration 與 approval 後，target 再前進</h4>
+<ol>
+<li>B 對 <code>T1</code> 形成 ship candidate <code>D1</code>，integration PASS。</li>
+<li>delivery approval 已取得。</li>
+<li>真正 merge git 操作 執行前，target 改成 <code>T2</code>。</li>
+<li>git 操作 必須因 expected target mismatch 失敗，回到 <code>manager 程式判定下一步</code>。</li>
+<li>建立 <code>D2 = merge(T2, B)</code>，重新產生所有依賴 base/integration tree 的 evidence。</li>
+</ol>
+<p>approval 是否可沿用依 §21A P4 的 Paul 裁決；無論選 A 或 B，<b>ship 綁定 本身一定要改綁 D2/T2</b>。</p>
+<h4>C7-C — merge strategy parity</h4>
+<p>如果 ship candidate 是用 merge-commit strategy 建立，實際 git 操作 不得偷偷改成 squash/rebase；實際 merged tree 若與受測 delivery tree 不同，<code>done</code> 不得成立。</p>
+<h3>C9 — Replacement Fencing / Destructive Cutover Safety</h3>
+<p><span class="v033">v0.3.3 更新</span>
+<span class="status derived">架構推導</span>
+C9 專門驗 destructive replacement 的 TOCTOU；因 Paul 已裁決不封存 legacy state，任何錯刪都不可接受。</p>
+<h4>C9-R1 — initial scan 後併發新增 claim</h4>
+<ol>
+<li>installer 第一次掃描時，所有 legacy claims 都 terminal。</li>
+<li>在第一次掃描後，另一個入口嘗試建立新 claim。</li>
+<li>若在 fence 成立前成功建立，第二次 authority scan 必須看見它並停止。</li>
+<li>若 fence 已成立，新 claim 必須 fail closed。</li>
+<li>任何情況都不得刪除該 claim/state/workspace。</li>
+</ol>
+<h4>C9-R2 — fence 後 writer 嘗試復活</h4>
+<p>legacy scheduler/service/agent 若在 replacement 中嘗試自動重啟或寫入，必須被 admission/write fence 擋下；只要存在可寫入 writer，installer 不得進 destructive delete。</p>
+</section>
+<section id="s3"><h2>3. Scope / YAGNI / Platform Contract</h2>
+<p><span class="status confirmed">Paul 已確認</span> Linux＋Windows自 M1 並行；Rust＋SQLite；未來跨主機採單一 Core authority＋remote worker。</p>
+<p><span class="status derived">架構推導</span> Core v1 的 production-critical path 仍以 development 為主，但 domain model從 M1 起即可表示 Git candidate／blob candidate 與六種 Workflow；M5 至少實跑 development、research integration、selection/comparison 範例。</p>
+<h3>3.1 YAGNI Guard</h3><ul>
+<li>不做 workflow DSL 的 mutable PC/goto/while/retry 狀態。</li><li>不做 full event sourcing、ORM、DI/actor framework。</li><li>不做 distributed Core、HA、leader election、shared SQLite。</li><li>不讓 workflow type、persona、job type、transformation kind決定evidence applicability。</li><li>不讓 Skill/harness-local copy 成為 authority。</li><li>不做 online model reward loop；JEV 先 qualification。</li><li>不讓 notification event成為第二份 state authority。</li><li>不把 PatchMUD搬進 core。</li></ul>
+<div class="callout"><span class="update">v0.3.2 更新</span><b>新增 YAGNI 護欄：</b>merge queue 是 Core 的跨 claim 協調，不是第七種 workflow；execution daemon 只保 job lifecycle，不取得 claim authority；外部 API budget 與 provider failure 只能隔離依賴者，不能形成全域 freeze；ACP 僅是 executor transport capability，不把 Thala 綁成 ACP framework。</div></section>
+<section id="s4">
+<h2>4. Core Domain Model</h2>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+Thala 的程式碼、文件、CLI 都使用同一套名稱；本章直接用 claim/spec/plan/candidate/evidence 等正式名稱描述核心資料，不另造內部型別。</p>
+<table>
+<tr><th>統一名稱</th><th>核心責任</th></tr>
+<tr><td><b>claim</b></td><td>一張被授權執行的工作；子工作與 research 也都是 claim。每張 claim 綁定自己的 spec、plan、workflow、授權、budget、candidate/evidence 與 git 狀態。</td></tr>
+<tr><td><b>spec</b></td><td>版本化 goal、scope、驗收標準、non-goal、constraints。planner 不得自行改 spec；需要改動時交主 agent 決定。</td></tr>
+<tr><td><b>授權</b></td><td>這張 claim 可自動做哪些事：可用 agent＋model、重試/對抗 review 上限、git 操作、API fallback、可否自動採用 JEV 判斷等。</td></tr>
+<tr><td><b>budget</b></td><td>依 scope 管準備、本輪、claim、API 等資源上限；實際成本走 reserve→bind→settle。</td></tr>
+<tr><td><b>plan</b></td><td>stage、gate、workflow、驗收標準對應與輸入輸出。plan 不保存 retry/next action/runtime position。</td></tr>
+<tr><td><b>candidate</b></td><td>版本化產物。Git candidate 保存 claim-diff/base/spec；研究報告等 blob candidate 保存 content hash/spec。</td></tr>
+<tr><td><b>evidence</b></td><td>gate 或 reviewer 對 candidate/spec 的可稽核結果。</td></tr>
+<tr><td><b>snapshot</b></td><td>外界事實快照，例如 git snapshot、PR狀態、main tip、額度 snapshot、agent capability。</td></tr>
+<tr><td><b>job</b></td><td>某 stage 的一次執行；第幾次執行叫 attempt。job 使用固定輸入、skill snapshot、agent＋model與shell。</td></tr>
+<tr><td><b>下一步</b></td><td>manager 程式依目前事實確定性推導出的 ready job、waiting、blocked、需要詢問主 agent、或 git 操作。</td></tr>
+</table>
+<h3>4.1 candidate 類型</h3>
+<table>
+<tr><th>candidate</th><th>identity / surfaces</th></tr>
+<tr><td><b>Git candidate</b></td><td>Git tree/content identity；surface = claim-diff、base、spec。</td></tr>
+<tr><td><b>Blob candidate</b></td><td>content hash＋artifact type；surface = content、spec。多檔資料先用 manifest-addressed bundle。</td></tr>
+</table>
+<h3>4.2 不可改寫的歷史資料</h3>
+<p>已接受的 candidate、evidence、job結果、主agent決定、git操作結果與snapshot不覆寫；版本改變只重新判斷「現在能不能沿用」，不改歷史。</p>
+<h3>4.3 manager 的正式定義</h3>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+manager 不是 persona。manager 指「管理單一 claim 的程式＋JEV」：</p>
+<ul>
+<li>狀態推進（下一個stage、重試、等待、問人、派哪個可用job）由程式確定性判定。</li>
+<li>需要語意判斷時，程式向 JEV 提出明確、狹窄、typed 的問題；程式再依授權決定能否自動採用。</li>
+<li>JEV 不可用、未通過準確度驗證或超出適用範圍時，回確定性規則，或問主 agent。</li>
+</ul>
+<p>manager 可向 JEV 詢問的判斷點至少包括：claim 或 skip、任務類型與預設workflow、sizing/token估算、選agent＋model、review意見屬程式缺陷或spec問題、失敗屬基礎設施或程式、PR外部留言是否為阻擋意見。</p>
+</section><section id="s4a">
+<h2>4A. 名詞定義</h2>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+不設「內部型別」與「對外名詞」兩套詞；以下名稱同時用於程式碼、文件、CLI與monitor。</p>
+<table>
+<tr><th>名稱</th><th>定義</th></tr>
+<tr><td>issue</td><td>待處理的問題或需求來源。</td></tr>
+<tr><td>claim</td><td>已進入 Thala 管理、具有 spec/plan/授權/budget 的一張工作。</td></tr>
+<tr><td>spec</td><td>claim 的目的、範圍、驗收標準與限制。</td></tr>
+<tr><td>workflow</td><td>工作的結構模式；只能定義 producer、子claim、join/selection與驗收關係，不能保存runtime state。</td></tr>
+<tr><td>persona</td><td>planner、builder、reviewer 三種角色契約。</td></tr>
+<tr><td>skill</td><td>跨harness共用、從 canonical skill store 固定版本載入的工作能力。</td></tr>
+<tr><td>plan</td><td>stage、gate、workflow與輸入輸出的具體安排。</td></tr>
+<tr><td>stage</td><td>plan中的一個工作階段，例如 build、verify、review。</td></tr>
+<tr><td>gate</td><td>可機械執行或明確驗證的交付前檢查。</td></tr>
+<tr><td>candidate</td><td>本claim產出的版本化候選成果。</td></tr>
+<tr><td>ship candidate</td><td>source candidate 與固定target tip依固定merge策略形成、準備合入的實際結果。</td></tr>
+<tr><td>evidence</td><td>gate/reviewer的可稽核結果。</td></tr>
+<tr><td>snapshot</td><td>git、額度、provider狀態等外部事實的快照。</td></tr>
+<tr><td>job / attempt</td><td>stage的一次執行叫job；同一stage第幾次跑叫attempt。</td></tr>
+<tr><td>agent＋model</td><td>執行persona的harness與模型組合，例如不同CLI配不同模型。</td></tr>
+<tr><td>授權</td><td>claim允許自動採取的行為與邊界。</td></tr>
+<tr><td>budget</td><td>以scope區分的成本/用量上限。</td></tr>
+<tr><td>準備</td><td>claim前的A階段估算與資料整理，不是claim。</td></tr>
+<tr><td>下一步</td><td>manager程式依current state推導的下一個可執行stage、等待、阻擋、詢問或git操作。</td></tr>
+<tr><td>waiting / blocked</td><td>waiting = 明確等待可變條件；blocked = 無自動合法路徑，需要主agent決定或reject。</td></tr>
+<tr><td>git 操作</td><td>Git/GitHub上的PR、merge、issue、archive等變更。</td></tr>
+<tr><td>monitor 查詢與訂閱</td><td>外部主agent與paulshaclaw讀取狀態、收到提醒的版本化介面。</td></tr>
+<tr><td>manager</td><td>管理單一claim的程式＋JEV；不是persona。</td></tr>
+<tr><td>done / reject</td><td>claim唯一兩種結案狀態。reject必須附reason。</td></tr>
+</table>
+
+<h3>4A.1 v0.3.8 更新：skill 清單</h3>
+<p><span class="v038">v0.3.8 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+<strong>skill 清單</strong>：daemon 對 <code>~/.agents/skills</code> 的有效 skill 做盤點後形成的 snapshot。
+每筆至少包含 skill 名稱、說明、digest 與格式驗證結果；整份清單也有固定 digest。
+每個 job 取得同一份固定的 skill 清單 snapshot，persona 必備 skill 強制載入，其他 skill 由 agent 自行判斷是否載入；job 完成後記錄實際使用過哪些 skill。</p>
+</section>
+<section id="s5"><h2>5. Workflow — 明確、可組合的一等概念</h2>
+<p><span class="status confirmed">Paul 已確認</span> 六種 Workflow 必須恢復為 Thala 裡明確、可組合的一等概念。<span class="status derived">架構推導</span> Workflow 是 immutable/versioned declarative definition；它描述工作結構，不是 runtime state machine。</p>
+<h3>5.1 Workflow 只能定義四件事</h3><ol>
+<li>驗收標準。</li><li>producer steps 與 child Works。</li><li>fan-in / selection semantics。</li><li>artifact/evidence binding requirements。</li></ol>
+<h3>5.2 Workflow 禁止事項</h3><ul>
+<li>不得保存 current node、round、retry count、next action、recovery state。</li><li>不得修改 spec/授權 authority。</li><li>不得定 agent＋model/model。</li><li>不得決定 evidence validity；仍只走 V1～V4。</li></ul>
+<h3>5.3 六種 typed Workflow</h3><table><tr><th>類型</th><th>結構語意</th><th>主要風險護欄</th></tr>
+<tr><td>1. classify→children</td><td>分類後提出 child claim specs，再依 fan-in 等待。</td><td>classifier只產Proposal；需Decision/Policy授權才建立child claim，避免R1。</td></tr>
+<tr><td>2. multi-producer→integrate</td><td>N個artifact producers＋integrator。</td><td>完成仍由spec/驗收標準判，不因「有報告」就done。</td></tr>
+<tr><td>3. cross-validation</td><td>同一subject需符合independence predicate的多份review evidence。</td><td>independence由Policy/agent＋model binding判，workflow不指定harness/model。</td></tr>
+<tr><td>4. generate→select</td><td>N個candidate＋selection evidence/Decision。</td><td>selector結果不改evidence validity；selection contract可稽核。</td></tr>
+<tr><td>5. compare/tournament</td><td>pairwise comparison evidence推導淘汰/勝出集合。</td><td>round只作projection，不存mutable tournament machine。</td></tr>
+<tr><td>6. satisfy-until-done</td><td>producers＋驗收標準，未滿足即由manager 程式判定下一步再推可執行producer。</td><td>不存loop edge、不寫「fail→goto build」。</td></tr></table>
+<h3>5.4 組合</h3><ul><li>巢狀：需要子 workflow時建立 child claim，parent只依賴child terminal artifact/evidence。</li><li>串接：前一段 candidate 作下一段 input。</li><li>fan-in 初始支援 typed all-of；any-of/quorum/select/tournament只由各 workflow type 的明確 schema提供，不做任意DSL。</li></ul>
+<h3>5.5 v0.3.2 更新：應用情境的預設 Workflow</h3>
+<p><span class="update">v0.3.2 更新</span><span class="status derived">架構推導</span>Workflow 不再完全由 Planner 自由選擇；保留 deterministic default routing，Planner 可提出 override，但必須附理由，高風險偏離可要求 Decision。</p>
+<table><tr><th>Task class</th><th>Default workflow</th></tr>
+<tr><td>complex issue / decomposition</td><td>1 classify→children</td></tr>
+<tr><td>research</td><td>2 multi-producer→integrate</td></tr>
+<tr><td>refactor / alternatives</td><td>4 generate→select</td></tr>
+<tr><td>evaluation / comparison</td><td>5 compare/tournament</td></tr>
+<tr><td>normal development</td><td>6 satisfy-until-done＋必要時 3 cross-validation</td></tr></table>
+<p>Monitor 的 workflow progress 只能由 facts 推導：children x/y、producers x/y、independent reviews x/y、candidate count、required comparisons、驗收標準 等，不能把「67%」保存成 authority。</p></section>
+<section id="s6">
+<h2>6. Correctness Invariants</h2>
+<h3>V1 — History Immutable</h3>
+<p>已接受的 candidate、evidence、job結果、主agent決定、git操作結果與snapshot不改寫；新版本只影響現在能不能沿用。</p>
+<h3>V2 — evidence 沿用判定 Is Derived</h3>
+<p>evidence 是否仍可用，只由 subject/candidate identity、gate identity、required surfaces、explicit freshness/qualification rules 決定。</p>
+<h3>V3 — Provenance Is Not Authority</h3>
+<p>agent＋model、reviewer、persona、job種類、workflow種類、產生candidate的方式，本身不讓已接受evidence失效。</p>
+<h3>V4 — Running Job Is Bound by Daemon Envelope</h3>
+<p><span class="v036">v0.3.6 更新</span>
+job結果能不能套回目前claim，必須綁定：</p>
+<pre>job id
+attempt
+stage contract digest
+input manifest digest
+runtime instance
+resolved agent＋model identity</pre>
+<p>這些綁定資訊由 daemon／shell wrapper 的runtime envelope帶回；<b>不要求LLM重複回傳Core自己能算出的hash或identity</b>。不吻合的結果只留歷史，不能更新目前claim。</p>
+<h3>V5 — Workflow Is Declarative</h3>
+<p>workflow只描述producers、子claims、join/selection、artifact/evidence關係；不保存current node、round、retry、recovery或下一步。</p>
+<h3>V6 — Skills Are Pinned Inputs</h3>
+<p>所有skill從 canonical store解析成immutable snapshot，digest固定進job輸入；harness-local materialization不是authority。</p>
+<h3>V7 — Query Is Authority, Events Are Hints</h3>
+<p>外部consumer以monitor查詢得到truth；訂閱事件只是可重播的喚醒提醒，不能成為第二份狀態。</p>
+<h3>V8 — Ship Binds the Tested Integration Result</h3>
+<p>只能merge「在固定target tip、固定merge策略下真正形成、重跑gate且符合核准規則」的ship candidate。</p>
+<pre>ship 綁定 =
+  source candidate
+  + expected target tip
+  + merge strategy
+  + resulting tree identity
+  + required gate evidence
+  + applicable final approval</pre>
+<p>target tip、source candidate、merge策略或結果tree改變，都要重新判定ship條件；git merge操作完成後還要讀回實際target tree，確定和受測結果相同。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> V1～V8 完整操作語意</h3>
+<p><b>V1 — History Immutable：</b>已接受的 candidate、evidence、job 結果、主 agent 決定與 git 操作結果都保留為歷史；新版本只改「目前能否沿用」，不能覆寫舊事實。</p>
+<p><b>V2 — evidence 沿用判定 Is Derived：</b>evidence 能否沿用，只由 subject/candidate identity、gate identity、candidate surfaces、明確 freshness/qualification 規則推導；不能由 persona、job 類型、workflow 類型、產生 candidate 的方式或現在處於哪個 stage 決定。</p>
+<p><b>V3 — Provenance Is Not Authority：</b>agent＋model、reviewer、persona、job 類型、workflow 類型、candidate lineage 都是 provenance；它們本身不會讓已接受的 evidence 失效。</p>
+<p><b>V4 — Running Job Is Bound by Daemon Envelope：</b>job 結果要套回目前 claim，至少要綁定 job id、attempt、stage contract digest、input manifest digest、runtime instance、實際 agent＋model identity。這些欄位由 daemon／shell wrapper 自動帶回，LLM 只回真正需要判斷的語意 payload；不再要求 agent 重複 Core 自己算得出的 hash，避免 #922 類假 contract failure。</p>
+<p><b>V5 — Workflow Is Declarative：</b>workflow 只描述 products、evidence relationships、children、joins、selection 與完成條件；永不保存 current node、round、retry、recovery 或 mutable next action。</p>
+<p><b>V6 — Skills Are Pinned Inputs：</b>每個 job 使用的 canonical skill 內容固定成 snapshot；清單 digest 與必要 skill digest 都進 job 輸入，harness 看到的副本只是 materialization，不是 authority。</p>
+<p><b>V7 — Query Is Authority, Events Are Hints：</b>外部 consumer 的 truth 來自 versioned monitor query；notification 只是 durable wake-up hint，可用 cursor replay，不能成為第二份 state authority。</p>
+<p><b>V8 — Ship Binds the Tested Integration Result：</b>只能 ship 在固定 target tip、固定 merge 策略下真正形成、重跑 gate、符合 final approval 規則的 ship candidate。</p>
+<pre>ship 綁定 =
+  source candidate
+  + expected target tip
+  + merge strategy
+  + resulting tree identity
+  + required integration gate evidence
+  + applicable final approval</pre>
+<p>target tip、source candidate、merge 策略或 resulting tree 任一改變，都要重新建立 ship candidate、重新判 gate；不得把舊 base 上的 integration green 沿用到新 target。merge git 操作要用 compare-and-swap 類語意保護 source/target identity，merge 後再讀回實際 target HEAD/tree；actual result 不等於 tested result 時，claim 不能 done。</p>
+</section>
+<section id="s7">
+<h2>7. manager 程式判定下一步與結案語意</h2>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+Thala不保存phase與mutable next-action state；manager程式每次從claim目前事實重新推導下一步。結案狀態只有 <b>done</b> 與 <b>reject</b>。</p>
+<h3>7.1 七段確定性判定</h3>
+<ol>
+<li><b>對帳：</b>整理job、git操作、snapshot、late result與外部狀態。</li>
+<li><b>檢查定義：</b>spec、授權、plan、gate、skill snapshot是否仍有效。</li>
+<li><b>檢查驗收標準：</b>逐條判 satisfied / failed / missing / unknown。</li>
+<li><b>找可產出者：</b>找出能補足未通過驗收標準的stage、子claim或git操作。</li>
+<li><b>套用授權：</b>重試上限、對抗review、agent＋model資格、independence、budget、git權限。</li>
+<li><b>排資源：</b>訂閱額度、RPM/TPM、agent availability、API budget、workspace。</li>
+<li><b>產生下一步：</b>ready jobs、waiting、blocked、向主agent提問、或允許的git操作。</li>
+</ol>
+<h3>7.2 下一步不得為空</h3>
+<p>任何尚未 done/reject 的claim，manager程式必須產出至少一種：ready job、waiting、blocked＋可解釋理由、向主agent提問、或git操作。monitor/CLI不能自己另造另一套合法action。</p>
+<h3>7.3 waiting 與 blocked</h3>
+<ul>
+<li><b>waiting：</b>有明確可變條件，例如RPM reset、CI等待、agent暫時capacity不足。</li>
+<li><b>blocked：</b>沒有合法自動路徑，例如spec矛盾、對抗review用完、需要主agent改授權或決定reject。</li>
+</ul>
+<h3>7.4 結案只有 done / reject</h3>
+<ul>
+<li><b>done：</b>所有ship前驗收標準已在正確ship candidate／接近正式的環境完成，final approval規則成立，git merge/必要issue操作成功且實際結果與受測結果一致。</li>
+<li><b>reject：</b>claim明確停止，必須保存reason，例如主agent取消、需求不可行、對抗review 8輪用完仍不通過、必要資源永久不可得等。</li>
+</ul>
+<p>cancel CLI/主agent取消的結果是 <code>reject(reason=...)</code>；不另設 reject 結案狀態。</p>
+<h3>7.5 不存在「交付後才驗證」</h3>
+<p><span class="v036">v0.3.6 更新</span>
+所有驗收標準都必須在ship前由gate／review在足夠接近正式的環境完成。merge後才暴露問題，視為錯誤回歸：建立新的bug issue→claim，並補上原先漏掉的gate/test。Thala不設 done、reject 或 post-ship驗收類別。</p>
+<h3>7.6 final approval與target tip</h3>
+<p>final approval綁這張claim自己的 claim-diff＋spec＋source candidate。target tip前進時，如果自己的修改不變，新的ship candidate重跑所有必要gate並通過，核准可沿用；若自己的修改改變，必須重新核准。詳細conflict流程見 §21A P4。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> 七段判定的輸出與完整性</h3>
+<pre>manager 程式判定下一步
+├─ ready jobs
+├─ waiting
+├─ blocked + reason
+├─ 向主 agent 提問
+├─ git 操作
+├─ non-applicable evidence diagnostics
+└─ resource / policy diagnostics</pre>
+<p><b>完整性 property：</b>任何可達、尚未 done/reject 的 claim，都不能得到空的「下一步」。如果沒有可立即派的 job，必須明確是 waiting、blocked、需要主 agent 決定或等待某個 git／外部條件；CLI、monitor 與 daemon 都只投影同一結果，不各自發明 action。</p>
+<h3><span class="v036">v0.3.9 還原</span> Resource scheduling</h3>
+<p>資源排程要分清 weekly subscription 用量、5h 視窗、RPM/TPM 暫時限流、API budget、agent availability 與 workspace capacity。RPM/TPM 只產生 waiting；不等於 weekly 額度不足，也不直接切 API。weekly 額度與 fallback 規則以 §17 為準。</p>
+<h3><span class="v036">v0.3.9 還原</span> 跨 claim merge queue</h3>
+<p>ready-to-ship 不等於可以直接 merge。同 repo/target 的 ready claims 由 Core merge queue 排序，只有 queue head 可以進 ship critical section。main 每次前進後，下一張 claim 重新形成 ship candidate並重新判 gate；review/local evidence 是否沿用仍只依 V1～V4。</p>
+<h3><span class="v036">v0.3.9 還原</span> Ship 前固定 target 與 conditional merge</h3>
+<p>queue head 在 ship 前把 source candidate 套到「當下固定的 target tip」，形成 ship candidate，integration gates 在這棵 tree 上跑。merge git 操作綁 expected source、expected target、merge strategy 與 tested result；target 在執行 merge 前變動時，git 操作必須失敗並回 manager 重新判下一步，不能靜默 merge 未驗證的新組合。</p>
+<p>依 P4 定案，target tip 變動但自己的 work-diff＋spec＋source candidate 未變，且新 ship candidate 的 gate 全部重新通過時，final approval 可沿用；自己的修改一旦改變，就必須重新 final approval。</p>
+</section>
+<section id="s8">
+<h2>8. Planning / Persona / Gate Bootstrap</h2>
+<h3>8.1 spec 與驗收標準</h3>
+<p>每條驗收標準有穩定ID，可由machine gate、review或git snapshot驗證，但<b>全部必須在ship前完成</b>。Gherkin可作可選scenario表示；Then必須map回驗收標準。</p>
+<h3>8.2 gate</h3>
+<p>repo中的gate只回答：怎麼執行、需要什麼環境、產生什麼evidence。plan採信時固定gate版本；candidate修改gate不能在同一claim中自我降低標準。CI與Thala共用named gate implementation，而不是由Thala生成整套CI workflow。</p>
+<h3>8.3 planner</h3>
+<p>planner persona產出plan：stage、gate、workflow、候選輸入/輸出與驗收標準對應。plan採信前做機械驗證；風險較高的plan可以要求獨立review。</p>
+<h3>8.4 Persona 只有三種</h3>
+<table>
+<tr><th>persona</th><th>責任</th></tr>
+<tr><td>planner</td><td>把spec展開成可執行plan與workflow參數。</td></tr>
+<tr><td>builder</td><td>依plan修改candidate或解conflict。</td></tr>
+<tr><td>reviewer</td><td>獨立審查candidate、review finding、conflict解法與品質。</td></tr>
+</table>
+<p><span class="v036">v0.3.6 更新</span>
+manager 已刪除；manager是管理單一claim的程式＋JEV，見 §4.3。</p>
+<h3>8.5 agent＋model 與 shell</h3>
+<p>任何符合能力、skill、授權與independence規則的 agent＋model 都能承擔planner/builder/reviewer。job直接在shell裡跑：Linux用bash，Windows用PowerShell；process tree與重接是daemon實作細節，不另設執行後端概念。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> Plan bootstrap 的完整驗證</h3>
+<p>planner 產出的 plan 在採信前要做機械驗證：每條驗收標準都有 stable ID；每條 automated 驗收標準都能對到已固定版本的 gate；review 類驗收標準有明確 reviewer/independence 要求；缺必要 sizing/JEV 欄位時 fail closed 或標 low-confidence，不允許 silent skip。</p>
+<p>高 planning-risk 的 plan 可依授權要求獨立 plan review；風險條件包含 sizing 非 green、planner 明示 uncertainty、privileged/irreversible git 操作、修改 gate/驗收基礎設施、跨明確 repo/domain 邊界等。</p>
+<h3><span class="v036">v0.3.9 還原</span> Stable 驗收標準 ID、Gherkin 與 JEV-compatible fields</h3>
+<p>每條驗收標準使用穩定 ID（例如 <code>驗收標準-001</code>）；gate、review evidence、snapshot evidence 都引用此 ID，不用文字位置作 identity。Gherkin 可作 optional scenario representation，但 <code>Then</code> 必須 map 到驗收標準；Gherkin 永遠不是 workflow engine。</p>
+<p>spec/plan 對 JEV 提供 stable typed fields：驗收標準 IDs、task class、sizing inputs、uncertainty、candidate context、可用 agent＋model context。必要欄位缺失時 fail closed／low-confidence，不沿用 legacy fail-soft。</p>
+<h3><span class="v036">v0.3.9 還原</span> conventions／preflight-ci 是正式 ship gate</h3>
+<p><code>paulsha-conventions</code>、<code>preflight-ci</code> 可以同時是 skill，但能否 ship 的 authority 來自 gate/evidence，而不是「agent 有讀過 skill」。archive 或其他後續動作若改變 candidate surface，只按 V1～V4 機械判斷哪些 gate 需要重驗；不能硬編「archive 後全部重跑」。</p>
+</section>
+<section id="s9"><h2>9. Skill System — Canonical Store、Pinning、Harness Materialization</h2>
+<p><span class="status confirmed">Paul 已確認</span> 所有 harness 使用 <code>~/.agents/skills</code> 下的 canonical skill。</p>
+<h3>9.1 Resolution</h3><pre>Persona.required_skills[]
+→ resolve ~/.agents/skills/&lt;name&gt;
+→ validate manifest/content
+→ compute digest
+→ include digest in stage 契約/input manifest
+→ adapter materializes to harness-specific location</pre>
+<ul><li>Skill必須pin content digest，不能launch時重新讀latest。</li><li>harness-local copy/symlink/cache永遠不是authority。</li><li>skill改版→新的stage 契約 digest；已執行Job不被回溯改寫。</li><li><code>discover()</code> 必須能判斷該agent＋model是否可使用required skills。</li></ul>
+<h3>9.2 M3 Exit Gate：補齊 canonical skills</h3>
+<p><span class="status fact">現況事實</span> 目前 canonical skill store 已有多個現成skill，但先前列為必要的部分能力不在該store或只存在於CLI/plugin。</p>
+<p><span class="status derived">架構推導</span> M3前建立/整理canonical skill版本，至少涵蓋：OpenSpec-oriented workflow、Superpowers-equivalent規劃/實作能力、paulsha-conventions、Thala usage、adversarial review、preflight-ci、JEV/System One access。不是機械複製plugin，而是建立可跨harness的canonical skill contract/content。</p>
+<h3>9.3 v0.3.2 更新：PatchMUD model-evidence skill</h3>
+<p><span class="update">v0.3.2 更新</span>PatchMUD 不進 Core，但 model-evaluator／qualification 類 persona 應將 PatchMUD model-evidence skill 列為 canonical required skill；一般 Builder/Reviewer 不因而被迫載入。首次 review quality、PatchMUD score與實際executor結果共同形成 model evidence。</p>
+<h3>9.4 v0.3.3 更新：Skill Snapshot TOCTOU</h3>
+<p><span class="v033">v0.3.3 更新</span>
+Plan/attempt 不能只 pin「skill path＋digest」後在 launch 時重新讀可能已變更的檔案。
+實際 execution 必須使用與 digest 對應的 immutable/materialized snapshot；adapter 必須證明送進 harness 的內容就是該 snapshot。</p>
+<p>因此 skill store 的 later update 不會改變已建立 attempt 的執行內容；舊 attempt仍綁舊 snapshot，新 attempt若採新 skill內容則得到新 contract digest。</p>
+<h3>9.5 v0.3.6 更新：skill 與 gate 分工</h3>
+<p><span class="v036">v0.3.6 更新</span>
+conventions、preflight-ci等能力同時可以有skill（教agent怎麼做）與gate（決定能否ship）；skill存在本身不能取代正式驗收。</p>
+
+<h3>9.6 v0.3.8 更新：自動 skill 清單（A）</h3>
+<div class="skillbox">
+<span class="status confirmed">Paul 已確認</span>
+daemon 啟動時與定期掃描 <code>~/.agents/skills</code>，驗證每個 skill 的名稱與說明、計算 digest，形成 skill 清單 snapshot。
+格式壞掉的 skill 不得靜默吞掉，由 <code>thala status</code>／<code>thala doctor</code> 明確回報。
+</div>
+<ul>
+<li><b>免重啟更新：</b>新增或更新 skill 後，下一個 job 取得的新 skill 清單 snapshot即可看見；不要求重啟daemon/Core。</li>
+<li><b>每個 job 拿完整清單：</b>如同 Claude Code 顯示所有skills，agent可依工作自行判斷要不要載入非必備skill。</li>
+<li><b>persona必備skill強制載入：</b>planner/builder/reviewer contract標示的required skill不能省略。</li>
+<li><b>可重現：</b>整份skill清單snapshot固定digest；job記錄所拿到的清單digest與真正使用的skill名稱/digest。</li>
+<li><b>分析資料：</b>實際skill使用紀錄供後續成本、品質與JEV判斷分析。</li>
+<li><b>方案B延後：</b>不在plan階段先由planner/JEV裁掉skill子集；只有日後使用紀錄證明context成本確實成問題，才考慮這種優化。</li>
+</ul>
+<h4>9.6.1 出關條件</h4>
+<ul>
+<li><code>thala status</code>列出的skill清單與實際canonical目錄一致。</li>
+<li>加入新skill後，不重啟daemon；下一個job就能取得它。</li>
+<li>格式錯誤skill能被status/doctor指出且不污染有效清單。</li>
+<li>每個job都有skill清單digest與實際skill使用紀錄。</li>
+</ul>
+</section>
+<section id="s10">
+<h2>10. 準備：先 A 後 B</h2>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+先 A 後 B 方案定案。</p>
+<h3>10.1 A — claim 前準備</h3>
+<ul>
+<li>A不是claim。</li>
+<li>主agent撰寫spec草稿，呼叫Thala估算；JEV提供sizing、token區間與confidence。</li>
+<li>可唯讀查Hippo。</li>
+<li>A不准派任何agent job。</li>
+<li>費用記在「準備」scope的budget。</li>
+</ul>
+<h3>10.2 轉 B 的條件</h3>
+<ul>
+<li>估算資訊不足或confidence太低。</li>
+<li>spec有必須實驗或查多方資料才能回答的問題。</li>
+<li>sizing為red，需要先設計拆分。</li>
+<li>準備budget快用完：<b>不自動開research claim</b>，問主agent「開研究／縮小範圍／停止」。</li>
+</ul>
+<h3>10.3 B — research claim</h3>
+<p>B是普通claim，走claim授權與budget。spec寫研究問題；驗收標準為「每個問題都附證據回答、提出建議、列出風險」。預設workflow用第2類，複雜時用第1類。研究報告成為後續development spec的輸入，但不自動改spec，由主agent決定；之後重新估算。</p>
+<h3>10.4 回饋JEV</h3>
+<p>研究前後的sizing/token預測與實際差異、研究成本與confidence變化，都記錄成JEV準確度驗證資料。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> A 階段估算介面</h3>
+<p>主 agent 可用 <code>thala estimate &lt;draft&gt;</code> 取得 sizing、usage/token 區間與 confidence。JEV 尚未通過對應判斷點 qualification 時，必須走確定性 fallback 或標 low-confidence；不能把未 qualified 的判斷當正式授權依據。</p>
+<p>A 階段可唯讀查 Hippo，但不得派任何 agent job；A 的成本只記「準備」scope budget，不能與後續 research/development claim 的 budget 混算。</p>
+<h3><span class="v036">v0.3.9 還原</span> B 的 lineage 與量測</h3>
+<p>research claim 完成後，研究報告作為 development spec 的輸入，lineage 要能記錄「derived from 哪份研究結果」。研究結果不自動修改 development spec；主 agent 採納後才重新估算。</p>
+<p>要記錄 A/B 成本、研究前後 sizing/token 誤差、confidence 變化，以及研究後實際 claim 的成本/品質，作為 JEV sizing、usage 與 cost-control 判斷的 qualification 資料。</p>
+<h3><span class="v036">v0.3.9 還原</span> Budget 名詞統一</h3>
+<p>不再另造 Batch/Round/API 等 public grant 名稱；一律叫 budget，依 scope 區分「準備、本輪、claim、provider/API」。A 使用準備 scope；B 是普通 claim，使用 claim 授權與 claim budget。</p>
+</section>
+<section id="s11">
+<h2>11. Execution Architecture</h2>
+<p><span class="v036">v0.3.6 更新</span>
+job不再經一個名為執行後端的概念；job直接在shell中執行：Linux用bash、Windows用PowerShell。daemon負責process tree、UID、重接、log與terminal envelope。</p>
+<pre>manager 程式產生下一步
+→ daemon 選定 ready stage
+→ 綁定 persona + agent＋model + skill/input snapshot
+→ shell job (Linux bash / Windows PowerShell)
+→ durable runtime envelope
+→ semantic result
+→ Core 驗證並更新 claim</pre>
+<h3>11.1 agent 介面</h3>
+<pre>discover
+launch
+inspect
+collect
+cancel</pre>
+<p>v1/MVP至少Codex、Claude、pi；agy在後續由Thala自己補。agent介面只翻譯harness/model protocol，不負責workflow、重試、選模或state推進。</p>
+<h3>11.2 daemon</h3>
+<p>daemon保持極小：啟動Core、以指定UID啟動job、process/session identity、inspect、cancel、logs、terminal harvest、Core lifecycle、job rediscovery。daemon不能保存workflow、授權、選模、evidence validity或merge queue。</p>
+<h3>11.3 job durable runtime envelope</h3>
+<pre>/claim/runtime/job-&lt;id&gt;/
+  launch.json
+  runtime.json
+  stdout.log
+  stderr.log
+  terminal.json</pre>
+<p><code>runtime.json</code>包含job id、attempt、runtime instance、PID、process start time、process group/session id、nonce、resolved agent＋model identity。</p>
+<h3>11.4 V4 binding由runtime envelope保證</h3>
+<p>LLM只回語意結果；job id、attempt、stage/input digest、agent/model identity等由daemon/wrapper帶回。這避免因LLM省略Core自己能算出的hash而誤判失敗。</p>
+<h3>11.5 Job observability independent of parent</h3>
+<p>stdout/stderr直接寫durable檔；terminal envelope原子寫入；inspect/cancel使用process identity，不依賴原daemon仍是parent。</p>
+<h3>11.6 多 UID</h3>
+<p>單一container內至少分Core、builder、reviewer、candidate-test UID；production state由Core UID擁有，candidate-test看不到。daemon保留最小必要權限以切UID/GID及管理process tree。</p>
+<h3>11.7 launch 前重查</h3>
+<p>真正launch前重新確認：job仍current、attempt仍current、授權仍適用、agent＋model仍合格、budget reservation有效、pinned skill/input snapshot存在。任何一項失效都不得launch。</p>
+<h3>11.8 Failure taxonomy與自動改派</h3>
+<pre>rate_limited
+weekly_quota_low / exhausted
+capacity
+auth
+sandbox
+executor_config
+model_unavailable
+model_mismatch
+contract_violation
+output_invalid
+timeout
+process_crash
+input_mutation
+branch_mutation
+unknown</pre>
+<p>只有agent/infrastructure failure可自動改派另一個合格agent＋model；程式/test/review語意失敗不能靠換模型掩蓋。</p>
+<h3>11.9 C5 selection parity</h3>
+<p>manager選定的agent＋model/profile必須等於實際shell執行所觀察到的identity；mismatch一律contract violation，不接受candidate/evidence。</p>
+<h3>11.10 ACP</h3>
+<p>ACP只是agent通信能力之一；harness可以用CLI或ACP，但Thala核心不依賴ACP。</p>
+<h3>11.11 C8 單一容器 job lifecycle</h3>
+<ul>
+<li>Core process restart：job不死，Core重啟後重接，同attempt。</li>
+<li>daemon process restart：job session可繼續，新的daemon從durable metadata重新探索。</li>
+<li>整個container restart：視為runtime crash，state保留；確認舊process已不存在後才新attempt。</li>
+<li>Core hot upgrade：versioned readonly release＋digest recheck＋atomic pointer，僅重啟Core，job不中斷。</li>
+</ul>
+<h3>11.12 v0.3.7 更新：可用 agent 自動偵測</h3>
+<p><span class="v037">v0.3.7 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+可用agent discovery是正式交付，不是未來優化。</p>
+<ul>
+<li>M3：每個agent介面的 <code>discover</code> 回報安裝狀態、版本、可用model、登入狀態、額度是否可讀、skill支援。</li>
+<li>M4：container內daemon啟動時自動盤點，之後定期刷新，形成可用agent snapshot；manager選模只從這份snapshot挑。</li>
+<li>不得用付費呼叫探測可用性；只用CLI版本、登入狀態命令、免費額度查詢與真實job結果。</li>
+<li>移除credential、登入失效、訂閱額度變化後，snapshot必須反映。</li>
+</ul>
+<p><b>出關條件：</b><code>thala status</code>列出的agent/model必須和實際可用性一致；整個盤點流程0付費呼叫。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> agent 介面的完整責任</h3>
+<pre>discover
+launch
+inspect
+collect
+cancel</pre>
+<p>agent 介面只負責 harness/model protocol 與實際執行資料：CLI/ACP 參數、實際 model/profile、登入狀態、usage、terminal payload。它不做 workflow、重試、fallback、選模或狀態推進。MVP agent 包含 Codex、Claude、agy，以及最後 fallback 的 pi；pi 可走 Azure／LiteLLM profile，credential/key 不寫進 claim state。</p>
+<h3><span class="v036">v0.3.9 還原</span> Linux process group / Windows Job Object</h3>
+<p>process tree 管理是 daemon 實作細節：Linux 以獨立 process session/group 管理 job；Windows 以 Job Object 管理 process tree，但不能把 Job Object 綁成 Core process 一死就殺 job。Core restart必須可以重接；只有 job/daemon/runtime 真正死亡才新 attempt。</p>
+<h3><span class="v036">v0.3.9 還原</span> Workspace / candidate acceptance</h3>
+<p>每個 job 使用獨立 git worktree／HOME／harness config／必要 cache／seed inputs 與 pinned skills，共享 Git object。agent 輸出的 commit 不是自動 accepted candidate；Core 必須驗證 commit存在、input/lineage、允許修改範圍、branch/worktree規則與terminal結果後才接受。</p>
+<p>builder 不掌握 authoritative branch control；自行切錯 branch、另開未登記 worktree、改 seed/control metadata或越過 allowed mutation scope，都屬 contract violation。</p>
+<h3><span class="v036">v0.3.9 還原</span> Failure taxonomy 與自動改派</h3>
+<pre>rate_limited
+weekly_quota_low / exhausted
+capacity
+auth
+sandbox
+executor_config
+model_unavailable
+model_mismatch
+contract_violation
+output_invalid
+timeout
+process_crash
+input_mutation
+branch_mutation
+unknown</pre>
+<p>只有 agent/infrastructure failure 可以自動改派另一個合格 agent＋model；真實 code/test/review semantic failure 不可用「換模型再試」掩蓋。</p>
+<h3><span class="v036">v0.3.9 還原</span> ACP 與 transport</h3>
+<p>ACP 是 agent 通信能力之一（例如 process-cli / ACP）；MVP 介面可表達是否支援，但不要求所有 harness 使用，也不讓 Thala 核心依賴 ACP。</p>
+<h3><span class="v036">v0.3.9 還原</span> Launch TOCTOU</h3>
+<p>ready job 到真正 launch 之間可能發生授權、agent資格、budget、skill/input snapshot 變化。daemon launch 前必須重新確認：job/attempt仍current、授權仍適用、agent＋model仍合格、budget reservation仍有效、pinned skill/input snapshot仍存在。任一失效都不得 launch。</p>
+<h3><span class="v036">v0.3.9 還原</span> Merge CAS 與實際結果對帳</h3>
+<p>merge 不是「merge前GET一次target」。git 操作需要 compare-and-swap 類保護 expected source/target；provider API若不能原子保護 target，就用受保護 ref update 或等價做法。merge完成後 Core 再讀實際合入結果，必須與受測 ship candidate 相同；不同 merge strategy造成 tree差異時不能 done。禁止無條件平台 auto-merge。</p>
+<p><span class="v038">v0.3.10 更新</span> 對帳的對象是不可變的 merge 結果，不是「當下的 target HEAD」。CAS 只封住 merge 前的 target 移動；merge 後若外部合法 writer 在 Core 讀回前又合入別的 claim，讀 HEAD 會把別人的 tree 判成自己的 mismatch；Core 在 merge 後崩潰，重啟也會遇到同樣問題。因此每次 merge 的 git 操作紀錄必須保存：operation id、expected old tip、expected result（merge commit 或 result tree）、provider 回傳的 merge receipt（例如 merge API 回的 sha，或本機 merge 產生的 commit）。對帳分兩步：(1) 該 merge commit 存在於 target history，且其 tree 等於受測 ship candidate 的 result tree → V8 成立；(2) 另外判定它與目前 target 的關係（等於 tip、或已是 tip 的祖先 → done；不在 history → 失敗，重新排 merge queue）。對帳可重入：紀錄遺失時以 operation id／expected result 與 PR 狀態重查，不重做 merge。驗收補兩個情境：合入成功後、讀回前外部 target 前進；合入成功但回應或 DB 紀錄遺失。</p>
+<h3><span class="v036">v0.3.9 還原</span> daemon trust boundary 與 runtime envelope</h3>
+<p>daemon必須極小，只做以指定UID啟動job、process/session identity、inspect/cancel、logs、terminal harvesting、Core lifecycle與job rediscovery；workflow、下一步、授權、選模、evidence applicability、merge queue都不得搬進daemon。</p>
+<p>每個 job 的 durable runtime directory至少有 <code>launch.json</code>、<code>runtime.json</code>、<code>stdout.log</code>、<code>stderr.log</code>、<code>terminal.json</code>。stdout/stderr直接落檔，不依賴parent pipe；terminal envelope原子寫入。<code>runtime.json</code> 保存 runtime instance、PID、process start time、process group/session id、nonce，用來防 PID reuse。</p>
+</section>
+<section id="s12">
+<h2>12. Persistence、版本失效矩陣與跨平台</h2>
+<p><span class="status confirmed">Paul 已確認</span> Rust＋SQLite；Linux＋Windows從M1並行。SQLite使用small schema、transaction、foreign keys與schema migration，不引入ORM/full event sourcing。</p>
+<h3>12.1 建議資料表（統一名稱）</h3>
+<pre>claims
+specs
+authorization
+budgets
+plans
+workflows
+candidates
+candidate_edges
+jobs
+evidence
+snapshots
+judgements
+decisions
+git_operations
+notifications
+preparations</pre>
+<h3>12.2 版本／失效矩陣</h3>
+<table>
+<tr><th>變化</th><th>plan / candidate</th><th>evidence</th><th>running job</th></tr>
+<tr><td>budget增加或允許更多agent＋model</td><td>不變</td><td>不變</td><td>通常不變</td></tr>
+<tr><td>授權收緊、移除某agent＋model</td><td>不變</td><td>既有accepted evidence保留</td><td>禁止新的launch；是否取消已跑job由明確授權規則決定</td></tr>
+<tr><td>spec驗收標準/scope改變</td><td>plan重驗；candidate可保留作歷史</td><td>依spec/gate dependency重新判</td><td>受影響job不再current</td></tr>
+<tr><td>plan修訂但gate identity不變</td><td>新plan revision</td><td>未變gate的evidence可沿用</td><td>stage/input未變者可繼續</td></tr>
+<tr><td>repo gate有新版本但本claim未明確切換</td><td>本claim繼續用已固定版本</td><td>不變</td><td>不變</td></tr>
+<tr><td>明確切到新gate版本</td><td>plan更新</td><td>舊gate evidence不能滿足新gate</td><td>舊stage/input job不再current</td></tr>
+<tr><td>candidate claim-diff改變</td><td>新candidate</td><td>依surface重新判</td><td>舊candidate job結果只保留歷史</td></tr>
+<tr><td>candidate base改、claim-diff不改</td><td>新candidate</td><td>review可按work-diff/spec沿用；依賴base/integration的gate必重跑</td><td>按input/currentness判</td></tr>
+<tr><td>target/main前進，source candidate未動</td><td>source candidate不變；舊ship candidate失效，重建新ship candidate</td><td>一般review/local evidence依surface決定；所有base/integration gate在新ship candidate重跑</td><td>正在測舊ship candidate的job不再能證明新ship candidate</td></tr>
+<tr><td>Hippo memory bundle不同</td><td>不變</td><td>不追溯失效</td><td>新job input digest不同</td></tr>
+<tr><td>reviewer/model換版</td><td>不變</td><td>已接受review不因provenance單獨失效</td><td>新job記新provenance</td></tr>
+<tr><td>skill內容更新</td><td>已存在plan仍綁原snapshot</td><td>既有evidence不追溯失效</td><td>已建立job使用原immutable snapshot；新版本形成新stage/input digest</td></tr>
+</table>
+<h3>12.3 final approval applicability</h3>
+<p><span class="v036">v0.3.6 更新</span>
+final approval綁 claim-diff＋spec＋source candidate。target tip單獨前進不讓approval失效；只要自己的修改不變，新的ship candidate重新跑gate全部通過即可沿用。若自己的修改改變（包含conflict resolution改出額外scope），必須重新核准。</p>
+<h3>12.4 snapshot freshness race</h3>
+<p>額度/capacity snapshot在判定與launch之間可能變舊；這是resource race，失敗後重新判下一步即可。會影響correctness的授權、skill/input snapshot、ship candidate與merge target identity則必須在launch/merge前重查。</p>
+<h3>12.5 SQLite與filesystem</h3>
+<ul>
+<li>SQLite與workspace只支援可靠local filesystem，不支援network/sync share。</li>
+<li>WSL資料放Linux filesystem。</li>
+<li>Git candidate identity基於Git object/tree/index semantics，不直接hash checkout bytes，避免CRLF差異。</li>
+</ul>
+<h3>12.6 雙平台 shell contract</h3>
+<p>Linux job用bash；Windows job用PowerShell。path、PID、signal、process tree等平台差異留在daemon實作；claim/spec/plan/evidence/gate語意不依平台。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> SQLite small schema 與 budget ledger</h3>
+<p>SQLite要用small schema、foreign keys、unique constraints與transactional acceptance；不引入ORM或full event sourcing。除核心表外，實作需要可支援 budget reservation/settlement、merge queue、agent/額度 snapshot、人工介入、worktree 登記等小表。</p>
+<pre>estimate
+→ reserve
+→ bind reservation to job
+→ actual usage
+→ settle
+→ release remainder</pre>
+<p>settlement必須idempotent。同一job terminal被重複harvest不能重複扣款。child claim、research、repair要保留root issue/claim關係，才能彙總整個root成本。</p>
+<h3><span class="v036">v0.3.9 還原</span> 完整版本失效補充</h3>
+<table>
+<tr><th>變化</th><th>plan/candidate</th><th>evidence</th><th>running job</th></tr>
+<tr><td>budget增加／允許更多agent＋model</td><td>不變</td><td>不變</td><td>通常不變</td></tr>
+<tr><td>授權收緊、移除agent＋model</td><td>不變</td><td>已接受evidence保留</td><td>新launch禁止；已跑job依明確規則處理</td></tr>
+<tr><td>spec驗收標準/scope改變</td><td>plan重驗；candidate可留歷史</td><td>按gate/spec dependency重判</td><td>受影響job不再current</td></tr>
+<tr><td>plan修訂但部分gate不變</td><td>新plan revision</td><td>gate identity未變者可沿用</td><td>stage/input未變者可繼續</td></tr>
+<tr><td>gate有新revision但本claim未切換</td><td>仍pin舊版</td><td>不變</td><td>不變</td></tr>
+<tr><td>明確切新gate版</td><td>plan更新</td><td>舊gate evidence不能滿足新gate</td><td>舊stage/input job不可冒充新版</td></tr>
+<tr><td>Git candidate work-diff改</td><td>新candidate</td><td>依surface重判</td><td>舊candidate job只保留歷史</td></tr>
+<tr><td>Git candidate base改、work-diff不改</td><td>新candidate</td><td>review可沿用；integration gate失效</td><td>按input/currentness判</td></tr>
+<tr><td>target/main前進</td><td>source candidate不變；舊ship candidate失效</td><td>review/local依surface；integration在新ship candidate重跑</td><td>舊ship candidate job不能證明新ship candidate</td></tr>
+<tr><td>Hippo memory不同</td><td>不變</td><td>既有evidence不追溯失效</td><td>新job input digest不同</td></tr>
+<tr><td>reviewer/model換版</td><td>不變</td><td>既有accepted review不追溯失效</td><td>新job記新provenance</td></tr>
+<tr><td>skill content digest改</td><td>已存在plan仍綁原snapshot</td><td>既有evidence按gate identity重判</td><td>已建立job仍用原snapshot</td></tr>
+<tr><td>Core restart</td><td>不變</td><td>不變</td><td>先reattach，不自動視為interrupted</td></tr>
+</table>
+<h3><span class="v036">v0.3.9 還原</span> target 前進的兩層規則</h3>
+<p>一般 claim evidence與ship eligibility分開：target/main前進但自己的work-diff沒變時，review/unit/local evidence仍依surface規則判；舊ship candidate立刻失效，必須用新target建立新ship candidate，base/integration gate全部重跑。P4定案：自己的修改不變且新gate全通時，final approval可沿用。</p>
+<h3><span class="v036">v0.3.9 還原</span> snapshot freshness race</h3>
+<p>額度/capacity snapshot在「判下一步→launch」間可能過時；這類resource race可由job回rate-limit/quota/capacity後重新判下一步。會影響correctness的授權、skill/input snapshot、ship candidate、merge target identity則必須在launch/merge前重查，不能只靠事後失敗補救。</p>
+</section><section id="s12a">
+<h2>12A. 多線並行與 Merge Queue</h2>
+<p><span class="v037">v0.3.7 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+A（同一repo多claim並行）進M5；B（多repo並行／多repo merge queue）進M7。</p>
+<h3>12A.1 同一repo多claim並行（M5）</h3>
+<ul>
+<li>至少一段時間同時進行3張以上claim。</li>
+<li>每張claim/job有獨立worktree、HOME、skill/input snapshot，互不干擾。</li>
+<li>同一target branch仍由單一merge queue依序進ship critical section。</li>
+<li>main前進時，下一張claim自動重建ship candidate；若conflict，走P4 conflict flow。</li>
+<li>budget/額度reserve不得重複扣，也不得因並行超支。</li>
+<li>授權明確限制：全域同時最多幾個job、每個訂閱同時最多幾個job。</li>
+<li>MVP就要做每個訂閱的額度預留，避免多job同時以為自己都能用剩餘額度。</li>
+</ul>
+<h3>12A.2 同一repo並行出關條件</h3>
+<pre>&gt;= 3 claims concurrent for a sustained interval
+no workspace/input cross-talk
+merge queue preserves order
+P4 conflict flow automatic
+quota reservation not double-counted
+claim/API budget never exceeded
+cleanup zero after completion</pre>
+<h3>12A.3 多repo並行（M7）</h3>
+<p>第一個handoff後擴充項目之一：不同repo可同時有claims與各自merge queue；仍共享全域agent/額度/budget policy，不做distributed state authority。</p>
+</section>
+<section id="s13">
+<h2>13. JEV：判斷、準確度驗證、升格與降級</h2>
+<p><span class="status confirmed">Paul 已確認</span>
+在準確度有保證的判斷點使用JEV。JEV不是persona，不直接推進狀態；manager程式問JEV，程式再依授權決定採用、fallback或問主agent。</p>
+<h3>13.1 判斷點</h3>
+<ul>
+<li>issue是否claim或skip。</li>
+<li>任務類型與預設workflow。</li>
+<li>sizing與token/usage估算。</li>
+<li>agent＋model選擇。</li>
+<li>review意見屬程式缺陷或spec問題。</li>
+<li>失敗屬基礎設施或程式。</li>
+<li>PR外部留言是否為阻擋意見。</li>
+<li>cost-control方案評估。</li>
+<li>model capability evidence解讀。</li>
+<li>conflict resolution是否只解衝突、沒有改變claim目的或scope。</li>
+</ul>
+<h3>13.2 每個判斷點獨立qualification</h3>
+<p>qualification key至少包含JEV/model版本、prompt/criteria revision、feature schema、任務domain與evaluation dataset。每個判斷點分別走離線→shadow→啟用→持續audit，不能一次通過就全開。</p>
+<h3>13.3 升格規則</h3>
+<pre>JEV 判斷
+→ 檢查該判斷點的qualification scope/version
+→ qualified?
+→ claim授權允許自動採用?
+→ manager程式確定性採用
+→ 否則fallback或問主agent</pre>
+<h3>13.4 降級</h3>
+<ul>
+<li><b>Hard downgrade：</b>JEV/model/prompt/schema超出qualified scope、audit資料損壞、rolling metric破安全門檻→停自動採用。</li>
+<li><b>Soft downgrade：</b>domain out-of-coverage、confidence低、必要欄位缺漏、sample freshness不足→shadow或問主agent。</li>
+<li><b>Unavailable：</b>退回確定性規則；沒有可靠規則時問主agent。</li>
+</ul>
+<h3>13.5 private repo</h3>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+JEV處理private repo不特別退讓、不做額外識別化；比照Claude、Codex等agent在相同安全／存取邊界下處理private repo。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> Qualification key 與五種用途</h3>
+<p>每一種 JEV 判斷點獨立qualification；key至少包含JEV/model revision、criteria/prompt revision、feature schema revision、task domain/applicability與evaluation dataset revision。不存在「JEV一次通過就全部用途啟用」。</p>
+<table>
+<tr><th>用途</th><th>JEV做什麼</th><th>不取代什麼</th><th>離線／shadow主要指標</th></tr>
+<tr><td>sizing</td><td>semantic complexity／拆分判斷</td><td>deterministic structural dimensions</td><td>band/label agreement、severe-underestimate rate、confidence calibration、workload proxy monotonicity</td></tr>
+<tr><td>usage/token forecast</td><td>按workflow/task/agent＋model預測區間</td><td>實際usage accounting</td><td>interval coverage、bias、systematic underprediction；按agent/model/profile分層</td></tr>
+<tr><td>model selection</td><td>在qualified集合內排序</td><td>授權與能力硬門檻</td><td>first-review quality、repair count、cost、merge success；與fixed rule比較</td></tr>
+<tr><td>cost-control</td><td>比較方案較可能符合budget</td><td>reserve→bind→settle ledger</td><td>預測誤差、budget breach/over-reserve、cost-quality tradeoff</td></tr>
+<tr><td>model capability</td><td>解讀PatchMUD等model evidence</td><td>原始benchmark/evidence</td><td>tier agreement、role-specific quality、regression detection</td></tr>
+</table>
+<h3><span class="v036">v0.3.9 還原</span> Capability Tier 與 reviewer &gt; builder</h3>
+<p>agent＋model的capability tier必須帶evidence source/revision。授權可要求reviewer至少比builder高一級。若builder已用最高tier而沒有更高reviewer，不能默默飽和成同tier：應改選較低builder以保留更強reviewer，或blocked／問主agent。</p>
+<h3><span class="v036">v0.3.9 還原</span> Selection exploration</h3>
+<p>探索只允許在已qualified且授權允許的agent＋model集合內，並記錄 <code>eligible set</code>、<code>arm</code>、<code>selection probability</code>，避免之後的品質／成本比較出現選擇偏差。</p>
+<h3><span class="v036">v0.3.9 還原</span> Fail-closed sizing data path</h3>
+<p>歷史sizing資料曾出現欄位coverage缺口；Thala的sizing/JEV輸入必須fail-closed。必要欄位缺失時不能像legacy fail-soft一樣吞掉後繼續產「看似有效」的band；應標low-confidence、fallback或問主agent，直到資料完整才可進qualification。</p>
+</section>
+<section id="s14">
+<h2>14. Future Cross-host Execution Boundary</h2>
+<p><span class="status confirmed">Paul 已確認</span>
+未來支援另一台工作站或其他遠端主機執行agent，但只有一台Thala Core/SQLite擁有claim狀態。遠端主機只執行job，不擁有claim，不做leader election或distributed database。</p>
+<h3>14.1 現在就固定的跨主機契約</h3>
+<ul>
+<li>job輸入/結果可序列化。</li>
+<li>遠端主機identity與agent＋model identity分開。</li>
+<li>capability/額度 snapshot以「遠端主機 × agent＋model」為單位。</li>
+<li>candidate用Git/object transfer或明確artifact transfer，不共享filesystem。</li>
+<li>timeout以Core時鐘為準；遠端時間只作diagnostic。</li>
+<li>遠端主機不能自行換model/fallback；只能回報不可用，再由manager程式重新選。</li>
+<li>V4、C5、C6、C8在遠端仍必須成立。</li>
+</ul>
+<p><span class="status deferred">Deferred</span>
+實際遠端執行程式/transport/mTLS/Cloudflare類連線在M8實作；這些不得改變單一authority。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> 遠端主機 contract 細節</h3>
+<pre>Thala Core（唯一 SQLite / claim authority）
+  ↓
+遠端連線
+  ↓
+遠端執行程式
+  ↓
+shell job + agent＋model</pre>
+<ul>
+<li>job輸入與結果從一開始就可序列化，包含job id、attempt、stage/input digest與實際agent＋model identity。</li>
+<li>遠端主機identity與agent＋model identity分開；同一主機可有多個可用agent。</li>
+<li>可用agent／額度snapshot以「遠端主機 × agent＋model」為單位回Core。</li>
+<li>candidate不共享filesystem；Git candidate以exact commit/object/ref傳遞，其他candidate用明確artifact傳遞。</li>
+<li>timeout由Core時鐘判；遠端時間只供diagnostic，不能決定deadline。</li>
+<li>遠端主機不自行fallback、改model、改授權或改claim state；不可用就回報Core，讓manager重新選。</li>
+<li>C5 selection parity、C6 fault isolation、C8 reattach與V4 job binding在遠端完全相同，不能另做弱化版本。</li>
+</ul>
+<p>M8的實作可以選HTTP/WebSocket、mTLS、Cloudflare類tunnel等transport，但transport不是state authority。</p>
+</section>
+<section id="s15">
+<h2>15. Monitor 查詢與訂閱 / paulshaclaw</h2>
+<p><span class="status confirmed">Paul 已確認</span>
+外部主agent與paulshaclaw透過versioned monitor查詢/訂閱取得狀態與提醒；Thala不主動呼叫外部agent。</p>
+<h3>15.1 Query 是authority</h3>
+<pre>status
+inspect
+下一步
+decision queue
+workflow progress
+events(after_cursor)</pre>
+<h3>15.2 Event只是durable hint</h3>
+<p>event帶sequence/cursor；consumer斷線後先補漏再接live subscription。這不是domain event sourcing。</p>
+<h3>15.3 Transport</h3>
+<ul>
+<li>Linux：Unix domain socket。</li>
+<li>Windows：Named Pipe。</li>
+<li>M8可再加HTTP/remote transport，但query schema/version保持一致。</li>
+</ul>
+<h3>15.4 workflow進度</h3>
+<p>monitor可顯示child claims、producer完成數、review滿足數、候選數、比較完成度與驗收標準通過數，但所有進度都是projection，不是authority。</p>
+<h3>15.5 主agent接手</h3>
+<p>不恢復generic needs_human狀態；用blocked＋明確理由。若主agent真的接手builder/reviewer工作，Thala提供frozen job package，完成後仍回同一candidate/evidence acceptance path；不能直接改branch/DB後宣告完成。</p>
+<h3>15.6 paulshaclaw</h3>
+<p>M6 replacement前從legacy import contract遷移到monitor查詢與訂閱；consumer只依versioned protocol/capabilities，不importThala implementation internals。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> 完整 monitor query</h3>
+<pre>GetClaim / status
+ListAttention
+GetNextWork
+ListQuestionsForMainAgent
+ListEvents(after_cursor)
+InspectCandidate
+Inspectevidence
+InspectJob</pre>
+<p>這些查詢都只讀SQLite/derived view；monitor本身不得import或重做manager狀態判定。</p>
+<h3><span class="v036">v0.3.9 還原</span> Durable notification outbox</h3>
+<p>notification outbox至少保存 <code>event_id/sequence/claim_id/kind/created_at_core</code>。consumer斷線後用cursor replay補漏，再回live subscription；這只是提醒機制，不是domain event sourcing。</p>
+<p>查詢/訂閱protocol要transport-neutral且versioned。Linux走Unix socket；Windows走Named Pipe；M8可再增加HTTP/remote transport而不改schema語意。</p>
+<h3><span class="v036">v0.3.9 還原</span> paulshaclaw consumer migration</h3>
+<p>legacy consumer曾依賴Python import/socket組合；M6前要改成只依monitor查詢與訂閱v1，consumer pin protocol range/capabilities，不import Rust/Python internals。cockpit、bot與主agent都以query/subscription工作；重啟或短斷線後用cursor補漏。</p>
+<h3><span class="v036">v0.3.9 還原</span> 六種 workflow 的進度投影</h3>
+<ul>
+<li>classify→children：children completed x/y。</li>
+<li>multi-producer→integrate：producers x/y，integrator waiting/running。</li>
+<li>cross-validation：independent reviews x/y satisfied。</li>
+<li>generate→select：candidate count與selection狀態。</li>
+<li>compare/tournament：required comparisons完成度。</li>
+<li>development satisfy-until-done：驗收標準 x/y satisfied。</li>
+</ul>
+<p>進度只是projection，不能存成authority百分比。</p>
+<h3><span class="v036">v0.3.9 還原</span> 主 agent 接手 package</h3>
+<p>不恢復generic needs_human。blocked時若主agent真的代替某persona執行，Thala提供frozen package：plan、輸入candidate、允許修改範圍、required skills與驗收標準；外部完成後仍以一個job結果回同一acceptance path。不得直接改branch、state或evidence後宣告完成。</p>
+</section>
+<section id="s16">
+<h2>16. Intelligence / Memory / First-review Quality</h2>
+<h3>16.1 JEV</h3>
+<p>JEV負責經過qualification的窄判斷，不直接開發candidate。manager程式依授權決定是否自動採用；詳見 §13。</p>
+<h3>16.2 Hippo optional</h3>
+<p><span class="status confirmed">Paul 已確認</span>
+Hippo提前整合但optional；沒有Hippo時Thala完整運作。Memory provider只是Thala的模組介面名稱不公開，文件/CLI只說「memory」。Hippo走process/CLI/local protocol boundary，不import Python package。</p>
+<p>有實際送出memory item時，job結果才要求memory dispositions；Hippo unavailable預設不阻擋claim。</p>
+<h3>16.3 Hippo×JEV</h3>
+<p><span class="status fact">現況事實</span> R75 Q0/Q1已通過，Q2需disposition資料。Thala以memory provenance＋job disposition繼續收集，單位是claim。</p>
+<h3>16.4 First-review quality</h3>
+<p><span class="status confirmed">Paul 已確認</span>
+第一份被接受的review evidence必須有quality評分；先作model evidence，只有選模判斷qualification達標後才影響正式agent＋model排序。</p>
+<h3>16.5 PatchMUD</h3>
+<p>PatchMUD作model-evidence skill/外部證據來源，不搬進Core state machine；model capability判斷可以使用它的證據，但不能憑空創造能力級距。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> System One / JEV 的authority邊界</h3>
+<p>System One/JEV只做判斷，不做candidate開發。每個判斷點先qualification；qualified且claim授權允許時，manager程式才確定性採用。JEV本身不直接寫狀態、不直接merge、不自行建立claim。</p>
+<h3><span class="v036">v0.3.9 還原</span> Hippo optional 與 memory disposition</h3>
+<p>沒有Hippo時使用空memory，claim仍完整運作。只有實際送出memory item時，job結果才要求逐項回報disposition，且item集合必須能對上：</p>
+<pre>applied
+consulted_no_change
+not_relevant
+stale_or_wrong
+already_known
+not_read</pre>
+<p>memory disposition是分析資料，不影響工程結果是否通過；Hippo unavailable預設不阻擋claim。</p>
+<h3><span class="v036">v0.3.9 還原</span> Hippo × JEV Q2</h3>
+<p>R75 Q0/Q1已通過；Thala上線後繼續以memory provenance＋job disposition收集Q2，分析單位是claim，不是單次pull。沒有Hippo的claim不進該cohort。</p>
+<h3><span class="v036">v0.3.9 還原</span> First-review → model evidence → 選模</h3>
+<p>第一份有效review的quality不是只做報表；它形成model evidence，和PatchMUD等資料一起供JEV model-selection qualification。quality至少可含 correctness、maintainability、scope discipline、test/change quality；quality與review verdict分開，quality缺失不能把verdict變成失敗。只有selector qualification達標後，這些feedback才正式改agent＋model排序，避免未驗證feedback loop直接進production。</p>
+</section>
+<section id="s17">
+<h2>17. 訂閱與 API fallback</h2>
+<p><span class="v036">v0.3.6 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+規則不是「等所有訂閱一起低於10%才考慮下一個」，而是依當前任務的可用訂閱agent順序逐一往下；API制永遠最後。</p>
+<pre>manager 選出可用訂閱 agent＋model 的順序
+→ 使用第一個有足夠週額度的訂閱
+→ 若該訂閱 weekly remaining &lt; 10%，fallback到下一個訂閱
+→ 依序檢查
+→ 全部可用訂閱都 &lt; 10%
+→ pi API (Azure / LiteLLM) 才成為最後選項</pre>
+<ul>
+<li>訂閱排序由能力級距＋JEV選模判斷決定。</li>
+<li>額度查不到：不算低於10%。</li>
+<li>RPM/TPM：只waiting後resume，不切agent。</li>
+<li>5小時視窗額度用完：目前暫定該訂閱暫時不可用，改下一個訂閱；不是原地等待。</li>
+<li>pi仍受API budget與授權限制。</li>
+</ul>
+<h3>17.1 v0.3.7 更新：MVP subscription lanes</h3>
+<p><span class="v037">v0.3.7 更新</span>
+MVP訂閱型agent至少包含 Codex、Claude、agy；manager依能力級距＋JEV判斷排序，逐一套用weekly remaining&lt;10%的fallback規則；全部可用訂閱都低於門檻才進pi API。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> API fallback 的觀測與成本邊界</h3>
+<p>manager的fallback順序只能使用目前可用agent snapshot中的訂閱agent。每個訂閱要能顯示weekly remaining、reset、unknown、5h狀態與RPM/TPM狀態；unknown不當成低於10%，RPM/TPM只waiting。</p>
+<p>全部可用訂閱都依序不適用後，pi才可使用Azure／LiteLLM API profile；credential不寫進claim state，實際API用量走API scope budget與reserve→bind→settle。monitor要能說明「為什麼跳到下一個訂閱／為什麼進pi」，避免silent fallback。</p>
+<h3>17.2 <span class="v038">v0.3.10 更新</span> 可用性判定表（discovery、fallback 共用）</h3>
+<p><span class="status derived">架構推導</span> §11 的零付費盤點與 §17 的 fallback 必須用同一張表，否則 unknown 與空集合會在兩處得到相反結論。discovery 只證明「已安裝、已登入、最近一次真實 job 成功與否」，不證明此刻可執行；真實 job 的結果是免費訊號，也是最終裁判。</p>
+<table>
+<tr><th>觀測狀態</th><th>fallback 判定</th><th>何時再看（喚醒條件）</th></tr>
+<tr><td>weekly remaining 已知 ≥10%</td><td>可用，依選模順序嘗試</td><td>每次 launch 前重讀（免費）</td></tr>
+<tr><td>weekly remaining 已知 &lt;10%</td><td>跳下一個訂閱</td><td>weekly reset 時間</td></tr>
+<tr><td>weekly unknown（harness 不支援查詢或 snapshot 過期且無法重讀）</td><td>視為可用並標 quota_unknown（訂閱優先，不算低於 10%）；真實 job 回 quota 錯誤即改標 exhausted</td><td>下一次成功觀測，或 provider 回報的 reset 時間；都沒有則 1 小時後再試</td></tr>
+<tr><td>5 小時視窗耗盡</td><td>暫時不可用，跳下一個訂閱（不原地等待）</td><td>視窗 reset 時間</td></tr>
+<tr><td>RPM／TPM 限流</td><td>只 waiting，不換訂閱、不進 pi</td><td>限流回報的 retry-after</td></tr>
+<tr><td>未登入、憑證失效、CLI 不存在</td><td>不可用，進 doctor</td><td>憑證或安裝變更後重新盤點</td></tr>
+<tr><td>可用訂閱集合為空</td><td>pi 可用（受 API budget 與授權）；pi 也不可用 → claim blocked</td><td>最早的 reset 時間、憑證修復；blocked 超過授權的時限才問主 agent</td></tr>
+</table>
+<p>這張表是 P2「訂閱逐一往下、API 最後」的機械化；unknown 視為可用，沿用 Paul 10-08 的訂閱優先方向與 v0.3.2 解讀②。付費探測一律禁止（#1312），所有欄位只能來自免費訊號。</p>
+</section><section id="s17b">
+<h2>17B. Bootstrap MVP 定義</h2>
+<p><span class="v037">v0.3.7 更新</span>
+Bootstrap MVP 是「最小可信任 development control plane」：它必須能在 Docker container 內接一張真實 development claim，走完 submit → plan → build → verify → review → final approval → merge，並在 handoff 後可靠地開發 Thala 自己。</p>
+<h3>17B.1 進 MVP 與交接後才做</h3>
+<table>
+<tr><th>能力</th><th>MVP</th><th>交接後</th><th>理由</th></tr>
+<tr><td>claim/spec/授權/plan/candidate/evidence 核心</td><td><b>必須</b></td><td>—</td><td>最小狀態權威。</td></tr>
+<tr><td>V1～V8</td><td><b>必須</b></td><td>—</td><td>correctness contract。</td></tr>
+<tr><td>manager 程式七段下一步判定</td><td><b>必須</b></td><td>—</td><td>單一狀態推進 authority。</td></tr>
+<tr><td>SQLite＋restart/resume</td><td><b>必須</b></td><td>—</td><td>自我開發與restart依賴持久state。</td></tr>
+<tr><td>stable驗收標準ID＋gate</td><td><b>必須</b></td><td>—</td><td>避免fake-green。</td></tr>
+<tr><td>persona／agent＋model／shell 執行分工</td><td><b>必須</b></td><td>—</td><td>避免角色與harness綁死。</td></tr>
+<tr><td>canonical skill＋digest pinning</td><td><b>必須</b></td><td>—</td><td>防止執行中skill漂移。</td></tr>
+<tr><td>六種workflow schema／validation</td><td><b>必須</b></td><td>—</td><td>Paul 已確認為一等概念。</td></tr>
+<tr><td>一般development workflow runtime＋cross-review</td><td><b>必須</b></td><td>—</td><td>MVP主線。</td></tr>
+<tr><td>其他五種workflow完整production runtime</td><td>schema/fixture only</td><td><b>由Thala開發</b></td><td>非bootstrap必要。</td></tr>
+<tr><td>單一container Docker runtime</td><td><b>必須</b></td><td>hardening</td><td>MVP部署方式。</td></tr>
+<tr><td>daemon＋C8重接</td><td><b>必須</b></td><td>深化監控</td><td>Core/daemon restart不能丟job。</td></tr>
+<tr><td>Codex＋Claude＋agy agent介面</td><td><b>必須</b></td><td>更多harness</td><td>Paul 再次確認 agy 進 MVP。</td></tr>
+<tr><td>pi API adapter＋weekly quota fallback</td><td><b>必須</b></td><td>更多API profile</td><td>D01最後fallback。</td></tr>
+<tr><td>可用 agent 自動偵測</td><td><b>必須</b></td><td>遠端延伸</td><td>manager 選模只能從真實可用清單挑。</td></tr>
+<tr><td>C5 selection parity</td><td><b>必須</b></td><td>遠端延伸</td><td>選定與實際執行必須一致。</td></tr>
+<tr><td>C6 fault isolation</td><td><b>必須</b></td><td>深化分類</td><td>單一provider/config故障不能癱瘓Thala。</td></tr>
+<tr><td>merge queue最小版＋V8/CAS</td><td><b>必須</b></td><td>多repo擴充</td><td>同repo並行與自我修改都需要。</td></tr>
+<tr><td>monitor最小查詢/訂閱</td><td><b>必須</b></td><td>paulshaclaw深化</td><td>handoff後主agent需要監控/approve。</td></tr>
+<tr><td>人工介入telemetry</td><td><b>必須</b></td><td>完整analytics</td><td>MVP出關量測。</td></tr>
+<tr><td>minimum budget ledger：claim/API reserve→bind→settle</td><td><b>必須</b></td><td>本輪/root完整分析</td><td>pi與benchmark需要。</td></tr>
+<tr><td>worktree生命週期／清理</td><td><b>必須</b></td><td>多repo擴充</td><td>避免legacy爛尾；M5必須驗0孤兒。</td></tr>
+<tr><td>JEV各判斷點qualification／auto-adopt</td><td>最小確定性fallback</td><td><b>由Thala深化</b></td><td>qualification需要真資料。</td></tr>
+<tr><td>Hippo</td><td>optional / no-op可運作</td><td><b>由Thala深化</b></td><td>不應阻擋bootstrap。</td></tr>
+<tr><td>遠端主機</td><td>接口保留</td><td><b>M8</b></td><td>非本機bootstrap必要。</td></tr>
+</table>
+<h3>17B.2 最小 MVP 的六個核心保證</h3>
+<ol>
+<li>State truth 正確。</li>
+<li>測到的target identity正確。</li>
+<li>job不跟Core一起死。</li>
+<li>實際agent＋model等於選定agent＋model。</li>
+<li>merge的tree等於受測tree。</li>
+<li>主agent保有最後核准權。</li>
+</ol>
+<h3>17B.3 MVP merge gates</h3>
+<p>MVP所使用的路徑必須通過C1～C9；另外新增worktree清理gate（§17F）。</p>
+
+<h3>17B.4 v0.3.8 更新：六個核心保證的完整說明</h3>
+<p><span class="v038">v0.3.8 更新</span>以下還原 v0.3.7 整併時被壓縮的 MVP 保證：</p>
+<ol>
+<li><b>State truth 正確：</b>claim/spec/plan/evidence/下一步只有一份authority；CLI、monitor、daemon都不能另維護一套state machine。</li>
+<li><b>Test target identity 正確：</b>verify真正執行的必須是本次candidate，而不是production binary、runtime pin或其他已安裝版本；#1302 fixture以build-id/digest機械驗證。</li>
+<li><b>Job 不跟 Core 一起死：</b>Core或daemon process restart後，仍存活的job必須重接而不是重跑；只有整個container/runtime真的讓process死亡時才產生新attempt。</li>
+<li><b>實際agent＋model等於選定agent＋model：</b>C5 selection parity成立；指定參數不能被harness靜默忽略。</li>
+<li><b>Ship 的tree等於受測tree：</b>ship candidate綁定latest target tip、merge策略與全部必要gate；merge採CAS語意，merge後還要驗實際tree。</li>
+<li><b>主agent保有最後核准權：</b>Thala可plan/build/verify/review並準備ship，但不能自行核准自己的production delivery。</li>
+</ol>
+<h3>17B.5 v0.3.8 更新：C5、C6、C9 不可延後</h3>
+<ul>
+<li><b>C5不可延後：</b>self-host若「選A、實際跑B」，後面的品質與成本量測全部失真。</li>
+<li><b>C6不可延後：</b>單一provider/config/額度資料故障若能凍結整體，Thala會在開發自己的過程失去可恢復性。</li>
+<li><b>C9不可延後：</b>M6 replacement不封存legacy state；破壞性刪除前若沒有fence＋第二次掃描＋writer-dead確認，就可能永久刪掉新產生的未完成claim。</li>
+</ul>
+<h3>17B.6 v0.3.8 更新：MVP 結案語意</h3>
+<p>MVP中的claim只有 <b>done</b> 與 <b>reject</b>。所有驗收標準都要在ship前通過。merge後才發現問題，視為回歸：建立新的bug issue/claim並補上漏掉的gate；不得回頭把原claim改成第三種結案狀態。</p>
+</section><section id="s17f">
+<h2>17F. Worktree 生命週期與清理</h2>
+<p><span class="v037">v0.3.7 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+沿用 superpowers 式 git worktree 做法；每個job使用獨立worktree、共享Git object，收尾必須自動清理，不能像legacy一樣長期留下孤兒。</p>
+<h3>17F.1 現況證據</h3>
+<p><span class="status fact">現況事實</span>
+2026-10-08 legacy紀錄：已登記482個worktree；worktree目錄約960個、56GB；本地分支579條。此數據作為「不允許爛尾」的直接設計證據。</p>
+<h3>17F.2 建立與登記</h3>
+<ul>
+<li>每個job由daemon建立git worktree，並在SQLite登記：job、claim、路徑、分支／暫存ref。</li>
+<li><span class="v038">v0.3.10 更新</span> 登記與建立是兩階段：先在SQLite寫入「建立意圖」（路徑、job、claim），再執行 <code>git worktree add</code>，成功後標記「已建立」。任一階段中斷，daemon 重啟時依意圖紀錄補完或回收；沒有意圖紀錄的目錄不是 thala 建的，先隔離（搬到 quarantine 目錄並進 doctor），不直接刪。</li>
+<li>builder不得自行另開worktree或切到未授權branch；違反視為contract violation。</li>
+<li>worktree共享Git object，不重複clone repository objects。</li>
+</ul>
+<h3>17F.3 刪除時機</h3>
+<ul>
+<li>builder job產出的commit被接受成candidate後，先以 candidate ref（<code>refs/thala/candidates/&lt;claim&gt;/&lt;candidate&gt;</code>）保留commit，再刪除該builder worktree。</li>
+<li>verify/review等唯讀job結束即刪worktree。</li>
+<li>claim done或reject時，清除該claim全部worktree、本地分支與暫存ref（merge queue 的 ship candidate 工作 ref、builder 工作分支）。candidate ref 不隨結案刪除，依 §17F.7 保留政策回收。</li>
+<li>merge成功後，PR branch刪除，屬正常git操作。</li>
+</ul>
+<h3>17F.4 中斷與週期性清理</h3>
+<ul>
+<li>daemon啟動時比對SQLite登記與實際worktree目錄。</li>
+<li><span class="v038">v0.3.10 更新</span> 「不屬於進行中job」不是刪除資格。一個worktree只有同時滿足四個條件才可刪：(1) 它的process tree已退出（依 runtime.json 的 PID＋start time＋nonce 確認）；(2) terminal 結果已被 Core 收取並寫入SQLite；(3) 若job有產出commit，該commit已由 candidate ref 保留（或 Core 已明確記錄「不接受、無需保留」）；(4) 沒有其他 job／claim 把它列為輸入。四條件任一不成立就保留並進 doctor，等 Core 處理完再回收。這封住「builder寫完terminal後Core崩潰、daemon重啟即清掉唯一workspace」的窗口。</li>
+<li><span class="v038">v0.3.10 更新</span> 驗收必須含 crash injection：在「寫意圖→worktree add→登記已建立」「job退出→terminal收取」「commit→candidate ref→刪worktree」每一步之間 kill daemon 或 Core，重啟後不得遺失commit或workspace，也不得留下孤兒。</li>
+<li>執行 <code>git worktree prune</code>，清掉失效metadata。</li>
+<li>清理失敗要進doctor/report，不能靜默忽略。</li>
+</ul>
+<h3>17F.5 doctor</h3>
+<p><code>thala doctor</code> 至少回報：孤兒worktree數、殘留本地分支數、暫存ref數、candidate ref數、worktree磁碟用量、無法刪除原因。</p>
+<h3>17F.6 Merge Gate — Cleanup Zero</h3>
+<p><b>驗收：</b>claim結案（done/reject）後，該claim名下：</p>
+<pre>worktree count = 0
+local branch count = 0
+temporary ref count = 0
+</pre>
+<p><span class="v038">v0.3.10 更新</span> Cleanup Zero 只計暫存資源；candidate ref 不計入，由 §17F.7 的保留政策與 GC 讀回測試另行驗收。</p>
+<p>M5出關額外要求：8張真實claim＋故障注入全部完成後，整體孤兒worktree與殘留branch都為0。</p>
+<h3>17F.7 <span class="v038">v0.3.10 更新</span> candidate 保存與回收</h3>
+<p><span class="status derived">架構推導</span> V1 要求歷史不改寫；SQLite 只存 commit hash 不等於保留產物，ref 一刪、<code>git gc</code> 就能把物件清掉。因此 candidate 的保存與 worktree 的清理是兩件事：</p>
+<ul>
+<li>被接受的 candidate、附有 evidence 的 reject candidate、research／generate-select 中未被選中但被 evidence 或子 claim 引用的 candidate，一律以 candidate ref 保留在共享 object store；squash merge 前的 source commit 也靠 candidate ref 存活，不靠 target history。</li>
+<li>保留期：claim 結案後 90 天（預設值，Paul 可調）。到期回收前必須確認沒有 evidence、子 claim、JEV 準確度驗證資料集仍引用它；有引用就續留並記錄原因。回收是一次 git 操作，寫入 SQLite，可查。</li>
+<li>父 claim 若把子 claim 的結案產物當輸入（§5.4），子 claim 結案不得讓該產物不可讀；父 claim 結案前子 claim 的 candidate ref 不進入回收。</li>
+<li><b>GC 讀回測試（M2 fixture、M5 實跑）：</b>reject、squash merge、子 claim 結案三種情境後執行 <code>git gc --prune=now</code>，candidate 的 tree 仍必須能完整讀回。</li>
+</ul>
+</section><section id="s17c">
+<h2>17C. Docker MVP 部署架構</h2>
+<p><span class="status confirmed">Paul 已確認</span>
+整個 Thala 放在<strong>單一 container</strong>裡進行正式執行、修正、測試與開發。Docker只是部署與開發驗證空間；Thala不控制宿主Docker，也不為每個job再建container。</p>
+<h3>17C.1 單一 container</h3>
+<pre>SINGLE THALA CONTAINER
+PID 1: tini -s  (subreaper、signal forwarding；child 結束就退出)
+│
+└─ thala-init [極小、幾乎不升級]：daemon 重啟迴圈（backoff）、維持容器存活
+   │
+   └─ thala-daemon [minimal trusted process]
+      ├─ thala-core [core UID]
+      ├─ job A [builder UID]  ── Codex / Claude / agy / pi process tree（獨立 session）
+      ├─ job B [reviewer UID] ── Codex / Claude / agy process tree（獨立 session）
+      └─ job C [candidate-test UID] ── candidate thala / tests（獨立 session）
+
+canonical skills / git / toolchain / optional Hippo
+persistent: /state /git /claim /releases</pre>
+<p><span class="v038">v0.3.10 更新</span> tini 的語意是「主 child 結束，tini 就退出」，容器隨之停止；所以 daemon 不能是 tini 的直接 child，否則 C8-B 的「kill daemon 但容器與 job 繼續」不可能成立。thala-init 是唯一不隨 daemon 退出的 process：它只做重啟 daemon（含 backoff 與重啟次數上限，超過即把容器標為 unhealthy 並停止派工）、維持容器生命週期、轉發 SIGTERM 進入 drain。它不碰 state、不碰 job，不含任何業務邏輯；變更 tini 或 thala-init 都視為 image upgrade，必須 drain。job 的 orphan 由 PID 1 的 subreaper 收割，退出碼由 job 自己的 runtime envelope（terminal.json）記錄，daemon 不靠 waitpid。</p>
+<h3>17C.2 job process/session</h3>
+<p>daemon長駐，Core與每個job是獨立process/session。job不以Core process的child lifecycle為準；Core crash/restart/hot-upgrade不殺job。job直接把log與terminal結果寫durable runtime directory。</p>
+<h3>17C.3 runtime envelope</h3>
+<pre>/claim/runtime/job-&lt;id&gt;/
+  launch.json
+  runtime.json
+  stdout.log
+  stderr.log
+  terminal.json</pre>
+<p><code>runtime.json</code>至少含job id、attempt、runtime instance、PID、process start time、process group/session id、nonce與resolved agent＋model。</p>
+<h3>17C.4 persistent volumes</h3>
+<table>
+<tr><th>volume</th><th>用途</th><th>權限</th></tr>
+<tr><td>/state</td><td>production SQLite、notifications、claim state</td><td>Core UID，0700；candidate-test不可讀。</td></tr>
+<tr><td>/git</td><td>bare mirrors / object cache</td><td>共享object，attempt worktree隔離。</td></tr>
+<tr><td>/claim</td><td>job workspace/runtime/candidate-test state</td><td>per-job UID ownership。</td></tr>
+<tr><td>/releases</td><td>versioned immutable Core releases</td><td>daemon可安裝已核准release並切current；job不可改stable release。</td></tr>
+</table>
+<h3>17C.5 credential</h3>
+<p>credential以host read-only source mount提供給daemon；daemon只把某job需要的credential materialize到該job HOME（owner=job UID、0600、provider-specific、minimum scope）。Core本身不需要provider secret。</p>
+<h3>17C.6 daemon privilege</h3>
+<p>daemon為切UID/GID與管理不同UID process tree，可在container內以root或最小capabilities執行；container不使用privileged mode、不掛Docker socket、不掛不必要敏感host路徑。</p>
+<h3>17C.7 C8 restart語意</h3>
+<ul>
+<li>Core process restart：無損，重接同attempt。</li>
+<li>daemon restart：thala-init 重啟 daemon；容器、runtime instance、job process 都不變，新daemon由durable metadata重新探索，同attempt。</li>
+<li>整個container restart/image replacement：runtime crash；claim state保留，確認舊job真的不存在後才新attempt。</li>
+<li>Core hot upgrade：只在 release manifest 宣告與現役 DB schema、daemon 協定、runtime envelope、stage／terminal 契約相容時，才切換immutable release並重啟Core，running jobs繼續；任一不相容就必須走 §17C.10 的 drain。</li>
+</ul>
+<h3>17C.8 runtime instance</h3>
+<p>整個container每次啟動建立新的ephemeral runtime instance；Core/daemon單獨重啟不改。這防止新container中的PID誤認成舊job。</p>
+<h3>17C.9 Core hot release</h3>
+<pre>/releases/
+  build-A/thala
+  build-B/thala
+/current -&gt; /releases/build-A</pre>
+<p>核准的Core binary先進新的readonly release dir；切換前重算digest/build-id，完全吻合才atomic switch current，daemon重啟Core。禁止直接覆寫正在使用的binary。</p>
+<p><span class="v038">v0.3.10 更新</span> binary identity 正確不等於可以熱切。每個 release 附 release manifest，至少宣告：SQLite schema 版本（可讀／可寫範圍）、daemon 協定版本、runtime envelope 版本、stage／terminal 契約版本。promotion 的 gate：</p>
+<ul>
+<li>新 release 必須能讀寫現役 DB schema；需要 migration 的升級不得熱切，必須 drain 後執行。</li>
+<li>新 release 必須能解碼所有執行中 job 的 runtime envelope 與 terminal 契約版本；否則 drain。</li>
+<li>migration 一律 forward-only、單一 transaction，執行前先做 SQLite 備份快照（例如 <code>VACUUM INTO</code>）；新 Core 啟動失敗時，daemon 把 current 切回前一個 release 並還原備份；job 結果都在 durable envelope 檔案裡，重新收取即可，不會因 DB 還原而遺失。</li>
+<li>回退也受同一張 manifest 約束：前一個 release 讀不了已 migration 的 DB 時，只能還原備份，不得讓舊 binary 跑在新 schema 上。</li>
+<li><b>驗收：</b>用舊版 DB＋執行中的舊版 job 做升級；注入 migration 失敗；驗證回退後 job 仍可 harvest、generation 不增加。這三個情境補進 C8-D。</li>
+</ul>
+<h3>17C.10 Full image upgrade</h3>
+<p>任何替換daemon、harness或系統套件的升級必須drain：</p>
+<pre>close new dispatch
+→ wait running jobs terminal
+→ verify no active jobs
+→ replace single container image
+→ preserve state/git/claim/releases
+→ reconcile
+→ reopen dispatch</pre>
+<h3>17C.11 Bubblewrap / namespace</h3>
+<p>可作hardening，但不列MVP correctness dependency；若使用，必須在真agent/candidate execution path驗證，不能只跑fixed-command sandbox probe。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> Process lifecycle 與 reattach 細節</h3>
+<p>daemon長駐，Core與每個agent job是獨立process/session。job不以Core process的child lifecycle為準；Core可crash/restart/hot-upgrade而不殺job。daemon restart後不需要重新成為舊job的parent，只需要用durable identity重新識別、inspect、signal與harvest。</p>
+<p><code>runtime.json</code>至少保存job id、attempt、runtime instance、PID、process start time、process group/session id與nonce；只存PID不足以防PID reuse。stdout/stderr直接寫durable檔，terminal結果原子寫入，不依賴parent pipe。</p>
+<h3><span class="v036">v0.3.9 還原</span> Persistent volumes 與權限</h3>
+<table>
+<tr><th>volume</th><th>用途</th><th>權限／隔離</th></tr>
+<tr><td>/state</td><td>production SQLite、notifications、Core state</td><td>Core UID擁有，0700；builder/reviewer/candidate-test不可讀。</td></tr>
+<tr><td>/git</td><td>bare mirrors / Git object cache</td><td>共享objects，job worktree隔離。</td></tr>
+<tr><td>/work</td><td>job workspace、runtime envelope、candidate-test state</td><td>per-job UID ownership。</td></tr>
+<tr><td>/releases</td><td>versioned immutable Core releases</td><td>daemon可安裝核准release與切換current；job不可寫stable release。</td></tr>
+</table>
+<h3><span class="v036">v0.3.9 還原</span> Credential delivery</h3>
+<p>credential以host read-only source mount提供給daemon，不進image，也不把整個host HOME暴露給所有UID。daemon只把某job需要的credential materialize進該job HOME：owner=job UID、0600、provider-specific、minimum scope。Core不需要provider secret。</p>
+<h3><span class="v036">v0.3.9 還原</span> daemon privilege 與最小 trust surface</h3>
+<p>daemon需要切UID/GID並管理不同UID process tree，可在container內使用root或最小必要capabilities；這不等於宿主root，前提是container非privileged、不掛Docker socket、不掛不必要敏感host路徑。workflow、下一步、授權、選模、evidence、merge queue都不得搬進daemon。</p>
+<h3><span class="v036">v0.3.9 還原</span> C8 四種情境</h3>
+<table>
+<tr><th>事件</th><th>MVP語意</th></tr>
+<tr><td>Core process restart</td><td>無損；daemon與jobs繼續，Core重啟後reattach，同attempt。</td></tr>
+<tr><td>daemon process restart</td><td>job process groups仍活；新daemon由durable identity重新探索，同attempt。</td></tr>
+<tr><td>整個container restart/image replacement</td><td>視為runtime crash；persistent state保留，確認舊process不存在後才新attempt。</td></tr>
+<tr><td>Core hot upgrade</td><td>切換versioned release並只重啟Core；running jobs無損、同attempt。</td></tr>
+</table>
+<h3><span class="v036">v0.3.9 還原</span> Versioned release 與 drain</h3>
+<pre>/releases/
+  build-A/thala
+  build-B/thala
+/current -&gt; /releases/build-A</pre>
+<p>candidate Core驗證/核准後先materialize到immutable release dir；promotion前重算binary digest/build-id，完全吻合才atomic switch current。禁止直接覆寫正在使用的binary或以可變path作approved identity。</p>
+<p>任何會替換daemon、harness版本或系統套件的升級都必須drain：停止新dispatch→等running jobs終止→確認0 active jobs→重建single container→保留state/git/work/releases→reconcile→重新開dispatch。Core-only變更通常不需重建image。</p>
+<h3><span class="v036">v0.3.9 還原</span> Bubblewrap / namespace</h3>
+<p>bubblewrap或額外namespace可以hardening，但不列MVP correctness dependency。若啟用，必須在真實agent/candidate path驗證，不能只靠fixed-command sandbox probe。</p>
+</section><section id="s17d">
+<h2>17D. Thala 自我開發安全邊界</h2>
+<p>正式Thala永遠使用已核准的stable release；正在開發的candidate不能覆寫production binary、state、socket、release pointer或daemon。</p>
+<h3>17D.1 candidate-test execution domain</h3>
+<p>candidate-test在同一container內以獨立UID執行，使用獨立HOME、暫存state、SQLite、socket、workspace；看不到production /state、production socket或stable release寫入區。</p>
+<h3>17D.2 #1302 target identity</h3>
+<p>candidate verification必須比較 expected candidate build-id/digest 與實際執行binary identity；不一致即 <code>test-target-mismatch</code>。因此不會測到stable/current binary而誤以為是candidate。</p>
+<h3>17D.3 一般Core變更不重建image</h3>
+<pre>source candidate
+→ cargo build candidate binary
+→ candidate-test UID執行candidate binary
+→ isolated state/socket/HOME
+→ build-id &amp; digest verification
+→ gate/review evidence
+→ final approval
+→ merge</pre>
+<p>只有daemon、harness、OS dependency、container packaging變更才需要drain與新image。</p>
+<h3>17D.4 merge不等於production升級</h3>
+<pre>merge source code
+!=
+promote Core release
+!=
+replace container image</pre>
+<p>production promotion是獨立claim；MVP不因merge自動換正在管理自己的正式Core。</p>
+<h3>17D.5 主agent final approval</h3>
+<p>Thala自己的PR仍由外部主agent做final approval。Thala可plan/build/verify/review/準備ship，但不能自行核准自己的正式交付。</p>
+<h3>17D.6 break-glass</h3>
+<p>handoff後主agent正常不直接實作；唯一例外是Thala壞到無法建立/執行修復claim。break-glass必須記人工介入，恢復後補bug claim；若反覆發生，self-host readiness視為失敗。</p>
+<h3>17D.7 production release promotion TOCTOU</h3>
+<p>核准後的binary在切current前必須重新計算digest；release materialize後readonly。只有核准identity完全一致才允許promotion。</p>
+
+<h3><span class="v036">v0.3.9 還原</span> Production / candidate 完整隔離要求</h3>
+<p>production Thala與candidate Thala是不同trust domain。candidate-test使用獨立UID/GID、HOME、暫存state、SQLite、control socket與workspace；不得讀production <code>/state</code>、production socket、stable release寫入區、production runtime pins或其他persona credential。</p>
+<p>若某測試真的需要forge/write credential，只提供該測試所需最小scope，不能繼承production完整credential。candidate-test沒有Docker socket；整個Thala也不依賴Docker socket。</p>
+<h3><span class="v036">v0.3.9 還原</span> Candidate qualification 與 #1302</h3>
+<pre>source candidate commit
+→ build candidate binary
+→ record expected build-id / digest
+→ candidate-test UID執行
+→ isolated state / socket / HOME
+→ verify actual build-id == expected build-id
+→ run gates
+→ produce evidence bound to candidate
+</pre>
+<p>#1302類「測到stable/runtime pin而不是candidate」正式屬C4 fixture；identity不符即 <code>test-target-mismatch</code>，不得接受evidence。</p>
+<h3><span class="v036">v0.3.9 還原</span> Merge、release promotion、container replacement三件事分離</h3>
+<pre>merge Thala source code
+!=
+promote candidate Core release
+!=
+replace / restart production container image</pre>
+<p>merge不自動升級production。Core-only變更可在同container內走versioned release hot promotion；daemon/harness/system package/container packaging變更才走drain＋新image。</p>
+<h3><span class="v036">v0.3.9 還原</span> Final approval 與 break-glass</h3>
+<p>Thala自己的PR仍由外部主agentfinal approval；Thala可以plan/build/verify/review/準備ship，但不能自己核准正式交付。handoff後主agent原則上不直接coding；只有Thala壞到無法建立/執行修復claim時可break-glass，且必須記人工介入、恢復後補bug claim。反覆發生break-glass代表self-host readiness失敗。</p>
+<h3><span class="v036">v0.3.9 還原</span> Release promotion TOCTOU</h3>
+<p>核准後的binary在切換 <code>/current</code> 前必須重新計算digest；release materialize後唯讀。只有與核准build identity完全相同才允許promotion，防止核准後檔案被替換。</p>
+</section><section id="s17e">
+<h2>17E. Bootstrap Handoff Contract</h2>
+<p><span class="v034">v0.3.4 更新</span>
+Bootstrap handoff 是 Thala 開發治理的明確分界。</p>
+<h3>17E.1 Handoff 前</h3>
+<table>
+<tr><th>角色</th><th>責任</th></tr>
+<tr><td>主 agent</td><td>直接實作 M1～M5、建立Docker MVP、處理bootstrap bug、接受independent review。</td></tr>
+<tr><td>candidate Thala</td><td>只作RC/dogfood，不是production authority。</td></tr>
+<tr><td>Legacy Cortex</td><td>仍是既有production直到replacement day；其維護由另一workstream處理。</td></tr>
+</table>
+<h3>17E.2 Handoff 標記</h3>
+<div class="handoff">
+只有當 <b>MVP qualification全部通過＋M6 replacement install完成＋production smoke通過</b>，才寫入 handoff marker。
+自此之後，普通 Thala roadmap 不再由主agent直接coding，而由主agent透過 Thala submit claim。
+</div>
+<h3>17E.3 Handoff 後</h3>
+<table>
+<tr><th>角色</th><th>責任</th></tr>
+<tr><td>Thala</td><td>接收、plan、build、verify、review、排merge queue，執行自己的後續開發claims。</td></tr>
+<tr><td>主 agent</td><td>選題、submit、監控、回答Decision、final approval；不直接實作一般roadmap。</td></tr>
+<tr><td>Break-glass</td><td>僅限 bootstrap recovery，且必須記 intervention並補事後claim。</td></tr>
+</table>
+<h3>17E.4 交接後第一張 claim</h3>
+<p>第一張 self-hosted roadmap claim：</p>
+<blockquote><b>「依已確認的 Thala roadmap，重新盤點 M7/M8 未完成項，排序成可執行 claims，標出依賴、驗收標準、budget與預設workflow，提交主agent確認後開始執行。」</b></blockquote>
+<p>這一張 claim 的目的不是重新設計核心，而是由 Thala 自己把剩餘已定 roadmap 轉成後續開發計畫。</p>
+<h3>17E.5 v0.3.6 更新：handoff 後 manager</h3>
+<p><span class="v036">v0.3.6 更新</span>
+handoff後，Thala manager（程式＋JEV）管理每張claim；主agent負責選題、提交claim、回答真正需要人的問題與final approval，不再存在manager。</p>
+</section>
+<section id="s18">
+<h2>18. Implementation Roadmap M1～M8</h2>
+<p><span class="v038">v0.3.8 更新</span>
+本章整併成唯一一張M1～M8 <b>milestone</b>表。milestone只指開發里程碑；<b>stage</b>專指workflow/plan中的plan、build、verify、review等工作階段。
+本表以 v0.3.6 §18 全部既有scope/exit gate為檢查清單，再加入v0.3.7並行、worktree、agent discovery、agy與v0.3.8 skill清單裁決；不得以整併為理由刪掉既有要求。</p>
+<table>
+<tr>
+<th>Milestone</th><th>實作者</th><th>範圍</th><th>出關條件</th><th>明確不做</th>
+</tr>
+<tr>
+<td><b>M1 — Bootstrap Core</b></td>
+<td>主 agent</td>
+<td>
+<ul>
+<li>Rust＋SQLite；claim/spec/授權/budget/plan/candidate/evidence/snapshot/git操作。</li>
+<li>V1～V8，包含V7「query是authority、event只是提醒」。</li>
+<li>manager程式七段下一步；done/reject。</li>
+<li>六種workflow typed schema/composition identity；development不是唯一workflow概念。</li>
+<li>Git candidate／blob candidate identity；stable驗收標準ID。</li>
+<li>optional Gherkin與JEV-compatible typed fields。</li>
+<li>budget scope model；merge queue pure semantics；C9 replacement fence pure model。</li>
+<li>Linux/Windows domain、SQLite、schema migration、property tests。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>C1、C3、C7 pure model fixtures。</li>
+<li>任何未結案claim都有合法下一步。</li>
+<li>workflow不能保存runtime state、retry、agent/model或改evidence applicability。</li>
+<li>Linux/Windows domain/property/SQLite tests全通。</li>
+</ul>
+</td>
+<td>不跑真agent；不做Docker self-host；不做live GitHub；不做遠端主機。</td>
+</tr>
+<tr>
+<td><b>M2 — Artifact / Evidence / Acceptance / Planning</b></td>
+<td>主 agent</td>
+<td>
+<ul>
+<li>Git candidate surfaces：work-diff/base/spec；blob candidate：content/spec。</li>
+<li>gate identity與evidence applicability；C2整條chain＋#501。</li>
+<li>selection/comparison evidence、cross-review independence。</li>
+<li>conventions／preflight-ci不只作skill，也作正式ship gate。</li>
+<li>archive或其他candidate變更後，依surface機械判定哪些evidence失效；不得用phase特例。</li>
+<li>planner、development workflow、gate bootstrap/pinning、skill pinning。</li>
+<li>#1302 candidate-target fixture：verify執行的就是candidate，不是production/runtime pin。</li>
+<li>worktree ownership schema與cleanup規則。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li><b>C2＋#501</b> fixture全通；無job/persona/phase特例。</li>
+<li>C4 fake-green不能被plan接受。</li>
+<li>C7 applicability：target前進時integration evidence重跑，review依surface沿用。</li>
+<li>兩平台Git identity一致，CRLF不造成漂移。</li>
+<li>candidate target identity可機械驗證。</li>
+</ul>
+</td>
+<td>不做JEV production auto-adopt；不做多repo並行；不做generic semantic graph/reuse matrix。</td>
+</tr>
+<tr>
+<td><b>M3 — Bootstrap Execution / Agent &amp; Skill Discovery</b></td>
+<td>主 agent</td>
+<td>
+<ul>
+<li>Codex、Claude、<b>agy</b>三個訂閱agent介面；<code>discover</code>回安裝狀態、版本、可用model、登入狀態、額度可否讀取、skill支援。</li>
+<li>daemon/job contract；Linux bash、Windows PowerShell；Windows Job Object process-tree contract。</li>
+<li>durable runtime envelope、PID＋start-time＋nonce＋runtime instance、多UID。</li>
+<li>failure taxonomy、C5 selection parity、minimal C6 fault isolation、C8-A/B。</li>
+<li>#1306、#1307、#1338 regression：可恢復錯誤不掉needs-human；長job不堵control plane；Core restart不殺job。</li>
+<li>monitor最小查詢與訂閱：Linux Unix socket、Windows Named Pipe、durable cursor/replay。</li>
+<li>submit/status/decide/cancel。</li>
+<li>daemon建立/登記/清理worktree。</li>
+<li><b>自動skill清單：</b>掃描 <code>~/.agents/skills</code>、格式驗證、逐skill digest、整份清單digest；job記實際skill使用。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>Core/daemon restart可重接同attempt；stdout/stderr/terminal不依賴parent pipe。</li>
+<li>model mismatch hard fail；provider故障不拖垮無依賴claim。</li>
+<li><code>thala status</code> 的agent/model與實際可用性一致；discovery全程0付費呼叫。</li>
+<li><code>thala status</code> skill清單正確；新增skill後下一個job不重啟即可見；每job有實際skill使用紀錄。</li>
+<li>Windows Job Object / Linux process group行為fixture全通。</li>
+<li>Unix socket/Named Pipe query＋cursor補漏全通。</li>
+<li>builder不能自行換branch或另開未登記worktree。</li>
+</ul>
+</td>
+<td>不做pi production fallback；不做container production deployment；不做遠端主機。</td>
+</tr>
+<tr>
+<td><b>M4 — Single-container Docker Self-host Runtime</b></td>
+<td>主 agent</td>
+<td>
+<ul>
+<li>單一Thala image：tini＋daemon＋Core＋Codex＋Claude＋agy＋pi＋canonical skills＋Git/toolchain＋optional Hippo components。</li>
+<li>daemon啟動時與定期更新可用agent snapshot與skill清單snapshot。</li>
+<li>pi走Azure／LiteLLM profile；subscription-first fallback；weekly quota snapshot；5h狀態；每訂閱額度預留。</li>
+<li>minimum claim/API budget：reserve→bind→settle；root/claim成本基礎資料。</li>
+<li>attempt HOME/config/input isolation；credential最小化；candidate-test domain。</li>
+<li>Core hot release、C8-C/D。</li>
+<li>live merge queue CAS、V8 actual tree reconcile。</li>
+<li>GitHub conditional refresh、external API budget/backoff；Monitor只查local SQLite。</li>
+<li>C9 replacement installer與fence流程。</li>
+<li>doctor worktree/branch/ref/disk報告。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>C5、C6 execution subset、C8-A/B/C/D、C9全通。</li>
+<li>container restart不丟claim state；真死job才新attempt。</li>
+<li>candidate不能讀production state；build-id parity通過。</li>
+<li>Codex/Claude/agy/pi都能正確discover。</li>
+<li>移除credential、登入失效或quota變化後agent snapshot更新；盤點0付費呼叫。</li>
+<li>skill新增/更新後下一個job取得新清單snapshot且可重現。</li>
+<li>pi Azure／LiteLLM fallback可用且受API budget限制。</li>
+<li>GitHub conditional refresh不因Monitor查詢造成全量API耗盡。</li>
+<li>C9：fence → stop legacy → post-shutdown第二次authority scan → attempts/effects/process/writer皆為0 → 才允許delete。</li>
+</ul>
+</td>
+<td>不做多repo並行；不做JEV全面auto-adopt；不做遠端主機；不使用Docker socket。</td>
+</tr>
+<tr>
+<td><b>M5 — Bootstrap MVP Qualification / Same-repo Parallelism</b></td>
+<td>主 agent</td>
+<td>
+<ul>
+<li>至少8張真實development claims完整 submit→plan→build→verify→review→final approval→merge。</li>
+<li>至少一段時間同一repo同時進行3張以上claim；worktree/HOME/input互不干擾。</li>
+<li>merge queue依序ship；main前進時自動重建ship candidate，P4 conflict flow自動處理。</li>
+<li>每訂閱並行job上限與額度預留；budget/額度不可重複扣、不可超支。</li>
+<li><b>C7-A/B/C實跑：</b>clean merge但integration fail、approval後target再前進、merge strategy parity。</li>
+<li>JEV sizing/usage/model selection/cost/capability shadow machinery；<b>capability tier／reviewer至少比builder高一級</b>規則在RC驗證。</li>
+<li>first-review quality收集並進model evidence。</li>
+<li>GitHub conditional refresh與provider API budget真實運作。</li>
+<li>A→B至少一個dogfood案例；research multi-producer→integrate，並至少一個generate/select或pairwise樣本。</li>
+<li>direct-subagent matched benchmark：品質、merge成功率、介入、wall time、成本。</li>
+<li>故障注入：Core kill、daemon kill、full container restart、hot upgrade、provider/config corruption、selection mismatch、candidate production-state access、build-id mismatch、target movement、C9 concurrent claim。</li>
+<li>worktree lifecycle完整cleanup。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>C1～C9整合通過。</li>
+<li>至少8張claim；平均人工介入≤1；零介入≥75%；報<b>中位數、p90／最差10%</b>。</li>
+<li>直接DB/state/workspace救援=0；繞過Thala merge=0；#1302=0；Core/daemon restart丟job=0。</li>
+<li>同repo3+ claims並行無cross-talk；quota/budget不重複扣、不超支。</li>
+<li>8張claim＋故障注入後：孤兒worktree=0、殘留本地branch=0、殘留暫存ref=0；candidate ref 依 §17F.7 保留，GC 讀回測試通過。</li>
+<li><span class="v038">v0.3.10 更新</span> 量測規則依 §18.1 在試跑前凍結；cohort 內全部 claim 進分母。</li>
+<li>quality/merge success ≥ direct-subagent baseline；介入負擔更低；normalized cost ≤ 1.5× baseline（預設值，見 §18.1）。</li>
+<li>JEV shadow資料可稽核但不要求全面auto-adopt。</li>
+</ul>
+</td>
+<td>不做多repo merge queue；不做remote host；不把JEV shadow當已qualified。</td>
+</tr>
+<tr>
+<td><b>M6 — Replacement + Handoff / Consumer Migration</b></td>
+<td>主 agent執行cutover；完成後交給Thala</td>
+<td>
+<ul>
+<li>M5 PASS後執行C9 replacement。</li>
+<li>legacy admission/write fence；停止intake/schedulers/daemon/control endpoints。</li>
+<li>停服後第二次authority scan：所有legacy claims done/reject，active/pending jobs=0，未對帳git操作=0，unexpected writers/processes=0。</li>
+<li>確認writer無法自動復活後才刪legacy runtime/state/worktrees/branches；不archive、不migration。</li>
+<li>啟動單一production Thala container、clean SQLite、doctor、smoke claim、handoff marker。</li>
+<li>paulshaclaw／cockpit／bot改接monitor查詢與訂閱v1；Linux socket/Windows pipe；consumer以cursor斷線補漏，不import implementation。</li>
+<li>同repo兩張ready claim做merge queue smoke。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>C9 destructive cutover全流程通過：fence→stop→second scan→no writer→delete。</li>
+<li>任何未結案claim/job/git操作/writer存在時零破壞性刪除並停止。</li>
+<li>consumer restart/斷線後cursor補漏成功。</li>
+<li>new DB clean init，smoke claim成功，主agent可monitor與final approve。</li>
+<li>legacy worktree/state/branch清理完成。</li>
+</ul>
+</td>
+<td>不並存、不migration、不archive；handoff後主agent不直接實作一般roadmap。</td>
+</tr>
+<tr>
+<td><b>M7 — Thala 自我開發：Multi-repo + Qualified Intelligence</b></td>
+<td>Thala</td>
+<td>
+<ul>
+<li><b>第一項：</b>多repo並行與多repo merge queue。</li>
+<li>Windows完整end-to-end qualification。</li>
+<li>JEV各判斷點逐一qualified→auto-adopt＋continuous audit/hard/soft downgrade。</li>
+<li>Hippo深化；research/A→B production化。</li>
+<li>workflow深化：decomposition、nested child claims、generate/select、<b>tournament、quorum、any-of</b>。</li>
+<li>完整budget/root-cost analytics。</li>
+<li><b>PatchMUD</b> model evidence production use。</li>
+<li><b>Copilot與其他provider</b>擴充。</li>
+<li>container hardening、自我升級。</li>
+<li><b>受控主機多UID執行方式</b>（舊plan所稱trust-root能力）若仍有需求再做。</li>
+<li>paulshaclaw/monitor整合深化。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>多repo claims/merge queues互不干擾；仍共享正確global agent/quota/budget。</li>
+<li>每個JEV判斷點有獨立qualification與持續audit。</li>
+<li>所有新provider通過C5/C6。</li>
+<li>C1～C9持續regression green。</li>
+</ul>
+</td>
+<td>不做distributed Core、leader election、shared DB；不因進階workflow引入第二套runtime state machine。</td>
+</tr>
+<tr>
+<td><b>M8 — Remote Host</b></td>
+<td>Thala</td>
+<td>
+<ul>
+<li>遠端主機執行job、candidate傳遞、host×agent/model可用性與額度snapshot、remote cost。</li>
+<li>C5 selection parity、C6 fault isolation、C8 reattach延伸跨主機。</li>
+<li>單一Core/SQLite claim authority保持不變。</li>
+</ul>
+</td>
+<td>
+<ul>
+<li>斷線/restart/duplicate/late result/cancel失聯不破壞claim。</li>
+<li>遠端主機不能自行換model、改授權或改claim state。</li>
+<li>remote quota/cost與本地budget對帳一致。</li>
+</ul>
+</td>
+<td>不做distributed DB、multi-master、peer scheduling、leader election。</td>
+</tr>
+</table>
+<h3>18.1 <span class="v038">v0.3.10 更新</span> M5 量測規則凍結</h3>
+<p><span class="status derived">架構推導</span> P5 的數字若沒有固定分母，就能挑 8 張簡單的成功案例出關，把卡住的排除，R4 的 fake green 會在產品資格層重現。以下規則在 M5 試跑開始前寫進授權並凍結，試跑中不得更動：</p>
+<ul>
+<li><b>cohort：</b>M5 開始後提交的連續 claim，全部計入，不得挑選；直到至少 8 張到達 done／reject 才可出關。中途撤回的 claim 也計入分母並註明原因。</li>
+<li><b>分母：</b>所有提交，包括 reject、timeout、blocked、重開、break-glass 救援。重開同一個 issue 的 claim 併成同一個 work item，介入次數累加。</li>
+<li><b>時間上限：</b>每張 claim 的 wall time 上限預設 48 小時，超時計為失敗（進分母），不得以「還在跑」排除。</li>
+<li><b>介入分類表：</b>試跑前凍結。計入：手動重試、手動換 agent、接手、手動修 git、補資料、break-glass。不計入：提交 claim、最終核准、spec 本來就要問的判斷、P4 未 qualified 時的重新核准。</li>
+<li><b>對照組：</b>同期以直接 subagent 處理、相同 issue 類型與大小級距的 matched 樣本至少 8 張；品質評分規則（review 通過、回歸、重工次數）與成本正規化方式（每張 claim 的 token 與付費 API 成本，換算到同一價格表）試跑前凍結。</li>
+<li><b>成本門檻：</b>normalized cost ≤ 1.5× 對照組（預設值，Paul 可調）；交接後再持續壓到低於對照組。</li>
+<li><b>報表：</b>平均、中位數、p90、最差 10%，以及每張 claim 的介入明細；報表本身是 evidence，隨 M5 出關紀錄保存。</li>
+</ul>
+</section>
+<section id="s19"><h2>19. Replacement Install 與 Legacy Boundary</h2>
+<p><span class="status confirmed">Paul 已確認</span> 不並存、不migration、不封存；偵測到任何non-terminal legacy Work立即停止，沒有abandon-and-force shortcut。</p>
+<pre>inventory
+→ assert all legacy claim terminal
+→ stop/disable legacy services
+→ verify no legacy process alive
+→ remove legacy runtime/state/config/workspaces
+→ verify absence
+→ install Thala
+→ initialize clean SQLite
+→ doctor
+→ production smoke claim
+→ enable service</pre>
+<p><span class="status confirmed">Paul 已確認</span> legacy維護由另一個session/workstream負責，不在本plan。</p>
+<p><span class="status derived">架構推導</span> Thala只重用低階primitive；Forbidden legacy imports至少包含 manager/work_actions/registry/deck-combo runtime/legacy recovery/legacy evidence binding semantics。</p>
+<div class="callout"><span class="update">v0.3.2 更新</span>M6 replacement前不只要功能正確，還要通過 intervention/direct-subagent量化release gate；否則不得因「新架構已完成」就切production。</div>
+<h3>19.1 v0.3.3 更新：Replacement Fencing 流程</h3>
+<p><span class="v033">v0.3.3 更新</span>
+原本「先掃 terminal → stop service → delete」存在 TOCTOU；以下流程取代 destructive cutover 的實際順序：</p>
+<pre>1. acquire replacement installer lock
+2. establish legacy admission/write fence
+3. verify fence is effective on every known intake/mutation surface
+4. stop/disable legacy intake, schedulers, daemon and control endpoints
+5. wait for shutdown acknowledgement
+6. enumerate legacy state again from authoritative storage
+7. verify:
+     non-terminal claims = 0
+     active/pending attempts = 0
+     pending/unreconciled effects = 0
+     unexpected legacy processes/writers = 0
+8. if ANY check fails:
+     preserve all legacy state/workspaces
+     STOP replacement before destructive deletion
+9. verify no writer can restart automatically
+10. remove legacy runtime/state/config/workspaces
+11. verify absence
+12. install Thala
+13. initialize clean SQLite
+14. doctor
+15. production smoke
+16. enable Thala
+17. release replacement installer lock</pre>
+<div class="supersedes">
+<b>Destructive cutover invariant：</b>
+No destructive replacement step may begin while legacy mutation remains possible.
+只有 write/admission fence 已生效、服務已停、第二次 authority scan 成功、所有 writer/process/effect/attempt 都確認安全後，才允許刪除。
+</div>
+<p><b>失敗語意：</b>任何第二次掃描或 writer-dead 檢查失敗時，installer 必須保留資料並停止；因 Paul 已裁決 no archive，不能靠「先刪再救」。</p>
+<h3>19.2 v0.3.4 更新：Replacement 就是 MVP 正式交付</h3>
+<p><span class="v034">v0.3.4 更新</span>
+MVP 不先與 legacy production coexist。Docker Thala 在 M5 僅是 isolated RC/candidate instance；<b>M6 replacement install 本身就是 Bootstrap MVP 的正式交付與 handoff</b>。</p>
+<pre>main-agent builds bootstrap MVP
+→ isolated Docker RC qualification
+→ MVP gates PASS
+→ replacement fence / second scan / no writers
+→ remove legacy
+→ install stable Docker MVP
+→ clean production SQLite
+→ doctor + production smoke
+→ write handoff marker
+→ subsequent roadmap claims submitted to Thala</pre>
+<h3>19.3 v0.3.5 更新：Replacement 安裝物為單一 Thala Container</h3>
+<p><span class="v035">v0.3.5 更新</span>
+M6完成legacy destructive cutover後，安裝並啟動的是<strong>單一 production Thala container</strong>，不是多container runtime。Container內包含daemon、Core、harness、skills、Git/toolchain等；state/git/claim/releases使用persistent volumes。</p>
+<p>新container在legacy destructive delete完成前不得開放submit／claim intake；production smoke完成後才寫入handoff marker並開放後續claims。</p>
+<h3>19.4 v0.3.6 更新：replacement terminal check</h3>
+<p>第二次authority scan的「所有legacy工作都終止」統一解讀為：每張legacy claim都已明確done或reject；沒有第三種結案狀態。若任何claim仍running/waiting/blocked，或存在active job／未對帳git操作／writer，replacement停止且不刪資料。</p>
+</section><section id="s19a"><h2>19A. cortex dogfood 實戰數據與產品價值 Gate</h2>
+<p><span class="status fact">現況事實</span><b>來源：paulsha-cortex-74 整理的 dogfood 紀錄（2026-10-08）。</b></p>
+<table><tr><th>觀察</th><th>數據／現象</th></tr>
+<tr><td>10-06～08 的 12 張 run</td><td>共介入 79 次，平均 6.6 次／run。</td></tr>
+<tr><td>同批另一側 run</td><td>每張約 10～20 次介入。</td></tr>
+<tr><td>自行 merge</td><td>12 張沒有一張靠舊管線自行 merge；全部由 operator 在只剩 stale 的情況下代 merge。</td></tr>
+<tr><td>介入來源</td><td>約一成是品質問題，其餘主要是狀態機／執行控制問題。</td></tr>
+<tr><td>直接 subagent 對照</td><td>直接用 sonnet subagent 實作＋獨立複驗：46/46 成功。</td></tr></table>
+<h3>agent＋model 故障型態</h3><ul>
+<li>Codex：sandbox panic、reset時間藏在文字中未解析、harness config損壞後連續400。</li>
+<li>agy：brainstorm timeout、特定persona遇到403。</li>
+<li>Copilot：429後卡住。</li>
+<li>Claude reviewer：約3/4因省略Core自己可算的重複authority hashes而被schema判失敗。</li>
+<li>曾出現指定model未被實際使用。</li>
+<li>Builder曾自行切branch、刪seed進來的plan/input。</li></ul>
+<h3>Intervention Metric</h3>
+<p><span class="status derived">架構推導</span>正常submit/claim、final approval、issue本來要求的semantic Decision不算recovery intervention。manual retry/reassign、direct takeover、forced reconcile、manual git/state/evidence fix、bypass/override，以及因Thala malfunction新增的Decision都計入。</p>
+<pre>mean recovery interventions / claim &lt;= 1.0
+report median, p90, zero-intervention rate
+Thala intervention count &lt; direct-subagent baseline
+Thala normalized cost &lt; direct-subagent baseline
+quality / merge success &gt;= baseline</pre>
+<p>這些是 M6 正式發佈條件；direct-subagent不是旁證，而是Thala「值得存在」的產品價值基準。</p>
+<h3>External API Budget</h3>
+<p>GitHub/provider等外部API必須有budget、conditional request、incremental refresh與dependency scope。Monitor query只讀local SQLite；refresh不應隨每次UI查詢全量打API。外部API degraded只能讓真正依賴該snapshot的step waiting，不能全域freeze。</p></section>
+<section id="s20"><h2>20. v0.1 需求 R01～R28 對照</h2>
+<p><span class="status derived">架構推導</span>本表以 v0.1 第19章原始 R01～R28 為基準，逐條說明在 Thala 的保留、改變或延後。改變的主要原因是避免 R1～R5 重生，而不是刪除 10-07 的需求。</p>
+<table><tr><th>ID</th><th>v0.1 要求</th><th>狀態</th><th>Thala 對應／理由</th><th>里程碑</th></tr>
+<tr><td><b>R01</b></td><td>移除 Deck／Combo，責任回歸 Skill、Workflow、Persona。</td><td>保留但重新定義</td><td>§4、§5、§8；Deck/Combo 不進 Thala。Workflow 恢復為明確、可組合的一等宣告式概念；Skill 由 canonical skill store pin digest；Persona 與 agent＋model/shell 執行 分層。</td><td>M1/M3</td></tr><tr><td><b>R02</b></td><td>保留六類 workflow 及組合；開發主線不是所有任務的固定流程。</td><td>保留</td><td>§5；六種 workflow 皆為 typed first-class definitions，可巢狀／串接，但不得持有 runtime transition/retry state。</td><td>M1 起；M5 至少實跑 development、research integration、selection/comparison 範例</td></tr><tr><td><b>R03</b></td><td>主 Agent 調度全 Cortex；manager 管單一 issue。</td><td>改變</td><td>§4、§8、§15；Thala Core 是 deterministic authority；manager 降為語意顧問，只產 Proposal/判斷。主 agent／Orchestrator仍負責跨 claim 調度與最終 Decision。</td><td>M1/M3</td></tr><tr><td><b>R04</b></td><td>主 Agent 在 claim 前提供 OpenSpec spec 程度的目標與 驗收標準。</td><td>保留</td><td>§8、§9；對應 spec，驗收標準 以 驗收標準 表達；Planner不得直接修改 spec authority。</td><td>M3</td></tr><tr><td><b>R05</b></td><td>Claim 前使用 JEV skill 做 sizing／token 初估，區分預估與實際用量。</td><td>保留但加 qualification gate</td><td>§10、§16；JEV sizing與usage forecast各自離線→shadow→qualified→Policy auto-adopt；未 qualified/不可用時走 deterministic fallback並標低信心。</td><td>M3 建 contract；M5 shadow；M7 qualified enablement</td></tr><tr><td><b>R06</b></td><td>準備採先 A 後 B：有限批次準備額內探索；不足時另提有目標／驗收標準 的 research job，經 claim 授權後研究，再形成原開發 claim。</td><td>保留並具體化</td><td>§10；A=準備＋準備 scope 的 budget，不是 claim、不派 agent job；必要時提出 B research claim，產 blob candidate report，作為後續 spec 輸入後重新估算。</td><td>M3 contract；M5 dogfood</td></tr><tr><td><b>R07</b></td><td>依資源、嚴重度與負荷提出本輪工作；使用者決定或授權真正 claim。</td><td>保留</td><td>§6、§10、§15；manager/判斷 可提出 scheduling proposal；真正 submit/授權/Decision 仍由授權來源。</td><td>M3/M7</td></tr><tr><td><b>R08</b></td><td>Planner 展開做法、Builder 實作、Reviewer 驗證審查；依任務能力選模。</td><td>保留但解耦 harness</td><td>§8、§11；Persona 是角色、agent＋model=harness+model、shell 執行=執行環境。任意合格 agent＋model 可承擔任意 Persona。</td><td>M3/M4</td></tr><tr><td><b>R09</b></td><td>主 Agent 可監控進度、接收指令，在卡關或需裁決時接手。</td><td>保留並改協定</td><td>§15；Thala monitor 查詢與訂閱 提供 query＋durable event cursor；外部 agent 被喚醒後 query/decide。</td><td>M4 foundation；M6 consumer migration</td></tr><tr><td><b>R10</b></td><td>主 Agent 離線時，PR 與 GitHub review fixed 後正常等待，不要求自動喚醒或合併。</td><td>保留</td><td>§7；derived condition awaiting_approval。通知可以喚醒外部 agent，但 absence 不改 state，不能 auto-merge。</td><td>M1/M5</td></tr><tr><td><b>R11</b></td><td>主 Agent 確認 PR 符合 issue 目的且無 overdesign，再歸檔與合併。</td><td>保留</td><td>§7、§15；Delivery判斷 可供參考，真正 delivery Decision 綁定 spec＋candidate＋evidence summary。</td><td>M5</td></tr><tr><td><b>R12</b></td><td>派工後主 Agent 可清空 context；持久化交接仍足以恢復。</td><td>保留</td><td>§4、§7、§11、§12；SQLite canonical state＋immutable records＋job binding，無聊天 context 依賴。</td><td>M1/M4</td></tr><tr><td><b>R13</b></td><td>發現可用 agent／模型，認證由 agent／runtime 管理，避免逐一人工維護 key。</td><td>保留</td><td>§11；agent 介面.discover() 回 capability/credential availability；secret 不進 claim state。</td><td>M4</td></tr><tr><td><b>R14</b></td><td>支援多種 API 與 System One 模型，不寫死 JEV。</td><td>保留</td><td>§16；JEV 判斷介面 是介面，JEV 是 qualified implementation之一；其他 provider可後接。</td><td>M3/M7</td></tr><tr><td><b>R15</b></td><td>Job 可依 claim 預授權使用本輪保留額；此 A 與 R06 的 A/B 無關。</td><td>保留並拆 grant</td><td>§4、§10；claim 的 授權 與 claim 前 準備 的 準備 scope 的 budget 分離。</td><td>M1/M3</td></tr><tr><td><b>R16</b></td><td>開發 API fallback 前提為所有訂閱用量均耗盡；集合範圍見 Q1。</td><td>保留；唯一待 Paul 裁決為 denominator</td><td>§17 D01；API fallback 必須經 Policy，RPM/TPM 不算耗盡。</td><td>M4/M7</td></tr><tr><td><b>R17</b></td><td>RPM／TPM 限流時暫停後 resume，不能視為訂閱耗盡。</td><td>保留</td><td>§7；resource scheduling 產 waiting，以 Core clock 重查，不切 paid API。</td><td>M1/M4</td></tr><tr><td><b>R18</b></td><td>提供訂閱／API 用量、5h／weekly 等限制、成本與異常資訊。</td><td>保留</td><td>§7、§15；Quota/usage 為 snapshot；status/query 暴露可用、未知、等待、reset、actual cost。</td><td>M4</td></tr><tr><td><b>R19</b></td><td>Copilot request 制另設用量策略，利用 one-shot 特性而不省略驗收。</td><td>延後 provider 接入，但語意保留</td><td>§11、§18；agent＋model capability/usage kind 可表達 request-based provider；Copilot adapter 在 post-cutover provider expansion。</td><td>Deferred 至 M7</td></tr><tr><td><b>R20</b></td><td>System One 只做選模、sizing／拆分判斷、成本與能力評估，不開發。</td><td>保留但 authority 更嚴格</td><td>§16；System One=JEV 判斷介面。只有 qualification＋Policy 允許時，Core才 deterministic promotion為 Decision；不產 candidate。</td><td>M3/M5/M7</td></tr><tr><td><b>R21</b></td><td>必備 OpenSpec、Superpowers、JEV／System One、conventions、Cortex usage、對抗 review；適用交付包含 preflight-ci。</td><td>保留但改 canonical skill 模型</td><td>§9；全部 harness 從 ~/.agents/skills 解析 canonical skill，Plan/stage 契約 pin content digest。缺少現有 skill 的能力須在 M3 前建立 Thala 對應 skill。</td><td>M3 exit gate</td></tr><tr><td><b>R22</b></td><td>對抗 review 最多 8 輪，通過即停。</td><td>保留</td><td>§7；授權 上限=8；輪次由 accepted Reviewevidence/job事實推導，超限→blocked＋向主 agent 提問。</td><td>M1/M5</td></tr><tr><td><b>R23</b></td><td>首次 Reviewer review 必須評 code quality，回饋後續選模微調。</td><td>保留並分階段</td><td>§16；第一份 accepted Reviewevidence 保存 quality observation；先作 evidence，JEV/selector只有 qualification達標才使用。</td><td>M3 data contract；M5 collection；M7 qualified use</td></tr><tr><td><b>R24</b></td><td>整合 Hippo，Agent 回報採用與否及不採用原因，供成效評估。</td><td>保留且 optional</td><td>§16；memory 介面/Nullmemory 介面；Hippo走process boundary；有送記憶才要求 memory_dispositions。</td><td>M3 contract；M4 integration</td></tr><tr><td><b>R25</b></td><td>Claim 建立階段 checklist，由 Cortex 更新資格；退回撤銷受影響資格。</td><td>改變</td><td>§6、§7；不保存 mutable checklist/phase。驗收標準＋evidence applicability 即為唯一資格，UI checklist只是projection。</td><td>M1/M2</td></tr><tr><td><b>R26</b></td><td>處理錯誤與中止；resume 保留任務承諾、有效成果及歷史，不漂移。</td><td>保留但移除 resume action</td><td>§6、§11；reconcile＋manager 程式判定下一步 自然恢復；job generation、stale result、git 操作 reconcile；不暴露 retry/rechain/resume正常指令。</td><td>M1/M4</td></tr><tr><td><b>R27</b></td><td>YAML／規格化語意交接可對應 JEV；驗收定義與 runtime 狀態分離。</td><td>保留但格式不綁 YAML</td><td>§4、§5、§6、§10；spec/Workflow/stage 契約/判斷 都 typed/versioned；wire/serialization格式屬實作細節。</td><td>M1/M3</td></tr><tr><td><b>R28</b></td><td>Bundled container 支援部署及 Cortex 自身開發驗證；外部主 Agent 保持獨立。</td><td>保留但後移</td><td>§11、§18；shell 執行保留 container 執行，replacement production先以雙平台 local runtime成立，再依 use case接 container。</td><td>Deferred 至 M7</td></tr>
+</table><h3>20.1 v0.3.2 更新：受 R15 影響條目</h3>
+<table><tr><th>ID</th><th>v0.3.2 狀態</th><th>更新後對應</th></tr>
+<tr><td>R03</td><td>保留但責任修正</td><td>主agent決定本輪issue與本輪budget；manager只提判斷。</td></tr>
+<tr><td>R08</td><td>保留並強化</td><td>Persona≠harness；capability tier；Reviewer預設比Builder高一級；C5 selection parity。</td></tr>
+<tr><td>R09</td><td>保留並補takeover</td><td>monitor 查詢與訂閱＋durable cursor＋blocked/Decision；必要時frozen execution package＋external attempt。</td></tr>
+<tr><td>R13</td><td>保留</td><td>discover()＋credential availability；API型 pi 提前M4。</td></tr>
+<tr><td>R15</td><td>保留並合併名詞</td><td>所有準備/本輪/claim/provider/API額度統一用budget(scope)。</td></tr>
+<tr><td>R16</td><td>被Paul新裁決取代</td><td>「全部訂閱制週用量低於10%就換pi」；qualified-active與unknown兩點解讀待Paul確認。</td></tr>
+<tr><td>R18</td><td>保留並擴充</td><td>weekly remaining/reset/unknown＋reserve/bind/settle＋root cost＋異常隔離。</td></tr>
+<tr><td>R19</td><td>provider仍M7，但usage語意提前</td><td>request-based usage/cost capability自M4可表達；Copilot adapter本身M7。</td></tr>
+<tr><td>R20</td><td>完整補回</td><td>JEV用途擴成 sizing、usage、selection、cost-control、model-capability五種。</td></tr>
+<tr><td>R21</td><td>保留並強化</td><td>canonical skill digest pinning；conventions/preflight同時是ship checks；PatchMUD model-evidence skill補回。</td></tr>
+<tr><td>R23</td><td>保留並接正式feedback path</td><td>first-review quality→model evidence→JEV selection qualification；qualified後才正式影響排序。</td></tr>
+<tr><td>R26</td><td>保留並強化</td><td>Execution daemon使Core restart不殺job，優先reattach；C8。</td></tr>
+<tr><td>R27</td><td>保留並擴充</td><td>stable 驗收標準 IDs、optional Gherkin、typed JEV fields；ACP是executor transport capability。</td></tr>
+<tr><td>R28</td><td>仍Deferred到M7</td><td>Container/受控主機執行方式維持shell 執行擴充；不阻塞M4雙平台local＋pi。</td></tr></table>
+<h3>20.1 v0.3.6 更新：P1～P5 對 R01～R28 的影響</h3>
+<table>
+<tr><th>R</th><th>更新</th></tr>
+<tr><td>R03</td><td>取消manager；manager=管理單一claim的程式＋JEV。persona只剩planner/builder/reviewer。</td></tr>
+<tr><td>R05/R20</td><td>JEV依判斷點qualification；涵蓋sizing/token/選模/cost/model能力，以及review分類、failure分類、PR留言、conflict scope判斷。</td></tr>
+<tr><td>R08</td><td>agent＋model執行persona；job直接跑bash/PowerShell，不另設執行後端概念。</td></tr>
+<tr><td>R16/R17/R18</td><td>訂閱按manager選模順序逐一fallback；單一訂閱weekly&lt;10%即看下一訂閱；全部都低於10%才pi；未知不算低於10%，RPM/TPM只waiting，5h耗盡暫定下一訂閱。</td></tr>
+<tr><td>R25/R26</td><td>結案只done/reject；mutable checklist仍不恢復；restart/resume由daemon＋job重接與下一步判定完成。</td></tr>
+<tr><td>R27</td><td>驗收標準/optional Gherkin/typed JEV fields保留；不使用AC或另一套內部型別名稱。</td></tr>
+<tr><td>R28</td><td>單一Thala container同時作部署、修改、測試、開發空間。</td></tr>
+</table>
+<h3>20.2 v0.3.7 更新：追加裁決對 R01～R28 的補強</h3>
+<table>
+<tr><th>R</th><th>補強</th></tr>
+<tr><td>R08</td><td>agy恢復MVP；M3需discover，M4進container與fallback鏈。</td></tr>
+<tr><td>R13</td><td>agent discovery正式化：M3回報安裝/版本/model/login/quota-readable/skill支援，M4 daemon定期形成可用agent snapshot。</td></tr>
+<tr><td>R16～R18</td><td>MVP加入每訂閱額度預留，支援同repo多claim並行時不重複扣、不超支。</td></tr>
+<tr><td>R19</td><td>Copilot仍後續；agy不再延後。</td></tr>
+<tr><td>R26</td><td>新增worktree中斷清理與daemon啟動prune，避免restart後留下爛尾。</td></tr>
+<tr><td>R28</td><td>M5包含同repo多claim並行；M7第一項擴成多repo並行與多repo merge queue。</td></tr>
+</table>
+
+<h3>20.3 v0.3.8 更新：自動 skill 清單對既有需求的補強</h3>
+<table>
+<tr><th>R</th><th>補強</th></tr>
+<tr><td>R21</td><td>不只pin persona required skills；每個job取得完整skill清單snapshot，required skills強制載入，其他由agent自行判斷，並記錄實際使用。</td></tr>
+<tr><td>R13</td><td>agent discovery與skill discovery在M3/M4同時成為正式交付：status同時反映可用agent/model與skill清單。</td></tr>
+<tr><td>R26</td><td>daemon restart後除job重接，也要重建worktree與skill/agent snapshot的一致視圖，不讓爛尾或舊清單污染新job。</td></tr>
+</table>
+</section>
+<section id="s21"><h2>21. Paul 已確認需求 Traceability</h2>
+<table><tr><th>Paul 已確認</th><th>Thala 對應</th></tr>
+<tr><td>六種Workflow是一等、可組合概念</td><td>§5 typed declarative Workflow＋V5；M1 schema，M5 samples，M7 deeper expansion。</td></tr>
+<tr><td>正確性有保證時sizing/token/選模都用JEV</td><td>§13 per-use-case qualification＋Core deterministic promotion；M5 shadow，M7 qualified enablement。</td></tr>
+<tr><td>所有harness使用 ~/.agents/skills</td><td>§9 canonical store＋digest pinning＋adapter materialization；M3/M4。</td></tr>
+<tr><td>監控供外部query/觸發agent並供paulshaclaw</td><td>§15 Thala monitor 查詢與訂閱＋durable cursor；M4 foundation，M6 consumer migration。</td></tr>
+<tr><td>merge前等主agent確認</td><td>§7 awaiting_approval＋Decision。</td></tr>
+<tr><td>對抗review 8輪</td><td>§7 授權 limit＋blocked/向主 agent 提問。</td></tr>
+<tr><td>Persona/agent＋model/shell 執行分層</td><td>§8/§11。</td></tr>
+<tr><td>Rust＋SQLite、雙平台</td><td>§11/§12；M1起CI雙平台。</td></tr>
+<tr><td>Hippo optional</td><td>§16 memory 介面/Nullmemory 介面。</td></tr>
+<tr><td>replacement、不並存、不migration、不archive</td><td>§19／M6。</td></tr>
+<tr><td>未來remote worker、單一authority</td><td>§14／M8。</td></tr>
+</table>
+<h3>21.1 v0.3.2 新增／修正 Traceability</h3>
+<table><tr><th>Paul 已確認事項</th><th>Thala 對應</th></tr>
+<tr><td>「全部訂閱制週用量低於10%就換pi(azure/litellm api)」</td><td>M4新增pi API adapter＋weekly subscription quota observation；qualified-active/unknown解讀另列待確認。</td></tr>
+<tr><td>主agent是全域調度者</td><td>主agent決定本輪issue與本輪budget；manager只建議，不取得跨claim authority。</td></tr>
+<tr><td>模型能力級距／Reviewer應比Builder更強</td><td>capability tier＋evidence revision；Reviewer&gt;Builder policy，由JEV/PatchMUD evidence支援。</td></tr>
+<tr><td>Monitor支援六種workflow進度</td><td>monitor 查詢與訂閱 query暴露derived workflow progress；不保存mutable progress authority。</td></tr>
+<tr><td>主agent卡關時可接手</td><td>blocked/Decision＋external attempt takeover path；仍走同一acceptance boundary。</td></tr></table>
+<h3>21.1 v0.3.5 更新：單一容器自我開發裁決</h3>
+<p><span class="v035">v0.3.5 更新</span>
+<span class="status confirmed">Paul 已確認</span>
+「整個 thala 放進一個 container 裡進行修正、測試及開發」。對應：§17C 單一container topology、§17D candidate execution domain、§18.5 M3～M6、C8-A～D。</p>
+<h3>21.2 v0.3.6 更新：2026-10-08 P1～P5 裁決</h3>
+<ul>
+<li><span class="status confirmed">Paul 已確認</span> 不設內部型別；程式碼、文件、CLI使用同一套既有名稱。</li>
+<li><span class="status confirmed">Paul 已確認</span> persona只剩planner、builder、reviewer；manager是管理單一claim的程式＋JEV。</li>
+<li><span class="status confirmed">Paul 已確認</span> JEV依窄判斷點qualification；private repo比照其他agent處理，不特別退讓或識別化。</li>
+<li><span class="status confirmed">Paul 已確認</span> claim結案只有done/reject，reject必須附reason；所有驗收標準hip前完成。</li>
+<li><span class="status confirmed">Paul 已確認</span> 訂閱逐一fallback；該訂閱weekly&lt;10%看下一訂閱，API最後。</li>
+<li><span class="status confirmed">Paul 已確認</span> 先A後B方案。</li>
+<li><span class="status confirmed">Paul 已確認</span> target tip前進時，自己的work-diff/spec/candidate不變且新ship candidate全部gate重跑通過，可沿用final approval。</li>
+<li><span class="status confirmed">Paul 已確認</span> conflict由builder解、reviewer審、JEV判scope是否改變、gate全重跑；不用主agent處理普通conflict。</li>
+<li><span class="status confirmed">Paul 已確認</span> MVP gate：8張、平均介入≤1、零介入≥75%、品質/merge成功率不低於subagent baseline、成本不明顯更差。</li>
+</ul>
+<h3>21.3 v0.3.7 更新：2026-10-08 追加裁決</h3>
+<ul>
+<li><span class="status confirmed">Paul 已確認</span> 同一repo多claim並行進M5；多repo並行／多repo merge queue進M7。</li>
+<li><span class="status confirmed">Paul 已確認</span> 每個job用git worktree，daemon建立/登記/清理；claim結案後worktree/branch/ref必須歸零。</li>
+<li><span class="status confirmed">Paul 已確認</span> 可用agent自動偵測是M3/M4正式交付項目，且不得用付費呼叫探測。</li>
+<li><span class="status confirmed">Paul 已確認</span> agy進MVP；MVP agents = Codex、Claude、agy（訂閱）＋pi（API）。</li>
+</ul>
+
+<h3>21.4 v0.3.8 更新：自動 skill 清單裁決</h3>
+<ul>
+<li><span class="status confirmed">Paul 已確認</span> daemon啟動時與定期掃描 <code>~/.agents/skills</code>，形成可重現的skill清單snapshot。</li>
+<li><span class="status confirmed">Paul 已確認</span> 每個job拿完整skill清單；persona required skill強制載入，其餘由agent自行判斷。</li>
+<li><span class="status confirmed">Paul 已確認</span> 新增skill不需重啟；下一個job即可取得新的清單snapshot。</li>
+<li><span class="status confirmed">Paul 已確認</span> 每個job記錄實際使用的skills，供後續成本／品質／JEV分析。</li>
+<li><span class="status deferred">Deferred</span> 由planner/JEV在plan階段挑skill子集，等實際使用資料證明context成本是問題再考慮。</li>
+</ul>
+</section><section id="s21a">
+<h2>21A. P1～P5 已裁決</h2>
+<p><span class="v036">v0.3.6 更新</span>
+本章不再有待 Paul 確認項目；P1～P5 已於 2026-10-08 全部定案。</p>
+<h3>P1 — 名詞政策：已裁決</h3>
+<p><span class="status confirmed">Paul 已確認</span>
+不設內部型別；程式碼、文件、CLI一律使用同一套既有詞。驗收條件統一稱「驗收標準」。persona只有planner、builder、reviewer；manager改指管理單一claim的程式＋JEV。job直接在shell執行，不另設執行後端概念。</p>
+<h3>P2 — 訂閱與 API fallback：已裁決</h3>
+<p><span class="status confirmed">Paul 已確認</span>
+當前任務可用的訂閱agent依manager選模順序逐一嘗試；某訂閱weekly remaining&lt;10%就下一個；全部可用訂閱都&lt;10%才用pi API。額度未知不算低於10%；RPM/TPM只等待；5h用量耗盡暫定視為該訂閱暫時不可用，下一個訂閱。</p>
+<h3>P3 — 先 A 後 B：已裁決</h3>
+<p><span class="status confirmed">Paul 已確認</span>
+A是claim前準備，不派agent job；B是research claim。準備budget快用完時問主agent，不自動開研究。研究結果只作development spec輸入，由主agent決定是否採納並重新估算。</p>
+<h3>P4 — main 前進與 final approval：已裁決</h3>
+<p><span class="status confirmed">Paul 已確認</span>
+採條件式沿用：</p>
+<ul>
+<li>final approval綁work-diff＋spec＋source candidate。</li>
+<li>target tip前進但自己的修改不變：建立新ship candidate、全部必要gate重跑；通過即可沿用approval。</li>
+<li>自己的修改改變：重新final approval。</li>
+</ul>
+<h4>Conflict flow</h4>
+<ol>
+<li>manager程式在形成ship candidate時偵測conflict。</li>
+<li>派builder job解conflict，只改衝突相關部分；agent＋model照一般選模。</li>
+<li>reviewer只審相對於先前核准版本的conflict-resolution diff。</li>
+<li>JEV判斷「是否只解衝突，沒有改claim目的/scope」。</li>
+<li>新的ship candidate全部必要gate重跑。</li>
+<li>reviewer通過＋JEV判scope未變 → 沿用approval、merge；reviewer退回 → builder重解並計入8輪；JEV判scope改變或JEV不可用 → 問主agent重新核准。</li>
+</ol>
+<p><span class="v038">v0.3.10 更新</span> <span class="status derived">架構推導</span> 裁決不變，補機械定義，避免「自己的修改改變就重新核准」與「conflict 解法可沿用」被讀成互斥：</p>
+<ul>
+<li>一般規則：work-diff 改變 → 重新 final approval。conflict flow 是這條規則唯一的受限例外。</li>
+<li><b>resolution surface：</b>Core 先以 merge driver 算出自動 three-way merge 的結果與衝突 hunk 清單；builder 的解法與自動合併結果的差異，必須完全落在這些衝突 hunk 之內（檔案與區段都是）。差異落在 hunk 之外，一律視為「自己的修改改變」，走重新核准，不問 JEV。</li>
+<li>JEV 的判斷點只負責 hunk 之內的語意：是否只解衝突、沒有改 claim 目的或 scope。該判斷點未 qualified 或不可用時問主 agent（已裁決）。</li>
+<li>沿用不是改寫原核准，而是新增一筆派生核准紀錄，綁定：原 final approval、新 source candidate、conflict-resolution diff、reviewer evidence、JEV 判斷（含 qualification 版本）、claim 授權。原核准紀錄不動（V1）。</li>
+<li>M5 的「conflict flow 自動處理」只在該 JEV 判斷點已 qualified 時才計為自動；未 qualified 時主 agent 的重新核准算正常決定，不算人工介入。</li>
+</ul>
+<h3>P5 — MVP 出關門檻：已裁決</h3>
+<p><span class="status confirmed">Paul 已確認</span></p>
+<ul>
+<li>至少8張真實development claim在Docker container內走完。</li>
+<li>平均人工介入≤1；零介入≥75%；另列中位數與最差10%。</li>
+<li>只算主agent不得不救的動作；正常submit/final approval/spec問題不算。</li>
+<li>直接修DB/state/workspace、不經Thala merge、#1302測錯對象、daemon/Core restart丟job，全部必須為零。</li>
+<li>品質/merge成功率不得低於直接subagent；介入更低；成本不得明顯較差。</li>
+</ul>
+
+<h3><span class="v036">v0.3.9 還原</span> P1～P5 裁決後的完整落地細節</h3>
+<p><b>P1 名詞政策：</b>程式碼、文件、CLI只用同一套既有名詞；若現有詞無法定義真正必要的行為，要先提出Paul討論，不得自行創新產品術語。persona只有planner/builder/reviewer；manager是管理單一claim的程式＋JEV。</p>
+<p><b>P2 fallback：</b>manager依能力級距＋JEV排序當前可用訂閱agent；某訂閱weekly剩餘&lt;10%就下一個，全部可用訂閱都&lt;10%才pi API。unknown不算低於10%；RPM/TPM只waiting；5h視窗耗盡暫定下一訂閱。</p>
+<p><b>P3 先A後B：</b>A不派agent job，使用準備scope budget；資訊不足、低confidence、需多方研究、red sizing可提出B。準備budget快用完時必須問主agent「研究／縮範圍／停止」，不能自動開research claim。B結果只作development spec輸入。</p>
+<p><b>P4 final approval：</b>approval綁work-diff＋spec＋source candidate。target前進而自己的修改不變，新ship candidate重跑gate全通可沿用approval。若conflict：builder只解衝突部分→reviewer只審相對先前核准版本的conflict diff→JEV判斷是否只解衝突且未改目的/scope→新ship candidate所有gate重跑。reviewer通過且JEV判scope未變可沿用approval；reviewer退回計入8輪；JEV判scope改變或不可用則問主agent重新核准。</p>
+<p><b>P5 MVP Gate：</b>至少8張真實development claim；平均人工介入≤1；零介入≥75%；另列中位數與最差10%／p90。直接改DB/state/workspace救援、繞過Thala merge、#1302測錯對象、Core/daemon restart丟job都必須為0。相較direct subagent：品質/merge成功率不得較低，介入負擔較低，成本不得明顯較差。</p>
+</section>
+<section id="s22"><h2>22. Open Implementation Questions</h2>
+<p>除 §17 D01 外，以下只屬實作選型，不再是架構裁決：</p><ul>
+<li>Git：system git CLI、gix或局部混用。</li><li>SQLite migration runner細節。</li><li>Rust async策略/Tokio是否必要。</li><li>Windows service與Linux service具體機制。</li><li>wire framing/encoding（JSON/CBOR等）。</li><li>M8 remote transport與machine auth。</li><li>candidate 傳遞 temporary ref/layout。</li><li>GitHub API typed client vs anti-corruption CLI。</li><li>gate實際檔名/schema。</li><li>Persona/Skill packaging。</li><li>Hippo local process protocol。</li><li>Codex/Claude/agy capability schema。</li><li>JEV qualification threshold的具體統計門檻與rolling window。</li><li>notification retention/cursor compaction。</li><li>replacement installer如何避免半舊半新healthy狀態。</li></ul>
+<div class="callout"><span class="update">v0.3.2 更新</span>本章 v0.3.1 開頭「除 §17 D01 外」已被新裁決取代。架構層只剩 §21A 三項待 Paul 審閱／確認；其餘仍是實作選型。新增實作問題包括：execution daemon的雙平台service機制、pi Azure/LiteLLM profile schema、weekly quota provider parser、GitHub API budget數值、model capability tier與PatchMUD score mapping、direct-subagent benchmark cohort與normalization。</div>
+<h3>22.1 v0.3.3 新增實作問題</h3>
+<ul>
+<li>legacy admission/write fence 如何在舊 CLI、daemon、scheduler、control endpoints 間實現「共同 fail-closed」；不能只靠 chmod state dir。</li>
+<li>GitHub/其他forge是否提供足夠的 target-tip CAS；若沒有，採哪種 protected ref update / local merge push機制。</li>
+<li>merge-commit / squash / rebase 各strategy如何生成可預測 delivery result tree，並如何reconcile actual merged tree。</li>
+<li>execution daemon在Linux/Windows的handle persistence與Core restart reattach細節。</li>
+</ul>
+<h3>22.2 v0.3.4 新增實作問題</h3>
+<ul>
+<li>daemon 如何以 Docker labels＋SQLite metadata 做跨restart rediscovery與去重。</li>
+<li>Docker Core／daemon images 的build/publish/pin方式，以及production stable image digest如何記錄。</li>
+<li>candidate-test image的build-id格式與C4 fixture如何驗證「實際執行的就是candidate」。</li>
+<li>credential mounts如何做到provider-specific、read-only、attempt-scoped。</li>
+<li>未來如何把daemon的Docker daemon高權限收斂成更小的runtime control surface。</li>
+<li>production image promotion／blue-green self-upgrade應如何另立claim與roll back；MVP明確不把merge等同upgrade。</li>
+</ul>
+<h3>22.3 v0.3.5 新增實作問題</h3>
+<ul>
+<li>PID 1 / tini 與 daemon 的subreaper、signal forwarding、zombie reaping設定。</li>
+<li>Linux上如何安全實作跨UID process-group inspect/cancel，並將daemon capability最小化。</li>
+<li><code>process_start_time</code> 的跨平台取得方式與PID reuse驗證。</li>
+<li>job如何原子寫terminal envelope，daemon/Core如何避免重複harvest。</li>
+<li><code>runtime_instance_id</code> 的生成、保存與full-container restart判定。</li>
+<li>credential source mount到attempt HOME的copy/materialize/清理語意。</li>
+<li>Core versioned release directory的immutable enforcement、atomic pointer implementation與rollback。</li>
+<li>哪些變更算 Core-only hot upgrade、哪些變更必須daemon/container drain。</li>
+</ul>
+<h3>22.4 v0.3.6 更新：架構裁決狀態</h3>
+<p><span class="v036">v0.3.6 更新</span>
+P1～P5已全部定案；本章剩餘項目都是實作選型，不再有待Paul確認的架構題。若實作發現既有統一名稱無法清楚表達某個真正必要的新行為，必須先提出討論，不能自行創新產品術語。</p>
+<h3>22.5 v0.3.7 更新：實作層問題</h3>
+<ul>
+<li>不同harness如何以免費方式讀weekly quota／5h狀態，以及unsupported時status如何表達。<span class="v038">v0.3.10 更新</span> 語意已由 §17.2 判定表定案，剩下的是各 harness 的讀取實作。</li>
+<li>每個訂閱的並行slot reservation如何和cost reservation共享transaction，避免同時重複占用。</li>
+<li>worktree branch/暫存 ref命名與SQLite uniqueness規則。</li>
+<li>daemon crash後worktree reconciliation的刪除安全條件，避免誤刪仍屬active job的workspace。<span class="v038">v0.3.10 更新</span> 已由 §17F.4 四條件定案，不再是開放問題。</li>
+<li>多repo並行於M7時，如何在同一全域budget/agent pool下公平排程而不建立第二套state authority。</li>
+</ul>
+
+<h3>22.6 v0.3.8 更新：skill 清單與worktree實作問題</h3>
+<ul>
+<li>skill manifest最小格式：名稱／說明的來源欄位、digest計算範圍，以及symlink內容如何canonicalize。</li>
+<li>skill清單snapshot的穩定排序與整份digest算法。</li>
+<li>job如何機械記錄「實際使用skill」：harness callback、skill wrapper或adapter觀測。</li>
+<li>skill掃描週期與filesystem change detection是否只用polling，避免新增另一個複雜watch subsystem。</li>
+<li>worktree cleanup transaction如何確保「commit先由candidate ref保留，再刪worktree」不出現commit遺失的TOCTOU。</li>
+</ul>
+<h3>22.7 <span class="v038">v0.3.10 更新</span> 新增實作問題</h3>
+<ul>
+<li>thala-init 用極小 Rust binary 還是 shell 迴圈；重啟 backoff 與次數上限的預設值。</li>
+<li>release manifest 的格式與簽章；schema 版本範圍如何與 SQLite <code>user_version</code> 對應。</li>
+<li>migration 前備份用 <code>VACUUM INTO</code> 還是 backup API；備份保留幾份。</li>
+<li>各 provider 的 merge receipt 來源：GitHub merge API 的 sha、本機 merge 的 commit；receipt 遺失時的重查流程。</li>
+<li>衝突 hunk 清單的取得方式（<code>git merge-tree</code> 的衝突輸出或等價），以及 resolution surface 檢查的實作。</li>
+<li>candidate ref 的命名、保留到期的掃描週期，以及引用檢查（evidence、子 claim、JEV 資料集）的查詢。</li>
+<li>M5 cohort 與介入分類表寫進授權的格式；對照組樣本的配對規則。</li>
+</ul>
+</section>
+<div class="footer">paulsha-thala Refactor Plan v0.3.8 · 2026-10-08 · Traditional Chinese single-file HTML</div>
+</div></body></html>

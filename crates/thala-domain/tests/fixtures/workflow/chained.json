@@ -1,0 +1,11 @@
+{
+  "kind":"multi_producer_integrate","version":1,
+  "producers":[
+    {"name":"p1","persona":"builder","input":"spec","output":"candidate"},
+    {"name":"p2","persona":"builder","input":{"candidate_of":"p1"},"output":"candidate"},
+    {"name":"integrator","persona":"builder","input":{"candidate_of":"p2"},"output":"candidate"}
+  ],
+  "children":[],"fan_in":{"all_of":{"of":["producers"]}},
+  "params":{"multi_producer_integrate":{"integrator":"integrator"}},
+  "bindings":[{"from":{"producer":"integrator"},"satisfies":["AC-1"]}]
+}

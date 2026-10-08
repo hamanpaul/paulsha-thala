@@ -10,6 +10,10 @@ pub const UNIFIED_NAMES: &[(&str, &str, &str)] = &[
     ("issue", "Claim.issue", "claims.issue_ref"),
     ("claim", "Claim", "claims"),
     ("claim", "ClaimId", "claims"),
+    ("branch", "BranchName", "—"),
+    ("child", "ChildName", "—"),
+    ("gate revision", "GateRevision", "plans.content_json"),
+    ("fan-in set", "FanInSet", "workflows"),
     ("spec", "Spec", "specs"),
     ("spec", "SpecId", "specs"),
     ("spec", "SpecVersionRef", "specs"),
@@ -53,6 +57,22 @@ pub const UNIFIED_NAMES: &[(&str, &str, &str)] = &[
     ("ship candidate", "ShipCandidate", "ship_candidates"),
     ("ship 綁定", "ShipBinding", "ship_candidates"),
     ("evidence", "Evidence", "evidence"),
+    ("evidence subject", "EvidenceSubject", "evidence"),
+    ("evidence freshness", "FreshnessRule", "evidence"),
+    ("launch refusal", "LaunchRefusal", "jobs"),
+    ("git history relation", "Relation", "—"),
+    ("merge preview", "MergePreview", "—"),
+    ("conflict hunk", "ConflictHunk", "ship_candidates"),
+    ("conflict information", "ConflictInfo", "ship_candidates"),
+    (
+        "skill validation",
+        "SkillValidation",
+        "snapshots(kind='skill_list')",
+    ),
+    ("JEV completeness", "Completeness", "specs.content_json"),
+    ("selection contract", "SelectionContract", "workflows"),
+    ("comparison schedule", "ComparisonSchedule", "workflows"),
+    ("binding source", "BindingSource", "workflows"),
     ("evidence", "Applicability", "evidence"),
     ("snapshot", "Snapshot", "snapshots"),
     ("snapshot", "SnapshotKind", "snapshots"),
@@ -112,14 +132,10 @@ pub const SUFFIX_WHITELIST: &[&str] = &[
     "Producer",
 ];
 
-/// 整名白名單（規格 §3 第 5 點第 1 款、§3 第 4 點）：§4 宣告的 pub 型別清單（共 139 個），
-/// 並含規格 §3 明列的 `Seq`／`Digest`／`Surface`。
+/// 整名白名單（規格 §3 第 5 點第 1 款、§3 第 4 點）：整份規格 code block 中宣告的 pub 型別。
 ///
-/// 來源與抽取方式：自 `docs/m1-spec.md` §4 code block（「## 4. 核心型別」到「## 5. SQLite schema」之間）
-/// 以 `grep -oE '\bpub (struct|enum|trait) +[A-Za-z_][A-Za-z0-9_]*'` 機械抽取（含同一行多個宣告），
-/// 去重後以 `LC_ALL=C sort` 依字母排序；之後凍結。
-/// 規格 §4 若新增型別，須先更新規格與本清單；`tests/naming_lint.rs` 的 `spec_section4_types_are_whitelisted`
-/// 會機械驗證規格 §4 的每個型別都被本清單或其他規則接受。
+/// 來源與抽取方式：自 `docs/m1-spec.md` 全文所有 fenced code block，機械抽取 `pub struct|enum|trait Name`，
+/// 去重後依字母排序；`tests/naming_lint.rs` 會驗證白名單與抽取結果完全相等。
 pub const EXACT_WHITELIST: &[&str] = &[
     "AcceptanceCriterion",
     "AcceptanceCriterionEvaluation",
@@ -130,6 +146,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "Applicability",
     "ApprovalApplicability",
     "ApprovalRenewalReason",
+    "ArtifactEvidenceBinding",
     "AskReason",
     "Authorization",
     "AvailabilityDecision",
@@ -143,6 +160,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "CandidateChecks",
     "CandidateIdentity",
     "CandidateOrigin",
+    "ChildClaimDeclaration",
     "Claim",
     "ClaimFacts",
     "Closure",
@@ -161,6 +179,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "Evidence",
     "ExpectedResult",
     "FailureClass",
+    "FanIn",
     "FenceEvent",
     "FenceOutcome",
     "FenceState",
@@ -195,6 +214,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "JudgmentPort",
     "JudgmentReply",
     "JudgmentRequest",
+    "KindParams",
     "LaunchRecheck",
     "LedgerEntry",
     "LedgerKind",
@@ -221,6 +241,9 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "PlanValidationError",
     "PlanningRisk",
     "Preparation",
+    "ProducerInput",
+    "ProducerOutput",
+    "ProducerRole",
     "Provenance",
     "QualificationKey",
     "Question",
@@ -231,6 +254,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "ResolutionSurface",
     "ResourceFacts",
     "ResultAcceptance",
+    "RoutingOverride",
     "RuntimeEnvelope",
     "RuntimeEvent",
     "Seq",
@@ -255,11 +279,16 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "SubscriptionAvailability",
     "Surface",
     "TargetTip",
+    "TaskClass",
     "TreeId",
     "Units",
     "VerificationKind",
     "WaitingCondition",
     "WorkDiffId",
+    "Workflow",
+    "WorkflowError",
+    "WorkflowIdentity",
+    "WorkflowKind",
 ];
 
 /// 黑名單（規格 §3 第 1 點與第 5 點）：舊內部名與禁用詞。

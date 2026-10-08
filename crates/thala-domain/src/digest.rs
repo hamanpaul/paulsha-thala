@@ -1,3 +1,31 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as ShaDigest, Sha256};
+use std::fmt::{Display, Formatter};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Digest(pub [u8; 32]);
+
+impl Digest {
+    pub fn of<T: Serialize>(value: T) -> Self {
+        let bytes = canonical_json(&value);
+        let digest = Sha256::digest(bytes);
+        Self(digest.into())
+    }
+}
+
+impl Display for Digest {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+/// Serializes a value without whitespace using serde_json's deterministic map ordering.
+/// String contents are serialized as-is; line ending bytes are never normalized.
+pub fn canonical_json<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).expect("JSON serialization must succeed for domain values")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

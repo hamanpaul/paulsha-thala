@@ -1,3 +1,257 @@
+use crate::authorization::IndependenceRequirement;
+use crate::digest::Digest;
+use crate::gate::GateIdentity;
+use crate::git_operation::GitOperationKind;
+use crate::ids::{
+    AcceptanceCriterionId, ChildName, ClaimId, GateId, GateRevision, PlanId, StageId,
+    WorkflowIdentity,
+};
+use crate::persona::Persona;
+use crate::ship_candidate::MergeStrategy;
+use crate::snapshot::SnapshotKind;
+use crate::spec::{Spec, VerificationKind};
+use crate::workflow::Workflow;
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub id: PlanId,
+    pub claim: ClaimId,
+    pub revision: u32,
+    pub spec_version: u32,
+    pub workflow: WorkflowIdentity,
+    pub stages: Vec<Stage>,
+    pub gate_pins: Vec<GatePin>,
+    pub acceptance_mapping: BTreeMap<AcceptanceCriterionId, AcceptanceProducer>,
+    pub merge_strategy: MergeStrategy,
+    pub required_closing_operations: BTreeSet<GitOperationKind>,
+    pub tasks: Vec<PlanTask>,
+    pub planning_risk: PlanningRisk,
+    pub skill_list_digest: Digest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanTask {
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    pub id: StageId,
+    pub persona: Persona,
+    pub inputs: Vec<StageInput>,
+    pub outputs: Vec<StageOutput>,
+    pub required_skill_digests: BTreeSet<Digest>,
+}
+
+impl Stage {
+    pub fn contract_digest(&self) -> Digest {
+        Digest::of(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageInput {
+    Spec,
+    CurrentCandidate,
+    ShipCandidate,
+    ChildOutput(ChildName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageOutput {
+    Candidate,
+    Evidence { gate: GateId },
+    Review,
+    Plan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceProducer {
+    Stage(StageId),
+    ChildClaim(ChildName),
+    GitSnapshot(SnapshotKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatePin {
+    pub gate: GateId,
+    pub revision: GateRevision,
+}
+
+impl GatePin {
+    pub fn identity(&self) -> GateIdentity {
+        GateIdentity(Digest::of((&self.gate, self.revision)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanningRisk {
+    pub sizing_not_green: bool,
+    pub planner_uncertainty: bool,
+    pub privileged_git_operation: bool,
+    pub modifies_gate_infrastructure: bool,
+    pub crosses_repo_or_domain: bool,
+}
+
+impl PlanningRisk {
+    pub fn is_high(&self) -> bool {
+        self.sizing_not_green
+            || self.planner_uncertainty
+            || self.privileged_git_operation
+            || self.modifies_gate_infrastructure
+            || self.crosses_repo_or_domain
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanValidation {
+    Valid,
+    ValidLowConfidence {
+        missing_jev_fields: Vec<&'static str>,
+    },
+    Invalid(Vec<PlanValidationError>),
+}
+
+impl<'de> Deserialize<'de> for PlanValidation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Wire {
+            Valid,
+            ValidLowConfidence { missing_jev_fields: Vec<String> },
+            Invalid(Vec<PlanValidationError>),
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        match wire {
+            Wire::Valid => Ok(Self::Valid),
+            Wire::ValidLowConfidence { missing_jev_fields } => {
+                let missing_jev_fields = missing_jev_fields
+                    .into_iter()
+                    .map(|field| match field.as_str() {
+                        "task_class" => Ok("task_class"),
+                        "sizing_inputs" => Ok("sizing_inputs"),
+                        "uncertainty" => Ok("uncertainty"),
+                        "candidate_context" => Ok("candidate_context"),
+                        "agent_model_context" => Ok("agent_model_context"),
+                        _ => Err(de::Error::custom("unknown JEV field")),
+                    })
+                    .collect::<Result<Vec<_>, D::Error>>()?;
+                Ok(Self::ValidLowConfidence { missing_jev_fields })
+            }
+            Wire::Invalid(errors) => Ok(Self::Invalid(errors)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanValidationError {
+    CriterionWithoutId,
+    CriterionUnmapped(AcceptanceCriterionId),
+    AutomatedCriterionNotPinned(AcceptanceCriterionId),
+    ReviewCriterionWithoutIndependence(AcceptanceCriterionId),
+    GherkinThenUnmapped {
+        criterion: AcceptanceCriterionId,
+        then: String,
+    },
+    SpecVersionMismatch,
+    WorkflowMismatch,
+    StageIdDuplicate(StageId),
+    UnknownStageInMapping(StageId),
+}
+
+pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValidation {
+    let mut errors = Vec::new();
+    if plan.spec_version != spec.version {
+        errors.push(PlanValidationError::SpecVersionMismatch);
+    }
+    if plan.workflow != workflow.identity() {
+        errors.push(PlanValidationError::WorkflowMismatch);
+    }
+
+    let criterion_ids: BTreeSet<_> = spec
+        .acceptance_criteria
+        .iter()
+        .filter(|criterion| !criterion.id.0.trim().is_empty())
+        .map(|criterion| criterion.id.clone())
+        .collect();
+    let pinned_gates: BTreeSet<_> = plan.gate_pins.iter().map(|pin| pin.gate.clone()).collect();
+
+    for criterion in &spec.acceptance_criteria {
+        let id = &criterion.id;
+        if id.0.trim().is_empty() {
+            errors.push(PlanValidationError::CriterionWithoutId);
+        }
+        if !plan.acceptance_mapping.contains_key(id) {
+            errors.push(PlanValidationError::CriterionUnmapped(id.clone()));
+        }
+        match &criterion.verification {
+            VerificationKind::MachineGate { gate } if !pinned_gates.contains(gate) => {
+                errors.push(PlanValidationError::AutomatedCriterionNotPinned(id.clone()));
+            }
+            VerificationKind::Review {
+                independence: IndependenceRequirement::None,
+            } => errors.push(PlanValidationError::ReviewCriterionWithoutIndependence(
+                id.clone(),
+            )),
+            VerificationKind::MachineGate { .. }
+            | VerificationKind::Review { .. }
+            | VerificationKind::GitSnapshot { .. } => {}
+        }
+
+        for scenario in &criterion.gherkin {
+            for (then, mapped_id) in &scenario.then {
+                if !criterion_ids.contains(mapped_id) {
+                    errors.push(PlanValidationError::GherkinThenUnmapped {
+                        criterion: id.clone(),
+                        then: then.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut stage_ids = BTreeSet::new();
+    for stage in &plan.stages {
+        if !stage_ids.insert(stage.id.clone()) {
+            errors.push(PlanValidationError::StageIdDuplicate(stage.id.clone()));
+        }
+    }
+    for producer in plan.acceptance_mapping.values() {
+        if let AcceptanceProducer::Stage(stage) = producer {
+            if !stage_ids.contains(stage) {
+                errors.push(PlanValidationError::UnknownStageInMapping(stage.clone()));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return PlanValidation::Invalid(errors);
+    }
+
+    match spec.jev_fields.completeness() {
+        Ok(()) => PlanValidation::Valid,
+        Err(missing_jev_fields) => PlanValidation::ValidLowConfidence { missing_jev_fields },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6,10 +260,8 @@ mod tests {
         AcceptanceCriterionId, ClaimId, GateId, GateRevision, PlanId, SpecId, StageId,
         WorkflowIdentity,
     };
-    use crate::spec::{
-        AcceptanceCriterion, GherkinScenario, JevTypedFields, Spec, VerificationKind,
-    };
-    use crate::workflow::Workflow;
+    use crate::persona::Persona;
+    use crate::spec::{AcceptanceCriterion, GherkinScenario, JevTypedFields, Spec};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn workflow() -> Workflow {
@@ -107,22 +359,21 @@ mod tests {
 
     #[test]
     fn s8_validate_plan_reports_nine_errors_individually() {
-        let (mut plan, mut spec, workflow) = valid_pair();
-
+        let (plan, mut spec, workflow) = valid_pair();
         spec.acceptance_criteria[0].id = AcceptanceCriterionId(String::new());
         assert!(has_error(
             validate_plan(&plan, &spec, &workflow),
             PlanValidationError::CriterionWithoutId
         ));
 
-        let (mut plan, mut spec, workflow) = valid_pair();
+        let (mut plan, spec, workflow) = valid_pair();
         plan.acceptance_mapping.clear();
         assert!(has_error(
             validate_plan(&plan, &spec, &workflow),
             PlanValidationError::CriterionUnmapped(AcceptanceCriterionId("AC-1".to_owned()))
         ));
 
-        let (mut plan, mut spec, workflow) = valid_pair();
+        let (plan, mut spec, workflow) = valid_pair();
         spec.acceptance_criteria[0].verification = VerificationKind::MachineGate {
             gate: GateId("other-gate".to_owned()),
         };
@@ -133,7 +384,7 @@ mod tests {
             ))
         ));
 
-        let (mut plan, mut spec, workflow) = valid_pair();
+        let (plan, mut spec, workflow) = valid_pair();
         spec.acceptance_criteria[0].verification = VerificationKind::Review {
             independence: IndependenceRequirement::None,
         };

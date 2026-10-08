@@ -1,3 +1,127 @@
+use crate::digest::Digest;
+use serde::{Deserialize, Serialize};
+use std::fmt::{Display, Formatter};
+use thiserror::Error;
+
+macro_rules! string_id {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+            #[serde(transparent)]
+            pub struct $name(pub String);
+
+            impl From<String> for $name {
+                fn from(value: String) -> Self {
+                    Self(value)
+                }
+            }
+
+            impl From<&str> for $name {
+                fn from(value: &str) -> Self {
+                    Self(value.to_owned())
+                }
+            }
+
+            impl AsRef<str> for $name {
+                fn as_ref(&self) -> &str {
+                    &self.0
+                }
+            }
+
+            impl Display for $name {
+                fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(&self.0)
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! numeric_id {
+    ($name:ident, $value:ty) => {
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub $value);
+    };
+}
+
+string_id!(
+    ClaimId,
+    RepoId,
+    BranchName,
+    SpecId,
+    CandidateId,
+    AcceptanceCriterionId,
+    GateId,
+    DecisionId,
+    ShipCandidateId,
+    OperationId,
+    EvidenceId,
+    PlanId,
+    StageId,
+    SnapshotId,
+    BudgetId,
+    PreparationId,
+    LedgerEntryId,
+    ReservationId,
+    JobId,
+    JudgmentId,
+    ChildName,
+    CommitId,
+    TreeId,
+    WorkDiffId,
+);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Seq(pub u64);
+
+numeric_id!(GateRevision, u32);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorkflowIdentity(pub Digest);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecVersionRef {
+    pub spec_id: SpecId,
+    pub version: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NonEmptyString(String);
+
+impl NonEmptyString {
+    pub fn new(value: &str) -> Result<Self, DomainError> {
+        if value.trim().is_empty() {
+            return Err(DomainError::EmptyString);
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Display for NonEmptyString {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DomainError {
+    #[error("必要文字不可為空")]
+    EmptyString,
+    #[error("budget scope 與 owner 不一致")]
+    BudgetScopeOwnerMismatch,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

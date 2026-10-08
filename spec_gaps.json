@@ -257,7 +257,7 @@
       "spec_ref": "§11 D platform_contract.rs / §12 frozen Cargo.toml",
       "topic": "Platform fixture temporary directory dependency",
       "gap": "The platform fixture requests tempfile, but thala-domain has no tempfile dev-dependency and this work package may not modify Cargo.toml.",
-      "current_behavior": "platform_contract.rs uses a small process-scoped temporary-directory helper and best-effort cleanup without adding a dependency.",
+      "current_behavior": "platform_contract.rs uses a small process-scoped temporary-directory helper and best-effort cleanup without adding a dependency; cleanup failures other than NotFound are reported without panicking from Drop.",
       "needed_from_orchestrator": "Confirm the local temporary-directory helper or allow tempfile in a later dependency-owning work package."
     },
     {
@@ -267,6 +267,38 @@
       "gap": "§11 A and the WP13 work-package acceptance text name the fixture s12_2_row13_generation_identity_on_restart, while §11 B names s12_2_row_13_core_restart.",
       "current_behavior": "The fixture keeps s12_2_row13_generation_identity_on_restart, matching §11 A and the WP13 acceptance text; its assertions verify unchanged generation, running_current reattachment, and Waiting(RunningJob).",
       "needed_from_orchestrator": "Choose one canonical fixture id and align the §11 A / §11 B lists in WP14."
+    },
+    {
+      "id": "wp13-gap-04",
+      "spec_ref": "§6 ClaimFacts / §6.3 / §8.3 row 3",
+      "topic": "Latest spec content during a stale-spec transition",
+      "gap": "ClaimFacts has one Spec body plus spec_latest_version. load_claim_facts loads the body referenced by claim.spec.version, while §8.3 row 3 requires evidence surfaces to be re-evaluated against changed Spec content before the stale claim has completed replanning/adoption.",
+      "current_behavior": "Inserting a newer spec version invalidates current Spec-input jobs and advances spec_latest_version, but a store reload retains the claim-pinned Spec body. The row 3 fixture explicitly applies the newer content to the stale facts while retaining the old pinned version to exercise the required surface change; it first asserts the actual store-loaded body.",
+      "needed_from_orchestrator": "Clarify whether ClaimFacts must carry latest Spec content separately from the claim-pinned version, or whether row 3 applies only after a spec adoption transition; align the data model and fixture semantics in WP14."
+    },
+    {
+      "id": "wp13-gap-05",
+      "spec_ref": "§8.2 / §9.3 / §11 B C7-A",
+      "topic": "Ship eligibility pseudo-code and evidence surface priority",
+      "gap": "ship_eligibility excludes integration-gate-produced criteria from required_criteria and suppresses ApprovalNeedsRenewal(GateNotPassed) when that gate already has IntegrationEvidenceFailed, while §9.3 pseudo-code unconditionally adds the renewal blocker. For ship-candidate gate evidence with multiple changed surfaces, evidence_applicability reports IntegrationTree first; §8.2 does not define this surface ordering.",
+      "current_behavior": "These rules produce the C7-A contract NotEligible([IntegrationEvidenceFailed]) and the matrix's SurfaceChanged(IntegrationTree) result for target movement. The implementation contains comments for the surface priority; the C7-A and row 9 fixtures assert the concrete reasons.",
+      "needed_from_orchestrator": "Align §9.3 with the integration-criterion and duplicate-blocker behavior, and specify the priority for multiple changed evidence surfaces in §8.2/§9.3 during WP14."
+    },
+    {
+      "id": "wp13-gap-06",
+      "spec_ref": "§11 B C9 fixtures / §11 D platform_contract.rs / §12 WP13 acceptance",
+      "topic": "assert_both_paths applicability for pure contracts",
+      "gap": "The blanket WP13 assert_both_paths requirement does not fit C9's pure replacement-fence state machine or platform_contract's static workflow/path/serialization contracts because neither has ClaimFacts to derive through a facts-only and SQLite-loaded path.",
+      "current_behavior": "C9 exercises fence_apply directly, and platform_contract checks the fixed workflow identities, CRLF paths, serialization, and migration-identity input signature in four focused tests; the fixtures make no store-backed ClaimFacts derivation claim.",
+      "needed_from_orchestrator": "Record an explicit pure-contract exception to assert_both_paths for these fixture classes when aligning WP13 acceptance wording in WP14."
+    },
+    {
+      "id": "wp13-gap-07",
+      "spec_ref": "§13.4 WP8 / WP12 persistence fixtures / §12 append-only spec_gaps coordination",
+      "topic": "Store admission helper and WP12 test gap reconciliation",
+      "gap": "The WP12 wp12-gap-02 entry predates WP13's additive store-backed admission helper, while parallel WP12 and WP13 changes append to spec_gaps.json and may conflict at merge time.",
+      "current_behavior": "admit_with_store_decision_rows lets domain fixtures invoke thala_store::write::admit and inspect persisted decisions, covering C7-B's non-conflict path; it does not expose a raw connection or arbitrary schema setup for every WP12 CHECK/trigger fixture. WP12 did not change builders.rs, so the helper addition has no same-file overlap.",
+      "needed_from_orchestrator": "When integrating the branches, preserve both sets of gap entries, update wp12-gap-02 to reflect which admission/trigger cases the helper now covers, and retain a store-level path for constraints the helper cannot express."
     }
   ]
 }

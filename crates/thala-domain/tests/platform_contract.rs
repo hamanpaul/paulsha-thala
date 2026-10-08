@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use thala_domain::digest::{canonical_json, Digest};
-use thala_domain::workflow::Workflow;
+use thala_domain::workflow::{Workflow, WorkflowIdentity};
 
 const WORKFLOWS: [(&str, &str, &str); 6] = [
     (
@@ -37,43 +37,12 @@ const WORKFLOWS: [(&str, &str, &str); 6] = [
 ];
 
 #[test]
-fn platform_contract() {
+fn platform_contract_a_crlf_paths_and_identity() {
     let directory = TempDirectory::new();
-    let migration_sql = include_str!("../../thala-store/migrations/0001_init.sql");
-    let migration_digest = Digest::of(migration_sql);
-    let alternate_migration_digest = Digest::of(&format!("{migration_sql}\n-- alternate bytes"));
-    assert_ne!(
-        migration_digest, alternate_migration_digest,
-        "changing migration SQL bytes changes its digest"
-    );
-    let mut identities = Vec::new();
 
     for (name, fixture, expected_hex) in WORKFLOWS {
-        let parsed: Workflow = serde_json::from_str(fixture)
-            .unwrap_or_else(|error| panic!("{name} fixture workflow parses: {error}"));
-        parsed
-            .validate()
-            .unwrap_or_else(|errors| panic!("{name} fixture workflow validates: {errors:?}"));
-        let identity = identity_hex(&parsed);
-        assert_eq!(
-            identity,
-            Digest::of(&parsed).to_string(),
-            "{name} identity hashes the parsed workflow value"
-        );
-        assert_eq!(
-            identity, expected_hex,
-            "{name} identity is a fixed contract"
-        );
-        assert_ne!(
-            identity,
-            migration_digest.to_string(),
-            "{name} workflow identity is not the shipped migration digest"
-        );
-        assert_ne!(
-            identity,
-            alternate_migration_digest.to_string(),
-            "{name} workflow identity is not a changed migration digest"
-        );
+        let parsed = parse_workflow(name, fixture);
+        assert_eq!(identity_hex(&parsed), expected_hex, "{name} fixed identity");
 
         let crlf = fixture.replace('\n', "\r\n");
         let path = directory.0.join(format!("{name}.json"));
@@ -81,23 +50,18 @@ fn platform_contract() {
             .unwrap_or_else(|error| panic!("{name} CRLF fixture writes under tempdir: {error}"));
         let read_back = fs::read_to_string(path)
             .unwrap_or_else(|error| panic!("{name} CRLF fixture reads from tempdir: {error}"));
-        let parsed_crlf: Workflow = serde_json::from_str(&read_back)
-            .unwrap_or_else(|error| panic!("{name} CRLF workflow JSON parses: {error}"));
+        assert!(read_back.contains("\r\n"), "{name} file retains CRLF bytes");
+        let parsed_crlf = parse_workflow(name, &read_back);
         assert_eq!(
             identity_hex(&parsed_crlf),
             expected_hex,
             "{name} CRLF identity"
         );
-
-        let serialized = serde_json::to_string(&parsed_crlf)
-            .unwrap_or_else(|error| panic!("{name} workflow serializes: {error}"));
-        let round_trip: Workflow = serde_json::from_str(&serialized)
-            .unwrap_or_else(|error| panic!("{name} serialized workflow parses: {error}"));
-        assert_eq!(round_trip, parsed_crlf, "{name} round trip is value based");
-        identities.push(identity);
     }
-    assert_eq!(identities.len(), 6);
+}
 
+#[test]
+fn platform_contract_b_canonical_json_preserves_crlf() {
     let crlf_value = "first\r\nsecond";
     assert_eq!(
         canonical_json(&crlf_value),
@@ -109,6 +73,48 @@ fn platform_contract() {
         "d7cf44a8f17d379d604ec1a1548c605a3311ae4b9981d8ec0517de778d5ea8b6",
         "CRLF string digest is a fixed cross-platform contract"
     );
+}
+
+#[test]
+fn platform_contract_c_workflow_serialization_round_trip() {
+    for (name, fixture, _) in WORKFLOWS {
+        let parsed = parse_workflow(name, fixture);
+        let serialized = serde_json::to_string(&parsed)
+            .unwrap_or_else(|error| panic!("{name} workflow serializes: {error}"));
+        let round_trip: Workflow = serde_json::from_str(&serialized)
+            .unwrap_or_else(|error| panic!("{name} serialized workflow parses: {error}"));
+        assert_eq!(round_trip, parsed, "{name} round trip is value based");
+    }
+}
+
+#[test]
+fn platform_contract_d_migration_sql_is_not_an_identity_input() {
+    // This function type is the contract: workflow identity accepts only a Workflow, so a
+    // migration SQL digest cannot enter its input. The fixed values also guard the output.
+    let identity: fn(&Workflow) -> WorkflowIdentity = Workflow::identity;
+
+    for (name, fixture, expected_hex) in WORKFLOWS {
+        let parsed = parse_workflow(name, fixture);
+        let value = identity(&parsed);
+        assert_eq!(
+            value,
+            parsed.identity(),
+            "{name} identity uses the workflow value"
+        );
+        let identity_hex =
+            serde_json::from_value::<String>(serde_json::to_value(value).expect("identity JSON"))
+                .expect("workflow identity serializes as lowercase hex");
+        assert_eq!(identity_hex, expected_hex, "{name} identity contract");
+    }
+}
+
+fn parse_workflow(name: &str, fixture: &str) -> Workflow {
+    let parsed: Workflow = serde_json::from_str(fixture)
+        .unwrap_or_else(|error| panic!("{name} fixture workflow parses: {error}"));
+    parsed
+        .validate()
+        .unwrap_or_else(|errors| panic!("{name} fixture workflow validates: {errors:?}"));
+    parsed
 }
 
 fn identity_hex(workflow: &Workflow) -> String {
@@ -138,6 +144,10 @@ impl TempDirectory {
 
 impl Drop for TempDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("platform fixture temporary directory cleanup failed: {error}");
+            }
+        }
     }
 }

@@ -909,27 +909,25 @@ pub fn adopt_plan_revision_and_reload(
     thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
 }
 
-/// Run an observation against store-loaded facts and return decision-row counts around it.
-pub fn with_store_decision_counts<T>(
+/// Apply an admitted action through the store and return persisted decisions before and after.
+pub fn admit_with_store_decision_rows(
     facts: &ClaimFacts,
-    observe: impl FnOnce(&ClaimFacts) -> T,
-) -> Result<(T, i64, i64), thala_store::connection::StoreError> {
+    step: &thala_domain::next_step::NextStep,
+    requested: &thala_domain::next_step::NextAction,
+) -> Result<
+    (
+        Vec<thala_domain::decision::Decision>,
+        Vec<thala_domain::decision::Decision>,
+    ),
+    thala_store::connection::StoreError,
+> {
     let connection = thala_store::connection::open_in_memory()?;
-    write_claim_facts_fixture(&connection, facts)?;
-    let stored = thala_store::facts::load_claim_facts(&connection, &facts.claim.id)?;
-    let count = || {
-        connection
-            .query_row(
-                "SELECT count(*) FROM decisions WHERE claim_id = ?1",
-                [facts.claim.id.as_ref()],
-                |row| row.get(0),
-            )
-            .map_err(thala_store::connection::StoreError::from)
-    };
-    let before = count()?;
-    let observed = observe(&stored);
-    let after = count()?;
-    Ok((observed, before, after))
+    let materialized = write_claim_facts_fixture(&connection, facts)?;
+    let before = thala_store::facts::load_decisions(&connection, &facts.claim.id)?;
+    let requested = Ok(Box::new(requested.clone()));
+    thala_store::write::admit(&connection, &materialized, step, &requested)?;
+    let after = thala_store::facts::load_decisions(&connection, &facts.claim.id)?;
+    Ok((before, after))
 }
 
 /// Apply queue events through SQLite and return the persisted view for the fixture claim.

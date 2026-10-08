@@ -309,6 +309,11 @@ fn s12_2_row_03_spec_changed() {
     revised_spec.scope.push_str(" revised");
     let mut facts = insert_spec_revision_and_reload(&before_change, &revised_spec)
         .expect("persist revised spec and reload facts");
+    assert_eq!(
+        facts.spec, before_change.spec,
+        "the store reload exposes the claim-pinned spec body; see wp13-gap-04"
+    );
+    // wp13-gap-04: model the latest spec surface while the claim still points to its old version.
     facts.spec.scope = revised_spec.scope;
     assert_eq!(facts.spec_latest_version, revised_spec.version);
     assert!(before_change.jobs[0].current);

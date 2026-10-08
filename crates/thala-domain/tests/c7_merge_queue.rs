@@ -38,8 +38,8 @@ use thala_domain::ship_candidate::{
 };
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
-    assert_both_paths, assert_both_paths_with_git, store_merge_queue_view_after_events,
-    with_store_decision_counts, ClaimFactsBuilder,
+    admit_with_store_decision_rows, assert_both_paths, assert_both_paths_with_git,
+    store_merge_queue_view_after_events, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -826,27 +826,42 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
         ),
         Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
     );
-    let (d2_derivation, decision_count_before, decision_count_after) =
-        with_store_decision_counts(&facts, |stored_facts| {
-            assert_both_paths_with_git(stored_facts, &git, &DeterministicFallback)
-        })
-        .expect("derive against store-loaded facts while observing decisions");
-    assert_eq!(
-        decision_count_before, 1,
-        "the fixture persists its final approval"
-    );
-    assert_eq!(decision_count_after, decision_count_before);
+    let d2_derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let Derivation::Continue(d2_step) = d2_derivation else {
         unreachable!()
     };
-    let d2_binding = d2_step
+    let d2_merge_action = d2_step
         .actions()
         .iter()
-        .find_map(|action| match action {
-            NextAction::GitOperation(GitOperationIntent::Merge(binding)) => Some(binding),
-            _ => None,
+        .find(|action| {
+            matches!(
+                action,
+                NextAction::GitOperation(GitOperationIntent::Merge(_))
+            )
         })
         .expect("D2 is ready to merge");
+    let (decisions_before, decisions_after) =
+        admit_with_store_decision_rows(&facts, &d2_step, d2_merge_action)
+            .expect("admit D2 Merge through SQLite");
+    assert_eq!(decisions_before.len(), 1, "one final approval is persisted");
+    assert_eq!(decisions_before[0].id, approval);
+    assert!(matches!(
+        &decisions_before[0].kind,
+        DecisionKind::FinalApproval(_)
+    ));
+    assert_eq!(
+        decisions_after.len(),
+        1,
+        "admitting the non-conflict D2 Merge creates no decision row"
+    );
+    assert_eq!(
+        decisions_after, decisions_before,
+        "the persisted row remains the original FinalApproval"
+    );
+    let d2_binding = match d2_merge_action {
+        NextAction::GitOperation(GitOperationIntent::Merge(binding)) => binding,
+        _ => unreachable!(),
+    };
     assert_eq!(d2_binding.expected_target().commit, t2);
     assert_eq!(d2_binding.approval(), &approval);
     assert_eq!(
@@ -861,6 +876,11 @@ fn c7_b_cas_mismatch_rebuilds_d2_and_rebinds() {
             _ => None,
         })
         .expect("fixture retains its original final approval");
+    assert_eq!(
+        &decisions_after[0].kind,
+        &DecisionKind::FinalApproval(final_approval.clone()),
+        "the SQLite row is the original approval payload"
+    );
     let d2_source = facts
         .candidates
         .iter()

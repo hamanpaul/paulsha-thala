@@ -902,30 +902,54 @@ pub struct Job {
 
 ```
 
-```text
-Completeness (Serialize; custom Deserialize; deny_unknown_fields; serde tag snake_case) =
-    Complete
-  | Incomplete { missing: Vec<&'static str> }
+```rust
+/// §4 JevTypedFields::completeness() 的結果；Deserialize 以 wire struct 手寫（deny_unknown_fields）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completeness {
+    Complete,
+    Incomplete { missing: Vec<&'static str> },
+}
 
-ProduceReason (Serialize, Deserialize; serde tag snake_case) =
-    Initial
-  | AlreadyRunning
-  | SemanticRepair { failed_attempt: JobRef }
-  | ConflictResolutionReview { resolution: CandidateId }
-  | IntegrationRepair { evidence: EvidenceId }
-  | Retry
-  | Reassign
+/// §6.5 第 4 段產出者的理由
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProduceReason {
+    Initial,
+    AlreadyRunning,
+    SemanticRepair { failed_attempt: JobRef },
+    ConflictResolutionReview { resolution: CandidateId },
+    IntegrationRepair { evidence: EvidenceId },
+    Retry,
+    Reassign,
+}
 
-AuthorizedProducer (Serialize; serde tag snake_case) =
-    Stage { stage: StageId, input: StageInput, reason: ProduceReason,
-            attempt: u32, agent_model: AgentModel, input_manifest: InputManifest,
-            stage_contract_digest: Digest, estimated_units: Units }
-  | WaitChildren(Vec<ClaimId>) | WaitGit(OperationId) | WaitQueueTurn
-  | Ask(Question) | Git(GitOperationIntent) | EnqueueMergeQueue | Close(DoneRecord)
+/// §6.6 第 5 段套用授權後的產出者
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizedProducer {
+    Stage { stage: StageId, input: StageInput, reason: ProduceReason, attempt: u32, agent_model: AgentModel,
+            input_manifest: InputManifest, stage_contract_digest: Digest, estimated_units: Units },
+    WaitChildren(Vec<ClaimId>),
+    WaitGit(OperationId),
+    WaitQueueTurn,
+    Ask(Question),
+    Git(GitOperationIntent),
+    EnqueueMergeQueue,
+    Close(DoneRecord),
+}
 
-ScheduledProducer (Serialize; serde tag snake_case) =
-    ReadyJob(ReadyJob) | Waiting(WaitingCondition) | Ask(Question)
-  | Git(GitOperationIntent) | EnqueueMergeQueue | Close(DoneRecord)
+/// §6.7 第 6 段排資源後的產出者
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledProducer {
+    ReadyJob(ReadyJob),
+    Waiting(WaitingCondition),
+    Ask(Question),
+    Git(GitOperationIntent),
+    EnqueueMergeQueue,
+    Close(DoneRecord),
+}
 ```
 
 ```rust
@@ -1759,7 +1783,7 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 ### D. 雙平台與 lint
 - `tests.yml`：trigger `pull_request`＋`push: [main, feature/**]`；Linux fmt/clippy/test/cross-check＋mingw 安裝＋`cargo tree` 禁字步驟；windows-latest 真跑 `cargo test --workspace`。
 - `.gitattributes`：`* text=auto eol=lf`＋fixtures／migrations／md 明示 `eol=lf`。
-- `crates/thala-domain/tests/platform_contract.rs`：(a) workflow identity 只對「解析後 struct 的 canonical_json bytes」計算，從不對檔案 bytes 計算：把六種 fixture JSON 以 CRLF 行尾寫入 `tempfile` 目錄，再讀回 `serde_json::from_str` → `identity()` 仍等於寫死 hex；(b) `canonical_json` 對含 `\r\n` 的字串值，digest 以 bytes 計算且 Linux／Windows 相同；(c) 序列化往返以值相等斷言，不與 fixture 檔 bytes 比對；(d) migration SQL 的 digest 不參與任何 identity。Windows job 失敗即代表 identity 漂移，而非行尾。
+- `crates/thala-domain/tests/platform_contract.rs`：(a) workflow identity 只對「解析後 struct 的 canonical_json bytes」計算，從不對檔案 bytes 計算：把六種 fixture JSON 以 CRLF 行尾寫入測試自建的暫存目錄（thala-domain 無 tempfile 依賴，見 §13.4），再讀回 `serde_json::from_str` → `identity()` 仍等於寫死 hex；(b) `canonical_json` 對含 `\r\n` 的字串值，digest 以 bytes 計算且 Linux／Windows 相同；(c) 序列化往返以值相等斷言，不與 fixture 檔 bytes 比對；(d) migration SQL 的 digest 不參與任何 identity。Windows job 失敗即代表 identity 漂移，而非行尾。
 - `purity_lint.rs`、`naming_lint.rs`（§2、§3；lint 讀檔先正規化 `\r\n`，掃描範圍與豁免見 §3 第 5 點）。
 - 執行時間預算：單元＋表驅動 <5s、property <60s（`PROPTEST_CASES=256`；CI 512）、fixtures <5s、store <10s；全部在 `cargo test --workspace` 一次跑完。
 
@@ -1915,6 +1939,12 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP13 | spec 過期轉換期：ClaimFacts 只有 claim 綁定版本的 Spec 內容，row 3 無法用真實 store 路徑驗 SurfaceChanged(Spec) | 採用：`ClaimFacts` 增 `latest_spec: Option<Spec>`（store 載入最新版 spec 內容，與 latest_authorization 同模式）；evidence 的 Spec surface 以最新內容比對；row 3 改走真實 store 路徑，不得手改 facts.spec |
 | WP13 | assert_both_paths 不適用於 C9 純狀態機、platform_contract 靜態契約、s12a merge queue property | 採用：這三類登記為「不適用」，直接測純函式 |
 | WP13 | WP12／WP13 的 testkit 輔助 API 說明與缺口清單分支合併時有差異 | 採用：WP14 已將 testkit 輔助 API 說明收進 §2.3、已裁決項收進本表及 §4.X，未裁決項收進 §13.5；工作包追蹤檔已移除 |
+| astra 程式碼審查 1 | V1 trigger 擋 UPDATE／DELETE，但 `INSERT OR REPLACE` 的隱含刪除不觸發 trigger，可改寫歷史 | 採用修正（WP15）：每條連線 `PRAGMA recursive_triggers = ON` 並以測試驗證；所有歷史表補 DELETE guard；補 REPLACE／UNIQUE 衝突回歸測試，原列必須完全不變 |
+| astra 程式碼審查 2 | receipt 遺失時以 ResultTree 搜 history，會把更早的同 tree 提交當成本次 merge（revert 循環） | 採用修正（WP15）：`find_by_expected_result` 必須綁 expected target 為 parent（merge-commit 策略另要求 source commit 為 parent；squash 要求 parent == expected target 且 tree 相同），否則維持 pending；§9.5 同步；補「歷史同 tree、此次未合入」反例 |
+| astra 程式碼審查 3 | derive_next_step 用 facts.merge_queue.current_tip（snapshot），未呼叫 `git.tip()`；testkit 預先覆寫 tip 掩蓋真實路徑 | 採用修正（WP15）：derive 入口讀一次 live `git.tip(target)` 供 reconcile／active_ship／eligibility／操作 target；facts 的 current_tip 只是提示，不一致時用 live 並記 Diagnostic；assert_both_paths 不得預先覆寫 stored tip；補「snapshot T0、SimGit 前進到 T1」測試。撤回 §13.4 WP7「由呼叫端填 current_tip」 |
+| astra 程式碼審查 4 | §6.4-5「任一 applicable Fail 即 Failed」使 ReReview 後的新 Pass 永遠救不回（活鎖） | 採用修正（WP15，規格同步）：判定改用每個 (gate identity, subject) **最新一筆** accepted applicable evidence；舊 Fail 保留為歷史（V1）；adversarial 輪數仍按 Fail 筆數計；補 Fail(ReReview)→同 subject Pass→可前進的序列測試 |
+| astra 程式碼審查 5 | `MergeQueueEvent::HeadMerged` 無身分，重放會移除下一張 claim | 採用修正（WP15）：事件攜帶 claim id 與 ready_seq；store 交易內比對；已處理事件重放 no-op，head 不符拒絕；補連續重放與 stale caller 測試 |
+| astra 程式碼審查 6 | `running_jobs_global` 只計當前 claim；訂閱計數鍵（harness）與查詢鍵（subscription）不一致 | 採用修正（WP15）：load_resources 在同一讀取 snapshot 內統計全部 claim 的 running job；M1 訂閱身分＝harness 字串（一個 harness 一個訂閱），計數與查詢同鍵；補兩張 claim 共用容量、以及 subscription 上限生效的 store→derive 測試 |
 | WP11 | `load_ship_candidates` 可能持久化／回讀 `ShipBinding` | 採用：只持久化與重建 `ShipCandidate`；`ShipBinding` 欄位私有且不 Deserialize，載入後由 `ship_eligibility` 重新推導，維持 V8 唯一建構路徑（§4、§9.3） |
 | WP11 | Reject JSON 的 domain serde 標籤與 SQLite `$.reason` CHECK 形狀不同 | 採用：store 寫入符合 DDL 的 flat Reject payload，載入時還原 tagged domain enum；SQL CHECK 不變（§5） |
 | WP11 | `assert_both_paths` 的 materialized facts、schema gaps 與 fixture 補列語意未寫清 | 採用：§11 明定比較可重建欄位、只疊回登記的 schema-gap 欄位；要表達 launched job 必須寫 job row，不得只改 resource count |

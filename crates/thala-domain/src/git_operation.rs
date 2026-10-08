@@ -545,7 +545,7 @@ mod tests {
             actual_target: CommitId::from("base"),
         };
         let crate::ship_candidate::ShipEligibility::Eligible(binding) =
-            crate::ship_candidate::ship_eligibility(
+            crate::ship_candidate::ship_eligibility_from_inputs(
                 &inputs,
                 &ship,
                 CommitId::from("source-commit"),

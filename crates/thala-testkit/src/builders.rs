@@ -946,6 +946,93 @@ mod tests {
     }
 
     #[test]
+    fn missing_git_snapshot_does_not_block_ship_candidate_formation() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let criterion = AcceptanceCriterionId::from("AC-4");
+        facts
+            .spec
+            .acceptance_criteria
+            .push(thala_domain::spec::AcceptanceCriterion {
+                id: criterion.clone(),
+                statement: "pull request snapshot is available".into(),
+                verification: thala_domain::spec::VerificationKind::GitSnapshot {
+                    kind: thala_domain::snapshot::SnapshotKind::PullRequest,
+                },
+                gherkin: Vec::new(),
+            });
+        facts.plan.as_mut().unwrap().acceptance_mapping.insert(
+            criterion,
+            thala_domain::plan::AcceptanceProducer::GitSnapshot(
+                thala_domain::snapshot::SnapshotKind::PullRequest,
+            ),
+        );
+        let spec_digest = facts.spec.content_digest();
+        for evidence in &mut facts.evidence {
+            if evidence.required_surfaces.contains_key(&Surface::Spec) {
+                evidence
+                    .required_surfaces
+                    .insert(Surface::Spec, spec_digest);
+            }
+        }
+        add_claim_budget(&mut facts, 10);
+
+        let step = continue_step("missing pull request snapshot", &facts);
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(thala_domain::next_step::WaitingCondition::ExternalSnapshot(
+                thala_domain::snapshot::SnapshotKind::PullRequest
+            ))
+        )));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::FormShipCandidate { .. })
+        )), "expected ship formation despite a missing post-merge snapshot; actions={:?}, criteria={:?}, producers={:?}, queue={:?}, diagnostics={:?}", step.actions(), step.trace.criteria, step.trace.producers, step.trace.queue_event, step.diagnostics);
+    }
+
+    #[test]
+    fn running_job_with_reserved_budget_waits_and_late_result_is_history_only() {
+        let facts = sampled(
+            crate::strategies::arb_running_job_late_result(),
+            &mut TestRunner::default(),
+        );
+        let running = facts
+            .jobs
+            .iter()
+            .find(|job| {
+                job.stage == StageId::from("unit-gate")
+                    && job.current
+                    && matches!(job.state, JobState::Launched(_))
+            })
+            .expect("fixture includes a current launched unit-gate job");
+        let running_ref = running.r#ref.clone();
+        assert!(facts
+            .pending_results
+            .iter()
+            .any(|result| result.binding.job.attempt < running_ref.attempt));
+
+        let step = continue_step("running job with late result", &facts);
+        assert!(step.trace.reconciled.running_current.contains(&running_ref));
+        assert!(step
+            .trace
+            .reconciled
+            .history_only
+            .iter()
+            .any(|(job, _)| { job.job == running_ref.job && job.attempt < running_ref.attempt }));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(thala_domain::next_step::WaitingCondition::RunningJob(job))
+                if job == &running_ref
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::BudgetExhausted(BudgetScope::Claim)
+                    | BlockedReason::NoEligibleAgentModel
+            }
+        )));
+    }
+
+    #[test]
     fn agent_model_mismatch_rejects_attempt_candidate_and_evidence() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let build = facts
@@ -1144,8 +1231,9 @@ mod tests {
 
     fn check_no_legal_path(name: &str, facts: &ClaimFacts) {
         let step = continue_step(name, facts);
+        let actions = step.actions();
         assert!(
-            !step.actions().iter().any(|action| matches!(
+            !actions.iter().any(|action| matches!(
                 action,
                 NextAction::Blocked {
                     reason: BlockedReason::NoLegalPath { .. }
@@ -1153,16 +1241,36 @@ mod tests {
             )),
             "{name} reached the NoLegalPath fallback"
         );
-        assert!(
-            step.actions().iter().any(|action| matches!(
+        let actionable = actions.iter().any(|action| {
+            matches!(
                 action,
                 NextAction::ReadyJob(_)
                     | NextAction::GitOperation(_)
                     | NextAction::AskMainAgent(_)
                     | NextAction::Waiting(_)
-                    | NextAction::Blocked { .. }
-            )),
-            "{name} has no actionable next step"
+            )
+        });
+        let deadline_gated_block = !facts.blocked_deadline_passed
+            && !actions.is_empty()
+            && actions.iter().all(|action| {
+                matches!(
+                    action,
+                    NextAction::Blocked {
+                        reason: BlockedReason::SpecContradiction(_)
+                            | BlockedReason::AdversarialReviewExhausted { .. }
+                            | BlockedReason::RetryExhausted(_)
+                            | BlockedReason::AuthorizationInsufficient(_)
+                            | BlockedReason::NoEligibleAgentModel
+                            | BlockedReason::BudgetExhausted(_)
+                            | BlockedReason::MergeResultMismatch(_)
+                            | BlockedReason::RequiredSkillInvalid { .. }
+                            | BlockedReason::RequiredSkillMissing { .. }
+                    }
+                )
+            });
+        assert!(
+            actionable || deadline_gated_block,
+            "{name} has neither an actionable producer/wait nor a valid blocker before its ask deadline: {actions:?}"
         );
     }
 
@@ -2535,6 +2643,7 @@ mod tests {
                 NextAction::AskMainAgent(Question::ApproveSpecChange {
                     evidence: EvidenceId::from("spec-evidence"),
                 }),
+                NextAction::GitOperation(GitOperationIntent::Archive),
             ],
             Vec::new(),
             base.trace.clone(),
@@ -2543,6 +2652,7 @@ mod tests {
         assert!(labels.contains("job"), "{labels}");
         assert!(labels.contains("spec"), "{labels}");
         assert!(labels.contains("budget"), "{labels}");
+        assert!(labels.contains("封存 claim"), "{labels}");
         assert!(!labels.contains("工作"), "{labels}");
         assert!(!labels.contains("規格"), "{labels}");
         assert!(!labels.contains("預算"), "{labels}");

@@ -282,7 +282,7 @@ fn git_intent_label(intent: &GitOperationIntent) -> String {
         GitOperationIntent::Merge(_) => "合併 ship candidate".into(),
         GitOperationIntent::CreatePullRequest { .. } => "建立 pull request".into(),
         GitOperationIntent::CloseIssue => "關閉 issue".into(),
-        GitOperationIntent::Archive => "封存工作".into(),
+        GitOperationIntent::Archive => "封存 claim".into(),
     }
 }
 

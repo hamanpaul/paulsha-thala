@@ -10,14 +10,14 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 use thala_domain::authorization::AgentModel;
-use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
 use thala_domain::candidate::CandidateOrigin;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{Evidence, EvidenceVerdict, Finding, FindingDisposition, Provenance};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
-    BudgetId, ChildName, CommitId, JobId, OperationId, ReservationId, Seq, StageId,
+    BudgetId, ChildName, CommitId, JobId, LedgerEntryId, OperationId, ReservationId, Seq, StageId,
 };
 use thala_domain::job::{
     FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
@@ -370,56 +370,110 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
     (1u64..=1000)
         .prop_map(|pid| {
             let mut facts = ClaimFactsBuilder::scenario_a();
-            let claim = facts.claim.id.clone();
+            facts
+                .evidence
+                .retain(|evidence| !evidence.criteria.contains(&criterion("AC-1")));
+            facts.authorization.allowed_agent_models.clear();
             let candidate = facts.candidates[0].id.clone();
+            let plan = facts.plan.as_ref().expect("scenario_a has a plan");
+            let stage = plan
+                .stages
+                .iter()
+                .find(|stage| stage.id == StageId::from("unit-gate"))
+                .expect("scenario_a has the unit-gate stage")
+                .clone();
             let input = InputManifest {
-                skill_list_digest: Digest::of("skill-list"),
-                required_skill_digests: BTreeSet::new(),
+                skill_list_digest: plan.skill_list_digest,
+                required_skill_digests: stage.required_skill_digests.clone(),
                 seed_inputs: Default::default(),
                 candidate_input: Some(candidate),
                 ship_candidate_input: None,
                 memory_bundle: None,
             };
-            let envelope = RuntimeEnvelope {
-                runtime_instance_id: "runtime-1".to_owned(),
+            let old_envelope = RuntimeEnvelope {
+                runtime_instance_id: "runtime-old".to_owned(),
                 pid,
                 process_start_time: 42,
                 process_group_id: pid,
-                nonce: "nonce-running".to_owned(),
+                nonce: "nonce-old-attempt".to_owned(),
             };
-            let job_ref = JobRef {
-                job: JobId::from("job-build-running"),
+            let job_id = JobId::from("job-unit-gate-running");
+            let old_job_ref = JobRef {
+                job: job_id.clone(),
+                attempt: 1,
+            };
+            facts.jobs.push(Job {
+                r#ref: old_job_ref.clone(),
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: stage.persona,
+                agent_model: reviewer_model(),
+                shell: Shell::Bash,
+                stage_contract_digest: stage.contract_digest(),
+                input: input.clone(),
+                reservation: ReservationId::from("reservation-unit-gate-old"),
+                generation: 1,
+                state: JobState::Terminal { collected: true },
+                last_runtime_envelope: Some(old_envelope.clone()),
+                current: false,
+            });
+            let current_envelope = RuntimeEnvelope {
+                runtime_instance_id: facts.current_runtime_instance_id.clone(),
+                pid: pid.saturating_add(1),
+                process_start_time: 43,
+                process_group_id: pid.saturating_add(1),
+                nonce: "nonce-running-attempt".to_owned(),
+            };
+            let running_ref = JobRef {
+                job: job_id,
                 attempt: 2,
             };
             facts.jobs.push(Job {
-                r#ref: job_ref.clone(),
-                claim,
-                stage: StageId::from("build"),
-                persona: Persona::Builder,
-                agent_model: builder_model(),
+                r#ref: running_ref.clone(),
+                claim: facts.claim.id.clone(),
+                stage: stage.id.clone(),
+                persona: stage.persona,
+                agent_model: reviewer_model(),
                 shell: Shell::Bash,
-                stage_contract_digest: Digest::of("stage-contract-build"),
+                stage_contract_digest: stage.contract_digest(),
                 input: input.clone(),
-                reservation: ReservationId::from("reservation-running"),
+                reservation: ReservationId::from("reservation-unit-gate-running"),
                 generation: 1,
-                state: JobState::Launched(envelope.clone()),
-                last_runtime_envelope: Some(envelope),
+                state: JobState::Launched(current_envelope.clone()),
+                last_runtime_envelope: Some(current_envelope),
                 current: true,
+            });
+            let budget_id = BudgetId::from("claim-budget-running");
+            facts.budgets.push(
+                Budget::new(
+                    budget_id.clone(),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(1),
+                )
+                .expect("claim budget matches its owner"),
+            );
+            facts.ledger.push(LedgerEntry {
+                id: LedgerEntryId::from("running-job-reservation"),
+                budget: budget_id,
+                reservation: ReservationId::from("reservation-unit-gate-running"),
+                kind: LedgerKind::Reserve,
+                amount: Units(1),
+                job: None,
+                settlement_key: None,
+                seq: Seq(facts.observed_seq.0 + 1),
             });
             facts.pending_results.push(JobResult {
                 binding: JobResultBinding {
-                    job: JobRef {
-                        job: JobId::from("job-build-running"),
-                        attempt: 1,
-                    },
-                    stage_contract_digest: Digest::of("stage-contract-build"),
+                    job: old_job_ref,
+                    stage_contract_digest: Digest::of("late-old-stage-contract"),
                     input_manifest_digest: input.digest(),
-                    runtime_instance_id: "runtime-old".to_owned(),
-                    resolved_agent_model: builder_model(),
+                    runtime_instance_id: old_envelope.runtime_instance_id,
+                    resolved_agent_model: reviewer_model(),
                 },
                 outcome: JobOutcome::Failed(FailureClass::Timeout),
                 used_skills: Vec::new(),
-                result_seq: Seq(facts.observed_seq.0 + 1),
+                result_seq: Seq(facts.observed_seq.0 + 2),
             });
             facts
         })
@@ -700,7 +754,7 @@ mod tests {
         #[test]
         fn named_running_job_late_result_facts_are_well_formed(facts in arb_running_job_late_result()) {
             assert_facts_well_formed(&facts);
-            prop_assert_eq!(facts.jobs.len(), 2);
+            prop_assert_eq!(facts.jobs.len(), 3);
             prop_assert_eq!(facts.pending_results.len(), 1);
             // 語意：目前 attempt 仍在執行（Launched），晚到的結果屬於較舊的 attempt。
             let source_job = match &facts.candidates[0].lineage.origin {
@@ -708,11 +762,20 @@ mod tests {
                 _ => unreachable!("fixture candidate was produced by a builder job"),
             };
             prop_assert!(facts.jobs.iter().any(|job| &job.r#ref == source_job));
+            let plan = facts.plan.as_ref().expect("fixture contains its plan");
+            let stage = plan.stages.iter()
+                .find(|stage| stage.id == StageId::from("unit-gate"))
+                .expect("fixture contains its unit-gate stage");
             let running = facts.jobs.iter().find(|job| {
-                job.r#ref.job == JobId::from("job-build-running")
+                job.current && job.r#ref.job == JobId::from("job-unit-gate-running")
             }).expect("fixture contains its current running job");
             let late = &facts.pending_results[0];
             prop_assert!(matches!(running.state, JobState::Launched(_)));
+            prop_assert!(running.current);
+            prop_assert_eq!(&running.stage, &stage.id);
+            prop_assert_eq!(running.stage_contract_digest, stage.contract_digest());
+            prop_assert_eq!(running.input.skill_list_digest, plan.skill_list_digest);
+            prop_assert_eq!(&running.input.required_skill_digests, &stage.required_skill_digests);
             prop_assert_eq!(&late.binding.job.job, &running.r#ref.job);
             prop_assert!(
                 late.binding.job.attempt < running.r#ref.attempt,
@@ -720,6 +783,8 @@ mod tests {
                 late.binding.job.attempt,
                 running.r#ref.attempt
             );
+            prop_assert_ne!(late.binding.stage_contract_digest, running.stage_contract_digest,
+                "late result must be isolated as HistoryOnly by its stale binding");
         }
 
         #[test]

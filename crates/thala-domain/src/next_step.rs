@@ -31,7 +31,7 @@ use crate::persona::Persona;
 use crate::plan::{
     validate_plan, AcceptanceProducer, Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
-use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview, Relation};
+use crate::ports::{GitHistoryPort, JudgmentPort};
 use crate::resource::{decide_availability, AvailabilityDecision};
 use crate::ship_candidate::{
     resolution_within_hunks, ship_eligibility, MergeStrategy, ResolutionSurface, ShipBinding,
@@ -520,6 +520,14 @@ pub(crate) struct Scheduled {
 }
 
 pub(crate) fn reconcile(facts: &ClaimFacts, git: &dyn GitHistoryPort) -> Reconciled {
+    reconcile_with_history(facts, Some(git))
+}
+
+fn reconcile_from_facts(facts: &ClaimFacts) -> Reconciled {
+    reconcile_with_history(facts, None)
+}
+
+fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) -> Reconciled {
     let mut results = facts.pending_results.iter().collect::<Vec<_>>();
     results.sort_by(|left, right| {
         (
@@ -585,7 +593,16 @@ pub(crate) fn reconcile(facts: &ClaimFacts, git: &dyn GitHistoryPort) -> Reconci
                     .as_ref()
                     .and_then(|id| facts.ship_candidates.iter().find(|ship| &ship.id == id));
                 if let Some(ship) = ship {
-                    merge_reconciliation = Some(reconcile_merge(operation, ship, git));
+                    merge_reconciliation = git.map_or_else(
+                        || {
+                            reconcile_merge_from_facts(
+                                operation,
+                                ship,
+                                &facts.merge_queue.current_tip,
+                            )
+                        },
+                        |history| Some(reconcile_merge(operation, ship, history)),
+                    );
                 } else {
                     pending_git_ops.push(operation.id.clone());
                 }
@@ -766,6 +783,44 @@ pub(crate) fn reconcile(facts: &ClaimFacts, git: &dyn GitHistoryPort) -> Reconci
     }
 }
 
+fn reconcile_merge_from_facts(
+    operation: &GitOperation,
+    ship: &ShipCandidate,
+    current_tip: &CommitId,
+) -> Option<MergeReconciliation> {
+    match &operation.result {
+        None | Some(GitOperationResult::Succeeded { receipt: None, .. }) => {
+            Some(MergeReconciliation::Pending)
+        }
+        Some(GitOperationResult::Succeeded {
+            receipt: Some(receipt),
+            ..
+        }) if receipt.strategy_used != ship.strategy => {
+            Some(MergeReconciliation::StrategyMismatch {
+                expected: ship.strategy,
+                actual: receipt.strategy_used,
+            })
+        }
+        Some(GitOperationResult::Succeeded {
+            receipt: Some(receipt),
+            ..
+        }) if receipt.tree != ship.result_tree => Some(MergeReconciliation::TreeMismatch {
+            expected: ship.result_tree.clone(),
+            actual: receipt.tree.clone(),
+        }),
+        Some(GitOperationResult::Succeeded {
+            receipt: Some(receipt),
+            ..
+        }) if &receipt.commit == current_tip => Some(MergeReconciliation::Done {
+            merge_commit: receipt.commit.clone(),
+        }),
+        Some(GitOperationResult::Succeeded {
+            receipt: Some(_), ..
+        }) => None,
+        Some(GitOperationResult::Failed { .. }) => Some(MergeReconciliation::NotInHistory),
+    }
+}
+
 pub(crate) fn check_definitions(facts: &ClaimFacts, _reconciled: &Reconciled) -> DefinitionStatus {
     let mut problems = Vec::new();
     let mut low_confidence = Vec::new();
@@ -855,8 +910,7 @@ pub(crate) fn evaluate_criteria(
 pub(crate) fn evaluate_criteria_for_progress(
     facts: &ClaimFacts,
 ) -> Vec<AcceptanceCriterionEvaluation> {
-    let history = FactsHistory { facts };
-    let reconciled = reconcile(facts, &history);
+    let reconciled = reconcile_from_facts(facts);
     let definitions = check_definitions(facts, &reconciled);
     evaluate_criteria(facts, &reconciled, &definitions)
 }
@@ -1297,7 +1351,14 @@ fn find_producers_inner(
                 CriterionVerdict::Satisfied { .. } | CriterionVerdict::Unknown(_) => {}
             }
         } else {
-            ship_front_missing = true;
+            let git_snapshot = matches!(
+                &criterion.verification,
+                VerificationKind::GitSnapshot { .. }
+            ) || matches!(
+                plan.acceptance_mapping.get(&criterion.id),
+                Some(AcceptanceProducer::GitSnapshot(_))
+            );
+            ship_front_missing |= !git_snapshot;
             producers.extend(producers_for_criterion(
                 facts, reconciled, plan, criterion, evaluation,
             ));
@@ -1751,9 +1812,7 @@ fn find_producers_inner(
                         }
                     }
                     ShipBlocker::IntegrationEvidenceNotApplicable(_) => {
-                        if let Some(stage) =
-                            integration_stage(plan, facts, GateIdentity(Digest([0; 32])))
-                        {
+                        if let Some(stage) = integration_stage_for_any(plan) {
                             producers.push(Producer::Stage {
                                 stage: stage.id.clone(),
                                 input: StageInput::ShipCandidate,
@@ -1795,6 +1854,31 @@ pub(crate) fn apply_authorization(
                 input,
                 reason,
             } => {
+                if reason == ProduceReason::AlreadyRunning {
+                    let running_job = reconciled
+                        .running_current
+                        .iter()
+                        .find(|job| {
+                            facts
+                                .jobs
+                                .iter()
+                                .any(|record| record.r#ref == **job && record.stage == stage)
+                        })
+                        .and_then(|job_ref| facts.jobs.iter().find(|job| &job.r#ref == job_ref));
+                    if let Some(job) = running_job {
+                        kept.push(AuthorizedProducer::Stage {
+                            stage: stage.clone(),
+                            input,
+                            reason,
+                            attempt: job.r#ref.attempt,
+                            agent_model: job.agent_model.clone(),
+                            input_manifest: job.input.clone(),
+                            stage_contract_digest: job.stage_contract_digest,
+                            estimated_units: Units(0),
+                        });
+                        continue;
+                    }
+                }
                 let stage_definition = plan
                     .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
                     .cloned()
@@ -2007,6 +2091,16 @@ pub(crate) fn schedule_resources(
                     input: input.clone(),
                     reason: reason.clone(),
                 };
+                if reason == ProduceReason::AlreadyRunning {
+                    if let Some(job) = facts.jobs.iter().find(|job| {
+                        job.stage == stage
+                            && matches!(job.state, JobState::Launched(_))
+                            && job.current
+                    }) {
+                        waits.push(WaitingCondition::RunningJob(job.r#ref.clone()));
+                        continue;
+                    }
+                }
                 if let Some((class, failed_job)) = latest_stage_failure(facts, &stage) {
                     match class.recovery() {
                         Recovery::Wait(WaitKind::RateLimit) => {
@@ -2041,16 +2135,6 @@ pub(crate) fn schedule_resources(
                         | Recovery::Reassign
                         | Recovery::Semantic
                         | Recovery::Blocked => {}
-                    }
-                }
-                if reason == ProduceReason::AlreadyRunning {
-                    if let Some(job) = facts.jobs.iter().find(|job| {
-                        job.stage == stage
-                            && matches!(job.state, JobState::Launched(_))
-                            && job.current
-                    }) {
-                        waits.push(WaitingCondition::RunningJob(job.r#ref.clone()));
-                        continue;
                     }
                 }
                 let matched = facts
@@ -2909,6 +2993,16 @@ fn integration_stage<'a>(
     })
 }
 
+fn integration_stage_for_any(plan: &Plan) -> Option<&Stage> {
+    plan.stages.iter().find(|stage| {
+        stage.inputs.contains(&StageInput::ShipCandidate)
+            && stage
+                .outputs
+                .iter()
+                .any(|output| matches!(output, StageOutput::Evidence { .. }))
+    })
+}
+
 fn preferred_stage_input(stage: &Stage) -> StageInput {
     stage
         .inputs
@@ -3218,146 +3312,6 @@ fn candidate_depends_on_contract_violation(
                 CandidateOrigin::JobOutput(job) if contract_violation_jobs.contains(job)
             )
     })
-}
-
-struct FactsHistory<'a> {
-    facts: &'a ClaimFacts,
-}
-
-impl GitHistoryPort for FactsHistory<'_> {
-    fn tip(&self, _repo: &crate::ids::RepoId, _branch: &crate::ids::BranchName) -> CommitId {
-        self.facts.merge_queue.current_tip.clone()
-    }
-
-    fn contains(
-        &self,
-        _repo: &crate::ids::RepoId,
-        _branch: &crate::ids::BranchName,
-        commit: &CommitId,
-    ) -> bool {
-        commit == &self.facts.merge_queue.current_tip
-            || self.facts.git_operations.iter().any(|operation| {
-                operation.kind == GitOperationKind::Merge
-                    && matches!(
-                        operation.result.as_ref(),
-                        Some(GitOperationResult::Succeeded {
-                            receipt: Some(receipt),
-                            ..
-                        }) if &receipt.commit == commit
-                    )
-            })
-    }
-
-    fn tree_of(&self, commit: &CommitId) -> Option<crate::ids::TreeId> {
-        self.facts.git_operations.iter().find_map(|operation| {
-            if operation.kind != GitOperationKind::Merge {
-                return None;
-            }
-            match operation.result.as_ref() {
-                Some(GitOperationResult::Succeeded {
-                    receipt: Some(receipt),
-                    ..
-                }) if &receipt.commit == commit => Some(receipt.tree.clone()),
-                _ => None,
-            }
-        })
-    }
-
-    fn relation_to_tip(
-        &self,
-        repo: &crate::ids::RepoId,
-        branch: &crate::ids::BranchName,
-        commit: &CommitId,
-    ) -> Relation {
-        if commit == &self.tip(repo, branch) {
-            Relation::IsTip
-        } else {
-            // ClaimFacts has no ancestry graph. A receipt proves that a commit existed, but not
-            // that the current target tip still descends from it, so progress fails closed.
-            Relation::NotInHistory
-        }
-    }
-
-    fn merge_preview(
-        &self,
-        target: &TargetTip,
-        source: &CommitId,
-        strategy: MergeStrategy,
-    ) -> MergePreview {
-        let source_candidate = self
-            .facts
-            .candidates
-            .iter()
-            .find(|candidate| &candidate_commit(&candidate.identity) == source);
-        let matching_ship = source_candidate.and_then(|candidate| {
-            self.facts.ship_candidates.iter().find(|ship| {
-                ship.source == candidate.id
-                    && ship.expected_target == *target
-                    && ship.strategy == strategy
-            })
-        });
-        let result_tree = matching_ship
-            .map(|ship| ship.result_tree.clone())
-            .or_else(|| {
-                source_candidate.and_then(|candidate| match &candidate.identity {
-                    CandidateIdentity::Git { tree, .. } => Some(tree.clone()),
-                    CandidateIdentity::Blob { .. } => None,
-                })
-            })
-            .unwrap_or_else(|| {
-                crate::ids::TreeId::from(format!(
-                    "unavailable-preview-{}",
-                    Digest::of(&(target, source, strategy))
-                ))
-            });
-        MergePreview {
-            result_tree,
-            conflicts: matching_ship
-                .and_then(|ship| ship.conflict.as_ref())
-                .map_or_else(Vec::new, |conflict| conflict.hunks.clone()),
-        }
-    }
-
-    fn find_by_expected_result(
-        &self,
-        _repo: &crate::ids::RepoId,
-        _branch: &crate::ids::BranchName,
-        expected: &ExpectedResult,
-    ) -> Option<CommitId> {
-        self.facts.git_operations.iter().find_map(|operation| {
-            if operation.kind != GitOperationKind::Merge {
-                return None;
-            }
-            let Some(GitOperationResult::Succeeded {
-                receipt: Some(receipt),
-                ..
-            }) = operation.result.as_ref()
-            else {
-                return None;
-            };
-            match expected {
-                ExpectedResult::MergeCommit(commit) if &receipt.commit == commit => {
-                    Some(receipt.commit.clone())
-                }
-                ExpectedResult::ResultTree(tree) if &receipt.tree == tree => {
-                    Some(receipt.commit.clone())
-                }
-                _ => None,
-            }
-        })
-    }
-
-    fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
-        self.facts
-            .candidates
-            .iter()
-            .any(|entry| &entry.identity == candidate)
-            .then(|| candidate_commit(candidate))
-    }
-}
-
-fn candidate_commit(candidate: &CandidateIdentity) -> CommitId {
-    CommitId::from(format!("candidate-{}", Digest::of(candidate)))
 }
 
 fn resource_capacity_wait(facts: &ClaimFacts, model: &AgentModel) -> Option<WaitingCondition> {

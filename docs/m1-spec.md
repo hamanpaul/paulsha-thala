@@ -182,6 +182,7 @@ deps：`serde`、`serde_json`、`sha2`、`hex`、`thiserror`。dev-deps：`propt
 | 模組 | 責任 |
 |---|---|
 | `migrations/0001_init.sql` | §5 全文，`include_str!` 嵌入 |
+| `schema.rs` | `TABLES`／`TRIGGERS` 名稱常數（WP0 骨架、WP10 定稿），供 migration 測試以集合斷言 |
 | `migrate.rs` | runner：只做 `BEGIN IMMEDIATE` → 逐檔執行 → `PRAGMA user_version` → `COMMIT`；失敗 rollback、`user_version` 不變；不設定任何 per-connection PRAGMA（歸 `connection.rs`） |
 | `connection.rs` | `Store::open_in_memory()`／`Store::open_path(&Path)`；開連線契約：在任何交易之前、交易之外依序執行 `PRAGMA foreign_keys = ON`（per-connection，不持久化、交易內無效）、檔案時 `PRAGMA journal_mode = WAL`（rusqlite 用 `query_row`，它會回傳一列）、`PRAGMA busy_timeout = 5000`；開啟後立即斷言 `PRAGMA foreign_keys` 回 1，否則 `Err`。所有寫入 API 一律 `BEGIN IMMEDIATE`（WAL 下避免 `BUSY_SNAPSHOT`） |
 | `seq.rs` | `next_seq(&Transaction) -> Seq`（`UPDATE sequence SET next=next+1 … RETURNING`） |
@@ -268,11 +269,11 @@ WP0 首個 commit 前先 `cargo fetch`（proptest、tempfile、regex、walkdir �
 | replacement fence | `ReplacementFence`／`FenceEvent`／`FenceOutcome` | （不持久化） |
 
 防外洩三道措施：
-1. `naming_lint.rs`：掃 `crates/*/src/**/*.rs` 的 `pub struct|pub enum|pub trait`，名稱必在 `UNIFIED_NAMES` 或後綴白名單（`*Id`、`*Ref`、`*Kind`、`*Error`、`*Port`、`*View`、`*Facts`、`*Trace`、`*Event`、`*Outcome`、`*Condition`、`*Reason`、`*Record`、`*Key`、`*Intent`、`*Receipt`、`*Verdict`、`*Evaluation`、`*Producer`、`Seq`、`Digest`、`Surface`）；黑名單：`WorkSpec`、`PolicyGrant`、`ArtifactRevision`、`Proposal`、`Policy`、`Executor`、`Backend`、`RuntimeBackend`、`ManagerPersona`、`NeedsHuman`、`needs_human`、`next_actions`、`Phase`、`Batch`、`RoundGrant`、`Observation`、`Quarantine`、`autosync`、`main_moving_too_fast`、`\bWork\b`。
+1. `naming_lint.rs`：掃 `crates/*/src/**/*.rs` 的 `pub struct|pub enum|pub trait`，名稱必在 `UNIFIED_NAMES`、§4 宣告的型別清單（`EXACT_WHITELIST`：WP0 自本檔 §4 code block 的 `pub struct|pub enum|pub trait` 機械抽取，之後凍結；這些是 §4 已定義的內部型別，依第 2 點永不出現在對外字串）或後綴白名單（`*Id`、`*Ref`、`*Kind`、`*Error`、`*Port`、`*View`、`*Facts`、`*Trace`、`*Event`、`*Outcome`、`*Condition`、`*Reason`、`*Record`、`*Key`、`*Intent`、`*Receipt`、`*Verdict`、`*Evaluation`、`*Producer`、`Seq`、`Digest`、`Surface`）；黑名單：`WorkSpec`、`PolicyGrant`、`ArtifactRevision`、`Proposal`、`Policy`、`Executor`、`Backend`、`RuntimeBackend`、`ManagerPersona`、`NeedsHuman`、`needs_human`、`next_actions`、`Phase`、`Batch`、`RoundGrant`、`Observation`、`Quarantine`、`autosync`、`main_moving_too_fast`、`\bWork\b`。
 2. 對外字串（`Display`、`thiserror` 訊息、`NextStepView`）只用統一名稱；lint 對 `NextStepView` 全變體 render 後斷言不含任何 Rust 型別名字串。
 3. 名詞裁決（見 §13）集中記在本檔 §13，不另建 ADR 檔（避免第二份規範檔）。
 4. **白名單凍結**：`naming.rs` 的對照表、後綴白名單與黑名單由 WP0 依本規格一次寫定；WP1～WP13 不得修改 `naming.rs`（§12 RULES）。實作中發現需要新名稱 → 在回覆的 `spec_gaps` 回報，由編排者更新本規格 §13.1 後再放行，lint 不由發明者自審。
-5. **lint 掃描範圍與豁免**（避免黑名單列舉文字自打紅）：Rust 來源（`crates/*/src/**/*.rs`）全掃 `pub struct|pub enum|pub trait` 名稱，`naming.rs` 自身排除。Markdown（`docs/m1-spec.md`、`CLAUDE.md`、`README.md`）只掃非 code-fence 行，且跳過：Markdown 表格列（以 `|` 開頭）、含「黑名單」「禁止」「禁用」「不得」字樣的行、前一行為 `<!-- naming-lint: allow -->` 的行。讀檔先把 `\r\n` 正規化為 `\n` 再比對；regex 不用 `$` 錨點依賴行尾。
+5. **lint 掃描範圍與豁免**（避免黑名單列舉文字自打紅）：Rust 來源（`crates/*/src/**/*.rs`）全掃 `pub struct|pub enum|pub trait` 名稱，`naming.rs` 自身排除。Markdown（`docs/m1-spec.md`、`README.md`；`CLAUDE.md` 由 paulsha-conventions 管理、不掃）只掃非 code-fence 行，且跳過：Markdown 表格列（以 `|` 開頭）、含「黑名單」「禁止」「禁用」「不得」字樣的行、前一行為 `<!-- naming-lint: allow -->` 的行。讀檔先把 `\r\n` 正規化為 `\n` 再比對；regex 不用 `$` 錨點依賴行尾。 本檔列舉黑名單字詞作為例子的行，由編排者加 `<!-- naming-lint: allow -->` 前置行豁免（v0.3.10-m1 修訂：編排者裁決）。
 
 ---
 
@@ -1309,6 +1310,7 @@ fn evidence_applicability(ev, subject, current: &SubjectSurfaces, pins: &[GateId
   1. `ClaimReady{claim, seq}`：不在 queue → push（依 seq 排序）；已在 → 不動（冪等）。
   2. `HeadMerged`：移除 head；下一張自動成為 head。
   3. `ClaimClosed(c)`／`ClaimNotReady(c)`：移除（`ClaimNotReady` 後再次 `ClaimReady` 取得新 seq）。
+  <!-- naming-lint: allow -->
   4. 沒有「operator 重排」事件、沒有 autosync 次數參數、沒有 re-evaluate 上限（C7：無上限，持續重建）。
 - **critical section 是推導不是狀態**：`view_for(claim, tip).is_head`；只有 head 的推導會產出 `FormShipCandidate`／`Merge` intent（§7 v0.3.9「只有 queue head 可以進 ship critical section」）。target 前進對 queue 無事件：head 的 `active_ship` 由第 1 段因 `expected_target != tip` 推導為 None → 重建（§12.2 R9）。
 - store：`merge_queue` 表只有順序；`UNIQUE(repo, target_branch, ready_seq)`。
@@ -1431,8 +1433,10 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 
 `c3_next_step_truth.rs`：
 - `c3_1139_disposition_repair_vs_rereview_vs_spec_issue`：Repair → 唯一 `ReadyJob(builder)`；ReReview → `ReadyJob(reviewer)`；SpecIssue → `AskMainAgent(ApproveSpecChange)`；投影文字與 action 一致。
+<!-- naming-lint: allow -->
 - `c3_1170_projected_action_is_admitted`、`c3_1184_single_action_list`：`NextStep` 無第二份清單欄位（編譯期：`naming_lint` 禁 `next_actions`）。
 - `c3_1206_legal_repair_present`：Failed gate criterion＋可用 builder＋attempt < retry_limit → actions 含該 stage。
+<!-- naming-lint: allow -->
 - `c3_1306_mechanical_failure_not_blocked`：對 `recovery() ∈ {Retry, Reassign, Wait}` 的每個 class 注入 `Failed` → actions ∈ {ReadyJob(attempt+1 或換 agent), Waiting}，無 Blocked；`Semantic` 類 → 不換 agent（trace.authorized 的 agent 不變）；`BlockedReason` 無 NeedsHuman 變體（編譯期）。
 - `c3_1338_restart_reconcile_has_exit`：launched job（`generation` 不變）＋late result（舊 attempt）＋pending git op → `HistoryOnly` 隔離、actions 含 `Waiting(RunningJob|GitOperationPending)`、非空。
 - `s7_4_r22_eight_rounds_blocked`：8 筆 accepted reviewer evidence 全 Fail → `Blocked{AdversarialReviewExhausted}`；`blocked_deadline_passed=true` 時另有 `AskMainAgent(ResolveBlocked)`，`false` 時沒有；無第 9 輪 ReadyJob。
@@ -1550,6 +1554,8 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 13. **Timeout／ProcessCrash 歸為 `Retry`**（可機械恢復）；計畫未明列。（git 操作的 timeout 另論：不是結果、保持 pending，§9.4。）
 14. （已刪除：非 conflict 路徑不再建 `DerivedApproval`，§9.3。）
 15. **M1 範圍邊界**：本規格把 P4 hunk 層（`resolution_within_hunks`、`merge_preview` 回 hunks、conflict flow 七段分支）留在 M1，理由見 §14 回應 20；P3 準備邏輯移出。若 Paul 裁決 P4 conflict flow 整體延到 M5，`ShipCandidate.conflict` 改為 `Option<ConflictInfo>` 只存不處理、第 4 段對 conflict 直接 `Ask(Question::FinalApproval)`。
+
+16. **（編排者裁決，Paul 可覆核）§4 宣告的 pub 型別全部列入 `EXACT_WHITELIST`**：對抗審查後 WP0 實作發現 §4 的 139 個 pub 型別中有約 60 個不在 §3 的對照表或後綴白名單（NonEmptyString、Finding、Provenance、FailureClass、InputManifest、Question、Diagnostic…）。裁決：§4 是型別的單一來源，白名單由 §4 機械抽取；P1 的約束落在第 2 點（對外字串只用統一名稱），不是禁止內部型別存在。同時 Markdown lint 不再掃 `CLAUDE.md`（conventions 管理檔）。
 
 ### 13.2 實作風險
 - **Windows cross-check**：依賴 mingw 編 bundled SQLite；本機（已實測）與 CI 皆未裝。mingw 是 workflow 前置的人工步驟（§2.2），不是工作包；workflow 第一步 ops 檢查失敗即中止。退路（`cargo check -p thala-domain -p thala-testkit`）不符 policy 的 `--workspace`，不採。

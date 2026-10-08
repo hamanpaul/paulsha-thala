@@ -327,7 +327,7 @@ pub fn arb_empty_authorization() -> BoxedStrategy<ClaimFacts> {
         .boxed()
 }
 
-/// 子策略 5：8 輪 adversarial review 用完（8 筆 accepted reviewer evidence 全數 Fail）。
+/// 子策略 5：8 輪 adversarial review 用完（移除原 AC-2 Pass 審查後，8 筆 accepted reviewer evidence 全數 Fail）。
 pub fn arb_eight_rounds_exhausted() -> BoxedStrategy<ClaimFacts> {
     (1u32..=3)
         .prop_map(|repair_seed| {
@@ -338,6 +338,10 @@ pub fn arb_eight_rounds_exhausted() -> BoxedStrategy<ClaimFacts> {
                 .find(|evidence| evidence.criteria.contains(&criterion("AC-2")))
                 .cloned()
                 .expect("scenario_a carries a review evidence");
+            // 移除 scenario_a 原有的 AC-2 Pass 審查，使「8 筆 accepted reviewer evidence 全 Fail」成立。
+            facts
+                .evidence
+                .retain(|evidence| !evidence.criteria.contains(&criterion("AC-2")));
             for round in 1..=8u32 {
                 let mut failed: Evidence = template.clone();
                 failed.id = thala_domain::ids::EvidenceId::from(format!("ev-review-round-{round}"));
@@ -627,6 +631,16 @@ mod tests {
                 .filter(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
                 .count();
             prop_assert_eq!(fails, 8);
+            let reviewer_evidence: Vec<_> = facts
+                .evidence
+                .iter()
+                .filter(|e| matches!(e.producer, thala_domain::evidence::EvidenceProducer::Reviewer { .. }))
+                .collect();
+            prop_assert_eq!(reviewer_evidence.len(), 8);
+            let all_fail = reviewer_evidence
+                .iter()
+                .all(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }));
+            prop_assert!(all_fail, "every reviewer evidence must be Fail");
         }
 
         #[test]

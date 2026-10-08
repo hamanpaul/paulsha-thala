@@ -1,1 +1,709 @@
+//! proptest 生成器（§2.3 `strategies.rs`）：`arb_workflow`、`arb_open_claim_facts`（六種具名子策略）、
+//! `arb_legal_evolution`、`arb_provenance`、`arb_fence_events`。
+//!
+//! 生成器只產出可達狀態：facts 皆經 `builders::assert_facts_well_formed` 的不變式檢查
+//! （spec／workflow 有效、plan 非 Invalid、evidence 與 ship candidate 指向存在的 candidate）。
 
+use std::collections::BTreeSet;
+
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::candidate::CandidateOrigin;
+use thala_domain::digest::Digest;
+use thala_domain::evidence::{Evidence, EvidenceVerdict, Finding, FindingDisposition, Provenance};
+use thala_domain::facts::ClaimFacts;
+use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+use thala_domain::ids::{
+    BudgetId, ChildName, CommitId, JobId, OperationId, ReservationId, Seq, StageId,
+};
+use thala_domain::job::{
+    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+    RuntimeEnvelope, Shell,
+};
+use thala_domain::persona::Persona;
+use thala_domain::plan::PlanTask;
+use thala_domain::replacement_fence::FenceEvent;
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_domain::workflow::{
+    ArtifactEvidenceBinding, BindingSource, ChildClaimDeclaration, ComparisonSchedule, FanIn,
+    FanInSet, KindParams, ProducerInput, ProducerOutput, ProducerRole, SelectionContract, Workflow,
+    WorkflowKind,
+};
+
+use crate::builders::{
+    builder_model, reviewer_model, satisfy_until_done_workflow, ClaimFactsBuilder,
+};
+
+const WORKFLOW_KINDS: [WorkflowKind; 6] = [
+    WorkflowKind::ClassifyChildren,
+    WorkflowKind::MultiProducerIntegrate,
+    WorkflowKind::CrossValidation,
+    WorkflowKind::GenerateSelect,
+    WorkflowKind::CompareTournament,
+    WorkflowKind::SatisfyUntilDone,
+];
+
+fn criterion(value: &str) -> thala_domain::ids::AcceptanceCriterionId {
+    thala_domain::ids::AcceptanceCriterionId::from(value)
+}
+
+fn producer(
+    name: &str,
+    persona: Persona,
+    input: ProducerInput,
+    output: ProducerOutput,
+) -> ProducerRole {
+    ProducerRole {
+        name: name.to_owned(),
+        persona,
+        input,
+        output,
+    }
+}
+
+/// 依 kind 序號產生一個有效的 workflow 樣板（不含 runtime 欄位；identity 由內容決定）。
+fn workflow_template(
+    kind: usize,
+    version: u32,
+    reviews: u8,
+    generators: u8,
+    schedule: usize,
+) -> Workflow {
+    let kind = kind % WORKFLOW_KINDS.len();
+    let child_workflow = satisfy_until_done_workflow().identity();
+    match kind {
+        0 => Workflow {
+            kind: WorkflowKind::ClassifyChildren,
+            version,
+            producers: vec![producer(
+                "classifier",
+                Persona::Planner,
+                ProducerInput::Spec,
+                ProducerOutput::Plan,
+            )],
+            children: vec![
+                ChildClaimDeclaration {
+                    name: ChildName::from("child-a"),
+                    workflow: child_workflow.clone(),
+                    spec_template: "template-a".to_owned(),
+                },
+                ChildClaimDeclaration {
+                    name: ChildName::from("child-b"),
+                    workflow: child_workflow,
+                    spec_template: "template-b".to_owned(),
+                },
+            ],
+            fan_in: FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Children]),
+            },
+            params: KindParams::ClassifyChildren {
+                classifier: "classifier".to_owned(),
+            },
+            bindings: vec![
+                ArtifactEvidenceBinding {
+                    from: BindingSource::Child(ChildName::from("child-a")),
+                    satisfies: vec![criterion("AC-1")],
+                },
+                ArtifactEvidenceBinding {
+                    from: BindingSource::Child(ChildName::from("child-b")),
+                    satisfies: vec![criterion("AC-2")],
+                },
+            ],
+        },
+        1 => {
+            let integrator_input = if schedule == 0 {
+                ProducerInput::AllProducers
+            } else {
+                ProducerInput::CandidateOf("p1".to_owned())
+            };
+            Workflow {
+                kind: WorkflowKind::MultiProducerIntegrate,
+                version,
+                producers: vec![
+                    producer(
+                        "p1",
+                        Persona::Builder,
+                        ProducerInput::Spec,
+                        ProducerOutput::Candidate,
+                    ),
+                    producer(
+                        "p2",
+                        Persona::Builder,
+                        ProducerInput::Spec,
+                        ProducerOutput::Candidate,
+                    ),
+                    producer(
+                        "integrator",
+                        Persona::Builder,
+                        integrator_input,
+                        ProducerOutput::Candidate,
+                    ),
+                ],
+                children: Vec::new(),
+                fan_in: FanIn::AllOf {
+                    of: BTreeSet::from([FanInSet::Producers]),
+                },
+                params: KindParams::MultiProducerIntegrate {
+                    integrator: "integrator".to_owned(),
+                },
+                bindings: vec![ArtifactEvidenceBinding {
+                    from: BindingSource::Producer("integrator".to_owned()),
+                    satisfies: vec![criterion("AC-1")],
+                }],
+            }
+        }
+        2 => Workflow {
+            kind: WorkflowKind::CrossValidation,
+            version,
+            producers: vec![
+                producer(
+                    "build",
+                    Persona::Builder,
+                    ProducerInput::Spec,
+                    ProducerOutput::Candidate,
+                ),
+                producer(
+                    "review",
+                    Persona::Reviewer,
+                    ProducerInput::CandidateOf("build".to_owned()),
+                    ProducerOutput::Review,
+                ),
+            ],
+            children: Vec::new(),
+            fan_in: FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Reviews]),
+            },
+            params: KindParams::CrossValidation {
+                required_independent_reviews: reviews.max(2),
+                independence:
+                    thala_domain::authorization::IndependenceRequirement::DifferentAgentModel,
+            },
+            bindings: vec![ArtifactEvidenceBinding {
+                from: BindingSource::Producer("review".to_owned()),
+                satisfies: vec![criterion("AC-1")],
+            }],
+        },
+        3 => Workflow {
+            kind: WorkflowKind::GenerateSelect,
+            version,
+            producers: vec![
+                producer(
+                    "gen",
+                    Persona::Builder,
+                    ProducerInput::Spec,
+                    ProducerOutput::Candidate,
+                ),
+                producer(
+                    "select",
+                    Persona::Reviewer,
+                    ProducerInput::AllProducers,
+                    ProducerOutput::Review,
+                ),
+            ],
+            children: Vec::new(),
+            fan_in: FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Producers]),
+            },
+            params: KindParams::GenerateSelect {
+                generators: generators.max(1),
+                selection: SelectionContract {
+                    selector: "select".to_owned(),
+                    criteria: vec![criterion("AC-1")],
+                },
+            },
+            bindings: vec![ArtifactEvidenceBinding {
+                from: BindingSource::Producer("select".to_owned()),
+                satisfies: vec![criterion("AC-1")],
+            }],
+        },
+        4 => Workflow {
+            kind: WorkflowKind::CompareTournament,
+            version,
+            producers: vec![
+                producer(
+                    "gen",
+                    Persona::Builder,
+                    ProducerInput::Spec,
+                    ProducerOutput::Candidate,
+                ),
+                producer(
+                    "compare",
+                    Persona::Reviewer,
+                    ProducerInput::AllProducers,
+                    ProducerOutput::Review,
+                ),
+            ],
+            children: Vec::new(),
+            fan_in: FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Reviews]),
+            },
+            params: KindParams::CompareTournament {
+                comparisons: if schedule == 0 {
+                    ComparisonSchedule::RoundRobin
+                } else {
+                    ComparisonSchedule::SingleElimination
+                },
+            },
+            bindings: vec![ArtifactEvidenceBinding {
+                from: BindingSource::Producer("compare".to_owned()),
+                satisfies: vec![criterion("AC-2")],
+            }],
+        },
+        _ => {
+            let mut workflow = satisfy_until_done_workflow();
+            workflow.version = version;
+            workflow
+        }
+    }
+}
+
+/// 任意有效的 workflow（六種 kind 之一，版本與參數隨機）。
+pub fn arb_workflow() -> BoxedStrategy<Workflow> {
+    (0usize..6, 1u32..=3, 2u8..=4, 1u8..=3, 0usize..2)
+        .prop_map(|(kind, version, reviews, generators, schedule)| {
+            workflow_template(kind, version, reviews, generators, schedule)
+        })
+        .boxed()
+}
+
+/// 子策略 1：定義失效（spec／authorization 的 latest version 超前於 claim 所綁定的版本）。
+pub fn arb_definition_invalid() -> BoxedStrategy<ClaimFacts> {
+    (1u32..=3, 1u32..=3)
+        .prop_map(|(spec_bump, auth_bump)| {
+            let mut facts = ClaimFactsBuilder::scenario_a();
+            facts.spec_latest_version += spec_bump;
+            facts.authorization_latest_version += auth_bump;
+            facts
+        })
+        .boxed()
+}
+
+/// 子策略 2：evidence 全部 NotApplicable（產出當下的 surface 值與現行不同）。
+pub fn arb_all_evidence_not_applicable() -> BoxedStrategy<ClaimFacts> {
+    (1u64..=1000)
+        .prop_map(|salt| {
+            let mut facts = ClaimFactsBuilder::scenario_a();
+            for evidence in &mut facts.evidence {
+                for value in evidence.required_surfaces.values_mut() {
+                    *value = Digest::of(&("stale-surface", salt));
+                }
+            }
+            facts
+        })
+        .boxed()
+}
+
+/// 子策略 3：budget 為 0（claim 範圍預算上限 0，且無任何 settle）。
+pub fn arb_zero_budget() -> BoxedStrategy<ClaimFacts> {
+    (1u32..=1000)
+        .prop_map(|n| {
+            let mut facts = ClaimFactsBuilder::scenario_b();
+            let claim = facts.claim.id.clone();
+            let budget = Budget::new(
+                BudgetId::from(format!("budget-{n}")),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(claim),
+                Units(0),
+            )
+            .expect("claim-scope budget with claim owner");
+            facts.budgets.push(budget);
+            facts
+        })
+        .boxed()
+}
+
+/// 子策略 4：授權空集合（沒有任何可用 agent+model，也沒有任何允許的 git 操作）。
+pub fn arb_empty_authorization() -> BoxedStrategy<ClaimFacts> {
+    Just(())
+        .prop_map(|()| {
+            let mut facts = ClaimFactsBuilder::scenario_a();
+            facts.authorization.allowed_agent_models.clear();
+            facts.authorization.allowed_git_operations.clear();
+            facts
+        })
+        .boxed()
+}
+
+/// 子策略 5：8 輪 adversarial review 用完（8 筆 accepted reviewer evidence 全數 Fail）。
+pub fn arb_eight_rounds_exhausted() -> BoxedStrategy<ClaimFacts> {
+    (1u32..=3)
+        .prop_map(|repair_seed| {
+            let mut facts = ClaimFactsBuilder::scenario_a();
+            let template = facts
+                .evidence
+                .iter()
+                .find(|evidence| evidence.criteria.contains(&criterion("AC-2")))
+                .cloned()
+                .expect("scenario_a carries a review evidence");
+            for round in 1..=8u32 {
+                let mut failed: Evidence = template.clone();
+                failed.id = thala_domain::ids::EvidenceId::from(format!("ev-review-round-{round}"));
+                failed.producer = thala_domain::evidence::EvidenceProducer::Reviewer { round };
+                failed.origin = JobRef {
+                    job: JobId::from(format!("job-review-{round}")),
+                    attempt: 1,
+                };
+                failed.verdict = EvidenceVerdict::Fail {
+                    findings: vec![Finding {
+                        id: format!("finding-{round}-{repair_seed}"),
+                        disposition: FindingDisposition::Repair,
+                    }],
+                };
+                let failed = Evidence::new(failed, Persona::Reviewer)
+                    .expect("reviewer-origin evidence is accepted");
+                facts.evidence.push(failed);
+            }
+            facts
+        })
+        .boxed()
+}
+
+/// 子策略 6：running job＋late result（目前 attempt 仍在執行，舊 attempt 的結果晚到）。
+pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
+    (1u64..=1000)
+        .prop_map(|pid| {
+            let mut facts = ClaimFactsBuilder::scenario_a();
+            let claim = facts.claim.id.clone();
+            let candidate = facts.candidates[0].id.clone();
+            let input = InputManifest {
+                skill_list_digest: Digest::of("skill-list"),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: Default::default(),
+                candidate_input: Some(candidate),
+                ship_candidate_input: None,
+                memory_bundle: None,
+            };
+            let envelope = RuntimeEnvelope {
+                runtime_instance_id: "runtime-1".to_owned(),
+                pid,
+                process_start_time: 42,
+                process_group_id: pid,
+                nonce: "nonce-running".to_owned(),
+            };
+            let job_ref = JobRef {
+                job: JobId::from("job-build-running"),
+                attempt: 2,
+            };
+            facts.jobs.push(Job {
+                r#ref: job_ref.clone(),
+                claim,
+                stage: StageId::from("build"),
+                persona: Persona::Builder,
+                agent_model: builder_model(),
+                shell: Shell::Bash,
+                stage_contract_digest: Digest::of("stage-contract-build"),
+                input: input.clone(),
+                reservation: ReservationId::from("reservation-running"),
+                generation: 1,
+                state: JobState::Launched(envelope.clone()),
+                last_runtime_envelope: Some(envelope),
+                current: true,
+            });
+            facts.pending_results.push(JobResult {
+                binding: JobResultBinding {
+                    job: JobRef {
+                        job: JobId::from("job-build-running"),
+                        attempt: 1,
+                    },
+                    stage_contract_digest: Digest::of("stage-contract-build"),
+                    input_manifest_digest: input.digest(),
+                    runtime_instance_id: "runtime-old".to_owned(),
+                    resolved_agent_model: builder_model(),
+                },
+                outcome: JobOutcome::Failed(FailureClass::Timeout),
+                used_skills: Vec::new(),
+                result_seq: Seq(facts.observed_seq.0 + 1),
+            });
+            facts
+        })
+        .boxed()
+}
+
+/// 六種具名子策略的並集（§11 A `s7_2_next_step_nonempty` 的輸入）。
+pub fn arb_open_claim_facts() -> BoxedStrategy<ClaimFacts> {
+    prop_oneof![
+        arb_definition_invalid(),
+        arb_all_evidence_not_applicable(),
+        arb_zero_budget(),
+        arb_empty_authorization(),
+        arb_eight_rounds_exhausted(),
+        arb_running_job_late_result(),
+    ]
+    .boxed()
+}
+
+/// 合法演進（不改變 authority）：PlanRevisionSamePins、PrCreated、Archived、PrSnapshotUpdated 之一。
+pub type LegalEvolution = fn(ClaimFacts) -> ClaimFacts;
+
+fn next_seq(facts: &mut ClaimFacts) -> Seq {
+    facts.observed_seq = Seq(facts.observed_seq.0 + 1);
+    facts.observed_seq
+}
+
+/// 重新勾選 tasks 並把 plan 升為新 revision；stages／gate pins／mapping 不變。
+pub fn plan_revision_same_pins(mut facts: ClaimFacts) -> ClaimFacts {
+    next_seq(&mut facts);
+    if let Some(plan) = facts.plan.as_mut() {
+        plan.revision += 1;
+        plan.tasks = vec![PlanTask {
+            text: "checked item".to_owned(),
+            done: true,
+        }];
+    }
+    facts
+}
+
+fn git_operation(facts: &mut ClaimFacts, kind: GitOperationKind, result: GitOperationResult) {
+    let seq = next_seq(facts);
+    facts.git_operations.push(GitOperation {
+        id: OperationId::from(format!("op-{kind:?}-{}", seq.0)),
+        claim: facts.claim.id.clone(),
+        kind,
+        expected_source: None,
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: seq,
+        result: Some(result),
+    });
+}
+
+/// 建立 PR 成功（PR 編號寫入紀錄，claim id／authority 不變）。
+pub fn pr_created(mut facts: ClaimFacts) -> ClaimFacts {
+    let completed = Seq(facts.observed_seq.0 + 1);
+    git_operation(
+        &mut facts,
+        GitOperationKind::CreatePullRequest,
+        GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: Some(7),
+            completed_seq: completed,
+        },
+    );
+    facts
+}
+
+/// Archive 成功。
+pub fn archived(mut facts: ClaimFacts) -> ClaimFacts {
+    let completed = Seq(facts.observed_seq.0 + 1);
+    git_operation(
+        &mut facts,
+        GitOperationKind::Archive,
+        GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            completed_seq: completed,
+        },
+    );
+    facts
+}
+
+/// PR snapshot 更新（reviews／comments／head 改變，authority 不變）。
+pub fn pr_snapshot_updated(mut facts: ClaimFacts) -> ClaimFacts {
+    let seq = next_seq(&mut facts);
+    let snapshot = Snapshot::new(
+        SnapshotKind::PullRequest,
+        seq,
+        SnapshotBody::PullRequest {
+            number: 7,
+            head: CommitId::from(format!("head-{}", seq.0)),
+            reviews: vec![format!("review-{}", seq.0)],
+            comments: vec![format!("comment-{}", seq.0)],
+            state: "open".to_owned(),
+        },
+    )
+    .expect("pull request snapshot matches its kind");
+    facts.snapshots.insert(SnapshotKind::PullRequest, snapshot);
+    facts
+}
+
+/// 任意長度 0..=6 的合法演進序列。
+pub fn arb_legal_evolution() -> BoxedStrategy<Vec<LegalEvolution>> {
+    vec(
+        prop_oneof![
+            Just(plan_revision_same_pins as LegalEvolution),
+            Just(pr_created as LegalEvolution),
+            Just(archived as LegalEvolution),
+            Just(pr_snapshot_updated as LegalEvolution),
+        ],
+        0..=6,
+    )
+    .boxed()
+}
+
+/// 任意 provenance（persona、workflow kind、agent model、candidate origin 皆隨機；V3 的變異來源）。
+pub fn arb_provenance() -> BoxedStrategy<Provenance> {
+    (0usize..3, 0usize..6, 0usize..2, any::<bool>())
+        .prop_map(|(persona, kind, model, has_origin)| {
+            let persona = [Persona::Planner, Persona::Builder, Persona::Reviewer][persona];
+            let agent_model: AgentModel = if model == 0 {
+                builder_model()
+            } else {
+                reviewer_model()
+            };
+            Provenance {
+                agent_model,
+                persona,
+                workflow_kind: WORKFLOW_KINDS[kind],
+                candidate_origin: has_origin.then_some(CandidateOrigin::Imported),
+            }
+        })
+        .boxed()
+}
+
+fn arb_fence_event() -> BoxedStrategy<FenceEvent> {
+    prop_oneof![
+        Just(FenceEvent::AuthorityScan),
+        (0u8..3).prop_map(|i| FenceEvent::LegacyCreateClaim {
+            id: format!("legacy-{i}"),
+            by: "legacy-writer".to_owned(),
+        }),
+        Just(FenceEvent::Establish),
+        Just(FenceEvent::StopLegacy),
+        (0u8..2).prop_map(|i| FenceEvent::WriterWrite {
+            writer: format!("w{i}"),
+        }),
+        (0u8..2).prop_map(|i| FenceEvent::WriterRestart {
+            writer: format!("w{i}"),
+        }),
+        (0u8..2).prop_map(|i| FenceEvent::WriterStopped {
+            writer: format!("w{i}"),
+        }),
+        Just(FenceEvent::AttemptSettled),
+        Just(FenceEvent::GitOpReconciled),
+        Just(FenceEvent::RequestDestructiveDelete),
+    ]
+    .boxed()
+}
+
+/// 長度 0..=`max` 的 fence 事件序列（C9 bounded model-check 的輸入）。
+pub fn arb_fence_events(max: usize) -> BoxedStrategy<Vec<FenceEvent>> {
+    vec(arb_fence_event(), 0..=max).boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builders::{assert_facts_well_formed, ClaimFactsBuilder};
+    use thala_domain::claim::Claim;
+    use thala_domain::replacement_fence::{fence_apply, ReplacementFence};
+
+    proptest! {
+        #[test]
+        fn named_definition_invalid_facts_are_well_formed(facts in arb_definition_invalid()) {
+            assert_facts_well_formed(&facts);
+            prop_assert!(facts.spec_latest_version > facts.spec.version);
+        }
+
+        #[test]
+        fn named_all_evidence_not_applicable_facts_are_well_formed(facts in arb_all_evidence_not_applicable()) {
+            assert_facts_well_formed(&facts);
+        }
+
+        #[test]
+        fn named_zero_budget_facts_are_well_formed(facts in arb_zero_budget()) {
+            assert_facts_well_formed(&facts);
+            prop_assert_eq!(facts.budgets.len(), 1);
+        }
+
+        #[test]
+        fn named_empty_authorization_facts_are_well_formed(facts in arb_empty_authorization()) {
+            assert_facts_well_formed(&facts);
+            prop_assert!(facts.authorization.allowed_agent_models.is_empty());
+        }
+
+        #[test]
+        fn named_eight_rounds_exhausted_facts_are_well_formed(facts in arb_eight_rounds_exhausted()) {
+            assert_facts_well_formed(&facts);
+            let fails = facts
+                .evidence
+                .iter()
+                .filter(|e| matches!(e.verdict, EvidenceVerdict::Fail { .. }))
+                .count();
+            prop_assert_eq!(fails, 8);
+        }
+
+        #[test]
+        fn named_running_job_late_result_facts_are_well_formed(facts in arb_running_job_late_result()) {
+            assert_facts_well_formed(&facts);
+            prop_assert_eq!(facts.jobs.len(), 1);
+            prop_assert_eq!(facts.pending_results.len(), 1);
+        }
+
+        #[test]
+        fn open_claim_facts_union_is_well_formed(facts in arb_open_claim_facts()) {
+            assert_facts_well_formed(&facts);
+        }
+
+        #[test]
+        fn workflow_strategy_generates_valid_round_trippable_workflows(workflow in arb_workflow()) {
+            prop_assert!(workflow.validate().is_ok(), "{:?}", workflow.validate());
+            let json = serde_json::to_string(&workflow).expect("serialize");
+            let back: Workflow = serde_json::from_str(&json).expect("deserialize");
+            prop_assert_eq!(back.identity(), workflow.identity());
+        }
+
+        #[test]
+        fn legal_evolution_keeps_authority_digest_and_evidence(steps in arb_legal_evolution()) {
+            let base = ClaimFactsBuilder::scenario_a();
+            let before_authority = Claim::authority_digest(&base.spec, &base.authorization);
+            let before_evidence = base.evidence.clone();
+            let evolved = steps.iter().fold(base, |facts, step| step(facts));
+            prop_assert_eq!(
+                Claim::authority_digest(&evolved.spec, &evolved.authorization),
+                before_authority
+            );
+            prop_assert_eq!(&evolved.evidence, &before_evidence);
+            assert_facts_well_formed(&evolved);
+        }
+
+        #[test]
+        fn provenance_strategy_round_trips(provenance in arb_provenance()) {
+            let json = serde_json::to_string(&provenance).expect("serialize");
+            let back: Provenance = serde_json::from_str(&json).expect("deserialize");
+            prop_assert_eq!(back, provenance);
+        }
+
+        #[test]
+        fn fence_events_are_bounded_and_applicable(events in arb_fence_events(10)) {
+            prop_assert!(events.len() <= 10);
+            let mut fence = ReplacementFence::default();
+            for event in &events {
+                fence = fence_apply(&fence, event).0;
+            }
+        }
+    }
+
+    #[test]
+    fn named_substrategies_are_exposed_as_six_distinct_entry_points() {
+        // 六種具名子策略各自可獨立取用（編譯期即驗證簽名）。
+        let _ = [
+            arb_definition_invalid,
+            arb_all_evidence_not_applicable,
+            arb_zero_budget,
+            arb_empty_authorization,
+            arb_eight_rounds_exhausted,
+            arb_running_job_late_result,
+        ];
+        assert_eq!(WORKFLOW_KINDS.len(), 6);
+    }
+
+    #[test]
+    fn workflow_templates_cover_all_six_kinds() {
+        for (index, expected) in WORKFLOW_KINDS.iter().enumerate() {
+            let workflow = workflow_template(index, 1, 2, 1, 0);
+            assert_eq!(&workflow.kind, expected);
+            assert!(
+                workflow.validate().is_ok(),
+                "kind {index}: {:?}",
+                workflow.validate()
+            );
+        }
+    }
+}

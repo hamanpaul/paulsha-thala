@@ -91,7 +91,7 @@ pub struct Lineage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum CandidateOrigin {
     JobOutput(JobRef),
     Resync {
@@ -225,6 +225,38 @@ mod tests {
         assert_eq!(surfaces.0.len(), 2);
         assert_eq!(surfaces.0[&Surface::Content], content_hash);
         assert_eq!(surfaces.0[&Surface::Spec], Digest([9; 32]));
+    }
+
+    #[test]
+    fn candidate_origin_json_exposes_kind_for_store_trigger() {
+        let origins = [
+            CandidateOrigin::JobOutput(JobRef {
+                job: JobId("job".into()),
+                attempt: 1,
+            }),
+            CandidateOrigin::Resync {
+                from: CandidateId("parent".into()),
+                new_base: CommitId::from("base"),
+            },
+            CandidateOrigin::ConflictResolution {
+                from: CandidateId("parent".into()),
+                ship_candidate: ShipCandidateId("ship".into()),
+            },
+            CandidateOrigin::ChildOutput(ClaimId("child".into())),
+            CandidateOrigin::Imported,
+        ];
+        for origin in origins {
+            let lineage = Lineage {
+                parent: Some(CandidateId("parent".into())),
+                origin,
+            };
+            let json = serde_json::to_value(&lineage).unwrap();
+            if matches!(&lineage.origin, CandidateOrigin::ConflictResolution { .. }) {
+                assert_eq!(json["origin"]["kind"], "conflict_resolution");
+            }
+            let decoded: Lineage = serde_json::from_value(json).unwrap();
+            assert_eq!(decoded, lineage);
+        }
     }
 
     #[test]

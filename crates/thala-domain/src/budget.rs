@@ -566,9 +566,7 @@ mod tests {
 
     #[test]
     fn root_cost_sums_settlements_for_root_and_descendant_claim_budgets() {
-        let workflow: crate::workflow::WorkflowIdentity =
-            serde_json::from_value(serde_json::to_value(crate::digest::Digest([0; 32])).unwrap())
-                .unwrap();
+        let workflow = crate::workflow::test_satisfy_until_done().identity();
         let make_claim = |id: &str, root: &str, parent: Option<&str>| Claim {
             id: ClaimId(id.to_owned()),
             issue: None,

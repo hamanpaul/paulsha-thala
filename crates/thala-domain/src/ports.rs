@@ -96,4 +96,17 @@ mod tests {
             value
         );
     }
+
+    #[test]
+    fn ports_exposes_exactly_the_three_domain_traits() {
+        let traits: Vec<_> = include_str!("ports.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub trait "))
+            .filter_map(|declaration| declaration.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            traits,
+            ["GitHistoryPort", "GitOperationPort", "JudgmentPort"]
+        );
+    }
 }

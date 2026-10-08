@@ -434,6 +434,26 @@ mod tests {
     }
 
     #[test]
+    fn nested_child_fixtures_reference_the_satisfy_until_done_identity() {
+        let satisfy: Workflow = serde_json::from_str(include_str!(
+            "../tests/fixtures/workflow/satisfy_until_done.json"
+        ))
+        .unwrap();
+        let satisfy_identity = satisfy.identity();
+        for json in [
+            include_str!("../tests/fixtures/workflow/classify_children.json"),
+            include_str!("../tests/fixtures/workflow/nested.json"),
+        ] {
+            let parent: Workflow = serde_json::from_str(json).unwrap();
+            assert!(!parent.children.is_empty());
+            assert!(parent
+                .children
+                .iter()
+                .all(|child| child.workflow == satisfy_identity));
+        }
+    }
+
+    #[test]
     fn workflow_rejects_every_runtime_key() {
         let value = serde_json::to_value(test_satisfy_until_done()).unwrap();
         for key in [

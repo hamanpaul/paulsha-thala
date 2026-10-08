@@ -1704,6 +1704,13 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP9 | JEV 採用值解析失敗時靜默取第一個候選 | 不採用：記 Diagnostic 並把該 Judgment outcome 記為 fallback |
 | WP9 | `required_closing_operations` 含 CreateCandidateRef／RecycleCandidateRef／DeleteBranch 時無 intent | 採用：`GitOperationIntent` 加這三個 additive 變體 |
 | WP9 | current_source／merge 對帳／validate_plan 重複實作；s4_3 打亂範圍不全、evidence 排序鍵不是 (seq, id) | 採用修正 |
+| WP13 | 舊 integration evidence 對「target 前進後的新 ship candidate」該報 SubjectMismatch（§8.2 先比 subject）還是 SurfaceChanged(IntegrationTree)（§8.3 row 9）；builder 在 evidence_applicability 加了 surface 優先序特判 | 採用 SubjectMismatch：ship candidate 身分含 expected target，target 前進即新 subject；§8.3 row 9 文字改為 SubjectMismatch；移除 evidence_applicability 的特判（維持 §8.2 純規則）；C7-A 兩者擇一的文字對齊為 SubjectMismatch |
+| WP13 | `ship_eligibility` 排除由 integration gate stage 產出的 criterion，並在 integration evidence 已 Failed 時抑制重複的 ApprovalNeedsRenewal(GateNotPassed)（§9.3 偽碼為無條件追加） | 採用；WP14 對齊 §9.3 |
+| WP13 | thala-domain 無 tempfile dev-dependency，platform_contract 自製暫存目錄 helper | 採用（不加依賴）；清理失敗要回報不得靜默 |
+| WP13 | row 13 fixture 名 §11 A 與 §11 B 不一致 | 採用 `s12_2_row13_generation_identity_on_restart`；WP14 對齊 §11 B |
+| WP13 | spec 過期轉換期：ClaimFacts 只有 claim 綁定版本的 Spec 內容，row 3 無法用真實 store 路徑驗 SurfaceChanged(Spec) | 採用：`ClaimFacts` 增 `latest_spec: Option<Spec>`（store 載入最新版 spec 內容，與 latest_authorization 同模式）；evidence 的 Spec surface 以最新內容比對；row 3 改走真實 store 路徑，不得手改 facts.spec |
+| WP13 | assert_both_paths 不適用於 C9 純狀態機、platform_contract 靜態契約、s12a merge queue property | 採用：這三類登記為「不適用」，直接測純函式 |
+| WP13 | WP12／WP13 的 testkit 輔助 API 與 spec_gaps.json 平行修改在 merge 時衝突 | 由編排者以合併兩側清單解決；之後 spec_gaps.json 只在 WP14 收攏進 §13.4／§4.X |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

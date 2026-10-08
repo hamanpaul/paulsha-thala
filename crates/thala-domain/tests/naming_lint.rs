@@ -3,7 +3,7 @@
 //! - Rust：掃 `crates/*/src/**/*.rs`（排除 `thala-domain/src/naming.rs`）的 `pub struct|pub enum|pub trait` 名稱，
 //!   名稱必須在 `UNIFIED_NAMES` 的 Rust 識別字欄、`EXACT_WHITELIST`，或以 `SUFFIX_WHITELIST` 結尾；
 //!   黑名單名稱（整名比對）一律失敗。
-//! - Markdown：掃 `docs/m1-spec.md`、`CLAUDE.md`、`README.md` 的非 code-fence 行，跳過表格列、
+//! - Markdown：掃 `docs/m1-spec.md`、`README.md` 的非 code-fence 行（`CLAUDE.md` 由 paulsha-conventions 管理、不掃），跳過表格列、
 //!   含「黑名單／禁止／禁用／不得」的行，以及前一行為 `<!-- naming-lint: allow -->` 的行。
 //!   讀檔先把 `\r\n` 正規化為 `\n`。
 
@@ -16,7 +16,7 @@ use walkdir::WalkDir;
 
 const SKIP_KEYWORDS: &[&str] = &["黑名單", "禁止", "禁用", "不得"];
 const ALLOW_MARKER: &str = "<!-- naming-lint: allow -->";
-const MARKDOWN_FILES: &[&str] = &["docs/m1-spec.md", "CLAUDE.md", "README.md"];
+const MARKDOWN_FILES: &[&str] = &["docs/m1-spec.md", "README.md"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")

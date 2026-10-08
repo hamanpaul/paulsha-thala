@@ -15,10 +15,11 @@ use thala_domain::ids::{
 };
 use thala_domain::job::{
     FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
-    RuntimeEnvelope, Shell,
+    Recovery, RuntimeEnvelope, Shell, WaitKind,
 };
 use thala_domain::next_step::{BlockedReason, Derivation, NextAction, Question, WaitingCondition};
 use thala_domain::persona::Persona;
+use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::workflow::WorkflowKind;
 use thala_testkit::builders::{builder_model, reviewer_model};
 use thala_testkit::judgment_stub::JudgmentStub;
@@ -48,32 +49,38 @@ fn disposition_case(disposition: FindingDisposition) -> (Vec<NextAction>, Deriva
 
 #[test]
 fn c3_1139_disposition_repair_vs_rereview_vs_spec_issue() {
-    let (repair, _) = disposition_case(FindingDisposition::Repair);
+    let (repair, repair_derivation) = disposition_case(FindingDisposition::Repair);
     assert_eq!(repair.len(), 1);
     assert!(matches!(
         &repair[0],
         NextAction::ReadyJob(job) if job.persona == Persona::Builder
     ));
 
-    let (rereview, _) = disposition_case(FindingDisposition::ReReview);
+    assert_eq!(
+        thala_domain::projection::next_step_view(continue_step(&repair_derivation)).actions,
+        vec!["啟動 job build"]
+    );
+
+    let (rereview, rereview_derivation) = disposition_case(FindingDisposition::ReReview);
     assert_eq!(rereview.len(), 1);
     assert!(matches!(
         &rereview[0],
         NextAction::ReadyJob(job) if job.persona == Persona::Reviewer
     ));
+    assert_eq!(
+        thala_domain::projection::next_step_view(continue_step(&rereview_derivation)).actions,
+        vec!["啟動 job review"]
+    );
 
-    let (spec_issue, _) = disposition_case(FindingDisposition::SpecIssue);
+    let (spec_issue, spec_derivation) = disposition_case(FindingDisposition::SpecIssue);
     assert!(spec_issue.iter().any(|action| matches!(
         action,
         NextAction::AskMainAgent(Question::ApproveSpecChange { .. })
     )));
-
-    let (_, derivation) = disposition_case(FindingDisposition::Repair);
-    let step = continue_step(&derivation);
-    let view = thala_domain::projection::next_step_view(step);
-    assert_eq!(view.actions.len(), step.actions().len());
-    let requested = Ok(Box::new(step.actions()[0].clone()));
-    assert_eq!(thala_domain::projection::admit(step, &requested), Ok(()));
+    assert_eq!(
+        thala_domain::projection::next_step_view(continue_step(&spec_derivation)).actions,
+        vec!["請主 agent 核准 spec 變更"]
+    );
 }
 
 #[test]
@@ -83,8 +90,20 @@ fn c3_1170_projected_action_is_admitted() {
     let step = continue_step(&derivation);
     let view = thala_domain::projection::next_step_view(step);
     assert_eq!(view.actions.len(), step.actions().len());
-    assert!(
-        thala_domain::projection::admit(step, &Ok(Box::new(step.actions()[0].clone()))).is_ok()
+    assert!(view.actions.iter().all(|action| !action.is_empty()));
+    for (projected, action) in view.actions.iter().zip(step.actions()) {
+        assert_eq!(projected, "等待 merge queue 輪次");
+        assert_eq!(
+            thala_domain::projection::admit(step, &Ok(Box::new(action.clone()))),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        thala_domain::projection::admit(
+            step,
+            &Err(NonEmptyString::new("reject requested").unwrap())
+        ),
+        Ok(())
     );
     let unlisted = NextAction::AskMainAgent(Question::FinalApproval(
         thala_domain::ids::ShipCandidateId::from("unlisted"),
@@ -109,6 +128,7 @@ fn c3_1184_single_action_list() {
 #[test]
 fn c3_1206_legal_repair_present() {
     let mut fixture = fixture();
+    fixture.facts.authorization.retry_limit = 3;
     let evidence = fixture
         .facts
         .evidence
@@ -127,13 +147,31 @@ fn c3_1206_legal_repair_present() {
     };
     ensure_claim_budget(&mut fixture.facts);
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-    assert!(continue_step(&derivation)
-        .actions()
+    let step = continue_step(&derivation);
+    let retry_limit = fixture.facts.authorization.retry_limit;
+    let repair_stage = fixture
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
         .iter()
-        .any(|action| matches!(
+        .find(|stage| stage.persona == Persona::Builder)
+        .unwrap()
+        .id
+        .clone();
+    assert!(
+        step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.persona == Persona::Builder
-        )));
+            NextAction::ReadyJob(job)
+                if job.stage == repair_stage
+                        && job.persona == Persona::Builder
+                        && job.attempt < retry_limit
+        )),
+        "actions={:?}, criteria={:?}",
+        step.actions(),
+        step.trace.criteria
+    );
 }
 
 fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) -> common::Fixture {
@@ -207,35 +245,141 @@ fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) ->
     fixture
 }
 
+fn add_running_jobs_to_capacity(facts: &mut thala_domain::facts::ClaimFacts, count: u32) {
+    let template = facts.jobs[0].clone();
+    for index in 0..count {
+        let runtime = RuntimeEnvelope {
+            runtime_instance_id: format!("capacity-runtime-{index}"),
+            pid: 100 + u64::from(index),
+            process_start_time: 200 + u64::from(index),
+            process_group_id: 300 + u64::from(index),
+            nonce: format!("capacity-nonce-{index}"),
+        };
+        let mut running = template.clone();
+        running.r#ref = JobRef {
+            job: JobId::from(format!("capacity-job-{index}")),
+            attempt: 1,
+        };
+        running.stage = StageId::from(if index % 2 == 0 { "build" } else { "review" });
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == running.stage)
+            .unwrap();
+        running.persona = stage.persona;
+        running.stage_contract_digest = stage.contract_digest();
+        running.reservation = ReservationId::from(format!("capacity-reservation-{index}"));
+        running.current = true;
+        running.state = JobState::Launched(runtime.clone());
+        running.last_runtime_envelope = Some(runtime);
+        facts.jobs.push(running);
+    }
+    facts.resources.running_jobs_global = count;
+}
+
 #[test]
 fn c3_1306_mechanical_failure_not_blocked() {
-    let mechanical = [
-        FailureClass::Timeout,
-        FailureClass::ProcessCrash,
+    let failure_classes = [
+        FailureClass::RateLimited,
         FailureClass::WeeklyQuotaLow,
         FailureClass::WeeklyQuotaExhausted,
+        FailureClass::Capacity,
+        FailureClass::Auth,
+        FailureClass::Sandbox,
+        FailureClass::ExecutorConfig,
         FailureClass::ModelUnavailable,
         FailureClass::ModelMismatch,
-        FailureClass::RateLimited,
-        FailureClass::Capacity,
+        FailureClass::ContractViolation,
+        FailureClass::OutputInvalid,
+        FailureClass::Timeout,
+        FailureClass::ProcessCrash,
+        FailureClass::InputMutation,
+        FailureClass::BranchMutation,
+        FailureClass::Unknown,
     ];
+    let mechanical = failure_classes
+        .into_iter()
+        .filter(|class| {
+            matches!(
+                class.recovery(),
+                Recovery::Retry | Recovery::Reassign | Recovery::Wait(_)
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(mechanical.len(), 8);
+
     for class in mechanical {
         let fixture = failed_stage_facts(class, "unit-gate", builder_model());
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-        assert!(
-            continue_step(&derivation)
-                .actions()
-                .iter()
-                .any(|action| matches!(action, NextAction::ReadyJob(_))),
-            "{class:?} must have a mechanical path"
-        );
-        assert!(
-            continue_step(&derivation)
-                .actions()
-                .iter()
-                .all(|action| !matches!(action, NextAction::Blocked { .. })),
-            "{class:?} must not become blocked"
-        );
+        let step = continue_step(&derivation);
+        let job = fixture
+            .facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("unit-gate"))
+            .expect("the failed unit-gate attempt is present");
+        assert!(step.trace.reconciled.applied_results.iter().any(|result| {
+            result.binding.job == job.r#ref && result.outcome == JobOutcome::Failed(class)
+        }));
+        assert!(step
+            .actions()
+            .iter()
+            .all(|action| !matches!(action, NextAction::Blocked { .. })));
+
+        match class.recovery() {
+            Recovery::Retry => assert!(step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(next)
+                    if next.stage == job.stage && next.attempt == job.r#ref.attempt + 1
+            ))),
+            Recovery::Reassign => assert!(step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(next)
+                    if next.stage == job.stage && next.agent_model != job.agent_model
+            ))),
+            Recovery::Wait(WaitKind::RateLimit) => {
+                let mut rate_limited = failed_stage_facts(class, "unit-gate", builder_model());
+                rate_limited.facts.resources.subscriptions = vec![SubscriptionAvailability {
+                    subscription: "fixture-rate-limited".into(),
+                    agent_model: builder_model(),
+                    weekly_remaining_pct: Some(80),
+                    five_hour_exhausted: false,
+                    rate_limited_retry_after_secs: Some(30),
+                    credential_ok: true,
+                    cli_present: true,
+                }];
+                let rate_limited_derivation = assert_paths(
+                    &rate_limited.facts,
+                    &rate_limited.git,
+                    &JudgmentStub::unavailable(),
+                );
+                assert!(continue_step(&rate_limited_derivation)
+                    .actions()
+                    .iter()
+                    .any(|action| matches!(
+                        action,
+                        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter {
+                            subscription,
+                            retry_after_secs: Some(30),
+                        }) if subscription == "fixture-rate-limited"
+                    )));
+            }
+            Recovery::Wait(WaitKind::AgentCapacity) => {
+                let mut capacity = failed_stage_facts(class, "unit-gate", builder_model());
+                add_running_jobs_to_capacity(&mut capacity.facts, 2);
+                let capacity_derivation =
+                    assert_paths(&capacity.facts, &capacity.git, &JudgmentStub::unavailable());
+                assert!(continue_step(&capacity_derivation).actions().iter().any(
+                    |action| matches!(action, NextAction::Waiting(WaitingCondition::AgentCapacity))
+                ));
+            }
+            Recovery::Semantic | Recovery::Blocked => {
+                unreachable!("the recovery filter admits only mechanical classes")
+            }
+        }
     }
 
     let fixture = failed_stage_facts(
@@ -244,15 +388,32 @@ fn c3_1306_mechanical_failure_not_blocked() {
         builder_model(),
     );
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-    assert!(continue_step(&derivation)
-        .trace
-        .authorized
-        .iter()
-        .any(|producer| matches!(
-            producer,
-            thala_domain::next_step::AuthorizedProducer::Stage { agent_model, .. }
-                if agent_model == &builder_model()
-        )));
+    let step = continue_step(&derivation);
+    let semantic_reference = JobRef {
+        job: JobId::from("fixture-unit-gate-failure"),
+        attempt: 1,
+    };
+    assert!(step.trace.reconciled.applied_results.iter().any(|result| {
+        result.binding.job == semantic_reference
+            && result.outcome == JobOutcome::Failed(FailureClass::ContractViolation)
+    }));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        thala_domain::next_step::Producer::Stage {
+            stage,
+            reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
+            ..
+        } if stage == &StageId::from("unit-gate")
+            && failed_attempt == &semantic_reference
+    )));
+    assert!(step.trace.authorized.iter().any(|producer| matches!(
+        producer,
+        thala_domain::next_step::AuthorizedProducer::Stage {
+            agent_model,
+            reason: thala_domain::next_step::ProduceReason::SemanticRepair { .. },
+            ..
+        } if agent_model == &builder_model()
+    )));
 }
 
 #[test]
@@ -300,6 +461,8 @@ fn c3_1338_restart_reconcile_has_exit() {
         current: true,
     });
     let old = fixture.facts.jobs[0].clone();
+    let running_generation = fixture.facts.jobs[1].generation;
+    assert_eq!(running_generation, 0);
     fixture.facts.pending_results.push(JobResult {
         binding: JobResultBinding {
             job: old.r#ref,
@@ -328,6 +491,19 @@ fn c3_1338_restart_reconcile_has_exit() {
     });
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
+    let running_job = fixture
+        .facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref.job == JobId::from("running-unit-gate"))
+        .unwrap();
+    assert_eq!(running_job.generation, running_generation);
+    assert!(matches!(running_job.state, JobState::Launched(_)));
+    assert!(step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&running_job.r#ref));
     assert!(!step.trace.reconciled.history_only.is_empty());
     assert!(step.actions().iter().any(|action| matches!(
         action,
@@ -428,10 +604,37 @@ fn s7_4_r22_eight_rounds_blocked() {
 #[test]
 fn s7_4_cancel_is_reject_with_reason() {
     let mut fixture = fixture();
+    let reject_id = DecisionId::from("decision-reject");
+    let reject_reason = NonEmptyString::new("cancelled by main agent").unwrap();
+    fixture
+        .facts
+        .decisions
+        .push(thala_domain::decision::Decision {
+            id: reject_id.clone(),
+            claim: Some(fixture.facts.claim.id.clone()),
+            kind: thala_domain::decision::DecisionKind::Reject {
+                reason: reject_reason.clone(),
+            },
+            seq: Seq(fixture.facts.observed_seq.0 + 1),
+        });
     fixture.facts.claim.closure = Some(Closure::Reject {
-        reason: NonEmptyString::new("cancelled by main agent").unwrap(),
-        decided_by: DecisionId::from("decision-reject"),
+        reason: reject_reason.clone(),
+        decided_by: reject_id.clone(),
     });
+    assert!(fixture.facts.decisions.iter().any(|decision| {
+        decision.id == reject_id
+            && decision.claim.as_ref() == Some(&fixture.facts.claim.id)
+            && matches!(
+                &decision.kind,
+                thala_domain::decision::DecisionKind::Reject { reason }
+                    if reason == &reject_reason
+            )
+    }));
+    assert!(matches!(
+        &fixture.facts.claim.closure,
+        Some(Closure::Reject { reason, decided_by })
+            if reason == &reject_reason && decided_by == &reject_id
+    ));
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     assert!(matches!(
         derivation,

@@ -59,13 +59,13 @@ fn s11_launch_recheck() {
         ),
     ];
 
+    let fixture = fixture();
+    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(matches!(
+        derivation,
+        thala_domain::next_step::Derivation::Continue(_)
+    ));
     for (recheck, refusal) in conditions {
-        let fixture = fixture();
-        let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-        assert!(matches!(
-            derivation,
-            thala_domain::next_step::Derivation::Continue(_)
-        ));
         assert_eq!(recheck.may_launch(), Err(vec![refusal]));
     }
 }

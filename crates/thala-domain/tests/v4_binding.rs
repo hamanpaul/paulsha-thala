@@ -1,14 +1,22 @@
 mod common;
 
-use common::{assert_paths, continue_step, fixture};
+use common::{assert_paths, continue_step, ensure_claim_budget};
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
-use thala_domain::ids::{JobId, Seq};
-use thala_domain::job::{
-    accept_job_result, BindingMismatch, JobOutcome, JobResult, JobResultBinding, ResultAcceptance,
-    RuntimeEnvelope,
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
-use thala_domain::next_step::Diagnostic;
+use thala_domain::ids::{
+    AcceptanceCriterionId, EvidenceId, GateId, JobId, ReservationId, Seq, StageId,
+};
+use thala_domain::job::{
+    accept_job_result, BindingMismatch, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
+    JobState, ResultAcceptance, RuntimeEnvelope, Shell,
+};
+use thala_domain::next_step::{Diagnostic, ProduceReason, Producer};
+use thala_domain::persona::Persona;
+use thala_domain::workflow::WorkflowKind;
+use thala_testkit::builders::{builder_model, reviewer_model};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 fn matched_result(job: &thala_domain::job::Job) -> JobResult {
@@ -34,7 +42,7 @@ fn matched_result(job: &thala_domain::job::Job) -> JobResult {
 
 #[test]
 fn v4_binding() {
-    let mut fixture = fixture();
+    let mut fixture = common::fixture();
     let job = &mut fixture.facts.jobs[0];
     let runtime = RuntimeEnvelope {
         runtime_instance_id: "runtime-v4".into(),
@@ -97,7 +105,108 @@ fn v4_binding() {
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::AgentModel])
     );
 
-    fixture.facts.pending_results.push(model_mismatch);
+    let mut fixture = common::fixture();
+    ensure_claim_budget(&mut fixture.facts);
+    let source = fixture.facts.candidates[0].clone();
+    let stage = fixture
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .clone();
+    let job_ref = JobRef {
+        job: JobId::from("v4-model-mismatch-unit-evidence"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "v4-model-mismatch-runtime".into(),
+        pid: 31,
+        process_start_time: 32,
+        process_group_id: 33,
+        nonce: "v4-model-mismatch-nonce".into(),
+    };
+    let input = fixture.facts.jobs[0].input.clone();
+    let mismatch_job = Job {
+        r#ref: job_ref.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("v4-model-mismatch-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: false,
+    };
+    let unit_pin = fixture
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .find(|pin| pin.gate == GateId::from("unit"))
+        .unwrap()
+        .identity();
+    fixture.facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    let mismatch_evidence = EvidenceId::from("v4-agent-model-mismatch-evidence");
+    assert_eq!(stage.id, StageId::from("unit-gate"));
+    fixture.facts.evidence.push(Evidence {
+        id: mismatch_evidence.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        subject: EvidenceSubject::Candidate(source.id.clone()),
+        producer: EvidenceProducer::Gate { identity: unit_pin },
+        criteria: std::collections::BTreeSet::from([AcceptanceCriterionId::from("AC-1")]),
+        required_surfaces: source
+            .surfaces(fixture.facts.spec.content_digest())
+            .surfaces,
+        verdict: EvidenceVerdict::Pass,
+        origin: job_ref.clone(),
+        provenance: Provenance {
+            agent_model: reviewer_model(),
+            persona: Persona::Reviewer,
+            workflow_kind: WorkflowKind::SatisfyUntilDone,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: true,
+    });
+    assert!(fixture.facts.evidence.iter().any(|evidence| {
+        evidence.id == mismatch_evidence
+            && evidence.origin == job_ref
+            && evidence.subject == EvidenceSubject::Candidate(source.id.clone())
+            && evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+    }));
+    fixture.facts.jobs.push(mismatch_job.clone());
+    let mismatch_result = JobResult {
+        binding: JobResultBinding {
+            job: job_ref.clone(),
+            stage_contract_digest: mismatch_job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: builder_model(),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"unit": "pass"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(fixture.facts.observed_seq.0 + 1),
+    };
+    assert_eq!(mismatch_result.binding.job, job_ref);
+    fixture.facts.pending_results.push(mismatch_result);
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
     assert!(step
@@ -111,5 +220,36 @@ fn v4_binding() {
         Diagnostic::HistoryOnlyResult(_, mismatches)
             if mismatches.contains(&BindingMismatch::AgentModel)
     )));
-    assert!(step.trace.reconciled.current_source.is_none());
+    assert!(step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .any(|(reference, mismatches)| {
+            reference == &job_ref && mismatches == &[BindingMismatch::AgentModel]
+        }));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            reason: ProduceReason::SemanticRepair { failed_attempt },
+            ..
+        } if stage == &StageId::from("unit-gate") && failed_attempt == &job_ref
+    )));
+    assert!(step.trace.authorized.iter().any(|producer| matches!(
+        producer,
+        thala_domain::next_step::AuthorizedProducer::Stage {
+            agent_model,
+            reason: ProduceReason::SemanticRepair { failed_attempt },
+            ..
+        } if agent_model == &reviewer_model() && failed_attempt == &job_ref
+    )));
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && criterion.verdict == thala_domain::next_step::CriterionVerdict::Missing
+    }));
+    assert!(step.diagnostics.iter().all(|diagnostic| !matches!(
+        diagnostic,
+        Diagnostic::NonApplicableEvidence { evidence, .. } if evidence == &mismatch_evidence
+    )));
 }

@@ -58,7 +58,10 @@ pub fn assert_paths(facts: &ClaimFacts, git: &SimGit, judgment: &dyn JudgmentPor
         (Derivation::Continue(left), Derivation::Continue(right)) => {
             assert_eq!(left.actions().len(), right.actions().len());
             for (simulated, stored) in left.actions().iter().zip(right.actions()) {
-                assert!(same_action(simulated, stored));
+                assert!(
+                    same_action(simulated, stored),
+                    "SimGit action {simulated:?} differs from store action {stored:?}"
+                );
             }
             assert_eq!(left.trace.definitions, right.trace.definitions);
             assert_eq!(left.trace.criteria, right.trace.criteria);
@@ -107,6 +110,16 @@ fn same_intent(left: &GitOperationIntent, right: &GitOperationIntent) -> bool {
             left_source == right_source
                 && left_target == right_target
                 && left_strategy == right_strategy
+        }
+        (GitOperationIntent::Merge(left), GitOperationIntent::Merge(right)) => {
+            left.ship_candidate() == right.ship_candidate()
+                && left.source() == right.source()
+                && left.expected_target() == right.expected_target()
+                && left.strategy() == right.strategy()
+                && left.expected_result() == right.expected_result()
+                && left.integration_evidence() == right.integration_evidence()
+                && left.approval() == right.approval()
+                && left.approval_applicability() == right.approval_applicability()
         }
         _ => left == right,
     }

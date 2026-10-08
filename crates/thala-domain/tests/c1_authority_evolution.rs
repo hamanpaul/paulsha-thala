@@ -2,8 +2,10 @@ mod common;
 
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
 use std::collections::BTreeSet;
+use thala_domain::candidate::{SubjectSurfaces, Surface};
 use thala_domain::evidence::{
-    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+    evidence_applicability, Applicability, Evidence, EvidenceProducer, EvidenceSubject,
+    EvidenceVerdict, Provenance,
 };
 use thala_domain::ids::{AcceptanceCriterionId, EvidenceId, GateId, JobId, Seq};
 use thala_domain::job::JobRef;
@@ -16,6 +18,58 @@ use thala_testkit::judgment_stub::JudgmentStub;
 use thala_testkit::strategies::{
     archived, plan_revision_same_pins, pr_created, pr_snapshot_updated,
 };
+
+fn assert_accepted_evidence_applicable(facts: &thala_domain::facts::ClaimFacts) {
+    let accepted = facts
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.accepted)
+        .collect::<Vec<_>>();
+    assert!(!accepted.is_empty(), "fixture has accepted evidence");
+    let pins = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .map(|pin| pin.identity())
+        .collect::<Vec<_>>();
+    for evidence in accepted {
+        let current = match &evidence.subject {
+            EvidenceSubject::Candidate(id) => {
+                let candidate = facts
+                    .candidates
+                    .iter()
+                    .find(|candidate| &candidate.id == id)
+                    .unwrap();
+                candidate.surfaces(facts.spec.content_digest())
+            }
+            EvidenceSubject::ShipCandidate(id) => {
+                let ship = facts
+                    .ship_candidates
+                    .iter()
+                    .find(|ship| &ship.id == id)
+                    .unwrap();
+                let source = facts
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.id == ship.source)
+                    .unwrap();
+                ship.surfaces(source, facts.spec.content_digest())
+            }
+            EvidenceSubject::Spec(_) => SubjectSurfaces::new(
+                std::collections::BTreeMap::from([(Surface::Spec, facts.spec.content_digest())]),
+                facts.observed_seq,
+            ),
+        };
+        assert_eq!(
+            evidence_applicability(evidence, &evidence.subject, &current, &pins),
+            Applicability::Applicable,
+            "accepted evidence {} remains applicable",
+            evidence.id
+        );
+    }
+}
 
 #[test]
 fn c1_296_task_checkbox_is_plan_revision_not_drift() {
@@ -36,6 +90,7 @@ fn c1_296_task_checkbox_is_plan_revision_not_drift() {
 
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
+    assert_accepted_evidence_applicable(&fixture.facts);
     assert!(step.trace.definitions.ok);
     assert!(step
         .actions()
@@ -130,6 +185,7 @@ fn c1_1025_pr_created_keeps_identity_and_evidence() {
         authority
     );
     let step = continue_step(&derivation);
+    assert_accepted_evidence_applicable(&fixture.facts);
     assert!(step.diagnostics.iter().all(|diagnostic| !matches!(
         diagnostic,
         thala_domain::next_step::Diagnostic::NonApplicableEvidence { .. }
@@ -165,6 +221,7 @@ fn c1_1259_archive_keeps_authority_and_repair_path() {
 
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
+    assert_accepted_evidence_applicable(&fixture.facts);
     assert_eq!(
         thala_domain::claim::Claim::authority_digest(
             &fixture.facts.spec,
@@ -193,14 +250,24 @@ fn c1_1339_pr_snapshot_changes_no_mismatch() {
     for _ in 0..3 {
         fixture.facts = pr_snapshot_updated(fixture.facts);
     }
-    assert_eq!(
-        fixture.facts.snapshots[&SnapshotKind::PullRequest]
-            .observed_seq
-            .0,
-        103
-    );
+    let pull_request = &fixture.facts.snapshots[&SnapshotKind::PullRequest];
+    assert_eq!(pull_request.observed_seq.0, 103);
+    assert!(matches!(
+        &pull_request.body,
+        thala_domain::snapshot::SnapshotBody::PullRequest {
+            number: 7,
+            head,
+            reviews,
+            comments,
+            state,
+        } if head == &thala_domain::ids::CommitId::from("head-103")
+            && reviews == &["review-103"]
+            && comments == &["comment-103"]
+            && state == "open"
+    ));
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
+    assert_accepted_evidence_applicable(&fixture.facts);
     assert_eq!(
         thala_domain::claim::Claim::authority_digest(
             &fixture.facts.spec,

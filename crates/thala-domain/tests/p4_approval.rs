@@ -10,7 +10,8 @@ use thala_domain::evidence::{
     Provenance,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, CandidateId, DecisionId, EvidenceId, JobId, Seq, TreeId, WorkDiffId,
+    AcceptanceCriterionId, CandidateId, CommitId, DecisionId, EvidenceId, GateId, JobId, Seq,
+    SpecVersionRef, StageId, TreeId,
 };
 use thala_domain::job::JobRef;
 use thala_domain::judgment::{
@@ -25,7 +26,7 @@ use thala_domain::ship_candidate::{
     TargetTip,
 };
 use thala_domain::workflow::WorkflowKind;
-use thala_testkit::builders::reviewer_model;
+use thala_testkit::builders::{builder_model, reviewer_model};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 fn qualification_key() -> QualificationKey {
@@ -42,6 +43,22 @@ fn conflict_fixture(
     resolution: ResolutionDiff,
     reviewer_verdict: EvidenceVerdict,
 ) -> common::Fixture {
+    conflict_fixture_with_hunks(
+        resolution,
+        reviewer_verdict,
+        vec![ConflictHunk {
+            file: "src/lib.rs".into(),
+            start: 1,
+            end: 10,
+        }],
+    )
+}
+
+fn conflict_fixture_with_hunks(
+    resolution: ResolutionDiff,
+    reviewer_verdict: EvidenceVerdict,
+    hunks: Vec<ConflictHunk>,
+) -> common::Fixture {
     let mut fixture = fixture();
     ensure_claim_budget(&mut fixture.facts);
     fixture.facts.merge_queue.position = Some(0);
@@ -57,13 +74,7 @@ fn conflict_fixture(
         },
         MergeStrategy::MergeCommit,
         TreeId::from("auto-merge-tree"),
-        Some(ConflictInfo {
-            hunks: vec![ConflictHunk {
-                file: "src/lib.rs".into(),
-                start: 1,
-                end: 10,
-            }],
-        }),
+        Some(ConflictInfo { hunks }),
         Seq(101),
     );
     let resolved_tree = TreeId::from("resolved-tree");
@@ -100,7 +111,13 @@ fn conflict_fixture(
             id: EvidenceId::from("conflict-review-evidence"),
             claim: fixture.facts.claim.id.clone(),
             subject: EvidenceSubject::Candidate(candidate.id.clone()),
-            producer: EvidenceProducer::Reviewer { round: 1 },
+            producer: EvidenceProducer::Reviewer {
+                round: if matches!(&reviewer_verdict, EvidenceVerdict::Fail { .. }) {
+                    2
+                } else {
+                    1
+                },
+            },
             criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
             required_surfaces: surfaces,
             verdict: reviewer_verdict,
@@ -200,6 +217,224 @@ fn add_scope_authorization(facts: &mut thala_domain::facts::ClaimFacts, key: Qua
         .insert(JudgmentPoint::ConflictResolutionScope, key);
 }
 
+fn refresh_candidate_evidence(
+    facts: &mut thala_domain::facts::ClaimFacts,
+    from: &Candidate,
+    to: &Candidate,
+) {
+    let prior = facts
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.subject == EvidenceSubject::Candidate(from.id.clone()))
+        .cloned()
+        .collect::<Vec<_>>();
+    facts
+        .evidence
+        .retain(|evidence| !matches!(&evidence.subject, EvidenceSubject::Candidate(_)));
+    for (index, mut evidence) in prior.into_iter().enumerate() {
+        evidence.id = EvidenceId::from(format!("s12-current-{}-{index}", to.id));
+        evidence.subject = EvidenceSubject::Candidate(to.id.clone());
+        evidence.required_surfaces = to.surfaces(facts.spec.content_digest()).surfaces;
+        facts.evidence.push(evidence);
+    }
+}
+
+fn add_current_ship_and_integration_pass(facts: &mut thala_domain::facts::ClaimFacts) {
+    facts.ship_candidates.clear();
+    facts
+        .evidence
+        .retain(|evidence| !matches!(&evidence.subject, EvidenceSubject::ShipCandidate(_)));
+    let source = facts.candidates.last().unwrap().clone();
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from(format!("s12-integration-{}", facts.merge_queue.current_tip)),
+        None,
+        Seq(facts.observed_seq.0 + 1),
+    );
+    let gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == GateId::from("integration"))
+        .expect("integration gate exists");
+    facts.evidence.push(Evidence {
+        id: EvidenceId::from(format!("s12-integration-{}", ship.id)),
+        claim: facts.claim.id.clone(),
+        subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+        producer: EvidenceProducer::Gate {
+            identity: gate.identity(),
+        },
+        criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-3")]),
+        required_surfaces: ship.surfaces(&source, facts.spec.content_digest()).surfaces,
+        verdict: EvidenceVerdict::Pass,
+        origin: JobRef {
+            job: JobId::from(format!("s12-integration-job-{}", ship.id)),
+            attempt: 1,
+        },
+        provenance: Provenance {
+            agent_model: reviewer_model(),
+            persona: Persona::Reviewer,
+            workflow_kind: WorkflowKind::SatisfyUntilDone,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: true,
+    });
+    facts.ship_candidates.push(ship);
+}
+
+fn update_target_tip(facts: &mut thala_domain::facts::ClaimFacts, tip: CommitId) {
+    facts.merge_queue.current_tip = tip.clone();
+    facts.observed_seq = Seq(facts.observed_seq.0 + 1);
+    facts.snapshots.insert(
+        thala_domain::snapshot::SnapshotKind::GitTargetTip,
+        thala_domain::snapshot::Snapshot::new(
+            thala_domain::snapshot::SnapshotKind::GitTargetTip,
+            facts.observed_seq,
+            thala_domain::snapshot::SnapshotBody::GitTargetTip(TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: tip,
+            }),
+        )
+        .expect("target-tip snapshot is valid"),
+    );
+}
+
+fn approval_fixture() -> common::Fixture {
+    let mut fixture = fixture();
+    ensure_claim_budget(&mut fixture.facts);
+    fixture.facts.merge_queue.position = Some(0);
+    fixture.facts.merge_queue.is_head = true;
+    let original = fixture.facts.candidates[0].clone();
+    let prior_evidence = fixture
+        .facts
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.subject == EvidenceSubject::Candidate(original.id.clone()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let base = fixture.facts.merge_queue.current_tip.clone();
+    let tree = TreeId::from("s12-source-tree");
+    let source_commit = fixture
+        .git
+        .commit(std::slice::from_ref(&base), tree.clone());
+    let work_diff = fixture.git.patch_id(&source_commit).unwrap();
+    let source = Candidate::new(
+        fixture.facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree,
+            base,
+            work_diff,
+        },
+        fixture.facts.spec.version,
+        original.lineage.clone(),
+        original.accepted.clone(),
+    );
+    fixture.facts.candidates = vec![source.clone()];
+    fixture
+        .facts
+        .evidence
+        .retain(|evidence| !matches!(&evidence.subject, EvidenceSubject::Candidate(_)));
+    for (index, mut evidence) in prior_evidence.into_iter().enumerate() {
+        evidence.id = EvidenceId::from(format!("s12-source-evidence-{index}"));
+        evidence.subject = EvidenceSubject::Candidate(source.id.clone());
+        evidence.required_surfaces = source
+            .surfaces(fixture.facts.spec.content_digest())
+            .surfaces;
+        fixture.facts.evidence.push(evidence);
+    }
+    let CandidateIdentity::Git { work_diff, .. } = source.identity.clone() else {
+        unreachable!()
+    };
+    fixture.facts.decisions.push(Decision {
+        id: DecisionId::from("s12-original-approval"),
+        claim: Some(fixture.facts.claim.id.clone()),
+        kind: DecisionKind::FinalApproval(FinalApproval {
+            work_diff,
+            spec_version: fixture.facts.spec.version,
+            source_candidate: source.id,
+        }),
+        seq: Seq(fixture.facts.observed_seq.0 + 1),
+    });
+    add_current_ship_and_integration_pass(&mut fixture.facts);
+    fixture
+}
+
+fn replace_source(
+    fixture: &mut common::Fixture,
+    origin: CandidateOrigin,
+    base: CommitId,
+    tree: TreeId,
+) -> Candidate {
+    let old = fixture.facts.candidates[0].clone();
+    let commit = fixture
+        .git
+        .commit(std::slice::from_ref(&base), tree.clone());
+    let work_diff = fixture.git.patch_id(&commit).unwrap();
+    let mut accepted = old.accepted.clone().unwrap();
+    accepted.seq = Seq(accepted.seq.0 + 1);
+    if let CandidateOrigin::JobOutput(job_ref) = &origin {
+        let stage = fixture
+            .facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("build"))
+            .unwrap()
+            .clone();
+        let mut job = fixture
+            .facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == stage.id)
+            .unwrap()
+            .clone();
+        job.r#ref = job_ref.clone();
+        job.stage = stage.id.clone();
+        job.persona = Persona::Builder;
+        job.agent_model = builder_model();
+        job.stage_contract_digest = stage.contract_digest();
+        job.reservation = thala_domain::ids::ReservationId::from(format!(
+            "s12-builder-reservation-{}",
+            job_ref.job
+        ));
+        job.state = thala_domain::job::JobState::Terminal { collected: true };
+        job.last_runtime_envelope = None;
+        job.current = false;
+        fixture.facts.jobs.push(job);
+        accepted.by_job = job_ref.clone();
+    }
+    let candidate = Candidate::new(
+        old.claim.clone(),
+        CandidateIdentity::Git {
+            tree,
+            base,
+            work_diff,
+        },
+        old.spec_version,
+        Lineage {
+            parent: match &origin {
+                CandidateOrigin::Resync { .. } => Some(old.id.clone()),
+                _ => None,
+            },
+            origin,
+        },
+        Some(accepted),
+    );
+    fixture.facts.candidates.push(candidate.clone());
+    refresh_candidate_evidence(&mut fixture.facts, &old, &candidate);
+    candidate
+}
+
 #[test]
 fn p4_resolution_surface_within_hunks() {
     let resolution = ResolutionDiff {
@@ -267,7 +502,11 @@ fn p4_resolution_surface_overlapping_region() {
         start: 20,
         end: 40,
     };
-    let conflict = conflict_fixture(resolution.clone(), EvidenceVerdict::Pass);
+    let conflict = conflict_fixture_with_hunks(
+        resolution.clone(),
+        EvidenceVerdict::Pass,
+        vec![hunk.clone()],
+    );
     let derivation = assert_paths(&conflict.facts, &conflict.git, &JudgmentStub::unavailable());
     assert_eq!(
         thala_domain::ship_candidate::resolution_within_hunks(&resolution, &[hunk]),
@@ -276,6 +515,14 @@ fn p4_resolution_surface_overlapping_region() {
         }
     );
     let step = continue_step(&derivation);
+    assert!(matches!(
+        thala_domain::ship_candidate::resolution_within_hunks(
+            &resolution,
+            &conflict.facts.ship_candidates[0].conflict.as_ref().unwrap().hunks,
+        ),
+        ResolutionSurface::OutsideHunks { first_violation }
+            if first_violation == resolution.regions[0]
+    ));
     assert!(step
         .actions()
         .iter()
@@ -303,7 +550,26 @@ fn p4_resolution_surface_cross_file() {
         thala_domain::ship_candidate::resolution_within_hunks(&resolution, &[hunk]),
         ResolutionSurface::OutsideHunks { .. }
     ));
-    assert!(continue_step(&derivation).trace.judgments.is_empty());
+    assert_eq!(
+        thala_domain::ship_candidate::resolution_within_hunks(
+            &resolution,
+            &conflict.facts.ship_candidates[0]
+                .conflict
+                .as_ref()
+                .unwrap()
+                .hunks,
+        ),
+        ResolutionSurface::OutsideHunks {
+            first_violation: resolution.regions[0].clone()
+        }
+    );
+    let step = continue_step(&derivation);
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::AskMainAgent(Question::FinalApproval(ship))
+            if ship == &conflict.facts.ship_candidates[0].id
+    )));
+    assert!(step.trace.judgments.is_empty());
 }
 
 #[test]
@@ -327,7 +593,38 @@ fn p4_conflict_scope_judgment_branches() {
             key,
         ),
     );
-    assert!(continue_step(&derivation).trace.derived_approval.is_some());
+    let adopted_trace = continue_step(&derivation);
+    let source = adopted
+        .facts
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { .. }
+            )
+        })
+        .unwrap();
+    let DecisionKind::DerivedApproval {
+        original,
+        new_source,
+        resolution_diff,
+        reviewer_evidence,
+        judgment,
+        authorization_version,
+    } = adopted_trace.trace.derived_approval.as_ref().unwrap()
+    else {
+        panic!("the adopted branch derives a fully bound approval")
+    };
+    assert_eq!(original, &DecisionId::from("fixture-final-approval"));
+    assert_eq!(new_source, &source.id);
+    assert_eq!(resolution_diff, &Digest::of(&resolution));
+    assert_eq!(
+        reviewer_evidence,
+        &EvidenceId::from("conflict-review-evidence")
+    );
+    assert_eq!(judgment, &adopted_trace.trace.judgments[0].id);
+    assert_eq!(*authorization_version, adopted.facts.authorization.version);
 
     let unavailable = conflict_fixture(resolution.clone(), EvidenceVerdict::Pass);
     let derivation = assert_paths(
@@ -335,13 +632,11 @@ fn p4_conflict_scope_judgment_branches() {
         &unavailable.git,
         &JudgmentStub::unavailable(),
     );
-    assert!(continue_step(&derivation)
-        .actions()
-        .iter()
-        .any(|action| matches!(
-            action,
-            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
-        )));
+    let failed_step = continue_step(&derivation);
+    assert!(failed_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+    )));
 
     let failed_review = conflict_fixture(
         resolution.clone(),
@@ -357,13 +652,22 @@ fn p4_conflict_scope_judgment_branches() {
         &failed_review.git,
         &JudgmentStub::unavailable(),
     );
-    assert!(continue_step(&derivation)
-        .actions()
-        .iter()
-        .any(|action| matches!(
-            action,
-            NextAction::ReadyJob(job) if job.persona == Persona::Builder
-        )));
+    let baseline = conflict_fixture(resolution.clone(), EvidenceVerdict::Pass);
+    let baseline_derivation =
+        assert_paths(&baseline.facts, &baseline.git, &JudgmentStub::unavailable());
+    let failed_step = continue_step(&derivation);
+    assert_eq!(
+        failed_step.trace.reconciled.adversarial_rounds,
+        continue_step(&baseline_derivation)
+            .trace
+            .reconciled
+            .adversarial_rounds
+            + 1
+    );
+    assert!(failed_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.persona == Persona::Builder
+    )));
 
     let mut changed_scope = conflict_fixture(resolution, EvidenceVerdict::Pass);
     let key = qualification_key();
@@ -460,12 +764,52 @@ fn derived_approval_kind(source: CandidateId) -> DecisionKind {
 
 #[test]
 fn p4_derived_approval_six_bindings() {
-    let fixture = fixture();
-    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-    assert!(!continue_step(&derivation).actions().is_empty());
+    let resolution = ResolutionDiff {
+        regions: vec![DiffRegion {
+            file: "src/lib.rs".into(),
+            start: 2,
+            end: 5,
+        }],
+    };
+    let key = qualification_key();
+    let mut fixture = conflict_fixture(resolution.clone(), EvidenceVerdict::Pass);
+    add_scope_authorization(&mut fixture.facts, key.clone());
+    let derivation = assert_paths(
+        &fixture.facts,
+        &fixture.git,
+        &JudgmentStub::answer(
+            JudgmentPoint::ConflictResolutionScope,
+            serde_json::json!({"scope_unchanged": true}),
+            key,
+        ),
+    );
+    let step = continue_step(&derivation);
+    let DecisionKind::DerivedApproval {
+        original,
+        new_source,
+        resolution_diff,
+        reviewer_evidence,
+        judgment,
+        authorization_version,
+    } = step.trace.derived_approval.as_ref().unwrap()
+    else {
+        panic!("fixture derives an approval with all six bindings")
+    };
+    assert_eq!(original, &DecisionId::from("fixture-final-approval"));
+    assert!(fixture
+        .facts
+        .candidates
+        .iter()
+        .any(|candidate| &candidate.id == new_source));
+    assert_eq!(resolution_diff, &Digest::of(&resolution));
+    assert_eq!(
+        reviewer_evidence,
+        &EvidenceId::from("conflict-review-evidence")
+    );
+    assert_eq!(judgment, &step.trace.judgments[0].id);
+    assert_eq!(*authorization_version, fixture.facts.authorization.version);
 
-    let candidate = fixture.facts.candidates[0].id.clone();
-    let value = serde_json::to_value(derived_approval_kind(candidate)).unwrap();
+    let value = serde_json::to_value(derived_approval_kind(new_source.clone())).unwrap();
     let fields = [
         "original",
         "new_source",
@@ -494,117 +838,215 @@ fn p4_derived_approval_six_bindings() {
 
 #[test]
 fn s12_3_approval_applicability_four_cases() {
-    let fixture = fixture();
-    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-    assert!(!continue_step(&derivation).actions().is_empty());
-
-    let source = fixture.facts.candidates[0].clone();
-    let work_diff = match &source.identity {
-        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
-        CandidateIdentity::Blob { .. } => unreachable!(),
-    };
-    let approval = FinalApproval {
-        work_diff: work_diff.clone(),
-        spec_version: fixture.facts.spec.version,
-        source_candidate: source.id.clone(),
-    };
-    let lineage = fixture.facts.candidates.clone();
-    let changed_diff = Candidate::new(
-        source.claim.clone(),
-        CandidateIdentity::Git {
-            tree: "tree-t0".into(),
-            base: "T0".into(),
-            work_diff: WorkDiffId::from("changed-work-diff"),
-        },
-        source.spec_version,
-        source.lineage.clone(),
-        source.accepted.clone(),
+    let mut work_diff_changed = approval_fixture();
+    let old = work_diff_changed.facts.candidates[0].clone();
+    let target = work_diff_changed.facts.merge_queue.current_tip.clone();
+    let changed = replace_source(
+        &mut work_diff_changed,
+        CandidateOrigin::JobOutput(JobRef {
+            job: JobId::from("s12-workdiff-builder"),
+            attempt: 1,
+        }),
+        target,
+        TreeId::from("s12-changed-source-tree"),
     );
+    add_current_ship_and_integration_pass(&mut work_diff_changed.facts);
+    let derivation = assert_paths(
+        &work_diff_changed.facts,
+        &work_diff_changed.git,
+        &JudgmentStub::unavailable(),
+    );
+    assert_final_approval_asked(&derivation, &work_diff_changed.facts.ship_candidates[0].id);
+    let approval_record = final_approval(&work_diff_changed.facts);
     assert_eq!(
         approval_applicability(
-            &approval,
-            &changed_diff,
-            &lineage,
-            fixture.facts.spec.version,
+            &approval_record,
+            &changed,
+            &work_diff_changed.facts.candidates,
+            work_diff_changed.facts.spec.version,
             Ok(()),
         ),
         ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::WorkDiffChanged)
     );
+    assert_ne!(old.id, changed.id);
 
+    let mut spec_changed = approval_fixture();
+    let old = spec_changed.facts.candidates[0].clone();
+    let mut updated = old.clone();
+    updated.spec_version += 1;
+    spec_changed.facts.spec.version += 1;
+    spec_changed.facts.spec_latest_version = spec_changed.facts.spec.version;
+    spec_changed.facts.claim.spec = SpecVersionRef {
+        spec_id: spec_changed.facts.spec.id.clone(),
+        version: spec_changed.facts.spec.version,
+    };
+    spec_changed.facts.plan.as_mut().unwrap().spec_version = spec_changed.facts.spec.version;
+    spec_changed.facts.candidates[0] = updated.clone();
+    refresh_candidate_evidence(&mut spec_changed.facts, &old, &updated);
+    add_current_ship_and_integration_pass(&mut spec_changed.facts);
+    let derivation = assert_paths(
+        &spec_changed.facts,
+        &spec_changed.git,
+        &JudgmentStub::unavailable(),
+    );
+    assert_final_approval_asked(&derivation, &spec_changed.facts.ship_candidates[0].id);
     assert_eq!(
         approval_applicability(
-            &approval,
-            &source,
-            &lineage,
-            fixture.facts.spec.version + 1,
+            &final_approval(&spec_changed.facts),
+            &updated,
+            &spec_changed.facts.candidates,
+            spec_changed.facts.spec.version,
             Ok(()),
         ),
         ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SpecChanged)
     );
 
-    let resync = Candidate::new(
-        source.claim.clone(),
-        CandidateIdentity::Git {
-            tree: "tree-resync".into(),
-            base: "T1".into(),
-            work_diff: work_diff.clone(),
-        },
-        source.spec_version,
-        Lineage {
-            parent: Some(source.id.clone()),
-            origin: CandidateOrigin::Resync {
-                from: source.id.clone(),
-                new_base: "T1".into(),
-            },
-        },
-        source.accepted.clone(),
+    let mut resynced = approval_fixture();
+    let original_id = resynced.facts.candidates[0].id.clone();
+    let original_decision_count = resynced.facts.decisions.len();
+    let target = resynced.git.advance(
+        &resynced.facts.claim.repo,
+        &resynced.facts.claim.target_branch,
+        "fixture-target",
     );
-    let mut resync_lineage = lineage.clone();
-    resync_lineage.push(resync.clone());
-    assert!(matches!(
-        approval_applicability(
-            &approval,
-            &resync,
-            &resync_lineage,
-            fixture.facts.spec.version,
-            Ok(()),
-        ),
-        ApprovalApplicability::ReusableByLineage { .. }
-    ));
-
+    update_target_tip(&mut resynced.facts, target.clone());
+    let original_tree = match &resynced.facts.candidates[0].identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    let resync_base = resynced.facts.merge_queue.current_tip.clone();
+    let resync = replace_source(
+        &mut resynced,
+        CandidateOrigin::Resync {
+            from: original_id.clone(),
+            new_base: resync_base.clone(),
+        },
+        resync_base,
+        original_tree,
+    );
+    add_current_ship_and_integration_pass(&mut resynced.facts);
+    let derivation = assert_paths(&resynced.facts, &resynced.git, &JudgmentStub::unavailable());
+    let binding = merge_binding(&derivation);
     assert_eq!(
-        approval_applicability(
-            &approval,
-            &source,
-            &lineage,
-            fixture.facts.spec.version,
-            Ok(()),
-        ),
-        ApprovalApplicability::Reusable
+        binding.approval(),
+        &DecisionId::from("s12-original-approval")
     );
+    assert_eq!(
+        binding.approval_applicability(),
+        &ApprovalApplicability::ReusableByLineage {
+            via: vec![resync.id.clone()]
+        }
+    );
+    assert_eq!(resynced.facts.decisions.len(), original_decision_count);
+    assert!(continue_step(&derivation).trace.derived_approval.is_none());
 
-    let unrelated = Candidate::new(
-        source.claim.clone(),
-        CandidateIdentity::Git {
-            tree: "tree-unrelated".into(),
-            base: "T0".into(),
-            work_diff,
-        },
-        source.spec_version,
-        Lineage {
-            parent: None,
-            origin: CandidateOrigin::Imported,
-        },
-        source.accepted.clone(),
+    let mut target_only = approval_fixture();
+    let original_decision_count = target_only.facts.decisions.len();
+    let original_target = target_only.facts.merge_queue.current_tip.clone();
+    let target = target_only.git.advance(
+        &target_only.facts.claim.repo,
+        &target_only.facts.claim.target_branch,
+        "fixture-target",
     );
+    update_target_tip(&mut target_only.facts, target);
+    add_current_ship_and_integration_pass(&mut target_only.facts);
+    let rerun_evidence = target_only.facts.evidence.last().unwrap().id.clone();
+    assert_ne!(
+        target_only.facts.ship_candidates[0].expected_target.commit,
+        original_target
+    );
+    let derivation = assert_paths(
+        &target_only.facts,
+        &target_only.git,
+        &JudgmentStub::unavailable(),
+    );
+    let binding = merge_binding(&derivation);
+    assert_eq!(
+        binding.approval(),
+        &DecisionId::from("s12-original-approval")
+    );
+    assert_eq!(
+        binding.approval_applicability(),
+        &ApprovalApplicability::Reusable
+    );
+    assert!(binding.integration_evidence().contains(&rerun_evidence));
+    assert_eq!(target_only.facts.decisions.len(), original_decision_count);
+
+    let mut unrelated = approval_fixture();
+    let old = unrelated.facts.candidates[0].clone();
+    let unrelated_base = unrelated.git.commit(&[], TreeId::from("fixture-target"));
+    let tree = match &old.identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    let candidate = replace_source(
+        &mut unrelated,
+        CandidateOrigin::JobOutput(JobRef {
+            job: JobId::from("s12-unrelated-builder"),
+            attempt: 1,
+        }),
+        unrelated_base,
+        tree,
+    );
+    add_current_ship_and_integration_pass(&mut unrelated.facts);
+    let derivation = assert_paths(
+        &unrelated.facts,
+        &unrelated.git,
+        &JudgmentStub::unavailable(),
+    );
+    assert_final_approval_asked(&derivation, &unrelated.facts.ship_candidates[0].id);
     assert!(matches!(
         approval_applicability(
-            &approval,
-            &unrelated,
-            &lineage,
-            fixture.facts.spec.version,
+            &final_approval(&unrelated.facts),
+            &candidate,
+            &unrelated.facts.candidates,
+            unrelated.facts.spec.version,
             Ok(()),
         ),
-        ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SourceCandidateChanged { .. })
+        ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::SourceCandidateChanged {
+            lineage: thala_domain::ship_candidate::LineageRelation::Unrelated
+        })
     ));
+}
+
+fn final_approval(facts: &thala_domain::facts::ClaimFacts) -> FinalApproval {
+    facts
+        .decisions
+        .iter()
+        .find_map(|decision| match &decision.kind {
+            DecisionKind::FinalApproval(approval) => Some(approval.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn assert_final_approval_asked(
+    derivation: &thala_domain::next_step::Derivation,
+    ship: &thala_domain::ids::ShipCandidateId,
+) {
+    let step = continue_step(derivation);
+    assert!(
+        step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::AskMainAgent(Question::FinalApproval(id)) if id == ship
+        )),
+        "expected FinalApproval for {ship}, got actions={:?}, trace={:?}",
+        step.actions(),
+        step.trace
+    );
+}
+
+fn merge_binding(
+    derivation: &thala_domain::next_step::Derivation,
+) -> &thala_domain::ship_candidate::ShipBinding {
+    continue_step(derivation)
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::GitOperation(thala_domain::next_step::GitOperationIntent::Merge(
+                binding,
+            )) => Some(binding),
+            _ => None,
+        })
+        .expect("applicable final approval produces a merge binding")
 }

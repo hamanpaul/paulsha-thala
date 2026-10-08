@@ -55,31 +55,69 @@ fn s9_skill_pinning() {
         Err(DomainError::RequiredSkillMissing { .. })
     ));
 
-    let invalid_digest = Digest::of("invalid-skill");
-    let invalid_list = invalid_skill_list(invalid_digest);
-    assert_eq!(invalid_list.list_digest(), invalid_list.list_digest());
-    let mut changed_validation = invalid_list.clone();
-    changed_validation.entries[0].validation = SkillValidation::Invalid {
-        reason: "different validation result".into(),
+    let old_skill_digest = Digest::of("required-skill-before-update");
+    let new_skill_digest = Digest::of("required-skill-after-update");
+    let old_list = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "fixture-skill".into(),
+            description: "pinned skill before update".into(),
+            digest: old_skill_digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(101),
     };
-    assert_ne!(invalid_list.list_digest(), changed_validation.list_digest());
-    let manifest = InputManifest {
-        skill_list_digest: invalid_list.list_digest(),
-        required_skill_digests: BTreeSet::from([invalid_digest]),
-        seed_inputs: Default::default(),
-        candidate_input: None,
-        ship_candidate_input: None,
-        memory_bundle: None,
+    let old_list_digest = old_list.list_digest();
+    let mut old_manifest = original_job.input.clone();
+    old_manifest.skill_list_digest = old_list_digest;
+    old_manifest.required_skill_digests = BTreeSet::from([old_skill_digest]);
+    let old_manifest = InputManifest::new(old_manifest, &old_list).unwrap();
+
+    fixture.facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            old_list.scanned_seq,
+            SnapshotBody::SkillList(old_list.clone()),
+        )
+        .unwrap(),
+    );
+    fixture.facts.plan.as_mut().unwrap().skill_list_digest = old_list_digest;
+    fixture.facts.jobs[0].input = old_manifest.clone();
+    let pinned_old_job = fixture.facts.jobs[0].clone();
+
+    let new_list = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "fixture-skill".into(),
+            description: "pinned skill after update".into(),
+            digest: new_skill_digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(102),
     };
-    assert!(matches!(
-        InputManifest::new(manifest, &invalid_list),
-        Err(DomainError::RequiredSkillInvalid { name, .. }) if name == "fixture-skill"
-    ));
+    let mut new_manifest = pinned_old_job.input.clone();
+    new_manifest.skill_list_digest = new_list.list_digest();
+    new_manifest.required_skill_digests = BTreeSet::from([new_skill_digest]);
+    let new_manifest = InputManifest::new(new_manifest, &new_list).unwrap();
+    assert_eq!(old_list.entries[0].name, new_list.entries[0].name);
+    assert_ne!(old_skill_digest, new_skill_digest);
+    assert_eq!(
+        old_manifest.required_skill_digests,
+        BTreeSet::from([old_skill_digest])
+    );
+    assert_eq!(
+        new_manifest.required_skill_digests,
+        BTreeSet::from([new_skill_digest])
+    );
+    assert_ne!(
+        old_manifest.digest(),
+        new_manifest.digest(),
+        "a changed required skill digest changes the pinned input manifest"
+    );
 
     let snapshot = Snapshot::new(
         SnapshotKind::SkillList,
-        invalid_list.scanned_seq,
-        SnapshotBody::SkillList(invalid_list.clone()),
+        new_list.scanned_seq,
+        SnapshotBody::SkillList(new_list.clone()),
     )
     .unwrap();
     fixture
@@ -87,33 +125,31 @@ fn s9_skill_pinning() {
         .snapshots
         .insert(SnapshotKind::SkillList, snapshot);
     let plan = fixture.facts.plan.as_mut().unwrap();
-    plan.skill_list_digest = invalid_list.list_digest();
+    plan.skill_list_digest = new_list.list_digest();
     plan.stages
         .iter_mut()
         .find(|stage| stage.id == StageId::from("unit-gate"))
         .unwrap()
         .required_skill_digests
-        .insert(invalid_digest);
+        .insert(new_skill_digest);
     fixture.facts.evidence.retain(|evidence| {
         !evidence
             .criteria
             .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-1"))
     });
-    assert_eq!(fixture.facts.jobs[0], original_job);
+    assert_eq!(fixture.facts.jobs[0], pinned_old_job);
+    assert_eq!(fixture.facts.jobs[0].input.digest(), old_manifest.digest());
     let mut roundtrip_facts = fixture.facts.clone();
-    facts_for_current_skill_list(&mut roundtrip_facts, invalid_list.list_digest());
+    facts_for_current_skill_list(&mut roundtrip_facts, new_list.list_digest());
     let derivation = assert_paths(&roundtrip_facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
     assert!(step.actions().iter().any(|action| matches!(
         action,
-        NextAction::Blocked {
-            reason: BlockedReason::RequiredSkillInvalid { name }
-        } if name == "fixture-skill"
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from("unit-gate")
+                && job.input.skill_list_digest == new_list.list_digest()
+                && job.input.required_skill_digests.contains(&new_skill_digest)
     )));
-    assert!(step
-        .actions()
-        .iter()
-        .all(|action| !matches!(action, NextAction::ReadyJob(_))));
 }
 
 #[test]

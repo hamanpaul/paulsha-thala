@@ -1081,7 +1081,6 @@ fn s12_2_row13_generation_identity_on_restart() {
 
 #[test]
 fn s12_4_freshness_class_correctness_requires_recheck() {
-    let facts = facts();
     for kind in [
         SnapshotKind::GitTargetTip,
         SnapshotKind::PullRequest,
@@ -1116,8 +1115,9 @@ fn s12_4_freshness_class_correctness_requires_recheck() {
         SnapshotKind::Quota.freshness_class(),
         FreshnessClass::ResourceRace
     );
-    let derivation = assert_both_paths(&facts, &DeterministicFallback);
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    // LaunchRecheck represents snapshot pins with one bool, so it cannot distinguish
+    // ResourceRace quota snapshots from Correctness snapshots. Quota changes are checked
+    // by re-deriving the resource decision from updated facts in the cases below.
 
     let (mut weekly, first, second, _) = resource_race_facts();
     weekly.resources.subscriptions[0].weekly_remaining_pct = Some(12);

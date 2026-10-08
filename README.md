@@ -14,7 +14,10 @@ cargo build --workspace
 
 ## Usage
 
+目前完成的 M1 能力包含三個 Rust crate：`thala-domain` 提供 claim／spec／plan／workflow 型別、V1～V8 不變式與下一步推導；`thala-store` 提供 SQLite migration、append-only 寫入與 `ClaimFacts` 載入；`thala-testkit` 提供記憶體 Git、fixture builders 與雙路 store 驗證。M1 尚未提供使用者 CLI 或 daemon，以下命令用於開發與驗證 workspace。
+
 ```bash
+cargo fmt --all -- --check                              # formatting gate
 cargo test --workspace                                   # Linux 單元／契約測試
 cargo check --workspace --all-targets --target x86_64-pc-windows-gnu   # Windows 契約檢查
 cargo clippy --workspace --all-targets -- -D warnings

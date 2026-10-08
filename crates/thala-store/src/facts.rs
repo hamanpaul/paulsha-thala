@@ -191,6 +191,16 @@ fn load_spec(connection: &Connection, id: &SpecId, version: u32) -> Result<Spec,
     Ok(spec)
 }
 
+fn validate_latest_spec_version(spec: Spec, latest: u32) -> Result<Spec, StoreError> {
+    if spec.version != latest {
+        return Err(StoreError::InvalidData(format!(
+            "latest spec content version mismatch: expected {latest}, got {}",
+            spec.version
+        )));
+    }
+    Ok(spec)
+}
+
 fn load_authorization(
     connection: &Connection,
     claim: &ClaimId,
@@ -965,13 +975,9 @@ fn load_claim_facts_in_transaction(
         )?
         .map_or(Ok((spec.version, None)), |latest| {
             if latest > spec.version {
-                load_spec(connection, &claim.spec.spec_id, latest).map(|value| {
-                    if value.version == latest {
-                        (latest, Some(value))
-                    } else {
-                        (latest, None)
-                    }
-                })
+                load_spec(connection, &claim.spec.spec_id, latest)
+                    .and_then(|value| validate_latest_spec_version(value, latest))
+                    .map(|value| (latest, Some(value)))
             } else {
                 Ok((latest, None))
             }
@@ -1287,4 +1293,49 @@ fn load_resources(
             .max_concurrent_jobs_global
             .saturating_sub(u32::try_from(running.len()).unwrap_or(u32::MAX)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_claim_facts, validate_latest_spec_version};
+    use crate::connection::{open_in_memory, StoreError};
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    #[test]
+    fn latest_spec_version_mismatch_is_invalid_data() {
+        let mut spec = ClaimFactsBuilder::t0().spec;
+        spec.version += 1;
+
+        let error = validate_latest_spec_version(spec, 3).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::InvalidData(message)
+                if message.contains("latest spec content version mismatch")
+        ));
+    }
+
+    #[test]
+    fn load_claim_facts_rejects_latest_spec_content_version_mismatch() {
+        let facts = ClaimFactsBuilder::t0();
+        let connection = open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+
+        let content_json = serde_json::to_string(&facts.spec).unwrap();
+        let latest_version = facts.spec.version + 1;
+        connection
+            .execute(
+                "INSERT INTO specs(spec_id, version, content_json, content_digest, derived_from_candidate_id, created_seq) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                rusqlite::params![
+                    facts.spec.id.as_ref(),
+                    latest_version,
+                    content_json,
+                    facts.spec.content_digest().to_string(),
+                    999_i64
+                ],
+            )
+            .unwrap();
+
+        let error = load_claim_facts(&connection, &facts.claim.id).unwrap_err();
+        assert!(matches!(error, StoreError::InvalidData(_)), "{error:?}");
+    }
 }

@@ -173,6 +173,7 @@ mod tests {
                 ApprovalApplicability::Reusable,
             )),
             is_queue_head: true,
+            has_approved_conflict_resolution_child: false,
             actual_target: expected_target.commit.clone(),
         };
         let binding = match ship_eligibility(&inputs, &ship, CommitId::from("source-commit")) {

@@ -106,12 +106,31 @@ pub enum CandidateOrigin {
     Imported,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceRecord {
     pub by_job: JobRef,
     pub seq: Seq,
     pub checks: CandidateChecks,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceRecordWire {
+    by_job: JobRef,
+    seq: Seq,
+    checks: CandidateChecks,
+}
+
+impl<'de> Deserialize<'de> for AcceptanceRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = AcceptanceRecordWire::deserialize(deserializer)?;
+        Self::new(wire.by_job, wire.seq, wire.checks)
+            .map_err(<D::Error as serde::de::Error>::custom)
+    }
 }
 
 impl AcceptanceRecord {
@@ -287,5 +306,33 @@ mod tests {
                 Err(DomainError::CandidateChecksInvalid)
             );
         }
+    }
+
+    #[test]
+    fn acceptance_record_deserialization_rejects_invalid_checks() {
+        let record = AcceptanceRecord::new(
+            JobRef {
+                job: JobId("job".into()),
+                attempt: 1,
+            },
+            Seq(1),
+            CandidateChecks {
+                commit_exists: true,
+                lineage_ok: true,
+                within_allowed_scope: true,
+                branch_rules_ok: true,
+                terminal_collected: true,
+            },
+        )
+        .unwrap();
+        let mut invalid = serde_json::to_value(&record).unwrap();
+        invalid["checks"]["lineage_ok"] = serde_json::json!(false);
+
+        assert!(serde_json::from_value::<AcceptanceRecord>(invalid).is_err());
+        assert_eq!(
+            serde_json::from_value::<AcceptanceRecord>(serde_json::to_value(&record).unwrap())
+                .unwrap(),
+            record
+        );
     }
 }

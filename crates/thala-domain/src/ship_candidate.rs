@@ -355,6 +355,7 @@ pub(crate) struct ShipEligibilityInputs {
     pub pinned_gates: Vec<GateIdentity>,
     pub approval: Option<(DecisionId, ApprovalApplicability)>,
     pub is_queue_head: bool,
+    pub has_approved_conflict_resolution_child: bool,
     pub actual_target: CommitId,
 }
 
@@ -374,7 +375,7 @@ pub(crate) fn ship_eligibility(
     if !inputs.is_queue_head {
         blockers.push(ShipBlocker::NotQueueHead);
     }
-    if sc.conflict.is_some() {
+    if sc.conflict.is_some() && !inputs.has_approved_conflict_resolution_child {
         blockers.push(ShipBlocker::Conflict);
     }
     for criterion in inputs
@@ -543,6 +544,7 @@ mod tests {
                 ApprovalApplicability::Reusable,
             )),
             is_queue_head: true,
+            has_approved_conflict_resolution_child: false,
             actual_target: sc.expected_target.commit.clone(),
         }
     }
@@ -554,6 +556,18 @@ mod tests {
         assert!(
             matches!(result, ShipEligibility::Eligible(binding) if binding.expected_target() == &sc.expected_target && binding.expected_result() == &crate::git_operation::ExpectedResult::ResultTree(sc.result_tree.clone()))
         );
+    }
+
+    #[test]
+    fn ship_eligibility_allows_conflict_with_approved_resolution_child() {
+        let sc = ship(true);
+        let mut input = inputs(&sc);
+        input.has_approved_conflict_resolution_child = true;
+
+        assert!(matches!(
+            ship_eligibility(&input, &sc, CommitId::from("source")),
+            ShipEligibility::Eligible(_)
+        ));
     }
 
     #[test]

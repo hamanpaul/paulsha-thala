@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 macro_rules! public_enum {
     ($name:ident { $($body:tt)* }) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
+        #[serde(deny_unknown_fields, rename_all = "snake_case")]
         pub enum $name { $($body)* }
     };
 }
@@ -473,6 +473,23 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn workflow_rejects_runtime_keys_inside_params_and_fan_in() {
+        let mut cross_validation = test_satisfy_until_done();
+        cross_validation.kind = WorkflowKind::CrossValidation;
+        cross_validation.params = KindParams::CrossValidation {
+            required_independent_reviews: 2,
+            independence: IndependenceRequirement::DifferentAgentModel,
+        };
+        let mut params = serde_json::to_value(&cross_validation).unwrap();
+        params["params"]["cross_validation"]["agent"] = serde_json::json!("codex");
+        assert!(serde_json::from_value::<Workflow>(params).is_err());
+
+        let mut fan_in = serde_json::to_value(test_satisfy_until_done()).unwrap();
+        fan_in["fan_in"]["all_of"]["retry"] = serde_json::json!(3);
+        assert!(serde_json::from_value::<Workflow>(fan_in).is_err());
     }
 
     #[test]

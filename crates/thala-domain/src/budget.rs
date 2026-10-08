@@ -31,13 +31,33 @@ pub enum BudgetOwner {
     Api { provider: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     pub id: BudgetId,
     pub scope: BudgetScope,
     pub owner: BudgetOwner,
     pub limit: Units,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetWire {
+    id: BudgetId,
+    scope: BudgetScope,
+    owner: BudgetOwner,
+    limit: Units,
+}
+
+impl<'de> Deserialize<'de> for Budget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = BudgetWire::deserialize(deserializer)?;
+        Self::new(wire.id, wire.scope, wire.owner, wire.limit)
+            .map_err(<D::Error as serde::de::Error>::custom)
+    }
 }
 
 impl Budget {
@@ -412,6 +432,27 @@ mod tests {
             assert_eq!(budget.scope, scope);
             assert_eq!(budget.owner, owner);
         }
+    }
+
+    #[test]
+    fn budget_deserialization_rejects_scope_owner_mismatch() {
+        let valid = Budget::new(
+            BudgetId("budget".to_owned()),
+            BudgetScope::Preparation,
+            BudgetOwner::Preparation(PreparationId("preparation".to_owned())),
+            Units(10),
+        )
+        .unwrap();
+        let mut mismatched = serde_json::to_value(&valid).unwrap();
+        mismatched["scope"] = serde_json::json!("claim");
+
+        assert!(serde_json::from_value::<Budget>(mismatched).is_err());
+        assert_eq!(
+            serde_json::from_value::<Budget>(serde_json::to_value(valid).unwrap())
+                .unwrap()
+                .scope,
+            BudgetScope::Preparation
+        );
     }
 
     #[test]

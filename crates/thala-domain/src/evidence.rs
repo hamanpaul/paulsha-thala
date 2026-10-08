@@ -119,16 +119,6 @@ pub fn evidence_applicability(
     pins: &[GateIdentity],
     current_seq: Seq,
 ) -> Applicability {
-    applicability_at(ev, subject, current, pins, current_seq)
-}
-
-fn applicability_at(
-    ev: &Evidence,
-    subject: &EvidenceSubject,
-    current: &SubjectSurfaces,
-    pins: &[GateIdentity],
-    current_seq: Seq,
-) -> Applicability {
     if !ev.accepted {
         return Applicability::NotApplicable(NotApplicableReason::NotAccepted);
     }

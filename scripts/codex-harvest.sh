@@ -7,6 +7,6 @@ C="$HOME/.claude/plugins/cache/openai-codex/codex/1.0.5/scripts/codex-companion.
 echo "=== RESULT ==="; node "$C" result "$JOB" --cwd "$WT" 2>&1
 cd "$WT" || exit 2
 rm -f .codex-prompt-*.md
-if [ -n "$(git status --short)" ]; then git add -A && git commit -q -m "chore($PKG): codex 未提交的變更"; fi
+if [ -n "$(git status --short)" ]; then git add -A && git commit -q -m "feat($PKG): codex 產出（Codex sandbox 不可寫 .git，由回收腳本提交）"; fi
 echo "=== LOG ==="; git log --oneline feature/m1-core..HEAD
 echo "=== STATUS ==="; git status --short

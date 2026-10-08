@@ -1514,6 +1514,8 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 - 每包驗收 = (a) 該包列出的測試在 worktree 內全綠且四個 gate 全綠；(b) merge＋push 後，該 commit 的 Linux 與 Windows 兩個 job 皆綠（驗收紀錄附 run URL）。Windows job 紅 → 該包 owner 在 `feature/m1-core` 上開修復包，不得進下一個依賴它的包。
 - WP1～WP7 的驗收測試是各 crate 內 `#[cfg(test)]` 的純函式單元測試（只用該包與其前置包已存在的型別）；§11 B／C 的具名 fixture（`c1_*`、`c3_*`、`c7_*`、`p4_*`、`s12_*`、`v8_*`、`c9_*`…）只在 WP12／WP13 驗收欄出現，且都要 `assert_both_paths`。
 
+**v0.3.10-m1 修訂（編排者裁決，10-08 晚）：WP1～WP5 合併為單一工作包 `wp1-5-domain-types`。** 原因：§4 的型別在同一個 crate 內互相引用（claim／authorization／plan／gate／spec／budget 引用 GitOperationKind、JudgmentPoint、QualificationKey、JobRef、WorkflowIdentity、Workflow、TaskClass、SnapshotKind、MergeStrategy、Surface），WP1 單獨無法通過「四個 gate 全綠」。合併後的交付物＝WP1＋WP2＋WP3＋WP4＋WP5 全部模組與單元測試；WP6 起的前置改為 `wp1-5-domain-types`。下表 WP1～WP5 的欄位仍是該合併包的內容分解，平行度一節中的「WP2／WP3／WP4／WP5 平行」不再適用。
+
 | # | 工作包 | 前置 | 交付物 | 驗收測試 |
 |---|---|---|---|---|
 | WP0 | `workspace-skeleton` | — | 根 `Cargo.toml`（三 crate 全部 deps／dev-deps 一次宣告）、`.cargo/config.toml`、`rust-toolchain.toml`、`.gitattributes`、三 crate 空殼（`lib.rs` 含全部 `pub mod` stub、每個模組空檔）、`schema.rs` 常數骨架、`tests.yml`（trigger `feature/**`、mingw、`cargo tree` 步驟）、README 前置註記、`naming.rs`（對照表＋白／黑名單，之後凍結）、`purity_lint.rs`、`naming_lint.rs`（含 §3 第 5 點的掃描範圍）、`cargo fetch`。**不產出 `docs/m1-spec.md`、不安裝 mingw** | preflight 四步在空 workspace 全綠；兩個 lint 通過（含對已存在的 `docs/m1-spec.md`／`CLAUDE.md` 掃描通過）；push 後 Linux＋Windows job 綠 |
@@ -1598,6 +1600,12 @@ pub fn has_deterministic_rule(point: JudgmentPoint) -> bool;   // 下表
 | WP10 | `next_seq(&Transaction) -> i64`（store 不依賴 domain 的 `Seq`） | 採用；WP11 在 facts 組裝處包成 `Seq` |
 | WP10 | `crates/thala-store/tests/common/mod.rs` 測試種子模組；`TABLES: &[&str]` 沿用骨架簽名 | 採用 |
 | WP0 | `naming_lint` 的 Markdown 掃描只單向檢查 §4→白名單；白名單凍結後規格改名需編排者重抽 | 採用；WP14 加反向集合比對 |
+| WP1 | `ledger_apply(history, next)` 無 limit 可比，Overspend 不可達 | 採用新簽名：`ledger_apply(budget: &Budget, history: &[LedgerEntry], next: &LedgerEntry) -> Result<(), LedgerError>`，reserved＋settled 超過 `budget.limit` 回 `Overspend`；WP14 對齊 §4 文字 |
+| WP1 | `Authorization.allowed_agent_models` 被改為私有欄位＋13 參數建構子，反序列化靜默去重 | 不採用：欄位依 §4 維持 `pub`；`Authorization::validate()` 對重複 agent＋model 回 Err，反序列化後必須呼叫 validate，不靜默改寫 |
+| WP1 | `JevTypedFields::completeness()` 改回傳 `Result<(), Vec<&str>>` 別名 | 不採用：依 §4 的 `Completeness::{Complete, Incomplete{missing}}` |
+| WP1 | Release 金額必須等於 reserved−settled（計畫 §12.6「release remainder」） | 採用，錯誤沿用 `InvalidTransition` |
+| WP1 | ids.rs 多出 JudgmentId／SnapshotId／LedgerEntryId／ReservationId／ChildName／GateRevision 等 | 採用（合併包內後續模組會用到）；WP14 補進 §4 |
+| WP1 | Codex sandbox 不可寫 `.git`，無法自行 commit | 由 `scripts/codex-harvest.sh` 在每輪回收時提交一次；merge 走 `--no-ff`，merge commit 訊息描述整包 |
 
 ## 14. 審查回應（對抗審查 findings 逐條處置）
 

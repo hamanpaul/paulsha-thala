@@ -720,10 +720,16 @@ fn p4_conflict_scope_judgment_key_mismatch_asks_main_agent() {
         action,
         NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
     )));
-    assert!(matches!(
-        step.trace.judgments[0].outcome,
-        JudgmentOutcome::AskMainAgent(AskReason::KeyMismatch { .. })
-    ));
+    match &step.trace.judgments[0].outcome {
+        JudgmentOutcome::AskMainAgent(AskReason::KeyMismatch {
+            authorized: actual_authorized,
+            replied: actual_replied,
+        }) => {
+            assert_eq!(actual_authorized, &authorized);
+            assert_eq!(actual_replied, &replied);
+        }
+        outcome => panic!("expected the authorized/replied key mismatch, got {outcome:?}"),
+    }
     assert!(step.trace.derived_approval.is_none());
 
     let unauthorized = conflict_fixture(

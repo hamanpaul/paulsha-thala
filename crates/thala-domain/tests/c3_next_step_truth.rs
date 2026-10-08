@@ -14,8 +14,8 @@ use thala_domain::ids::{
     ReservationId, Seq, StageId,
 };
 use thala_domain::job::{
-    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
-    Recovery, RuntimeEnvelope, Shell, WaitKind,
+    generation_after, FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult,
+    JobResultBinding, JobState, Recovery, RuntimeEnvelope, RuntimeEvent, Shell, WaitKind,
 };
 use thala_domain::next_step::{BlockedReason, Derivation, NextAction, Question, WaitingCondition};
 use thala_domain::persona::Persona;
@@ -301,7 +301,8 @@ fn c3_1306_mechanical_failure_not_blocked() {
         FailureClass::Unknown,
     ];
     let mechanical = failure_classes
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|class| {
             matches!(
                 class.recovery(),
@@ -310,6 +311,12 @@ fn c3_1306_mechanical_failure_not_blocked() {
         })
         .collect::<Vec<_>>();
     assert_eq!(mechanical.len(), 8);
+    let semantic = failure_classes
+        .iter()
+        .copied()
+        .filter(|class| matches!(class.recovery(), Recovery::Semantic))
+        .collect::<Vec<_>>();
+    assert!(!semantic.is_empty(), "fixture enumerates Semantic classes");
 
     for class in mechanical {
         let fixture = failed_stage_facts(class, "unit-gate", builder_model());
@@ -382,38 +389,35 @@ fn c3_1306_mechanical_failure_not_blocked() {
         }
     }
 
-    let fixture = failed_stage_facts(
-        FailureClass::ContractViolation,
-        "unit-gate",
-        builder_model(),
-    );
-    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-    let step = continue_step(&derivation);
-    let semantic_reference = JobRef {
-        job: JobId::from("fixture-unit-gate-failure"),
-        attempt: 1,
-    };
-    assert!(step.trace.reconciled.applied_results.iter().any(|result| {
-        result.binding.job == semantic_reference
-            && result.outcome == JobOutcome::Failed(FailureClass::ContractViolation)
-    }));
-    assert!(step.trace.producers.iter().any(|producer| matches!(
-        producer,
-        thala_domain::next_step::Producer::Stage {
-            stage,
-            reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
-            ..
-        } if stage == &StageId::from("unit-gate")
-            && failed_attempt == &semantic_reference
-    )));
-    assert!(step.trace.authorized.iter().any(|producer| matches!(
-        producer,
-        thala_domain::next_step::AuthorizedProducer::Stage {
-            agent_model,
-            reason: thala_domain::next_step::ProduceReason::SemanticRepair { .. },
-            ..
-        } if agent_model == &builder_model()
-    )));
+    for class in semantic {
+        let fixture = failed_stage_facts(class, "unit-gate", builder_model());
+        let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+        let step = continue_step(&derivation);
+        let semantic_reference = JobRef {
+            job: JobId::from("fixture-unit-gate-failure"),
+            attempt: 1,
+        };
+        assert!(step.trace.reconciled.applied_results.iter().any(|result| {
+            result.binding.job == semantic_reference && result.outcome == JobOutcome::Failed(class)
+        }));
+        assert!(step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::Producer::Stage {
+                stage,
+                reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
+                ..
+            } if stage == &StageId::from("unit-gate")
+                && failed_attempt == &semantic_reference
+        )));
+        assert!(step.trace.authorized.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::AuthorizedProducer::Stage {
+                agent_model,
+                reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
+                ..
+            } if agent_model == &builder_model() && failed_attempt == &semantic_reference
+        )));
+    }
 }
 
 #[test]
@@ -442,11 +446,42 @@ fn c3_1338_restart_reconcile_has_exit() {
         process_group_id: 89,
         nonce: "nonce-after-restart".into(),
     };
+    let running_ref = JobRef {
+        job: JobId::from("restart-unit-gate"),
+        attempt: 2,
+    };
+    let old_runtime = RuntimeEnvelope {
+        runtime_instance_id: "runtime-before-restart".into(),
+        pid: 44,
+        process_start_time: 55,
+        process_group_id: 66,
+        nonce: "nonce-before-restart".into(),
+    };
+    let old_attempt = JobRef {
+        job: running_ref.job.clone(),
+        attempt: running_ref.attempt - 1,
+    };
+    let old_attempt_job = Job {
+        r#ref: old_attempt.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: stage.persona,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("old-attempt-reservation"),
+        generation: 0,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(old_runtime.clone()),
+        current: false,
+    };
+    let running_generation = 1;
+    let restarted_generation = generation_after(running_generation, &RuntimeEvent::DaemonRestart);
+    assert_eq!(restarted_generation, running_generation);
+    fixture.facts.jobs.push(old_attempt_job.clone());
     fixture.facts.jobs.push(Job {
-        r#ref: JobRef {
-            job: JobId::from("running-unit-gate"),
-            attempt: 1,
-        },
+        r#ref: running_ref.clone(),
         claim: fixture.facts.claim.id.clone(),
         stage: stage.id.clone(),
         persona: stage.persona,
@@ -455,28 +490,29 @@ fn c3_1338_restart_reconcile_has_exit() {
         stage_contract_digest: stage.contract_digest(),
         input,
         reservation: ReservationId::from("running-reservation"),
-        generation: 0,
+        generation: restarted_generation,
         state: JobState::Launched(runtime.clone()),
         last_runtime_envelope: Some(runtime),
         current: true,
     });
-    let old = fixture.facts.jobs[0].clone();
-    let running_generation = fixture.facts.jobs[1].generation;
-    assert_eq!(running_generation, 0);
-    fixture.facts.pending_results.push(JobResult {
+    let late_result = JobResult {
         binding: JobResultBinding {
-            job: old.r#ref,
-            stage_contract_digest: old.stage_contract_digest,
-            input_manifest_digest: old.input.digest(),
-            runtime_instance_id: "old-runtime".into(),
-            resolved_agent_model: old.agent_model,
+            job: old_attempt.clone(),
+            stage_contract_digest: old_attempt_job.stage_contract_digest,
+            input_manifest_digest: old_attempt_job.input.digest(),
+            runtime_instance_id: "stale-runtime-result".into(),
+            resolved_agent_model: old_attempt_job.agent_model.clone(),
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"late": true}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(fixture.facts.observed_seq.0 + 1),
-    });
+    };
+    assert_eq!(late_result.binding.job, old_attempt);
+    assert_eq!(late_result.binding.job.job, running_ref.job);
+    assert!(late_result.binding.job.attempt < running_ref.attempt);
+    fixture.facts.pending_results.push(late_result);
     fixture.facts.git_operations.push(GitOperation {
         id: OperationId::from("pending-pr"),
         claim: fixture.facts.claim.id.clone(),
@@ -495,16 +531,24 @@ fn c3_1338_restart_reconcile_has_exit() {
         .facts
         .jobs
         .iter()
-        .find(|job| job.r#ref.job == JobId::from("running-unit-gate"))
+        .find(|job| job.r#ref == running_ref)
         .unwrap();
-    assert_eq!(running_job.generation, running_generation);
+    assert_eq!(running_job.generation, restarted_generation);
     assert!(matches!(running_job.state, JobState::Launched(_)));
     assert!(step
         .trace
         .reconciled
         .running_current
         .contains(&running_job.r#ref));
-    assert!(!step.trace.reconciled.history_only.is_empty());
+    assert!(step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .any(|(reference, mismatches)| {
+            reference == &old_attempt
+                && mismatches == &[thala_domain::job::BindingMismatch::RuntimeInstance]
+        }));
     assert!(step.actions().iter().any(|action| matches!(
         action,
         NextAction::Waiting(

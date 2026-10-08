@@ -77,11 +77,6 @@ fn s8_plan_bootstrap() {
         Err(thala_domain::ids::DomainError::EvidenceBuilderOrigin)
     ));
 
-    let pinned_identities = plan
-        .gate_pins
-        .iter()
-        .map(|pin| pin.identity())
-        .collect::<Vec<_>>();
     let old_unit_pin = plan
         .gate_pins
         .iter()
@@ -97,20 +92,22 @@ fn s8_plan_bootstrap() {
         .unwrap();
     gate.revision.0 += 1;
     let revised_gate_identity = gate.identity();
+    let pinned_unit_identity = external_update
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .find(|pin| pin.gate == GateId::from("unit"))
+        .unwrap()
+        .identity();
     assert_eq!(
-        external_update
-            .facts
-            .plan
-            .as_ref()
-            .unwrap()
-            .gate_pins
-            .iter()
-            .map(|pin| pin.identity())
-            .collect::<Vec<_>>(),
-        pinned_identities
+        pinned_unit_identity, old_unit_pin,
+        "the plan keeps the original unit-gate identity"
     );
     assert_ne!(
-        revised_gate_identity, old_unit_pin,
+        revised_gate_identity, pinned_unit_identity,
         "external gate revision does not rewrite the pinned identity"
     );
     let derivation = assert_paths(

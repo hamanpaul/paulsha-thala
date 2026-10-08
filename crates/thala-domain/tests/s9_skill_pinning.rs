@@ -158,6 +158,23 @@ fn s9_required_skill_invalid_rejected() {
     ensure_claim_budget(&mut fixture.facts);
     let digest = Digest::of("invalid-required-skill");
     let list = invalid_skill_list(digest);
+    let invalid_list_digest = list.list_digest();
+    assert_eq!(list.list_digest(), invalid_list_digest);
+    let mut valid_list = list.clone();
+    valid_list.entries[0].validation = SkillValidation::Valid;
+    assert_ne!(invalid_list_digest, valid_list.list_digest());
+    let manifest = InputManifest {
+        skill_list_digest: invalid_list_digest,
+        required_skill_digests: BTreeSet::from([digest]),
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+    };
+    assert!(matches!(
+        InputManifest::new(manifest, &list),
+        Err(DomainError::RequiredSkillInvalid { name, .. }) if name == "fixture-skill"
+    ));
     fixture.facts.snapshots.insert(
         SnapshotKind::SkillList,
         Snapshot::new(
@@ -168,7 +185,7 @@ fn s9_required_skill_invalid_rejected() {
         .unwrap(),
     );
     let plan = fixture.facts.plan.as_mut().unwrap();
-    plan.skill_list_digest = list.list_digest();
+    plan.skill_list_digest = invalid_list_digest;
     plan.stages
         .iter_mut()
         .find(|stage| stage.id == StageId::from("unit-gate"))
@@ -181,7 +198,7 @@ fn s9_required_skill_invalid_rejected() {
             .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-1"))
     });
     let mut roundtrip_facts = fixture.facts.clone();
-    facts_for_current_skill_list(&mut roundtrip_facts, list.list_digest());
+    facts_for_current_skill_list(&mut roundtrip_facts, invalid_list_digest);
     let derivation = assert_paths(&roundtrip_facts, &fixture.git, &JudgmentStub::unavailable());
     assert!(continue_step(&derivation)
         .actions()

@@ -20,9 +20,11 @@ const FORBIDDEN: &[(&str, &str)] = &[
     (r"\brusqlite\b", "rusqlite"),
     (r"\btokio\b", "tokio"),
     (r"\brand\b", "rand"),
-    (r"cfg\(\s*target_os", "cfg(target_os"),
-    (r"cfg\(\s*windows", "cfg(windows"),
-    (r"cfg\(\s*unix", "cfg(unix"),
+    // 平台 cfg：直接形式與 not／any／all 巢狀、cfg!() 巨集形式都要抓到（同一行內）。
+    (
+        r"cfg!?\([^)\n]*\b(?:target_os|windows|unix)\b",
+        "cfg(target_os|windows|unix)",
+    ),
 ];
 
 fn domain_src_dir() -> PathBuf {
@@ -73,6 +75,22 @@ fn detects_io_clock_env_and_platform_usage() {
         scan_text("t.rs", "async fn f() { tokio::spawn(g()); }\n").len(),
         1
     );
+}
+
+#[test]
+fn detects_negated_nested_and_macro_platform_cfg() {
+    assert_eq!(scan_text("t.rs", "#[cfg(not(windows))]\n").len(), 1);
+    assert_eq!(scan_text("t.rs", "#[cfg(any(unix, test))]\n").len(), 1);
+    assert_eq!(scan_text("t.rs", "if cfg!(windows) {}\n").len(), 1);
+    assert_eq!(
+        scan_text("t.rs", "#[cfg(all(test, not(target_os = \"linux\")))]\n").len(),
+        1
+    );
+}
+
+#[test]
+fn accepts_cfg_test_and_feature_gates() {
+    assert!(scan_text("t.rs", "#[cfg(test)]\n#[cfg(feature = \"x\")]\n").is_empty());
 }
 
 #[test]

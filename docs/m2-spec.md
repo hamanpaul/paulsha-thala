@@ -178,7 +178,7 @@
 | `evidence.rs` | `EvidenceSubject::CandidatePair`／`Plan`、`EvidenceVerdict::Preferred`；`EvidenceSubject::candidate_pair` 建構子；wire 驗證規則擴充；`evidence_admissible`（results 參數為 `&[(JobResult, ResultAcceptance)]`）、`evidence_surfaces_complete` 新純函式 |
 | `decision.rs` | `DecisionKind::CandidateSelected{…}`、`CandidateNotRetained{…}`；`ChildClaimAuthorized` 增 `name: ChildName`（`#[serde(default)]`） |
 | `job.rs` | `InputManifest` 增 `expected_build: Option<BuildId>`（`#[serde(default, skip_serializing_if = "Option::is_none")]`）；`JobResultBinding` 增 `actual_build: Option<BuildId>`；`JobResult` 增 `terminal_exit: Option<i32>`；`BindingMismatch::BuildId`；`accept_job_result` 增比對規則；`liveness` 空 instance 回 `Unknown`；`input_manifest_covers_stage` 新純函式 |
-| `git_operation.rs` | `GitOperationKind::Resync`；`GitOperationResult::Succeeded` 增 `resync: Option<ResyncReceipt>`（`#[serde(default)]`） |
+| `git_operation.rs` | `GitOperationKind::Resync`；`GitOperationResult::Succeeded` 增 `resync: Option<ResyncReceipt>`、`archive: Option<ArchiveReceipt>`（皆 `#[serde(default)]`；`ArchiveReceipt` 見 §4.5、§13.8 wp4-dev-01） |
 | `ship_candidate.rs` | `ShipBlocker::ShipGateNotPassed(GateId)`、`ShipBlocker::SelectionMissing`；L427 的 integration gate 判定改以 plan pin 的 `(id, revision)` 查 `facts.gates`（§6.3-6） |
 | `next_step.rs` | `GitOperationIntent::Resync{…}`、`ProduceReason::Resync{…}`、`Question::ApproveGateChange{…}`／`SelectCandidate{…}`、`Diagnostic::GateImplementationTouched{…}`／`SelectionCriterionUnmapped{…}`（私有 `DiagnosticWire` 同步兩個新變體）；§6 推導變動，含四處 M1 呼叫點修補（§13.2 第 2 項）：L957 history-only 過濾加 `BuildId`、L965–976 祖先代換條件去除 persona／Review 條件、L2581／L2584 以 pinned identity 查 gate、`candidate_builder_job` 沿任何帶 parent 的 origin 走到 `JobOutput` |
 | `facts.rs` | `ClaimFacts` 增 `evidence_seq`、`candidate_touched_paths`、`gate_sources`、`worktrees`、`candidate_refs`（皆 `#[serde(default)]`） |
@@ -202,7 +202,7 @@
 #### thala-testkit（只受黑名單約束）
 | 模組 | M2 變動 |
 |---|---|
-| `git_sim.rs` | `commit_with_work_diff(parents, tree, work_diff)`、`set_merge_tree_for_strategy`、`Resync` 操作執行（建新 commit、回 `ResyncReceipt`）、refs 集合與 `gc()` 模擬、`CreateCandidateRef`／`RecycleCandidateRef`／`DeleteBranch` 有狀態、覆寫 `changed_paths`／`reachable` |
+| `git_sim.rs` | `commit_with_work_diff(parents, tree, work_diff)`、`set_merge_tree_for_strategy`、`Resync` 操作執行（建新 commit、回 `ResyncReceipt`）、`Archive` 操作執行（依 fixture 設定改 tree 並回 `ArchiveReceipt`，或 tree 不變回 `None`；§13.8 wp4-dev-01）、refs 集合與 `gc()` 模擬、`CreateCandidateRef`／`RecycleCandidateRef`／`DeleteBranch` 有狀態、覆寫 `changed_paths`／`reachable` |
 | `builders.rs` | `ClaimFactsBuilder::development_m2()`／`with_gate_record`／`with_worktree`／`with_candidate_ref`／`with_evidence_seq`／`with_touched_paths`；`build()` 自動填 `gate_sources`（每個 gate → base tip）；`assert_both_paths` 增比對 `gates`（不再疊回）、`gate_sources`、`worktrees`、`candidate_refs`、`evidence_seq`、`candidate_touched_paths` |
 | `fixture_writer.rs`（新） | 自 store 搬來的 bulk writer，只呼叫 production `insert_*`；gate evidence 的 origin job 自動補 `applied`＋`Completed`＋`terminal_exit=Some(0)` 的結果列，C4／#1302 反例必須顯式指定 |
 | `strategies.rs` | `arb_worktree_events`、`arb_candidate_pair_evidence`、`arb_provenance` 擴到 `CandidateOrigin` |
@@ -634,6 +634,18 @@ pub struct ResyncReceipt {
     pub touched_paths: BTreeSet<String>,
 }
 
+/// Archive 成功且改變 tree 的回報（§13.8 wp4-dev-01，編排者 2026-10-09 裁決）：store 沒有 git，
+/// 新 candidate 的 tree／work_diff／touched_paths 一律由 adapter（M2 為 SimGit fixture）算好帶回，
+/// 與 `ResyncReceipt` 同形；tree 不變時 adapter 回 `None`，store 不建 candidate（§8.3 列 15）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveReceipt {
+    pub commit: CommitId,
+    pub tree: TreeId,
+    pub work_diff: WorkDiffId,
+    pub touched_paths: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitOperationResult {
@@ -644,6 +656,9 @@ pub enum GitOperationResult {
         /// Resync 成功時必為 Some；store `record_git_operation_result` 以它建立 Resync candidate（§5.4）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resync: Option<ResyncReceipt>,
+        /// Archive 成功且 tree 改變時為 Some；store 以它建立 Archive 子代（§5.4）。其他操作與 tree 不變時為 None。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive: Option<ArchiveReceipt>,
         completed_seq: Seq,
     },
     Failed { failure: GitOperationFailure, completed_seq: Seq },
@@ -927,6 +942,7 @@ pub struct WorktreeId(pub String);
 pub struct BuildId(pub Digest);
 pub struct GateRecord { /* §4.2 */ }
 pub struct ResyncReceipt { /* §4.5 */ }
+pub struct ArchiveReceipt { /* §4.5；§13.8 wp4-dev-01 */ }
 pub struct WorktreeIntent { /* §4.6 */ }
 pub enum WorktreeEvent { Intended, Created, Deleted, CleanupFailed { reason: String } }
 pub struct WorktreeRecord { /* §4.6 */ }
@@ -1178,7 +1194,7 @@ CREATE TRIGGER decisions_plan_adopted_review_subject BEFORE INSERT ON decisions
 | `insert_candidate` | 依 `lineage.origin` 機械寫 `candidate_edges`：Resync→`resync`（parent=from）、ConflictResolution→`conflict_resolution`（parent=from）、Archive→`archive`（parent=from；§14 第 1 條）、ChildOutput(claim)→`child_output`（parent=該 child 的 terminal candidate，查 `claims.child_name`＋candidates）、JobOutput 且 origin job 的 `input_manifest_json.$.candidate_input` 非 NULL→`chain_input`（parent=該 candidate）；Imported 不寫 edge（維持 M1 語意：無 parent）；寫 `touched_paths_json`（呼叫端自 `ClaimFacts.candidate_touched_paths` 或 adapter 提供；Git candidate 且 work_diff 非空時不得為 `[]`，§5.3 CHECK） |
 | `insert_decision(CandidateSelected)` | 寫 `source_candidate_id=selected`；對每個 `considered − {selected}` 寫 `candidate_edges(parent=considered_i, child=selected, kind='selection')` |
 | `insert_decision(PlanAdopted{plan_review: Some(e)})` | 寫 `reviewer_evidence_id = e`（M1 `insert_decision_tx` 只對 `DerivedApproval` 填此欄，`crates/thala-store/src/write.rs` L829–866；§14 第 16 條）；`None` 時維持 NULL。trigger `decisions_plan_adopted_review_subject` 據此生效 |
-| `record_git_operation_result(Archive, Succeeded)` | 結果 tree ≠ 原 candidate tree 時同交易建立 candidate（identity `Git{tree: 新 tree, base: 原 base, work_diff: 重新計算}`、`CandidateOrigin::Archive{from: 原 candidate}`、`lineage.parent = Some(from)`、`spec_version` 同 source、acceptance `by_operation`）；tree 不變 → 不建新 candidate（§8.3 列 15）。M2 adapter 對 Archive 回 `m2-not-implemented`，此規則以 SimGit fixture 驗證 |
+| `record_git_operation_result(Archive, Succeeded)` | `archive: Some(receipt)` 時同交易建立 candidate（identity `Git{tree: receipt.tree, base: 原 candidate 的 base, work_diff: receipt.work_diff}`、`touched_paths` 取 `receipt.touched_paths`、`CandidateOrigin::Archive{from: 原 candidate}`、`lineage.parent = Some(from)`、`spec_version` 同 source、acceptance `by_operation`）；`archive: None`（tree 不變）→ 不建新 candidate（§8.3 列 15）；`receipt.tree == 原 candidate tree` 視為 InvalidData（adapter 契約：tree 不變必回 None）。store 不重新計算 work_diff（它沒有 git；§13.8 wp4-dev-01）。M2 adapter 對 Archive 回 `m2-not-implemented`，此規則以 SimGit fixture 驗證（SimGit 的 Archive 執行依 fixture 設定回 `ArchiveReceipt` 或 `None`） |
 | `insert_decision(CandidateNotRetained)` | 寫 `not_retained_commit`／`not_retained_job_id`／`not_retained_attempt` |
 | `record_git_operation_result(Resync, Succeeded{resync})` | 同交易：建立 candidate（identity `Git{tree: resync.tree, base: expected_target_commit, work_diff: resync.work_diff}`、`CandidateOrigin::Resync{from: source, new_base}`、`spec_version` 同 source、`accepted = Some(AcceptanceRecord{by_job: None, by_operation: Some(op), seq, checks: source.checks})`、`touched_paths_json` 自 `resync.touched_paths`）；寫 `result_candidate_id`／`result_tree`／`result_work_diff_id`；`resync.work_diff ≠ source.work_diff` → `InvalidData`（adapter 應已回 Failed） |
 | `insert_worktree_intent`／`append_worktree_event` | 先 domain `WorktreeRecord::apply` 驗合法再寫；`deleted` 事件同交易 `UPDATE worktrees SET deleted_seq`；未登記目錄（`classify_directory` 回 `Keep{[NotRegistered]}`）**不寫 worktrees 列**，只寫 `notifications`（hint）供 doctor |
@@ -1670,7 +1686,11 @@ M1 教訓對應：型別層單包（避免 M1 WP1～5 循環引用）；WP2 不�
 - naming lint 雙規格抽取：m1-spec 與 m2-spec 若對同一型別都有 code block（如 `Gate`），聯集去重即可；宣告不一致（欄位不同）lint 不會發現——以 §4 註明「M1 既有 struct；M2 新增欄」為人工對齊點。
 
 ### 13.8 工作包回報的規格偏差
-（WP9 填寫；格式沿 m1-spec §13.4。）
+（WP9 填寫；格式沿 m1-spec §13.4。編排者裁決隨時追加。）
+
+| ID | 偏差／缺口 | 處置（編排者裁決） |
+|---|---|---|
+| wp4-dev-01（2026-10-09） | §5.4 原寫 Archive 子代的 `work_diff` 由 store「重新計算」，但 store 沒有 git、`GitOperationResult::Succeeded` 也沒有欄位帶回新 tree／work_diff；WP4 四輪只能寫 explicit error | 比照 Resync：新增 `ArchiveReceipt`（與 `ResyncReceipt` 同形）與 `Succeeded.archive: Option<ArchiveReceipt>`（`#[serde(default, skip_serializing_if)]`），由 adapter／SimGit 算好帶回；§4.5、§4.X、§5.4、§2.3 已改。所有 `Succeeded` 構造點只加 `archive: None`；thala-git 對 Archive 仍回 `m2-not-implemented`。由 WP4 第 5 輪一併落地（domain／thala-git 的構造點修補授權給該輪）。 |
 
 ---
 

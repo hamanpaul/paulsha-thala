@@ -331,6 +331,7 @@ pub const EXACT_WHITELIST: &[&str] = &[
     "ResourceFacts",
     "ResultAcceptance",
     "ResyncReceipt",
+    "ArchiveReceipt",
     "RoutingOverride",
     "RuntimeEnvelope",
     "RuntimeEvent",

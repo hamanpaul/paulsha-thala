@@ -875,7 +875,7 @@ fn latest_ship_gate_evidence<'a>(
     pinned_gates: &[GateIdentity],
 ) -> Option<&'a Evidence> {
     let subject = EvidenceSubject::ShipCandidate(ship.id.clone());
-    facts
+    let mut evidence = facts
         .evidence
         .iter()
         .filter(|evidence| {
@@ -885,22 +885,41 @@ fn latest_ship_gate_evidence<'a>(
                 && evidence_applicability(evidence, &subject, current_surfaces, pinned_gates)
                     == Applicability::Applicable
         })
-        .max_by_key(|evidence| {
-            let seq = facts
-                .evidence_seq
-                .get(&evidence.id)
-                .map(|seq| seq.0)
-                .or_else(|| {
-                    facts
-                        .pending_results
-                        .iter()
-                        .filter(|result| result.binding.job == evidence.origin)
-                        .map(|result| result.result_seq.0)
-                        .max()
-                })
-                .unwrap_or_default();
-            (seq, evidence.id.clone())
-        })
+        .collect::<Vec<_>>();
+    let use_evidence_seq = evidence
+        .iter()
+        .all(|evidence| facts.evidence_seq.contains_key(&evidence.id));
+    evidence.sort_by_key(|evidence| ship_evidence_order(facts, evidence, use_evidence_seq));
+    evidence.into_iter().last()
+}
+
+fn ship_evidence_order(
+    facts: &ClaimFacts,
+    evidence: &Evidence,
+    use_evidence_seq: bool,
+) -> (u64, EvidenceId) {
+    if use_evidence_seq {
+        if let Some(seq) = facts.evidence_seq.get(&evidence.id) {
+            return (seq.0, evidence.id.clone());
+        }
+    }
+    let result_seq = facts
+        .pending_results
+        .iter()
+        .filter(|result| result.binding.job == evidence.origin)
+        .map(|result| result.result_seq.0)
+        .max();
+    let accepted_seq = facts
+        .candidates
+        .iter()
+        .filter_map(|candidate| candidate.accepted.as_ref())
+        .filter(|accepted| accepted.by_job.as_ref() == Some(&evidence.origin))
+        .map(|accepted| accepted.seq.0)
+        .max();
+    (
+        result_seq.or(accepted_seq).unwrap_or_default(),
+        evidence.id.clone(),
+    )
 }
 
 fn has_current_selection(facts: &ClaimFacts) -> bool {
@@ -2487,6 +2506,81 @@ mod wp5_ship_eligibility_tests {
     }
 
     #[test]
+    fn ship_gate_fail_verdict_blocks_eligibility() {
+        let (mut facts, ship) = facts_and_ship();
+        let pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("ship-gate"))
+            .unwrap()
+            .identity();
+        let mut failed = ship_gate_evidence(
+            &facts,
+            &ship,
+            EvidenceProducer::Gate { identity: pin },
+            "ship-gate-fail",
+        );
+        failed.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        facts.evidence.push(failed);
+
+        assert!(matches!(
+            ship_eligibility(&facts, &ship, CommitId::from("source-commit"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate")))
+        ));
+    }
+
+    #[test]
+    fn ship_gate_evidence_with_mixed_sequence_availability_uses_m1_order_as_a_group() {
+        let (mut facts, ship) = facts_and_ship();
+        let pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("ship-gate"))
+            .unwrap()
+            .identity();
+        let mut passed = ship_gate_evidence(
+            &facts,
+            &ship,
+            EvidenceProducer::Gate { identity: pin },
+            "ship-gate-high-evidence-seq-pass",
+        );
+        let mut failed = ship_gate_evidence(
+            &facts,
+            &ship,
+            EvidenceProducer::Gate { identity: pin },
+            "ship-gate-m1-later-fail",
+        );
+        let fallback_origin = crate::job::JobRef {
+            job: crate::ids::JobId::from("ship-gate-fallback-origin"),
+            attempt: 1,
+        };
+        failed.origin = fallback_origin.clone();
+        failed.verdict = EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        };
+        passed.origin = facts.jobs[0].r#ref.clone();
+        facts.candidates[0].accepted.as_mut().unwrap().by_job = Some(fallback_origin);
+        facts.candidates[0].accepted.as_mut().unwrap().seq = Seq(300);
+        facts.evidence_seq.insert(passed.id.clone(), Seq(1_000));
+        facts.evidence.extend([passed, failed.clone()]);
+
+        assert!(matches!(
+            ship_eligibility(&facts, &ship, CommitId::from("source-commit"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate")))
+        ));
+    }
+
+    #[test]
     fn ship_gate_pass_requires_the_current_plan_pin_and_gate_producer() {
         let (mut facts, ship) = facts_and_ship();
         let pin = facts
@@ -2635,6 +2729,37 @@ mod wp5_ship_eligibility_tests {
             result,
             ShipEligibility::NotEligible(blockers)
                 if blockers.contains(&ShipBlocker::SelectionMissing)
+        ));
+    }
+
+    #[test]
+    fn ship_eligibility_accepts_a_current_selection_for_generate_select_workflow() {
+        let (mut facts, ship) = facts_and_ship();
+        facts.workflow.kind = WorkflowKind::GenerateSelect;
+        facts.workflow.params = KindParams::GenerateSelect {
+            generators: 1,
+            selection: crate::workflow::SelectionContract {
+                selector: "review".into(),
+                criteria: Vec::new(),
+            },
+        };
+        let source = facts.candidates[0].id.clone();
+        facts.decisions.push(Decision {
+            id: DecisionId::from("current-selection"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateSelected {
+                selected: source.clone(),
+                considered: BTreeSet::from([source]),
+                selection_evidence: BTreeSet::new(),
+                spec_version: facts.spec.version,
+            },
+            seq: Seq(200),
+        });
+
+        assert!(matches!(
+            ship_eligibility(&facts, &ship, CommitId::from("source-commit"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if !blockers.contains(&ShipBlocker::SelectionMissing)
         ));
     }
 }

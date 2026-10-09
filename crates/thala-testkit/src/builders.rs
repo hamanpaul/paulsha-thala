@@ -11,16 +11,17 @@ use thala_domain::authorization::{
 };
 use thala_domain::budget::Units;
 use thala_domain::candidate::{
-    AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
-    Surface,
+    AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
+    CandidateRefRecord, Lineage, Surface,
 };
 use thala_domain::claim::Claim;
+use thala_domain::decision::Decision;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::facts::ClaimFacts;
-use thala_domain::gate::Gate;
+use thala_domain::gate::{Gate, GateRecord};
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, DecisionId, EvidenceId,
@@ -48,6 +49,11 @@ use thala_domain::workflow::{
     ArtifactEvidenceBinding, BindingSource, FanIn, FanInSet, KindParams, ProducerInput,
     ProducerOutput, ProducerRole, Workflow, WorkflowKind,
 };
+use thala_domain::worktree::WorktreeRecord;
+
+#[path = "fixture_writer.rs"]
+mod fixture_writer;
+pub use fixture_writer::write_claim_facts_fixture;
 
 const REPO: &str = "repo";
 const BRANCH: &str = "main";
@@ -540,6 +546,12 @@ fn scaffold(claim: &str) -> ClaimFacts {
         spec_id: spec.id.clone(),
         version: spec.version,
     };
+    let gate_facts = gates();
+    let gate_sources = gate_facts
+        .iter()
+        .map(|gate| (gate.identity(), tip.commit.clone()))
+        .collect();
+    let authorization = authorization();
     ClaimFacts {
         claim: Claim {
             id: claim_id.clone(),
@@ -556,12 +568,12 @@ fn scaffold(claim: &str) -> ClaimFacts {
         spec,
         spec_latest_version: 1,
         latest_spec: None,
-        authorization: authorization(),
+        authorization,
         authorization_latest_version: 1,
         latest_authorization: None,
         plan: Some(plan),
         workflow,
-        gates: gates(),
+        gates: gate_facts,
         candidates: Vec::new(),
         ship_candidates: Vec::new(),
         evidence: Vec::new(),
@@ -589,14 +601,14 @@ fn scaffold(claim: &str) -> ClaimFacts {
             api_budget_remaining: Units(0),
             running_jobs_global: 0,
             running_jobs_per_subscription: BTreeMap::new(),
-            workspace_capacity: 1,
+            workspace_capacity: 2,
         },
         blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),
 
         evidence_seq: BTreeMap::new(),
         candidate_touched_paths: BTreeMap::new(),
-        gate_sources: BTreeMap::new(),
+        gate_sources,
         worktrees: Vec::new(),
         candidate_refs: Vec::new(),
     }
@@ -643,6 +655,61 @@ impl ClaimFactsBuilder {
             current_tip: CommitId::from("T0"),
         };
         builder
+    }
+
+    /// Load the reusable M2 development plan fixture and bind it to a deterministic claim.
+    pub fn development_m2() -> Self {
+        let mut builder = Self::new("claim-development-m2");
+        let mut plan: Plan = serde_json::from_str(include_str!("../plans/development_m2.json"))
+            .expect("development_m2 plan fixture is valid");
+        plan.id = PlanId::from(format!("plan-{}", builder.facts.claim.id));
+        plan.claim = builder.facts.claim.id.clone();
+        plan.spec_version = builder.facts.spec.version;
+        plan.workflow = builder.facts.workflow.identity();
+        plan.skill_list_digest = builder.facts.plan.as_ref().unwrap().skill_list_digest;
+        builder.facts.plan = Some(plan);
+        builder
+    }
+
+    pub fn with_gate_record(mut self, record: GateRecord) -> Self {
+        let identity = record.gate.identity();
+        if let Some(existing) = self
+            .facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.identity() == identity)
+        {
+            *existing = record.gate.clone();
+        } else {
+            self.facts.gates.push(record.gate.clone());
+        }
+        self.facts
+            .gates
+            .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
+        self.facts
+            .gate_sources
+            .insert(identity, record.source_commit);
+        self
+    }
+
+    pub fn with_worktree(mut self, record: WorktreeRecord) -> Self {
+        self.facts.worktrees.push(record);
+        self
+    }
+
+    pub fn with_candidate_ref(mut self, record: CandidateRefRecord) -> Self {
+        self.facts.candidate_refs.push(record);
+        self
+    }
+
+    pub fn with_evidence_seq(mut self, evidence: EvidenceId, seq: Seq) -> Self {
+        self.facts.evidence_seq.insert(evidence, seq);
+        self
+    }
+
+    pub fn with_touched_paths(mut self, candidate: CandidateId, paths: BTreeSet<String>) -> Self {
+        self.facts.candidate_touched_paths.insert(candidate, paths);
+        self
     }
 
     /// 加入一個已採信的 Git candidate（tree／base 決定 identity），並附上 AC-1、AC-2 的 Pass evidence。
@@ -730,7 +797,13 @@ impl ClaimFactsBuilder {
     }
 
     /// 完成建構。
-    pub fn build(self) -> ClaimFacts {
+    pub fn build(mut self) -> ClaimFacts {
+        for gate in &self.facts.gates {
+            self.facts
+                .gate_sources
+                .entry(gate.identity())
+                .or_insert_with(|| self.facts.merge_queue.current_tip.clone());
+        }
         self.facts
     }
 
@@ -855,90 +928,6 @@ pub fn assert_facts_well_formed(facts: &ClaimFacts) {
     }
 }
 
-/// Write a deterministic store fixture, including rows that the domain fixture intentionally
-/// summarizes (evidence origin jobs and merge-queue claims). The returned facts are the
-/// materialized projection: they include fixture dependency rows, the store cursor, and resource
-/// values derived from persisted jobs, budgets, and snapshots.
-///
-/// This helper lives in testkit so the public store fixture writer never invents historical rows.
-pub fn write_claim_facts_fixture(
-    connection: &thala_store::connection::Connection,
-    facts: &ClaimFacts,
-) -> Result<ClaimFacts, thala_store::connection::StoreError> {
-    let mut materialized = facts.clone();
-    materialize_evidence_origin_jobs(&mut materialized)?;
-    materialize_schema_resources(&mut materialized);
-    let queue = materialized.merge_queue.clone();
-    match queue.position {
-        Some(position) if position == queue.ahead.len() => {}
-        Some(_) => {
-            return Err(thala_store::connection::StoreError::InvalidData(
-                "merge queue fixture 的 position 與 ahead 長度不一致".into(),
-            ));
-        }
-        None if !queue.ahead.is_empty() => {
-            return Err(thala_store::connection::StoreError::InvalidData(
-                "merge queue fixture 有 ahead claims 但沒有 position".into(),
-            ));
-        }
-        None => {}
-    }
-
-    let mut database_facts = materialized.clone();
-    database_facts.merge_queue = MergeQueueView {
-        position: None,
-        is_head: false,
-        ahead: Vec::new(),
-        current_tip: queue.current_tip.clone(),
-    };
-    let mut observed_seq = thala_store::write::insert_claim_facts(connection, &database_facts)?;
-    let key = thala_domain::merge_queue::MergeQueueKey {
-        repo: materialized.claim.repo.clone(),
-        branch: materialized.claim.target_branch.clone(),
-    };
-    for ahead in &queue.ahead {
-        if *ahead == materialized.claim.id {
-            return Err(thala_store::connection::StoreError::InvalidData(
-                "merge queue fixture 不可把 claim 自身列為 ahead".into(),
-            ));
-        }
-        let mut queued_claim = materialized.claim.clone();
-        queued_claim.id = ahead.clone();
-        queued_claim.root = ahead.clone();
-        queued_claim.parent = None;
-        queued_claim.issue = None;
-        queued_claim.closure = None;
-        thala_store::write::insert_claim(connection, &queued_claim)?;
-        observed_seq = Seq(observed_seq.0.checked_add(1).ok_or_else(|| {
-            thala_store::connection::StoreError::InvalidData("merge queue fixture 序號溢位".into())
-        })?);
-        thala_store::merge_queue::apply_event(
-            connection,
-            &key,
-            &thala_domain::merge_queue::MergeQueueEvent::ClaimReady {
-                claim: ahead.clone(),
-                seq: observed_seq,
-            },
-        )?;
-    }
-    if queue.position.is_some() {
-        let ready_seq = Seq(observed_seq.0.checked_add(1).ok_or_else(|| {
-            thala_store::connection::StoreError::InvalidData("merge queue fixture 序號溢位".into())
-        })?);
-        thala_store::merge_queue::apply_event(
-            connection,
-            &key,
-            &thala_domain::merge_queue::MergeQueueEvent::ClaimReady {
-                claim: materialized.claim.id.clone(),
-                seq: ready_seq,
-            },
-        )?;
-    }
-    materialized.observed_seq = observed_seq;
-    materialized.merge_queue = queue;
-    Ok(materialized)
-}
-
 /// Persist a newer spec revision and reload the claim facts after the store transition.
 pub fn insert_spec_revision_and_reload(
     facts: &ClaimFacts,
@@ -967,22 +956,83 @@ pub fn adopt_plan_revision_and_reload(
     revised_plan: &Plan,
 ) -> Result<ClaimFacts, thala_store::connection::StoreError> {
     let connection = thala_store::connection::open_in_memory()?;
-    write_claim_facts_fixture(&connection, facts)?;
     let previous = facts.plan.as_ref().ok_or_else(|| {
         thala_store::connection::StoreError::InvalidData("fixture 缺少初始 plan".into())
     })?;
+    let mut fixture_facts = facts.clone();
+    for pin in &revised_plan.gate_pins {
+        if fixture_facts
+            .gates
+            .iter()
+            .any(|gate| gate.id == pin.gate && gate.revision == pin.revision)
+        {
+            continue;
+        }
+        let mut gate = fixture_facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == pin.gate)
+            .cloned()
+            .ok_or_else(|| {
+                thala_store::connection::StoreError::InvalidData(format!(
+                    "fixture 缺少 plan gate {} 的可複製 revision",
+                    pin.gate
+                ))
+            })?;
+        let previous_identity = gate.identity();
+        gate.revision = pin.revision;
+        let source = fixture_facts
+            .gate_sources
+            .get(&previous_identity)
+            .cloned()
+            .unwrap_or_else(|| fixture_facts.merge_queue.current_tip.clone());
+        fixture_facts.gate_sources.insert(gate.identity(), source);
+        fixture_facts.gates.push(gate);
+    }
+    fixture_facts
+        .gates
+        .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
+    write_claim_facts_fixture(&connection, &fixture_facts)?;
+    let git = facts_git_for_test(facts);
+    let on_target = |commit: &thala_domain::ids::CommitId| {
+        git.contains(&facts.claim.repo, &facts.claim.target_branch, commit)
+    };
+    let first_decision = Decision {
+        id: DecisionId::from("matrix-plan-adoption-v1"),
+        claim: Some(facts.claim.id.clone()),
+        kind: thala_domain::decision::DecisionKind::PlanAdopted {
+            plan: previous.id.clone(),
+            revision: previous.revision,
+            plan_review: None,
+        },
+        seq: Seq(facts.observed_seq.0 + 1),
+    };
+    thala_store::write::insert_decision(&connection, &first_decision)?;
     thala_store::write::adopt_plan(
         &connection,
         &previous.id,
         previous.revision,
-        &DecisionId::from("matrix-plan-adoption-v1"),
+        &first_decision.id,
+        &on_target,
     )?;
     thala_store::write::insert_plan(&connection, revised_plan)?;
+    let second_decision = Decision {
+        id: DecisionId::from("matrix-plan-adoption-v2"),
+        claim: Some(facts.claim.id.clone()),
+        kind: thala_domain::decision::DecisionKind::PlanAdopted {
+            plan: revised_plan.id.clone(),
+            revision: revised_plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(facts.observed_seq.0 + 2),
+    };
+    thala_store::write::insert_decision(&connection, &second_decision)?;
     thala_store::write::adopt_plan(
         &connection,
         &revised_plan.id,
         revised_plan.revision,
-        &DecisionId::from("matrix-plan-adoption-v2"),
+        &second_decision.id,
+        &on_target,
     )?;
     thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
 }
@@ -1006,112 +1056,6 @@ pub fn admit_with_store_decision_rows(
     thala_store::write::admit(&connection, &materialized, step, &requested)?;
     let after = thala_store::facts::load_decisions(&connection, &facts.claim.id)?;
     Ok((before, after))
-}
-
-fn materialize_schema_resources(facts: &mut ClaimFacts) {
-    let running = facts
-        .jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Launched(_)) && job.current)
-        .collect::<Vec<_>>();
-    facts.resources.running_jobs_global = u32::try_from(running.len()).unwrap_or(u32::MAX);
-    facts.resources.running_jobs_per_subscription.clear();
-    for job in &running {
-        *facts
-            .resources
-            .running_jobs_per_subscription
-            .entry(job.agent_model.harness.clone())
-            .or_insert(0) += 1;
-    }
-    if facts
-        .budgets
-        .iter()
-        .any(|budget| budget.scope == thala_domain::budget::BudgetScope::Api)
-    {
-        facts.resources.api_budget_remaining = Units(
-            facts
-                .budgets
-                .iter()
-                .filter(|budget| budget.scope == thala_domain::budget::BudgetScope::Api)
-                .map(|budget| {
-                    thala_domain::budget::balance(budget, &facts.ledger)
-                        .remaining
-                        .0
-                })
-                .fold(0u64, u64::saturating_add),
-        );
-    }
-    if facts
-        .snapshots
-        .values()
-        .any(|snapshot| snapshot.kind == SnapshotKind::Quota)
-    {
-        facts.resources.subscriptions = facts
-            .snapshots
-            .values()
-            .filter_map(|snapshot| match &snapshot.body {
-                SnapshotBody::Quota(value) => Some(value.clone()),
-                _ => None,
-            })
-            .collect();
-    }
-}
-
-fn materialize_evidence_origin_jobs(
-    facts: &mut ClaimFacts,
-) -> Result<(), thala_store::connection::StoreError> {
-    let skill_list_digest = facts
-        .snapshots
-        .get(&SnapshotKind::SkillList)
-        .and_then(|snapshot| match &snapshot.body {
-            SnapshotBody::SkillList(list) => Some(list.list_digest()),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            thala_store::connection::StoreError::InvalidData(
-                "facts 缺少 skill_list snapshot".into(),
-            )
-        })?;
-    for evidence in &facts.evidence {
-        if let Some(job) = facts.jobs.iter().find(|job| job.r#ref == evidence.origin) {
-            if job.claim != facts.claim.id {
-                return Err(thala_store::connection::StoreError::InvalidData(format!(
-                    "evidence {} 的 origin job 屬於不同 claim",
-                    evidence.id
-                )));
-            }
-            continue;
-        }
-        let stage = StageId::from("fixture-evidence-origin");
-        facts.jobs.push(Job {
-            r#ref: evidence.origin.clone(),
-            claim: facts.claim.id.clone(),
-            stage: stage.clone(),
-            persona: evidence.provenance.persona,
-            agent_model: evidence.provenance.agent_model.clone(),
-            shell: Shell::Bash,
-            stage_contract_digest: Digest::of(&stage),
-            input: InputManifest {
-                skill_list_digest,
-                required_skill_digests: BTreeSet::new(),
-                seed_inputs: BTreeMap::new(),
-                candidate_input: None,
-                ship_candidate_input: None,
-                memory_bundle: None,
-
-                expected_build: None,
-            },
-            reservation: ReservationId::from(format!(
-                "fixture-evidence-origin-{}-{}",
-                evidence.origin.job, evidence.origin.attempt
-            )),
-            generation: 0,
-            state: JobState::Terminal { collected: true },
-            last_runtime_envelope: None,
-            current: false,
-        });
-    }
-    Ok(())
 }
 
 /// Compare derivation over materialized facts with derivation over SQLite-loaded facts (§11).
@@ -1166,6 +1110,15 @@ fn assert_both_paths_inner(
     assert_eq!(stored.latest_spec, expected.latest_spec);
     assert_eq!(stored.authorization, expected.authorization);
     assert_eq!(stored.latest_authorization, expected.latest_authorization);
+    assert_eq!(stored.gates, expected.gates);
+    assert_eq!(stored.gate_sources, expected.gate_sources);
+    assert_eq!(stored.worktrees, expected.worktrees);
+    assert_eq!(stored.candidate_refs, expected.candidate_refs);
+    assert_eq!(stored.evidence_seq, expected.evidence_seq);
+    assert_eq!(
+        stored.candidate_touched_paths,
+        expected.candidate_touched_paths
+    );
     assert_eq!(stored.merge_queue.position, expected.merge_queue.position);
     assert_eq!(stored.merge_queue.is_head, expected.merge_queue.is_head);
     assert_eq!(stored.merge_queue.ahead, expected.merge_queue.ahead);
@@ -1236,23 +1189,12 @@ fn assert_both_paths_inner(
         // Without quota snapshots there is no persisted subscription authority.
         stored.resources.subscriptions = expected.resources.subscriptions.clone();
     }
-    let derived_capacity = expected
-        .authorization
-        .max_concurrent_jobs_global
-        .saturating_sub(expected.resources.running_jobs_global);
-    if expected.resources.workspace_capacity == derived_capacity {
-        assert_eq!(
-            stored.resources.workspace_capacity,
-            expected.resources.workspace_capacity
-        );
-    } else {
-        // M1 has no row for externally imposed workspace capacity.
-        stored.resources.workspace_capacity = expected.resources.workspace_capacity;
-    }
+    assert_eq!(
+        stored.resources.workspace_capacity,
+        expected.resources.workspace_capacity
+    );
 
-    // Only these inputs lack an authoritative M1 table: full gate instructions, the caller's
-    // clock result for blocked deadlines, and the currently running runtime instance id.
-    stored.gates = expected.gates.clone();
+    // These caller-supplied inputs have no authoritative store row.
     stored.blocked_deadline_passed = expected.blocked_deadline_passed;
     stored.current_runtime_instance_id = expected.current_runtime_instance_id.clone();
     // The persisted target-tip snapshot remains a hint. Derivation reads the live Git tip from
@@ -1582,7 +1524,7 @@ mod tests {
             .find(|job| job.stage == StageId::from("build"))
             .unwrap()
             .clone();
-        facts
+        let gate_evidence = facts
             .evidence
             .iter_mut()
             .find(|evidence| {
@@ -1590,8 +1532,9 @@ mod tests {
                     .criteria
                     .contains(&AcceptanceCriterionId::from("AC-1"))
             })
-            .unwrap()
-            .origin = build.r#ref.clone();
+            .unwrap();
+        gate_evidence.origin = build.r#ref.clone();
+        gate_evidence.accepted = false;
         facts.pending_results.push(JobResult {
             binding: JobResultBinding {
                 job: build.r#ref.clone(),
@@ -3722,6 +3665,8 @@ mod tests {
                 attempt: 1,
             };
             job.current = false;
+            job.persona = Persona::Reviewer;
+            job.agent_model = reviewer_model();
             let envelope = RuntimeEnvelope {
                 runtime_instance_id: facts.current_runtime_instance_id.clone(),
                 pid: seq,
@@ -3749,7 +3694,7 @@ mod tests {
                 used_skills: Vec::new(),
                 result_seq: Seq(seq),
 
-                terminal_exit: None,
+                terminal_exit: Some(0),
             });
             let mut evidence = template.clone();
             evidence.id = EvidenceId::from(id);
@@ -4299,5 +4244,79 @@ mod tests {
                 Ok(())
             })
             .expect("provenance variations must not affect V2 applicability");
+    }
+
+    #[test]
+    fn fixture_writer_materializes_applied_gate_results_and_preserves_c4_counterexample() {
+        let facts = ClaimFactsBuilder::t0();
+        let gate_origins = facts
+            .evidence
+            .iter()
+            .filter(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { .. }))
+            .map(|evidence| evidence.origin.clone())
+            .collect::<BTreeSet<_>>();
+        assert!(!gate_origins.is_empty());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let persisted = connection
+            .prepare(
+                "SELECT job_id, attempt, acceptance, outcome, terminal_exit FROM job_results ORDER BY job_id, attempt",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i32>>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for origin in gate_origins {
+            let (_, _, acceptance, outcome, terminal_exit) = persisted
+                .iter()
+                .find(|(job, attempt, ..)| job == origin.job.as_ref() && *attempt == origin.attempt)
+                .expect("gate origin receives a persisted job result");
+            assert_eq!(acceptance, "applied");
+            assert_eq!(outcome, "completed");
+            assert_eq!(*terminal_exit, Some(0));
+        }
+
+        let mut invalid = ClaimFactsBuilder::t0();
+        let evidence = invalid
+            .evidence
+            .iter()
+            .find(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { .. }))
+            .unwrap()
+            .clone();
+        let mut origin_job = invalid.jobs[0].clone();
+        origin_job.r#ref = evidence.origin.clone();
+        origin_job.reservation = ReservationId::from("reservation-explicit-c4-counterexample");
+        invalid.jobs.push(origin_job.clone());
+        invalid.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: origin_job.r#ref.clone(),
+                stage_contract_digest: origin_job.stage_contract_digest,
+                input_manifest_digest: origin_job.input.digest(),
+                runtime_instance_id: "explicit-mismatch-for-c4".into(),
+                resolved_agent_model: origin_job.agent_model.clone(),
+                actual_build: origin_job.input.expected_build,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"fixture": true}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(900),
+            terminal_exit: Some(0),
+        });
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let error = write_claim_facts_fixture(&connection, &invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("C4: gate evidence"),
+            "explicit history-only evidence must not be rewritten as a passing result: {error}"
+        );
     }
 }

@@ -2,13 +2,15 @@ use thala_domain::authorization::{AgentModel, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
-    BranchName, BudgetId, CommitId, LedgerEntryId, OperationId, RepoId, ReservationId, Seq,
+    BranchName, BudgetId, CommitId, GateRevision, LedgerEntryId, OperationId, RepoId,
+    ReservationId, Seq, WorktreeId,
 };
 use thala_domain::next_step::derive_next_step;
 use thala_domain::ports::DeterministicFallback;
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::ship_candidate::TargetTip;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts::load_claim_facts;
 use thala_testkit::builders::{
@@ -247,6 +249,138 @@ fn store_does_not_infer_current_runtime_instance_from_historical_jobs() {
 
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert!(loaded.current_runtime_instance_id.is_empty());
+}
+
+#[test]
+fn workspace_capacity_from_worktrees() {
+    let mut facts = ClaimFactsBuilder::t0();
+    facts.authorization.max_concurrent_jobs_global = 4;
+    let intent = WorktreeIntent {
+        id: WorktreeId("active-worktree".into()),
+        job: facts.jobs[0].r#ref.clone(),
+        claim: facts.claim.id.clone(),
+        path: "test-worktrees/active".into(),
+        branch: None,
+        temp_ref: None,
+    };
+    facts.worktrees.push(WorktreeRecord {
+        intent,
+        events: vec![
+            (Seq(1), WorktreeEvent::Intended),
+            (Seq(2), WorktreeEvent::Created),
+        ],
+    });
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.resources.workspace_capacity, 3);
+}
+
+#[test]
+fn assemble_gates_reads_all_gate_rows_not_synthesized() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let mut second = facts.gates[0].clone();
+    second.revision = GateRevision(second.revision.0 + 1);
+    second.how_to_execute.push_str(" --revision-2");
+    facts.gates.push(second.clone());
+    let second_source = CommitId::from("gate-revision-2-source");
+    facts
+        .gate_sources
+        .insert(second.identity(), second_source.clone());
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let mut expected_gates = facts.gates.clone();
+    expected_gates
+        .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
+    assert_eq!(loaded.gates, expected_gates);
+    assert_eq!(
+        loaded.gate_sources[&second.identity()],
+        second_source,
+        "each persisted revision keeps its source commit"
+    );
+
+    let mut no_gates = ClaimFactsBuilder::t0();
+    no_gates.gates.clear();
+    no_gates.gate_sources.clear();
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &no_gates).unwrap();
+    assert!(load_claim_facts(&connection, &no_gates.claim.id)
+        .unwrap()
+        .gates
+        .is_empty());
+}
+
+#[test]
+fn evidence_seq_filled_from_created_seq() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    for evidence in &loaded.evidence {
+        let created: i64 = connection
+            .query_row(
+                "SELECT created_seq FROM evidence WHERE evidence_id = ?1",
+                [evidence.id.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(loaded.evidence_seq[&evidence.id], Seq(created as u64));
+    }
+}
+
+#[test]
+fn skill_list_history_readable_after_new_scan() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
+    let old = match &facts.snapshots[&SnapshotKind::SkillList].body {
+        SnapshotBody::SkillList(value) => value.clone(),
+        _ => unreachable!(),
+    };
+    let new_scan = thala_domain::skill::SkillListSnapshot {
+        entries: vec![thala_domain::skill::SkillListEntry {
+            name: "new-skill".into(),
+            description: "new scan only".into(),
+            digest: thala_domain::digest::Digest([99; 32]),
+            validation: thala_domain::skill::SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(200),
+    };
+    let new_snapshot = Snapshot::new(
+        SnapshotKind::SkillList,
+        Seq(200),
+        SnapshotBody::SkillList(new_scan),
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &new_snapshot).unwrap();
+
+    assert_eq!(
+        thala_store::facts::load_skill_list_by_digest(&connection, &old.list_digest()).unwrap(),
+        Some(old)
+    );
+}
+
+#[test]
+fn watermark_above_content_is_invalid_data() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
+    connection
+        .execute(
+            "INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+             VALUES (?1, 99, ?2, ?3, 999)",
+            rusqlite::params![
+                facts.spec.id.as_ref(),
+                serde_json::to_string(&facts.spec).unwrap(),
+                facts.spec.content_digest().to_string(),
+            ],
+        )
+        .unwrap();
+
+    assert!(matches!(
+        load_claim_facts(&connection, &facts.claim.id),
+        Err(StoreError::InvalidData(message)) if message.contains("spec row 身分與版本不一致")
+    ));
 }
 
 #[test]

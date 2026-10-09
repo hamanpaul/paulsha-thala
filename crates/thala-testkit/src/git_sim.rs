@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thala_domain::candidate::CandidateIdentity;
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
-    MergeReceipt, OutcomeUnknown,
+    MergeReceipt, OutcomeUnknown, ResyncReceipt,
 };
-use thala_domain::ids::{BranchName, CommitId, RepoId, Seq, TreeId, WorkDiffId};
+use thala_domain::ids::{BranchName, CommitId, OperationId, RepoId, Seq, TreeId, WorkDiffId};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort, MergePreview, Relation};
 use thala_domain::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, TargetTip};
 
@@ -18,6 +18,7 @@ use thala_domain::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, 
 struct SimCommit {
     parents: Vec<CommitId>,
     tree: TreeId,
+    work_diff: Option<WorkDiffId>,
 }
 
 /// 記憶體 git。所有 commit id 由內部計數器產生，同一組操作序列得到同一組 id。
@@ -31,6 +32,11 @@ pub struct SimGit {
     resolution_diffs: BTreeMap<(TreeId, TreeId), ResolutionDiff>,
     /// 以 source commit 為鍵覆寫合併結果 tree（未設定時由 target／source tree 決定）。
     merge_trees: BTreeMap<CommitId, TreeId>,
+    merge_trees_by_strategy: BTreeMap<(CommitId, u8), TreeId>,
+    refs: BTreeMap<String, CommitId>,
+    operation_refs: BTreeMap<OperationId, String>,
+    changed_paths: BTreeMap<(CommitId, CommitId), BTreeSet<String>>,
+    reachable_overrides: BTreeMap<CommitId, bool>,
     forced_strategy: Option<MergeStrategy>,
     tampered_trees: VecDeque<TreeId>,
     receipts_to_drop: u32,
@@ -73,9 +79,25 @@ impl SimGit {
             SimCommit {
                 parents: parents.to_vec(),
                 tree,
+                work_diff: None,
             },
         );
         id
+    }
+
+    /// 建立 patch-id 由 caller 固定的 commit（用於模擬 Resync 不改 work diff）。
+    pub fn commit_with_work_diff(
+        &mut self,
+        parents: &[CommitId],
+        tree: TreeId,
+        work_diff: WorkDiffId,
+    ) -> CommitId {
+        let commit = self.commit(parents, tree);
+        self.commits
+            .get_mut(&commit)
+            .expect("commit was inserted")
+            .work_diff = Some(work_diff);
+        commit
     }
 
     /// 模擬外部 writer：在目前 tip 之上合入一個新 tree，並把 tip 前進到它。回傳新 tip。
@@ -118,6 +140,69 @@ impl SimGit {
         self.merge_trees.insert(source.clone(), tree);
     }
 
+    /// 依 strategy 覆寫 merge result tree。
+    pub fn set_merge_tree_for_strategy(
+        &mut self,
+        source: &CommitId,
+        strategy: MergeStrategy,
+        tree: TreeId,
+    ) {
+        self.merge_trees_by_strategy
+            .insert((source.clone(), strategy_key(strategy)), tree);
+    }
+
+    /// 設定 `base..commit` 的變更路徑；未設定時 history port 回傳 None。
+    pub fn set_changed_paths(
+        &mut self,
+        base: &CommitId,
+        commit: &CommitId,
+        paths: BTreeSet<String>,
+    ) {
+        self.changed_paths
+            .insert((base.clone(), commit.clone()), paths);
+    }
+
+    /// 設定指定 commit 的 reachable 覆寫，供 gc 邊界反例使用。
+    pub fn set_reachable(&mut self, commit: &CommitId, reachable: bool) {
+        self.reachable_overrides.insert(commit.clone(), reachable);
+    }
+
+    /// 綁定 CreateCandidateRef／RecycleCandidateRef 操作的精確 ref 名稱。
+    pub fn bind_operation_ref(&mut self, operation: &OperationId, ref_name: &str) {
+        self.operation_refs
+            .insert(operation.clone(), ref_name.to_owned());
+    }
+
+    /// 直接建立一個 root，讓 GC fixture 可保留指定 commit。
+    pub fn insert_ref(&mut self, name: &str, commit: &CommitId) {
+        assert!(
+            self.commits.contains_key(commit),
+            "SimGit: ref target is unknown {commit}"
+        );
+        self.refs.insert(name.to_owned(), commit.clone());
+    }
+
+    pub fn refs(&self) -> &BTreeMap<String, CommitId> {
+        &self.refs
+    }
+
+    /// 模擬 aggressive GC：刪除所有無法由 branch 或 ref 到達的 commit。
+    pub fn gc(&mut self) {
+        let roots = self
+            .branches
+            .values()
+            .chain(self.refs.values())
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut reachable = BTreeSet::new();
+        for root in roots {
+            reachable.extend(self.ancestors_inclusive(&root));
+        }
+        self.commits.retain(|commit, _| reachable.contains(commit));
+        self.reachable_overrides
+            .retain(|commit, _| self.commits.contains_key(commit));
+    }
+
     /// 之後所有合併都以 `strategy` 實際執行並在 receipt 回報（用來製造 strategy 不符）。
     pub fn force_strategy(&mut self, strategy: MergeStrategy) {
         self.forced_strategy = Some(strategy);
@@ -153,6 +238,9 @@ impl SimGit {
     /// commit 相對第一個 parent 的 patch-id；根 commit 相對空 tree。
     pub fn patch_id(&self, commit: &CommitId) -> Option<WorkDiffId> {
         let current = self.commits.get(commit)?;
+        if let Some(work_diff) = &current.work_diff {
+            return Some(work_diff.clone());
+        }
         let base_tree = current
             .parents
             .first()
@@ -198,6 +286,88 @@ impl SimGit {
         })
     }
 
+    fn merged_tree_for_strategy(
+        &self,
+        target: &CommitId,
+        source: &CommitId,
+        strategy: MergeStrategy,
+    ) -> TreeId {
+        self.merge_trees_by_strategy
+            .get(&(source.clone(), strategy_key(strategy)))
+            .cloned()
+            .unwrap_or_else(|| self.merged_tree(target, source))
+    }
+
+    fn is_reachable(&self, commit: &CommitId) -> bool {
+        if let Some(value) = self.reachable_overrides.get(commit) {
+            return *value;
+        }
+        self.branches
+            .values()
+            .chain(self.refs.values())
+            .any(|root| self.ancestors_inclusive(root).contains(commit))
+    }
+
+    /// Check whether `commit` is present in the selected branch's history.
+    pub fn contains(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool {
+        self.branches
+            .get(&(repo.clone(), branch.clone()))
+            .is_some_and(|tip| self.ancestors_inclusive(tip).contains(commit))
+    }
+
+    fn operation_ref(&self, operation: &GitOperation) -> Option<String> {
+        self.operation_refs.get(&operation.id).cloned()
+    }
+
+    fn apply_resync(&mut self, operation: &GitOperation, seq: Seq) -> GitOperationResult {
+        let completed_seq = Seq(seq.0.saturating_add(1));
+        let Some(target) = operation.expected_target.as_ref() else {
+            return reject_result("missing_target", "resync without target", completed_seq);
+        };
+        let actual = self.tip(&target.repo, &target.branch);
+        if actual != target.commit {
+            return GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedTargetMismatch { actual },
+                completed_seq,
+            };
+        }
+        let Some(source) = operation.expected_source.as_ref() else {
+            return GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedSourceMissing,
+                completed_seq,
+            };
+        };
+        let Some(work_diff) = self.patch_id(source) else {
+            return GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedSourceMissing,
+                completed_seq,
+            };
+        };
+        let tree = TreeId::from(format!("resync:{}:{}", self.tree_label(&actual), work_diff));
+        let commit = self.commit_with_work_diff(
+            std::slice::from_ref(&actual),
+            tree.clone(),
+            work_diff.clone(),
+        );
+        let touched_paths = self
+            .changed_paths
+            .get(&(actual, source.clone()))
+            .cloned()
+            .unwrap_or_default();
+        GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            completed_seq,
+            resync: Some(ResyncReceipt {
+                commit,
+                tree,
+                work_diff,
+                touched_paths,
+            }),
+        }
+    }
+
     fn apply_merge(&mut self, operation: &GitOperation, seq: Seq) -> GitOperationResult {
         let completed_seq = Seq(seq.0 + 1);
         let Some(target) = operation.expected_target.clone() else {
@@ -231,7 +401,7 @@ impl SimGit {
         let tree = self
             .tampered_trees
             .pop_front()
-            .unwrap_or_else(|| self.merged_tree(&actual, &source));
+            .unwrap_or_else(|| self.merged_tree_for_strategy(&actual, &source, strategy));
         let parents = match strategy {
             MergeStrategy::MergeCommit => vec![actual.clone(), source],
             MergeStrategy::Squash | MergeStrategy::Rebase => vec![actual.clone()],
@@ -260,6 +430,89 @@ impl SimGit {
 
             resync: None,
         }
+    }
+
+    fn apply_candidate_ref(&mut self, operation: &GitOperation, seq: Seq) -> GitOperationResult {
+        let completed_seq = Seq(seq.0.saturating_add(1));
+        let Some(commit) = operation
+            .expected_source
+            .as_ref()
+            .filter(|commit| self.commits.contains_key(*commit))
+        else {
+            return GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedSourceMissing,
+                completed_seq,
+            };
+        };
+        let Some(ref_name) = self.operation_ref(operation) else {
+            return reject_result("missing_ref", "create without candidate ref", completed_seq);
+        };
+        self.refs.insert(ref_name, commit.clone());
+        succeeded(operation, completed_seq, None)
+    }
+
+    fn apply_recycle_candidate_ref(
+        &mut self,
+        operation: &GitOperation,
+        seq: Seq,
+    ) -> GitOperationResult {
+        let completed_seq = Seq(seq.0.saturating_add(1));
+        let Some(ref_name) = self.operation_ref(operation) else {
+            return reject_result(
+                "missing_ref",
+                "recycle without candidate ref",
+                completed_seq,
+            );
+        };
+        if self.refs.remove(&ref_name).is_none() {
+            return reject_result(
+                "ref_not_found",
+                "candidate ref does not exist",
+                completed_seq,
+            );
+        }
+        succeeded(operation, completed_seq, None)
+    }
+
+    fn apply_delete_branch(&mut self, operation: &GitOperation, seq: Seq) -> GitOperationResult {
+        let completed_seq = Seq(seq.0.saturating_add(1));
+        let Some(target) = operation.expected_target.as_ref() else {
+            return reject_result(
+                "missing_target",
+                "delete branch without target",
+                completed_seq,
+            );
+        };
+        if self
+            .branches
+            .remove(&(target.repo.clone(), target.branch.clone()))
+            .is_none()
+        {
+            return reject_result("branch_not_found", "branch does not exist", completed_seq);
+        }
+        succeeded(operation, completed_seq, None)
+    }
+}
+
+fn succeeded(
+    operation: &GitOperation,
+    completed_seq: Seq,
+    resync: Option<ResyncReceipt>,
+) -> GitOperationResult {
+    GitOperationResult::Succeeded {
+        receipt: None,
+        ship_candidate: operation.ship_candidate.clone(),
+        pr_number: None,
+        completed_seq,
+        resync,
+    }
+}
+
+fn strategy_key(strategy: MergeStrategy) -> u8 {
+    match strategy {
+        MergeStrategy::MergeCommit => 0,
+        MergeStrategy::Squash => 1,
+        MergeStrategy::Rebase => 2,
     }
 }
 
@@ -312,10 +565,10 @@ impl GitHistoryPort for SimGit {
         &self,
         target: &TargetTip,
         source: &CommitId,
-        _strategy: MergeStrategy,
+        strategy: MergeStrategy,
     ) -> MergePreview {
         MergePreview {
-            result_tree: self.merged_tree(&target.commit, source),
+            result_tree: self.merged_tree_for_strategy(&target.commit, source, strategy),
             conflicts: self.conflicts.get(source).cloned().unwrap_or_default(),
         }
     }
@@ -378,6 +631,16 @@ impl GitHistoryPort for SimGit {
             .cloned()
             .unwrap_or_else(|| panic!("SimGit: resolution diff was not injected"))
     }
+
+    fn changed_paths(&self, base: &CommitId, commit: &CommitId) -> Option<BTreeSet<String>> {
+        self.changed_paths
+            .get(&(base.clone(), commit.clone()))
+            .cloned()
+    }
+
+    fn reachable(&self, commit: &CommitId) -> Option<bool> {
+        Some(self.is_reachable(commit))
+    }
 }
 
 impl GitOperationPort for SimGit {
@@ -389,6 +652,12 @@ impl GitOperationPort for SimGit {
         }
         let result = match operation.kind {
             GitOperationKind::Merge => self.apply_merge(operation, seq),
+            GitOperationKind::Resync => self.apply_resync(operation, seq),
+            GitOperationKind::CreateCandidateRef => self.apply_candidate_ref(operation, seq),
+            GitOperationKind::RecycleCandidateRef => {
+                self.apply_recycle_candidate_ref(operation, seq)
+            }
+            GitOperationKind::DeleteBranch => self.apply_delete_branch(operation, seq),
             GitOperationKind::CreatePullRequest => GitOperationResult::Succeeded {
                 receipt: None,
                 ship_candidate: operation.ship_candidate.clone(),
@@ -488,6 +757,132 @@ mod tests {
                 MergeStrategy::MergeCommit,
             )
             .result_tree
+    }
+
+    fn simple_operation(
+        f: &Fixture,
+        id: &str,
+        kind: GitOperationKind,
+        source: Option<CommitId>,
+    ) -> GitOperation {
+        GitOperation {
+            id: OperationId::from(id),
+            claim: ClaimId::from("claim"),
+            kind,
+            expected_source: source,
+            expected_target: Some(TargetTip {
+                repo: f.repo.clone(),
+                branch: f.branch.clone(),
+                commit: f.t0.clone(),
+            }),
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            requested_seq: Seq(50),
+            result: None,
+        }
+    }
+
+    #[test]
+    fn commit_work_diff_strategy_paths_and_reachability_are_overridable() {
+        let mut f = fixture();
+        let fixed_diff = WorkDiffId::from("fixed-diff");
+        let fixed = f.git.commit_with_work_diff(
+            std::slice::from_ref(&f.t0),
+            TreeId::from("fixed-tree"),
+            fixed_diff.clone(),
+        );
+        assert_eq!(f.git.patch_id(&fixed), Some(fixed_diff));
+
+        let strategy_tree = TreeId::from("strategy-tree");
+        f.git
+            .set_merge_tree_for_strategy(&f.source, MergeStrategy::Squash, strategy_tree.clone());
+        let target = TargetTip {
+            repo: f.repo.clone(),
+            branch: f.branch.clone(),
+            commit: f.t0.clone(),
+        };
+        assert_eq!(
+            f.git
+                .merge_preview(&target, &f.source, MergeStrategy::Squash)
+                .result_tree,
+            strategy_tree
+        );
+
+        let paths = std::collections::BTreeSet::from(["src/change.rs".to_owned()]);
+        f.git.set_changed_paths(&f.t0, &f.source, paths.clone());
+        f.git.set_reachable(&f.source, false);
+        assert_eq!(f.git.changed_paths(&f.t0, &f.source), Some(paths));
+        assert_eq!(f.git.reachable(&f.source), Some(false));
+    }
+
+    #[test]
+    fn resync_returns_receipt_with_preserved_patch_id_and_changed_paths() {
+        let mut f = fixture();
+        let paths = std::collections::BTreeSet::from(["src/resynced.rs".to_owned()]);
+        let source_patch = f.git.patch_id(&f.source).unwrap();
+        f.git.set_changed_paths(&f.t0, &f.source, paths.clone());
+        let operation = simple_operation(
+            &f,
+            "op-resync",
+            GitOperationKind::Resync,
+            Some(f.source.clone()),
+        );
+
+        let result = f.git.execute(&operation).unwrap();
+        let GitOperationResult::Succeeded {
+            resync: Some(receipt),
+            ..
+        } = result
+        else {
+            panic!("resync should return a receipt");
+        };
+        assert_eq!(receipt.work_diff, source_patch);
+        assert_eq!(receipt.touched_paths, paths);
+        assert_eq!(f.git.tree_of(&receipt.commit), Some(receipt.tree));
+    }
+
+    #[test]
+    fn candidate_refs_and_branch_deletion_change_state_and_gc_marks_refs() {
+        let mut f = fixture();
+        let ref_name = "refs/thala/candidates/claim/candidate-1";
+        let create = simple_operation(
+            &f,
+            "op-create-ref",
+            GitOperationKind::CreateCandidateRef,
+            Some(f.source.clone()),
+        );
+        f.git.bind_operation_ref(&create.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&create).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        f.git.gc();
+        assert_eq!(f.git.refs()[ref_name], f.source);
+        assert!(f.git.tree_of(&f.source).is_some());
+
+        let recycle = simple_operation(
+            &f,
+            "op-recycle-ref",
+            GitOperationKind::RecycleCandidateRef,
+            Some(f.source.clone()),
+        );
+        f.git.bind_operation_ref(&recycle.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&recycle).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        f.git.gc();
+        assert!(!f.git.refs().contains_key(ref_name));
+        assert!(f.git.tree_of(&f.source).is_none());
+
+        let branch = (f.repo.clone(), f.branch.clone());
+        let delete = simple_operation(&f, "op-delete-branch", GitOperationKind::DeleteBranch, None);
+        assert!(matches!(
+            f.git.execute(&delete).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        assert!(!f.git.branches.contains_key(&branch));
     }
 
     #[test]

@@ -1,0 +1,20 @@
+{
+  "id": "plan-development-m2-template",
+  "claim": "claim-development-m2-template",
+  "revision": 1,
+  "spec_version": 1,
+  "workflow": "0000000000000000000000000000000000000000000000000000000000000000",
+  "stages": [
+    {"id":"build","persona":"builder","inputs":["spec"],"outputs":["candidate"],"required_skill_digests":[]},
+    {"id":"review","persona":"reviewer","inputs":["current_candidate"],"outputs":["review"],"required_skill_digests":[]},
+    {"id":"unit-gate","persona":"reviewer","inputs":["current_candidate"],"outputs":[{"evidence":{"gate":"unit"}}],"required_skill_digests":[]},
+    {"id":"integration-gate","persona":"reviewer","inputs":["ship_candidate"],"outputs":[{"evidence":{"gate":"integration"}}],"required_skill_digests":[]}
+  ],
+  "gate_pins": [{"gate":"unit","revision":1},{"gate":"integration","revision":1}],
+  "acceptance_mapping": {"AC-1":{"stage":"unit-gate"},"AC-2":{"stage":"review"},"AC-3":{"stage":"integration-gate"}},
+  "merge_strategy": "merge_commit",
+  "required_closing_operations": [],
+  "tasks": [],
+  "planning_risk": {"sizing_not_green":false,"planner_uncertainty":false,"privileged_git_operation":false,"modifies_gate_infrastructure":false,"crosses_repo_or_domain":false},
+  "skill_list_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+}

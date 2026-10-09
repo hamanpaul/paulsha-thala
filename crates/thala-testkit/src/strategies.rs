@@ -11,13 +11,17 @@ use proptest::prelude::*;
 
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
-use thala_domain::candidate::CandidateOrigin;
+use thala_domain::candidate::{CandidateOrigin, Surface};
 use thala_domain::digest::Digest;
-use thala_domain::evidence::{Evidence, EvidenceVerdict, Finding, FindingDisposition, Provenance};
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, FindingDisposition,
+    Provenance,
+};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
-    BudgetId, ChildName, CommitId, JobId, LedgerEntryId, OperationId, ReservationId, Seq, StageId,
+    AcceptanceCriterionId, BudgetId, CandidateId, ChildName, ClaimId, CommitId, EvidenceId, JobId,
+    LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, StageId, WorktreeId,
 };
 use thala_domain::job::{
     FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
@@ -32,6 +36,7 @@ use thala_domain::workflow::{
     FanInSet, KindParams, ProducerInput, ProducerOutput, ProducerRole, SelectionContract, Workflow,
     WorkflowKind,
 };
+use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 
 use crate::builders::{
     builder_model, reviewer_model, satisfy_until_done_workflow, ClaimFactsBuilder,
@@ -607,20 +612,128 @@ pub fn arb_legal_evolution() -> BoxedStrategy<Vec<LegalEvolution>> {
 
 /// 任意 provenance（persona、workflow kind、agent model、candidate origin 皆隨機；V3 的變異來源）。
 pub fn arb_provenance() -> BoxedStrategy<Provenance> {
-    (0usize..3, 0usize..6, 0usize..2, any::<bool>())
-        .prop_map(|(persona, kind, model, has_origin)| {
+    (0usize..3, 0usize..6, 0usize..2, 0usize..7, any::<u32>())
+        .prop_map(|(persona, kind, model, origin, seed)| {
             let persona = [Persona::Planner, Persona::Builder, Persona::Reviewer][persona];
             let agent_model: AgentModel = if model == 0 {
                 builder_model()
             } else {
                 reviewer_model()
             };
+            let candidate = CandidateId::from(format!("candidate-{seed}"));
+            let candidate_origin = match origin {
+                0 => None,
+                1 => Some(CandidateOrigin::Imported),
+                2 => Some(CandidateOrigin::Archive { from: candidate }),
+                3 => Some(CandidateOrigin::Resync {
+                    from: candidate,
+                    new_base: CommitId::from(format!("base-{seed}")),
+                }),
+                4 => Some(CandidateOrigin::ConflictResolution {
+                    from: candidate,
+                    ship_candidate: ShipCandidateId::from(format!("ship-{seed}")),
+                }),
+                5 => Some(CandidateOrigin::ChildOutput(ClaimId::from(format!(
+                    "child-{seed}"
+                )))),
+                _ => Some(CandidateOrigin::JobOutput(JobRef {
+                    job: JobId::from(format!("job-{seed}")),
+                    attempt: 1,
+                })),
+            };
             Provenance {
                 agent_model,
                 persona,
                 workflow_kind: WORKFLOW_KINDS[kind],
-                candidate_origin: has_origin.then_some(CandidateOrigin::Imported),
+                candidate_origin,
             }
+        })
+        .boxed()
+}
+
+/// Generate legal worktree lifecycle histories, including direct retirement of an Intended row.
+pub fn arb_worktree_events() -> BoxedStrategy<WorktreeRecord> {
+    (0u8..5)
+        .prop_map(|case| {
+            let intent = WorktreeIntent {
+                id: WorktreeId(format!("worktree-{case}")),
+                job: JobRef {
+                    job: JobId::from(format!("job-{case}")),
+                    attempt: 1,
+                },
+                claim: ClaimId::from("claim-worktree-events"),
+                path: format!("/tmp/worktree-{case}"),
+                branch: None,
+                temp_ref: None,
+            };
+            let events = match case {
+                0 => vec![WorktreeEvent::Intended],
+                1 => vec![WorktreeEvent::Intended, WorktreeEvent::Created],
+                2 => vec![WorktreeEvent::Intended, WorktreeEvent::Deleted],
+                3 => vec![
+                    WorktreeEvent::Intended,
+                    WorktreeEvent::Created,
+                    WorktreeEvent::CleanupFailed {
+                        reason: "fixture".into(),
+                    },
+                ],
+                _ => vec![
+                    WorktreeEvent::Intended,
+                    WorktreeEvent::Created,
+                    WorktreeEvent::Deleted,
+                ],
+            };
+            events.into_iter().enumerate().fold(
+                WorktreeRecord {
+                    intent,
+                    events: Vec::new(),
+                },
+                |record, (index, event)| {
+                    record
+                        .apply(Seq(index as u64 + 1), event)
+                        .expect("generated lifecycle is legal")
+                },
+            )
+        })
+        .boxed()
+}
+
+/// Generate accepted Preferred evidence over an ordered, non-degenerate candidate pair.
+pub fn arb_candidate_pair_evidence() -> BoxedStrategy<Evidence> {
+    (0u32..10_000, any::<bool>())
+        .prop_map(|(seed, right_wins)| {
+            let left = CandidateId::from(format!("candidate-{seed}-a"));
+            let right = CandidateId::from(format!("candidate-{seed}-b"));
+            let winner = if right_wins {
+                right.clone()
+            } else {
+                left.clone()
+            };
+            Evidence::new(
+                Evidence {
+                    id: EvidenceId::from(format!("pair-evidence-{seed}")),
+                    claim: ClaimId::from("claim-candidate-pair"),
+                    subject: EvidenceSubject::CandidatePair { left, right },
+                    producer: EvidenceProducer::Reviewer { round: 1 },
+                    criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-pair")]),
+                    required_surfaces: std::collections::BTreeMap::<Surface, Digest>::new(),
+                    verdict: EvidenceVerdict::Preferred { winner },
+                    origin: JobRef {
+                        job: JobId::from(format!("review-pair-{seed}")),
+                        attempt: 1,
+                    },
+                    provenance: Provenance {
+                        agent_model: reviewer_model(),
+                        persona: Persona::Reviewer,
+                        workflow_kind: WorkflowKind::CompareTournament,
+                        candidate_origin: Some(CandidateOrigin::Imported),
+                    },
+                    freshness: None,
+                    accepted: true,
+                },
+                Persona::Reviewer,
+            )
+            .expect("reviewer evidence is valid")
         })
         .boxed()
 }
@@ -659,11 +772,49 @@ pub fn arb_fence_events(max: usize) -> BoxedStrategy<Vec<FenceEvent>> {
 mod tests {
     use super::*;
     use crate::builders::{assert_facts_well_formed, ClaimFactsBuilder};
+    use proptest::test_runner::TestRunner;
     use thala_domain::claim::Claim;
     use thala_domain::evidence::{
         evidence_applicability, Applicability, EvidenceSubject, NotApplicableReason,
     };
     use thala_domain::replacement_fence::{fence_apply, ReplacementFence};
+
+    #[test]
+    fn worktree_event_strategy_keeps_created_and_deleted_exclusive() {
+        let mut runner = TestRunner::default();
+        for _ in 0..64 {
+            let record = arb_worktree_events()
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            assert!(!(record.is_created() && record.is_deleted()));
+        }
+    }
+
+    #[test]
+    fn candidate_pair_strategy_emits_ordered_preferred_subjects() {
+        let mut runner = TestRunner::default();
+        for _ in 0..64 {
+            let evidence = arb_candidate_pair_evidence()
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            let EvidenceSubject::CandidatePair { left, right } = evidence.subject else {
+                panic!("pair subject expected")
+            };
+            assert!(left < right);
+            assert!(
+                matches!(evidence.verdict, EvidenceVerdict::Preferred { winner } if winner == left || winner == right)
+            );
+        }
+    }
+
+    #[test]
+    fn development_m2_builder_loads_its_plan_fixture() {
+        let facts = ClaimFactsBuilder::development_m2().build();
+        assert_facts_well_formed(&facts);
+        assert_eq!(facts.plan.as_ref().unwrap().revision, 1);
+    }
 
     /// 依現行 candidate 的 surfaces 與 gate pins 重新判定一筆 evidence 的 applicability。
     fn applicability_now(facts: &ClaimFacts, evidence: &Evidence) -> Applicability {

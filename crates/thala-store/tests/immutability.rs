@@ -207,8 +207,17 @@ const CASES: &[Case] = &[
         needle: "V1: job 結果 append-only",
     },
     Case {
+        trigger: "evidence_requires_applied_gate_result",
+        setup: "",
+        action: "UPDATE evidence SET accepted = 1, accepted_seq = 7 WHERE evidence_id = 'ev-1';",
+        needle: "C4: gate evidence 的 origin job 結果必須已套用、成功且 terminal exit 0",
+    },
+    Case {
         trigger: "evidence_immutable_when_accepted",
-        setup: "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+        setup: "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json,
+                                       acceptance, terminal_exit)
+                VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied', 0);
+                INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
                                      gate_identity, origin_job_id, origin_attempt, criteria_json,
                                      required_surfaces_json, verdict, provenance_json,
                                      accepted, created_seq, accepted_seq)
@@ -528,6 +537,12 @@ fn candidate_accepts_exactly_once() {
 #[test]
 fn evidence_accepts_exactly_once() {
     let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json,
+                                acceptance, terminal_exit)
+         VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied', 0);",
+    )
+    .expect("applied origin job result is required by G1");
     conn.execute_batch(
         "UPDATE evidence SET accepted = 1, accepted_seq = 7 WHERE evidence_id = 'ev-1';",
     )

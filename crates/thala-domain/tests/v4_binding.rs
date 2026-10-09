@@ -184,7 +184,9 @@ fn v4_binding() {
             candidate_origin: None,
         },
         freshness: None,
-        accepted: true,
+        // The origin result below is deliberately history-only, so G1 keeps this gate evidence
+        // unaccepted while the fixture verifies its binding-mismatch diagnostics.
+        accepted: false,
     });
     assert!(fixture.facts.evidence.iter().any(|evidence| {
         evidence.id == mismatch_evidence

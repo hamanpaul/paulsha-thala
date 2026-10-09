@@ -3473,6 +3473,19 @@ fn s12_2_row_21_gate_pin_downgrade_unflagged_is_plan_invalid() {
         .definitions
         .problems
         .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            input: thala_domain::plan::StageInput::Spec,
+            ..
+        } if stage == &StageId::from(StageId::PLANNING)
+    )));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(StageId::PLANNING)
+    )));
     assert_eq!(step.trace.reconciled.current_source, current_source);
     assert_eq!(step.trace.reconciled.running_current, running_current);
     assert_eq!(ship_facts.plan, plan_before);

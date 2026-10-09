@@ -2095,6 +2095,7 @@ fn find_producers_inner(
             matches!(
                 problem,
                 DefinitionProblem::PlanMissing
+                    | DefinitionProblem::PlanInvalid
                     | DefinitionProblem::PlanStale
                     | DefinitionProblem::SpecStale
             )

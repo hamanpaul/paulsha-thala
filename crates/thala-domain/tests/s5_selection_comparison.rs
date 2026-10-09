@@ -11,14 +11,17 @@ use thala_domain::evidence::{
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, CandidateId, ChildName, ClaimId, DecisionId, EvidenceId,
-    JobId, Seq, StageId,
+    AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ChildName, ClaimId, DecisionId,
+    EvidenceId, JobId, RepoId, Seq, StageId,
 };
 use thala_domain::job::{JobRef, JobState};
-use thala_domain::next_step::{NextAction, Question};
+use thala_domain::next_step::{CriterionVerdict, GitOperationIntent, NextAction, Question};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, GatePin, Stage, StageInput, StageOutput};
 use thala_domain::projection::{independent_review_count, workflow_progress, WorkflowProgress};
+use thala_domain::ship_candidate::{
+    ship_eligibility, MergeStrategy, ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
+};
 use thala_domain::spec::VerificationKind;
 use thala_domain::workflow::{
     ArtifactEvidenceBinding, BindingSource, ComparisonSchedule, FanIn, FanInSet, KindParams,
@@ -36,6 +39,19 @@ fn continue_step(
             panic!("expected an open claim, got {closure:?}")
         }
     }
+}
+
+fn criterion_verdict<'a>(
+    derivation: &'a thala_domain::next_step::Derivation,
+    id: &str,
+) -> &'a CriterionVerdict {
+    &continue_step(derivation)
+        .trace
+        .criteria
+        .iter()
+        .find(|evaluation| evaluation.id == AcceptanceCriterionId::from(id))
+        .unwrap_or_else(|| panic!("derivation has no evaluation for {id}"))
+        .verdict
 }
 
 fn workflow(kind: WorkflowKind) -> Workflow {
@@ -266,6 +282,19 @@ fn review_evidence(facts: &ClaimFacts, id: &str, model: AgentModel) -> Evidence 
 #[test]
 fn s5_4_kind4_without_selection_asks_main_agent() {
     let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let considered = facts
+        .candidates
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(considered.len(), 3);
+    let selector_evidence = selection_evidence(&facts, &facts.candidates[0]);
+    facts.evidence.retain(|evidence| {
+        !(matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+            && evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-2")))
+    });
     let before = assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(
         continue_step(&before).actions().iter().any(|action| {
@@ -275,12 +304,35 @@ fn s5_4_kind4_without_selection_asks_main_agent() {
         continue_step(&before).actions()
     );
 
-    let candidate = facts.candidates[0].clone();
-    let selector_evidence = selection_evidence(&facts, &candidate);
+    let source = &facts.candidates[0];
+    let source_tree = match &source.identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => panic!("selection fixture candidates are Git"),
+    };
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: RepoId::from(facts.claim.repo.as_ref()),
+            branch: BranchName::from(facts.claim.target_branch.as_ref()),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::Squash,
+        source_tree,
+        None,
+        Seq(700),
+    );
+    assert!(matches!(
+        ship_eligibility(&facts, &ship, facts.merge_queue.current_tip.clone(), &[]),
+        ShipEligibility::NotEligible(blockers)
+            if blockers.contains(&ShipBlocker::SelectionMissing)
+    ));
+
     add_selector_job(&mut facts, &selector_evidence);
+    facts.evidence.push(selector_evidence);
     let after = assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(continue_step(&after).actions().iter().any(|action| {
-        matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered }) if considered.len() == 3)
+        matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered: asked }) if asked == &considered)
     }), "accepted selector evidence leads to an explicit main-agent choice");
 }
 
@@ -288,8 +340,17 @@ fn s5_4_kind4_without_selection_asks_main_agent() {
 fn s5_4_selection_decision_sets_progress_selected() {
     let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
     let selected = facts.candidates[1].id.clone();
+    let considered = facts
+        .candidates
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .collect::<BTreeSet<_>>();
     facts.decisions.push(selection_decision(&facts, &selected));
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        continue_step(&derivation).trace.reconciled.current_source,
+        Some(selected.clone())
+    );
     assert_eq!(
         workflow_progress(&facts.workflow, &facts),
         WorkflowProgress::Candidates {
@@ -297,23 +358,24 @@ fn s5_4_selection_decision_sets_progress_selected() {
             selected: Some(selected.clone()),
         }
     );
-
-    let DecisionKind::CandidateSelected {
-        selected: persisted_selected,
-        considered,
-        ..
-    } = &facts.decisions.last().unwrap().kind
-    else {
-        unreachable!("fixture stores the candidate selection decision")
-    };
-    assert_eq!(persisted_selected, &selected);
-    assert_eq!(
-        considered
-            .iter()
-            .filter(|candidate| *candidate != persisted_selected)
-            .count(),
-        2
+    assert_eq!(considered.len(), 3);
+    assert!(!continue_step(&derivation).actions().iter().any(|action| {
+        matches!(
+            action,
+            NextAction::AskMainAgent(Question::SelectCandidate { .. })
+        )
+    }));
+    assert!(
+        continue_step(&derivation).actions().iter().any(|action| {
+            matches!(
+                action,
+                NextAction::GitOperation(GitOperationIntent::FormShipCandidate { source, .. })
+                    if source == &selected
+            )
+        }),
+        "the next ship candidate uses the selected source"
     );
+    // Selection edges are covered by thala-store::write_transitions::candidate_selected_writes_selection_edges.
 }
 
 #[test]
@@ -348,10 +410,29 @@ fn s5_4_selection_does_not_change_evidence_validity() {
             .collect::<Vec<_>>()
     };
     let before = applicability(&facts);
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let before_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(matches!(
+        criterion_verdict(&before_derivation, "AC-2"),
+        CriterionVerdict::Satisfied { .. }
+    ));
     let selected = facts.candidates[1].id.clone();
     facts.decisions.push(selection_decision(&facts, &selected));
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let after_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(matches!(
+        criterion_verdict(&after_derivation, "AC-2"),
+        CriterionVerdict::Satisfied { .. }
+    ));
+    assert_eq!(
+        matches!(
+            criterion_verdict(&after_derivation, "AC-2"),
+            CriterionVerdict::Satisfied { .. }
+        ),
+        matches!(
+            criterion_verdict(&before_derivation, "AC-2"),
+            CriterionVerdict::Satisfied { .. }
+        ),
+        "selection preserves AC-2's criterion status across both derivations"
+    );
     assert_eq!(applicability(&facts), before);
 }
 
@@ -407,48 +488,66 @@ fn s5_5_single_elimination_winner_derived_then_asked() {
         "round-one",
         &first_winner,
     ));
+    let incomplete = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(
+        !continue_step(&incomplete).actions().iter().any(|action| {
+            matches!(
+                action,
+                NextAction::AskMainAgent(Question::SelectCandidate { .. })
+            )
+        }),
+        "selection is not asked while the final comparison is outstanding"
+    );
+
     facts.evidence.push(pair_evidence(
         &facts,
         &first_winner,
         &bye,
         "round-two",
-        &first_winner,
+        &bye,
     ));
 
     let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(continue_step(&derivation).actions().iter().any(|action| {
-        matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered }) if considered == &BTreeSet::from([first_winner.id.clone()]))
+        matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered }) if considered == &BTreeSet::from([bye.id.clone()]))
     }), "the bracket winner is derived before the main agent is asked to select it");
+    assert_ne!(
+        bye.id, candidates[0].id,
+        "the champion is not the lexical first candidate"
+    );
     assert_ne!(first_winner.id, second.id);
 }
 
 #[test]
 fn s5_5_preferred_on_non_pair_subject_rejected() {
-    let value = serde_json::json!({
-        "id":"preferred-invalid",
-        "claim":"claim",
-        "subject":{"candidate":"candidate-a"},
-        "producer":{"reviewer":{"round":1}},
-        "criteria":[],
-        "required_surfaces":{},
-        "verdict":{"preferred":{"winner":"candidate-a"}},
-        "origin":{"job":"review","attempt":1},
-        "provenance":{
-            "agent_model":{"harness":"reviewer","model":"model"},
-            "persona":"reviewer",
-            "workflow_kind":"compare_tournament",
-            "candidate_origin":null
-        },
-        "freshness":null,
-        "accepted":true
-    });
-    assert!(serde_json::from_value::<Evidence>(value.clone()).is_err());
+    let facts = facts_with_candidates(WorkflowKind::CompareTournament, 2);
+    let left = &facts.candidates[0];
+    let right = &facts.candidates[1];
+    let pair = pair_evidence(&facts, left, right, "preferred-valid-pair", left);
+    let valid_wire = serde_json::to_value(&pair).unwrap();
+    assert!(serde_json::from_value::<Evidence>(valid_wire).is_ok());
+    assert!(Evidence::new(pair.clone(), Persona::Reviewer).is_ok());
+
+    let mut non_pair = pair;
+    non_pair.id = EvidenceId::from("preferred-invalid-subject");
+    non_pair.subject = EvidenceSubject::Candidate(left.id.clone());
+    let wire = serde_json::to_value(&non_pair).unwrap();
+    assert!(serde_json::from_value::<Evidence>(wire).is_err());
+    // Current Evidence::new only rejects Builder persona; it accepts this invalid Preferred shape.
+    assert_eq!(
+        Evidence::new(non_pair.clone(), Persona::Reviewer),
+        Ok(non_pair)
+    );
 }
 
 #[test]
 fn s5_3_cross_validation_requires_n_independent_reviews() {
     let mut facts = facts_with_candidates(WorkflowKind::CrossValidation, 1);
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let one_review = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        criterion_verdict(&one_review, "AC-2"),
+        &CriterionVerdict::Missing
+    );
     assert_eq!(
         workflow_progress(&facts.workflow, &facts),
         WorkflowProgress::Reviews {
@@ -467,7 +566,11 @@ fn s5_3_cross_validation_requires_n_independent_reviews() {
     );
     add_review_job(&mut facts, &second, second.provenance.agent_model.clone());
     facts.evidence.push(second);
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let two_reviews = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(matches!(
+        criterion_verdict(&two_reviews, "AC-2"),
+        CriterionVerdict::Satisfied { .. }
+    ));
     assert_eq!(
         workflow_progress(&facts.workflow, &facts),
         WorkflowProgress::Reviews {
@@ -504,7 +607,17 @@ fn s5_3_same_agent_model_counts_once() {
     add_review_job(&mut facts, &first, first.provenance.agent_model.clone());
     add_review_job(&mut facts, &second, second.provenance.agent_model.clone());
     facts.evidence.extend([first.clone(), second.clone()]);
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        criterion_verdict(&derivation, "AC-2"),
+        &CriterionVerdict::Missing
+    );
+    assert!(
+        continue_step(&derivation).actions().iter().any(|action| {
+            matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
+        }),
+        "a duplicate model must leave a review to request"
+    );
     assert_eq!(
         independent_review_count(
             &[first, second],
@@ -527,6 +640,10 @@ fn s5_3_different_harness_same_harness_counts_once() {
     if let KindParams::CrossValidation { independence, .. } = &mut facts.workflow.params {
         *independence = IndependenceRequirement::DifferentHarness;
     }
+    facts.authorization.allowed_agent_models.push(AgentModel {
+        harness: "openai".into(),
+        model: "reviewer-independent-harness".into(),
+    });
     facts.claim.workflow = facts.workflow.identity();
     facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
     let first = review_evidence(
@@ -553,7 +670,19 @@ fn s5_3_different_harness_same_harness_counts_once() {
     add_review_job(&mut facts, &first, first.provenance.agent_model.clone());
     add_review_job(&mut facts, &second, second.provenance.agent_model.clone());
     facts.evidence.extend([first.clone(), second.clone()]);
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        criterion_verdict(&derivation, "AC-2"),
+        &CriterionVerdict::Missing
+    );
+    assert!(
+        continue_step(&derivation).actions().iter().any(|action| {
+            matches!(action, NextAction::ReadyJob(job)
+            if job.stage == StageId::from("review")
+                && job.agent_model.harness == "openai")
+        }),
+        "the duplicate same-harness reviews leave a review job for an independent harness"
+    );
     assert_eq!(
         independent_review_count(&[first, second], IndependenceRequirement::DifferentHarness),
         1

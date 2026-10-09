@@ -7,18 +7,22 @@ use thala_domain::candidate::{
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::facts::{ChildClaimFact, ClaimFacts};
+use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
-    BranchName, ChildName, ClaimId, CommitId, DecisionId, NonEmptyString, OperationId, Seq,
-    StageId, WorktreeId,
+    BranchName, ChildName, ClaimId, CommitId, DecisionId, NonEmptyString, OperationId, RepoId, Seq,
+    StageId, TreeId, WorktreeId,
 };
 use thala_domain::job::{FailureClass, JobRef, Recovery};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{Stage, StageInput, StageOutput};
+use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 use thala_domain::worktree::{
     classify_directory, cleanup_zero, worktree_cleanup, worktree_intent_for, WorktreeCondition,
     WorktreeEvent, WorktreeFacts, WorktreeIntent, WorktreeOutcome, WorktreeReason, WorktreeRecord,
 };
-use thala_testkit::builders::ClaimFactsBuilder;
+use thala_testkit::builders::{assert_both_paths, ClaimFactsBuilder};
+use thala_testkit::git_sim::SimGit;
+use thala_testkit::judgment_stub::JudgmentStub;
 
 fn record() -> WorktreeRecord {
     WorktreeRecord {
@@ -74,6 +78,68 @@ fn candidate_ref(facts: &ClaimFacts) -> CandidateRefRecord {
         created_by: OperationId::from("create-ref"),
         recycled_by: None,
         retain_until_unix: Some(100),
+    }
+}
+
+fn add_candidate_ref(facts: &mut ClaimFacts) -> CandidateRefRecord {
+    let reference = candidate_ref(facts);
+    facts.git_operations.push(GitOperation {
+        id: reference.created_by.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(CommitId::from("candidate-commit")),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(490),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(491),
+        }),
+    });
+    facts.candidate_refs.push(reference.clone());
+    reference
+}
+
+fn output_preserved(facts: &ClaimFacts, candidate: &thala_domain::ids::CandidateId) -> bool {
+    facts
+        .candidate_refs
+        .iter()
+        .any(|reference| &reference.candidate == candidate)
+        || facts.decisions.iter().any(|decision| {
+            matches!(
+                &decision.kind,
+                DecisionKind::CandidateNotRetained { job, .. }
+                    if facts.candidates.iter().any(|value| {
+                        &value.id == candidate
+                            && matches!(
+                                &value.lineage.origin,
+                                thala_domain::candidate::CandidateOrigin::JobOutput(origin)
+                                    if origin == job
+                            )
+                    })
+            )
+        })
+}
+
+fn worktree_facts(facts: &ClaimFacts) -> WorktreeFacts {
+    WorktreeFacts {
+        worktrees: facts.worktrees.clone(),
+        local_branches: facts
+            .worktrees
+            .iter()
+            .filter_map(|record| record.intent.branch.clone())
+            .collect(),
+        temporary_refs: facts
+            .worktrees
+            .iter()
+            .filter_map(|record| record.intent.temp_ref.clone())
+            .collect(),
     }
 }
 
@@ -162,10 +228,19 @@ fn s17f_4_four_conditions_table() {
 
 proptest! {
     #[test]
-    fn s17f_no_single_condition_suffices(missing in 0_usize..4) {
+    fn s17f_no_single_condition_suffices(values in any::<[bool; 4]>()) {
+        let outcome = worktree_cleanup(
+            &created_record(),
+            &WorktreeCondition {
+                process_exited: values[0],
+                terminal_collected: values[1],
+                output_preserved: values[2],
+                not_referenced: values[3],
+            },
+        );
         prop_assert_eq!(
-            worktree_cleanup(&created_record(), &condition(Some(missing))) == WorktreeOutcome::Delete,
-            false
+            outcome == WorktreeOutcome::Delete,
+            values.into_iter().all(|value| value),
         );
     }
 }
@@ -173,9 +248,26 @@ proptest! {
 #[test]
 fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
     let mut facts = closed_facts();
-    let reference = candidate_ref(&facts);
-    facts.candidate_refs.push(reference);
-    let ref_preserved = !facts.candidate_refs.is_empty();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let candidate_without_retention = facts.candidates[0].clone();
+    let not_preserved = output_preserved(&facts, &candidate_without_retention.id);
+    assert!(!not_preserved);
+    assert_eq!(
+        worktree_cleanup(
+            &created_record(),
+            &WorktreeCondition {
+                output_preserved: not_preserved,
+                ..condition(None)
+            }
+        ),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+
+    let reference = add_candidate_ref(&mut facts);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let ref_preserved = output_preserved(&facts, &reference.candidate);
     assert_eq!(
         worktree_cleanup(
             &created_record(),
@@ -188,6 +280,7 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
     );
 
     facts.candidate_refs.clear();
+    let candidate = facts.candidates[0].clone();
     facts.decisions.push(Decision {
         id: DecisionId::from("not-retained"),
         claim: Some(facts.claim.id.clone()),
@@ -201,10 +294,8 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
         },
         seq: Seq(500),
     });
-    let not_retained = facts
-        .decisions
-        .iter()
-        .any(|decision| matches!(decision.kind, DecisionKind::CandidateNotRetained { .. }));
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let not_retained = output_preserved(&facts, &candidate.id);
     assert_eq!(
         worktree_cleanup(
             &created_record(),
@@ -252,19 +343,21 @@ fn s17f_4_crash_between_terminal_and_collect_keeps() {
 #[test]
 fn s17f_3_crash_between_candidate_ref_and_delete_keeps() {
     let mut facts = closed_facts();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let candidate = facts.candidates[0].clone();
     facts.candidate_refs.clear();
-    let _pending_candidate_ref_operation = OperationId::from("create-ref-pending");
     assert!(candidate_ref_required(
         &candidate,
         &facts.evidence,
         &facts.children
     ));
+    let preserved = output_preserved(&facts, &candidate.id);
+    assert!(!preserved);
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: false,
+                output_preserved: preserved,
                 ..condition(None)
             }
         ),
@@ -276,14 +369,32 @@ fn s17f_3_crash_between_candidate_ref_and_delete_keeps() {
 
 #[test]
 fn s17f_remove_requires_candidate_ref_result_persisted() {
-    let facts = closed_facts();
-    let _operation_intent_without_result = OperationId::from("create-ref-unpersisted");
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    facts.git_operations.push(GitOperation {
+        id: OperationId::from("create-ref-unpersisted"),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(CommitId::from("candidate-commit")),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(490),
+        result: None,
+    });
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(facts.candidate_refs.is_empty());
+    let preserved = output_preserved(&facts, &candidate.id);
+    assert!(
+        !preserved,
+        "an operation intent without a persisted result is not retention"
+    );
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: false,
+                output_preserved: preserved,
                 ..condition(None)
             }
         ),
@@ -296,26 +407,42 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
 #[test]
 fn s17f_6_cleanup_zero_ignores_candidate_refs() {
     let mut facts = closed_facts();
-    facts.candidate_refs.push(candidate_ref(&facts));
-    assert!(!facts.candidate_refs.is_empty());
-    assert_eq!(
-        cleanup_zero(&WorktreeFacts {
-            worktrees: Vec::new(),
-            local_branches: BTreeSet::new(),
-            temporary_refs: BTreeSet::new(),
-        }),
-        Ok(())
-    );
+    let candidate_reference = add_candidate_ref(&mut facts);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let assembled = worktree_facts(&facts);
+    assert!(facts
+        .candidate_refs
+        .iter()
+        .any(|reference| reference == &candidate_reference));
+    assert!(!assembled
+        .temporary_refs
+        .contains(&candidate_reference.ref_name));
+    assert_eq!(cleanup_zero(&assembled), Ok(()));
 }
 
 #[test]
 fn s17f_6_leftover_branch_fails_cleanup_zero() {
+    let mut facts = closed_facts();
+    add_candidate_ref(&mut facts);
+    let mut deleted = created_record()
+        .apply(Seq(3), WorktreeEvent::Deleted)
+        .unwrap();
+    deleted.intent.claim = facts.claim.id.clone();
+    deleted.intent.job = facts
+        .jobs
+        .iter()
+        .find(|job| job.stage == StageId::from("build"))
+        .unwrap()
+        .r#ref
+        .clone();
+    deleted.intent.id = WorktreeId(format!(
+        "{}@{}",
+        deleted.intent.job.job, deleted.intent.job.attempt
+    ));
+    facts.worktrees.push(deleted);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert_eq!(
-        cleanup_zero(&WorktreeFacts {
-            worktrees: Vec::new(),
-            local_branches: BTreeSet::from([BranchName::from("thala/claim/build/1")]),
-            temporary_refs: BTreeSet::new(),
-        }),
+        cleanup_zero(&worktree_facts(&facts)),
         Err(vec!["branch:thala/claim/build/1".to_owned()])
     );
 }
@@ -323,6 +450,7 @@ fn s17f_6_leftover_branch_fails_cleanup_zero() {
 #[test]
 fn s17f_7_accepted_rejected_with_evidence_and_referenced_require_ref() {
     let facts = closed_facts();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let accepted = &facts.candidates[0];
     assert!(candidate_ref_required(accepted, &[], &[]));
 
@@ -340,15 +468,18 @@ fn s17f_7_accepted_rejected_with_evidence_and_referenced_require_ref() {
 
 #[test]
 fn s17f_7_unreferenced_unselected_candidate_does_not_require_ref() {
-    let facts = closed_facts();
+    let mut facts = closed_facts();
     let mut candidate = facts.candidates[0].clone();
     candidate.accepted = None;
+    facts.candidates[0].accepted = None;
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(!candidate_ref_required(&candidate, &[], &[]));
 }
 
 #[test]
 fn s17f_7_recycle_blocked_by_each_reason() {
     let mut facts = closed_facts();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let record = candidate_ref(&facts);
     let candidate = facts.candidates[0].id.clone();
 
@@ -405,6 +536,7 @@ fn s17f_7_recycle_blocked_by_each_reason() {
         ))
     );
 
+    // §10.4 specifies six reasons, but M2 has no JEV-dataset reference input; this case only pins its wire form.
     assert_eq!(
         serde_json::to_value(CandidateRefRetainReason::ReferencedByJevDataset).unwrap(),
         serde_json::json!("referenced_by_jev_dataset")
@@ -414,6 +546,7 @@ fn s17f_7_recycle_blocked_by_each_reason() {
 #[test]
 fn s17f_7_recycle_allowed_after_retention_and_no_refs() {
     let mut facts = closed_facts();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     facts.evidence.clear();
     facts.children.clear();
     assert_eq!(
@@ -423,7 +556,7 @@ fn s17f_7_recycle_allowed_after_retention_and_no_refs() {
 }
 
 #[test]
-fn s17f_worktree_intent_is_two_stage_and_builder_owned() {
+fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
     let stage = Stage {
         id: StageId::from("build"),
         persona: Persona::Builder,
@@ -444,4 +577,103 @@ fn s17f_worktree_intent_is_two_stage_and_builder_owned() {
     );
     assert_eq!(intent.branch, Some(BranchName::from("thala/claim/build/2")));
     assert_eq!(intent.path, "/tmp/worktrees/claim/builder/2");
+    let intended = WorktreeRecord {
+        intent: intent.clone(),
+        events: Vec::new(),
+    }
+    .apply(Seq(1), WorktreeEvent::Intended)
+    .unwrap();
+    assert!(!intended.is_created());
+    let created = intended.apply(Seq(2), WorktreeEvent::Created).unwrap();
+    assert!(created.is_created());
+}
+
+#[test]
+fn s17f_4_uncreated_and_deleted_worktrees_are_kept() {
+    assert_eq!(
+        worktree_cleanup(&record(), &condition(None)),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::NotCreated]
+        }
+    );
+    let deleted = created_record()
+        .apply(Seq(3), WorktreeEvent::Deleted)
+        .unwrap();
+    assert_eq!(
+        worktree_cleanup(&deleted, &condition(None)),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::AlreadyDeleted]
+        }
+    );
+}
+
+#[test]
+fn s17f_7_simgit_gc_matches_rules() {
+    let repo = RepoId::from("repo");
+    let branch = BranchName::from("main");
+    let mut git = SimGit::new();
+    let base = git.create_branch(&repo, &branch, "base-tree");
+    let candidate = git.commit(std::slice::from_ref(&base), TreeId::from("candidate-tree"));
+    let other_root = git.commit(std::slice::from_ref(&base), TreeId::from("other-root-tree"));
+    git.insert_ref("refs/fixture/other-root", &other_root);
+
+    let candidate_ref = "refs/thala/candidates/claim/candidate";
+    let create = GitOperation {
+        id: OperationId::from("create-candidate-ref"),
+        claim: ClaimId::from("claim"),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(candidate.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(1),
+        result: None,
+    };
+    git.bind_operation_ref(&create.id, candidate_ref);
+    assert!(matches!(
+        git.execute(&create).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+
+    let remove_other_root = GitOperation {
+        id: OperationId::from("remove-other-root"),
+        claim: ClaimId::from("claim"),
+        kind: GitOperationKind::RecycleCandidateRef,
+        expected_source: Some(other_root.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(3),
+        result: None,
+    };
+    git.bind_operation_ref(&remove_other_root.id, "refs/fixture/other-root");
+    assert!(matches!(
+        git.execute(&remove_other_root).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+    git.gc();
+    assert!(git.tree_of(&candidate).is_some());
+
+    let recycle_candidate = GitOperation {
+        id: OperationId::from("recycle-candidate-ref"),
+        claim: ClaimId::from("claim"),
+        kind: GitOperationKind::RecycleCandidateRef,
+        expected_source: Some(candidate.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(5),
+        result: None,
+    };
+    git.bind_operation_ref(&recycle_candidate.id, candidate_ref);
+    assert!(matches!(
+        git.execute(&recycle_candidate).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+    git.gc();
+    assert!(git.tree_of(&candidate).is_none());
+    assert_eq!(git.reachable(&candidate), Some(false));
 }

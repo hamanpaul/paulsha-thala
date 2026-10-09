@@ -4295,15 +4295,17 @@ fn model_independent_for_facts(
     if independence == IndependenceRequirement::None {
         return true;
     }
+    // M1 既有語意（§13.8 wp5-dev-03 只還原「builder 缺失且要求獨立 → 不獨立」）：還沒有 candidate、
+    // 或 source 不在 facts 時，獨立性無從比對，不在此處阻擋（派工前的其他檢查負責）。
     let Some(source) = source else {
-        return false;
+        return true;
     };
     let Some(candidate) = facts
         .candidates
         .iter()
         .find(|candidate| &candidate.id == source)
     else {
-        return false;
+        return true;
     };
     let builder = candidate_builder_job(candidate, &facts.candidates)
         .and_then(|job| facts.jobs.iter().find(|candidate| &candidate.r#ref == job));

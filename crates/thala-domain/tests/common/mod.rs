@@ -24,6 +24,12 @@ pub fn fixture() -> Fixture {
         "fixture-target",
     );
     facts.merge_queue.current_tip = tip.clone();
+    // §13.8 wp5-dev-05：fixture 的 gate 來源必須是 SimGit 歷史上的 commit（production 不變式：
+    // gate 定義取自 target base）；builder 的佔位 "T0" 不在這個 SimGit 裡，直接推導會被
+    // GateSourceNotOnTarget 擋成 PlanInvalid。
+    for source in facts.gate_sources.values_mut() {
+        *source = tip.clone();
+    }
     facts.merge_queue.position = None;
     facts.merge_queue.is_head = false;
     facts.merge_queue.ahead.clear();

@@ -1848,6 +1848,15 @@ fn resync_required(
     if base == &tip.commit {
         return None;
     }
+    // §6.5 (d)／§13.8 wp5-dev-08：授權不含 Resync 是「不產生 Resync」的前置條件，不是 Blocked——
+    // 走 M1 既有路徑（ship candidate 在新 tip 重建、integration 重跑、review 依 surface 沿用）。
+    if !facts
+        .authorization
+        .allowed_git_operations
+        .contains(&crate::git_operation::GitOperationKind::Resync)
+    {
+        return None;
+    }
     let plan = facts.plan.as_ref()?;
     let criterion_requires_resync = evaluations.iter().any(|evaluation| {
         let Some(criterion) = facts
@@ -6569,15 +6578,19 @@ mod wp5_domain_rule_tests {
             .authorization
             .allowed_git_operations
             .remove(&GitOperationKind::Resync);
-        assert!(
-            matches!(derive_next_step(&no_authority, &git, &DeterministicFallback),
-                Derivation::Continue(step) if step.actions().iter().any(|action| matches!(
-                    action,
-                    NextAction::Blocked { reason: BlockedReason::AuthorizationInsufficient(GitOperationKind::Resync) }
-                ))
-            ),
-            "unauthorized Resync must be blocked explicitly"
-        );
+        // §13.8 wp5-dev-08：授權不含 Resync → 不產生 Resync、也不 Blocked，走 M1 既有路徑。
+        let Derivation::Continue(no_authority_step) =
+            derive_next_step(&no_authority, &git, &DeterministicFallback)
+        else {
+            panic!("unauthorized Resync fixture must keep deriving");
+        };
+        assert!(!no_authority_step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Resync { .. })
+                | NextAction::Blocked {
+                    reason: BlockedReason::AuthorizationInsufficient(GitOperationKind::Resync)
+                }
+        )));
         let mut no_base_sensitive_work = facts.clone();
         no_base_sensitive_work
             .gates

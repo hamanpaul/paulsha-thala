@@ -2,14 +2,15 @@ mod common;
 
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
 use std::collections::BTreeSet;
+use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
-use thala_domain::gate::ship_required_gate_ids;
+use thala_domain::gate::{ship_required_gate_ids, Gate};
 use thala_domain::ids::{
-    AcceptanceCriterionId, DomainError, EvidenceId, GateId, GateRevision, JobId, Seq, StageId,
-    TreeId,
+    AcceptanceCriterionId, DecisionId, DomainError, EvidenceId, GateId, GateRevision, JobId, Seq,
+    StageId, TreeId,
 };
 use thala_domain::job::{input_manifest_covers_stage, InputManifest, JobRef};
 use thala_domain::next_step::{BlockedReason, NextAction};
@@ -20,7 +21,9 @@ use thala_domain::ship_candidate::{
 };
 use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_testkit::builders::{reviewer_model, ClaimFactsBuilder};
+use thala_testkit::builders::{
+    assert_both_paths_with_snapshot_history, reviewer_model, ClaimFactsBuilder,
+};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 fn invalid_skill_list(digest: Digest) -> SkillListSnapshot {
@@ -168,6 +171,55 @@ fn s9_skill_pinning() {
 }
 
 #[test]
+fn s9_launch_time_skill_list_readable_by_digest() {
+    let mut fixture = fixture();
+    let launch_snapshot = fixture.facts.snapshots[&SnapshotKind::SkillList].clone();
+    let launch_list = fixture_skill_list(&fixture.facts);
+    let launch_digest = launch_list.list_digest();
+    assert_eq!(fixture.facts.jobs[0].input.skill_list_digest, launch_digest);
+
+    let current_list = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "refreshed-fixture-skill".into(),
+            description: "skill scan after launch".into(),
+            digest: Digest::of("refreshed-fixture-skill-content"),
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(launch_list.scanned_seq.0 + 1),
+    };
+    let current_digest = current_list.list_digest();
+    fixture.facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            current_list.scanned_seq,
+            SnapshotBody::SkillList(current_list),
+        )
+        .unwrap(),
+    );
+    fixture.facts.plan.as_mut().unwrap().skill_list_digest = current_digest;
+
+    let derivation = assert_both_paths_with_snapshot_history(
+        &fixture.facts,
+        std::slice::from_ref(&launch_snapshot),
+        &JudgmentStub::unavailable(),
+    );
+    assert!(matches!(
+        derivation,
+        thala_domain::next_step::Derivation::Continue(_)
+    ));
+    assert_eq!(fixture.facts.jobs[0].input.skill_list_digest, launch_digest);
+    assert_ne!(launch_digest, current_digest);
+    assert_eq!(
+        match &launch_snapshot.body {
+            SnapshotBody::SkillList(list) => list.list_digest(),
+            _ => unreachable!(),
+        },
+        launch_digest
+    );
+}
+
+#[test]
 fn s9_required_skill_invalid_rejected() {
     let mut fixture = fixture();
     ensure_claim_budget(&mut fixture.facts);
@@ -248,6 +300,8 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
         })
         .expect("development fixture includes the conventions skill");
     assert_eq!(skill.name, "paulsha-conventions");
+    let (skill_name, skill_digest) = (skill.name.clone(), skill.digest);
+    add_used_skill_result(&mut facts, skill_name.clone(), skill_digest);
 
     let without_gate_evidence = ship_eligibility(&facts, &ship, "source-commit".into(), &criteria);
     assert!(matches!(
@@ -255,18 +309,50 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
         ShipEligibility::NotEligible(blockers)
             if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
                 && blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("preflight-ci")))
+                && blockers.contains(&ShipBlocker::IntegrationEvidenceMissing(
+                    facts.plan.as_ref().unwrap().gate_pins.iter()
+                        .find(|pin| pin.gate == GateId::from("integration")).unwrap().identity()
+                ))
+                && blockers.contains(&ShipBlocker::ApprovalMissing)
+                && !blockers.iter().any(|blocker| matches!(blocker, ShipBlocker::CriterionNotSatisfied(_)))
     ));
+    assert_eq!(
+        facts.pending_results[0].used_skills,
+        [(skill_name, skill_digest)]
+    );
 
-    facts.evidence.extend([
-        development_ship_gate_evidence(&facts, &ship, "conventions"),
-        development_ship_gate_evidence(&facts, &ship, "preflight-ci"),
-    ]);
-    let with_gate_evidence_but_no_skill_usage =
-        ship_eligibility(&facts, &ship, "source-commit".into(), &criteria);
+    let mut authorized = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("ship-source-tree-positive", "T0")
+        .build();
+    authorized.merge_queue.is_head = true;
+    authorized.merge_queue.position = Some(0);
+    let authorized_ship = development_ship_candidate(&authorized);
+    let source = authorized.candidates[0].clone();
+    let work_diff = match &source.identity {
+        thala_domain::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        thala_domain::candidate::CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    authorized.decisions.push(Decision {
+        id: DecisionId::from("s9-ship-final-approval"),
+        claim: Some(authorized.claim.id.clone()),
+        kind: DecisionKind::FinalApproval(FinalApproval {
+            work_diff,
+            spec_version: authorized.spec.version,
+            source_candidate: source.id,
+        }),
+        seq: Seq(authorized.observed_seq.0 + 1),
+    });
+    let gate_passes = ["conventions", "preflight-ci", "integration"]
+        .map(|gate_id| development_ship_gate_evidence(&authorized, &authorized_ship, gate_id));
+    authorized.evidence.extend(gate_passes);
     assert!(matches!(
-        with_gate_evidence_but_no_skill_usage,
-        ShipEligibility::NotEligible(blockers)
-            if !blockers.iter().any(|blocker| matches!(blocker, ShipBlocker::ShipGateNotPassed(_)))
+        ship_eligibility(
+            &authorized,
+            &authorized_ship,
+            "source-commit".into(),
+            &satisfied_criteria(&authorized)
+        ),
+        ShipEligibility::Eligible(_)
     ));
 }
 
@@ -329,37 +415,30 @@ fn s9_5_ship_required_decided_by_latest_revision() {
         .find(|gate| gate.id == GateId::from("conventions"))
         .unwrap()
         .clone();
-    conventions.revision = GateRevision(2);
     conventions.ship_required = false;
-    let identity = conventions.identity();
     facts
-        .gate_sources
-        .insert(identity, facts.merge_queue.current_tip.clone());
-    facts.gates.push(conventions.clone());
-    assert!(!ship_required_gate_ids(&facts.gates).contains(&GateId::from("conventions")));
-    assert_eq!(
-        validate_plan_against_gates(
-            facts.plan.as_ref().unwrap(),
-            None,
-            &facts.gates,
-            &facts.gate_sources,
-            &|_| true,
-            &fixture_skill_list(&facts),
-            &facts.spec,
-            &facts.workflow,
-        ),
-        Ok(())
-    );
-
+        .gates
+        .iter_mut()
+        .find(|gate| gate.id == GateId::from("conventions"))
+        .unwrap()
+        .ship_required = false;
     let mut turned_on = conventions;
+    turned_on.revision = GateRevision(2);
     turned_on.ship_required = true;
-    let identity = turned_on.identity();
     facts
         .gate_sources
-        .insert(identity, facts.merge_queue.current_tip.clone());
-    facts.gates.pop();
+        .insert(turned_on.identity(), facts.merge_queue.current_tip.clone());
     facts.gates.push(turned_on.clone());
     assert!(ship_required_gate_ids(&facts.gates).contains(&GateId::from("conventions")));
+    assert!(
+        !facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == GateId::from("conventions") && gate.revision == GateRevision(1))
+            .unwrap()
+            .ship_required
+    );
+    assert!(turned_on.ship_required);
     let errors = validate_plan_against_gates(
         facts.plan.as_ref().unwrap(),
         None,
@@ -377,6 +456,115 @@ fn s9_5_ship_required_decided_by_latest_revision() {
             revision: GateRevision(1),
         }))
     );
+
+    // Domain validates the latest ship-required revision immediately; previous-plan comparison
+    // remains a store adopt_plan responsibility per wp5-dev-06.
+    let current_plan = facts.plan.as_ref().unwrap().clone();
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(continue_step(&derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    let mut next = current_plan.clone();
+    next.revision += 1;
+    next.gate_pins
+        .iter_mut()
+        .find(|pin| pin.gate == GateId::from("conventions"))
+        .unwrap()
+        .revision = GateRevision(2);
+    assert_eq!(
+        validate_plan_against_gates(
+            &next,
+            None,
+            &facts.gates,
+            &facts.gate_sources,
+            &|_| true,
+            &fixture_skill_list(&facts),
+            &facts.spec,
+            &facts.workflow,
+        ),
+        Ok(())
+    );
+
+    let ship = development_ship_candidate(&facts);
+    let surfaces = ship
+        .surfaces(&facts.candidates[0], facts.spec.content_digest())
+        .surfaces;
+    let current_pin = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .find(|pin| pin.gate == GateId::from("conventions"))
+        .unwrap()
+        .identity();
+    let pinned_revision = facts
+        .gates
+        .iter()
+        .find(|gate| gate.identity() == current_pin)
+        .unwrap()
+        .clone();
+    let make_evidence = |gate: &Gate, id: &str| {
+        Evidence::new(
+            Evidence {
+                id: id.into(),
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+                producer: EvidenceProducer::Gate {
+                    identity: gate.identity(),
+                },
+                criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-4")]),
+                required_surfaces: surfaces.clone(),
+                verdict: EvidenceVerdict::Pass,
+                origin: JobRef {
+                    job: JobId::from(format!("{id}-origin")),
+                    attempt: 1,
+                },
+                provenance: Provenance {
+                    agent_model: reviewer_model(),
+                    persona: Persona::Reviewer,
+                    workflow_kind: facts.workflow.kind,
+                    candidate_origin: None,
+                },
+                freshness: None,
+                accepted: true,
+            },
+            Persona::Reviewer,
+        )
+        .unwrap()
+    };
+    facts
+        .evidence
+        .push(make_evidence(&turned_on, "s9-revision-2-pass"));
+    let only_new_pin = ship_eligibility(
+        &facts,
+        &ship,
+        "source-commit".into(),
+        &satisfied_criteria(&facts),
+    );
+    assert!(matches!(
+        only_new_pin,
+        ShipEligibility::NotEligible(blockers)
+            if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
+    ));
+    facts
+        .evidence
+        .push(make_evidence(&pinned_revision, "s9-revision-1-pass"));
+    let current_pin_pass = ship_eligibility(
+        &facts,
+        &ship,
+        "source-commit".into(),
+        &satisfied_criteria(&facts),
+    );
+    assert!(matches!(
+        current_pin_pass,
+        ShipEligibility::NotEligible(blockers)
+            if !blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
+                && blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("preflight-ci")))
+    ));
 }
 
 #[test]
@@ -437,6 +625,77 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
         input_manifest_covers_stage(&manifest, &stage, &list),
         Err(DomainError::RequiredSkillMissing { .. })
     ));
+
+    let mut blocked_facts = fixture.facts.clone();
+    let absent = Digest::of("stage-required-but-not-installed");
+    blocked_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap()
+        .required_skill_digests
+        .insert(absent);
+    blocked_facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+    ensure_claim_budget(&mut blocked_facts);
+    let derivation = assert_paths(&blocked_facts, &fixture.git, &JudgmentStub::unavailable());
+    let step = continue_step(&derivation);
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::RequiredSkillMissing { name }
+        } if name == &absent.to_string()
+    )));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+    )));
+}
+
+fn add_used_skill_result(
+    facts: &mut thala_domain::facts::ClaimFacts,
+    skill_name: String,
+    skill_digest: Digest,
+) {
+    use thala_domain::job::{JobOutcome, JobResult, JobResultBinding, JobState, RuntimeEnvelope};
+
+    let mut job = facts.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from("s9-used-skill-job"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "s9-used-skill-runtime".into(),
+        pid: 10,
+        process_start_time: 1,
+        process_group_id: 10,
+        nonce: "s9-used-skill".into(),
+    };
+    job.state = JobState::Terminal { collected: true };
+    job.last_runtime_envelope = Some(runtime.clone());
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: job.input.expected_build,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"skill_use": skill_name}),
+        },
+        used_skills: vec![(skill_name, skill_digest)],
+        result_seq: facts.observed_seq,
+        terminal_exit: Some(0),
+    });
+    facts.jobs.push(job);
 }
 
 fn fixture_skill_list(facts: &thala_domain::facts::ClaimFacts) -> SkillListSnapshot {

@@ -51,6 +51,11 @@ fn workflow_schema() {
             "476d12fe6d4b477eef2860886f95de2b9d6e7661d5d29812a0027532b9587127",
         ),
     ];
+    assert_eq!(
+        fixtures.len(),
+        9,
+        "eight legacy fixtures plus development.json"
+    );
     for (json, expected_identity) in fixtures {
         let workflow: Workflow = serde_json::from_str(json).unwrap();
         assert_eq!(workflow.validate(), Ok(()));

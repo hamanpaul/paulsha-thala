@@ -3,11 +3,13 @@ mod common;
 use common::{assert_paths, fixture};
 use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::candidate::Surface;
+use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::evidence::Evidence;
 use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance};
 use thala_domain::gate::{bootstrap_gate_pins, Gate};
 use thala_domain::ids::{
-    AcceptanceCriterionId, EvidenceId, GateId, GateRevision, JobId, SpecVersionRef, StageId,
+    AcceptanceCriterionId, DecisionId, EvidenceId, GateId, GateRevision, JobId, SpecVersionRef,
+    StageId,
 };
 use thala_domain::job::JobRef;
 use thala_domain::persona::Persona;
@@ -152,6 +154,22 @@ fn s8_producer_without_stage_rejected() {
     )
     .unwrap_err();
     assert!(errors.contains(&PlanValidationError::ProducerWithoutStage("build".into())));
+
+    let mut facts = fixture.facts.clone();
+    facts.plan = Some(plan);
+    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    let step = common::continue_step(&derivation);
+    assert!(step
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::Blocked {
+            reason: thala_domain::next_step::BlockedReason::DefinitionUnresolved(problems)
+        } if problems.contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid)
+    )));
 }
 
 #[test]
@@ -183,6 +201,15 @@ fn s8_required_skill_name_unresolved_rejected() {
             name: "not-in-the-snapshot".into(),
         })
     );
+
+    let mut facts = fixture.facts.clone();
+    facts.plan = Some(plan);
+    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(common::continue_step(&derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 }
 
 #[test]
@@ -197,6 +224,26 @@ fn s8_plan_review_required_on_high_risk() {
         validate_plan_review(&plan, &auth, None),
         Err(PlanValidationError::PlanReviewMissing)
     );
+
+    let mut facts = fixture.facts.clone();
+    facts.plan = Some(plan.clone());
+    facts.authorization = auth;
+    facts.decisions.push(Decision {
+        id: DecisionId::from("s8-high-risk-plan-adopted-without-review"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: facts.observed_seq,
+    });
+    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(common::continue_step(&derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 }
 
 #[test]
@@ -218,6 +265,29 @@ fn s8_plan_review_with_spec_subject_is_rejected() {
         validate_plan_review(&plan, &auth, Some(&evidence)),
         Err(PlanValidationError::PlanReviewMissing)
     );
+
+    let mut facts = fixture.facts.clone();
+    facts.plan = Some(plan.clone());
+    facts.authorization = auth;
+    facts.evidence.push(evidence.clone());
+    facts.decisions.push(Decision {
+        id: DecisionId::from("s8-high-risk-plan-adopted-with-spec-review"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            // G13 forbids persisting a PlanAdopted row that cites a non-Plan subject;
+            // validate_plan_review above checks the wrong-subject rejection directly.
+            plan_review: None,
+        },
+        seq: facts.observed_seq,
+    });
+    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(common::continue_step(&derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 }
 
 #[test]
@@ -329,6 +399,23 @@ fn s8_gate_pin_downgrade_flagged_requires_plan_review() {
         },
     );
     assert_eq!(validate_plan_review(&current, &auth, Some(&review)), Ok(()));
+
+    let mut facts = fixture.facts.clone();
+    facts.plan = Some(current.clone());
+    facts.authorization = auth;
+    facts.evidence.push(review.clone());
+    facts.decisions.push(Decision {
+        id: DecisionId::from("s8-flagged-plan-adopted-with-review"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: current.id.clone(),
+            revision: current.revision,
+            plan_review: Some(review.id),
+        },
+        seq: facts.observed_seq,
+    });
+    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(common::continue_step(&derivation).trace.definitions.ok);
 }
 
 #[test]
@@ -422,7 +509,7 @@ fn s8_gate_source_not_on_target_rejected() {
         &foreign_source,
     ));
     let mut sources = fixture.facts.gate_sources.clone();
-    sources.insert(unit.identity(), foreign_source);
+    sources.insert(unit.identity(), foreign_source.clone());
     let errors = validate_plan_against_gates(
         plan,
         None,
@@ -446,6 +533,15 @@ fn s8_gate_source_not_on_target_rejected() {
             revision: unit.revision,
         }))
     );
+
+    let mut facts = fixture.facts.clone();
+    facts.gate_sources.insert(unit.identity(), foreign_source);
+    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(common::continue_step(&derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 }
 
 #[test]

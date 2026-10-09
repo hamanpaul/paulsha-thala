@@ -91,21 +91,7 @@ pub fn write_claim_facts_fixture_with_gate_records(
         thala_store::write::insert_job(connection, job)?;
     }
     for candidate in &materialized.candidates {
-        if candidate.accepted.as_ref().is_some_and(|acceptance| {
-            acceptance.by_operation.as_ref().is_some_and(|operation| {
-                materialized.git_operations.iter().any(|value| {
-                    &value.id == operation
-                        && value.kind == GitOperationKind::Resync
-                        && matches!(
-                            value.result.as_ref(),
-                            Some(GitOperationResult::Succeeded {
-                                resync: Some(_),
-                                ..
-                            })
-                        )
-                })
-            })
-        }) {
+        if is_operation_generated_candidate(&materialized, candidate) {
             continue;
         }
         let mut identity = candidate.clone();
@@ -135,11 +121,14 @@ pub fn write_claim_facts_fixture_with_gate_records(
     }
     for candidate in &materialized.candidates {
         if let Some(acceptance) = &candidate.accepted {
+            if is_operation_generated_candidate(&materialized, candidate) {
+                continue;
+            }
             thala_store::write::accept_candidate(connection, &candidate.id, acceptance)?;
         }
     }
     for operation in &materialized.git_operations {
-        if !is_resync_result(operation) {
+        if !is_resync_result(operation) && operation.kind != GitOperationKind::Archive {
             thala_store::write::insert_git_operation(connection, operation)?;
         }
     }
@@ -147,6 +136,12 @@ pub fn write_claim_facts_fixture_with_gate_records(
         let mut created = record.clone();
         created.recycled_by = None;
         thala_store::write::insert_candidate_ref(connection, &created)?;
+    }
+    // ArchiveReceipt resolution requires the source candidate's live ref to exist first.
+    for operation in &materialized.git_operations {
+        if operation.kind == GitOperationKind::Archive && !is_resync_result(operation) {
+            thala_store::write::insert_git_operation(connection, operation)?;
+        }
     }
     for operation in &materialized.git_operations {
         if is_resync_result(operation) {
@@ -347,6 +342,35 @@ fn is_resync_result(operation: &GitOperation) -> bool {
                 ..
             })
         )
+}
+
+fn is_operation_generated_candidate(
+    facts: &ClaimFacts,
+    candidate: &thala_domain::candidate::Candidate,
+) -> bool {
+    candidate.accepted.as_ref().is_some_and(|acceptance| {
+        acceptance.by_operation.as_ref().is_some_and(|operation| {
+            facts.git_operations.iter().any(|value| {
+                &value.id == operation
+                    && ((value.kind == GitOperationKind::Resync
+                        && matches!(
+                            value.result.as_ref(),
+                            Some(GitOperationResult::Succeeded {
+                                resync: Some(_),
+                                ..
+                            })
+                        ))
+                        || (value.kind == GitOperationKind::Archive
+                            && matches!(
+                                value.result.as_ref(),
+                                Some(GitOperationResult::Succeeded {
+                                    archive: Some(_),
+                                    ..
+                                })
+                            )))
+            })
+        })
+    })
 }
 
 fn persisted_sequence(connection: &Connection) -> Result<Seq, StoreError> {

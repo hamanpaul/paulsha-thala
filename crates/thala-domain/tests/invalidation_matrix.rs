@@ -72,6 +72,38 @@ fn candidate_evidence_applicability(
         .collect()
 }
 
+fn all_candidate_evidence_applicability(
+    facts: &ClaimFacts,
+) -> Vec<(EvidenceId, EvidenceSubject, Applicability)> {
+    facts
+        .evidence
+        .iter()
+        .filter_map(|evidence| {
+            let EvidenceSubject::Candidate(candidate_id) = &evidence.subject else {
+                return None;
+            };
+            let candidate = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == candidate_id)?;
+            let spec = facts.latest_spec.as_ref().unwrap_or(&facts.spec);
+            let surfaces = candidate.surfaces(spec.content_digest());
+            let pins = facts
+                .plan
+                .as_ref()?
+                .gate_pins
+                .iter()
+                .map(|pin| pin.identity())
+                .collect::<Vec<_>>();
+            Some((
+                evidence.id.clone(),
+                evidence.subject.clone(),
+                evidence_applicability(evidence, &evidence.subject, &surfaces, &pins),
+            ))
+        })
+        .collect()
+}
+
 fn set_latest_authorization(facts: &mut ClaimFacts, latest: Authorization) {
     facts.authorization_latest_version = latest.version;
     facts.latest_authorization = Some(latest);
@@ -1401,17 +1433,22 @@ fn s12_2_row_14_archive_changes_tree_reruns_by_surface() {
     add_claim_budget(&mut facts, "row-14-archive-budget");
     let source = facts.candidates[0].clone();
     let source_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+    let unit_evidence_id = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap()
+        .id
+        .clone();
     let old_plan = facts.plan.clone();
     let running = launch_job(&mut facts, 0);
     facts.jobs[0].input.candidate_input = Some(source.id.clone());
     for evidence in &mut facts.evidence {
         if evidence
-            .criteria
-            .contains(&AcceptanceCriterionId::from("AC-1"))
-        {
-            evidence.required_surfaces =
-                BTreeMap::from([(Surface::WorkDiff, source_surfaces[&Surface::WorkDiff])]);
-        } else if evidence
             .criteria
             .contains(&AcceptanceCriterionId::from("AC-2"))
         {
@@ -1427,8 +1464,8 @@ fn s12_2_row_14_archive_changes_tree_reruns_by_surface() {
         &mut fixture.git,
     );
 
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &fixture.git, &DeterministicFallback);
+    assert!(add_admissible_unit_result(&mut facts, &source, "AC-1"));
+    let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
     let step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => panic!("archive fixture unexpectedly closed: {closure:?}"),
@@ -1455,9 +1492,9 @@ fn s12_2_row_14_archive_changes_tree_reruns_by_surface() {
     assert!(step.diagnostics.iter().any(|diagnostic| matches!(
         diagnostic,
         thala_domain::next_step::Diagnostic::NonApplicableEvidence {
+            evidence,
             reason: NotApplicableReason::SurfaceChanged(Surface::WorkDiff),
-            ..
-        }
+        } if evidence == &unit_evidence_id
     )));
 }
 
@@ -1479,22 +1516,120 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
             .criteria
             .contains(&AcceptanceCriterionId::from("AC-2"))
     });
+    add_archive_review(
+        &mut facts,
+        &child,
+        "row-14-archive-new-review",
+        reviewer_model(),
+    );
+
+    let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
+    let step = match derivation {
+        Derivation::Continue(step) => step,
+        Derivation::Close(closure) => {
+            panic!("archive review fixture unexpectedly closed: {closure:?}")
+        }
+    };
+    assert!(matches!(
+        step.trace.criteria.iter().find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-2")).map(|criterion| &criterion.verdict),
+        Some(CriterionVerdict::Satisfied { evidence }) if evidence == &EvidenceId::from("row-14-archive-new-review")
+    ));
+
+    let mut same_model_fixture = common::fixture();
+    let mut same_model_facts = same_model_fixture.facts;
+    add_claim_budget(&mut same_model_facts, "row-14-same-model-budget");
+    let same_source = same_model_facts.candidates[0].clone();
+    let same_child = add_archive_child(
+        &mut same_model_facts,
+        CandidateOrigin::Archive {
+            from: same_source.id.clone(),
+        },
+        &mut same_model_fixture.git,
+    );
+    remove_criterion_evidence(&mut same_model_facts, "AC-2");
+    add_archive_review(
+        &mut same_model_facts,
+        &same_child,
+        "row-14-same-model-review",
+        builder_model(),
+    );
+    let same_model_derivation = common::assert_paths(
+        &same_model_facts,
+        &same_model_fixture.git,
+        &DeterministicFallback,
+    );
+    let same_model_step = common::continue_step(&same_model_derivation);
+    assert!(matches!(
+        same_model_step
+            .trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-2"))
+            .map(|criterion| &criterion.verdict),
+        Some(CriterionVerdict::Missing)
+    ));
+
+    let mut missing_builder_fixture = common::fixture();
+    let mut missing_builder_facts = missing_builder_fixture.facts;
+    add_claim_budget(&mut missing_builder_facts, "row-14-no-builder-budget");
+    let missing_source = missing_builder_facts.candidates[0].clone();
+    let missing_child = add_archive_child(
+        &mut missing_builder_facts,
+        CandidateOrigin::Archive {
+            from: missing_source.id.clone(),
+        },
+        &mut missing_builder_fixture.git,
+    );
+    remove_criterion_evidence(&mut missing_builder_facts, "AC-2");
+    add_archive_review(
+        &mut missing_builder_facts,
+        &missing_child,
+        "row-14-no-builder-review",
+        reviewer_model(),
+    );
+    missing_builder_facts
+        .jobs
+        .retain(|job| job.agent_model != builder_model());
+    let missing_builder_derivation = common::assert_paths(
+        &missing_builder_facts,
+        &missing_builder_fixture.git,
+        &DeterministicFallback,
+    );
+    let missing_builder_step = common::continue_step(&missing_builder_derivation);
+    assert!(matches!(
+        missing_builder_step
+            .trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-2"))
+            .map(|criterion| &criterion.verdict),
+        Some(CriterionVerdict::Missing)
+    ));
+}
+
+fn add_archive_review(
+    facts: &mut ClaimFacts,
+    child: &Candidate,
+    id: &str,
+    agent_model: AgentModel,
+) {
     let review_ref = JobRef {
-        job: JobId::from("row-14-archive-reviewer"),
+        job: JobId::from(format!("{id}-job")),
         attempt: 1,
     };
     let mut review_job = facts.jobs[0].clone();
     review_job.r#ref = review_ref.clone();
     review_job.stage = StageId::from("arbitrary-review-stage");
     review_job.persona = thala_domain::persona::Persona::Reviewer;
-    review_job.agent_model = reviewer_model();
+    review_job.agent_model = agent_model.clone();
+    review_job.input.candidate_input = Some(child.id.clone());
     review_job.state = JobState::Terminal { collected: true };
     facts.jobs.push(review_job);
     let surfaces = child.surfaces(facts.spec.content_digest()).surfaces;
     facts.evidence.push(
         Evidence::new(
             Evidence {
-                id: "row-14-archive-new-review".into(),
+                id: id.into(),
                 claim: facts.claim.id.clone(),
                 subject: EvidenceSubject::Candidate(child.id.clone()),
                 producer: EvidenceProducer::Reviewer { round: 1 },
@@ -1506,7 +1641,7 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
                 verdict: EvidenceVerdict::Pass,
                 origin: review_ref,
                 provenance: Provenance {
-                    agent_model: reviewer_model(),
+                    agent_model,
                     persona: thala_domain::persona::Persona::Reviewer,
                     workflow_kind: facts.workflow.kind,
                     candidate_origin: None,
@@ -1518,77 +1653,77 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
         )
         .expect("archive child review evidence is valid"),
     );
-
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &fixture.git, &DeterministicFallback);
-    let step = match derivation {
-        Derivation::Continue(step) => step,
-        Derivation::Close(closure) => {
-            panic!("archive review fixture unexpectedly closed: {closure:?}")
-        }
-    };
-    assert!(matches!(
-        step.trace.criteria.iter().find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-2")).map(|criterion| &criterion.verdict),
-        Some(CriterionVerdict::Satisfied { evidence }) if evidence == &EvidenceId::from("row-14-archive-new-review")
-    ));
 }
 
-#[test]
-fn s12_2_row_14_counter_no_phase_or_stage_special_case() {
-    let mut baseline_fixture = fixture();
-    let source = baseline_fixture.facts.candidates[0].clone();
-    launch_job(&mut baseline_fixture.facts, 0);
-    baseline_fixture.facts.jobs[0].input.candidate_input = Some(source.id.clone());
-    let baseline_child = add_archive_child(
-        &mut baseline_fixture.facts,
-        CandidateOrigin::Archive {
-            from: source.id.clone(),
-        },
-        &mut baseline_fixture.git,
-    );
-    let baseline = archive_property_projection(
-        &baseline_fixture.facts,
-        &baseline_fixture.git,
-        &DeterministicFallback,
-    );
-    let baseline_bytes = serde_json::to_vec(&baseline).unwrap();
-
-    for origin_kind in 0..3 {
-        for (persona_index, persona) in [
-            thala_domain::persona::Persona::Reviewer,
-            thala_domain::persona::Persona::Planner,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+// Imported/ChildOutput without a trusted builder remains fail-closed per wp5-dev-03.
+// This property varies all valid parent-bearing origins and both reviewer personas.
+proptest! {
+        #[test]
+        fn s12_2_row_14_counter_no_phase_or_stage_special_case(stage_suffix in "[a-z0-9-]{1,20}", persona_selector in 0u8..2, origin_selector in 0u8..4) {
             let mut fixture = fixture();
             let source = fixture.facts.candidates[0].clone();
+            let builder_ref = source.accepted.as_ref().unwrap().by_job.clone().unwrap();
+            add_claim_budget(&mut fixture.facts, "row-14-property-budget");
             launch_job(&mut fixture.facts, 0);
             fixture.facts.jobs[0].input.candidate_input = Some(source.id.clone());
             let mut child = add_archive_child(
                 &mut fixture.facts,
-                archive_test_origin(origin_kind, &source.id, "T0"),
+                CandidateOrigin::Archive { from: source.id.clone() },
                 &mut fixture.git,
             );
-            assert_eq!(child.id, baseline_child.id);
-            if let Some(builder) = fixture.facts.jobs.first_mut() {
-                builder.stage =
-                    StageId::from(format!("arbitrary-stage-{origin_kind}-{persona_index}"));
+            let baseline_derivation = common::assert_paths(&fixture.facts, &fixture.git, &DeterministicFallback);
+            let baseline = archive_property_projection(&fixture.facts, &baseline_derivation);
+            let stage = StageId::from(format!("property-{stage_suffix}"));
+            let persona = if persona_selector == 0 {
+                thala_domain::persona::Persona::Reviewer
+            } else {
+                thala_domain::persona::Persona::Planner
+            };
+            let review_origins = fixture.facts.evidence.iter()
+                .filter(|evidence| evidence.provenance.persona == thala_domain::persona::Persona::Reviewer)
+                .map(|evidence| (evidence.origin.clone(), evidence.provenance.agent_model.clone()))
+                .collect::<Vec<_>>();
+            for evidence in &mut fixture.facts.evidence {
+                if evidence.provenance.persona == thala_domain::persona::Persona::Reviewer {
+                    evidence.provenance.persona = persona;
+                }
             }
-            if let Some(review) = fixture.facts.evidence.iter_mut().find(|evidence| {
-                evidence
-                    .criteria
-                    .contains(&AcceptanceCriterionId::from("AC-2"))
-            }) {
-                review.provenance.persona = persona;
+            for (origin, agent_model) in review_origins {
+                if let Some(index) = fixture.facts.jobs.iter().position(|job| job.r#ref == origin) {
+                    fixture.facts.jobs[index].persona = persona;
+                    fixture.facts.jobs[index].stage = stage.clone();
+                } else {
+                    let generated_job_index = fixture.facts.jobs.len();
+                    let mut review_job = fixture.facts.jobs[0].clone();
+                    review_job.r#ref = origin;
+                    review_job.persona = persona;
+                    review_job.agent_model = agent_model;
+                    review_job.stage = stage.clone();
+                    review_job.state = JobState::Terminal { collected: true };
+                    review_job.current = false;
+                    if let Some(envelope) = &mut review_job.last_runtime_envelope {
+                        envelope.runtime_instance_id = format!("row14-property-{generated_job_index}");
+                        envelope.pid = 10_000 + generated_job_index as u64;
+                        envelope.process_start_time = generated_job_index as u64 + 1;
+                        envelope.process_group_id = envelope.pid;
+                        envelope.nonce = format!("row14-property-{generated_job_index}");
+                    }
+                    fixture.facts.jobs.push(review_job);
+                }
             }
-            child.lineage.origin = archive_test_origin(origin_kind, &source.id, "T0");
+            // The ArchiveReceipt-backed case remains canonical in both paths;
+            // vary persona and arbitrary stage on that valid persisted fixture.
+            let path_derivation = common::assert_paths(&fixture.facts, &fixture.git, &DeterministicFallback);
+            prop_assert_eq!(archive_property_projection(&fixture.facts, &path_derivation), baseline.clone());
+
+            // CandidateOrigin is varied as a domain property input. The store
+            // path above keeps the ArchiveReceipt-owned Archive origin.
+            child.lineage.origin = archive_test_origin(origin_selector, &source.id, "T0", &builder_ref);
             fixture.facts.candidates.last_mut().unwrap().lineage.origin = child.lineage.origin;
-            let projection =
-                archive_property_projection(&fixture.facts, &fixture.git, &DeterministicFallback);
-            assert_eq!(serde_json::to_vec(&projection).unwrap(), baseline_bytes);
+            let derivation = thala_domain::next_step::derive_next_step(&fixture.facts, &fixture.git, &DeterministicFallback);
+            let projection = archive_property_projection(&fixture.facts, &derivation);
+            prop_assert_eq!(projection, baseline);
         }
-    }
 }
 
 #[test]
@@ -1597,15 +1732,30 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
     let mut facts = fixture.facts;
     let candidates = facts.candidates.clone();
     let evidence = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    let running = launch_job(&mut facts, 0);
+    let before = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
+    let before_step = common::continue_step(&before);
+    let before_source = before_step.trace.reconciled.current_source.clone();
     add_archive_without_tree_change(&mut facts, &mut fixture.git);
     let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
+    let step = common::continue_step(&derivation);
 
     assert_eq!(facts.candidates, candidates);
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
     assert_eq!(
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         evidence
     );
-    assert!(matches!(derivation, Derivation::Continue(_)));
+    assert_eq!(step.trace.reconciled.current_source, before_source);
+    assert_eq!(
+        step.trace.reconciled.running_current,
+        before_step.trace.reconciled.running_current
+    );
+    assert!(step.trace.reconciled.running_current.contains(&running));
 }
 
 #[test]
@@ -1613,6 +1763,35 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
     let mut fixture = fixture();
     let mut facts = fixture.facts;
     let old = facts.candidates[0].clone();
+    let old_ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        old.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("row-16-old-integration-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 1),
+    );
+    let old_ship_surfaces = old_ship
+        .surfaces(&old, facts.spec.content_digest())
+        .surfaces;
+    let old_integration = add_integration_gate_evidence(
+        &mut facts,
+        EvidenceSubject::ShipCandidate(old_ship.id.clone()),
+        BTreeMap::from([
+            (Surface::Base, old_ship_surfaces[&Surface::Base]),
+            (
+                Surface::IntegrationTree,
+                old_ship_surfaces[&Surface::IntegrationTree],
+            ),
+        ]),
+        "row-16-old-integration-pass",
+    );
+    facts.ship_candidates.push(old_ship.clone());
     let old_review = facts
         .evidence
         .iter_mut()
@@ -1667,6 +1846,22 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
             new_base,
         },
     );
+    // Keep evidence bound to the ancestor; derivation must carry it through
+    // the Resync lineage and compare its surfaces against the child.
+    let new_ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        child.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("row-16-new-integration-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 20),
+    );
+    facts.ship_candidates.push(new_ship.clone());
     let build_stage = facts
         .plan
         .as_ref()
@@ -1700,6 +1895,73 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
         Derivation::Close(closure) => panic!("resync fixture unexpectedly closed: {closure:?}"),
     };
     assert_eq!(step.trace.reconciled.current_source, Some(child.id));
+    let child = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == step.trace.reconciled.current_source.clone().unwrap())
+        .unwrap();
+    let mut unit_evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap()
+        .clone();
+    let mut review_evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-2"))
+        })
+        .unwrap()
+        .clone();
+    // The standalone applicability helper compares an evidence row directly
+    // with a subject, so project the ancestor evidence onto the lineage child
+    // after the two-path derivation has verified the actual carry-forward.
+    unit_evidence.subject = EvidenceSubject::Candidate(child.id.clone());
+    review_evidence.subject = EvidenceSubject::Candidate(child.id.clone());
+    let new_surfaces = child.surfaces(facts.spec.content_digest());
+    let pins = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .map(|pin| pin.identity())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        evidence_applicability(
+            &unit_evidence,
+            &EvidenceSubject::Candidate(child.id.clone()),
+            &new_surfaces,
+            &pins
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::Base))
+    );
+    assert_eq!(
+        evidence_applicability(
+            &review_evidence,
+            &EvidenceSubject::Candidate(child.id.clone()),
+            &new_surfaces,
+            &pins
+        ),
+        Applicability::Applicable
+    );
+    let new_ship_surfaces = new_ship.surfaces(child, facts.spec.content_digest());
+    assert_eq!(
+        evidence_applicability(
+            &old_integration,
+            &EvidenceSubject::ShipCandidate(new_ship.id.clone()),
+            &new_ship_surfaces,
+            &pins
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
+    );
     assert!(!step.trace.reconciled.running_current.contains(&old_job));
     assert!(step
         .trace
@@ -1722,6 +1984,26 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
             .map(|criterion| &criterion.verdict),
         Some(CriterionVerdict::Satisfied { .. })
     ));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage { stage, .. } if stage == &StageId::from("unit-gate")
+    )));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage { stage, .. } if stage == &StageId::from("integration-gate")
+    )));
+    assert!(step.trace.producers.iter().all(|producer| !matches!(
+        producer,
+        Producer::Stage { stage, .. } if stage == &StageId::from("review") || stage == &StageId::from("build")
+    )));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+    )));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("integration-gate")
+    )));
 }
 
 #[test]
@@ -1730,6 +2012,12 @@ fn s12_2_row_17_gate_record_added_does_not_move_pin() {
         .accepted_candidate("row-17-tree", "T0")
         .build();
     let plan = facts.plan.clone().unwrap();
+    let candidate_before = facts.candidates[0].clone();
+    let evidence_before = candidate_evidence_applicability(&facts, &candidate_before);
+    let baseline = assert_both_paths(&facts, &DeterministicFallback);
+    let baseline_step = common::continue_step(&baseline);
+    let baseline_source = baseline_step.trace.reconciled.current_source.clone();
+    let baseline_running = baseline_step.trace.reconciled.running_current.clone();
     let mut newest = facts
         .gates
         .iter()
@@ -1755,15 +2043,35 @@ fn s12_2_row_17_gate_record_added_does_not_move_pin() {
         }));
     assert!(!thala_domain::gate::ship_required_gate_ids(&facts.gates)
         .contains(&GateId::from("conventions")));
-    assert_both_paths(&facts, &DeterministicFallback);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = common::continue_step(&derivation);
+    assert_eq!(step.trace.reconciled.current_source, baseline_source);
+    assert_eq!(step.trace.reconciled.running_current, baseline_running);
+    assert_eq!(facts.candidates[0], candidate_before);
+    assert_eq!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0]),
+        evidence_before
+    );
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
 }
 
 #[test]
 fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
-    let facts = thala_testkit::builders::ClaimFactsBuilder::development_m2()
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2()
         .accepted_candidate("row-17b-tree", "T0")
         .build();
     let old_plan = facts.plan.clone().unwrap();
+    let source_before = facts.candidates[0].clone();
+    let evidence_before = candidate_evidence_applicability(&facts, &source_before);
+    let running = launch_job(&mut facts, 0);
+    let baseline = assert_both_paths(&facts, &DeterministicFallback);
+    let baseline_step = common::continue_step(&baseline);
+    let baseline_source = baseline_step.trace.reconciled.current_source.clone();
+    let baseline_running = baseline_step.trace.reconciled.running_current.clone();
     let mut gates = facts.gates.clone();
     let conventions = gates
         .iter_mut()
@@ -1775,13 +2083,41 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
     new_revision.ship_required = true;
     gates.push(new_revision.clone());
     let mut sources = facts.gate_sources.clone();
-    sources.insert(new_revision.identity(), "T0".into());
+    sources.insert(
+        new_revision.identity(),
+        facts.merge_queue.current_tip.clone(),
+    );
+    facts.gates = gates.clone();
+    facts.gate_sources = sources.clone();
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = common::continue_step(&derivation);
+    assert!(step
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    assert_eq!(facts.plan, Some(old_plan.clone()));
+    assert_eq!(facts.plan.as_ref().unwrap().gate_pins, old_plan.gate_pins);
+    assert_eq!(step.trace.reconciled.current_source, baseline_source);
+    assert_eq!(step.trace.reconciled.running_current, baseline_running);
+    assert!(step.trace.reconciled.running_current.contains(&running));
+    assert_eq!(facts.candidates[0], source_before);
+    assert_eq!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0]),
+        evidence_before
+    );
+    assert!(
+        candidate_evidence_applicability(&facts, &facts.candidates[0])
+            .iter()
+            .all(|result| *result == Applicability::Applicable)
+    );
+
     let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {
         SnapshotBody::SkillList(list) => list.clone(),
         _ => unreachable!(),
     };
     let error = thala_domain::plan::validate_plan_against_gates(
-        &old_plan,
+        facts.plan.as_ref().unwrap(),
         None,
         &gates,
         &sources,
@@ -1810,7 +2146,7 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
     assert_eq!(
         thala_domain::plan::validate_plan_against_gates(
             &next,
-            Some(&old_plan),
+            None,
             &gates,
             &sources,
             &|_| true,
@@ -1825,6 +2161,75 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
 #[test]
 fn s12_2_row_18_gate_self_modification_blocks_only_that_gate() {
     let mut facts = facts();
+    let candidate = facts.candidates[0].clone();
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        candidate.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("row-18-integration-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 1),
+    );
+    let ship_surfaces = ship
+        .surfaces(&candidate, facts.spec.content_digest())
+        .surfaces;
+    let integration = add_integration_gate_evidence(
+        &mut facts,
+        EvidenceSubject::ShipCandidate(ship.id.clone()),
+        BTreeMap::from([
+            (Surface::Base, ship_surfaces[&Surface::Base]),
+            (
+                Surface::IntegrationTree,
+                ship_surfaces[&Surface::IntegrationTree],
+            ),
+        ]),
+        "row-18-integration-pass",
+    );
+    facts.ship_candidates.push(ship.clone());
+    launch_job(&mut facts, 0);
+    facts.jobs[0].input.candidate_input = Some(candidate.id.clone());
+    add_claim_budget(&mut facts, "row-18-running-budget");
+    let pins = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .map(|pin| pin.identity())
+        .collect::<Vec<_>>();
+    let integration_applicability_before = evidence_applicability(
+        &integration,
+        &EvidenceSubject::ShipCandidate(ship.id.clone()),
+        &ship.surfaces(&candidate, facts.spec.content_digest()),
+        &pins,
+    );
+    let before_derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let before = common::continue_step(&before_derivation);
+    let before_running = before.trace.reconciled.running_current.clone();
+    assert!(matches!(
+        before
+            .trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
+            .map(|criterion| &criterion.verdict),
+        Some(CriterionVerdict::Satisfied { .. })
+    ));
+    assert!(matches!(
+        before
+            .trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-3"))
+            .map(|criterion| &criterion.verdict),
+        Some(CriterionVerdict::Satisfied { .. })
+    ));
+
     facts
         .gates
         .iter_mut()
@@ -1832,10 +2237,17 @@ fn s12_2_row_18_gate_self_modification_blocks_only_that_gate() {
         .unwrap()
         .implementation_paths
         .insert("scripts/unit/".into());
-    let candidate = facts.candidates[0].id.clone();
     facts
-        .candidate_touched_paths
-        .insert(candidate, BTreeSet::from(["scripts/unit/check.sh".into()]));
+        .gates
+        .iter_mut()
+        .find(|gate| gate.id == GateId::from("integration"))
+        .unwrap()
+        .implementation_paths
+        .insert("ci/integration/".into());
+    facts.candidate_touched_paths.insert(
+        candidate.id.clone(),
+        BTreeSet::from(["scripts/unit/check.sh".into()]),
+    );
 
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let step = match derivation {
@@ -1844,6 +2256,16 @@ fn s12_2_row_18_gate_self_modification_blocks_only_that_gate() {
             panic!("gate modification fixture unexpectedly closed: {closure:?}")
         }
     };
+    assert_eq!(step.trace.reconciled.running_current, before_running);
+    assert_eq!(
+        evidence_applicability(
+            &integration,
+            &EvidenceSubject::ShipCandidate(ship.id.clone()),
+            &ship.surfaces(&candidate, facts.spec.content_digest()),
+            &pins,
+        ),
+        integration_applicability_before
+    );
     assert!(matches!(
         step.trace
             .criteria
@@ -1865,6 +2287,14 @@ fn s12_2_row_18_gate_self_modification_blocks_only_that_gate() {
         thala_domain::next_step::Diagnostic::GateImplementationTouched { gate, .. }
             if gate == &GateId::from("unit")
     )));
+    assert!(matches!(
+        step.trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-3"))
+            .map(|criterion| &criterion.verdict),
+        Some(CriterionVerdict::Satisfied { .. })
+    ));
 }
 
 #[test]
@@ -1873,8 +2303,46 @@ fn s12_2_row_19_selection_does_not_change_applicability() {
         .accepted_candidate("row-19-tree-a", "T0")
         .accepted_candidate("row-19-tree-b", "T0")
         .build();
-    let before = candidate_evidence_applicability(&facts, &facts.candidates[0]);
+    facts.candidates[0].accepted.as_mut().unwrap().seq = Seq(50);
+    facts.candidates[1].accepted.as_mut().unwrap().seq = Seq(40);
+    let source_a = facts.candidates[0].id.clone();
     let selected_candidate = facts.candidates[1].id.clone();
+    let spec_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .unwrap()
+        .clone();
+    let mut spec_job = facts.jobs[0].clone();
+    spec_job.r#ref = JobRef {
+        job: JobId::from("row-19-spec-running"),
+        attempt: 1,
+    };
+    spec_job.stage = spec_stage.id.clone();
+    spec_job.persona = thala_domain::persona::Persona::Builder;
+    spec_job.agent_model = builder_model();
+    spec_job.input.candidate_input = None;
+    spec_job.input.expected_build = None;
+    spec_job.stage_contract_digest = spec_stage.contract_digest();
+    facts.jobs.push(spec_job);
+    let spec_job_index = facts.jobs.len() - 1;
+    let spec_job_ref = launch_job(&mut facts, spec_job_index);
+    add_claim_budget(&mut facts, "row-19-selection-budget");
+    let baseline_applicability = all_candidate_evidence_applicability(&facts);
+    let baseline = assert_both_paths(&facts, &DeterministicFallback);
+    let baseline_step = common::continue_step(&baseline);
+    assert_eq!(
+        baseline_step.trace.reconciled.current_source,
+        Some(source_a.clone())
+    );
+    assert!(baseline_step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&spec_job_ref));
     let considered = facts
         .candidates
         .iter()
@@ -1891,17 +2359,26 @@ fn s12_2_row_19_selection_does_not_change_applicability() {
         },
         seq: Seq(facts.observed_seq.0 + 1),
     });
-    let after = candidate_evidence_applicability(&facts, &facts.candidates[0]);
-
-    assert_eq!(before, after);
-    let derivation = assert_both_paths(&facts, &DeterministicFallback);
     assert_eq!(
-        common::continue_step(&derivation)
-            .trace
-            .reconciled
-            .current_source,
+        all_candidate_evidence_applicability(&facts),
+        baseline_applicability
+    );
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = common::continue_step(&derivation);
+    assert_eq!(
+        step.trace.reconciled.current_source,
         Some(selected_candidate)
     );
+    assert_ne!(step.trace.reconciled.current_source, Some(source_a));
+    assert_eq!(
+        step.trace.reconciled.running_current,
+        baseline_step.trace.reconciled.running_current
+    );
+    assert!(step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&spec_job_ref));
 }
 
 #[test]
@@ -2007,6 +2484,8 @@ fn s12_2_row_20_build_id_mismatch_history_only() {
 
 #[test]
 fn s12_2_row_21_gate_pin_downgrade_unflagged_is_plan_invalid() {
+    // This validator fixture supplies the previous revision directly. Production ClaimFacts
+    // carries only the current plan; store adopt_plan owns the previous-plan comparison (wp5-dev-06).
     let fixture = fixture();
     let current = fixture.facts.plan.clone().unwrap();
     let mut previous = current.clone();
@@ -2068,7 +2547,8 @@ fn append_archive_operation(
     thala_domain::ids::OperationId,
     thala_domain::git_operation::GitOperationResult,
 ) {
-    use thala_domain::git_operation::{GitOperation, GitOperationKind};
+    use thala_domain::candidate::CandidateRefRecord;
+    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
     use thala_domain::ids::OperationId;
     use thala_domain::ports::GitOperationPort;
 
@@ -2078,8 +2558,37 @@ fn append_archive_operation(
         CandidateIdentity::Blob { .. } => unreachable!("Archive fixture source is a Git candidate"),
     };
     let source_commit = git.commit(&[], source_tree);
+    let ref_operation_id = OperationId::from("wp7-archive-source-ref");
+    let ref_name = format!("refs/thala/candidates/{}/{}", facts.claim.id, source.id);
+    let mut ref_operation = GitOperation {
+        id: ref_operation_id.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(facts.observed_seq.0 + 1),
+        result: None,
+    };
+    git.bind_operation_ref(&ref_operation_id, &ref_name);
+    let ref_result = git
+        .execute(&ref_operation)
+        .expect("SimGit creates the source candidate ref");
+    assert!(matches!(ref_result, GitOperationResult::Succeeded { .. }));
+    ref_operation.result = Some(ref_result);
+    facts.git_operations.push(ref_operation);
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: source.id.clone(),
+        ref_name,
+        created_by: ref_operation_id,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
     let operation_id = OperationId::from("wp7-archive-operation");
-    let seq = Seq(facts.observed_seq.0 + 1);
+    let seq = Seq(facts.observed_seq.0 + 2);
     let mut operation = GitOperation {
         id: operation_id.clone(),
         claim: facts.claim.id.clone(),
@@ -2189,6 +2698,7 @@ fn archive_test_origin(
     kind: u8,
     parent: &thala_domain::ids::CandidateId,
     base: &str,
+    builder: &JobRef,
 ) -> CandidateOrigin {
     match kind {
         0 => CandidateOrigin::Archive {
@@ -2198,20 +2708,16 @@ fn archive_test_origin(
             from: parent.clone(),
             new_base: base.into(),
         },
-        _ => CandidateOrigin::ConflictResolution {
+        2 => CandidateOrigin::ConflictResolution {
             from: parent.clone(),
             ship_candidate: thala_domain::ids::ShipCandidateId::from("archive-counter-ship"),
         },
+        _ => CandidateOrigin::JobOutput(builder.clone()),
     }
 }
 
-fn archive_property_projection(
-    facts: &ClaimFacts,
-    git: &SimGit,
-    judgment: &dyn thala_domain::ports::JudgmentPort,
-) -> serde_json::Value {
-    let derivation = thala_domain::next_step::derive_next_step(facts, git, judgment);
-    let step = common::continue_step(&derivation);
+fn archive_property_projection(facts: &ClaimFacts, derivation: &Derivation) -> serde_json::Value {
+    let step = common::continue_step(derivation);
     serde_json::to_value((
         facts.plan.clone(),
         step.trace.reconciled.current_source.clone(),
@@ -2220,4 +2726,78 @@ fn archive_property_projection(
         step.trace.reconciled.running_current.clone(),
     ))
     .unwrap()
+}
+
+fn add_admissible_unit_result(
+    facts: &mut ClaimFacts,
+    candidate: &Candidate,
+    criterion: &str,
+) -> bool {
+    use thala_domain::evidence::evidence_admissible;
+    use thala_domain::ids::BuildId;
+    use thala_domain::job::{JobOutcome, JobResult, JobResultBinding};
+
+    let evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from(criterion))
+        })
+        .expect("fixture includes the criterion evidence")
+        .clone();
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap();
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = evidence.origin.clone();
+    origin.stage = stage.id.clone();
+    origin.persona = thala_domain::persona::Persona::Reviewer;
+    origin.agent_model = evidence.provenance.agent_model.clone();
+    origin.stage_contract_digest = stage.contract_digest();
+    origin.input.candidate_input = Some(candidate.id.clone());
+    let build = BuildId::of_candidate(&candidate.identity);
+    origin.input.expected_build = Some(build);
+    origin.state = JobState::Terminal { collected: true };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "row-14-unit-origin-runtime".into(),
+        pid: 42,
+        process_start_time: 7,
+        process_group_id: 42,
+        nonce: "row-14-unit-origin".into(),
+    };
+    origin.last_runtime_envelope = Some(runtime.clone());
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: evidence.origin.clone(),
+            stage_contract_digest: origin.stage_contract_digest,
+            input_manifest_digest: origin.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: origin.agent_model.clone(),
+            actual_build: Some(build),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"fixture": true}),
+        },
+        used_skills: Vec::new(),
+        result_seq: facts.observed_seq,
+        terminal_exit: Some(0),
+    };
+    let acceptance = thala_domain::job::accept_job_result(&origin, &result);
+    let admissible = evidence_admissible(
+        &evidence,
+        &origin,
+        &[(result.clone(), acceptance)],
+        &facts.gates,
+    )
+    .is_ok();
+    facts.jobs.push(origin);
+    facts.pending_results.push(result);
+    admissible
 }

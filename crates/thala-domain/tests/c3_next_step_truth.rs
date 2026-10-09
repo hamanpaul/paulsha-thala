@@ -628,6 +628,68 @@ fn c3_m2_resync_operation_has_render_text() {
 }
 
 #[test]
+fn c3_m2_new_question_and_skill_blockers_have_render_text() {
+    let trace = DerivationTrace {
+        reconciled: ReconcileSummary {
+            applied_results: Vec::new(),
+            history_only: Vec::new(),
+            pending_git_ops: Vec::new(),
+            target_moved_to: None,
+            merge_reconciliation: None,
+            current_tip: thala_domain::ids::CommitId::from("T0"),
+            current_source: None,
+            active_ship: None,
+            children_terminal: Default::default(),
+            running_current: Vec::new(),
+            retry_counts: Default::default(),
+            adversarial_rounds: 0,
+        },
+        definitions: thala_domain::next_step::DefinitionStatus {
+            ok: true,
+            problems: Vec::new(),
+            low_confidence: Vec::new(),
+        },
+        criteria: Vec::new(),
+        producers: Vec::new(),
+        authorized: Vec::new(),
+        removed: Vec::new(),
+        scheduled: Vec::new(),
+        judgments: Vec::new(),
+        queue_event: None,
+        derived_approval: None,
+    };
+    let step = NextStep::new(
+        NextAction::Blocked {
+            reason: BlockedReason::RequiredSkillMissing {
+                name: "missing-digest".into(),
+            },
+        },
+        vec![
+            NextAction::Blocked {
+                reason: BlockedReason::RequiredSkillInvalid {
+                    name: "fixture-skill".into(),
+                },
+            },
+            NextAction::AskMainAgent(Question::FindingDisposition {
+                evidence: EvidenceId::from("finding-evidence"),
+                finding: "finding-1".into(),
+            }),
+        ],
+        Vec::new(),
+        trace,
+    );
+
+    assert_eq!(
+        thala_domain::projection::next_step_view(&step).actions,
+        [
+            "目前受阻：缺少必要 skill missing-digest",
+            "目前受阻：必要 skill fixture-skill 無效",
+            "請主 agent 決定發現事項 finding-1 的處置",
+        ]
+    );
+}
+
+#[test]
 fn c3_1338_restart_reconcile_has_exit() {
     let mut fixture = fixture();
     fixture.facts.evidence.retain(|evidence| {

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::candidate::{SubjectSurfaces, Surface};
 use thala_domain::evidence::{
     evidence_applicability, Applicability, Evidence, EvidenceProducer, EvidenceSubject,
@@ -285,14 +285,13 @@ fn c1_1339_pr_snapshot_changes_no_mismatch() {
 }
 
 #[test]
-fn c1_1259_archive_tree_change_preserves_authority() {
+fn c1_1259_archive_surface_rerun_is_mechanical() {
     use thala_domain::candidate::{
         AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
     };
-    use thala_domain::git_operation::{
-        ArchiveReceipt, GitOperation, GitOperationKind, GitOperationResult,
-    };
-    use thala_domain::ids::{CommitId, OperationId, TreeId, WorkDiffId};
+    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::ids::{OperationId, TreeId, WorkDiffId};
+    use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 
     let mut fixture = fixture();
     let authority = thala_domain::claim::Claim::authority_digest(
@@ -300,37 +299,84 @@ fn c1_1259_archive_tree_change_preserves_authority() {
         &fixture.facts.authorization,
     );
     let source = fixture.facts.candidates[0].clone();
-    let operation_id = OperationId::from("c1-1259-archive-operation");
-    let receipt = ArchiveReceipt {
-        commit: CommitId::from("c1-1259-archive-commit"),
-        tree: TreeId::from("c1-1259-archive-tree"),
-        work_diff: WorkDiffId::from("c1-1259-archive-work-diff"),
-        touched_paths: BTreeSet::from(["docs/renamed.md".to_owned()]),
+    let source_tree = match &source.identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
     };
-    let requested_seq = Seq(fixture.facts.observed_seq.0 + 1);
-    fixture.facts.git_operations.push(GitOperation {
+    let source_commit = fixture.git.commit(&[], source_tree);
+    let ref_operation_id = OperationId::from("c1-1259-source-ref");
+    let ref_name = format!(
+        "refs/thala/candidates/{}/{}",
+        fixture.facts.claim.id, source.id
+    );
+    let mut ref_operation = GitOperation {
+        id: ref_operation_id.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(fixture.facts.observed_seq.0 + 1),
+        result: None,
+    };
+    fixture.git.bind_operation_ref(&ref_operation_id, &ref_name);
+    let ref_result = fixture.git.execute(&ref_operation).unwrap();
+    assert!(matches!(ref_result, GitOperationResult::Succeeded { .. }));
+    ref_operation.result = Some(ref_result);
+    fixture.facts.git_operations.push(ref_operation);
+    fixture
+        .facts
+        .candidate_refs
+        .push(thala_domain::candidate::CandidateRefRecord {
+            claim: fixture.facts.claim.id.clone(),
+            candidate: source.id.clone(),
+            ref_name,
+            created_by: ref_operation_id,
+            recycled_by: None,
+            retain_until_unix: None,
+        });
+
+    let operation_id = OperationId::from("c1-1259-archive-operation");
+    fixture.git.set_archive_tree_for_operation(
+        &operation_id,
+        TreeId::from("c1-1259-archive-tree"),
+        WorkDiffId::from("c1-1259-archive-work-diff"),
+        BTreeSet::from(["docs/renamed.md".to_owned()]),
+    );
+    let requested_seq = Seq(fixture.facts.observed_seq.0 + 2);
+    let mut operation = GitOperation {
         id: operation_id.clone(),
         claim: fixture.facts.claim.id.clone(),
         kind: GitOperationKind::Archive,
-        expected_source: None,
+        expected_source: Some(source_commit),
         expected_target: None,
         strategy: None,
         expected_result: None,
         ship_candidate: None,
         requested_seq,
-        result: Some(GitOperationResult::Succeeded {
-            receipt: None,
-            ship_candidate: None,
-            pr_number: None,
-            archive: Some(receipt.clone()),
-            completed_seq: Seq(requested_seq.0 + 1),
-            resync: None,
-        }),
-    });
+        result: None,
+    };
+    let archive_result = fixture.git.execute(&operation).unwrap();
+    let (receipt, completed_seq) = match &archive_result {
+        GitOperationResult::Succeeded {
+            archive: Some(receipt),
+            completed_seq,
+            ..
+        } => (receipt.clone(), *completed_seq),
+        other => panic!("SimGit Archive must return a changed-tree receipt: {other:?}"),
+    };
+    assert_eq!(
+        fixture.git.tree_of(&receipt.commit),
+        Some(receipt.tree.clone())
+    );
+    operation.result = Some(archive_result);
+    fixture.facts.git_operations.push(operation);
     let accepted = AcceptanceRecord::new(
         None,
         Some(operation_id),
-        Seq(source.accepted.as_ref().unwrap().seq.0 + 10),
+        completed_seq,
         CandidateChecks {
             commit_exists: true,
             lineage_ok: true,
@@ -340,34 +386,125 @@ fn c1_1259_archive_tree_change_preserves_authority() {
         },
     )
     .expect("Archive candidate acceptance is attributed to the operation");
-    let base = match &source.identity {
-        CandidateIdentity::Git { base, .. } => base.clone(),
-        CandidateIdentity::Blob { .. } => unreachable!("the fixture source is a Git candidate"),
-    };
     let child = Candidate::new(
         source.claim.clone(),
         CandidateIdentity::Git {
             tree: receipt.tree,
-            base,
+            base: match &source.identity {
+                CandidateIdentity::Git { base, .. } => base.clone(),
+                CandidateIdentity::Blob { .. } => unreachable!(),
+            },
             work_diff: receipt.work_diff,
         },
         source.spec_version,
         Lineage {
-            parent: Some(source.id),
+            parent: Some(source.id.clone()),
             origin: CandidateOrigin::Archive {
-                from: fixture.facts.candidates[0].id.clone(),
+                from: source.id.clone(),
             },
         },
         Some(accepted),
     );
-    fixture.facts.candidates.push(child);
-
+    fixture
+        .facts
+        .candidate_touched_paths
+        .insert(child.id.clone(), receipt.touched_paths);
+    fixture.facts.candidates.push(child.clone());
+    let child_surfaces = child.surfaces(fixture.facts.spec.content_digest()).surfaces;
+    for evidence in &mut fixture.facts.evidence {
+        if evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+        {
+            evidence.required_surfaces =
+                BTreeMap::from([(Surface::Spec, child_surfaces[&Surface::Spec])]);
+        }
+    }
+    ensure_claim_budget(&mut fixture.facts);
+    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+    let step = continue_step(&derivation);
     assert_eq!(
         thala_domain::claim::Claim::authority_digest(
             &fixture.facts.spec,
-            &fixture.facts.authorization,
+            &fixture.facts.authorization
         ),
-        authority,
-        "an Archive tree change does not change claim authority"
+        authority
     );
+    let pins = fixture
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .map(|pin| pin.identity())
+        .collect::<Vec<_>>();
+    let child_surfaces = child.surfaces(fixture.facts.spec.content_digest());
+    let ac1 = fixture
+        .facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap();
+    let ac2 = fixture
+        .facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-2"))
+        })
+        .unwrap();
+    let mut projected_ac1 = ac1.clone();
+    projected_ac1.subject = EvidenceSubject::Candidate(child.id.clone());
+    let mut projected_ac2 = ac2.clone();
+    projected_ac2.subject = EvidenceSubject::Candidate(child.id.clone());
+    assert_eq!(
+        evidence_applicability(
+            &projected_ac1,
+            &EvidenceSubject::Candidate(child.id.clone()),
+            &child_surfaces,
+            &pins
+        ),
+        Applicability::NotApplicable(thala_domain::evidence::NotApplicableReason::SurfaceChanged(
+            Surface::WorkDiff
+        ))
+    );
+    assert_eq!(
+        evidence_applicability(
+            &projected_ac2,
+            &EvidenceSubject::Candidate(child.id.clone()),
+            &child_surfaces,
+            &pins
+        ),
+        Applicability::Applicable
+    );
+    assert!(step.diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic,
+        thala_domain::next_step::Diagnostic::NonApplicableEvidence { evidence, reason: thala_domain::evidence::NotApplicableReason::SurfaceChanged(Surface::WorkDiff) }
+            if evidence == &ac1.id
+    )));
+    assert!(matches!(
+        step.trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
+            .map(|criterion| &criterion.verdict),
+        Some(thala_domain::next_step::CriterionVerdict::Missing)
+    ));
+    assert!(matches!(
+        step.trace
+            .criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-2"))
+            .map(|criterion| &criterion.verdict),
+        Some(thala_domain::next_step::CriterionVerdict::Satisfied { .. })
+    ));
+
+    assert_eq!(completed_seq, child.accepted.as_ref().unwrap().seq);
 }

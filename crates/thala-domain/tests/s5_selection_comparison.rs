@@ -1,0 +1,645 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use thala_domain::authorization::{AgentModel, IndependenceRequirement};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::candidate::{Candidate, CandidateIdentity, Surface};
+use thala_domain::decision::{Decision, DecisionKind};
+use thala_domain::digest::Digest;
+use thala_domain::evidence::{
+    evidence_applicability, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict,
+    Provenance,
+};
+use thala_domain::facts::ClaimFacts;
+use thala_domain::ids::{
+    AcceptanceCriterionId, BudgetId, CandidateId, ChildName, ClaimId, DecisionId, EvidenceId,
+    JobId, Seq, StageId,
+};
+use thala_domain::job::{JobRef, JobState};
+use thala_domain::next_step::{NextAction, Question};
+use thala_domain::persona::Persona;
+use thala_domain::plan::{AcceptanceProducer, GatePin, Stage, StageInput, StageOutput};
+use thala_domain::projection::{independent_review_count, workflow_progress, WorkflowProgress};
+use thala_domain::spec::VerificationKind;
+use thala_domain::workflow::{
+    ArtifactEvidenceBinding, BindingSource, ComparisonSchedule, FanIn, FanInSet, KindParams,
+    ProducerInput, ProducerOutput, ProducerRole, SelectionContract, Workflow, WorkflowKind,
+};
+use thala_testkit::builders::{assert_both_paths, ClaimFactsBuilder};
+use thala_testkit::judgment_stub::JudgmentStub;
+
+fn continue_step(
+    derivation: &thala_domain::next_step::Derivation,
+) -> &thala_domain::next_step::NextStep {
+    match derivation {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(closure) => {
+            panic!("expected an open claim, got {closure:?}")
+        }
+    }
+}
+
+fn workflow(kind: WorkflowKind) -> Workflow {
+    let (params, fan_in) = match kind {
+        WorkflowKind::GenerateSelect => (
+            KindParams::GenerateSelect {
+                generators: 3,
+                selection: SelectionContract {
+                    selector: "review".into(),
+                    criteria: vec![AcceptanceCriterionId::from("AC-2")],
+                },
+            },
+            FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Producers]),
+            },
+        ),
+        WorkflowKind::CompareTournament => (
+            KindParams::CompareTournament {
+                comparisons: ComparisonSchedule::RoundRobin,
+            },
+            FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Reviews]),
+            },
+        ),
+        WorkflowKind::CrossValidation => (
+            KindParams::CrossValidation {
+                required_independent_reviews: 2,
+                independence: IndependenceRequirement::DifferentAgentModel,
+            },
+            FanIn::AllOf {
+                of: BTreeSet::from([FanInSet::Reviews]),
+            },
+        ),
+        _ => panic!("fixture requires a selection or cross-review workflow"),
+    };
+    Workflow {
+        kind,
+        version: 1,
+        producers: vec![
+            ProducerRole {
+                name: "build".into(),
+                persona: Persona::Builder,
+                input: ProducerInput::Spec,
+                output: ProducerOutput::Candidate,
+            },
+            ProducerRole {
+                name: "review".into(),
+                persona: Persona::Reviewer,
+                input: ProducerInput::AllProducers,
+                output: ProducerOutput::Review,
+            },
+        ],
+        children: Vec::new(),
+        fan_in,
+        params,
+        bindings: vec![ArtifactEvidenceBinding {
+            from: BindingSource::Producer("review".into()),
+            satisfies: vec![AcceptanceCriterionId::from("AC-2")],
+        }],
+    }
+}
+
+fn facts_with_candidates(kind: WorkflowKind, count: usize) -> ClaimFacts {
+    let mut builder = ClaimFactsBuilder::development_m2();
+    for index in 0..count {
+        builder = builder.accepted_candidate(&format!("tree-{index}"), "T0");
+    }
+    let mut facts = builder.build();
+    let workflow = workflow(kind);
+    facts.claim.workflow = workflow.identity();
+    facts.workflow = workflow.clone();
+    facts.plan.as_mut().unwrap().workflow = workflow.identity();
+    if !facts
+        .budgets
+        .iter()
+        .any(|budget| budget.scope == BudgetScope::Claim)
+    {
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("selection-fixture-claim-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+        );
+    }
+    facts
+}
+
+fn add_selector_job(facts: &mut ClaimFacts, evidence: &Evidence) {
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let mut job = facts.jobs[0].clone();
+    job.r#ref = evidence.origin.clone();
+    job.stage = stage.id.clone();
+    job.persona = Persona::Reviewer;
+    job.agent_model = evidence.provenance.agent_model.clone();
+    job.stage_contract_digest = stage.contract_digest();
+    job.state = JobState::Terminal { collected: true };
+    facts.jobs.retain(|existing| existing.r#ref != job.r#ref);
+    facts.jobs.push(job);
+}
+
+fn selection_evidence(facts: &ClaimFacts, candidate: &Candidate) -> Evidence {
+    facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence.subject == EvidenceSubject::Candidate(candidate.id.clone())
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+        })
+        .unwrap()
+        .clone()
+}
+
+fn selection_decision(facts: &ClaimFacts, selected: &CandidateId) -> Decision {
+    Decision {
+        id: DecisionId::from("candidate-selection"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateSelected {
+            selected: selected.clone(),
+            considered: facts
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id.clone())
+                .collect(),
+            selection_evidence: BTreeSet::new(),
+            spec_version: facts.spec.version,
+        },
+        seq: Seq(500),
+    }
+}
+
+fn pair_evidence(
+    facts: &ClaimFacts,
+    left: &Candidate,
+    right: &Candidate,
+    id: &str,
+    winner: &Candidate,
+) -> Evidence {
+    let (left, right) = if left.id < right.id {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    let subject = EvidenceSubject::candidate_pair(left.id.clone(), right.id.clone()).unwrap();
+    let left_diff = match &left.identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff,
+        CandidateIdentity::Blob { .. } => panic!("fixture candidates are git based"),
+    };
+    let right_diff = match &right.identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff,
+        CandidateIdentity::Blob { .. } => panic!("fixture candidates are git based"),
+    };
+    Evidence {
+        id: EvidenceId::from(id),
+        claim: facts.claim.id.clone(),
+        subject,
+        producer: EvidenceProducer::Reviewer { round: 1 },
+        criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
+        required_surfaces: BTreeMap::from([
+            (Surface::WorkDiff, Digest::of(&(left_diff, right_diff))),
+            (Surface::Spec, facts.spec.content_digest()),
+        ]),
+        verdict: EvidenceVerdict::Preferred {
+            winner: winner.id.clone(),
+        },
+        origin: JobRef {
+            job: JobId::from(format!("job-{id}")),
+            attempt: 1,
+        },
+        provenance: Provenance {
+            agent_model: AgentModel {
+                harness: "reviewer-harness".into(),
+                model: "reviewer-model".into(),
+            },
+            persona: Persona::Reviewer,
+            workflow_kind: facts.workflow.kind,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: true,
+    }
+}
+
+fn add_review_job(facts: &mut ClaimFacts, evidence: &Evidence, model: AgentModel) {
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let mut job = facts.jobs[0].clone();
+    job.r#ref = evidence.origin.clone();
+    job.stage = stage.id.clone();
+    job.persona = Persona::Reviewer;
+    job.agent_model = model;
+    job.stage_contract_digest = stage.contract_digest();
+    job.state = JobState::Terminal { collected: true };
+    facts.jobs.retain(|existing| existing.r#ref != job.r#ref);
+    facts.jobs.push(job);
+}
+
+fn review_evidence(facts: &ClaimFacts, id: &str, model: AgentModel) -> Evidence {
+    let candidate = &facts.candidates[0];
+    let mut evidence = selection_evidence(facts, candidate);
+    evidence.id = EvidenceId::from(id);
+    evidence.origin = JobRef {
+        job: JobId::from(format!("job-{id}")),
+        attempt: 1,
+    };
+    evidence.provenance.agent_model = model;
+    evidence
+}
+
+#[test]
+fn s5_4_kind4_without_selection_asks_main_agent() {
+    let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let before = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(
+        continue_step(&before).actions().iter().any(|action| {
+            matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
+        }),
+        "selector stage is dispatched before a selection decision: {:?}",
+        continue_step(&before).actions()
+    );
+
+    let candidate = facts.candidates[0].clone();
+    let selector_evidence = selection_evidence(&facts, &candidate);
+    add_selector_job(&mut facts, &selector_evidence);
+    let after = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(continue_step(&after).actions().iter().any(|action| {
+        matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered }) if considered.len() == 3)
+    }), "accepted selector evidence leads to an explicit main-agent choice");
+}
+
+#[test]
+fn s5_4_selection_decision_sets_progress_selected() {
+    let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let selected = facts.candidates[1].id.clone();
+    facts.decisions.push(selection_decision(&facts, &selected));
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Candidates {
+            count: 3,
+            selected: Some(selected.clone()),
+        }
+    );
+
+    let DecisionKind::CandidateSelected {
+        selected: persisted_selected,
+        considered,
+        ..
+    } = &facts.decisions.last().unwrap().kind
+    else {
+        unreachable!("fixture stores the candidate selection decision")
+    };
+    assert_eq!(persisted_selected, &selected);
+    assert_eq!(
+        considered
+            .iter()
+            .filter(|candidate| *candidate != persisted_selected)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn s5_4_selection_does_not_change_evidence_validity() {
+    let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let pins = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .map(GatePin::identity)
+        .collect::<Vec<_>>();
+    let applicability = |facts: &ClaimFacts| {
+        facts
+            .evidence
+            .iter()
+            .map(|evidence| {
+                let candidate = facts
+                    .candidates
+                    .iter()
+                    .find(|candidate| {
+                        evidence.subject == EvidenceSubject::Candidate(candidate.id.clone())
+                    })
+                    .unwrap();
+                let surfaces = thala_domain::candidate::SubjectSurfaces::new(
+                    candidate.surfaces(facts.spec.content_digest()).surfaces,
+                    facts.observed_seq,
+                );
+                evidence_applicability(evidence, &evidence.subject, &surfaces, &pins)
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = applicability(&facts);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let selected = facts.candidates[1].id.clone();
+    facts.decisions.push(selection_decision(&facts, &selected));
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(applicability(&facts), before);
+}
+
+#[test]
+fn s5_5_round_robin_done_counts_only_scheduled_pairs() {
+    let mut facts = facts_with_candidates(WorkflowKind::CompareTournament, 3);
+    let accepted = facts.candidates.iter().take(2).cloned().collect::<Vec<_>>();
+    let unscheduled = facts.candidates[2].clone();
+    facts.candidates[2].accepted = None;
+    let first = &accepted[0];
+    let second = &accepted[1];
+    let preferred = pair_evidence(&facts, first, second, "preferred-scheduled", first);
+    facts.evidence.push(preferred.clone());
+    let duplicate = Evidence {
+        id: EvidenceId::from("preferred-scheduled-duplicate"),
+        origin: JobRef {
+            job: JobId::from("job-preferred-scheduled-duplicate"),
+            attempt: 1,
+        },
+        ..preferred
+    };
+    facts.evidence.push(duplicate);
+    let off_schedule = pair_evidence(&facts, first, &unscheduled, "preferred-unscheduled", first);
+    facts.evidence.push(off_schedule);
+
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Comparisons {
+            done: 1,
+            required: 1
+        }
+    );
+}
+
+#[test]
+fn s5_5_single_elimination_winner_derived_then_asked() {
+    let mut facts = facts_with_candidates(WorkflowKind::CompareTournament, 3);
+    if let KindParams::CompareTournament { comparisons } = &mut facts.workflow.params {
+        *comparisons = ComparisonSchedule::SingleElimination;
+    }
+    facts.claim.workflow = facts.workflow.identity();
+    facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+    let mut candidates = facts.candidates.clone();
+    candidates.sort_by(|left, right| left.id.cmp(&right.id));
+    let first_winner = candidates[0].clone();
+    let second = candidates[1].clone();
+    let bye = candidates[2].clone();
+    facts.evidence.push(pair_evidence(
+        &facts,
+        &candidates[0],
+        &candidates[1],
+        "round-one",
+        &first_winner,
+    ));
+    facts.evidence.push(pair_evidence(
+        &facts,
+        &first_winner,
+        &bye,
+        "round-two",
+        &first_winner,
+    ));
+
+    let derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(continue_step(&derivation).actions().iter().any(|action| {
+        matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered }) if considered == &BTreeSet::from([first_winner.id.clone()]))
+    }), "the bracket winner is derived before the main agent is asked to select it");
+    assert_ne!(first_winner.id, second.id);
+}
+
+#[test]
+fn s5_5_preferred_on_non_pair_subject_rejected() {
+    let value = serde_json::json!({
+        "id":"preferred-invalid",
+        "claim":"claim",
+        "subject":{"candidate":"candidate-a"},
+        "producer":{"reviewer":{"round":1}},
+        "criteria":[],
+        "required_surfaces":{},
+        "verdict":{"preferred":{"winner":"candidate-a"}},
+        "origin":{"job":"review","attempt":1},
+        "provenance":{
+            "agent_model":{"harness":"reviewer","model":"model"},
+            "persona":"reviewer",
+            "workflow_kind":"compare_tournament",
+            "candidate_origin":null
+        },
+        "freshness":null,
+        "accepted":true
+    });
+    assert!(serde_json::from_value::<Evidence>(value.clone()).is_err());
+}
+
+#[test]
+fn s5_3_cross_validation_requires_n_independent_reviews() {
+    let mut facts = facts_with_candidates(WorkflowKind::CrossValidation, 1);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Reviews {
+            satisfied: 1,
+            required: 2
+        }
+    );
+
+    let second = review_evidence(
+        &facts,
+        "second-independent-review",
+        AgentModel {
+            harness: "claude".into(),
+            model: "sonnet".into(),
+        },
+    );
+    add_review_job(&mut facts, &second, second.provenance.agent_model.clone());
+    facts.evidence.push(second);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Reviews {
+            satisfied: 2,
+            required: 2
+        }
+    );
+}
+
+#[test]
+fn s5_3_same_agent_model_counts_once() {
+    let mut facts = facts_with_candidates(WorkflowKind::CrossValidation, 1);
+    let first = review_evidence(
+        &facts,
+        "same-model-a",
+        AgentModel {
+            harness: "claude".into(),
+            model: "sonnet".into(),
+        },
+    );
+    let second = review_evidence(
+        &facts,
+        "same-model-b",
+        AgentModel {
+            harness: "claude".into(),
+            model: "sonnet".into(),
+        },
+    );
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+    add_review_job(&mut facts, &first, first.provenance.agent_model.clone());
+    add_review_job(&mut facts, &second, second.provenance.agent_model.clone());
+    facts.evidence.extend([first.clone(), second.clone()]);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        independent_review_count(
+            &[first, second],
+            IndependenceRequirement::DifferentAgentModel
+        ),
+        1
+    );
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Reviews {
+            satisfied: 1,
+            required: 2
+        }
+    );
+}
+
+#[test]
+fn s5_3_different_harness_same_harness_counts_once() {
+    let mut facts = facts_with_candidates(WorkflowKind::CrossValidation, 1);
+    if let KindParams::CrossValidation { independence, .. } = &mut facts.workflow.params {
+        *independence = IndependenceRequirement::DifferentHarness;
+    }
+    facts.claim.workflow = facts.workflow.identity();
+    facts.plan.as_mut().unwrap().workflow = facts.workflow.identity();
+    let first = review_evidence(
+        &facts,
+        "same-harness-a",
+        AgentModel {
+            harness: "claude".into(),
+            model: "sonnet".into(),
+        },
+    );
+    let second = review_evidence(
+        &facts,
+        "same-harness-b",
+        AgentModel {
+            harness: "claude".into(),
+            model: "opus".into(),
+        },
+    );
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+    add_review_job(&mut facts, &first, first.provenance.agent_model.clone());
+    add_review_job(&mut facts, &second, second.provenance.agent_model.clone());
+    facts.evidence.extend([first.clone(), second.clone()]);
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        independent_review_count(&[first, second], IndependenceRequirement::DifferentHarness),
+        1
+    );
+    assert_eq!(
+        workflow_progress(&facts.workflow, &facts),
+        WorkflowProgress::Reviews {
+            satisfied: 1,
+            required: 2
+        }
+    );
+}
+
+#[test]
+fn s5_1_classifier_output_is_not_child_claim_until_authorized() {
+    let child_name = ChildName::from("child_a");
+    let mut facts = ClaimFactsBuilder::new("classifier-contract")
+        .queue_position(0, &[])
+        .build();
+    let workflow: Workflow =
+        serde_json::from_str(include_str!("fixtures/workflow/classify_children.json")).unwrap();
+    facts.workflow = workflow.clone();
+    facts.claim.workflow = workflow.identity();
+    facts
+        .spec
+        .acceptance_criteria
+        .iter_mut()
+        .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
+        .unwrap()
+        .verification = VerificationKind::Review {
+        independence: IndependenceRequirement::DifferentAgentModel,
+    };
+    let plan = facts.plan.as_mut().unwrap();
+    plan.workflow = workflow.identity();
+    plan.stages.push(Stage {
+        id: StageId::from("classifier"),
+        persona: Persona::Planner,
+        inputs: vec![StageInput::Spec],
+        outputs: vec![StageOutput::Plan],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    });
+    plan.acceptance_mapping.insert(
+        AcceptanceCriterionId::from("AC-1"),
+        AcceptanceProducer::ChildClaim(child_name.clone()),
+    );
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("classifier-claim-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+
+    let before_authorization = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(continue_step(&before_authorization).actions().iter().any(|action| {
+        matches!(action, NextAction::AskMainAgent(Question::ApproveChildClaim(name)) if name == &child_name)
+    }), "actions: {:?}", continue_step(&before_authorization).actions());
+    assert!(
+        facts.children.is_empty(),
+        "classification is only a proposal"
+    );
+
+    facts.decisions.push(Decision {
+        id: DecisionId::from("authorize-child"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::ChildClaimAuthorized {
+            child: ClaimId::from(child_name.as_ref()),
+            name: child_name,
+        },
+        seq: Seq(500),
+    });
+    let after_authorization = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(!continue_step(&after_authorization)
+        .actions()
+        .iter()
+        .any(|action| {
+            matches!(
+                action,
+                NextAction::AskMainAgent(Question::ApproveChildClaim(_))
+            )
+        }));
+    assert!(
+        facts.children.is_empty(),
+        "authorization permits creation but does not create the child claim"
+    );
+}

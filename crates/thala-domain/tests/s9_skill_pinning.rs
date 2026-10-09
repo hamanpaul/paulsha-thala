@@ -302,6 +302,12 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
     assert_eq!(skill.name, "paulsha-conventions");
     let (skill_name, skill_digest) = (skill.name.clone(), skill.digest);
     add_used_skill_result(&mut facts, skill_name.clone(), skill_digest);
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(matches!(
+        derivation,
+        thala_domain::next_step::Derivation::Continue(_)
+    ));
 
     let without_gate_evidence = ship_eligibility(&facts, &ship, "source-commit".into(), &criteria);
     assert!(matches!(
@@ -345,6 +351,12 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
     let gate_passes = ["conventions", "preflight-ci", "integration"]
         .map(|gate_id| development_ship_gate_evidence(&authorized, &authorized_ship, gate_id));
     authorized.evidence.extend(gate_passes);
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&authorized, &JudgmentStub::unavailable());
+    assert!(matches!(
+        derivation,
+        thala_domain::next_step::Derivation::Continue(_)
+    ));
     assert!(matches!(
         ship_eligibility(
             &authorized,
@@ -358,12 +370,34 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
 
 #[test]
 fn s9_5_ship_gate_omitted_from_plan_is_plan_invalid() {
-    let facts = ClaimFactsBuilder::development_m2()
+    let fixture = fixture();
+    let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("ship-source-tree", "T0")
         .build();
+    facts.merge_queue.current_tip = fixture.facts.merge_queue.current_tip.clone();
+    for source in facts.gate_sources.values_mut() {
+        *source = facts.merge_queue.current_tip.clone();
+    }
+    let target_snapshot = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
+    let mut target = match target_snapshot.body {
+        SnapshotBody::GitTargetTip(target) => target,
+        _ => unreachable!(),
+    };
+    target.commit = facts.merge_queue.current_tip.clone();
+    facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            target_snapshot.observed_seq,
+            SnapshotBody::GitTargetTip(target),
+        )
+        .unwrap(),
+    );
+    common::assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
     let mut plan = facts.plan.clone().unwrap();
     plan.gate_pins
         .retain(|pin| pin.gate != GateId::from("conventions"));
+    facts.plan = Some(plan.clone());
     let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {
         SnapshotBody::SkillList(list) => list.clone(),
         _ => unreachable!(),
@@ -385,6 +419,19 @@ fn s9_5_ship_gate_omitted_from_plan_is_plan_invalid() {
             "conventions"
         )))
     );
+
+    // The testkit both-path preflight intentionally rejects invalid Plan facts before deriving;
+    // exercise the domain failure path directly after the valid baseline was checked both ways.
+    let derivation = thala_domain::next_step::derive_next_step(
+        &facts,
+        &fixture.git,
+        &JudgmentStub::unavailable(),
+    );
+    assert!(continue_step(&derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 }
 
 #[test]
@@ -392,6 +439,12 @@ fn s9_5_ship_gate_without_pass_is_ineligible_even_if_criteria_satisfied() {
     let facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("ship-source-tree", "T0")
         .build();
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(matches!(
+        derivation,
+        thala_domain::next_step::Derivation::Continue(_)
+    ));
     let ship = development_ship_candidate(&facts);
     let criteria = satisfied_criteria(&facts);
     assert_eq!(criteria.len(), facts.spec.acceptance_criteria.len());
@@ -406,6 +459,51 @@ fn s9_5_ship_gate_without_pass_is_ineligible_even_if_criteria_satisfied() {
 
 #[test]
 fn s9_5_ship_required_decided_by_latest_revision() {
+    let mut turned_off_facts = ClaimFactsBuilder::development_m2().build();
+    let mut conventions = turned_off_facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == GateId::from("conventions"))
+        .unwrap()
+        .clone();
+    conventions.ship_required = true;
+    turned_off_facts
+        .gates
+        .iter_mut()
+        .find(|gate| gate.id == GateId::from("conventions"))
+        .unwrap()
+        .ship_required = true;
+    let mut latest = conventions.clone();
+    latest.revision = GateRevision(2);
+    latest.ship_required = false;
+    turned_off_facts.gate_sources.insert(
+        latest.identity(),
+        turned_off_facts.merge_queue.current_tip.clone(),
+    );
+    turned_off_facts.gates.push(latest);
+    assert!(!ship_required_gate_ids(&turned_off_facts.gates).contains(&GateId::from("conventions")));
+    let mut omitted = turned_off_facts.plan.clone().unwrap();
+    omitted
+        .gate_pins
+        .retain(|pin| pin.gate != GateId::from("conventions"));
+    let errors = validate_plan_against_gates(
+        &omitted,
+        None,
+        &turned_off_facts.gates,
+        &turned_off_facts.gate_sources,
+        &|_| true,
+        &fixture_skill_list(&turned_off_facts),
+        &turned_off_facts.spec,
+        &turned_off_facts.workflow,
+    )
+    .err()
+    .unwrap_or_default();
+    assert!(
+        !errors.contains(&PlanValidationError::ShipGateNotPinned(GateId::from(
+            "conventions"
+        )))
+    );
+
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("ship-source-tree", "T0")
         .build();
@@ -455,6 +553,24 @@ fn s9_5_ship_required_decided_by_latest_revision() {
             gate: GateId::from("conventions"),
             revision: GateRevision(1),
         }))
+    );
+
+    let mut explicitly_flagged = facts.plan.as_ref().unwrap().clone();
+    explicitly_flagged
+        .planning_risk
+        .modifies_gate_infrastructure = true;
+    assert_eq!(
+        validate_plan_against_gates(
+            &explicitly_flagged,
+            None,
+            &facts.gates,
+            &facts.gate_sources,
+            &|_| true,
+            &fixture_skill_list(&facts),
+            &facts.spec,
+            &facts.workflow,
+        ),
+        Ok(())
     );
 
     // Domain validates the latest ship-required revision immediately; previous-plan comparison
@@ -590,6 +706,89 @@ fn s9_m2_required_skill_names_resolve_to_digest() {
 }
 
 #[test]
+fn s9_m2_updated_named_skill_keeps_plan_and_uses_new_digest_on_launch() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("skill-update-source", "T0")
+        .build();
+    let original_plan = facts.plan.clone().unwrap();
+    let original_jobs = facts.jobs.clone();
+    let old_snapshot = facts.snapshots[&SnapshotKind::SkillList].clone();
+    let old_list = fixture_skill_list(&facts);
+    let review_stage = original_plan
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let skill_name = review_stage.required_skill_names.first().unwrap();
+    let old_digest = old_list
+        .entries
+        .iter()
+        .find(|entry| &entry.name == skill_name)
+        .unwrap()
+        .digest;
+    assert_eq!(
+        review_stage.required_skill_digests,
+        BTreeSet::from([old_digest])
+    );
+
+    let new_digest = Digest::of("updated-paulsha-conventions-content");
+    let mut new_list = old_list.clone();
+    let updated_entry = new_list
+        .entries
+        .iter_mut()
+        .find(|entry| &entry.name == skill_name)
+        .unwrap();
+    updated_entry.digest = new_digest;
+    new_list.scanned_seq = Seq(new_list.scanned_seq.0 + 1);
+    let new_list_digest = new_list.list_digest();
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            new_list.scanned_seq,
+            SnapshotBody::SkillList(new_list),
+        )
+        .unwrap(),
+    );
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+
+    let derivation = assert_both_paths_with_snapshot_history(
+        &facts,
+        std::slice::from_ref(&old_snapshot),
+        &JudgmentStub::unavailable(),
+    );
+    let step = continue_step(&derivation);
+    assert!(
+        step.trace.definitions.problems.is_empty(),
+        "latest named skill digest must not invalidate the adopted plan: {:?}",
+        step.trace.definitions.problems
+    );
+    assert_eq!(facts.plan.as_ref(), Some(&original_plan));
+    assert_eq!(facts.jobs, original_jobs);
+    let ready_review = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review") => Some(job),
+            _ => None,
+        })
+        .expect("updated required skill should allow a review job to launch");
+    assert_eq!(ready_review.input.skill_list_digest, new_list_digest);
+    assert_eq!(
+        ready_review.input.required_skill_digests,
+        BTreeSet::from([new_digest])
+    );
+    assert!(!ready_review
+        .input
+        .required_skill_digests
+        .contains(&old_digest));
+}
+
+#[test]
 fn s9_m2_input_manifest_must_cover_stage_required_skills() {
     let fixture = fixture();
     let list = fixture_skill_list(&fixture.facts);
@@ -626,36 +825,51 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
         Err(DomainError::RequiredSkillMissing { .. })
     ));
 
-    let mut blocked_facts = fixture.facts.clone();
-    let absent = Digest::of("stage-required-but-not-installed");
-    blocked_facts
+    let mut launch_facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("manifest-coverage-source", "T0")
+        .build();
+    let launch_stage = launch_facts
         .plan
-        .as_mut()
+        .as_ref()
         .unwrap()
         .stages
-        .iter_mut()
+        .iter()
         .find(|stage| stage.id == StageId::from("review"))
         .unwrap()
-        .required_skill_digests
-        .insert(absent);
-    blocked_facts.evidence.retain(|evidence| {
+        .clone();
+    let launch_list = fixture_skill_list(&launch_facts);
+    let resolved = thala_domain::plan::resolve_required_skills(
+        &launch_stage.required_skill_names,
+        &launch_list,
+    )
+    .unwrap();
+    assert_eq!(resolved, launch_stage.required_skill_digests);
+    launch_facts.evidence.retain(|evidence| {
         !evidence
             .criteria
             .contains(&AcceptanceCriterionId::from("AC-2"))
     });
-    ensure_claim_budget(&mut blocked_facts);
-    let derivation = assert_paths(&blocked_facts, &fixture.git, &JudgmentStub::unavailable());
+    ensure_claim_budget(&mut launch_facts);
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&launch_facts, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
-    assert!(step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::Blocked {
-            reason: BlockedReason::RequiredSkillMissing { name }
-        } if name == &absent.to_string()
-    )));
-    assert!(!step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::ReadyJob(job) if job.stage == StageId::from("review")
-    )));
+    let ready_review = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review") => Some(job),
+            _ => None,
+        })
+        .expect("valid named required skill allows the review stage to launch");
+    assert_eq!(
+        ready_review.input.skill_list_digest,
+        launch_list.list_digest()
+    );
+    assert_eq!(ready_review.input.required_skill_digests, resolved);
+    assert_eq!(
+        input_manifest_covers_stage(&ready_review.input, &launch_stage, &launch_list),
+        Ok(())
+    );
 }
 
 fn add_used_skill_result(

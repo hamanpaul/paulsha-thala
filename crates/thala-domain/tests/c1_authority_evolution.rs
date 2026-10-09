@@ -294,10 +294,12 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 
     let mut fixture = fixture();
-    let authority = thala_domain::claim::Claim::authority_digest(
-        &fixture.facts.spec,
-        &fixture.facts.authorization,
+    let authority_facts = (
+        fixture.facts.spec.clone(),
+        fixture.facts.authorization.clone(),
     );
+    let authority =
+        thala_domain::claim::Claim::authority_digest(&authority_facts.0, &authority_facts.1);
     let source = fixture.facts.candidates[0].clone();
     let source_tree = match &source.identity {
         CandidateIdentity::Git { tree, .. } => tree.clone(),
@@ -423,6 +425,8 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     ensure_claim_budget(&mut fixture.facts);
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
+    assert_eq!(fixture.facts.spec, authority_facts.0);
+    assert_eq!(fixture.facts.authorization, authority_facts.1);
     assert_eq!(
         thala_domain::claim::Claim::authority_digest(
             &fixture.facts.spec,

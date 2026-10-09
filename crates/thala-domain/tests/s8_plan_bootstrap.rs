@@ -276,8 +276,9 @@ fn s8_plan_review_with_spec_subject_is_rejected() {
         kind: DecisionKind::PlanAdopted {
             plan: plan.id.clone(),
             revision: plan.revision,
-            // G13 forbids persisting a PlanAdopted row that cites a non-Plan subject;
-            // validate_plan_review above checks the wrong-subject rejection directly.
+            // G13 forbids persisting a PlanAdopted row that cites a non-Plan subject.
+            // This derive half is therefore the on_high_risk missing-review path; the direct
+            // validate_plan_review assertion above is the wrong-subject rejection evidence.
             plan_review: None,
         },
         seq: facts.observed_seq,

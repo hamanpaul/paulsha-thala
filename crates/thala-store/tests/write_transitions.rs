@@ -2148,39 +2148,50 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
 
 #[test]
 fn c4_1289_store_acceptance_checks_gate_surfaces() {
-    for (suffix, surfaces, should_accept) in [
-        ("empty", BTreeMap::new(), false),
+    use std::collections::BTreeMap;
+    use thala_domain::candidate::Surface;
+    use thala_domain::digest::Digest;
+
+    for (suffix, surfaces, missing_surface, should_accept) in [
+        ("empty", BTreeMap::new(), Some(Surface::Base), false),
         (
-            "incomplete",
+            "missing_integration_tree",
+            BTreeMap::from([(Surface::Base, Digest::of("surface-base"))]),
+            Some(Surface::IntegrationTree),
+            false,
+        ),
+        (
+            "missing_base",
             BTreeMap::from([(
-                thala_domain::candidate::Surface::Spec,
-                thala_domain::digest::Digest::of("surface-spec"),
+                Surface::IntegrationTree,
+                Digest::of("surface-integration-tree"),
             )]),
+            Some(Surface::Base),
             false,
         ),
         (
             "complete",
             BTreeMap::from([
                 (
-                    thala_domain::candidate::Surface::IntegrationTree,
-                    thala_domain::digest::Digest::of("surface-integration-tree"),
+                    Surface::IntegrationTree,
+                    Digest::of("surface-integration-tree"),
                 ),
-                (
-                    thala_domain::candidate::Surface::Base,
-                    thala_domain::digest::Digest::of("surface-base"),
-                ),
-                (
-                    thala_domain::candidate::Surface::Spec,
-                    thala_domain::digest::Digest::of("surface-spec"),
-                ),
+                (Surface::Base, Digest::of("surface-base")),
             ]),
+            None,
             true,
         ),
     ] {
         let connection = open_in_memory().unwrap();
-        let input = ClaimFactsBuilder::development_m2()
+        let mut input = ClaimFactsBuilder::development_m2()
             .accepted_candidate("c4-1289-store-surface-tree", "T0")
             .build();
+        input
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == thala_domain::ids::GateId::from("integration"))
+            .unwrap()
+            .evidence_surfaces = BTreeSet::from([Surface::IntegrationTree, Surface::Base]);
         let facts = write_claim_facts_fixture(&connection, &input).unwrap();
         let integration_gate = facts
             .gates
@@ -2220,10 +2231,11 @@ fn c4_1289_store_acceptance_checks_gate_surfaces() {
             assert_eq!(accepted.0, 1);
             assert!(accepted.1.is_some());
         } else {
+            let missing_surface = missing_surface.unwrap();
             assert!(matches!(
-                result,
+                &result,
                 Err(StoreError::InvalidData(message))
-                    if message == "gate evidence 缺少 gate 宣告的 surface：IntegrationTree"
+                    if message.contains(&format!("surface：{missing_surface:?}"))
             ));
             assert_eq!(accepted, (0, None));
         }

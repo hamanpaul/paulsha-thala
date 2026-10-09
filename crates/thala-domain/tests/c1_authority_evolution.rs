@@ -227,6 +227,8 @@ fn c1_1259_archive_keeps_authority_and_repair_path() {
 
     let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
     let step = continue_step(&derivation);
+    // wp7-dev-05: this no-tree-change Archive keeps candidate surfaces intact; applicability
+    // stays driven by each evidence declaration, without an Archive-specific invalidation rule.
     assert_accepted_evidence_applicable(&fixture.facts);
     assert_eq!(
         thala_domain::claim::Claim::authority_digest(

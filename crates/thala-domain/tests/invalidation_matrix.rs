@@ -17,8 +17,8 @@ use thala_domain::candidate::{
 use thala_domain::decision::FinalApproval;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
-    evidence_applicability, Applicability, Evidence, EvidenceProducer, EvidenceSubject,
-    EvidenceVerdict, NotApplicableReason, Provenance,
+    evidence_applicability, evidence_surfaces_complete, Applicability, Evidence, EvidenceProducer,
+    EvidenceSubject, EvidenceVerdict, NotApplicableReason, Provenance,
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
@@ -1559,7 +1559,7 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
                 .iter()
                 .find(|gate| gate.id == GateId::from(gate_id))
                 .unwrap();
-            Evidence::new(
+            let evidence = Evidence::new(
                 Evidence {
                     id: EvidenceId::from(format!("s9-archive-{gate_id}")),
                     claim: facts.claim.id.clone(),
@@ -1596,7 +1596,11 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
                 },
                 thala_domain::persona::Persona::Reviewer,
             )
-            .expect("old ship gate evidence has its declared ship-candidate subject")
+            .expect("old ship gate evidence has its declared ship-candidate subject");
+            evidence_surfaces_complete(&evidence, gate)
+                .expect("ship gate evidence contains every declared surface");
+            assert!(!evidence.required_surfaces.contains_key(&Surface::WorkDiff));
+            evidence
         })
         .collect();
     facts
@@ -2544,8 +2548,78 @@ fn add_archive_spec_only_gate(facts: &mut ClaimFacts, source: &Candidate) -> Acc
 fn s12_2_row_15_archive_without_tree_change_keeps_all() {
     let mut fixture = fixture();
     let mut facts = fixture.facts;
+    let development = ClaimFactsBuilder::development_m2().build();
+    let development_plan = development.plan.as_ref().unwrap();
+    for (gate_id, criterion_id, stage_id) in [
+        ("conventions", "AC-4", "conventions-gate"),
+        ("preflight-ci", "AC-5", "preflight-ci-gate"),
+    ] {
+        let gate = development
+            .gates
+            .iter()
+            .find(|gate| gate.id == GateId::from(gate_id))
+            .unwrap()
+            .clone();
+        facts
+            .gate_sources
+            .insert(gate.identity(), facts.merge_queue.current_tip.clone());
+        facts.gates.push(gate);
+        let criterion = development
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|criterion| criterion.id == AcceptanceCriterionId::from(criterion_id))
+            .unwrap()
+            .clone();
+        facts.spec.acceptance_criteria.push(criterion);
+        let producer =
+            development_plan.acceptance_mapping[&AcceptanceCriterionId::from(criterion_id)].clone();
+        assert_eq!(producer, AcceptanceProducer::Stage(StageId::from(stage_id)));
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .acceptance_mapping
+            .insert(AcceptanceCriterionId::from(criterion_id), producer);
+        let stage = development_plan
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from(stage_id))
+            .unwrap()
+            .clone();
+        facts.plan.as_mut().unwrap().stages.push(stage);
+        facts.plan.as_mut().unwrap().gate_pins.push(
+            development_plan
+                .gate_pins
+                .iter()
+                .find(|pin| pin.gate == GateId::from(gate_id))
+                .unwrap()
+                .clone(),
+        );
+    }
+    facts
+        .gates
+        .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .gate_pins
+        .sort_by(|left, right| (&left.gate, left.revision).cmp(&(&right.gate, right.revision)));
+    let updated_spec_digest = facts.spec.content_digest();
+    for evidence in &mut facts.evidence {
+        if evidence.required_surfaces.contains_key(&Surface::Spec) {
+            evidence
+                .required_surfaces
+                .insert(Surface::Spec, updated_spec_digest);
+        }
+    }
     let candidates = facts.candidates.clone();
     let source = facts.candidates[0].clone();
+    facts.candidate_touched_paths.insert(
+        source.id.clone(),
+        BTreeSet::from(["src/row-15-unrelated.rs".to_owned()]),
+    );
     let ship = ShipCandidate::new(
         facts.claim.id.clone(),
         source.id.clone(),
@@ -2563,14 +2637,19 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
     let ship_surfaces = ship.surfaces(&source, facts.spec.content_digest()).surfaces;
     let mut ship_gate_evidence_ids = BTreeSet::new();
     for (gate_id, criterion, suffix) in [
-        ("unit", "AC-1", "unit"),
-        ("integration", "AC-3", "integration"),
+        ("conventions", "AC-4", "conventions"),
+        ("preflight-ci", "AC-5", "preflight-ci"),
     ] {
         let gate = facts
             .gates
             .iter()
             .find(|gate| gate.id == GateId::from(gate_id))
             .unwrap();
+        let required_surfaces = gate
+            .evidence_surfaces
+            .iter()
+            .map(|surface| (*surface, ship_surfaces[surface]))
+            .collect::<BTreeMap<_, _>>();
         let evidence = Evidence::new(
             Evidence {
                 id: EvidenceId::from(format!("row-15-{suffix}-gate-pass")),
@@ -2580,15 +2659,8 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
                     identity: gate.identity(),
                 },
                 criteria: BTreeSet::from([AcceptanceCriterionId::from(criterion)]),
-                // wp7-dev-05: ship gate surfaces omit WorkDiff.
-                required_surfaces: BTreeMap::from([
-                    (
-                        Surface::IntegrationTree,
-                        ship_surfaces[&Surface::IntegrationTree],
-                    ),
-                    (Surface::Base, ship_surfaces[&Surface::Base]),
-                    (Surface::Spec, ship_surfaces[&Surface::Spec]),
-                ]),
+                // wp7-dev-05: formal ship gates declare IntegrationTree, Base, and Spec only.
+                required_surfaces,
                 verdict: EvidenceVerdict::Pass,
                 origin: JobRef {
                     job: JobId::from(format!("row-15-{suffix}-gate-job")),
@@ -2606,6 +2678,9 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
             thala_domain::persona::Persona::Reviewer,
         )
         .expect("ship gate evidence uses the declared ship-candidate subject");
+        evidence_surfaces_complete(&evidence, gate)
+            .expect("ship gate evidence contains every declared surface");
+        assert!(!evidence.required_surfaces.contains_key(&Surface::WorkDiff));
         ship_gate_evidence_ids.insert(evidence.id.clone());
         facts.evidence.push(evidence);
     }
@@ -2614,6 +2689,39 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
     let before = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
     let before_step = common::continue_step(&before);
     let before_source = before_step.trace.reconciled.current_source.clone();
+    assert_eq!(
+        before_step.trace.reconciled.active_ship.as_ref(),
+        Some(&ship),
+        "both derivation paths retain the same ship candidate before Archive"
+    );
+    for (criterion_id, evidence_id, stage_id) in [
+        (
+            AcceptanceCriterionId::from("AC-4"),
+            EvidenceId::from("row-15-conventions-gate-pass"),
+            StageId::from("conventions-gate"),
+        ),
+        (
+            AcceptanceCriterionId::from("AC-5"),
+            EvidenceId::from("row-15-preflight-ci-gate-pass"),
+            StageId::from("preflight-ci-gate"),
+        ),
+    ] {
+        assert!(
+            before_step.trace.criteria.iter().any(|criterion| {
+                criterion.id == criterion_id
+                    && criterion.verdict
+                        == CriterionVerdict::Satisfied {
+                            evidence: evidence_id.clone(),
+                        }
+            }),
+            "baseline criteria: {:?}",
+            before_step.trace.criteria
+        );
+        assert!(!before_step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage { stage, .. } if stage == &stage_id
+        )));
+    }
     add_archive_without_tree_change(&mut facts, &mut fixture.git);
     let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
     let step = common::continue_step(&derivation);
@@ -2629,6 +2737,11 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
         evidence
     );
     assert_eq!(facts.ship_candidates, vec![ship.clone()]);
+    assert_eq!(
+        step.trace.reconciled.active_ship.as_ref(),
+        Some(&ship),
+        "both derivation paths retain the same ship candidate after unchanged Archive"
+    );
     let pins = facts
         .plan
         .as_ref()
@@ -2653,6 +2766,30 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
             Applicability::Applicable,
             "wp7-dev-05: unchanged Archive surfaces keep ship gate evidence applicable"
         );
+    }
+    for (criterion_id, evidence_id, stage_id) in [
+        (
+            AcceptanceCriterionId::from("AC-4"),
+            EvidenceId::from("row-15-conventions-gate-pass"),
+            StageId::from("conventions-gate"),
+        ),
+        (
+            AcceptanceCriterionId::from("AC-5"),
+            EvidenceId::from("row-15-preflight-ci-gate-pass"),
+            StageId::from("preflight-ci-gate"),
+        ),
+    ] {
+        assert!(step.trace.criteria.iter().any(|criterion| {
+            criterion.id == criterion_id
+                && criterion.verdict
+                    == CriterionVerdict::Satisfied {
+                        evidence: evidence_id.clone(),
+                    }
+        }));
+        assert!(!step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage { stage, .. } if stage == &stage_id
+        )));
     }
     assert_eq!(step.trace.reconciled.current_source, before_source);
     assert_eq!(
@@ -3261,6 +3398,27 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
             ))
         ),
         "ship eligibility still reads the accepted evidence using the current pin (conventions, 1)"
+    );
+    let mut without_current_pin_pass = facts.clone();
+    without_current_pin_pass
+        .evidence
+        .retain(|evidence| evidence.id != EvidenceId::from("row-17b-conventions-pin-1-pass"));
+    assert!(
+        matches!(
+            thala_domain::ship_candidate::ship_eligibility(
+                &without_current_pin_pass,
+                active_ship,
+                facts.merge_queue.current_tip.clone(),
+                &satisfied,
+            ),
+            thala_domain::ship_candidate::ShipEligibility::NotEligible(blockers)
+                if blockers.contains(
+                    &thala_domain::ship_candidate::ShipBlocker::ShipGateNotPassed(
+                        GateId::from("conventions")
+                    )
+                )
+        ),
+        "removing the pinned revision's Pass evidence restores the conventions blocker"
     );
 
     let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {

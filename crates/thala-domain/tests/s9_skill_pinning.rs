@@ -12,7 +12,9 @@ use thala_domain::ids::{
     AcceptanceCriterionId, DecisionId, DomainError, EvidenceId, GateId, GateRevision, JobId, Seq,
     StageId, TreeId,
 };
-use thala_domain::job::{input_manifest_covers_stage, InputManifest, JobRef};
+use thala_domain::job::{
+    input_manifest_covers_stage, stage_required_skill_digests, InputManifest, JobRef,
+};
 use thala_domain::next_step::{BlockedReason, GitOperationIntent, NextAction};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{validate_plan_against_gates, GatePin, PlanValidationError};
@@ -22,7 +24,8 @@ use thala_domain::ship_candidate::{
 use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
-    assert_both_paths_with_snapshot_history, reviewer_model, ClaimFactsBuilder,
+    assert_both_paths_with_plan_validation_error, assert_both_paths_with_snapshot_history,
+    reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::judgment_stub::JudgmentStub;
 
@@ -451,68 +454,50 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
 
 #[test]
 fn s9_5_ship_gate_omitted_from_plan_is_plan_invalid() {
-    let fixture = fixture();
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("ship-source-tree", "T0")
         .build();
-    facts.merge_queue.current_tip = fixture.facts.merge_queue.current_tip.clone();
-    for source in facts.gate_sources.values_mut() {
-        *source = facts.merge_queue.current_tip.clone();
-    }
-    let target_snapshot = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
-    let mut target = match target_snapshot.body {
-        SnapshotBody::GitTargetTip(target) => target,
-        _ => unreachable!(),
-    };
-    target.commit = facts.merge_queue.current_tip.clone();
-    facts.snapshots.insert(
-        SnapshotKind::GitTargetTip,
-        Snapshot::new(
-            SnapshotKind::GitTargetTip,
-            target_snapshot.observed_seq,
-            SnapshotBody::GitTargetTip(target),
-        )
-        .unwrap(),
-    );
-    common::assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    let ship = development_ship_candidate(&facts);
+    facts.ship_candidates.push(ship.clone());
     let mut plan = facts.plan.clone().unwrap();
     plan.gate_pins
         .retain(|pin| pin.gate != GateId::from("conventions"));
     facts.plan = Some(plan.clone());
-    let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {
-        SnapshotBody::SkillList(list) => list.clone(),
-        _ => unreachable!(),
-    };
-
-    let errors = validate_plan_against_gates(
-        &plan,
-        None,
-        &facts.gates,
-        &facts.gate_sources,
-        &|_| true,
-        &skills,
-        &facts.spec,
-        &facts.workflow,
-    )
-    .unwrap_err();
-    assert!(
-        errors.contains(&PlanValidationError::ShipGateNotPinned(GateId::from(
-            "conventions"
-        )))
-    );
-
-    // The testkit both-path preflight intentionally rejects invalid Plan facts before deriving;
-    // exercise the domain failure path directly after the valid baseline was checked both ways.
-    let derivation = thala_domain::next_step::derive_next_step(
+    let derivation = assert_both_paths_with_plan_validation_error(
         &facts,
-        &fixture.git,
+        PlanValidationError::ShipGateNotPinned(GateId::from("conventions")),
+        &[PlanValidationError::AutomatedCriterionNotPinned(
+            AcceptanceCriterionId::from("AC-4"),
+        )],
         &JudgmentStub::unavailable(),
     );
-    assert!(continue_step(&derivation)
+    let step = continue_step(&derivation);
+    assert!(step
         .trace
         .definitions
         .problems
         .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("both derivation paths retain the ship candidate for invalid-plan reporting");
+    assert_eq!(active_ship, &ship);
+    assert!(matches!(
+        ship_eligibility(
+            &facts,
+            active_ship,
+            facts.merge_queue.current_tip.clone(),
+            &satisfied_criteria(&facts),
+        ),
+        ShipEligibility::NotEligible(blockers)
+            if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
+    ));
+    assert!(step.actions().iter().all(|action| !matches!(
+        action,
+        NextAction::GitOperation(thala_domain::next_step::GitOperationIntent::Merge(_))
+    )));
 }
 
 #[test]
@@ -852,10 +837,18 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
         Err(DomainError::RequiredSkillMissing { .. })
     ));
 
-    manifest.required_skill_digests.insert(digest);
-    manifest.required_skill_digests.remove(&digest_only);
+    let mut explicit_pin_stage = stage.clone();
+    explicit_pin_stage.required_skill_names.clear();
+    manifest.required_skill_digests = BTreeSet::from([digest_only]);
+    // §13.8 wp5-dev-13: a missing explicit digest remains fail-closed when no name declaration
+    // can explain it as a superseded resolution.
     assert!(matches!(
-        input_manifest_covers_stage(&manifest, &stage, &list),
+        InputManifest::new(manifest.clone(), &list),
+        Err(DomainError::RequiredSkillMissing { .. })
+    ));
+    manifest.required_skill_digests.clear();
+    assert!(matches!(
+        input_manifest_covers_stage(&manifest, &explicit_pin_stage, &list),
         Err(DomainError::RequiredSkillMissing { .. })
     ));
 
@@ -953,7 +946,6 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
         job.input.required_skill_digests.insert(d1);
     }
     let old_job_ref = facts.jobs[0].r#ref.clone();
-    let old_job_manifest = facts.jobs[0].input.clone();
     facts.evidence.retain(|evidence| {
         !evidence
             .criteria
@@ -969,60 +961,60 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
     )
     .expect("the job's L1 skill-list snapshot remains readable");
 
-    let list2 = SkillListSnapshot {
-        entries: vec![
-            SkillListEntry {
-                name: "x".into(),
-                description: "skill x revision two".into(),
-                digest: d2,
-                validation: SkillValidation::Valid,
-            },
-            // §6.6 unions the plan-pinned d1 with the newly resolved d2. Keep the immutable d1
-            // available under a distinct name so InputManifest validation can accept both while
-            // the required name x resolves to its updated digest. The spec does not state whether
-            // refreshed snapshots retain prior digests; this fixture records that needed condition.
-            SkillListEntry {
-                name: "x-previous-revision".into(),
-                description: "retained immutable skill x revision one".into(),
-                digest: d1,
-                validation: SkillValidation::Valid,
-            },
-        ],
+    // §13.8 wp5-dev-13: use the natural update containing only x -> d2. The named resolution
+    // retires absent d1 for this stage, so launch uses d2 while the old plan remains valid.
+    let natural_list2 = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "skill x revision two".into(),
+            digest: d2,
+            validation: SkillValidation::Valid,
+        }],
         scanned_seq: new_seq,
     };
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == review_stage_id)
+        .unwrap();
+    assert_eq!(
+        review_stage.required_skill_digests,
+        BTreeSet::from([d1]),
+        "the accepted plan still pins the original d1"
+    );
+    assert_eq!(
+        stage_required_skill_digests(review_stage, &natural_list2),
+        Ok(BTreeSet::from([d2])),
+        "wp5-dev-13 retires the superseded named digest from the launch manifest"
+    );
+    let list2 = natural_list2;
     let l2_digest = list2.list_digest();
-    facts.observed_seq = new_seq;
-    facts.snapshots.insert(
+    let mut natural_facts = facts.clone();
+    natural_facts.observed_seq = new_seq;
+    natural_facts.snapshots.insert(
         SnapshotKind::SkillList,
         Snapshot::new(
             SnapshotKind::SkillList,
             new_seq,
             SnapshotBody::SkillList(list2.clone()),
         )
-        .expect("L2 skill snapshot is valid"),
+        .expect("natural L2 skill snapshot is valid"),
     );
-
-    let derivation = thala_testkit::builders::assert_both_paths_with_snapshot_history(
-        &facts,
+    let natural_derivation = thala_testkit::builders::assert_both_paths_with_snapshot_history(
+        &natural_facts,
         std::slice::from_ref(&l1_history),
         &JudgmentStub::unavailable(),
     );
-    let step = common::continue_step(&derivation);
+    let step = common::continue_step(&natural_derivation);
     assert!(step.trace.definitions.ok);
     assert!(!step
         .trace
         .definitions
         .problems
         .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
-    let old_job = facts
-        .jobs
-        .iter()
-        .find(|job| job.r#ref == old_job_ref)
-        .expect("the old job remains in the facts");
-    assert_eq!(old_job.input, old_job_manifest);
-    assert_eq!(old_job.input.skill_list_digest, l1_digest);
-    assert!(old_job.input.required_skill_digests.contains(&d1));
-
     let ready_review = step
         .actions()
         .iter()
@@ -1032,11 +1024,15 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
         })
         .unwrap_or_else(|| panic!("the review stage is not dispatched: {:?}", step.actions()));
     assert_eq!(ready_review.input.skill_list_digest, l2_digest);
-    assert!(ready_review
-        .input
-        .required_skill_digests
-        .is_superset(&BTreeSet::from([d1, d2])));
-    let updated_review_stage = facts
+    assert_eq!(
+        ready_review.input.required_skill_digests,
+        BTreeSet::from([d2])
+    );
+    assert_eq!(
+        input_manifest_covers_stage(&ready_review.input, review_stage, &list2),
+        Ok(())
+    );
+    let updated_review_stage = natural_facts
         .plan
         .as_ref()
         .unwrap()
@@ -1048,6 +1044,14 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
         input_manifest_covers_stage(&ready_review.input, updated_review_stage, &list2),
         Ok(())
     );
+    let old_job = natural_facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == old_job_ref)
+        .expect("the old job remains in the SQLite round-trip fixture");
+    assert_eq!(old_job.input.skill_list_digest, l1_digest);
+    assert!(old_job.input.required_skill_digests.contains(&d1));
+    assert!(old_job.current, "the existing L1 job remains current");
 
     let list2_without_x = SkillListSnapshot {
         entries: vec![SkillListEntry {
@@ -1058,7 +1062,7 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
         }],
         scanned_seq: new_seq,
     };
-    let mut missing_skill = facts.clone();
+    let mut missing_skill = natural_facts.clone();
     missing_skill.snapshots.insert(
         SnapshotKind::SkillList,
         Snapshot::new(
@@ -1074,22 +1078,13 @@ fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
         &JudgmentStub::unavailable(),
     );
     let missing_step = common::continue_step(&missing_derivation);
-    assert!(
-        missing_step
-            .trace
-            .definitions
-            .problems
-            .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid)
-            || missing_step.actions().iter().any(|action| matches!(
-                action,
-                NextAction::Blocked {
-                    reason: BlockedReason::RequiredSkillMissing { name }
-                } if name == "x"
-            )),
-        "removing required skill x is rejected as PlanInvalid or RequiredSkillMissing"
-    );
+    assert!(missing_step
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 
-    let mut wrong_stage_digest = facts.clone();
+    let mut wrong_stage_digest = natural_facts.clone();
     let wrong_digest = Digest::of("skill-x-wrong-stage-pin");
     wrong_stage_digest
         .plan

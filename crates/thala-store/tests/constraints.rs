@@ -4,9 +4,6 @@ mod common;
 
 use common::{assert_constraint, seeded};
 use rusqlite::ffi::ErrorCode;
-use thala_store::connection::open_in_memory;
-use thala_store::facts::load_claim_facts;
-use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
 const DIGEST64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -922,6 +919,10 @@ fn jobs_binding_columns_reject_update_after_evidence_accept() {
 
 #[test]
 fn c2_501_contract_columns_immutable_store() {
+    use thala_store::connection::open_in_memory;
+    use thala_store::facts::load_claim_facts;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
     use thala_domain::evidence::EvidenceProducer;
     use thala_domain::evidence::EvidenceVerdict;
     use thala_domain::ids::{BuildId, GateId, JobId, ReservationId, StageId};

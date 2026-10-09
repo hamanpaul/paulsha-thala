@@ -1575,7 +1575,7 @@ fn c4_gate_self_modification_not_accepted() {
 }
 
 #[test]
-fn c4_gate_definition_from_candidate_tree_rejected() {
+fn c4_gate_definition_from_candidate_tree_detection() {
     let (facts, git, target, unit_identity) = candidate_tree_gate_source_facts();
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let step = continue_step(&derivation);
@@ -1586,14 +1586,39 @@ fn c4_gate_definition_from_candidate_tree_rejected() {
         .problems
         .contains(&DefinitionProblem::PlanInvalid));
 
-    // M2 §9.2 says PlanInvalid dispatches planner, while the current M1/WP5 route returns
-    // DefinitionUnresolved. Keep the facts and diagnostic coverage; owner adjudication is needed
-    // before this fixture can assert the next action without changing frozen core behavior.
-
     let mut positive_facts = facts.clone();
     positive_facts
         .gate_sources
         .insert(unit_identity, target.clone());
+    let positive_derivation =
+        assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
+    assert!(continue_step(&positive_derivation).trace.definitions.ok);
+}
+
+#[test]
+#[ignore = "M2 §9.2 requires GateSourceNotOnTarget -> PlanInvalid -> planner; frozen M1/WP5 currently returns DefinitionUnresolved"]
+fn c4_gate_definition_from_candidate_tree_rejected() {
+    let (facts, git, target, unit_identity) = candidate_tree_gate_source_facts();
+    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(!step.trace.definitions.ok);
+    assert!(step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from(StageId::PLANNING)
+    )));
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, NextAction::Blocked { .. })));
+
+    let mut positive_facts = facts;
+    positive_facts.gate_sources.insert(unit_identity, target);
     let positive_derivation =
         assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
     assert!(continue_step(&positive_derivation).trace.definitions.ok);

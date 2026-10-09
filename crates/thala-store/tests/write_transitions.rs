@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
 use thala_domain::candidate::{
@@ -18,24 +18,20 @@ use thala_domain::ids::{
     LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
-    FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
-    RuntimeEnvelope, Shell,
+    Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
 };
 use thala_domain::judgment::{
     Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply, JudgmentRequest,
     QualificationKey,
 };
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
-use thala_domain::persona::Persona;
 use thala_domain::ports::{DeterministicFallback, GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::TargetTip;
 use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts::{
     load_claim_facts, load_decisions, load_git_operations, load_job_results, load_ledger,
 };
-use thala_testkit::builders::{
-    facts_git_for_test, reviewer_model, write_claim_facts_fixture, ClaimFactsBuilder,
-};
+use thala_testkit::builders::{facts_git_for_test, write_claim_facts_fixture, ClaimFactsBuilder};
 
 fn seeded_facts() -> (
     thala_store::connection::Connection,
@@ -528,7 +524,7 @@ fn accept_evidence_rejects_failed_origin() {
         &facts,
         &mut evidence,
         "failed",
-        JobOutcome::Failed(FailureClass::Unknown),
+        JobOutcome::Failed(thala_domain::job::FailureClass::Unknown),
         Some(1),
     );
     thala_store::write::insert_evidence(&connection, &evidence).unwrap();
@@ -1787,6 +1783,11 @@ fn admit_rolls_back_queue_event_when_p4_rejects_derived_approval() {
 
 #[test]
 fn c2_501_zero_churn_store_rows_stable() {
+    use std::collections::BTreeMap;
+    use thala_domain::job::{FailureClass, InputManifest, Shell};
+    use thala_domain::persona::Persona;
+    use thala_testkit::builders::{assert_both_paths, reviewer_model};
+
     let connection = open_in_memory().unwrap();
     let mut input = ClaimFactsBuilder::development_m2()
         .accepted_candidate("c2-501-zero-churn-tree", "T0")
@@ -1901,6 +1902,7 @@ fn c2_501_zero_churn_store_rows_stable() {
     };
     let contract_columns = contracts();
     let observed_seq = facts.observed_seq;
+    assert_both_paths(&facts, &DeterministicFallback);
     for _ in 0..5 {
         let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
         let git = facts_git_for_test(&loaded);
@@ -1934,7 +1936,106 @@ fn c2_501_zero_churn_store_rows_stable() {
 }
 
 #[test]
+#[ignore = "M2 §9.1 requires ExecutorConfig to dispatch review, but frozen M1/WP5 classifies it as Blocked; retain the exact store-backed expected route until core alignment"]
+fn c2_501_store_reviewer_failure_dispatches_review() {
+    use std::collections::BTreeMap;
+    use thala_domain::job::{FailureClass, InputManifest, Shell};
+    use thala_domain::persona::Persona;
+    use thala_testkit::builders::{assert_both_paths, reviewer_model};
+
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("c2-501-review-route-tree", "T0")
+        .build();
+    let plan = facts.plan.as_ref().unwrap();
+    let stage = plan
+        .stages
+        .iter()
+        .find(|stage| stage.id == thala_domain::ids::StageId::from("review"))
+        .unwrap();
+    let candidate = facts.candidates[0].clone();
+    let expected = thala_domain::ids::BuildId::of_candidate(&candidate.identity);
+    let input = InputManifest {
+        skill_list_digest: plan.skill_list_digest,
+        required_skill_digests: stage.required_skill_digests.clone(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(candidate.id),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(expected),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("c2-501-review-route-attempt"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "c2-501-review-route-runtime".into(),
+        pid: 501,
+        process_start_time: 502,
+        process_group_id: 503,
+        nonce: "c2-501-review-route-nonce".into(),
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("c2-501-review-route-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    facts.jobs.push(job.clone());
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model,
+            actual_build: Some(expected),
+        },
+        outcome: JobOutcome::Failed(FailureClass::ExecutorConfig),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(1),
+    });
+
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let thala_domain::next_step::Derivation::Continue(step) = derivation else {
+        panic!("review failure retains a dispatchable next step")
+    };
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        thala_domain::next_step::Producer::Stage {
+            stage,
+            reason: thala_domain::next_step::ProduceReason::Retry
+                | thala_domain::next_step::ProduceReason::Reassign,
+            ..
+        } if stage == &thala_domain::ids::StageId::from("review")
+    )));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::ReadyJob(job)
+            if job.stage == thala_domain::ids::StageId::from("review")
+    )));
+    assert!(!step
+        .actions()
+        .iter()
+        .any(|action| matches!(action, thala_domain::next_step::NextAction::Blocked { .. })));
+}
+
+#[test]
 fn c4_1302_store_rejects_accepted_history_only_evidence() {
+    use std::collections::BTreeMap;
+    use thala_domain::job::{InputManifest, Shell};
+    use thala_domain::persona::Persona;
+    use thala_testkit::builders::reviewer_model;
+
     let connection = open_in_memory().unwrap();
     let facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("c4-store-runtime-pin-tree", "T0")
@@ -2238,6 +2339,72 @@ fn c4_1289_store_acceptance_checks_gate_surfaces() {
                     if message.contains(&format!("surface：{missing_surface:?}"))
             ));
             assert_eq!(accepted, (0, None));
+        }
+    }
+}
+
+#[test]
+fn c4_380_store_adopt_plan_checks_automated_gate_pin() {
+    use thala_domain::ids::{GateId, GateRevision};
+
+    for (suffix, unresolved) in [("missing_revision", true), ("pinned_revision", false)] {
+        let mut input = ClaimFactsBuilder::development_m2()
+            .accepted_candidate(&format!("c4-380-adopt-{suffix}"), "T0")
+            .build();
+        let plan = input.plan.as_mut().unwrap();
+        let unit_pin = plan
+            .gate_pins
+            .iter_mut()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .expect("development plan pins the ordinary unit gate");
+        assert!(
+            !input
+                .gates
+                .iter()
+                .find(|gate| gate.id == GateId::from("unit"))
+                .unwrap()
+                .ship_required
+        );
+        if unresolved {
+            unit_pin.revision = GateRevision(2);
+        }
+
+        let connection = open_in_memory().unwrap();
+        let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+        let plan = facts.plan.as_ref().unwrap();
+        let decision = plan_adoption_decision(
+            &facts.claim.id,
+            plan,
+            &format!("c4-380-adopt-{suffix}-decision"),
+            None,
+            1_000,
+        );
+        thala_store::write::insert_decision(&connection, &decision).unwrap();
+
+        let result = thala_store::write::adopt_plan(
+            &connection,
+            &plan.id,
+            plan.revision,
+            &decision.id,
+            &|_| true,
+        );
+        if unresolved {
+            assert!(matches!(
+                result,
+                Err(StoreError::InvalidData(message))
+                    if message.contains("GatePinUnresolved")
+            ));
+            assert_plan_revision_remains_unadopted(&connection, plan);
+        } else {
+            result.expect("the pinned ordinary automated gate permits plan adoption");
+            let adopted: Option<String> = connection
+                .query_row(
+                    "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+                    rusqlite::params![plan.id.as_ref(), plan.revision],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(adopted.as_deref(), Some(decision.id.as_ref()));
         }
     }
 }

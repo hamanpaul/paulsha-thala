@@ -1,1 +1,507 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
 
+use thala_domain::candidate::CandidateIdentity;
+use thala_domain::git_operation::ExpectedResult;
+use thala_domain::ids::{BranchName, CommitId, RepoId, TreeId};
+use thala_domain::ports::{GitHistoryPort, MergePreview, Relation};
+use thala_domain::ship_candidate::{
+    ConflictHunk, DiffRegion, MergeStrategy, ResolutionDiff, TargetTip,
+};
+
+use crate::cli::GitCli;
+use crate::identity::output_text;
+
+impl GitCli {
+    pub fn is_shallow(&self) -> bool {
+        self.shallow_status() == Some(true)
+    }
+
+    fn shallow_status(&self) -> Option<bool> {
+        let output = self
+            .run_raw([
+                OsString::from("rev-parse"),
+                OsString::from("--is-shallow-repository"),
+            ])
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        match output_text(output.stdout, "rev-parse shallow status")
+            .ok()?
+            .trim()
+        {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn is_shallow_boundary(&self, commit: &CommitId) -> Option<bool> {
+        if !self.shallow_status()? {
+            return Some(false);
+        }
+        let output = self
+            .run([
+                OsString::from("rev-parse"),
+                OsString::from("--git-path"),
+                OsString::from("shallow"),
+            ])
+            .ok()?;
+        let path = output_text(output.stdout, "rev-parse shallow path").ok()?;
+        let path = path.trim();
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.repo_dir.join(path)
+        };
+        let contents = fs::read_to_string(path).ok()?;
+        Some(contents.lines().any(|line| line.trim() == commit.as_ref()))
+    }
+
+    fn conflict_hunks(
+        &self,
+        base: &CommitId,
+        target: &CommitId,
+        source: &CommitId,
+        result_tree: &TreeId,
+        conflict_paths: &[String],
+    ) -> Vec<ConflictHunk> {
+        let fallback = || {
+            conflict_paths
+                .iter()
+                .map(|file| ConflictHunk {
+                    file: file.clone(),
+                    start: 0,
+                    end: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let Ok(directory) = tempfile::tempdir() else {
+            return fallback();
+        };
+        let merge_index = directory.path().join("merge.index");
+        let result_index = directory.path().join("result.index");
+        let work_tree = directory.path().join("work-tree");
+        if fs::create_dir(&work_tree).is_err() {
+            return fallback();
+        }
+        let merge_env = [("GIT_INDEX_FILE", merge_index.into_os_string())];
+        let result_env = [
+            ("GIT_INDEX_FILE", result_index.into_os_string()),
+            ("GIT_WORK_TREE", work_tree.as_os_str().to_os_string()),
+        ];
+        let read_merge = self.run_raw_with_env(
+            [
+                OsString::from("read-tree"),
+                OsString::from("-m"),
+                base.as_ref().into(),
+                target.as_ref().into(),
+                source.as_ref().into(),
+            ],
+            &merge_env,
+        );
+        if !read_merge.is_ok_and(|output| output.status.success()) {
+            return fallback();
+        }
+        let read_result = self.run_raw_with_env(
+            [OsString::from("read-tree"), result_tree.as_ref().into()],
+            &result_env,
+        );
+        if !read_result.is_ok_and(|output| output.status.success()) {
+            return fallback();
+        }
+        let checkout = self.run_raw_with_env(
+            [
+                OsString::from("checkout-index"),
+                OsString::from("-a"),
+                OsString::from("--force"),
+            ],
+            &result_env,
+        );
+        if !checkout.is_ok_and(|output| output.status.success()) {
+            return fallback();
+        }
+        let diff_env = [
+            ("GIT_INDEX_FILE", merge_env[0].1.clone()),
+            ("GIT_WORK_TREE", work_tree.into_os_string()),
+        ];
+        let Ok(diff) = self.run_raw_with_env(
+            [
+                OsString::from("-c"),
+                OsString::from("core.quotePath=false"),
+                OsString::from("diff"),
+                OsString::from("--cc"),
+                OsString::from("--no-color"),
+                OsString::from("--unified=0"),
+            ],
+            &diff_env,
+        ) else {
+            return fallback();
+        };
+        if !diff.status.success() {
+            return fallback();
+        }
+        let parsed = parse_conflict_hunks(&diff.stdout);
+        if parsed.is_empty() {
+            return fallback();
+        }
+        let mut output = parsed;
+        for file in conflict_paths {
+            if !output.iter().any(|hunk| &hunk.file == file) {
+                output.push(ConflictHunk {
+                    file: file.clone(),
+                    start: 0,
+                    end: 0,
+                });
+            }
+        }
+        output
+    }
+}
+
+impl GitHistoryPort for GitCli {
+    fn tip(&self, _repo: &RepoId, branch: &BranchName) -> CommitId {
+        let reference = format!("refs/heads/{}", branch.as_ref());
+        self.run([
+            OsString::from("rev-parse"),
+            OsString::from("--verify"),
+            OsString::from("--end-of-options"),
+            reference.into(),
+        ])
+        .ok()
+        .and_then(|output| output_text(output.stdout, "rev-parse tip").ok())
+        .map(|commit| CommitId::from(commit.trim()))
+        .unwrap_or_else(|| CommitId::from(""))
+    }
+
+    fn contains(&self, _repo: &RepoId, branch: &BranchName, commit: &CommitId) -> bool {
+        let reference = format!("refs/heads/{}", branch.as_ref());
+        self.run_raw([
+            OsString::from("merge-base"),
+            OsString::from("--is-ancestor"),
+            commit.as_ref().into(),
+            reference.into(),
+        ])
+        .is_ok_and(|output| output.status.success())
+    }
+
+    fn tree_of(&self, commit: &CommitId) -> Option<TreeId> {
+        self.tree_id_of(commit).ok()
+    }
+
+    fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>> {
+        if self.is_shallow_boundary(commit)? {
+            return None;
+        }
+        let output = self
+            .run([
+                OsString::from("rev-list"),
+                OsString::from("--parents"),
+                OsString::from("-n1"),
+                OsString::from("--end-of-options"),
+                commit.as_ref().into(),
+            ])
+            .ok()?;
+        let line = output_text(output.stdout, "rev-list --parents").ok()?;
+        let mut tokens = line.split_whitespace();
+        let actual_commit = tokens.next()?;
+        if actual_commit.is_empty() {
+            return None;
+        }
+        Some(tokens.map(CommitId::from).collect())
+    }
+
+    fn relation_to_tip(&self, repo: &RepoId, branch: &BranchName, commit: &CommitId) -> Relation {
+        if self.tip(repo, branch) == *commit {
+            Relation::IsTip
+        } else if self.contains(repo, branch, commit) {
+            Relation::Ancestor
+        } else {
+            Relation::NotInHistory
+        }
+    }
+
+    fn merge_preview(
+        &self,
+        target: &TargetTip,
+        source: &CommitId,
+        _strategy: MergeStrategy,
+    ) -> MergePreview {
+        let output = self.run_raw([
+            OsString::from("-c"),
+            OsString::from("core.quotePath=false"),
+            OsString::from("merge-tree"),
+            OsString::from("--write-tree"),
+            OsString::from("--name-only"),
+            OsString::from("--messages"),
+            target.commit.as_ref().into(),
+            source.as_ref().into(),
+        ]);
+        let Ok(output) = output else {
+            return MergePreview {
+                result_tree: TreeId::from(""),
+                conflicts: Vec::new(),
+            };
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines = text.lines();
+        let result_tree = lines.next().unwrap_or_default().trim().to_owned();
+        if result_tree.is_empty() {
+            return MergePreview {
+                result_tree: TreeId::from(""),
+                conflicts: Vec::new(),
+            };
+        }
+        let mut conflict_paths = Vec::new();
+        let mut in_conflicted_path_list = true;
+        for line in lines {
+            if line.is_empty() {
+                in_conflicted_path_list = false;
+                continue;
+            }
+            if in_conflicted_path_list {
+                conflict_paths.push(line.to_owned());
+            }
+        }
+        let conflicts = if output.status.success() {
+            Vec::new()
+        } else if output.status.code() == Some(1) {
+            let base = self
+                .run([
+                    OsString::from("merge-base"),
+                    target.commit.as_ref().into(),
+                    source.as_ref().into(),
+                ])
+                .ok()
+                .and_then(|output| output_text(output.stdout, "merge-base").ok())
+                .map(|base| CommitId::from(base.trim()));
+            base.map(|base| {
+                self.conflict_hunks(
+                    &base,
+                    &target.commit,
+                    source,
+                    &TreeId::from(result_tree.clone()),
+                    &conflict_paths,
+                )
+            })
+            .unwrap_or_else(|| {
+                conflict_paths
+                    .iter()
+                    .map(|file| ConflictHunk {
+                        file: file.clone(),
+                        start: 0,
+                        end: 0,
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        MergePreview {
+            result_tree: TreeId::from(result_tree),
+            conflicts,
+        }
+    }
+
+    fn find_by_expected_result(
+        &self,
+        _repo: &RepoId,
+        branch: &BranchName,
+        expected_target: &CommitId,
+        expected_source: Option<&CommitId>,
+        strategy: MergeStrategy,
+        expected: &ExpectedResult,
+    ) -> Option<CommitId> {
+        let reference = format!("refs/heads/{}", branch.as_ref());
+        let output = self
+            .run([
+                OsString::from("rev-list"),
+                OsString::from("--end-of-options"),
+                reference.into(),
+            ])
+            .ok()?;
+        let commits = output_text(output.stdout, "rev-list target history").ok()?;
+        for line in commits.lines() {
+            let candidate = CommitId::from(line.trim());
+            let Some(parents) = self.parents(&candidate) else {
+                continue;
+            };
+            let target_is_parent = parents.contains(expected_target);
+            let source_is_parent = expected_source.is_some_and(|source| parents.contains(source));
+            let topology_matches = match strategy {
+                MergeStrategy::MergeCommit => target_is_parent && source_is_parent,
+                MergeStrategy::Squash => parents.as_slice() == [expected_target.clone()],
+                MergeStrategy::Rebase => target_is_parent,
+            };
+            if !topology_matches {
+                continue;
+            }
+            let matches_result = match expected {
+                ExpectedResult::MergeCommit(expected_commit) => &candidate == expected_commit,
+                ExpectedResult::ResultTree(expected_tree) => {
+                    self.tree_of(&candidate).as_ref() == Some(expected_tree)
+                }
+            };
+            if matches_result {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
+        let CandidateIdentity::Git {
+            tree,
+            base,
+            work_diff,
+        } = candidate
+        else {
+            return None;
+        };
+        let output = self
+            .run([OsString::from("rev-list"), OsString::from("--all")])
+            .ok()?;
+        let commits = output_text(output.stdout, "rev-list --all").ok()?;
+        for line in commits.lines() {
+            let commit = CommitId::from(line.trim());
+            if self.tree_id_of(&commit).ok().as_ref() != Some(tree) {
+                continue;
+            }
+            if self.work_diff_id_of(base, &commit).ok().as_ref() == Some(work_diff) {
+                return Some(commit);
+            }
+        }
+        None
+    }
+
+    fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff {
+        let Ok(output) = self.run([
+            OsString::from("-c"),
+            OsString::from("core.quotePath=false"),
+            OsString::from("diff"),
+            OsString::from("--no-ext-diff"),
+            OsString::from("--no-color"),
+            OsString::from("--no-renames"),
+            OsString::from("--unified=0"),
+            auto_merge.as_ref().into(),
+            resolved.as_ref().into(),
+        ]) else {
+            return ResolutionDiff {
+                regions: Vec::new(),
+            };
+        };
+        ResolutionDiff {
+            regions: parse_resolution_regions(&output.stdout),
+        }
+    }
+
+    fn changed_paths(
+        &self,
+        base: &CommitId,
+        commit: &CommitId,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        self.touched_paths(commit, base).ok()
+    }
+
+    fn reachable(&self, commit: &CommitId) -> Option<bool> {
+        let commit_expression = format!("{}^{{commit}}", commit.as_ref());
+        let object = self
+            .run_raw([
+                OsString::from("cat-file"),
+                OsString::from("-e"),
+                commit_expression.into(),
+            ])
+            .ok()?;
+        if !object.status.success() {
+            return Some(false);
+        }
+        let argument = format!("--contains={}", commit.as_ref());
+        let output = self
+            .run_raw([
+                OsString::from("for-each-ref"),
+                argument.into(),
+                OsString::from("--format=%(refname)"),
+            ])
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(!output.stdout.is_empty())
+    }
+}
+
+fn parse_conflict_hunks(output: &[u8]) -> Vec<ConflictHunk> {
+    let text = String::from_utf8_lossy(output);
+    let mut file = None;
+    let mut hunks = Vec::new();
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("diff --cc ") {
+            file = Some(path.to_owned());
+        } else if line.starts_with("@@@") {
+            if let (Some(file), Some((start, count))) = (file.as_ref(), added_range(line)) {
+                hunks.push(ConflictHunk {
+                    file: file.clone(),
+                    start,
+                    end: start.saturating_add(count.saturating_sub(1)),
+                });
+            }
+        }
+    }
+    hunks
+}
+
+fn parse_resolution_regions(output: &[u8]) -> Vec<DiffRegion> {
+    let text = String::from_utf8_lossy(output);
+    let mut file = None;
+    let mut regions = Vec::new();
+    for line in text.lines() {
+        if let Some(header) = line.strip_prefix("diff --git ") {
+            file = header.rsplit_once(" b/").map(|(_, path)| path.to_owned());
+        } else if line.starts_with("@@ ") {
+            if let (Some(file), Some((start, count))) = (file.as_ref(), added_range(line)) {
+                regions.push(DiffRegion {
+                    file: file.clone(),
+                    start,
+                    end: start.saturating_add(count.saturating_sub(1)),
+                });
+            }
+        }
+    }
+    regions
+}
+
+fn added_range(header: &str) -> Option<(u32, u32)> {
+    let closing = if header.starts_with("@@@") {
+        "@@@"
+    } else {
+        "@@"
+    };
+    let body = header.strip_prefix(closing)?.trim_start();
+    let body = body.split_once(closing)?.0.trim_end();
+    body.split_whitespace()
+        .find(|range| range.starts_with('+'))
+        .and_then(|range| parse_range(range.trim_start_matches('+')))
+}
+
+fn parse_range(range: &str) -> Option<(u32, u32)> {
+    let (start, count) = range
+        .split_once(',')
+        .map_or((range, "1"), |(start, count)| (start, count));
+    Some((start.parse().ok()?, count.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{added_range, parse_range};
+
+    #[test]
+    fn diff_hunk_range_parsers_handle_omitted_count_and_combined_headers() {
+        assert_eq!(parse_range("4"), Some((4, 1)));
+        assert_eq!(parse_range("4,0"), Some((4, 0)));
+        assert_eq!(added_range("@@ -3,1 +4 @@"), Some((4, 1)));
+        assert_eq!(added_range("@@@ -2,1 -2,1 +2,5 @@@"), Some((2, 5)));
+    }
+}

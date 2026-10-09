@@ -1266,7 +1266,12 @@ fn assert_both_paths_inner(
     historical_snapshots: &[thala_domain::snapshot::Snapshot],
 ) -> thala_domain::next_step::Derivation {
     assert_facts_well_formed(facts);
-    let normalized = normalize_placeholder_gate_sources(facts, git_override);
+    // §13.8 wp5-dev-05：沒有外部 git 時，推導仍會拿到 FactsGit（tip＝facts.merge_queue.current_tip），
+    // 佔位 gate source 一樣要對它正規化，否則 tip 前進後的 M1 fixture 會被 GateSourceNotOnTarget 擋下。
+    let facts_git_for_normalization = FactsGit::new(facts);
+    let normalization_port: &dyn GitHistoryPort =
+        git_override.unwrap_or(&facts_git_for_normalization);
+    let normalized = normalize_placeholder_gate_sources(facts, Some(normalization_port));
     let facts = &normalized;
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");

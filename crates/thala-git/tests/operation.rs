@@ -286,6 +286,16 @@ fn git_candidate_ref_create_recycle_and_branch_delete() {
         GitOperationResult::Succeeded { .. }
     ));
     assert!(!git(&fixture, &["rev-parse", &ref_name]).status.success());
+    assert!(matches!(
+        fixture.cli.execute(&create).unwrap(),
+        GitOperationResult::Failed {
+            failure: thala_domain::git_operation::GitOperationFailure::ProviderRejected {
+                code,
+                ..
+            },
+            ..
+        } if code == "git-candidate-ref-not-found"
+    ));
 
     let output = git(&fixture, &["branch", "to-delete", base.as_ref()]);
     assert!(output.status.success());
@@ -299,6 +309,109 @@ fn git_candidate_ref_create_recycle_and_branch_delete() {
         !git(&fixture, &["show-ref", "--verify", "refs/heads/to-delete"])
             .status
             .success()
+    );
+}
+
+#[test]
+fn git_candidate_ref_recycle_after_target_advanced_removes_original_ref() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = candidate_branch(&fixture, &base, "candidate", b"candidate\n");
+    let claim = ClaimId::from("claim");
+    let create =
+        source_candidate_operation(GitOperationKind::CreateCandidateRef, &claim, &source, &base);
+    assert!(matches!(
+        fixture.cli.execute(&create).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&claim, &source, &base)
+        .unwrap();
+    let candidate = source_candidate_id(claim.clone(), identity);
+    let ref_name = format!("refs/thala/candidates/{claim}/{candidate}");
+    assert!(git(&fixture, &["show-ref", "--verify", &ref_name])
+        .status
+        .success());
+
+    let output = git(&fixture, &["switch", "main"]);
+    assert!(output.status.success());
+    let advanced_target = fixture.commit_file("upstream.txt", b"upstream\n", "advance target");
+    let create_after_advance = source_candidate_operation(
+        GitOperationKind::CreateCandidateRef,
+        &claim,
+        &source,
+        &advanced_target,
+    );
+    assert!(matches!(
+        fixture.cli.execute(&create_after_advance).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+
+    let refs = git(
+        &fixture,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--points-at",
+            source.as_ref(),
+            &format!("refs/thala/candidates/{claim}/"),
+        ],
+    );
+    assert!(refs.status.success());
+    assert_eq!(String::from_utf8(refs.stdout).unwrap().lines().count(), 1);
+
+    let recycle = source_candidate_operation(
+        GitOperationKind::RecycleCandidateRef,
+        &claim,
+        &source,
+        &advanced_target,
+    );
+    assert!(matches!(
+        fixture.cli.execute(&recycle).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+    assert!(!git(&fixture, &["show-ref", "--verify", &ref_name])
+        .status
+        .success());
+}
+
+#[test]
+fn git_delete_branch_refuses_to_delete_a_moved_branch() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let advanced = fixture.commit_file("advanced.txt", b"advanced\n", "advanced");
+    let output = git(&fixture, &["branch", "moving", base.as_ref()]);
+    assert!(output.status.success());
+    let output = git(
+        &fixture,
+        &[
+            "update-ref",
+            "refs/heads/moving",
+            advanced.as_ref(),
+            base.as_ref(),
+        ],
+    );
+    assert!(output.status.success());
+
+    let mut delete = operation(GitOperationKind::DeleteBranch, "claim");
+    delete.expected_target = Some(target_tip(base, "moving"));
+    assert!(matches!(
+        fixture.cli.execute(&delete).unwrap(),
+        GitOperationResult::Failed {
+            failure: thala_domain::git_operation::GitOperationFailure::ProviderRejected {
+                code,
+                ..
+            },
+            ..
+        } if code == "git-update-ref-failed"
+    ));
+    let output = git(&fixture, &["rev-parse", "refs/heads/moving"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        advanced.as_ref()
     );
 }
 

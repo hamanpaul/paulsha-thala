@@ -47,37 +47,69 @@ impl GitCli {
                 "candidate ref 操作缺少 source commit",
             ));
         };
-        let Some(base) = operation
-            .expected_target
-            .as_ref()
-            .map(|target| target.commit.clone())
-            .or_else(|| {
-                self.parents(commit)
-                    .and_then(|parents| parents.into_iter().next())
-            })
-        else {
-            return Ok(failed(
-                operation,
-                "m2-invalid-operation",
-                "candidate ref 操作缺少 candidate base",
-            ));
-        };
-        let Ok(identity) = self.candidate_identity_of(&operation.claim, commit, &base) else {
-            return Ok(failed(
-                operation,
-                "m2-invalid-operation",
-                "無法由 source commit 與 base 導出 candidate identity",
-            ));
-        };
-        let candidate = candidate_id(operation.claim.clone(), identity);
-        let reference = candidate_ref_name(operation.claim.as_ref(), &candidate);
         let args = if delete {
+            let prefix = format!("refs/thala/candidates/{}/", operation.claim.as_ref());
+            let output = run_operation_command(self.run([
+                OsString::from("for-each-ref"),
+                OsString::from("--format=%(refname)"),
+                OsString::from("--points-at"),
+                commit.as_ref().into(),
+                prefix.clone().into(),
+            ]))?;
+            let references = output_text(output.stdout, "for-each-ref candidate refs")
+                .map_err(|_error| thala_domain::git_operation::OutcomeUnknown)?;
+            let references = references
+                .lines()
+                .map(str::trim)
+                .filter(|reference| reference.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            let reference = match references.as_slice() {
+                [] => {
+                    return Ok(failed(
+                        operation,
+                        "git-candidate-ref-not-found",
+                        "找不到指向 source commit 的 candidate ref",
+                    ));
+                }
+                [reference] => *reference,
+                _ => {
+                    return Ok(failed(
+                        operation,
+                        "git-candidate-ref-ambiguous",
+                        "同一 claim 有多個 candidate ref 指向 source commit",
+                    ));
+                }
+            };
             vec![
                 OsString::from("update-ref"),
                 OsString::from("-d"),
                 reference.into(),
+                commit.as_ref().into(),
             ]
         } else {
+            let Some(parents) = self.parents(commit) else {
+                return Ok(failed(
+                    operation,
+                    "m2-invalid-operation",
+                    "candidate ref 操作無法取得 source commit 的完整 parents",
+                ));
+            };
+            let [base] = parents.as_slice() else {
+                return Ok(failed(
+                    operation,
+                    "m2-invalid-operation",
+                    "candidate ref 操作需要恰有一個 immutable source parent",
+                ));
+            };
+            let Ok(identity) = self.candidate_identity_of(&operation.claim, commit, base) else {
+                return Ok(failed(
+                    operation,
+                    "m2-invalid-operation",
+                    "無法由 source commit 與 immutable parent 導出 candidate identity",
+                ));
+            };
+            let candidate = candidate_id(operation.claim.clone(), identity);
+            let reference = candidate_ref_name(operation.claim.as_ref(), &candidate);
             vec![
                 OsString::from("update-ref"),
                 reference.into(),
@@ -112,6 +144,7 @@ impl GitCli {
             OsString::from("update-ref"),
             OsString::from("-d"),
             reference.into(),
+            target.commit.as_ref().into(),
         ]))?;
         if output.status.success() {
             Ok(succeeded(operation, None, None))

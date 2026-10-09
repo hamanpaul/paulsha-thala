@@ -3,12 +3,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use thala_domain::candidate::CandidateIdentity;
-use thala_domain::digest::Digest;
 use thala_domain::git_operation::{GitOperation, GitOperationKind};
 use thala_domain::ids::{BranchName, ClaimId, CommitId, OperationId, RepoId, Seq};
 use thala_domain::ports::GitOperationPort;
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
-#[cfg(unix)]
 use thala_git::cli::GitCliError;
 use thala_git::fixture::RepoFixture;
 
@@ -114,28 +112,30 @@ fn patch_id(fixture: &RepoFixture, diff: &[u8]) -> String {
 
 #[test]
 fn git_identity_tree_pinned_hex_two_platforms() {
-    let fixture = RepoFixture::init(false);
-    let base = fixture.commit_file("base.txt", b"base\n", "base");
-    fixture.commit_file("notes.txt", b"first\r\nsecond\r\n", "text");
-    let commit = fixture.commit_file("image.bin", &[0, 13, 10, 255], "binary");
+    for autocrlf in [false, true] {
+        let fixture = RepoFixture::init(autocrlf);
+        let base = fixture.commit_file("base.txt", b"base\n", "base");
+        fixture.commit_file("notes.txt", b"first\r\nsecond\r\n", "text");
+        let commit = fixture.commit_file("image.bin", &[0, 13, 10, 255], "binary");
 
-    let identity = fixture
-        .cli
-        .candidate_identity_of(&ClaimId::from("claim"), &commit, &base)
-        .unwrap();
-    let CandidateIdentity::Git {
-        tree, work_diff, ..
-    } = identity
-    else {
-        panic!("Git commit must produce Git identity")
-    };
-    // These literals are shared by Linux and Windows CI.
-    assert_eq!(commit.as_ref(), "060cd5fb7e99af935f41bf5f093ad81617fcb1f3");
-    assert_eq!(tree.as_ref(), "262f9451de1a061d433a334d9f5569f24550289f");
-    assert_eq!(
-        work_diff.as_ref(),
-        "f2e9d4fc03cb2d71f891ffde4349786ccf3a9a3f"
-    );
+        let identity = fixture
+            .cli
+            .candidate_identity_of(&ClaimId::from("claim"), &commit, &base)
+            .unwrap();
+        let CandidateIdentity::Git {
+            tree, work_diff, ..
+        } = identity
+        else {
+            panic!("Git commit must produce Git identity")
+        };
+        // These literals are shared by Linux and Windows CI for both autocrlf settings.
+        assert_eq!(commit.as_ref(), "060cd5fb7e99af935f41bf5f093ad81617fcb1f3");
+        assert_eq!(tree.as_ref(), "262f9451de1a061d433a334d9f5569f24550289f");
+        assert_eq!(
+            work_diff.as_ref(),
+            "f2e9d4fc03cb2d71f891ffde4349786ccf3a9a3f"
+        );
+    }
 }
 
 #[test]
@@ -144,7 +144,12 @@ fn git_identity_autocrlf_true_false_same_digest() {
     for autocrlf in [false, true] {
         let fixture = RepoFixture::init(autocrlf);
         let base = fixture.commit_file("base.txt", b"base\n", "base");
-        let commit = fixture.commit_file("text.txt", b"one\ntwo\n", "candidate");
+        let bytes = if autocrlf {
+            &b"one\r\ntwo\r\n"[..]
+        } else {
+            &b"one\ntwo\n"[..]
+        };
+        let commit = fixture.commit_file("text.txt", bytes, "candidate");
         identities.push(
             fixture
                 .cli
@@ -255,7 +260,10 @@ fn git_identity_empty_diff_has_stable_id() {
     let CandidateIdentity::Git { work_diff, .. } = identity else {
         panic!("Git commit must produce Git identity")
     };
-    assert_eq!(work_diff.as_ref(), Digest::of(&"empty").to_string());
+    assert_eq!(
+        work_diff.as_ref(),
+        "e6845188b1d2aebdf19d13c1613d7a49b5806a7fe336ec775fa182b36719bbc1"
+    );
 }
 
 #[test]
@@ -299,7 +307,6 @@ fn git_touched_paths_non_ascii_unquoted() {
     assert!(quoted.contains(r#""scripts/\351\226\230\351\226\200.sh""#));
 }
 
-#[cfg(unix)]
 #[test]
 fn git_touched_paths_rejects_decomposed_unicode_fail_closed() {
     let fixture = RepoFixture::init(false);
@@ -315,9 +322,10 @@ fn git_touched_paths_rejects_decomposed_unicode_fail_closed() {
 fn blob_manifest_crlf_checkout_same_content_hash() {
     let mut text_hashes = Vec::new();
     let mut binary_hashes = Vec::new();
+    let raw_bytes = vec![b'a'; 1000];
     let external = tempfile::tempdir().unwrap();
     let external_file = external.path().join("outside.txt");
-    std::fs::write(&external_file, b"same raw bytes\r\n").unwrap();
+    std::fs::write(&external_file, &raw_bytes).unwrap();
     let mut external_hashes = Vec::new();
     let mut internal_hashes = Vec::new();
 
@@ -327,7 +335,7 @@ fn blob_manifest_crlf_checkout_same_content_hash() {
     ] {
         let fixture = RepoFixture::init(autocrlf);
         let internal_raw_file = fixture.dir.path().join("outside.txt");
-        std::fs::write(&internal_raw_file, b"same raw bytes\r\n").unwrap();
+        std::fs::write(&internal_raw_file, &raw_bytes).unwrap();
         let text_path = fixture.dir.path().join("document.md");
         let binary_path = fixture.dir.path().join("asset.bin");
         std::fs::write(&text_path, text).unwrap();
@@ -364,7 +372,7 @@ fn blob_manifest_crlf_checkout_same_content_hash() {
     assert_eq!(external_hashes[0], external_hashes[1]);
     assert_eq!(
         external_hashes[0].to_string(),
-        "e44723135527c13210852ac9c91e75d212aceb1219ffc1bf84cf1b4702bc47c8"
+        "05d85ad5160a760519fa1741455fc111b87517bc70efb93ca5059b32591410bf"
     );
     assert_ne!(external_hashes[0], internal_hashes[0]);
 }

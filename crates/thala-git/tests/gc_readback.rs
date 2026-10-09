@@ -130,7 +130,6 @@ fn gc_readback_squash_merge_source_survives() {
     let base = fixture.commit_file("base.txt", b"base\n", "base");
     let source = fixture.commit_file("candidate.txt", b"candidate\n", "candidate");
     let tree = fixture.cli.tree_of(&source).unwrap();
-    keep_candidate_ref(&mut fixture, ClaimId::from("claim"), &source, &base);
     let form = make_operation(
         GitOperationKind::FormShipCandidate,
         &ClaimId::from("claim"),
@@ -141,11 +140,32 @@ fn gc_readback_squash_merge_source_survives() {
         fixture.cli.execute(&form).unwrap(),
         GitOperationResult::Succeeded { .. }
     ));
+    let ship_ref = "refs/thala/ship/claim/ship-candidate";
+    assert!(git(&fixture, &["show-ref", "--verify", ship_ref])
+        .status
+        .success());
+    let candidate_refs = git(
+        &fixture,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/thala/candidates/",
+        ],
+    );
+    assert!(candidate_refs.status.success());
+    assert!(candidate_refs.stdout.is_empty());
+    let ship_tree = git(&fixture, &["rev-parse", &format!("{ship_ref}^{{tree}}")]);
+    assert!(ship_tree.status.success());
+    assert_eq!(
+        String::from_utf8(ship_tree.stdout).unwrap().trim(),
+        tree.as_ref()
+    );
     delete_main_branch(&fixture);
 
     fixture.gc_prune_now();
     assert!(fixture.tree_readable(&tree));
-    assert_eq!(fixture.cli.reachable(&source), Some(true));
+    // Squash keeps the result tree via the ship ref; source commit itself is not a parent.
+    assert_eq!(fixture.cli.reachable(&source), Some(false));
 }
 
 #[test]

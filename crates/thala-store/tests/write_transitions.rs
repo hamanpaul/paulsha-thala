@@ -1875,6 +1875,9 @@ fn c2_501_zero_churn_store_rows_stable() {
     let evidence_count: i64 = connection
         .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
         .unwrap();
+    let jobs_count: i64 = connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
     let decision_count: i64 = connection
         .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
         .unwrap();
@@ -1902,13 +1905,18 @@ fn c2_501_zero_churn_store_rows_stable() {
     };
     let contract_columns = contracts();
     let observed_seq = facts.observed_seq;
+    let jobs_len = facts.jobs.len();
+    let evidence_len = facts.evidence.len();
     assert_both_paths(&facts, &DeterministicFallback);
+    let mut diagnostic_count = None;
+    let mut previous_derivation: Option<Vec<u8>> = None;
     for _ in 0..5 {
         let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
         let git = facts_git_for_test(&loaded);
-        let thala_domain::next_step::Derivation::Continue(step) =
-            thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback)
-        else {
+        let derivation =
+            thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback);
+        let serialized = serde_json::to_vec(&derivation).unwrap();
+        let thala_domain::next_step::Derivation::Continue(step) = derivation else {
             panic!("#501 facts keep a usable next step")
         };
         assert!(step.trace.definitions.ok);
@@ -1920,19 +1928,156 @@ fn c2_501_zero_churn_store_rows_stable() {
                         if evidence == &evidence_id
                 )
         }));
-        // M1 and M2 disagree on the next step for ExecutorConfig; this test checks the
-        // store-side zero-churn invariant without choosing the unresolved policy.
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    FailureClass::ExecutorConfig
+                )
+            }
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::ReadyJob(job) if job.stage == review_stage.id
+        )));
         assert_eq!(loaded.observed_seq, observed_seq);
+        assert_eq!(loaded.jobs.len(), jobs_len);
+        assert_eq!(loaded.evidence.len(), evidence_len);
+        assert_eq!(contracts(), contract_columns);
+        let count = step.diagnostics.len();
+        if let Some(previous) = diagnostic_count {
+            assert_eq!(
+                count, previous,
+                "diagnostic count stays stable across rounds"
+            );
+        }
+        diagnostic_count = Some(count);
+        if let Some(previous) = &previous_derivation {
+            assert_eq!(
+                &serialized, previous,
+                "five store derives serialize byte-for-byte equally"
+            );
+        }
+        previous_derivation = Some(serialized);
     }
+    let jobs_count_after: i64 = connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
     let evidence_count_after: i64 = connection
         .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
         .unwrap();
     let decision_count_after: i64 = connection
         .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
         .unwrap();
+    assert_eq!(jobs_count_after, jobs_count);
     assert_eq!(evidence_count_after, evidence_count);
     assert_eq!(decision_count_after, decision_count);
     assert_eq!(contracts(), contract_columns);
+
+    let mut failed_input = input.clone();
+    failed_input
+        .evidence
+        .iter_mut()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap()
+        .verdict = EvidenceVerdict::Fail {
+        findings: Vec::new(),
+    };
+    let failed_connection = open_in_memory().unwrap();
+    let failed_facts = write_claim_facts_fixture(&failed_connection, &failed_input).unwrap();
+    let failed_jobs_len = failed_facts.jobs.len();
+    let failed_evidence_len = failed_facts.evidence.len();
+    let failed_observed_seq = failed_facts.observed_seq;
+    let failed_evidence_count: i64 = failed_connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    let failed_jobs_count: i64 = failed_connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    let failed_contracts = || {
+        let mut statement = failed_connection
+            .prepare(
+                "SELECT job_id, attempt, stage_contract_digest, input_manifest_digest,
+                        skill_list_digest
+                 FROM jobs ORDER BY job_id, attempt",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let failed_contract_columns = failed_contracts();
+    let mut failed_diagnostic_count = None;
+    let mut failed_previous_derivation: Option<Vec<u8>> = None;
+    for _ in 0..5 {
+        let loaded = load_claim_facts(&failed_connection, &failed_facts.claim.id).unwrap();
+        let git = facts_git_for_test(&loaded);
+        let derivation =
+            thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback);
+        let serialized = serde_json::to_vec(&derivation).unwrap();
+        let thala_domain::next_step::Derivation::Continue(step) = derivation else {
+            panic!("#501 fail-evidence facts keep a usable next step")
+        };
+        assert!(step.trace.definitions.ok);
+        assert!(step.trace.criteria.iter().any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    &criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Failed { .. }
+                )
+        }));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    FailureClass::ExecutorConfig
+                )
+            }
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::ReadyJob(job) if job.stage == review_stage.id
+        )));
+        assert_eq!(loaded.observed_seq, failed_observed_seq);
+        assert_eq!(loaded.jobs.len(), failed_jobs_len);
+        assert_eq!(loaded.evidence.len(), failed_evidence_len);
+        assert_eq!(failed_contracts(), failed_contract_columns);
+        let count = step.diagnostics.len();
+        if let Some(previous) = failed_diagnostic_count {
+            assert_eq!(count, previous, "fail-evidence diagnostics stay stable");
+        }
+        failed_diagnostic_count = Some(count);
+        if let Some(previous) = &failed_previous_derivation {
+            assert_eq!(
+                &serialized, previous,
+                "five fail-evidence store derives serialize byte-for-byte equally"
+            );
+        }
+        failed_previous_derivation = Some(serialized);
+    }
+    let failed_jobs_count_after: i64 = failed_connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    let failed_evidence_count_after: i64 = failed_connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(failed_jobs_count_after, failed_jobs_count);
+    assert_eq!(failed_evidence_count_after, failed_evidence_count);
+    assert_eq!(failed_contracts(), failed_contract_columns);
 }
 
 #[test]

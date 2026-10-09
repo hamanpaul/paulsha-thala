@@ -29,7 +29,8 @@ use thala_domain::job::{
     RuntimeEnvelope, Shell,
 };
 use thala_domain::next_step::{
-    CriterionVerdict, DefinitionProblem, GitOperationIntent, NextAction, ProduceReason,
+    BlockedReason, CriterionVerdict, DefinitionProblem, GitOperationIntent, NextAction,
+    ProduceReason,
 };
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, GatePin, StageInput, StageOutput};
@@ -45,21 +46,6 @@ use thala_testkit::builders::{
 };
 use thala_testkit::git_sim::SimGit;
 use thala_testkit::strategies::arb_provenance;
-
-// The rule is private to next_step.rs; read its single source so this fixture cannot drift.
-fn lineage_reuse_enabled() -> bool {
-    include_str!("../src/next_step.rs")
-        .lines()
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("const LINEAGE_REUSE: bool =")
-                .map(|value| value.trim().trim_end_matches(';'))
-        })
-        .expect("next_step.rs declares the pending LINEAGE_REUSE decision")
-        .parse()
-        .expect("LINEAGE_REUSE is a Rust bool literal")
-}
-
 fn development_facts() -> ClaimFacts {
     ClaimFactsBuilder::development_m2()
         .accepted_candidate("c2-s0-tree", "T0")
@@ -696,7 +682,8 @@ fn add_failed_builder_attempt(facts: &mut ClaimFacts, candidate_id: &CandidateId
 
 #[test]
 fn c2_1356_review_reused_by_lineage_integration_not() {
-    // docs/m2-spec.md §13.1 leaves this policy pending; the fixture reads the core constant.
+    // §13.8 wp6-dev-02: this fixture pins the currently selected true branch.
+    const LINEAGE_REUSE: bool = true;
     let (mut facts, git, child_id) = c2_resynced_fixture(false, false, "1356");
     let parent_id = facts.candidates[0].id.clone();
     let old_ship_seq = facts.observed_seq.0 + 21;
@@ -807,15 +794,15 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
         facts.spec.version,
         Ok(()),
     );
-    let lineage_reuse = lineage_reuse_enabled();
     assert!(
-        lineage_reuse,
-        "WP6 pins only the currently selected true branch"
+        LINEAGE_REUSE
+            && matches!(
+                &approval_result,
+                ApprovalApplicability::ReusableByLineage { via }
+                    if via.as_slice() == std::slice::from_ref(&child_id)
+            ),
+        "if changed to false after the §13.1 decision, expect ApprovalNeedsRenewal(SourceCandidateChanged) and AskMainAgent(FinalApproval)"
     );
-    assert!(matches!(
-        &approval_result,
-        ApprovalApplicability::ReusableByLineage { .. }
-    ));
 
     // The final projection includes a ship candidate sourced from operation-created S1.
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
@@ -1390,76 +1377,110 @@ fn c2_501_reviewer_launch_failure_causes_zero_churn() {
         "failed evidence must not overwrite immutable job contract fields"
     );
 
-    let expected_evidence_count = facts.evidence.len();
-    let mut diagnostic_count = None;
     let observed_seq_before = facts.observed_seq;
-    let mut previous_derivation: Option<Vec<u8>> = None;
-    for _ in 0..5 {
-        let derivation = assert_both_paths(&facts, &DeterministicFallback);
-        let step = continue_step(&derivation);
-        assert!(step.trace.definitions.ok);
-        assert!(step.trace.criteria.iter().any(|criterion| {
-            criterion.id == AcceptanceCriterionId::from("AC-1")
-                && matches!(criterion.verdict, CriterionVerdict::Satisfied { .. })
-        }));
-        // The expected ReadyJob route conflicts with the frozen M1 mapping
-        // ExecutorConfig -> Blocked. Keep this fixture focused on the zero-churn facts;
-        // the route decision remains recorded as a spec gap for the orchestrator.
-        let unit_evidence = facts
-            .evidence
-            .iter()
-            .find(|evidence| evidence.id == EvidenceId::from("c2-501-successful-unit-evidence"))
-            .unwrap();
-        let current_candidate = &facts.candidates[0];
-        assert_eq!(
-            evidence_applicability(
-                unit_evidence,
-                &EvidenceSubject::Candidate(current_candidate.id.clone()),
-                &current_candidate.surfaces(facts.spec.content_digest()),
-                &facts
-                    .plan
-                    .as_ref()
-                    .unwrap()
-                    .gate_pins
-                    .iter()
-                    .map(GatePin::identity)
-                    .collect::<Vec<_>>(),
-            ),
-            Applicability::Applicable,
-            "the original accepted gate evidence remains applicable"
-        );
-        assert!(!step
-            .trace
-            .definitions
-            .problems
-            .iter()
-            .any(|problem| matches!(
-                problem,
-                DefinitionProblem::GatePinUnresolved
-                    | DefinitionProblem::PlanStale
-                    | DefinitionProblem::SpecStale
+    for (zero_churn_facts, expect_satisfied) in [(&facts, true), (&failed_evidence, false)] {
+        let expected_jobs_count = zero_churn_facts.jobs.len();
+        let expected_evidence_count = zero_churn_facts.evidence.len();
+        let mut diagnostic_count = None;
+        let mut previous_derivation: Option<Vec<u8>> = None;
+        for _ in 0..5 {
+            let derivation = assert_both_paths(zero_churn_facts, &DeterministicFallback);
+            let step = continue_step(&derivation);
+            assert!(step.trace.definitions.ok);
+            assert!(!step
+                .trace
+                .definitions
+                .problems
+                .iter()
+                .any(|problem| matches!(
+                    problem,
+                    DefinitionProblem::GatePinUnresolved
+                        | DefinitionProblem::PlanStale
+                        | DefinitionProblem::SpecStale
+                )));
+            let criterion = step
+                .trace
+                .criteria
+                .iter()
+                .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
+                .expect("unit criterion is present");
+            if expect_satisfied {
+                assert!(matches!(
+                    criterion.verdict,
+                    CriterionVerdict::Satisfied { .. }
+                ));
+            } else {
+                assert!(matches!(criterion.verdict, CriterionVerdict::Failed { .. }));
+            }
+            assert!(step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::JobRecoveryBlocked(FailureClass::ExecutorConfig)
+                }
             )));
-        let count = step.diagnostics.len();
-        if let Some(previous) = diagnostic_count {
+            assert!(!step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(job) if job.stage == review_stage.id
+            )));
+
+            let unit_evidence = zero_churn_facts
+                .evidence
+                .iter()
+                .find(|evidence| evidence.id == EvidenceId::from("c2-501-successful-unit-evidence"))
+                .unwrap();
+            let current_candidate = &zero_churn_facts.candidates[0];
             assert_eq!(
-                count, previous,
-                "repeated derives keep diagnostic count stable"
+                evidence_applicability(
+                    unit_evidence,
+                    &EvidenceSubject::Candidate(current_candidate.id.clone()),
+                    &current_candidate.surfaces(zero_churn_facts.spec.content_digest()),
+                    &zero_churn_facts
+                        .plan
+                        .as_ref()
+                        .unwrap()
+                        .gate_pins
+                        .iter()
+                        .map(GatePin::identity)
+                        .collect::<Vec<_>>(),
+                ),
+                Applicability::Applicable,
+                "the original accepted gate evidence remains applicable"
             );
+
+            let count = step.diagnostics.len();
+            if let Some(previous) = diagnostic_count {
+                assert_eq!(
+                    count, previous,
+                    "diagnostic count stays stable across rounds"
+                );
+            }
+            diagnostic_count = Some(count);
+            assert_eq!(zero_churn_facts.jobs.len(), expected_jobs_count);
+            assert_eq!(zero_churn_facts.evidence.len(), expected_evidence_count);
+            assert_eq!(zero_churn_facts.observed_seq, observed_seq_before);
+            let current_contract = zero_churn_facts
+                .jobs
+                .iter()
+                .find(|job| job.r#ref == review_job.r#ref)
+                .map(|job| {
+                    (
+                        job.stage_contract_digest,
+                        job.input.digest(),
+                        job.input.skill_list_digest,
+                    )
+                })
+                .expect("review job remains present");
+            assert_eq!(current_contract, contract);
+
+            let serialized = serde_json::to_vec(&derivation).unwrap();
+            if let Some(previous) = &previous_derivation {
+                assert_eq!(
+                    &serialized, previous,
+                    "five derives serialize byte-for-byte equally"
+                );
+            }
+            previous_derivation = Some(serialized);
         }
-        diagnostic_count = Some(count);
-        assert_eq!(facts.evidence.len(), expected_evidence_count);
-        assert_eq!(facts.observed_seq, observed_seq_before);
-        let serialized = serde_json::to_vec(&(
-            &step.actions(),
-            &step.diagnostics,
-            &step.trace.criteria,
-            &step.trace.definitions,
-        ))
-        .unwrap();
-        if let Some(previous) = &previous_derivation {
-            assert_eq!(&serialized, previous, "same facts derive the same output");
-        }
-        previous_derivation = Some(serialized);
     }
 }
 

@@ -16,7 +16,7 @@ use thala_domain::job::{
 use thala_domain::next_step::{Diagnostic, ProduceReason, Producer};
 use thala_domain::persona::Persona;
 use thala_domain::workflow::WorkflowKind;
-use thala_testkit::builders::{builder_model, reviewer_model};
+use thala_testkit::builders::{assert_both_paths_with_git, builder_model, reviewer_model};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 fn matched_result(job: &thala_domain::job::Job) -> JobResult {
@@ -266,7 +266,13 @@ fn v4_binding() {
 fn v4_seventh_field_build_id_mismatch_history_only() {
     let matching_fixture = v4_build_id_fixture(true);
     let matching_job = matching_fixture.facts.jobs.last().unwrap().r#ref.clone();
-    let matching_derivation = assert_paths(
+    let matching_result = matching_fixture
+        .facts
+        .pending_results
+        .iter()
+        .find(|result| result.binding.job == matching_job)
+        .expect("matching result is pending");
+    let matching_derivation = assert_both_paths_with_git(
         &matching_fixture.facts,
         &matching_fixture.git,
         &JudgmentStub::unavailable(),
@@ -287,20 +293,33 @@ fn v4_seventh_field_build_id_mismatch_history_only() {
 
     let mismatch_fixture = v4_build_id_fixture(false);
     let mismatch_job = mismatch_fixture.facts.jobs.last().unwrap().r#ref.clone();
-    let mismatch_derivation = assert_paths(
+    assert_eq!(matching_job, mismatch_job);
+    let mismatch_result = mismatch_fixture
+        .facts
+        .pending_results
+        .iter()
+        .find(|result| result.binding.job == mismatch_job)
+        .expect("mismatching result is pending");
+    let mut expected_mismatch_result = matching_result.clone();
+    expected_mismatch_result.binding.actual_build = mismatch_result.binding.actual_build;
+    assert_eq!(expected_mismatch_result, *mismatch_result);
+    let mismatch_derivation = assert_both_paths_with_git(
         &mismatch_fixture.facts,
         &mismatch_fixture.git,
         &JudgmentStub::unavailable(),
     );
     let mismatch_step = continue_step(&mismatch_derivation);
-    assert!(
-        mismatch_step
-            .trace
-            .reconciled
-            .history_only
-            .iter()
-            .any(|(job, mismatches)| job == &mismatch_job
-                && mismatches == &[BindingMismatch::BuildId])
+    let mismatch_history = mismatch_step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .filter(|(job, _)| job == &mismatch_job)
+        .collect::<Vec<_>>();
+    assert_eq!(mismatch_history.len(), 1);
+    assert_eq!(
+        mismatch_history[0].1.as_slice(),
+        &[BindingMismatch::BuildId]
     );
     assert!(!mismatch_step
         .trace
@@ -331,19 +350,15 @@ fn v4_build_id_fixture(actual_matches: bool) -> common::Fixture {
         .unwrap()
         .clone();
     let job_ref = JobRef {
-        job: JobId::from(if actual_matches {
-            "v4-build-id-match"
-        } else {
-            "v4-build-id-mismatch"
-        }),
+        job: JobId::from("v4-build-id-result"),
         attempt: 1,
     };
     let runtime = RuntimeEnvelope {
-        runtime_instance_id: format!("runtime-{}", job_ref.job),
+        runtime_instance_id: "v4-build-id-runtime".into(),
         pid: 41,
         process_start_time: 42,
         process_group_id: 43,
-        nonce: format!("nonce-{}", job_ref.job),
+        nonce: "v4-build-id-nonce".into(),
     };
     let input = InputManifest {
         skill_list_digest: plan.skill_list_digest,

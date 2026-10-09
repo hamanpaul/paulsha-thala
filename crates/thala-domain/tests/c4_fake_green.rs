@@ -21,9 +21,11 @@ use thala_domain::job::{
     accept_job_result, BindingMismatch, InputManifest, Job, JobOutcome, JobRef, JobResult,
     JobResultBinding, JobState, ResultAcceptance, RuntimeEnvelope, Shell,
 };
-use thala_domain::next_step::{DefinitionProblem, Diagnostic, NextAction, Producer, Question};
+use thala_domain::next_step::{
+    BlockedReason, DefinitionProblem, Diagnostic, NextAction, Producer, Question,
+};
 use thala_domain::persona::Persona;
-use thala_domain::plan::{validate_plan_against_gates, GatePin, PlanValidationError};
+use thala_domain::plan::{validate_plan_against_gates, GatePin, PlanValidationError, StageOutput};
 use thala_domain::ports::{DeterministicFallback, GitHistoryPort};
 use thala_domain::ship_candidate::{
     ship_eligibility, MergeStrategy, ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
@@ -542,8 +544,7 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
 
 #[test]
 fn c4_379_payload_verdict_is_not_evidence_verdict() {
-    // This fixture checks admission only. §13.3 assigns harvest verdict formation to M3,
-    // while §9.2 asks M2 to test it; that boundary remains a specification gap.
+    // §13.8 wp6-dev-04: M2 checks admission only; harvest verdict formation belongs to M3.
     let facts = development_facts();
     let unit = gate(&facts, "unit");
     let expected = Some(BuildId::of_candidate(&candidate(&facts).identity));
@@ -570,7 +571,6 @@ fn c4_379_payload_verdict_is_not_evidence_verdict() {
         unreachable!("fixture result is completed")
     };
     assert_eq!(payload["verdict"], "pass");
-    assert!(matches!(evidence.verdict, EvidenceVerdict::Pass));
     assert_eq!(
         evidence_admissible(
             &evidence,
@@ -1239,7 +1239,30 @@ fn c4_ship_gate_pin_to_older_revision_rejected() {
     let mut old_pin_facts = facts.clone();
     old_pin_facts.gates = gates.clone();
     old_pin_facts.gate_sources = sources.clone();
-    let old_pin_derivation = assert_both_paths(&old_pin_facts, &DeterministicFallback);
+    old_pin_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .planning_risk
+        .modifies_gate_infrastructure = false;
+    assert!(old_pin_facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .contains(&GatePin {
+            gate: GateId::from("conventions"),
+            revision: GateRevision(1),
+        }));
+    let old_pin_derivation = assert_both_paths_with_plan_validation_error(
+        &old_pin_facts,
+        PlanValidationError::GatePinDowngradeUnflagged(GatePin {
+            gate: GateId::from("conventions"),
+            revision: GateRevision(1),
+        }),
+        &[],
+        &DeterministicFallback,
+    );
     let old_pin_step = continue_step(&old_pin_derivation);
     assert!(!old_pin_step.trace.definitions.ok);
     assert!(old_pin_step
@@ -1602,8 +1625,29 @@ fn c4_gate_definition_from_candidate_tree_rejected() {
         .definitions
         .problems
         .contains(&DefinitionProblem::PlanInvalid));
+    let planner_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| {
+            stage.persona == Persona::Planner && stage.outputs.contains(&StageOutput::Plan)
+        })
+        .expect("candidate-tree fixture includes a planner stage that outputs a Plan");
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == planner_stage.id && job.persona == Persona::Planner
+    )));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::DefinitionUnresolved(_)
+        }
+    )));
 
-    let mut positive_facts = facts;
+    let mut positive_facts = facts.clone();
     positive_facts.gate_sources.insert(unit_identity, target);
     let positive_derivation =
         assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);

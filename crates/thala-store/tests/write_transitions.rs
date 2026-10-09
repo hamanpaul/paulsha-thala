@@ -11,8 +11,7 @@ use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::git_operation::{
-    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, MergeReceipt,
-    ResyncReceipt,
+    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, ResyncReceipt,
 };
 use thala_domain::ids::{
     AcceptanceCriterionId, BudgetId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
@@ -26,7 +25,7 @@ use thala_domain::judgment::{
     QualificationKey,
 };
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
-use thala_domain::ports::DeterministicFallback;
+use thala_domain::ports::{DeterministicFallback, GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::TargetTip;
 use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts::{
@@ -41,6 +40,43 @@ fn seeded_facts() -> (
     let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
+}
+
+#[test]
+fn unregistered_worktree_directory_writes_notification_hint_only() {
+    let (connection, facts) = seeded_facts();
+
+    let outcome = thala_store::write::classify_worktree_directory(
+        &connection,
+        &facts.claim.id,
+        "unregistered-fixture-path",
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        Err(thala_domain::worktree::WorktreeOutcome::Keep {
+            reasons: vec![thala_domain::worktree::WorktreeReason::NotRegistered],
+        })
+    );
+    let notification: (String, Option<String>) = connection
+        .query_row(
+            "SELECT kind, claim_id FROM notifications ORDER BY notification_seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        notification,
+        (
+            "worktree_not_registered".into(),
+            Some(facts.claim.id.to_string())
+        )
+    );
+    let worktrees: i64 = connection
+        .query_row("SELECT count(*) FROM worktrees", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(worktrees, 0);
 }
 
 fn launched_stage_job(facts: &thala_domain::facts::ClaimFacts, stage_id: &str, id: &str) -> Job {
@@ -864,6 +900,7 @@ fn seeded_resync_operation() -> (
             ship_candidate: None,
             pr_number: None,
             resync: None,
+            archive: None,
             completed_seq: Seq(601),
         }),
     };
@@ -927,6 +964,7 @@ fn resync_result_creates_resync_candidate_accepted_by_operation() {
                 work_diff: source_work_diff.clone(),
                 touched_paths: touched.clone(),
             }),
+            archive: None,
             completed_seq: Seq(10_000),
         },
     )
@@ -973,6 +1011,7 @@ fn resync_result_creates_resync_candidate_accepted_by_operation() {
                 work_diff: source_work_diff,
                 touched_paths: touched,
             }),
+            archive: None,
             completed_seq: Seq(10_000),
         })
     );
@@ -994,6 +1033,7 @@ fn resync_result_with_drifted_work_diff_is_invalid_data() {
                 work_diff: WorkDiffId::from("different-work-diff"),
                 touched_paths: BTreeSet::from(["src/resynced.rs".to_owned()]),
             }),
+            archive: None,
             completed_seq: Seq(10_000),
         },
     )
@@ -1014,11 +1054,14 @@ fn resync_result_with_drifted_work_diff_is_invalid_data() {
     );
 }
 
-#[test]
-fn archive_result_with_tree_change_requires_authoritative_work_diff() {
-    let (connection, facts, _, source_commit) = seeded_resync_operation();
+fn archive_operation(
+    connection: &thala_store::connection::Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    source_commit: thala_domain::ids::CommitId,
+    operation_id: &str,
+) -> GitOperation {
     let operation = GitOperation {
-        id: OperationId::from("archive-tree-change-missing-diff"),
+        id: OperationId::from(operation_id),
         claim: facts.claim.id.clone(),
         kind: GitOperationKind::Archive,
         expected_source: Some(source_commit),
@@ -1029,30 +1072,200 @@ fn archive_result_with_tree_change_requires_authoritative_work_diff() {
         requested_seq: Seq(710),
         result: None,
     };
-    thala_store::write::insert_git_operation(&connection, &operation).unwrap();
-    let source_tree = match &facts.candidates[0].identity {
-        CandidateIdentity::Git { tree, .. } => tree.clone(),
+    thala_store::write::insert_git_operation(connection, &operation).unwrap();
+    operation
+}
+
+#[test]
+fn archive_result_with_tree_change_creates_archive_candidate() {
+    let (connection, facts, _, source_commit) = seeded_resync_operation();
+    let operation = archive_operation(&connection, &facts, source_commit, "archive-tree-change");
+    let source = &facts.candidates[0];
+    let (base, source_tree) = match &source.identity {
+        CandidateIdentity::Git { base, tree, .. } => (base.clone(), tree.clone()),
         CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    let touched_paths = BTreeSet::from(["src/archive.rs".to_owned()]);
+    let mut git = thala_testkit::git_sim::SimGit::new();
+    git.seed_branch_history(
+        &facts.claim.repo,
+        &facts.claim.target_branch,
+        std::slice::from_ref(operation.expected_source.as_ref().unwrap()),
+    );
+    git.set_archive_tree_for_operation(
+        &operation.id,
+        TreeId::from("archive-changed-tree"),
+        WorkDiffId::from("archive-work-diff"),
+        touched_paths.clone(),
+    );
+    let GitOperationResult::Succeeded {
+        archive: Some(receipt),
+        ..
+    } = git.execute(&operation).unwrap()
+    else {
+        panic!("SimGit changed Archive tree must return ArchiveReceipt");
+    };
+    let archive_commit = receipt.commit.clone();
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &operation.id,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: Some(receipt),
+            completed_seq: Seq(711),
+        },
+    )
+    .unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let archive = loaded
+        .candidates
+        .iter()
+        .find(|candidate| matches!(candidate.lineage.origin, CandidateOrigin::Archive { .. }))
+        .expect("Archive result creates a child candidate");
+    assert_eq!(archive.lineage.parent, Some(source.id.clone()));
+    assert_eq!(archive.spec_version, source.spec_version);
+    assert_eq!(
+        archive.accepted.as_ref().unwrap().by_operation,
+        Some(operation.id.clone())
+    );
+    assert_eq!(
+        archive.identity,
+        CandidateIdentity::Git {
+            tree: TreeId::from("archive-changed-tree"),
+            base,
+            work_diff: WorkDiffId::from("archive-work-diff"),
+        }
+    );
+    assert_ne!(source_tree, TreeId::from("archive-changed-tree"));
+    assert_eq!(loaded.candidate_touched_paths[&archive.id], touched_paths);
+    let edge_kind: String = connection
+        .query_row(
+            "SELECT kind FROM candidate_edges WHERE child_candidate_id = ?1 AND parent_candidate_id = ?2",
+            rusqlite::params![archive.id.as_ref(), source.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(edge_kind, "archive");
+    let operation_row: (Option<String>, Option<String>, Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT result_kind, receipt_commit, result_candidate_id, result_work_diff_id FROM git_operations WHERE operation_id = ?1",
+            [operation.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(operation_row.0.as_deref(), Some("succeeded"));
+    assert_eq!(operation_row.1.as_deref(), Some(archive_commit.as_ref()));
+    assert_eq!(operation_row.2.as_deref(), Some(archive.id.as_ref()));
+    assert_eq!(operation_row.3.as_deref(), Some("archive-work-diff"));
+}
+
+#[test]
+fn archive_result_without_tree_change_does_not_create_candidate() {
+    let (connection, facts, _, source_commit) = seeded_resync_operation();
+    let operation = archive_operation(
+        &connection,
+        &facts,
+        thala_domain::ids::CommitId::from("unmapped-source-with-no-change"),
+        "archive-tree-unchanged",
+    );
+    let before: i64 = connection
+        .query_row("SELECT count(*) FROM candidates", [], |row| row.get(0))
+        .unwrap();
+    let mut git = thala_testkit::git_sim::SimGit::new();
+    let source = operation.expected_source.as_ref().unwrap();
+    git.seed_branch_history(
+        &facts.claim.repo,
+        &facts.claim.target_branch,
+        std::slice::from_ref(source),
+    );
+    let source_tree = git.tree_of(source).unwrap();
+    git.set_archive_tree_for_operation(
+        &operation.id,
+        source_tree,
+        WorkDiffId::from("unchanged-work-diff"),
+        BTreeSet::new(),
+    );
+    let GitOperationResult::Succeeded { archive: None, .. } = git.execute(&operation).unwrap()
+    else {
+        panic!("SimGit unchanged Archive tree must return no receipt");
+    };
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &operation.id,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(711),
+        },
+    )
+    .unwrap();
+    let after: i64 = connection
+        .query_row("SELECT count(*) FROM candidates", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(after, before);
+    assert!(load_git_operations(&connection, &facts.claim.id)
+        .unwrap()
+        .iter()
+        .any(|stored| stored.id == operation.id));
+    assert_ne!(
+        source_commit,
+        thala_domain::ids::CommitId::from("unmapped-source-with-no-change")
+    );
+}
+
+#[test]
+fn archive_receipt_with_source_tree_is_invalid_data() {
+    let (connection, facts, _, source_commit) = seeded_resync_operation();
+    let operation = archive_operation(&connection, &facts, source_commit, "archive-same-tree");
+    let source = &facts.candidates[0];
+    let (tree, work_diff) = match &source.identity {
+        CandidateIdentity::Git {
+            tree, work_diff, ..
+        } => (tree.clone(), work_diff.clone()),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    let mut git = thala_testkit::git_sim::SimGit::new();
+    git.seed_branch_history(
+        &facts.claim.repo,
+        &facts.claim.target_branch,
+        std::slice::from_ref(operation.expected_source.as_ref().unwrap()),
+    );
+    git.set_archive_tree_for_operation(
+        &operation.id,
+        tree,
+        work_diff,
+        BTreeSet::from(["src/archive.rs".to_owned()]),
+    );
+    let GitOperationResult::Succeeded {
+        archive: Some(receipt),
+        ..
+    } = git.execute(&operation).unwrap()
+    else {
+        panic!("SimGit returns configured tree-change receipt for store rejection");
     };
     let error = thala_store::write::record_git_operation_result(
         &connection,
         &operation.id,
         &GitOperationResult::Succeeded {
-            receipt: Some(MergeReceipt {
-                commit: thala_domain::ids::CommitId::from("archive-result-commit"),
-                tree: TreeId::from("archive-changed-tree"),
-                strategy_used: thala_domain::ship_candidate::MergeStrategy::Rebase,
-            }),
+            receipt: None,
             ship_candidate: None,
             pr_number: None,
             resync: None,
+            archive: Some(receipt),
             completed_seq: Seq(711),
         },
     )
     .unwrap_err();
     assert!(matches!(
         error,
-        StoreError::InvalidData(message) if message.contains("no authoritative work_diff source")
+        StoreError::InvalidData(message) if message.contains("Archive receipt tree 未改變")
     ));
     let result_kind: Option<String> = connection
         .query_row(
@@ -1062,7 +1275,6 @@ fn archive_result_with_tree_change_requires_authoritative_work_diff() {
         )
         .unwrap();
     assert_eq!(result_kind, None);
-    assert_ne!(source_tree, TreeId::from("archive-changed-tree"));
 }
 
 #[test]
@@ -1186,7 +1398,11 @@ fn changed_gate_pin_invalidates_only_its_launched_gate_jobs() {
 
 #[test]
 fn git_job_result_and_ledger_writes_persist_once() {
-    let (connection, facts) = seeded_facts();
+    let mut input = ClaimFactsBuilder::scenario_a();
+    input.evidence.clear();
+    input.evidence_seq.clear();
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
     let operation = GitOperation {
         id: OperationId::from("operation-result"),
         claim: facts.claim.id.clone(),
@@ -1261,12 +1477,9 @@ fn git_job_result_and_ledger_writes_persist_once() {
         thala_domain::job::ResultAcceptance::Applied
     );
     assert!(thala_store::write::accept_job_result(&connection, &stale_job, &result).is_err());
-    let results = load_job_results(&connection, &facts.claim.id).unwrap();
-    assert!(results.contains(&result));
     assert_eq!(
-        results.len(),
-        2,
-        "fixture writer also materializes the gate origin result"
+        load_job_results(&connection, &facts.claim.id).unwrap(),
+        [result]
     );
 
     let budget = Budget::new(
@@ -1538,10 +1751,7 @@ fn admit_atomically_persists_queue_event_and_derived_approval() {
         .iter()
         .find(|decision| matches!(decision.kind, DecisionKind::DerivedApproval { .. }))
         .unwrap();
-    assert_eq!(
-        persisted.id.as_ref(),
-        format!("derived-approval-{}", persisted.seq.0)
-    );
+    assert_eq!(persisted.id.as_ref(), "derived-approval-201");
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert_eq!(loaded.merge_queue.position, None);
 }

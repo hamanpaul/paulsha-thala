@@ -63,12 +63,20 @@ fn child_reject_closure_roundtrips_as_a_domain_closure() {
         reason: NonEmptyString::new("declined").unwrap(),
         decided_by: DecisionId::from("decision-reject-child"),
     };
-    thala_store::write::close_claim(&connection, &ClaimId::from("child-a-claim"), &closure)
-        .unwrap();
+    thala_store::write::close_claim(
+        &connection,
+        &ClaimId::from("child-a-claim"),
+        &closure,
+        1_800_000_000,
+        90 * 24 * 60 * 60,
+    )
+    .unwrap();
     assert!(thala_store::write::close_claim(
         &connection,
         &ClaimId::from("child-a-claim"),
-        &closure
+        &closure,
+        1_800_000_001,
+        90 * 24 * 60 * 60,
     )
     .is_err());
 

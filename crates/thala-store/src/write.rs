@@ -33,7 +33,10 @@ use thala_domain::ship_candidate::{ShipCandidate, TargetTip};
 use thala_domain::snapshot::{Snapshot, SnapshotBody};
 use thala_domain::spec::Spec;
 use thala_domain::workflow::{Workflow, WorkflowIdentity, WorkflowKind};
-use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+use thala_domain::worktree::{
+    classify_directory, WorktreeEvent, WorktreeIntent, WorktreeOutcome, WorktreeReason,
+    WorktreeRecord,
+};
 
 use crate::connection::StoreError;
 use crate::merge_queue;
@@ -360,6 +363,27 @@ pub fn insert_snapshot(
     immediate(connection, |tx| insert_snapshot_tx(tx, snapshot))
 }
 
+/// Insert an observational snapshot without moving the fact-sequence watermark.
+///
+/// Testkit fixtures use this while assembling historical rows, then advance the watermark once
+/// all fixture facts have been inserted.
+#[doc(hidden)]
+pub fn insert_snapshot_without_sequence_advance(
+    connection: &rusqlite::Connection,
+    snapshot: &Snapshot,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| insert_snapshot_row_tx(tx, snapshot, false))
+}
+
+/// Advance the fact sequence to an externally observed watermark after fixture assembly.
+#[doc(hidden)]
+pub fn advance_sequence_to(
+    connection: &rusqlite::Connection,
+    observed: Seq,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| bump_sequence(tx, observed))
+}
+
 pub(crate) fn insert_snapshot_tx(
     tx: &Transaction<'_>,
     snapshot: &Snapshot,
@@ -543,6 +567,26 @@ pub fn append_worktree_event(
         }
         Ok(seq)
     })
+}
+
+/// Classify a directory against this claim's registered worktrees and record the doctor hint for
+/// an unregistered directory without creating a worktree row.
+pub fn classify_worktree_directory(
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    path: &str,
+    exists: bool,
+) -> Result<Result<WorktreeEvent, WorktreeOutcome>, StoreError> {
+    let records = crate::facts::load_worktrees(connection, claim)?;
+    let outcome = classify_directory(path, exists, &records);
+    if matches!(
+        &outcome,
+        Err(WorktreeOutcome::Keep { reasons })
+            if reasons.contains(&WorktreeReason::NotRegistered)
+    ) {
+        insert_notification(connection, Some(claim), "worktree_not_registered")?;
+    }
+    Ok(outcome)
 }
 
 fn insert_worktree_event_tx(
@@ -1123,6 +1167,28 @@ pub fn insert_evidence(
     immediate(connection, |tx| insert_evidence_tx(tx, evidence))
 }
 
+/// Insert evidence as unaccepted while reserving its accepted sequence for the testkit fixture writer.
+#[doc(hidden)]
+pub fn insert_evidence_pending(
+    connection: &rusqlite::Connection,
+    evidence: &Evidence,
+) -> Result<Seq, StoreError> {
+    if !evidence.accepted {
+        return Err(StoreError::InvalidData(
+            "insert_evidence_pending 需要 accepted evidence".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        let mut pending = evidence.clone();
+        pending.accepted = false;
+        insert_evidence_tx(tx, &pending)?;
+        let seq = allocate_seq(tx)?;
+        u64::try_from(seq)
+            .map(Seq)
+            .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{seq}")))
+    })
+}
+
 pub(crate) fn insert_evidence_tx(
     tx: &Transaction<'_>,
     evidence: &Evidence,
@@ -1190,49 +1256,30 @@ pub fn accept_evidence(
     connection: &rusqlite::Connection,
     evidence: &EvidenceId,
 ) -> Result<(), StoreError> {
+    immediate(connection, |tx| accept_evidence_tx(tx, evidence))
+}
+
+/// Accept staged fixture evidence at its reserved sequence, relying on the G1 trigger for the
+/// applied/completed/terminal-exit invariant. Domain-level admissibility remains in
+/// `accept_evidence` for production transitions.
+#[doc(hidden)]
+pub fn accept_evidence_g1_at_seq(
+    connection: &rusqlite::Connection,
+    evidence: &EvidenceId,
+    accepted_seq: Seq,
+) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let evidence_rows = crate::facts::load_evidence(tx, &claim_for_evidence_tx(tx, evidence)?)?;
-        let value = evidence_rows
-            .into_iter()
-            .find(|row| row.id == *evidence)
-            .ok_or_else(|| StoreError::InvalidData(format!("evidence 不存在：{evidence}")))?;
-        let jobs = crate::facts::load_jobs(tx, &value.claim)?;
-        let origin = jobs
-            .iter()
-            .find(|job| job.r#ref == value.origin)
-            .ok_or_else(|| StoreError::InvalidData("evidence origin job 不存在".into()))?;
-        let results = crate::facts::load_job_results(tx, &value.claim)?;
-        let mut paired_results = Vec::with_capacity(results.len());
-        for result in results {
-            let (acceptance, mismatch): (String, Option<String>) = tx.query_row(
-                "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
-                params![result.binding.job.job.as_ref(), result.binding.job.attempt, sqlite_seq(result.result_seq)?],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let acceptance = match acceptance.as_str() {
-                "applied" => ResultAcceptance::Applied,
-                "history_only" => ResultAcceptance::HistoryOnly(
-                    mismatch
-                        .as_deref()
-                        .map(serde_json::from_str)
-                        .transpose()?
-                        .unwrap_or_default(),
-                ),
-                other => {
-                    return Err(StoreError::InvalidData(format!(
-                        "未知 job result acceptance：{other}"
-                    )))
-                }
-            };
-            paired_results.push((result, acceptance));
+        let producer_kind: String = tx.query_row(
+            "SELECT producer_kind FROM evidence WHERE evidence_id = ?1",
+            [evidence.as_ref()],
+            |row| row.get(0),
+        )?;
+        if producer_kind != "gate" {
+            return Err(StoreError::InvalidData(
+                "G1 fixture acceptance 只適用於 gate evidence".into(),
+            ));
         }
-        let gates = crate::facts::load_gate_records(tx)?
-            .into_iter()
-            .map(|record| record.gate)
-            .collect::<Vec<_>>();
-        evidence_admissible(&value, origin, &paired_results, &gates)
-            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-        let accepted_seq = allocate_seq(tx)?;
+        let accepted_seq = sqlite_seq(accepted_seq)?;
         let changed = tx.execute(
             "UPDATE evidence SET accepted = 1, accepted_seq = ?1 WHERE evidence_id = ?2 AND accepted = 0",
             params![accepted_seq, evidence.as_ref()],
@@ -1242,8 +1289,64 @@ pub fn accept_evidence(
                 "evidence 不存在或已接受：{evidence}"
             )));
         }
+        bump_sequence(tx, Seq(accepted_seq as u64))?;
         Ok(())
     })
+}
+
+fn accept_evidence_tx(tx: &Transaction<'_>, evidence: &EvidenceId) -> Result<(), StoreError> {
+    let evidence_rows = crate::facts::load_evidence(tx, &claim_for_evidence_tx(tx, evidence)?)?;
+    let value = evidence_rows
+        .into_iter()
+        .find(|row| row.id == *evidence)
+        .ok_or_else(|| StoreError::InvalidData(format!("evidence 不存在：{evidence}")))?;
+    let jobs = crate::facts::load_jobs(tx, &value.claim)?;
+    let origin = jobs
+        .iter()
+        .find(|job| job.r#ref == value.origin)
+        .ok_or_else(|| StoreError::InvalidData("evidence origin job 不存在".into()))?;
+    let results = crate::facts::load_job_results(tx, &value.claim)?;
+    let mut paired_results = Vec::with_capacity(results.len());
+    for result in results {
+        let (acceptance, mismatch): (String, Option<String>) = tx.query_row(
+                "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
+                params![result.binding.job.job.as_ref(), result.binding.job.attempt, sqlite_seq(result.result_seq)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        let acceptance = match acceptance.as_str() {
+            "applied" => ResultAcceptance::Applied,
+            "history_only" => ResultAcceptance::HistoryOnly(
+                mismatch
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+            other => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result acceptance：{other}"
+                )))
+            }
+        };
+        paired_results.push((result, acceptance));
+    }
+    let gates = crate::facts::load_gate_records(tx)?
+        .into_iter()
+        .map(|record| record.gate)
+        .collect::<Vec<_>>();
+    evidence_admissible(&value, origin, &paired_results, &gates)
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let accepted_seq = allocate_seq(tx)?;
+    let changed = tx.execute(
+            "UPDATE evidence SET accepted = 1, accepted_seq = ?1 WHERE evidence_id = ?2 AND accepted = 0",
+            params![accepted_seq, evidence.as_ref()],
+        )?;
+    if changed != 1 {
+        return Err(StoreError::InvalidData(format!(
+            "evidence 不存在或已接受：{evidence}"
+        )));
+    }
+    Ok(())
 }
 
 fn claim_for_evidence_tx(
@@ -1511,12 +1614,21 @@ pub(crate) fn record_git_operation_result_tx(
     if let ResultValue::Succeeded {
         receipt,
         resync,
+        archive,
         completed_seq,
         ..
     } = result
     {
         if operation_kind == "archive" {
-            if let (Some(source_commit), Some(receipt)) = (expected_source.as_ref(), receipt) {
+            if receipt.is_some() || resync.is_some() {
+                return Err(StoreError::InvalidData(
+                    "Archive 結果不可攜帶 merge／Resync receipt".into(),
+                ));
+            }
+            if let Some(archive_receipt) = archive {
+                let source_commit = expected_source.as_ref().ok_or_else(|| {
+                    StoreError::InvalidData("Archive operation 缺少 source commit".into())
+                })?;
                 let source_id = candidate_for_operation_source_tx(tx, &claim, source_commit)?;
                 let source = crate::facts::load_candidates(tx, &claim)?
                     .into_iter()
@@ -1524,21 +1636,64 @@ pub(crate) fn record_git_operation_result_tx(
                     .ok_or_else(|| {
                         StoreError::InvalidData("Archive source candidate 不存在".into())
                     })?;
-                let source_tree = match &source.identity {
-                    CandidateIdentity::Git { tree, .. } => tree,
+                let (source_tree, source_base) = match &source.identity {
+                    CandidateIdentity::Git { tree, base, .. } => (tree, base),
                     CandidateIdentity::Blob { .. } => {
                         return Err(StoreError::InvalidData(
                             "Archive source candidate 必須是 Git candidate".into(),
                         ))
                     }
                 };
-                if &receipt.tree != source_tree {
+                if &archive_receipt.tree == source_tree {
                     return Err(StoreError::InvalidData(
-                        "Archive tree changed but store has no authoritative work_diff source"
-                            .into(),
+                        "Archive receipt tree 未改變".into(),
                     ));
                 }
+                let checks = source
+                    .accepted
+                    .as_ref()
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("Archive source candidate 尚未採信".into())
+                    })?
+                    .checks
+                    .clone();
+                let candidate = Candidate::new(
+                    claim.clone(),
+                    CandidateIdentity::Git {
+                        tree: archive_receipt.tree.clone(),
+                        base: source_base.clone(),
+                        work_diff: archive_receipt.work_diff.clone(),
+                    },
+                    source.spec_version,
+                    thala_domain::candidate::Lineage {
+                        parent: Some(source.id.clone()),
+                        origin: CandidateOrigin::Archive {
+                            from: source.id.clone(),
+                        },
+                    },
+                    Some(
+                        thala_domain::candidate::AcceptanceRecord::new(
+                            None,
+                            Some(operation.clone()),
+                            *completed_seq,
+                            checks,
+                        )
+                        .map_err(|error| StoreError::InvalidData(error.to_string()))?,
+                    ),
+                );
+                insert_candidate_with_touched_paths_tx(
+                    tx,
+                    &candidate,
+                    Some(&archive_receipt.touched_paths),
+                )?;
+                result_candidate = Some(candidate.id.to_string());
+                result_tree = Some(archive_receipt.tree.to_string());
+                result_work_diff = Some(archive_receipt.work_diff.to_string());
             }
+        } else if archive.is_some() {
+            return Err(StoreError::InvalidData(
+                "非 Archive 操作不可帶 ArchiveReceipt".into(),
+            ));
         }
         match (operation_kind.as_str(), resync) {
             ("resync", Some(receipt)) => {
@@ -1679,6 +1834,14 @@ pub(crate) fn record_git_operation_result_tx(
             } => Some(receipt.commit.to_string()),
             _ => None,
         }
+    } else if operation_kind == "archive" {
+        match result {
+            ResultValue::Succeeded {
+                archive: Some(receipt),
+                ..
+            } => Some(receipt.commit.to_string()),
+            _ => None,
+        }
     } else {
         commit
     };
@@ -1793,14 +1956,10 @@ pub fn close_claim(
     connection: &rusqlite::Connection,
     claim: &ClaimId,
     closure: &Closure,
+    closure_unix: i64,
+    retention_secs: i64,
 ) -> Result<(), StoreError> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| StoreError::InvalidData(format!("系統時間早於 Unix epoch：{error}")))?
-        .as_secs();
-    let closure_unix = i64::try_from(now)
-        .map_err(|_| StoreError::InvalidData("closure_unix 超出 SQLite INTEGER 範圍".into()))?;
-    close_claim_with_retention(connection, claim, closure, closure_unix, 90 * 24 * 60 * 60)
+    close_claim_with_retention(connection, claim, closure, closure_unix, retention_secs)
 }
 
 /// Close a claim and set its live candidate-ref retention deadline using caller-supplied time.
@@ -1891,124 +2050,14 @@ pub fn admit(
     })
 }
 
-/// Write a complete, fully materialized fact fixture in dependency order for store roundtrips.
-///
-/// This bulk fixture helper does not invent origin jobs or queue claims. Referenced rows must be
-/// supplied explicitly, and queue fixture events are written by thala-testkit.
+/// Deprecated bulk-fixture compatibility entrypoint. The fixture writer now lives in testkit;
+/// callers must use `thala_testkit::builders::write_claim_facts_fixture` instead.
 #[doc(hidden)]
 pub fn insert_claim_facts(
-    connection: &rusqlite::Connection,
-    facts: &ClaimFacts,
+    _connection: &rusqlite::Connection,
+    _facts: &ClaimFacts,
 ) -> Result<Seq, StoreError> {
-    immediate(connection, |tx| {
-        insert_claim_facts_tx(tx, facts)?;
-        let value: i64 = tx.query_row(
-            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-            [],
-            |row| row.get(0),
-        )?;
-        u64::try_from(value)
-            .map(Seq)
-            .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{value}")))
-    })
-}
-
-fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(), StoreError> {
-    insert_spec_tx(tx, &facts.spec)?;
-    if let Some(latest) = &facts.latest_spec {
-        if latest.id != facts.claim.spec.spec_id || latest.version <= facts.claim.spec.version {
-            return Err(StoreError::InvalidData(
-                "latest_spec 必須是 claim 所綁 spec 的更新版本".into(),
-            ));
-        }
-        insert_spec_tx(tx, latest)?;
-    }
-    insert_workflow_tx(tx, &facts.workflow)?;
-    insert_claim_tx(tx, &facts.claim)?;
-    insert_authorization_version_tx(
-        tx,
-        &facts.claim.id,
-        facts.claim.authorization_version,
-        &facts.authorization,
-    )?;
-    if let Some(latest) = &facts.latest_authorization {
-        if latest.version != facts.claim.authorization_version {
-            insert_authorization_tx(tx, &facts.claim.id, latest)?;
-        }
-    }
-    for snapshot in facts.snapshots.values() {
-        // A fixture snapshot records the sequence it observed; it does not create a new fact
-        // sequence. The fixture advances the store to ClaimFacts::observed_seq after seeding.
-        insert_snapshot_row_tx(tx, snapshot, false)?;
-    }
-    for budget in &facts.budgets {
-        insert_budget_tx(tx, budget)?;
-    }
-    if let Some(plan) = &facts.plan {
-        insert_plan_tx(tx, plan)?;
-    }
-    for job in &facts.jobs {
-        insert_job_tx(tx, job)?;
-    }
-    for candidate in &facts.candidates {
-        let mut identity = candidate.clone();
-        identity.accepted = None;
-        insert_candidate_tx(tx, &identity)?;
-    }
-    for ship in &facts.ship_candidates {
-        insert_ship_candidate_tx(tx, ship)?;
-    }
-    for evidence in &facts.evidence {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND claim_id = ?3)",
-            params![evidence.origin.job.as_ref(), evidence.origin.attempt, facts.claim.id.as_ref()],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(StoreError::InvalidData(format!(
-                "evidence {} 的 origin job {}#{} 未寫入 facts",
-                evidence.id, evidence.origin.job, evidence.origin.attempt
-            )));
-        }
-    }
-    for evidence in &facts.evidence {
-        insert_evidence_tx(tx, evidence)?;
-    }
-    for candidate in &facts.candidates {
-        if let Some(acceptance) = &candidate.accepted {
-            accept_candidate_tx(tx, &candidate.id, acceptance)?;
-        }
-    }
-    for result in &facts.pending_results {
-        let job = facts
-            .jobs
-            .iter()
-            .find(|job| job.r#ref == result.binding.job)
-            .ok_or_else(|| {
-                StoreError::InvalidData(format!(
-                    "job result {}#{} 沒有對應 job",
-                    result.binding.job.job, result.binding.job.attempt
-                ))
-            })?;
-        accept_job_result_tx(tx, &job.r#ref, result)?;
-    }
-    for judgment in &facts.judgments {
-        insert_judgment_tx(tx, judgment)?;
-    }
-    for decision in &facts.decisions {
-        insert_decision_tx(tx, decision)?;
-    }
-    for operation in &facts.git_operations {
-        insert_git_operation_tx(tx, operation)?;
-    }
-    for entry in &facts.ledger {
-        insert_ledger_entry_tx(tx, entry)?;
-    }
-    if facts.merge_queue.position.is_some() || !facts.merge_queue.ahead.is_empty() {
-        return Err(StoreError::InvalidData(
-            "insert_claim_facts 不建立 synthetic merge queue claims；請由 testkit 明確寫入 queue fixture".into(),
-        ));
-    }
-    bump_sequence(tx, facts.observed_seq)?;
-    Ok(())
+    Err(StoreError::InvalidData(
+        "bulk facts writer 已移至 thala-testkit::builders::write_claim_facts_fixture".into(),
+    ))
 }

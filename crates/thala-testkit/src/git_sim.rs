@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thala_domain::candidate::CandidateIdentity;
 use thala_domain::digest::Digest;
 use thala_domain::git_operation::{
-    ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
-    MergeReceipt, OutcomeUnknown, ResyncReceipt,
+    ArchiveReceipt, ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind,
+    GitOperationResult, MergeReceipt, OutcomeUnknown, ResyncReceipt,
 };
 use thala_domain::ids::{BranchName, CommitId, OperationId, RepoId, Seq, TreeId, WorkDiffId};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort, MergePreview, Relation};
@@ -38,6 +38,7 @@ pub struct SimGit {
     operation_refs: BTreeMap<OperationId, String>,
     changed_paths: BTreeMap<(CommitId, CommitId), BTreeSet<String>>,
     resync_work_diff_overrides: BTreeMap<CommitId, WorkDiffId>,
+    archive_tree_overrides: BTreeMap<OperationId, (TreeId, WorkDiffId, BTreeSet<String>)>,
     reachable_overrides: BTreeMap<CommitId, bool>,
     forced_strategy: Option<MergeStrategy>,
     tampered_trees: VecDeque<TreeId>,
@@ -64,6 +65,40 @@ impl SimGit {
         self.branches
             .insert((repo.clone(), branch.clone()), root.clone());
         root
+    }
+
+    /// Seed a target branch with externally named commits in oldest-to-newest order.
+    pub fn seed_branch_history(
+        &mut self,
+        repo: &RepoId,
+        branch: &BranchName,
+        commits: &[CommitId],
+    ) {
+        assert!(
+            !commits.is_empty(),
+            "SimGit: branch history cannot be empty"
+        );
+        let mut previous = Vec::new();
+        for commit in commits {
+            assert!(
+                !self.commits.contains_key(commit),
+                "SimGit: duplicate seeded commit {commit}"
+            );
+            self.commits.insert(
+                commit.clone(),
+                SimCommit {
+                    parents: previous.clone(),
+                    tree: TreeId::from(format!("fixture-tree-{commit}")),
+                    work_diff: None,
+                },
+            );
+            previous.clear();
+            previous.push(commit.clone());
+        }
+        self.branches.insert(
+            (repo.clone(), branch.clone()),
+            commits.last().unwrap().clone(),
+        );
     }
 
     /// 建立一個 commit（不移動任何 branch）。`parents` 必須已存在於模擬 DAG。
@@ -168,6 +203,18 @@ impl SimGit {
     pub fn set_resync_work_diff(&mut self, source: &CommitId, work_diff: WorkDiffId) {
         self.resync_work_diff_overrides
             .insert(source.clone(), work_diff);
+    }
+
+    /// 設定 Archive 操作的結果 tree；同 source tree 的設定按 adapter 契約回 `None`。
+    pub fn set_archive_tree_for_operation(
+        &mut self,
+        operation: &OperationId,
+        tree: TreeId,
+        work_diff: WorkDiffId,
+        touched_paths: BTreeSet<String>,
+    ) {
+        self.archive_tree_overrides
+            .insert(operation.clone(), (tree, work_diff, touched_paths));
     }
 
     /// 設定指定 commit 的 reachable 覆寫，供 gc 邊界反例使用。
@@ -358,7 +405,7 @@ impl SimGit {
             .unwrap_or_else(|| source_work_diff.clone());
         if work_diff != source_work_diff {
             return reject_result(
-                "resync_work_diff_mismatch",
+                "resync-diff-drift",
                 "resync changed the candidate work diff",
                 completed_seq,
             );
@@ -372,7 +419,7 @@ impl SimGit {
             touched_paths.filter(|paths| !paths.is_empty() || work_diff == empty_work_diff)
         else {
             return reject_result(
-                "resync_changed_paths_unavailable",
+                "m2-git-command-failed",
                 "resync changed paths are required for a non-empty work diff",
                 completed_seq,
             );
@@ -394,6 +441,46 @@ impl SimGit {
                 work_diff,
                 touched_paths,
             }),
+            archive: None,
+        }
+    }
+
+    fn apply_archive(&mut self, operation: &GitOperation, seq: Seq) -> GitOperationResult {
+        let completed_seq = Seq(seq.0.saturating_add(1));
+        let Some(source) = operation
+            .expected_source
+            .as_ref()
+            .filter(|commit| self.commits.contains_key(*commit))
+        else {
+            return GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedSourceMissing,
+                completed_seq,
+            };
+        };
+        let archive_config = self.archive_tree_overrides.get(&operation.id).cloned();
+        let archive = archive_config.and_then(|(tree, work_diff, touched_paths)| {
+            if self.tree_of(source).as_ref() == Some(&tree) {
+                return None;
+            }
+            let commit = self.commit_with_work_diff(
+                std::slice::from_ref(source),
+                tree.clone(),
+                work_diff.clone(),
+            );
+            Some(ArchiveReceipt {
+                commit,
+                tree,
+                work_diff,
+                touched_paths,
+            })
+        });
+        GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: operation.ship_candidate.clone(),
+            pr_number: None,
+            resync: None,
+            archive,
+            completed_seq,
         }
     }
 
@@ -458,6 +545,7 @@ impl SimGit {
             completed_seq,
 
             resync: None,
+            archive: None,
         }
     }
 
@@ -553,6 +641,7 @@ fn succeeded(
         pr_number: None,
         completed_seq,
         resync,
+        archive: None,
     }
 }
 
@@ -700,6 +789,7 @@ impl GitOperationPort for SimGit {
         }
         let result = match operation.kind {
             GitOperationKind::Merge => self.apply_merge(operation, seq),
+            GitOperationKind::Archive => self.apply_archive(operation, seq),
             GitOperationKind::Resync => self.apply_resync(operation, seq),
             GitOperationKind::CreateCandidateRef => self.apply_candidate_ref(operation, seq),
             GitOperationKind::RecycleCandidateRef => {
@@ -710,6 +800,7 @@ impl GitOperationPort for SimGit {
                 receipt: None,
                 ship_candidate: operation.ship_candidate.clone(),
                 pr_number: Some(1),
+                archive: None,
                 completed_seq: Seq(seq.0 + 1),
 
                 resync: None,
@@ -718,6 +809,7 @@ impl GitOperationPort for SimGit {
                 receipt: None,
                 ship_candidate: operation.ship_candidate.clone(),
                 pr_number: None,
+                archive: None,
                 completed_seq: Seq(seq.0 + 1),
 
                 resync: None,
@@ -735,6 +827,7 @@ impl GitOperationPort for SimGit {
 #[cfg(test)]
 mod tests {
     use super::SimGit;
+    use std::collections::BTreeSet;
     use thala_domain::candidate::CandidateIdentity;
     use thala_domain::git_operation::{
         ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
@@ -767,6 +860,21 @@ mod tests {
             t0,
             source,
         }
+    }
+
+    #[test]
+    fn seeded_target_history_is_checked_by_contains() {
+        let repo = RepoId::from("repo");
+        let branch = BranchName::from("main");
+        let ancestor = CommitId::from("target-ancestor");
+        let tip = CommitId::from("target-tip");
+        let unknown = CommitId::from("off-target");
+        let mut git = SimGit::new();
+        git.seed_branch_history(&repo, &branch, &[ancestor.clone(), tip.clone()]);
+
+        assert!(git.contains(&repo, &branch, &ancestor));
+        assert!(git.contains(&repo, &branch, &tip));
+        assert!(!git.contains(&repo, &branch, &unknown));
     }
 
     fn merge_op(
@@ -891,6 +999,72 @@ mod tests {
     }
 
     #[test]
+    fn archive_returns_receipt_only_when_fixture_changes_tree() {
+        let mut f = fixture();
+        let operation = simple_operation(
+            &f,
+            "op-archive-tree-change",
+            GitOperationKind::Archive,
+            Some(f.source.clone()),
+        );
+        let tree = TreeId::from("archive-tree");
+        let work_diff = WorkDiffId::from("archive-work-diff");
+        let touched_paths = BTreeSet::from(["src/archive.rs".to_owned()]);
+        f.git.set_archive_tree_for_operation(
+            &operation.id,
+            tree.clone(),
+            work_diff.clone(),
+            touched_paths.clone(),
+        );
+
+        let result = f.git.execute(&operation).unwrap();
+        let GitOperationResult::Succeeded {
+            archive: Some(receipt),
+            ..
+        } = result
+        else {
+            panic!("changed Archive tree returns an ArchiveReceipt");
+        };
+        assert_eq!(receipt.tree, tree);
+        assert_eq!(receipt.work_diff, work_diff);
+        assert_eq!(receipt.touched_paths, touched_paths);
+        assert_eq!(f.git.tree_of(&receipt.commit), Some(receipt.tree));
+
+        let unchanged = simple_operation(
+            &f,
+            "op-archive-no-change",
+            GitOperationKind::Archive,
+            Some(f.source.clone()),
+        );
+        let unchanged_result = f.git.execute(&unchanged).unwrap();
+        assert!(matches!(
+            unchanged_result,
+            GitOperationResult::Succeeded { archive: None, .. }
+        ));
+    }
+
+    #[test]
+    fn archive_tree_equal_to_source_returns_none() {
+        let mut f = fixture();
+        let operation = simple_operation(
+            &f,
+            "op-archive-same-tree",
+            GitOperationKind::Archive,
+            Some(f.source.clone()),
+        );
+        f.git.set_archive_tree_for_operation(
+            &operation.id,
+            f.git.tree_of(&f.source).unwrap(),
+            WorkDiffId::from("unused-work-diff"),
+            BTreeSet::new(),
+        );
+        assert!(matches!(
+            f.git.execute(&operation).unwrap(),
+            GitOperationResult::Succeeded { archive: None, .. }
+        ));
+    }
+
+    #[test]
     fn resync_without_changed_paths_fails_closed_for_nonempty_diff() {
         let mut f = fixture();
         let operation = simple_operation(
@@ -905,7 +1079,7 @@ mod tests {
             GitOperationResult::Failed {
                 failure: GitOperationFailure::ProviderRejected { ref code, .. },
                 ..
-            } if code == "resync_changed_paths_unavailable"
+            } if code == "m2-git-command-failed"
         ));
     }
 
@@ -926,7 +1100,7 @@ mod tests {
             GitOperationResult::Failed {
                 failure: GitOperationFailure::ProviderRejected { ref code, .. },
                 ..
-            } if code == "resync_work_diff_mismatch"
+            } if code == "resync-diff-drift"
         ));
     }
 

@@ -790,7 +790,7 @@ pub fn load_git_operations(
         let result = match row.11.as_deref() {
             None => None,
             Some("succeeded") => {
-                let (receipt, resync) = if row.1 == "resync" {
+                let (receipt, resync, archive) = if row.1 == "resync" {
                     let (Some(commit), Some(candidate), Some(tree), Some(work_diff), Some(paths)) =
                         (row.12, row.19, row.20, row.21, row.22)
                     else {
@@ -821,7 +821,41 @@ pub fn load_git_operations(
                             work_diff: WorkDiffId::from(work_diff),
                             touched_paths: decode(&paths)?,
                         }),
+                        None,
                     )
+                } else if row.1 == "archive" {
+                    if row.13.is_some() || row.14.is_some() {
+                        return Err(StoreError::InvalidData(
+                            "Archive 不可攜帶 merge receipt 欄位".into(),
+                        ));
+                    }
+                    let archive = match (row.12, row.19, row.20, row.21, row.22) {
+                        (Some(commit), Some(candidate), Some(tree), Some(work_diff), Some(paths)) => {
+                            let candidate_exists: bool = connection.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2 AND accepted_operation_id = ?3)",
+                                params![candidate, claim.as_ref(), row.0],
+                                |value| value.get(0),
+                            )?;
+                            if !candidate_exists {
+                                return Err(StoreError::InvalidData(
+                                    "Archive result candidate 不存在或 operation 綁定不一致".into(),
+                                ));
+                            }
+                            Some(thala_domain::git_operation::ArchiveReceipt {
+                                commit: CommitId::from(commit),
+                                tree: TreeId::from(tree),
+                                work_diff: WorkDiffId::from(work_diff),
+                                touched_paths: decode(&paths)?,
+                            })
+                        }
+                        (None, None, None, None, None) => None,
+                        _ => {
+                            return Err(StoreError::InvalidData(
+                                "Archive receipt 或 result candidate 欄位不完整".into(),
+                            ))
+                        }
+                    };
+                    (None, None, archive)
                 } else {
                     let receipt = match (row.12, row.13, row.14) {
                         (Some(commit), Some(tree), Some(strategy)) => Some(MergeReceipt {
@@ -836,10 +870,10 @@ pub fn load_git_operations(
                     };
                     if row.19.is_some() || row.20.is_some() || row.21.is_some() {
                         return Err(StoreError::InvalidData(
-                            "非 Resync 操作不可有 Resync result 欄位".into(),
+                            "非 Resync／Archive 操作不可有 result candidate 欄位".into(),
                         ));
                     }
-                    (receipt, None)
+                    (receipt, None, None)
                 };
                 Some(GitOperationResult::Succeeded {
                     receipt,
@@ -852,6 +886,7 @@ pub fn load_git_operations(
                         })
                         .transpose()?,
                     resync,
+                    archive,
                     completed_seq: seq(required(row.18, "git operation completed_seq")?)?,
                 })
             }

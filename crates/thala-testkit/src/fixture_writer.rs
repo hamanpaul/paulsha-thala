@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::facts::ClaimFacts;
-use thala_domain::gate::GateRecord;
+use thala_domain::gate::{GateIdentity, GateRecord};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::{Job, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
@@ -17,8 +17,18 @@ pub fn write_claim_facts_fixture(
     connection: &Connection,
     facts: &ClaimFacts,
 ) -> Result<ClaimFacts, StoreError> {
+    write_claim_facts_fixture_with_gate_records(connection, facts, &[])
+}
+
+/// Write fixture facts while preserving explicitly supplied gate record sequences.
+pub fn write_claim_facts_fixture_with_gate_records(
+    connection: &Connection,
+    facts: &ClaimFacts,
+    gate_records: &[GateRecord],
+) -> Result<ClaimFacts, StoreError> {
     let mut materialized = facts.clone();
     add_evidence_origin_jobs_and_results(&mut materialized)?;
+    validate_accepted_gate_evidence(&materialized)?;
 
     thala_store::write::insert_spec(connection, &materialized.spec)?;
     if let Some(latest) = &materialized.latest_spec {
@@ -38,24 +48,41 @@ pub fn write_claim_facts_fixture(
         }
     }
     for snapshot in materialized.snapshots.values() {
-        thala_store::write::insert_snapshot(connection, snapshot)?;
+        thala_store::write::insert_snapshot_without_sequence_advance(connection, snapshot)?;
     }
     for budget in &materialized.budgets {
         thala_store::write::insert_budget(connection, budget)?;
     }
+    let mut explicit_gate_records = gate_records
+        .iter()
+        .map(|record| (record.gate.identity(), record.clone()))
+        .collect::<BTreeMap<GateIdentity, GateRecord>>();
     for (index, gate) in materialized.gates.iter().enumerate() {
         let identity = gate.identity();
-        let record = GateRecord {
-            gate: gate.clone(),
-            source_commit: materialized
-                .gate_sources
-                .get(&identity)
-                .cloned()
-                .unwrap_or_else(|| materialized.merge_queue.current_tip.clone()),
-            content_digest: thala_domain::digest::Digest::of(gate),
-            created_seq: Seq(index as u64 + 1),
-        };
+        let record = explicit_gate_records
+            .remove(&identity)
+            .unwrap_or_else(|| GateRecord {
+                gate: gate.clone(),
+                source_commit: materialized
+                    .gate_sources
+                    .get(&identity)
+                    .cloned()
+                    .unwrap_or_else(|| materialized.merge_queue.current_tip.clone()),
+                content_digest: thala_domain::digest::Digest::of(gate),
+                created_seq: Seq(index as u64 + 1),
+            });
+        if record.gate != *gate {
+            return Err(StoreError::InvalidData(format!(
+                "gate record 與 facts 不一致：{}@{}",
+                gate.id, gate.revision.0
+            )));
+        }
         thala_store::write::insert_gate(connection, &record)?;
+    }
+    if !explicit_gate_records.is_empty() {
+        return Err(StoreError::InvalidData(
+            "gate records 含 facts 未宣告的 revision".into(),
+        ));
     }
     if let Some(plan) = &materialized.plan {
         thala_store::write::insert_plan(connection, plan)?;
@@ -92,16 +119,19 @@ pub fn write_claim_facts_fixture(
     for ship_candidate in &materialized.ship_candidates {
         thala_store::write::insert_ship_candidate(connection, ship_candidate)?;
     }
-    for result in &materialized.pending_results {
-        thala_store::write::accept_job_result(
-            connection,
-            job_for(
-                &materialized.jobs,
-                &result.binding.job.job,
-                result.binding.job.attempt,
-            )?,
-            result,
-        )?;
+    let mut reserved_evidence = Vec::new();
+    for evidence in &materialized.evidence {
+        if evidence.accepted
+            && matches!(
+                evidence.producer,
+                thala_domain::evidence::EvidenceProducer::Gate { .. }
+            )
+        {
+            let accepted_seq = thala_store::write::insert_evidence_pending(connection, evidence)?;
+            reserved_evidence.push((evidence.id.clone(), accepted_seq));
+        } else {
+            thala_store::write::insert_evidence(connection, evidence)?;
+        }
     }
     for candidate in &materialized.candidates {
         if let Some(acceptance) = &candidate.accepted {
@@ -122,9 +152,6 @@ pub fn write_claim_facts_fixture(
         if is_resync_result(operation) {
             thala_store::write::insert_git_operation(connection, operation)?;
         }
-    }
-    for evidence in &materialized.evidence {
-        thala_store::write::insert_evidence(connection, evidence)?;
     }
     for judgment in &materialized.judgments {
         thala_store::write::insert_judgment(connection, judgment)?;
@@ -157,6 +184,22 @@ pub fn write_claim_facts_fixture(
         }
     }
     persist_queue(connection, &materialized)?;
+
+    for result in &materialized.pending_results {
+        thala_store::write::accept_job_result(
+            connection,
+            job_for(
+                &materialized.jobs,
+                &result.binding.job.job,
+                result.binding.job.attempt,
+            )?,
+            result,
+        )?;
+    }
+    for (evidence, accepted_seq) in reserved_evidence {
+        thala_store::write::accept_evidence_g1_at_seq(connection, &evidence, accepted_seq)?;
+    }
+    thala_store::write::advance_sequence_to(connection, materialized.observed_seq)?;
 
     let has_target_snapshot = materialized.snapshots.values().any(|snapshot| {
         matches!(
@@ -231,15 +274,18 @@ pub fn write_claim_facts_fixture(
 
 /// Materialize the nearest persistable projection for a both-path derivation comparison.
 ///
-/// An explicitly supplied history-only result can coexist with `accepted: true` in adversarial
-/// pure facts used by #1302. G1 forbids that impossible row in SQLite, so this comparison-only
-/// entrypoint stores it as unaccepted while retaining the original evidence in the returned
-/// facts for the pure derivation. The strict fixture writer above remains the path for testing
-/// G1 rejection directly.
+/// Both-path comparison can project explicitly supplied C4 history-only evidence into the G1
+/// legal SQLite state. The returned facts expose that projection (`accepted: false`); the caller
+/// retains its original pure facts separately for derivation. An implicit result downgrade fails.
 pub(crate) fn write_claim_facts_fixture_for_both_paths(
     connection: &Connection,
     facts: &ClaimFacts,
 ) -> Result<ClaimFacts, StoreError> {
+    let explicitly_supplied_result_origins = facts
+        .pending_results
+        .iter()
+        .map(|result| result.binding.job.clone())
+        .collect::<BTreeSet<_>>();
     let mut persisted = facts.clone();
     add_evidence_origin_jobs_and_results(&mut persisted)?;
     for evidence in &mut persisted.evidence {
@@ -279,12 +325,17 @@ pub(crate) fn write_claim_facts_fixture_for_both_paths(
             ) || result.terminal_exit == Some(0))
         });
         if !has_g1_eligible_result {
-            evidence.accepted = false;
+            if explicitly_supplied_result_origins.contains(&evidence.origin) {
+                evidence.accepted = false;
+            } else {
+                return Err(StoreError::InvalidData(format!(
+                    "C4: gate evidence {} 缺少明確提供且符合 G1 的結果",
+                    evidence.id
+                )));
+            }
         }
     }
-    let mut materialized = write_claim_facts_fixture(connection, &persisted)?;
-    materialized.evidence = facts.evidence.clone();
-    Ok(materialized)
+    write_claim_facts_fixture(connection, &persisted)
 }
 
 fn is_resync_result(operation: &GitOperation) -> bool {
@@ -307,6 +358,50 @@ fn persisted_sequence(connection: &Connection) -> Result<Seq, StoreError> {
     u64::try_from(value)
         .map(Seq)
         .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{value}")))
+}
+
+fn validate_accepted_gate_evidence(facts: &ClaimFacts) -> Result<(), StoreError> {
+    for evidence in facts.evidence.iter().filter(|evidence| {
+        evidence.accepted
+            && matches!(
+                evidence.producer,
+                thala_domain::evidence::EvidenceProducer::Gate { .. }
+            )
+    }) {
+        let origin = facts
+            .jobs
+            .iter()
+            .find(|job| job.r#ref == evidence.origin)
+            .ok_or_else(|| {
+                StoreError::InvalidData(format!(
+                    "C4: gate evidence {} 的 origin job 不存在",
+                    evidence.id
+                ))
+            })?;
+        let has_g1_result = facts
+            .pending_results
+            .iter()
+            .filter(|result| result.binding.job == evidence.origin)
+            .any(|result| {
+                matches!(
+                    thala_domain::job::accept_job_result(origin, result),
+                    thala_domain::job::ResultAcceptance::Applied
+                ) && matches!(
+                    result.outcome,
+                    thala_domain::job::JobOutcome::Completed { .. }
+                ) && (!matches!(
+                    evidence.verdict,
+                    thala_domain::evidence::EvidenceVerdict::Pass
+                ) || result.terminal_exit == Some(0))
+            });
+        if !has_g1_result {
+            return Err(StoreError::InvalidData(format!(
+                "C4: gate evidence {} 缺少 applied、completed 且符合 verdict 的結果",
+                evidence.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn job_for<'a>(jobs: &'a [Job], id: &JobId, attempt: u32) -> Result<&'a Job, StoreError> {
@@ -382,7 +477,6 @@ fn add_evidence_origin_jobs_and_results(facts: &mut ClaimFacts) -> Result<(), St
         })
         .map(|evidence| evidence.origin.clone())
         .collect::<BTreeSet<_>>();
-    let mut next_seq = facts.observed_seq.0.saturating_add(1);
     for origin in gate_origins {
         if facts
             .pending_results
@@ -423,10 +517,9 @@ fn add_evidence_origin_jobs_and_results(facts: &mut ClaimFacts) -> Result<(), St
                 payload: serde_json::json!({"fixture": true}),
             },
             used_skills: Vec::new(),
-            result_seq: Seq(next_seq),
+            result_seq: facts.observed_seq,
             terminal_exit: Some(0),
         });
-        next_seq = next_seq.saturating_add(1);
     }
     Ok(())
 }

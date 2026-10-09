@@ -415,6 +415,7 @@ fn succeeded(
         ship_candidate,
         pr_number: None,
         resync,
+        archive: None,
         completed_seq: operation.requested_seq,
     }
 }

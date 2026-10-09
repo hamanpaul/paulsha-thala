@@ -551,6 +551,7 @@ pub fn pr_created(mut facts: ClaimFacts) -> ClaimFacts {
             receipt: None,
             ship_candidate: None,
             pr_number: Some(7),
+            archive: None,
             completed_seq: completed,
 
             resync: None,
@@ -569,6 +570,7 @@ pub fn archived(mut facts: ClaimFacts) -> ClaimFacts {
             receipt: None,
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: completed,
 
             resync: None,

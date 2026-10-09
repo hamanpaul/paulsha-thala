@@ -21,7 +21,7 @@ use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::facts::ClaimFacts;
-use thala_domain::gate::{Gate, GateRecord};
+use thala_domain::gate::{Gate, GateIdentity, GateRecord};
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, DecisionId, EvidenceId,
@@ -52,8 +52,8 @@ use thala_domain::workflow::{
 use thala_domain::worktree::WorktreeRecord;
 
 #[path = "fixture_writer.rs"]
-mod fixture_writer;
-pub use fixture_writer::write_claim_facts_fixture;
+pub mod fixture_writer;
+pub use fixture_writer::{write_claim_facts_fixture, write_claim_facts_fixture_with_gate_records};
 
 const REPO: &str = "repo";
 const BRANCH: &str = "main";
@@ -638,6 +638,7 @@ pub struct ClaimFactsBuilder {
     facts: ClaimFacts,
     candidate_count: u64,
     evidence_count: u64,
+    gate_records: BTreeMap<GateIdentity, GateRecord>,
 }
 
 impl ClaimFactsBuilder {
@@ -647,6 +648,7 @@ impl ClaimFactsBuilder {
             facts: scaffold(claim),
             candidate_count: 0,
             evidence_count: 0,
+            gate_records: BTreeMap::new(),
         };
         builder.facts.merge_queue = MergeQueueView {
             position: Some(0),
@@ -767,7 +769,8 @@ impl ClaimFactsBuilder {
             .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
         self.facts
             .gate_sources
-            .insert(identity, record.source_commit);
+            .insert(identity, record.source_commit.clone());
+        self.gate_records.insert(identity, record);
         self
     }
 
@@ -876,14 +879,39 @@ impl ClaimFactsBuilder {
     }
 
     /// 完成建構。
-    pub fn build(mut self) -> ClaimFacts {
+    pub fn build(self) -> ClaimFacts {
+        self.build_with_gate_records().0
+    }
+
+    /// 完成建構並保留每個 gate record 的 persisted `created_seq`。
+    pub fn build_with_gate_records(mut self) -> (ClaimFacts, Vec<GateRecord>) {
         for gate in &self.facts.gates {
             self.facts
                 .gate_sources
                 .entry(gate.identity())
                 .or_insert_with(|| self.facts.merge_queue.current_tip.clone());
         }
-        self.facts
+        let mut records = self
+            .facts
+            .gates
+            .iter()
+            .enumerate()
+            .map(|(index, gate)| {
+                self.gate_records
+                    .get(&gate.identity())
+                    .cloned()
+                    .unwrap_or_else(|| GateRecord {
+                        gate: gate.clone(),
+                        source_commit: self.facts.gate_sources[&gate.identity()].clone(),
+                        content_digest: Digest::of(gate),
+                        created_seq: Seq(index as u64 + 1),
+                    })
+            })
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| {
+            (&left.gate.id, left.gate.revision).cmp(&(&right.gate.id, right.gate.revision))
+        });
+        (self.facts, records)
     }
 
     /// T0：單一 claim，已採信 candidate 位於 target tip T0，位於 queue 首位。
@@ -1100,9 +1128,26 @@ pub fn adopt_plan_revision_and_reload(
         .gates
         .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
     write_claim_facts_fixture(&connection, &fixture_facts)?;
-    let git = facts_git_for_test(facts);
+    let mut history = fixture_facts
+        .gate_sources
+        .values()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    history.remove(&fixture_facts.merge_queue.current_tip);
+    let mut history = history.into_iter().collect::<Vec<_>>();
+    history.push(fixture_facts.merge_queue.current_tip.clone());
+    let mut git = crate::git_sim::SimGit::new();
+    git.seed_branch_history(
+        &fixture_facts.claim.repo,
+        &fixture_facts.claim.target_branch,
+        &history,
+    );
     let on_target = |commit: &thala_domain::ids::CommitId| {
-        git.contains(&facts.claim.repo, &facts.claim.target_branch, commit)
+        git.contains(
+            &fixture_facts.claim.repo,
+            &fixture_facts.claim.target_branch,
+            commit,
+        )
     };
     let first_decision = Decision {
         id: DecisionId::from("matrix-plan-adoption-v1"),
@@ -1414,8 +1459,8 @@ fn assert_both_paths_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        assert_both_paths, assert_facts_well_formed, reviewer_model, write_claim_facts_fixture,
-        ClaimFactsBuilder,
+        assert_both_paths, assert_facts_well_formed, fixture_writer, reviewer_model,
+        write_claim_facts_fixture, ClaimFactsBuilder,
     };
     use proptest::strategy::{Strategy, ValueTree};
     use proptest::test_runner::{Config, TestRunner};
@@ -1486,6 +1531,64 @@ mod tests {
     }
 
     #[test]
+    fn development_m2_builder_loads_its_plan_fixture() {
+        let (facts, gate_records) = ClaimFactsBuilder::development_m2().build_with_gate_records();
+        let plan = facts.plan.as_ref().unwrap();
+        let stage = |id: &str| {
+            plan.stages
+                .iter()
+                .find(|stage| stage.id.as_ref() == id)
+                .unwrap()
+        };
+        assert_eq!(
+            stage("conventions-gate").inputs,
+            vec![thala_domain::plan::StageInput::ShipCandidate]
+        );
+        assert_eq!(
+            stage("conventions-gate").outputs,
+            vec![thala_domain::plan::StageOutput::Evidence {
+                gate: thala_domain::ids::GateId::from("conventions"),
+            }]
+        );
+        assert_eq!(
+            stage("preflight-ci-gate").outputs,
+            vec![thala_domain::plan::StageOutput::Evidence {
+                gate: thala_domain::ids::GateId::from("preflight-ci"),
+            }]
+        );
+        assert!(stage("review")
+            .required_skill_names
+            .contains("paulsha-conventions"));
+        assert_eq!(
+            plan.required_closing_operations,
+            BTreeSet::from([
+                GitOperationKind::Archive,
+                GitOperationKind::DeleteBranch,
+                GitOperationKind::CreateCandidateRef,
+            ])
+        );
+        for (id, path) in [
+            ("conventions", ".project-policy.yml"),
+            ("conventions", "scripts/gates.sh"),
+            ("preflight-ci", ".github/workflows/"),
+        ] {
+            let gate = gate_records
+                .iter()
+                .find(|record| record.gate.id.as_ref() == id)
+                .unwrap();
+            assert!(gate.gate.ship_required);
+            assert!(gate.gate.implementation_paths.contains(path));
+        }
+        assert!(gate_records
+            .iter()
+            .find(|record| record.gate.id.as_ref() == "conventions")
+            .unwrap()
+            .gate
+            .evidence_surfaces
+            .contains(&thala_domain::candidate::Surface::IntegrationTree));
+    }
+
+    #[test]
     fn development_m2_builder_additive_fact_setters_are_applied() {
         let seed = ClaimFactsBuilder::t0();
         let gate = seed.gates[0].clone();
@@ -1536,6 +1639,39 @@ mod tests {
             facts.candidate_touched_paths[&candidate_id],
             BTreeSet::from(["src/builder.rs".to_owned()])
         );
+    }
+
+    #[test]
+    fn with_gate_record_preserves_created_seq_in_fixture_writer() {
+        let gate = ClaimFactsBuilder::t0().gates[0].clone();
+        let record = thala_domain::gate::GateRecord {
+            content_digest: thala_domain::digest::Digest::of(&gate),
+            gate: gate.clone(),
+            source_commit: CommitId::from("created-seq-source"),
+            created_seq: Seq(175),
+        };
+        let (facts, records) = ClaimFactsBuilder::new("claim-gate-sequence")
+            .with_gate_record(record)
+            .build_with_gate_records();
+        assert_eq!(
+            records
+                .iter()
+                .find(|record| record.gate.identity() == gate.identity())
+                .unwrap()
+                .created_seq,
+            Seq(175)
+        );
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        super::write_claim_facts_fixture_with_gate_records(&connection, &facts, &records).unwrap();
+        let created_seq: i64 = connection
+            .query_row(
+                "SELECT created_seq FROM gates WHERE gate_id = ?1 AND revision = ?2",
+                (gate.id.as_ref(), gate.revision.0),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(created_seq, 175);
     }
 
     #[test]
@@ -2248,6 +2384,7 @@ mod tests {
                 }),
                 ship_candidate: Some(ship_id.clone()),
                 pr_number: None,
+                archive: None,
                 completed_seq: Seq(facts.observed_seq.0 + 3),
 
                 resync: None,
@@ -2268,6 +2405,7 @@ mod tests {
                     receipt: None,
                     ship_candidate: Some(ship_id),
                     pr_number: None,
+                    archive: None,
                     completed_seq: Seq(facts.observed_seq.0 + 5),
 
                     resync: None,
@@ -2588,6 +2726,7 @@ mod tests {
             receipt: None,
             ship_candidate: ship,
             pr_number: None,
+            archive: None,
             completed_seq: Seq(facts.observed_seq.0 + 3),
 
             resync: None,
@@ -2692,6 +2831,7 @@ mod tests {
                 receipt: None,
                 ship_candidate: Some(ship.id),
                 pr_number: None,
+                archive: None,
                 completed_seq: Seq(failed_at.0 + 2),
 
                 resync: None,
@@ -3161,6 +3301,7 @@ mod tests {
                     receipt: None,
                     ship_candidate: None,
                     pr_number: Some(17),
+                    archive: None,
                     completed_seq: Seq(completed.observed_seq.0 + 11),
 
                     resync: None,
@@ -4627,6 +4768,25 @@ mod tests {
         assert!(
             error.to_string().contains("C4: gate evidence"),
             "explicit history-only evidence must not be rewritten as a passing result: {error}"
+        );
+        assert!(
+            invalid
+                .evidence
+                .iter()
+                .find(|stored| stored.id == evidence.id)
+                .unwrap()
+                .accepted
+        );
+        let projected =
+            fixture_writer::write_claim_facts_fixture_for_both_paths(&connection, &invalid)
+                .unwrap();
+        assert!(
+            !projected
+                .evidence
+                .iter()
+                .find(|stored| stored.id == evidence.id)
+                .unwrap()
+                .accepted
         );
     }
 }

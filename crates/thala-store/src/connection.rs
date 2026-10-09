@@ -5,8 +5,9 @@
 //! 2. `PRAGMA recursive_triggers = ON`（讓 REPLACE 的隱含 DELETE 觸發歷史保護）
 //! 3. 檔案時 `PRAGMA journal_mode = WAL`（用 `pragma_update_and_check`，它會回傳一列）
 //! 4. `PRAGMA busy_timeout = 5000`
-//! 5. 立即斷言 foreign／recursive triggers 均回 1，否則 `Err`
-//! 6. 套用 migration（[`crate::migrate::migrate`]）
+//! 5. 斷言 `foreign_keys=1`、`recursive_triggers=1`、`legacy_alter_table=0`
+//! 6. 套用 migration（migration 交易外暫關 FK，結束後恢復為 1）
+//! 7. 再斷言 migration 後 `foreign_keys=1`
 //!
 //! 所有寫入 API 一律 `BEGIN IMMEDIATE`（WAL 下避免 `BUSY_SNAPSHOT`），由各寫入函式負責。
 //! 路徑只出現在 [`open_path`]；測試一律 in-memory 或 tempfile。
@@ -41,6 +42,14 @@ pub enum StoreError {
         #[source]
         source: rusqlite::Error,
     },
+    /// 指定版本的 migration 留下外鍵違反（整批已 rollback）。
+    #[error("migration {version} 留下外鍵違反：{violations} 列")]
+    ForeignKeyCheck {
+        /// 失敗的 migration 版本號。
+        version: u32,
+        /// 違反外鍵的列數。
+        violations: usize,
+    },
     /// JSON data persisted in the schema is malformed or cannot be encoded.
     #[error("JSON 資料錯誤：{0}")]
     Json(#[from] serde_json::Error),
@@ -61,6 +70,7 @@ pub fn open_in_memory() -> Result<Connection, StoreError> {
     let mut conn = Connection::open_in_memory()?;
     configure(&conn, false)?;
     migrate(&mut conn)?;
+    assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
 }
 
@@ -69,6 +79,7 @@ pub fn open_path(path: &Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     configure(&conn, true)?;
     migrate(&mut conn)?;
+    assert_foreign_keys_enabled(&conn)?;
     Ok(conn)
 }
 
@@ -88,6 +99,21 @@ fn configure(conn: &Connection, file_backed: bool) -> Result<(), StoreError> {
     let recursive: i64 = conn.pragma_query_value(None, "recursive_triggers", |row| row.get(0))?;
     if recursive != 1 {
         return Err(StoreError::RecursiveTriggersDisabled);
+    }
+    let legacy_alter_table: i64 =
+        conn.pragma_query_value(None, "legacy_alter_table", |row| row.get(0))?;
+    if legacy_alter_table != 0 {
+        return Err(StoreError::InvalidData(
+            "連線契約違反：legacy_alter_table 必須為 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn assert_foreign_keys_enabled(conn: &Connection) -> Result<(), StoreError> {
+    let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if fk != 1 {
+        return Err(StoreError::ForeignKeysDisabled);
     }
     Ok(())
 }

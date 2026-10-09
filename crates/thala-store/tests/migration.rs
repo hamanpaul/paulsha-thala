@@ -3,12 +3,17 @@
 
 use std::collections::BTreeSet;
 
+use rusqlite::types::ValueRef;
 use rusqlite::Connection;
-use thala_store::connection::open_in_memory;
+use thala_domain::digest::Digest;
+use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::migrate::{migrate, migrate_with, MIGRATIONS};
 use thala_store::schema::{TABLES, TRIGGERS};
 
+mod common;
+
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
+const M2_SQL: &str = include_str!("../migrations/0002_m2.sql");
 const BROKEN_0002_SQL: &str =
     "CREATE TABLE broken_extra (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
 
@@ -33,19 +38,175 @@ fn set_of(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|s| (*s).to_string()).collect()
 }
 
+const M1_TABLES: &[&str] = &[
+    "sequence",
+    "specs",
+    "workflows",
+    "claims",
+    "authorization",
+    "preparations",
+    "budgets",
+    "plans",
+    "candidates",
+    "candidate_edges",
+    "ship_candidates",
+    "jobs",
+    "job_results",
+    "evidence",
+    "snapshots",
+    "judgements",
+    "decisions",
+    "git_operations",
+    "budget_ledger",
+    "merge_queue",
+    "notifications",
+];
+
+fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .expect("prepare table_info");
+    stmt.query_map([], |row| row.get::<_, String>(1))
+        .expect("query table_info")
+        .map(|row| row.expect("column row"))
+        .collect()
+}
+
+fn assert_trigger_bodies_resolve(conn: &Connection, before_rename: &str) {
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+        .expect("prepare trigger SQL query");
+    let triggers = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .expect("query trigger SQL")
+        .map(|row| row.expect("trigger row"))
+        .collect::<Vec<_>>();
+
+    for (name, sql) in triggers {
+        let words = sql.split_whitespace().collect::<Vec<_>>();
+        let on = words
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("ON"))
+            .unwrap_or_else(|| panic!("trigger {name} has no ON clause"));
+        let table = words
+            .get(on + 1)
+            .unwrap_or_else(|| panic!("trigger {name} has no target table"))
+            .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+        let event = words[..on]
+            .iter()
+            .rev()
+            .find(|word| {
+                word.eq_ignore_ascii_case("INSERT")
+                    || word.eq_ignore_ascii_case("UPDATE")
+                    || word.eq_ignore_ascii_case("DELETE")
+            })
+            .unwrap_or_else(|| panic!("trigger {name} has no event"));
+
+        let explain = if event.eq_ignore_ascii_case("INSERT") {
+            format!("EXPLAIN INSERT INTO \"{table}\" DEFAULT VALUES")
+        } else if event.eq_ignore_ascii_case("DELETE") {
+            format!("EXPLAIN DELETE FROM \"{table}\" WHERE 0")
+        } else {
+            let columns = columns_of(conn, table);
+            let assignments = columns
+                .iter()
+                .map(|column| format!("\"{column}\" = \"{column}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("EXPLAIN UPDATE \"{table}\" SET {assignments} WHERE 0")
+        };
+        conn.prepare(&explain).unwrap_or_else(|error| {
+            panic!("trigger {name} does not resolve before {before_rename}: {error}")
+        });
+    }
+}
+
+fn canonical_rows(conn: &Connection, table: &str, columns: &[String]) -> Digest {
+    let projection = columns
+        .iter()
+        .map(|column| format!("\"{column}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn
+        .prepare(&format!("SELECT {projection} FROM \"{table}\""))
+        .expect("prepare canonical row query");
+    let mut rows = stmt.query([]).expect("query canonical rows");
+    let mut values = Vec::<Vec<serde_json::Value>>::new();
+    while let Some(row) = rows.next().expect("next row") {
+        let mut value = Vec::with_capacity(columns.len());
+        for index in 0..columns.len() {
+            let item = match row.get_ref(index).expect("column value") {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(number) => serde_json::json!(number),
+                ValueRef::Real(number) => serde_json::Number::from_f64(number)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null),
+                ValueRef::Text(bytes) => {
+                    serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+                }
+                ValueRef::Blob(bytes) => serde_json::Value::Array(
+                    bytes
+                        .iter()
+                        .copied()
+                        .map(|byte| serde_json::json!(byte))
+                        .collect(),
+                ),
+            };
+            value.push(item);
+        }
+        values.push(value);
+    }
+    values.sort_by_key(|row| serde_json::to_string(row).expect("canonical row json"));
+    Digest::of(&values)
+}
+
+fn seed_v1_with_cross_table_references(
+    conn: &mut Connection,
+) -> Vec<(String, Vec<String>, i64, Digest)> {
+    migrate_with(conn, &[(1, INIT_SQL)]).expect("apply M1 only");
+    conn.execute_batch(common::BASE_SEED).expect("M1 base seed");
+    conn.execute_batch(
+        "UPDATE candidates SET accepted_seq=6, accepted_job_id='job-1', accepted_attempt=1, acceptance_json='{}'
+           WHERE candidate_id='cand-1';
+         INSERT INTO ship_candidates(ship_candidate_id, claim_id, source_candidate_id, repo, target_branch, expected_target_commit, strategy, result_tree, created_seq)
+         VALUES ('sc-1', 'claim-1', 'cand-1', 'org/repo', 'main', 'base-1', 'squash', 'result-tree-1', 6);
+         INSERT INTO decisions(decision_id, claim_id, kind, content_json, source_candidate_id, reviewer_evidence_id, created_seq)
+         VALUES ('decision-1', 'claim-1', 'final_approval', '{}', 'cand-1', 'ev-1', 7);
+         INSERT INTO git_operations(operation_id, claim_id, kind, ship_candidate_id, requested_seq)
+         VALUES ('operation-1', 'claim-1', 'archive', 'sc-1', 8);",
+    )
+    .expect("cross-table seed");
+
+    M1_TABLES
+        .iter()
+        .map(|table| {
+            let columns = columns_of(conn, table);
+            let count = conn
+                .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                })
+                .expect("table count");
+            let digest = canonical_rows(conn, table, &columns);
+            ((*table).to_string(), columns, count, digest)
+        })
+        .collect()
+}
+
 #[test]
-fn empty_database_migrates_to_user_version_1() {
+fn empty_database_migrates_to_user_version_2() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     assert_eq!(user_version(&conn), 0, "fresh database starts at version 0");
     migrate(&mut conn).expect("migrate empty database");
-    assert_eq!(user_version(&conn), 1);
+    assert_eq!(user_version(&conn), 2);
 }
 
 #[test]
 fn table_names_equal_schema_tables_constant() {
     let conn = open_in_memory().expect("open_in_memory");
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
-    assert_eq!(TABLES.len(), 21, "§5：16 核心表＋5 小表");
+    assert_eq!(TABLES.len(), 25, "§5：21 張 M1 表＋4 張 M2 表");
 }
 
 #[test]
@@ -78,14 +239,14 @@ fn migrate_is_idempotent_on_already_migrated_database() {
     migrate(&mut conn).expect("first migrate");
     let before = names_of(&conn, "table");
     migrate(&mut conn).expect("second migrate must be a no-op");
-    assert_eq!(user_version(&conn), 1);
+    assert_eq!(user_version(&conn), 2);
     assert_eq!(names_of(&conn, "table"), before);
 }
 
 #[test]
 fn broken_0002_migration_fails_and_leaves_version_and_tables_unchanged() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
-    migrate(&mut conn).expect("apply 0001");
+    migrate_with(&mut conn, &[(1, INIT_SQL)]).expect("apply 0001 only");
     let tables_before = names_of(&conn, "table");
     let triggers_before = names_of(&conn, "trigger");
 
@@ -115,8 +276,183 @@ fn failed_first_migration_rolls_back_everything() {
 }
 
 #[test]
-fn shipped_migration_list_is_exactly_0001() {
-    assert_eq!(MIGRATIONS.len(), 1);
+fn shipped_migration_list_is_exactly_0001_0002() {
+    assert_eq!(MIGRATIONS.len(), 2);
     assert_eq!(MIGRATIONS[0].0, 1);
     assert_eq!(MIGRATIONS[0].1, INIT_SQL);
+    assert_eq!(MIGRATIONS[1].0, 2);
+    assert_eq!(MIGRATIONS[1].1, M2_SQL);
+}
+
+#[test]
+fn v1_database_migrates_to_v2_preserving_rows() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    let before = seed_v1_with_cross_table_references(&mut conn);
+
+    migrate(&mut conn).expect("migrate M1 database to v2");
+    assert_eq!(user_version(&conn), 2);
+    for (table, columns, expected_count, expected_digest) in before {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                row.get(0)
+            })
+            .expect("migrated table count");
+        assert_eq!(count, expected_count, "row count changed in {table}");
+        assert_eq!(
+            canonical_rows(&conn, &table, &columns),
+            expected_digest,
+            "canonical row digest changed in {table}"
+        );
+    }
+    let violations: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .expect("foreign_key_check");
+    assert_eq!(violations, 0);
+    let integrity: String = conn
+        .pragma_query_value(None, "integrity_check", |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(integrity, "ok");
+    assert_eq!(names_of(&conn, "trigger"), set_of(TRIGGERS));
+}
+
+#[test]
+fn migration_rebuild_with_cross_table_trigger_reference_succeeds() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    seed_v1_with_cross_table_references(&mut conn);
+
+    migrate(&mut conn).expect("cross-table triggers must survive table rebuild");
+    let decisions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM decisions WHERE decision_id = 'decision-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("decision row retained");
+    let candidates: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM candidates WHERE candidate_id = 'cand-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("candidate row retained");
+    assert_eq!((decisions, candidates), (1, 1));
+}
+
+#[test]
+fn migration_0002_statement_order_passes_rename_test() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    seed_v1_with_cross_table_references(&mut conn);
+    conn.pragma_update(None, "foreign_keys", "OFF")
+        .expect("disable foreign keys for migration");
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .expect("begin migration");
+
+    let renames = [
+        ("candidates_m2", "candidates"),
+        ("candidate_edges_m2", "candidate_edges"),
+        ("evidence_m2", "evidence"),
+        ("decisions_m2", "decisions"),
+        ("git_operations_m2", "git_operations"),
+    ];
+    let mut cursor = 0;
+    for (temporary, table) in renames {
+        let rename = format!("ALTER TABLE {temporary} RENAME TO {table};");
+        let relative = M2_SQL[cursor..]
+            .find(&rename)
+            .expect("expected rebuild rename order");
+        let rename_at = cursor + relative;
+        conn.execute_batch(&M2_SQL[cursor..rename_at])
+            .unwrap_or_else(|error| panic!("SQL before {rename} failed: {error}"));
+
+        for old_trigger in [
+            "decisions_derived_requires_adopted_conflict_judgment",
+            "decisions_derived_requires_conflict_resolution_candidate",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name=?1",
+                    [old_trigger],
+                    |row| row.get(0),
+                )
+                .expect("check cross-table trigger order");
+            assert_eq!(
+                exists, 0,
+                "cross-table trigger {old_trigger} survived before {rename}"
+            );
+        }
+        assert_trigger_bodies_resolve(&conn, &rename);
+        conn.execute_batch(&rename)
+            .unwrap_or_else(|error| panic!("{rename} failed: {error}"));
+        cursor = rename_at + rename.len();
+    }
+    conn.execute_batch(&M2_SQL[cursor..])
+        .expect("finish migration statements");
+    conn.execute_batch("COMMIT;").expect("commit migration");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("restore foreign keys");
+    assert_eq!(
+        user_version(&conn),
+        1,
+        "statement-order fixture runs DDL only"
+    );
+}
+
+#[test]
+fn migration_runner_rejects_fk_violation_introduced_by_migration() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    seed_v1_with_cross_table_references(&mut conn);
+
+    let result = migrate_with(
+        &mut conn,
+        &[
+            (1, INIT_SQL),
+            (
+                2,
+                "DROP TRIGGER candidates_no_delete; DELETE FROM candidates WHERE candidate_id='cand-1';",
+            ),
+        ],
+    );
+    let error = result.expect_err("foreign-key violation must reject migration");
+    assert!(
+        matches!(error, StoreError::ForeignKeyCheck { version: 2, violations } if violations > 0),
+        "unexpected error: {error}"
+    );
+    assert_eq!(user_version(&conn), 1, "failed migration is rolled back");
+    let candidate: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM candidates WHERE candidate_id='cand-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("candidate restored by rollback");
+    assert_eq!(candidate, 1);
+    assert_eq!(
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1,
+        "foreign keys must be restored after failure"
+    );
+}
+
+#[test]
+fn migration_runner_restores_foreign_keys_on() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("enable foreign keys");
+    migrate(&mut conn).expect("migrate");
+    assert_eq!(
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }

@@ -342,3 +342,433 @@ fn derived_approval_source_must_be_conflict_resolution_child() {
         "P4: derived approval 的 source candidate 必須是 conflict resolution 子代",
     );
 }
+
+// ---- WP2 schema 0002 ----
+
+const EMPTY_WORK_DIFF: &str = "e6845188b1d2aebdf19d13c1613d7a49b5806a7fe336ec775fa182b36719bbc1";
+
+#[test]
+fn jobs_expected_build_must_match_manifest_json() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                                stage_contract_digest, input_manifest_digest, input_manifest_json,
+                                skill_list_digest, reservation_id, state, expected_build_id, created_seq)
+               VALUES ('job-manifest-null', 1, 'claim-1', 'stage-x', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{"expected_build":"build-a"}',
+                       'd-skills', 'res-x', 'ready', NULL, 30);"#,
+        )
+        .expect_err("manifest expected_build cannot be hidden by a NULL mirror");
+    assert_constraint(&err, "V4: expected_build_id 必須等於 input manifest 內容");
+
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                                stage_contract_digest, input_manifest_digest, input_manifest_json,
+                                skill_list_digest, reservation_id, state, expected_build_id, created_seq)
+               VALUES ('job-manifest-extra', 1, 'claim-1', 'stage-x', 'builder', 'codex', 'model-x', 'bash',
+                       'd-stage', 'd-manifest', '{}',
+                       'd-skills', 'res-x', 'ready', 'build-a', 30);"#,
+        )
+        .expect_err("mirror cannot invent a missing manifest expected_build");
+    assert_constraint(&err, "V4: expected_build_id 必須等於 input manifest 內容");
+
+    let conn = seeded();
+    conn.execute_batch(
+        r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                            stage_contract_digest, input_manifest_digest, input_manifest_json,
+                            skill_list_digest, reservation_id, state, expected_build_id, created_seq)
+           VALUES ('job-manifest-match', 1, 'claim-1', 'stage-x', 'builder', 'codex', 'model-x', 'bash',
+                   'd-stage', 'd-manifest', '{"expected_build":"build-a"}',
+                   'd-skills', 'res-x', 'ready', 'build-a', 30);"#,
+    )
+    .expect("matching expected_build mirror is accepted");
+}
+
+#[test]
+fn job_results_actual_build_must_match_binding_json() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance,
+                                      actual_build_id, terminal_exit)
+               VALUES ('job-1', 1, 1, '{"actual_build":"build-a"}', 'completed', 'applied', 'build-b', 0);"#,
+        )
+        .expect_err("actual_build_id must mirror result binding");
+    assert_constraint(&err, "V4: actual_build_id 必須等於 binding 內容");
+
+    conn.execute_batch(
+        r#"INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance,
+                                  actual_build_id, terminal_exit)
+           VALUES ('job-1', 1, 2, '{"actual_build":"build-a"}', 'completed', 'applied', 'build-a', 0);"#,
+    )
+    .expect("matching actual_build mirror is accepted");
+}
+
+#[test]
+fn job_results_build_id_mismatch_must_be_history_only() {
+    let conn = seeded();
+    conn.execute_batch(
+        r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                            stage_contract_digest, input_manifest_digest, input_manifest_json,
+                            skill_list_digest, reservation_id, state, expected_build_id, created_seq)
+           VALUES ('job-pinned', 1, 'claim-1', 'stage-x', 'builder', 'codex', 'model-x', 'bash',
+                   'd-stage', 'd-manifest', '{"expected_build":"build-a"}',
+                   'd-skills', 'res-x', 'ready', 'build-a', 30);"#,
+    )
+    .expect("job binding setup");
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance,
+                                      mismatch_json, actual_build_id, terminal_exit)
+               VALUES ('job-pinned', 1, 1, '{"actual_build":"build-b"}', 'completed', 'applied', NULL, 'build-b', 0);"#,
+        )
+        .expect_err("a mismatched build must not be applied");
+    assert_constraint(&err, "C4: test-target-mismatch 的結果只能留歷史");
+
+    conn.execute_batch(
+        r#"INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance,
+                                  mismatch_json, actual_build_id, terminal_exit)
+           VALUES ('job-pinned', 1, 2, '{"actual_build":"build-b"}', 'completed', 'history_only', '{"build_id":true}', 'build-b', 0);"#,
+    )
+    .expect("mismatch with build_id evidence is retained as history");
+}
+
+#[test]
+fn evidence_candidate_pair_requires_sorted_right() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, subject_right_id,
+                                    producer_kind, review_round, origin_job_id, origin_attempt,
+                                    criteria_json, required_surfaces_json, verdict, winner_candidate_id,
+                                    provenance_json, created_seq)
+               VALUES ('ev-pair-bad', 'claim-1', 'candidate_pair', 'cand-z', 'cand-a',
+                       'reviewer', 1, 'job-1', 1, '[]', '{}', 'preferred', 'cand-z', '{}', 31);"#,
+        )
+        .expect_err("candidate pair left must sort before right");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        r#"INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, subject_right_id,
+                                producer_kind, review_round, origin_job_id, origin_attempt,
+                                criteria_json, required_surfaces_json, verdict, winner_candidate_id,
+                                provenance_json, created_seq)
+           VALUES ('ev-pair-ok', 'claim-1', 'candidate_pair', 'cand-a', 'cand-z',
+                   'reviewer', 1, 'job-1', 1, '[]', '{}', 'preferred', 'cand-a', '{}', 31);"#,
+    )
+    .expect("sorted candidate pair is accepted");
+}
+
+#[test]
+fn evidence_preferred_requires_pair_and_member_winner() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id,
+                                    producer_kind, review_round, origin_job_id, origin_attempt,
+                                    criteria_json, required_surfaces_json, verdict, winner_candidate_id,
+                                    provenance_json, created_seq)
+               VALUES ('ev-preferred-single', 'claim-1', 'candidate', 'cand-1',
+                       'reviewer', 1, 'job-1', 1, '[]', '{}', 'preferred', 'cand-1', '{}', 32);"#,
+        )
+        .expect_err("preferred verdict is only valid for candidate_pair");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            r#"INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, subject_right_id,
+                                    producer_kind, review_round, origin_job_id, origin_attempt,
+                                    criteria_json, required_surfaces_json, verdict, winner_candidate_id,
+                                    provenance_json, created_seq)
+               VALUES ('ev-preferred-outsider', 'claim-1', 'candidate_pair', 'cand-a', 'cand-z',
+                       'reviewer', 1, 'job-1', 1, '[]', '{}', 'preferred', 'cand-x', '{}', 32);"#,
+        )
+        .expect_err("preferred winner must be a member of the pair");
+    assert_constraint(&err, "CHECK constraint failed");
+}
+
+#[test]
+fn decisions_candidate_not_retained_requires_commit_and_job() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit, created_seq)
+             VALUES ('dec-not-retained-bad', 'claim-1', 'candidate_not_retained', '{}', 'commit-a', 33);",
+        )
+        .expect_err("candidate_not_retained requires commit, job, and attempt");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        "INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                               not_retained_job_id, not_retained_attempt, created_seq)
+         VALUES ('dec-not-retained-ok', 'claim-1', 'candidate_not_retained', '{}',
+                 'commit-a', 'job-1', 1, 34);",
+    )
+    .expect("complete not-retained decision is accepted");
+}
+
+#[test]
+fn decisions_plan_adopted_review_subject_must_be_plan() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, review_round,
+                             origin_job_id, origin_attempt, criteria_json, required_surfaces_json,
+                             verdict, provenance_json, created_seq)
+         VALUES ('ev-plan-review', 'claim-1', 'plan', 'plan-1@1', 'reviewer', 1,
+                 'job-1', 1, '[]', '{}', 'pass', '{}', 35);
+         INSERT INTO decisions(decision_id, claim_id, kind, content_json, reviewer_evidence_id, created_seq)
+         VALUES ('dec-plan-review', 'claim-1', 'plan_adopted',
+                 '{\"plan_adopted\":{\"plan\":\"plan-1\",\"revision\":1}}', 'ev-plan-review', 36);",
+    )
+    .expect("review evidence for adopted plan revision is accepted");
+
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, review_round,
+                             origin_job_id, origin_attempt, criteria_json, required_surfaces_json,
+                             verdict, provenance_json, created_seq)
+         VALUES ('ev-spec-review', 'claim-1', 'spec', 'plan-1@1', 'reviewer', 1,
+                 'job-1', 1, '[]', '{}', 'pass', '{}', 35);",
+    )
+    .expect("spec evidence setup");
+    let err = conn
+        .execute_batch(
+            "INSERT INTO decisions(decision_id, claim_id, kind, content_json, reviewer_evidence_id, created_seq)
+             VALUES ('dec-plan-review-bad', 'claim-1', 'plan_adopted',
+                     '{\"plan_adopted\":{\"plan\":\"plan-1\",\"revision\":1}}', 'ev-spec-review', 36);",
+        )
+        .expect_err("plan adoption cannot cite non-plan evidence");
+    assert_constraint(
+        &err,
+        "G13: plan review evidence 必須以被審 plan revision 為 subject",
+    );
+}
+
+#[test]
+fn candidates_acceptance_by_job_xor_operation() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+         VALUES ('op-accept', 'claim-1', 'archive', 37);",
+    )
+    .expect("operation setup");
+    let err = conn
+        .execute_batch(
+            "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                    spec_version, lineage_json, created_seq, accepted_seq,
+                                    accepted_job_id, accepted_attempt, acceptance_json, accepted_operation_id)
+             VALUES ('cand-accepted-bad', 'claim-1', 'git', 'tree-a', 'base-a', 'wd-a', 1, '{}', 38,
+                     39, 'job-1', 1, '{}', 'op-accept');",
+        )
+        .expect_err("candidate acceptance must be by exactly one job or operation");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, accepted_seq,
+                                accepted_operation_id, acceptance_json)
+         VALUES ('cand-accepted-op', 'claim-1', 'git', 'tree-b', 'base-a', 'wd-b', 1, '{}', 38,
+                 39, 'op-accept', '{}');",
+    )
+    .expect("acceptance by operation is valid");
+}
+
+#[test]
+fn candidates_nonempty_work_diff_rejects_empty_touched_paths() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                    spec_version, lineage_json, created_seq, touched_paths_json)
+             VALUES ('cand-fake-empty', 'claim-1', 'git', 'tree-empty', 'base-1', 'wd-nonempty',
+                     1, '{}', 40, '[]');",
+        )
+        .expect_err("nonempty git diff cannot claim zero touched paths");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    let empty_diff_sql = format!(
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, touched_paths_json)
+         VALUES ('cand-path-unknown', 'claim-1', 'git', 'tree-null', 'base-1', 'wd-null', 1, '{{}}', 41, NULL);
+         INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, touched_paths_json)
+         VALUES ('cand-path-known', 'claim-1', 'git', 'tree-path', 'base-1', 'wd-path', 1, '{{}}', 42, '[\"src/lib.rs\"]');
+         INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, touched_paths_json)
+         VALUES ('cand-empty-diff', 'claim-1', 'git', 'tree-noop', 'base-1', '{EMPTY_WORK_DIFF}', 1, '{{}}', 43, '[]');"
+    );
+    conn.execute_batch(&empty_diff_sql)
+        .expect("unknown/nonempty paths and empty diff with [] are accepted");
+}
+
+#[test]
+fn candidate_edges_accept_archive_kind() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq)
+         VALUES ('cand-archive', 'claim-1', 'git', 'tree-archive', 'base-1', 'wd-archive', 1, '{}', 44);
+         INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind)
+         VALUES ('cand-1', 'cand-archive', 'archive');",
+    )
+    .expect("archive is a valid candidate edge kind");
+}
+
+#[test]
+fn git_operations_resync_success_requires_result_columns() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, expected_source_commit,
+                                        expected_target_commit, requested_seq, result_kind, completed_seq)
+             VALUES ('op-resync-bad', 'claim-1', 'resync', 'source-a', 'target-a', 45, 'succeeded', 46);",
+        )
+        .expect_err("successful resync requires result candidate, tree, and work diff");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, expected_source_commit,
+                                   expected_target_commit, requested_seq, result_kind, completed_seq,
+                                   result_candidate_id, result_tree, result_work_diff_id)
+         VALUES ('op-resync-ok', 'claim-1', 'resync', 'source-a', 'target-a', 45, 'succeeded', 46,
+                 'cand-1', 'tree-result', 'wd-result');",
+    )
+    .expect("complete successful resync is accepted");
+}
+
+#[test]
+fn candidate_refs_name_is_canonical() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+         VALUES ('op-ref', 'claim-1', 'create_candidate_ref', 47);",
+    )
+    .expect("operation setup");
+    let err = conn
+        .execute_batch(
+            "INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by)
+             VALUES ('refs/thala/candidates/wrong/cand-1', 'claim-1', 'cand-1', 'op-ref');",
+        )
+        .expect_err("candidate ref name must embed claim and candidate ids");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        "INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by)
+         VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref');",
+    )
+    .expect("canonical candidate ref is accepted");
+}
+
+#[test]
+fn worktree_events_deleted_requires_preserved() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, accepted_seq,
+                                accepted_job_id, accepted_attempt, acceptance_json)
+         VALUES ('cand-worktree', 'claim-1', 'git', 'tree-worktree', 'base-1', 'wd-worktree', 1, '{}', 48,
+                 49, 'job-1', 1, '{}');
+         INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-delete', 'job-1', 1, 'claim-1', '/tmp/worktree', 50);",
+    )
+    .expect("accepted candidate and worktree setup");
+    let err = conn
+        .execute_batch(
+            "INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-delete', 51, 'deleted');",
+        )
+        .expect_err("accepted candidate must be retained before worktree deletion");
+    assert_constraint(
+        &err,
+        "V1: 已接受 candidate 須先以 candidate ref 保留再刪 worktree",
+    );
+}
+
+#[test]
+fn worktree_events_deleted_allowed_with_not_retained_decision() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, accepted_seq,
+                                accepted_job_id, accepted_attempt, acceptance_json)
+         VALUES ('cand-worktree', 'claim-1', 'git', 'tree-worktree', 'base-1', 'wd-worktree', 1, '{}', 48,
+                 49, 'job-1', 1, '{}');
+         INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-delete', 'job-1', 1, 'claim-1', '/tmp/worktree', 50);
+         INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                               not_retained_job_id, not_retained_attempt, created_seq)
+         VALUES ('dec-not-retained', 'claim-1', 'candidate_not_retained', '{}',
+                 'commit-a', 'job-1', 1, 51);
+         INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-delete', 52, 'deleted');",
+    )
+    .expect("explicit non-retention decision allows worktree deletion");
+}
+
+#[test]
+fn worktree_events_created_requires_intended() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-created', 'job-1', 1, 'claim-1', '/tmp/worktree', 53);",
+    )
+    .expect("worktree setup");
+    let err = conn
+        .execute_batch(
+            "INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-created', 54, 'created');",
+        )
+        .expect_err("created event requires intended event");
+    assert_constraint(&err, "V1: worktree 須先登記建立意圖");
+}
+
+#[test]
+fn worktree_path_reusable_after_deleted() {
+    let conn = seeded();
+    conn.execute_batch(
+        r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                            stage_contract_digest, input_manifest_digest, input_manifest_json,
+                            skill_list_digest, reservation_id, state, created_seq)
+           VALUES ('job-2', 1, 'claim-1', 'stage-y', 'builder', 'codex', 'model-x', 'bash',
+                   'd-stage', 'd-manifest', '{}', 'd-skills', 'res-y', 'ready', 55);
+           INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+           VALUES ('wt-old', 'job-1', 1, 'claim-1', '/tmp/reusable', 56);
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-old', 1, 'intended');
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-old', 2, 'created');
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-old', 3, 'deleted');
+           UPDATE worktrees SET deleted_seq = 3 WHERE worktree_id = 'wt-old';
+           INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+           VALUES ('wt-new', 'job-2', 1, 'claim-1', '/tmp/reusable', 57);"#,
+    )
+    .expect("path becomes reusable after deleted_seq is recorded");
+}
+
+#[test]
+fn gates_how_to_execute_nonempty() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment,
+                               evidence_surfaces_json, source_commit, content_digest, created_seq)
+             VALUES ('gate-empty', 1, '  ', '{}', '[\"test\"]', 'commit-a',
+                     '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 58);",
+        )
+        .expect_err("how_to_execute must be nonblank");
+    assert_constraint(&err, "CHECK constraint failed");
+}
+
+#[test]
+fn gates_ship_required_requires_implementation_paths() {
+    let conn = seeded();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment,
+                               evidence_surfaces_json, ship_required, implementation_paths_json,
+                               source_commit, content_digest, created_seq)
+             VALUES ('gate-ship', 1, 'cargo test', '{}', '[\"test\"]', 1, '[]', 'commit-a',
+                     '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 59);",
+        )
+        .expect_err("ship-required gate must name implementation paths");
+    assert_constraint(&err, "CHECK constraint failed");
+}

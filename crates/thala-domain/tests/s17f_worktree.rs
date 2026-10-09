@@ -107,24 +107,51 @@ fn add_candidate_ref(facts: &mut ClaimFacts) -> CandidateRefRecord {
 }
 
 fn output_preserved(facts: &ClaimFacts, candidate: &thala_domain::ids::CandidateId) -> bool {
-    facts
+    // Test-only reconstruction of the §10.2 fact. Production does not yet build
+    // WorktreeCondition from store facts; that derivation remains for M3/store work.
+    let Some(candidate_fact) = facts.candidates.iter().find(|value| &value.id == candidate) else {
+        return false;
+    };
+    if candidate_fact.claim != facts.claim.id {
+        return false;
+    }
+    let candidate_ref_persisted = facts
         .candidate_refs
         .iter()
-        .any(|reference| &reference.candidate == candidate)
-        || facts.decisions.iter().any(|decision| {
-            matches!(
-                &decision.kind,
-                DecisionKind::CandidateNotRetained { job, .. }
-                    if facts.candidates.iter().any(|value| {
-                        &value.id == candidate
-                            && matches!(
-                                &value.lineage.origin,
-                                thala_domain::candidate::CandidateOrigin::JobOutput(origin)
-                                    if origin == job
-                            )
-                    })
-            )
-        })
+        .filter(|reference| reference.claim == facts.claim.id && &reference.candidate == candidate)
+        .any(|reference| {
+            facts.git_operations.iter().any(|operation| {
+                operation.id == reference.created_by
+                    && operation.claim == facts.claim.id
+                    && operation.kind == GitOperationKind::CreateCandidateRef
+                    && operation.expected_source.is_some()
+                    && matches!(
+                        &operation.result,
+                        Some(GitOperationResult::Succeeded { .. })
+                    )
+            })
+        });
+    if candidate_ref_persisted {
+        return true;
+    }
+
+    // CandidateNotRetained only represents output that did not become an accepted
+    // candidate (§4.3/§10.3); it cannot substitute for the ref of an accepted one.
+    if candidate_fact.accepted.is_some() {
+        return false;
+    }
+    let thala_domain::candidate::CandidateOrigin::JobOutput(origin) =
+        &candidate_fact.lineage.origin
+    else {
+        return false;
+    };
+    facts.decisions.iter().any(|decision| {
+        matches!(
+            &decision.kind,
+            DecisionKind::CandidateNotRetained { job, .. }
+                if origin == job
+        )
+    })
 }
 
 fn worktree_facts(facts: &ClaimFacts) -> WorktreeFacts {
@@ -280,6 +307,9 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
     );
 
     facts.candidate_refs.clear();
+    facts.candidates[0].accepted = None;
+    facts.evidence.clear();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let candidate = facts.candidates[0].clone();
     facts.decisions.push(Decision {
         id: DecisionId::from("not-retained"),
@@ -305,6 +335,40 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
             }
         ),
         WorktreeOutcome::Delete
+    );
+
+    // An accepted output cannot use CandidateNotRetained to replace a missing ref.
+    let mut accepted_without_ref = closed_facts();
+    let accepted_candidate = accepted_without_ref.candidates[0].clone();
+    accepted_without_ref.decisions.push(Decision {
+        id: DecisionId::from("invalid-not-retained-accepted-output"),
+        claim: Some(accepted_without_ref.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("candidate-commit"),
+            job: JobRef {
+                job: "job-build-1".into(),
+                attempt: 1,
+            },
+            reason: NonEmptyString::new("candidate was rejected").unwrap(),
+        },
+        seq: Seq(501),
+    });
+    assert_both_paths(&accepted_without_ref, &JudgmentStub::unavailable());
+    assert!(!output_preserved(
+        &accepted_without_ref,
+        &accepted_candidate.id
+    ));
+    assert_eq!(
+        worktree_cleanup(
+            &created_record(),
+            &WorktreeCondition {
+                output_preserved: false,
+                ..condition(None)
+            }
+        ),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
     );
 }
 
@@ -346,6 +410,7 @@ fn s17f_3_crash_between_candidate_ref_and_delete_keeps() {
     assert_both_paths(&facts, &JudgmentStub::unavailable());
     let candidate = facts.candidates[0].clone();
     facts.candidate_refs.clear();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(candidate_ref_required(
         &candidate,
         &facts.evidence,
@@ -371,7 +436,7 @@ fn s17f_3_crash_between_candidate_ref_and_delete_keeps() {
 fn s17f_remove_requires_candidate_ref_result_persisted() {
     let mut facts = closed_facts();
     let candidate = facts.candidates[0].clone();
-    facts.git_operations.push(GitOperation {
+    let create_ref = GitOperation {
         id: OperationId::from("create-ref-unpersisted"),
         claim: facts.claim.id.clone(),
         kind: GitOperationKind::CreateCandidateRef,
@@ -382,9 +447,18 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         ship_candidate: None,
         requested_seq: Seq(490),
         result: None,
+    };
+    facts.git_operations.push(create_ref.clone());
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: candidate.id.clone(),
+        ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id),
+        created_by: create_ref.id.clone(),
+        recycled_by: None,
+        retain_until_unix: None,
     });
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
-    assert!(facts.candidate_refs.is_empty());
+    // This deliberately inconsistent state cannot be written by the testkit:
+    // it rejects a candidate_refs row before the CreateCandidateRef result exists.
     let preserved = output_preserved(&facts, &candidate.id);
     assert!(
         !preserved,
@@ -402,6 +476,20 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
     );
+
+    // A successful operation without its candidate_refs row also proves nothing.
+    facts.git_operations[0].result = Some(GitOperationResult::Succeeded {
+        receipt: None,
+        ship_candidate: None,
+        pr_number: None,
+        resync: None,
+        archive: None,
+        completed_seq: Seq(491),
+    });
+    facts.candidate_refs.clear();
+    // The fixture writer also rejects a successful CreateCandidateRef result
+    // without its candidate_refs row. This helper case isolates that mismatch.
+    assert!(!output_preserved(&facts, &candidate.id));
 }
 
 #[test]
@@ -484,6 +572,7 @@ fn s17f_7_recycle_blocked_by_each_reason() {
     let candidate = facts.candidates[0].id.clone();
 
     facts.claim.closure = None;
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert_eq!(
         candidate_ref_recyclable(&record, &facts, None, 100),
         Err(CandidateRefRetainReason::ClaimOpen)
@@ -491,6 +580,8 @@ fn s17f_7_recycle_blocked_by_each_reason() {
     facts = closed_facts();
 
     facts.claim.parent = Some(ClaimId::from("parent"));
+    // A standalone child with a missing parent row is not persistable as ClaimFacts;
+    // the direct rule check covers this intentionally incomplete input.
     assert_eq!(
         candidate_ref_recyclable(&record, &facts, Some(false), 100),
         Err(CandidateRefRetainReason::ParentClaimOpen(ClaimId::from(
@@ -503,6 +594,8 @@ fn s17f_7_recycle_blocked_by_each_reason() {
         retain_until_unix: Some(101),
         ..record.clone()
     };
+    facts.claim.parent = None;
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert_eq!(
         candidate_ref_recyclable(&unexpired, &facts, None, 100),
         Err(CandidateRefRetainReason::RetentionNotExpired)
@@ -518,6 +611,7 @@ fn s17f_7_recycle_blocked_by_each_reason() {
         .unwrap()
         .clone();
     facts.evidence = vec![referring.clone()];
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert_eq!(
         candidate_ref_recyclable(&record, &facts, None, 100),
         Err(CandidateRefRetainReason::ReferencedByEvidence(referring.id))
@@ -529,6 +623,7 @@ fn s17f_7_recycle_blocked_by_each_reason() {
         closure: None,
         terminal_candidate: Some(candidate),
     });
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert_eq!(
         candidate_ref_recyclable(&record, &facts, None, 100),
         Err(CandidateRefRetainReason::ReferencedByChildClaim(
@@ -536,7 +631,8 @@ fn s17f_7_recycle_blocked_by_each_reason() {
         ))
     );
 
-    // §10.4 specifies six reasons, but M2 has no JEV-dataset reference input; this case only pins its wire form.
+    // This is five behavioral blockers plus one wire-only type case: M2 has no
+    // JEV-dataset input. WP9 should align §10.4/§13.8 with that test contract.
     assert_eq!(
         serde_json::to_value(CandidateRefRetainReason::ReferencedByJevDataset).unwrap(),
         serde_json::json!("referenced_by_jev_dataset")
@@ -549,6 +645,7 @@ fn s17f_7_recycle_allowed_after_retention_and_no_refs() {
     assert_both_paths(&facts, &JudgmentStub::unavailable());
     facts.evidence.clear();
     facts.children.clear();
+    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert_eq!(
         candidate_ref_recyclable(&candidate_ref(&facts), &facts, None, 100),
         Ok(())

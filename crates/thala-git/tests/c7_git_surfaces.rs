@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::candidate::{
@@ -21,10 +22,9 @@ use thala_domain::ids::{
 };
 use thala_domain::job::JobRef;
 use thala_domain::job::JobState;
-use thala_domain::next_step::{
-    derive_next_step, CriterionVerdict, Derivation, Diagnostic, NextAction,
-};
+use thala_domain::next_step::{CriterionVerdict, Derivation, Diagnostic, NextAction};
 use thala_domain::persona::Persona;
+use thala_domain::plan::{validate_plan, PlanValidation};
 use thala_domain::ports::DeterministicFallback;
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::{
@@ -32,7 +32,7 @@ use thala_domain::ship_candidate::{
     ShipCandidate, TargetTip,
 };
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_domain::workflow::WorkflowKind;
+use thala_domain::workflow::{BindingSource, ProducerInput, WorkflowKind};
 use thala_git::fixture::RepoFixture;
 use thala_testkit::builders::{assert_both_paths_with_git, ClaimFactsBuilder};
 
@@ -108,6 +108,86 @@ fn execute_ship(
         } if id == ship.id
     ));
     ship
+}
+
+fn reset_fixture_to(fixture: &RepoFixture, commit: &CommitId) {
+    let output = Command::new(&fixture.cli.git_bin)
+        .arg("-C")
+        .arg(&fixture.cli.repo_dir)
+        .args(["reset", "--hard"])
+        .arg(commit.as_ref())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            fixture.cli.repo_dir.join(".git/config"),
+        )
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("reset the isolated RepoFixture worktree");
+    assert!(
+        output.status.success(),
+        "git reset failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn set_source_stage_variant(
+    facts: &mut ClaimFacts,
+    source_job: &JobRef,
+    new_stage_id: StageId,
+    new_persona: Persona,
+) {
+    let plan = facts.plan.as_mut().expect("fixture has an adopted plan");
+    let old_stage_id = facts
+        .jobs
+        .iter()
+        .find(|job| &job.r#ref == source_job)
+        .expect("source job is present")
+        .stage
+        .clone();
+    let old_name = old_stage_id.as_ref().to_owned();
+    let new_name = new_stage_id.as_ref().to_owned();
+    let stage = plan
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == old_stage_id)
+        .expect("source stage is present in the plan");
+    stage.id = new_stage_id.clone();
+    stage.persona = new_persona;
+    let new_contract_digest = stage.contract_digest();
+
+    let producer = facts
+        .workflow
+        .producers
+        .iter_mut()
+        .find(|producer| producer.name == old_name)
+        .expect("source stage has a matching workflow producer");
+    producer.name = new_name.clone();
+    producer.persona = new_persona;
+    for producer in &mut facts.workflow.producers {
+        if let ProducerInput::CandidateOf(source) = &mut producer.input {
+            if source == &old_name {
+                *source = new_name.clone();
+            }
+        }
+    }
+    for binding in &mut facts.workflow.bindings {
+        if let BindingSource::Producer(source) = &mut binding.from {
+            if source == &old_name {
+                *source = new_name.clone();
+            }
+        }
+    }
+    let workflow_identity = facts.workflow.identity();
+    facts.claim.workflow = workflow_identity.clone();
+    let plan = facts.plan.as_mut().unwrap();
+    plan.workflow = workflow_identity;
+    for job in facts.jobs.iter_mut().filter(|job| &job.r#ref == source_job) {
+        job.stage = new_stage_id.clone();
+        job.persona = new_persona;
+        job.stage_contract_digest = new_contract_digest;
+    }
 }
 
 fn evidence(
@@ -640,10 +720,11 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         requested_seq: Seq(3),
         result: None,
     };
+    let operation_result = fixture.cli.execute(&operation).unwrap();
     let GitOperationResult::Succeeded {
         resync: Some(receipt),
         ..
-    } = fixture.cli.execute(&operation).unwrap()
+    } = &operation_result
     else {
         panic!("first resync must succeed")
     };
@@ -651,19 +732,66 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         .cli
         .candidate_identity_of(&claim, &receipt.commit, &t1)
         .unwrap();
-    let resynced_candidate = candidate(
-        &claim,
+    let resynced_ref = JobRef {
+        job: JobId::from("job-resynced-candidate"),
+        attempt: 1,
+    };
+    let resynced_candidate = Candidate::new(
+        claim.clone(),
         resynced_identity,
-        Some(s0.id.clone()),
-        CandidateOrigin::Resync {
-            from: s0.id.clone(),
-            new_base: t1.clone(),
+        facts.spec.version,
+        Lineage {
+            parent: Some(s0.id.clone()),
+            origin: CandidateOrigin::Resync {
+                from: s0.id.clone(),
+                new_base: t1.clone(),
+            },
         },
+        Some(
+            AcceptanceRecord::new(
+                Some(resynced_ref.clone()),
+                None,
+                Seq(110),
+                s0.accepted.as_ref().unwrap().checks.clone(),
+            )
+            .unwrap(),
+        ),
+    );
+    assert_eq!(
+        resynced_candidate.lineage.parent.as_ref(),
+        Some(&s0.id),
+        "S1 remains a descendant of the original S0 candidate"
     );
     fixture.branch("target", &t1);
     fixture.branch("main", &receipt.commit);
+    // RepoFixture::branch only moves a ref. Synchronize HEAD's index and worktree
+    // to S1 before making the extra commit, so that it preserves S1's contents.
+    reset_fixture_to(&fixture, &receipt.commit);
+    assert_eq!(
+        std::fs::read(fixture.cli.repo_dir.join("src.txt")).unwrap(),
+        b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nTEN\n",
+        "S1 retains both the target advance and S0's source change"
+    );
     let extra_commit =
         fixture.commit_file("extra.txt", b"new work\n", "counterexample extra change");
+    assert_eq!(
+        fixture
+            .cli
+            .touched_paths(&extra_commit, &receipt.commit)
+            .unwrap(),
+        BTreeSet::from(["extra.txt".to_owned()]),
+        "the extra commit adds only extra.txt on top of S1"
+    );
+    facts.candidates.push(resynced_candidate.clone());
+    facts
+        .candidate_touched_paths
+        .insert(resynced_candidate.id.clone(), receipt.touched_paths.clone());
+    let mut resynced_job = facts.jobs[0].clone();
+    resynced_job.r#ref = resynced_ref;
+    resynced_job.reservation = ReservationId::from("reservation-resynced-candidate");
+    resynced_job.generation = 2;
+    resynced_job.current = false;
+    facts.jobs.push(resynced_job);
     let extra_identity = fixture
         .cli
         .candidate_identity_of(&claim, &extra_commit, &t1)
@@ -703,10 +831,20 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         extra_identity,
         facts.spec.version,
         Lineage {
-            parent: None,
+            parent: Some(resynced_candidate.id.clone()),
             origin: CandidateOrigin::JobOutput(extra_ref.clone()),
         },
-        Some(AcceptanceRecord::new(Some(extra_ref), None, Seq(125), checks).unwrap()),
+        Some(AcceptanceRecord::new(Some(extra_ref.clone()), None, Seq(125), checks).unwrap()),
+    );
+    assert_eq!(
+        extra.lineage.parent.as_ref(),
+        Some(&resynced_candidate.id),
+        "the extra candidate remains a descendant of S1"
+    );
+    assert_ne!(
+        identity_work_diff(&resynced_candidate.identity),
+        identity_work_diff(&extra.identity),
+        "only the added patch changes WorkDiff between S1 and its descendant"
     );
     facts.candidates.push(extra.clone());
     facts.candidate_touched_paths.insert(
@@ -731,23 +869,10 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         .unwrap(),
     );
     facts.observed_seq = Seq(140);
-    facts.git_operations.extend([
-        GitOperation {
-            result: Some(candidate_ref_result),
-            ..candidate_ref_operation.clone()
-        },
-        GitOperation {
-            result: Some(GitOperationResult::Succeeded {
-                receipt: None,
-                ship_candidate: None,
-                pr_number: None,
-                resync: Some(receipt.clone()),
-                archive: None,
-                completed_seq: Seq(4),
-            }),
-            ..operation
-        },
-    ]);
+    facts.git_operations.extend([GitOperation {
+        result: Some(candidate_ref_result),
+        ..candidate_ref_operation.clone()
+    }]);
     facts.candidate_refs.push(CandidateRefRecord {
         claim: claim.clone(),
         candidate: s0.id.clone(),
@@ -756,11 +881,7 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         recycled_by: None,
         retain_until_unix: None,
     });
-    facts
-        .candidate_touched_paths
-        .insert(resynced_candidate.id, receipt.touched_paths.clone());
-
-    let surfaces = s0.surfaces(Digest::of("c7 spec v1"));
+    let surfaces = s0.surfaces(facts.spec.content_digest());
     let review = evidence(
         "review-before-extra-change",
         EvidenceSubject::Candidate(s0.id.clone()),
@@ -790,27 +911,69 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         ApprovalApplicability::NeedsRenewal(ApprovalRenewalReason::WorkDiffChanged)
     );
     facts.evidence.push(review.clone());
-    let derivation = assert_both_paths_with_git(&facts, &fixture.cli, &DeterministicFallback);
-    let Derivation::Continue(step) = derivation else {
-        panic!("extra independent candidate remains open for review")
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let mut review_job = facts.jobs[0].clone();
+    review_job.r#ref = review.origin.clone();
+    review_job.stage = review_stage.id.clone();
+    review_job.persona = Persona::Reviewer;
+    review_job.agent_model = review.provenance.agent_model.clone();
+    review_job.stage_contract_digest = review_stage.contract_digest();
+    review_job.state = JobState::Terminal { collected: true };
+    facts.jobs.push(review_job);
+
+    // First establish that the full S0→S1 lineage preserves AC-2 while WorkDiff
+    // is unchanged. Then compare the descendant with the extra commit below.
+    let mut before_extra_facts = facts.clone();
+    before_extra_facts
+        .candidates
+        .retain(|candidate| candidate.id != extra.id);
+    before_extra_facts.candidate_touched_paths.remove(&extra.id);
+    before_extra_facts.jobs.retain(|job| job.r#ref != extra_ref);
+    let original_builder_ref = s0.accepted.as_ref().unwrap().by_job.clone().unwrap();
+    for job in &mut before_extra_facts.jobs {
+        if job.r#ref == original_builder_ref {
+            job.current = true;
+        }
+    }
+    let before_extra =
+        assert_both_paths_with_git(&before_extra_facts, &fixture.cli, &DeterministicFallback);
+    let Derivation::Continue(before_extra_step) = before_extra else {
+        panic!("resynced candidate remains open for integration work")
     };
     assert_eq!(
-        evidence_applicability(
-            &review,
-            &EvidenceSubject::Candidate(extra.id.clone()),
-            &extra.surfaces(facts.spec.content_digest()),
-            &[],
-        ),
-        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
+        before_extra_step.trace.reconciled.current_source.as_ref(),
+        Some(&resynced_candidate.id)
     );
-    assert_eq!(
-        step.trace
+    assert!(matches!(
+        before_extra_step
+            .trace
             .criteria
             .iter()
             .find(|evaluation| evaluation.id == AcceptanceCriterionId::from("AC-2"))
             .unwrap()
             .verdict,
-        CriterionVerdict::Missing
+        CriterionVerdict::Satisfied { .. }
+    ));
+    assert!(!before_extra_step.actions().iter().any(
+        |action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
+    ));
+
+    let derivation = assert_both_paths_with_git(&facts, &fixture.cli, &DeterministicFallback);
+    let Derivation::Continue(step) = derivation else {
+        panic!("the descendant with an extra change remains open for review")
+    };
+    assert_eq!(
+        step.trace.reconciled.current_source.as_ref(),
+        Some(&extra.id),
+        "the derived candidate is the current source whose WorkDiff changed"
     );
     assert!(step.trace.criteria.iter().any(|evaluation| {
         evaluation.id == AcceptanceCriterionId::from("AC-2")
@@ -819,10 +982,10 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
     assert!(step.diagnostics.iter().any(|diagnostic| {
         matches!(
             diagnostic,
-            Diagnostic::NonApplicableEvidence { evidence, reason: NotApplicableReason::SubjectMismatch }
+            Diagnostic::NonApplicableEvidence { evidence, reason: NotApplicableReason::SurfaceChanged(Surface::WorkDiff) }
                 if evidence == &review.id
         )
-    }), "the old review is rejected for its unrelated candidate subject");
+    }), "the old review is invalidated because the descendant changed WorkDiff");
     assert!(
         step.actions().iter().any(|action| {
             matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
@@ -839,6 +1002,27 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         ),
         Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::WorkDiff))
     );
+    let unrelated = candidate(
+        &claim,
+        CandidateIdentity::Git {
+            tree: "unrelated-tree".into(),
+            base: t1,
+            work_diff: "unrelated-work-diff".into(),
+        },
+        None,
+        CandidateOrigin::Imported,
+    );
+    assert_ne!(unrelated.id, s0.id);
+    assert_eq!(
+        evidence_applicability(
+            &review,
+            &EvidenceSubject::Candidate(unrelated.id.clone()),
+            &unrelated.surfaces(facts.spec.content_digest()),
+            &[],
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch),
+        "an unrelated candidate remains a distinct SubjectMismatch case"
+    );
 }
 
 fn identity_work_diff(identity: &CandidateIdentity) -> &thala_domain::ids::WorkDiffId {
@@ -854,8 +1038,13 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     let base = fixture.commit_file("src/archive.rs", b"base\n", "archive target base");
     fixture.branch("archive-target", &base);
     let source_commit = fixture.commit_file("src/archive.rs", b"candidate\n", "source candidate");
-    let archive_commit =
-        fixture.commit_file("src/archive.rs", b"archived candidate\n", "archive rewrite");
+    // Git patch-id ignores whitespace changes, so this commit changes the tree
+    // while preserving the candidate WorkDiff surface.
+    let archive_commit = fixture.commit_file(
+        "src/archive.rs",
+        b"candidate \n",
+        "archive whitespace rewrite",
+    );
     fixture.branch("candidate", &archive_commit);
 
     let mut facts = ClaimFactsBuilder::new("archive-surface")
@@ -937,7 +1126,11 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         panic!("RepoFixture source candidate has a Git identity")
     };
     assert_ne!(&receipt.tree, source_tree);
-    assert_ne!(&receipt.work_diff, identity_work_diff(&source.identity));
+    assert_eq!(
+        &receipt.work_diff,
+        identity_work_diff(&source.identity),
+        "Archive changes the tree while leaving WorkDiff unchanged"
+    );
     let source_builder = match &source.lineage.origin {
         CandidateOrigin::JobOutput(job) => job.clone(),
         _ => panic!("source candidate comes from its builder job"),
@@ -988,9 +1181,9 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     ));
     assert!(step.trace.criteria.iter().any(|evaluation| {
         evaluation.id == AcceptanceCriterionId::from("AC-2")
-            && evaluation.verdict == CriterionVerdict::Missing
+            && matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
     }));
-    assert!(step.diagnostics.iter().any(|diagnostic| {
+    assert!(!step.diagnostics.iter().any(|diagnostic| {
         matches!(
             diagnostic,
             Diagnostic::NonApplicableEvidence {
@@ -999,7 +1192,7 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
             }
         )
     }));
-    assert!(step.actions().iter().any(|action| {
+    assert!(!step.actions().iter().any(|action| {
         matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("review"))
     }));
 
@@ -1016,26 +1209,10 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
             ship_candidate: ShipCandidateId::from("archive-origin-variant"),
         },
         CandidateOrigin::JobOutput(source_builder.clone()),
-        CandidateOrigin::JobOutput(JobRef {
-            job: JobId::from("alternate-builder-stage"),
-            attempt: 1,
-        }),
     ];
-    let alternate_builder = JobRef {
-        job: JobId::from("alternate-builder-stage"),
-        attempt: 1,
-    };
     let manual_facts = facts.clone();
-    let source_builder_job = manual_facts
-        .jobs
-        .iter()
-        .find(|job| job.r#ref == source_builder)
-        .unwrap()
-        .clone();
-    for (index, origin) in variants.into_iter().enumerate() {
+    for origin in variants {
         let mut variant_facts = manual_facts.clone();
-        let alternate_job_output =
-            matches!(&origin, CandidateOrigin::JobOutput(job) if job == &alternate_builder);
         {
             let candidate = variant_facts
                 .candidates
@@ -1044,27 +1221,10 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
                 .unwrap();
             candidate.lineage.origin = origin;
         }
-        if alternate_job_output {
-            let mut alternate_job = source_builder_job.clone();
-            alternate_job.r#ref = alternate_builder.clone();
-            alternate_job.reservation = ReservationId::from("archive-alternate-builder");
-            alternate_job.current = false;
-            variant_facts.jobs.push(alternate_job);
-        }
-        for evidence in variant_facts.evidence.iter_mut().filter(|evidence| {
-            evidence
-                .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
-        }) {
-            evidence.provenance.persona = if index % 2 == 0 {
-                Persona::Reviewer
-            } else {
-                Persona::Planner
-            };
-        }
-        let variant = derive_next_step(&variant_facts, &fixture.cli, &DeterministicFallback);
+        let variant =
+            assert_both_paths_with_git(&variant_facts, &fixture.cli, &DeterministicFallback);
         let Derivation::Continue(variant_step) = variant else {
-            panic!("candidate origin/persona changes preserve the open derivation")
+            panic!("candidate-origin variation preserves the open derivation")
         };
         assert_eq!(
             variant_step.trace.reconciled.current_source,
@@ -1073,4 +1233,76 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         assert_eq!(variant_step.trace.criteria, step.trace.criteria);
         assert_eq!(variant_step.actions(), step.actions());
     }
+
+    let original_source_job = manual_facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == source_builder)
+        .unwrap();
+    let mut source_stage_variant = manual_facts.clone();
+    set_source_stage_variant(
+        &mut source_stage_variant,
+        &source_builder,
+        StageId::from("archive-source-build"),
+        Persona::Builder,
+    );
+    let changed_stage_job = source_stage_variant
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == source_builder)
+        .unwrap();
+    assert_ne!(changed_stage_job.stage, original_source_job.stage);
+    assert_ne!(
+        changed_stage_job.stage_contract_digest,
+        original_source_job.stage_contract_digest
+    );
+    assert!(source_stage_variant.workflow.validate().is_ok());
+    assert!(matches!(
+        validate_plan(
+            source_stage_variant.plan.as_ref().unwrap(),
+            &source_stage_variant.spec,
+            &source_stage_variant.workflow,
+        ),
+        PlanValidation::Valid | PlanValidation::ValidLowConfidence { .. }
+    ));
+    let stage_variant =
+        assert_both_paths_with_git(&source_stage_variant, &fixture.cli, &DeterministicFallback);
+    let Derivation::Continue(stage_variant_step) = stage_variant else {
+        panic!("renaming a valid source stage preserves the open derivation")
+    };
+    assert_eq!(stage_variant_step.trace.criteria, step.trace.criteria);
+    assert_eq!(stage_variant_step.actions(), step.actions());
+
+    let mut source_persona_variant = manual_facts.clone();
+    set_source_stage_variant(
+        &mut source_persona_variant,
+        &source_builder,
+        original_source_job.stage.clone(),
+        Persona::Planner,
+    );
+    let changed_persona_job = source_persona_variant
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == source_builder)
+        .unwrap();
+    assert_ne!(changed_persona_job.persona, original_source_job.persona);
+    assert!(source_persona_variant.workflow.validate().is_ok());
+    assert!(matches!(
+        validate_plan(
+            source_persona_variant.plan.as_ref().unwrap(),
+            &source_persona_variant.spec,
+            &source_persona_variant.workflow,
+        ),
+        PlanValidation::Valid | PlanValidation::ValidLowConfidence { .. }
+    ));
+    let persona_variant = assert_both_paths_with_git(
+        &source_persona_variant,
+        &fixture.cli,
+        &DeterministicFallback,
+    );
+    let Derivation::Continue(persona_variant_step) = persona_variant else {
+        panic!("a valid source-persona variation preserves the open derivation")
+    };
+    assert_eq!(persona_variant_step.trace.criteria, step.trace.criteria);
+    assert_eq!(persona_variant_step.actions(), step.actions());
 }

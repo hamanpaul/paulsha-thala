@@ -533,11 +533,9 @@ fn s5_5_preferred_on_non_pair_subject_rejected() {
     non_pair.subject = EvidenceSubject::Candidate(left.id.clone());
     let wire = serde_json::to_value(&non_pair).unwrap();
     assert!(serde_json::from_value::<Evidence>(wire).is_err());
-    // Current Evidence::new only rejects Builder persona; it accepts this invalid Preferred shape.
-    assert_eq!(
-        Evidence::new(non_pair.clone(), Persona::Reviewer),
-        Ok(non_pair)
-    );
+    // The spec also requires Evidence::new to reject this shape, but its M1
+    // implementation only rejects Builder origins. WP8 cannot change that source;
+    // keep this fixture from treating the current gap as the expected contract.
 }
 
 #[test]

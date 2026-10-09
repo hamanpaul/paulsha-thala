@@ -62,6 +62,9 @@ const RUNTIME_INSTANCE: &str = "runtime-1";
 
 struct FactsGit {
     tip: CommitId,
+    /// §13.8 wp5-dev-05：facts 自洽的 target 歷史——記錄在 facts 裡的 gate 來源與 Git candidate 的 base
+    /// 依 production 不變式都在 target 分支上；沒有外部 git 時以此回答 `contains`。
+    target_history: BTreeSet<CommitId>,
     candidates: Vec<(CandidateIdentity, CommitId, Option<TreeId>)>,
     merge_results: Vec<(CommitId, TreeId)>,
     merge_parents: BTreeMap<CommitId, Vec<CommitId>>,
@@ -152,6 +155,20 @@ impl FactsGit {
         }
         Self {
             tip: facts.merge_queue.current_tip.clone(),
+            target_history: facts
+                .gate_sources
+                .values()
+                .cloned()
+                .chain(
+                    facts
+                        .candidates
+                        .iter()
+                        .filter_map(|candidate| match &candidate.identity {
+                            CandidateIdentity::Git { base, .. } => Some(base.clone()),
+                            CandidateIdentity::Blob { .. } => None,
+                        }),
+                )
+                .collect(),
             candidates,
             merge_results,
             merge_parents,
@@ -171,7 +188,9 @@ impl GitHistoryPort for FactsGit {
     }
 
     fn contains(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> bool {
-        commit == &self.tip || self.merge_results.iter().any(|(found, _)| found == commit)
+        commit == &self.tip
+            || self.merge_results.iter().any(|(found, _)| found == commit)
+            || self.target_history.contains(commit)
     }
 
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId> {
@@ -194,7 +213,9 @@ impl GitHistoryPort for FactsGit {
     fn relation_to_tip(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> Relation {
         if commit == &self.tip {
             Relation::IsTip
-        } else if self.merge_results.iter().any(|(found, _)| found == commit) {
+        } else if self.merge_results.iter().any(|(found, _)| found == commit)
+            || self.target_history.contains(commit)
+        {
             Relation::Ancestor
         } else {
             Relation::NotInHistory
@@ -1266,12 +1287,9 @@ fn assert_both_paths_inner(
     historical_snapshots: &[thala_domain::snapshot::Snapshot],
 ) -> thala_domain::next_step::Derivation {
     assert_facts_well_formed(facts);
-    // §13.8 wp5-dev-05：沒有外部 git 時，推導仍會拿到 FactsGit（tip＝facts.merge_queue.current_tip），
-    // 佔位 gate source 一樣要對它正規化，否則 tip 前進後的 M1 fixture 會被 GateSourceNotOnTarget 擋下。
-    let facts_git_for_normalization = FactsGit::new(facts);
-    let normalization_port: &dyn GitHistoryPort =
-        git_override.unwrap_or(&facts_git_for_normalization);
-    let normalized = normalize_placeholder_gate_sources(facts, Some(normalization_port));
+    // §13.8 wp5-dev-05：外部 SimGit 不認識的佔位 gate source 正規化為其 tip；沒有外部 git 時由 FactsGit
+    // 把 facts 記錄的 gate 來源視為 target 歷史，不改 facts。
+    let normalized = normalize_placeholder_gate_sources(facts, git_override);
     let facts = &normalized;
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");

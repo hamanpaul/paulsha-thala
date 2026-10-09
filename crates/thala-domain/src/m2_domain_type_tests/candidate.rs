@@ -221,3 +221,21 @@ fn s17f_7_ship_candidate_evidence_retains_source_candidate_ref() {
         )))
     );
 }
+
+#[test]
+fn m2_content_manifest_nfc_rule_is_exact() {
+    // §13.8 wp3-dev-01：NFC 以 unicode-normalization 判定——分解序列拒、預組字形收、
+    // 沒有預組字形的合法 NFC 序列（q + U+0307）也收，不再以 combining mark 粗判。
+    let manifest = |path: &str| {
+        ContentManifest::new(
+            "binary".into(),
+            BTreeMap::from([(path.into(), Digest([7; 32]))]),
+        )
+    };
+    assert!(matches!(
+        manifest("docs/re\u{301}sume\u{301}.md"),
+        Err(DomainError::ManifestPathInvalid { .. })
+    ));
+    assert!(manifest("docs/r\u{e9}sum\u{e9}.md").is_ok());
+    assert!(manifest("docs/q\u{307}.md").is_ok());
+}

@@ -238,24 +238,15 @@ impl ContentManifest {
 }
 
 fn manifest_path_is_valid(path: &str) -> bool {
-    // Without a direct normalization dependency, reject decomposed combining sequences
-    // conservatively. This keeps common decomposed NFC violations fail-closed.
+    // §4.7 路徑規則：UTF-8、NFC（`unicode_normalization::is_nfc`，§13.8 wp3-dev-01）、`/` 分隔、
+    // 無前導 `/`、無 `.`／`..` 區段、無 `\\`、非空。
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
-        && !path.chars().any(is_combining_mark)
-}
-
-fn is_combining_mark(ch: char) -> bool {
-    matches!(ch as u32,
-        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2 |
-        0x05c4..=0x05c5 | 0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
-        0x0711 | 0x0730..=0x074a | 0x07a6..=0x07b0 | 0x07eb..=0x07f3 | 0x0816..=0x082d |
-        0x0859..=0x085b | 0x08d3..=0x0903 | 0x093a..=0x094f | 0x0951..=0x0957 |
-        0x0962..=0x0963 | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+        && unicode_normalization::is_nfc(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

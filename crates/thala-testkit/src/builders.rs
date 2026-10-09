@@ -1239,6 +1239,26 @@ pub fn assert_both_paths_with_snapshot_history(
     assert_both_paths_inner(facts, judgment, None, historical_snapshots)
 }
 
+/// §13.8 wp5-dev-05：M1 的 git-aware fixture 以 builder 佔位 tip（例如 "T0"）填 `gate_sources`，事後才把 tip／候選
+/// 換成 SimGit 建立的 commit。推導前把 SimGit **不認識**的 gate source（`tree_of` 回 `None`）正規化為當前 target tip；
+/// SimGit 認識的 commit 一律不動，C4 的「gate 定義取自 candidate tree」反例仍會被 `GateSourceNotOnTarget` 拒絕。
+pub fn normalize_placeholder_gate_sources(
+    facts: &ClaimFacts,
+    git: Option<&dyn GitHistoryPort>,
+) -> ClaimFacts {
+    let Some(git) = git else {
+        return facts.clone();
+    };
+    let mut normalized = facts.clone();
+    let tip = git.tip(&facts.claim.repo, &facts.claim.target_branch);
+    for source in normalized.gate_sources.values_mut() {
+        if git.tree_of(source).is_none() {
+            *source = tip.clone();
+        }
+    }
+    normalized
+}
+
 fn assert_both_paths_inner(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,
@@ -1246,6 +1266,8 @@ fn assert_both_paths_inner(
     historical_snapshots: &[thala_domain::snapshot::Snapshot],
 ) -> thala_domain::next_step::Derivation {
     assert_facts_well_formed(facts);
+    let normalized = normalize_placeholder_gate_sources(facts, git_override);
+    let facts = &normalized;
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");
     assert_eq!(&back, facts, "facts must round-trip through JSON unchanged");
@@ -3757,6 +3779,30 @@ mod tests {
             .judgments
             .iter()
             .all(|judgment| judgment.request.point != JudgmentPoint::ConflictResolutionScope));
+    }
+
+    #[test]
+    fn placeholder_gate_sources_are_normalized_only_when_sim_git_does_not_know_them() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut git = SimGit::new();
+        let _base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
+        let tip = git.advance(&facts.claim.repo, &facts.claim.target_branch, "advanced");
+        let identities = facts.gate_sources.keys().cloned().collect::<Vec<_>>();
+        assert!(identities.len() >= 2, "scenario has at least two gates");
+        // SimGit 認識但不在 target 歷史的 commit（C4 反例的形狀）：不得被改。
+        let foreign = git.commit(&[], thala_domain::ids::TreeId::from("foreign-tree"));
+        facts
+            .gate_sources
+            .insert(identities[0].clone(), foreign.clone());
+        // builder 佔位 "T0"：SimGit 不認識，正規化為當前 tip。
+        facts.gate_sources.insert(
+            identities[1].clone(),
+            thala_domain::ids::CommitId::from("T0"),
+        );
+        let normalized = super::normalize_placeholder_gate_sources(&facts, Some(&git));
+        assert_eq!(normalized.gate_sources[&identities[0]], foreign);
+        assert_eq!(normalized.gate_sources[&identities[1]], tip);
+        assert_eq!(super::normalize_placeholder_gate_sources(&facts, None), facts);
     }
 
     #[test]

@@ -848,17 +848,18 @@ pub(crate) fn check_definitions(
                 .get(&SnapshotKind::SkillList)
                 .map(|snapshot| &snapshot.body)
             {
+                // §13.8 wp5-dev-05：git 可用時只信 live history（WP15：live tip 是權威）；
+                // 只有拿不到 git 時才退回 facts 自證，無法證明一律 GateSourceNotOnTarget。
                 let on_target = |commit: &CommitId| match git {
                     Some(history) => {
                         history.contains(&facts.claim.repo, &facts.claim.target_branch, commit)
-                            || facts_prove_target_history(facts, commit)
                     }
                     None => facts_prove_target_history(facts, commit),
                 };
                 if validate_plan_against_gates(
                     plan,
-                    // ClaimFacts retains only the adopted plan identity in decisions; prior
-                    // revisions' pins are not present in this facts shape.
+                    // §13.8 wp5-dev-06：ClaimFacts 只有現行 plan，domain 的 previous 傳 None；
+                    // 相對前一版的 GatePinDowngradeUnflagged 由 store `adopt_plan` 在採信時驗。
                     None,
                     &facts.gates,
                     &facts.gate_sources,
@@ -3723,7 +3724,10 @@ fn candidate_builder_job<'a>(
     loop {
         match &cursor.lineage.origin {
             CandidateOrigin::JobOutput(job) => return Some(job),
-            CandidateOrigin::Archive { .. } => {
+            // M1 既有：Resync／ConflictResolution 沿 parent 追溯 builder；M2 §6.3-4 只是加上 Archive 子代。
+            CandidateOrigin::Resync { .. }
+            | CandidateOrigin::ConflictResolution { .. }
+            | CandidateOrigin::Archive { .. } => {
                 let parent = cursor.lineage.parent.as_ref()?;
                 if !seen.insert(parent.clone()) {
                     return None;
@@ -3732,10 +3736,7 @@ fn candidate_builder_job<'a>(
                     .iter()
                     .find(|candidate| &candidate.id == parent)?;
             }
-            CandidateOrigin::Resync { .. }
-            | CandidateOrigin::ConflictResolution { .. }
-            | CandidateOrigin::ChildOutput(_)
-            | CandidateOrigin::Imported => return None,
+            CandidateOrigin::ChildOutput(_) | CandidateOrigin::Imported => return None,
         }
     }
 }
@@ -5210,7 +5211,7 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
-    fn candidate_builder_job_follows_archive_parent_only() {
+    fn candidate_builder_job_follows_lineage_parent_for_resync_conflict_and_archive() {
         let facts = development_candidate();
         let parent = candidate(&facts);
         assert_eq!(
@@ -5244,7 +5245,13 @@ mod wp5_domain_rule_tests {
                 },
                 None,
             );
-            assert_eq!(candidate_builder_job(&child, &facts.candidates), None);
+            assert_eq!(
+                candidate_builder_job(&child, &facts.candidates),
+                parent
+                    .accepted
+                    .as_ref()
+                    .and_then(|accepted| accepted.by_job.as_ref())
+            );
         }
     }
 

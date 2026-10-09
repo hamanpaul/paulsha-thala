@@ -62,7 +62,6 @@ const RUNTIME_INSTANCE: &str = "runtime-1";
 
 struct FactsGit {
     tip: CommitId,
-    gate_sources: BTreeSet<CommitId>,
     candidates: Vec<(CandidateIdentity, CommitId, Option<TreeId>)>,
     merge_results: Vec<(CommitId, TreeId)>,
     merge_parents: BTreeMap<CommitId, Vec<CommitId>>,
@@ -153,7 +152,6 @@ impl FactsGit {
         }
         Self {
             tip: facts.merge_queue.current_tip.clone(),
-            gate_sources: facts.gate_sources.values().cloned().collect(),
             candidates,
             merge_results,
             merge_parents,
@@ -173,9 +171,7 @@ impl GitHistoryPort for FactsGit {
     }
 
     fn contains(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> bool {
-        commit == &self.tip
-            || self.gate_sources.contains(commit)
-            || self.merge_results.iter().any(|(found, _)| found == commit)
+        commit == &self.tip || self.merge_results.iter().any(|(found, _)| found == commit)
     }
 
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId> {
@@ -198,9 +194,7 @@ impl GitHistoryPort for FactsGit {
     fn relation_to_tip(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> Relation {
         if commit == &self.tip {
             Relation::IsTip
-        } else if self.gate_sources.contains(commit)
-            || self.merge_results.iter().any(|(found, _)| found == commit)
-        {
+        } else if self.merge_results.iter().any(|(found, _)| found == commit) {
             Relation::Ancestor
         } else {
             Relation::NotInHistory
@@ -2595,11 +2589,6 @@ mod tests {
                     .authorization
                     .allowed_git_operations
                     .insert(GitOperationKind::Resync);
-                facts.evidence.retain(|evidence| {
-                    !evidence
-                        .criteria
-                        .contains(&AcceptanceCriterionId::from("AC-1"))
-                });
                 facts
             }),
             ("comparison", {
@@ -3776,9 +3765,6 @@ mod tests {
         let mut git = SimGit::new();
         let base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
         set_target_tip_hint(&mut facts, base.clone());
-        for source in facts.gate_sources.values_mut() {
-            *source = base.clone();
-        }
         let mut ship = ship_candidate(&facts, "T0", "sim-git-conflict");
         ship.expected_target.commit = base.clone();
         ship.conflict = Some(ConflictInfo {
@@ -4002,20 +3988,7 @@ mod tests {
         failed.verdict = EvidenceVerdict::Fail {
             findings: Vec::new(),
         };
-        let pass_id = facts
-            .evidence
-            .iter()
-            .find(|evidence| {
-                evidence
-                    .criteria
-                    .contains(&AcceptanceCriterionId::from("AC-1"))
-            })
-            .unwrap()
-            .id
-            .clone();
-        facts.evidence_seq.insert(pass_id, Seq(152));
-        facts.evidence_seq.insert(failed.id.clone(), Seq(151));
-        facts.evidence.insert(0, failed);
+        facts.evidence.push(failed);
 
         let step = continue_step("criterion fail is conservative", &facts);
         assert!(matches!(

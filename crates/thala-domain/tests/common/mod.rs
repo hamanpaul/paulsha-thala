@@ -23,9 +23,6 @@ pub fn fixture() -> Fixture {
         &facts.claim.target_branch,
         "fixture-target",
     );
-    for source in facts.gate_sources.values_mut() {
-        *source = tip.clone();
-    }
     facts.merge_queue.current_tip = tip.clone();
     facts.merge_queue.position = None;
     facts.merge_queue.is_head = false;

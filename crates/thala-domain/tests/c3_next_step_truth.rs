@@ -137,37 +137,13 @@ fn c3_rereview_then_new_pass_satisfies_the_same_subject() {
     .expect("reviewer evidence is valid");
     let pass_origin = accepted.origin.clone();
     fixture.facts.evidence.push(accepted);
-    let review_stage = fixture
-        .facts
-        .plan
-        .as_ref()
-        .unwrap()
-        .stages
-        .iter()
-        .find(|stage| stage.id == StageId::from("review"))
-        .unwrap();
-    let runtime = RuntimeEnvelope {
-        runtime_instance_id: "review-runtime-after-rereview".into(),
-        pid: 1,
-        process_start_time: 1,
-        process_group_id: 1,
-        nonce: "review-nonce-after-rereview".into(),
-    };
-    let mut review_job = fixture.facts.jobs[0].clone();
-    review_job.r#ref = pass_origin.clone();
-    review_job.stage = review_stage.id.clone();
-    review_job.persona = Persona::Reviewer;
-    review_job.agent_model = reviewer_model();
-    review_job.stage_contract_digest = review_stage.contract_digest();
-    review_job.reservation = ReservationId::from("review-reservation-after-rereview");
-    review_job.last_runtime_envelope = Some(runtime.clone());
-    fixture.facts.jobs.push(review_job.clone());
+    let source_job = &fixture.facts.jobs[0];
     fixture.facts.pending_results.push(JobResult {
         binding: JobResultBinding {
             job: pass_origin,
-            stage_contract_digest: review_job.stage_contract_digest,
-            input_manifest_digest: review_job.input.digest(),
-            runtime_instance_id: runtime.runtime_instance_id,
+            stage_contract_digest: source_job.stage_contract_digest,
+            input_manifest_digest: source_job.input.digest(),
+            runtime_instance_id: "review-runtime-after-rereview".into(),
             resolved_agent_model: reviewer_model(),
 
             actual_build: None,

@@ -655,9 +655,6 @@ fn s12_2_row_09_target_advanced() {
     };
     let mut git = SimGit::new();
     let base = git.create_branch(&repo, &branch, "matrix-base");
-    for source in facts.gate_sources.values_mut() {
-        *source = base.clone();
-    }
     let source = git.commit(std::slice::from_ref(&base), tree.clone());
     let work_diff = git.patch_id(&source).unwrap();
     let replacement = Candidate::new(

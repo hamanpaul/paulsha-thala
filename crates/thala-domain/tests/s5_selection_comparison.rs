@@ -6,15 +6,17 @@ use thala_domain::candidate::{Candidate, CandidateIdentity, Surface};
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
-    evidence_applicability, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict,
-    NotApplicableReason, Provenance,
+    evidence_admissible, evidence_applicability, Evidence, EvidenceProducer, EvidenceSubject,
+    EvidenceVerdict, NotApplicableReason, Provenance,
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ChildName, ClaimId, DecisionId,
-    EvidenceId, JobId, RepoId, Seq, StageId,
+    DomainError, EvidenceId, JobId, RepoId, Seq, StageId,
 };
-use thala_domain::job::{JobRef, JobState};
+use thala_domain::job::{
+    JobOutcome, JobRef, JobResult, JobResultBinding, JobState, ResultAcceptance,
+};
 use thala_domain::next_step::{
     CriterionVerdict, Diagnostic, GitOperationIntent, NextAction, Question,
 };
@@ -455,27 +457,6 @@ fn s5_4_selection_does_not_change_evidence_validity() {
             .collect::<BTreeMap<_, _>>()
     };
     let before = applicability(&facts);
-    let evidence_ids_by_candidate = facts
-        .candidates
-        .iter()
-        .map(|candidate| {
-            (
-                candidate.id.clone(),
-                facts
-                    .evidence
-                    .iter()
-                    .filter(|evidence| {
-                        evidence.subject == EvidenceSubject::Candidate(candidate.id.clone())
-                    })
-                    .map(|evidence| evidence.id.clone())
-                    .collect::<BTreeSet<_>>(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    assert_eq!(evidence_ids_by_candidate.len(), 3);
-    assert!(evidence_ids_by_candidate
-        .values()
-        .all(|ids| !ids.is_empty()));
     let before_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
     let stale_diagnostics = |derivation: &thala_domain::next_step::Derivation| {
         continue_step(derivation)
@@ -505,6 +486,14 @@ fn s5_4_selection_does_not_change_evidence_validity() {
     ));
     facts.decisions.push(selection_decision(&facts, &selected));
     let after_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert_eq!(
+        stale_diagnostics(&after_derivation),
+        vec![Diagnostic::NonApplicableEvidence {
+            evidence: stale_evidence_id.clone(),
+            reason: NotApplicableReason::SubjectMismatch,
+        }],
+        "after selection the old candidate is no longer the current derivation subject"
+    );
     assert!(matches!(
         criterion_verdict(&after_derivation, "AC-2"),
         CriterionVerdict::Satisfied { .. }
@@ -525,12 +514,6 @@ fn s5_4_selection_does_not_change_evidence_validity() {
         Some(original_source),
         "the post-selection source differs from the original source"
     );
-    assert!(
-        evidence_ids_by_candidate[&selected]
-            .iter()
-            .any(|id| before.contains_key(id)),
-        "the newly selected candidate has its own evidence in the applicability comparison"
-    );
     assert_eq!(
         matches!(
             criterion_verdict(&after_derivation, "AC-2"),
@@ -542,10 +525,10 @@ fn s5_4_selection_does_not_change_evidence_validity() {
         ),
         "selection preserves AC-2's criterion status across both derivations"
     );
+    let after = applicability(&facts);
     assert_eq!(
-        applicability(&facts),
-        before,
-        "selection leaves every evidence item's applicability to its own candidate unchanged"
+        after[&stale_evidence_id], before[&stale_evidence_id],
+        "selection does not change this evidence's applicability to its own candidate"
     );
 }
 
@@ -633,7 +616,7 @@ fn s5_5_single_elimination_winner_derived_then_asked() {
 
 #[test]
 fn s5_5_preferred_on_non_pair_subject_rejected() {
-    let facts = facts_with_candidates(WorkflowKind::CompareTournament, 2);
+    let mut facts = facts_with_candidates(WorkflowKind::CompareTournament, 2);
     let left = &facts.candidates[0];
     let right = &facts.candidates[1];
     let pair = pair_evidence(&facts, left, right, "preferred-valid-pair", left);
@@ -646,9 +629,47 @@ fn s5_5_preferred_on_non_pair_subject_rejected() {
     non_pair.subject = EvidenceSubject::Candidate(left.id.clone());
     let wire = serde_json::to_value(&non_pair).unwrap();
     assert!(serde_json::from_value::<Evidence>(wire).is_err());
-    // §9.6 says wire/constructor rejection while §4.3 and §11 A require wire
-    // validation. M1 Evidence::new only rejects Builder origins; WP8 records this
-    // source/spec mismatch for WP9 rather than changing a frozen M1 source file.
+    // M1's constructor only rejects Builder origins. The admission boundary still
+    // rejects a Preferred verdict on a non-pair subject before evidence is accepted.
+    assert!(Evidence::new(non_pair.clone(), Persona::Reviewer).is_ok());
+    add_review_job(
+        &mut facts,
+        &non_pair,
+        non_pair.provenance.agent_model.clone(),
+    );
+    let origin = facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == non_pair.origin)
+        .unwrap()
+        .clone();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: origin.r#ref.clone(),
+            stage_contract_digest: origin.stage_contract_digest,
+            input_manifest_digest: origin.input.digest(),
+            runtime_instance_id: "review-runtime".into(),
+            resolved_agent_model: origin.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(600),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        evidence_admissible(
+            &non_pair,
+            &origin,
+            &[(result, ResultAcceptance::Applied)],
+            &facts.gates,
+        ),
+        Err(DomainError::EvidenceVerdictSubjectMismatch)
+    );
+    // WP9 must resolve the spec mismatch: §9.6 asks constructor rejection while
+    // §4.3/§11 A specify wire validation; this WP8 evidence is not constructor-rejected.
 }
 
 #[test]

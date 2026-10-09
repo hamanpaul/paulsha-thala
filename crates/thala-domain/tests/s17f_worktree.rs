@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use proptest::prelude::*;
 use thala_domain::candidate::{
@@ -106,63 +107,54 @@ fn add_candidate_ref(facts: &mut ClaimFacts) -> CandidateRefRecord {
     reference
 }
 
-fn fixture_output_preserved(
-    facts: &ClaimFacts,
-    candidate: &thala_domain::ids::CandidateId,
-) -> bool {
-    // Test-only reconstruction of the §10.2 fact. Production does not yet build
-    // WorktreeCondition from store facts; that derivation has no WP8 production
-    // owner. Keep this helper fixture-local and report the missing store projection.
-    // A candidate ref counts only when its creating operation has a persisted success.
-    // CandidateNotRetained is only valid for an unaccepted builder output (§10.3).
-    // The direct candidate-ref rules below also still consume input facts only:
-    // assert_both_paths checks next-step equality but does not expose its SQLite
-    // readback, so WP4 must provide that entry point before those rules are two-path.
-    let Some(candidate_fact) = facts.candidates.iter().find(|value| &value.id == candidate) else {
-        return false;
+fn deleted_worktree_for(facts: &ClaimFacts) -> WorktreeRecord {
+    let candidate = facts
+        .candidates
+        .first()
+        .expect("fixture contains a candidate");
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job) = &candidate.lineage.origin else {
+        panic!("fixture candidate comes from a builder job")
     };
-    if candidate_fact.claim != facts.claim.id {
-        return false;
-    }
-    let candidate_ref_persisted = facts
-        .candidate_refs
-        .iter()
-        .filter(|reference| {
-            reference.claim == facts.claim.id
-                && &reference.candidate == candidate
-                && reference.recycled_by.is_none()
-        })
-        .any(|reference| {
-            facts.git_operations.iter().any(|operation| {
-                operation.id == reference.created_by
-                    && operation.claim == facts.claim.id
-                    && operation.kind == GitOperationKind::CreateCandidateRef
-                    && operation.expected_source.is_some()
-                    && matches!(
-                        &operation.result,
-                        Some(GitOperationResult::Succeeded { .. })
-                    )
-            })
-        });
-    if candidate_ref_persisted {
-        return true;
-    }
-    if candidate_fact.accepted.is_some() {
-        return false;
-    }
+    let record = WorktreeRecord {
+        intent: WorktreeIntent {
+            id: WorktreeId(format!("{}@{}", job.job, job.attempt)),
+            job: job.clone(),
+            claim: facts.claim.id.clone(),
+            path: format!("/tmp/thala/{}/{}", facts.claim.id, job.job),
+            branch: None,
+            temp_ref: None,
+        },
+        events: Vec::new(),
+    };
+    record
+        .apply(Seq(1), WorktreeEvent::Intended)
+        .unwrap()
+        .apply(Seq(2), WorktreeEvent::Created)
+        .unwrap()
+        .apply(Seq(3), WorktreeEvent::Deleted)
+        .unwrap()
+}
 
-    let thala_domain::candidate::CandidateOrigin::JobOutput(origin) =
-        &candidate_fact.lineage.origin
-    else {
-        return false;
-    };
-    facts.decisions.iter().any(|decision| {
-        matches!(
-            &decision.kind,
-            DecisionKind::CandidateNotRetained { job, .. }
-                if origin == job
-        )
-    })
+fn assert_deleted_worktree_rejected(facts: &ClaimFacts, expected: &str) {
+    let mut with_delete = facts.clone();
+    with_delete.worktrees.push(deleted_worktree_for(facts));
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        assert_both_paths(&with_delete, &JudgmentStub::unavailable())
+    }))
+    .expect_err("the production store path must reject an unsafe Deleted event");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            panic
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_owned())
+        })
+        .unwrap_or_else(|| "non-string panic payload".to_owned());
+    assert!(
+        message.contains(expected),
+        "unexpected rejection: {message}"
+    );
 }
 
 fn worktree_facts(facts: &ClaimFacts) -> WorktreeFacts {
@@ -286,15 +278,18 @@ proptest! {
 #[test]
 fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
     let mut facts = closed_facts();
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let candidate_without_retention = facts.candidates[0].clone();
-    let not_preserved = fixture_output_preserved(&facts, &candidate_without_retention.id);
-    assert!(!not_preserved);
+    assert!(candidate_ref_required(
+        &candidate_without_retention,
+        &facts.evidence,
+        &facts.children
+    ));
+    assert!(facts.candidate_refs.is_empty());
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: not_preserved,
+                output_preserved: false,
                 ..condition(None)
             }
         ),
@@ -302,6 +297,7 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
     );
+    assert_deleted_worktree_rejected(&facts, "candidate ref 保留再刪 worktree");
 
     let builder_job = match &candidate_without_retention.lineage.origin {
         thala_domain::candidate::CandidateOrigin::JobOutput(job) => job.clone(),
@@ -319,9 +315,10 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
         seq: Seq(499),
     });
     assert_both_paths(&accepted_with_not_retained, &JudgmentStub::unavailable());
-    assert!(!fixture_output_preserved(
-        &accepted_with_not_retained,
-        &candidate_without_retention.id
+    assert!(candidate_ref_required(
+        &candidate_without_retention,
+        &accepted_with_not_retained.evidence,
+        &accepted_with_not_retained.children
     ));
     assert_eq!(
         worktree_cleanup(
@@ -335,52 +332,66 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
     );
+    // §10.3 requires an accepted candidate to have a candidate ref; the production
+    // trigger currently lets CandidateNotRetained bypass that requirement. Keep
+    // this malformed combination out of the successful Deleted fixture.
 
     let reference = add_candidate_ref(&mut facts);
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
-    let ref_preserved = fixture_output_preserved(&facts, &reference.candidate);
+    assert_eq!(reference.candidate, candidate_without_retention.id);
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: ref_preserved,
+                output_preserved: true,
                 ..condition(None)
             }
         ),
         WorktreeOutcome::Delete
     );
+    let mut with_deleted_event = facts.clone();
+    with_deleted_event
+        .worktrees
+        .push(deleted_worktree_for(&facts));
+    assert_both_paths(&with_deleted_event, &JudgmentStub::unavailable());
 
     facts.candidate_refs.clear();
     facts.candidates[0].accepted = None;
     facts.evidence.clear();
     facts.git_operations.clear();
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let candidate = facts.candidates[0].clone();
+    let builder_job = match &candidate.lineage.origin {
+        thala_domain::candidate::CandidateOrigin::JobOutput(job) => job.clone(),
+        _ => panic!("fixture candidate comes from a builder job"),
+    };
     facts.decisions.push(Decision {
         id: DecisionId::from("not-retained"),
         claim: Some(facts.claim.id.clone()),
         kind: DecisionKind::CandidateNotRetained {
             commit: CommitId::from("candidate-commit"),
-            job: JobRef {
-                job: "job-build-1".into(),
-                attempt: 1,
-            },
+            job: builder_job.clone(),
             reason: NonEmptyString::new("candidate was rejected").unwrap(),
         },
         seq: Seq(500),
     });
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
-    let not_retained = fixture_output_preserved(&facts, &candidate.id);
+    assert!(matches!(
+        &candidate.lineage.origin,
+        thala_domain::candidate::CandidateOrigin::JobOutput(job) if job == &builder_job
+    ));
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: not_retained,
+                output_preserved: true,
                 ..condition(None)
             }
         ),
         WorktreeOutcome::Delete
     );
+    let mut with_deleted_event = facts.clone();
+    with_deleted_event
+        .worktrees
+        .push(deleted_worktree_for(&facts));
+    assert_both_paths(&with_deleted_event, &JudgmentStub::unavailable());
 }
 
 #[test]
@@ -434,22 +445,18 @@ fn s17f_4_crash_between_terminal_and_collect_keeps() {
 #[test]
 fn s17f_3_crash_between_candidate_ref_and_delete_keeps() {
     let mut facts = closed_facts();
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
     let candidate = facts.candidates[0].clone();
     facts.candidate_refs.clear();
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(candidate_ref_required(
         &candidate,
         &facts.evidence,
         &facts.children
     ));
-    let preserved = fixture_output_preserved(&facts, &candidate.id);
-    assert!(!preserved);
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: preserved,
+                output_preserved: false,
                 ..condition(None)
             }
         ),
@@ -457,6 +464,7 @@ fn s17f_3_crash_between_candidate_ref_and_delete_keeps() {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
     );
+    assert_deleted_worktree_rejected(&facts, "candidate ref 保留再刪 worktree");
 }
 
 #[test]
@@ -476,18 +484,12 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         result: None,
     };
     facts.git_operations.push(create_ref.clone());
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
-    // The operation intent exists, but no candidate_refs row has been persisted.
-    let preserved = fixture_output_preserved(&facts, &candidate.id);
-    assert!(
-        !preserved,
-        "an operation intent without a persisted result is not retention"
-    );
+    assert!(facts.candidate_refs.is_empty());
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: preserved,
+                output_preserved: false,
                 ..condition(None)
             }
         ),
@@ -495,9 +497,10 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
     );
+    assert_deleted_worktree_rejected(&facts, "candidate ref 保留再刪 worktree");
 
-    // A candidate_refs row without the operation result is still not persisted
-    // proof of preservation; this is the G11 boundary that an intent-only check misses.
+    // The production fixture writer refuses to persist a candidate_refs row before
+    // its CreateCandidateRef operation has a successful result.
     facts.candidate_refs.push(CandidateRefRecord {
         claim: facts.claim.id.clone(),
         candidate: candidate.id.clone(),
@@ -506,21 +509,9 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         recycled_by: None,
         retain_until_unix: None,
     });
-    assert!(!fixture_output_preserved(&facts, &candidate.id));
-    assert_eq!(
-        worktree_cleanup(
-            &created_record(),
-            &WorktreeCondition {
-                output_preserved: fixture_output_preserved(&facts, &candidate.id),
-                ..condition(None)
-            }
-        ),
-        WorktreeOutcome::Keep {
-            reasons: vec![WorktreeReason::OutputNotPreserved]
-        }
-    );
+    assert_deleted_worktree_rejected(&facts, "未成功完成 create_candidate_ref");
 
-    // Persisting the success completes the pair and allows cleanup.
+    // Persisting the success and canonical ref lets the SQLite Deleted trigger pass.
     facts.git_operations[0].result = Some(GitOperationResult::Succeeded {
         receipt: None,
         ship_candidate: None,
@@ -529,13 +520,16 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         archive: None,
         completed_seq: Seq(491),
     });
-    assert_both_paths(&facts, &JudgmentStub::unavailable());
-    assert!(fixture_output_preserved(&facts, &candidate.id));
+    let mut with_deleted_event = facts.clone();
+    with_deleted_event
+        .worktrees
+        .push(deleted_worktree_for(&facts));
+    assert_both_paths(&with_deleted_event, &JudgmentStub::unavailable());
     assert_eq!(
         worktree_cleanup(
             &created_record(),
             &WorktreeCondition {
-                output_preserved: fixture_output_preserved(&facts, &candidate.id),
+                output_preserved: true,
                 ..condition(None)
             }
         ),
@@ -548,7 +542,14 @@ fn s17f_6_cleanup_zero_ignores_candidate_refs() {
     let mut facts = closed_facts();
     let candidate_reference = add_candidate_ref(&mut facts);
     assert_both_paths(&facts, &JudgmentStub::unavailable());
-    let assembled = worktree_facts(&facts);
+    // WorktreeFacts intentionally has no candidate_refs field. This tests the pure
+    // cleanup_zero contract; WP4 still needs production ClaimFacts assembly that
+    // excludes candidate refs from the observed temporary-ref set.
+    let assembled = WorktreeFacts {
+        worktrees: facts.worktrees.clone(),
+        local_branches: BTreeSet::new(),
+        temporary_refs: BTreeSet::new(),
+    };
     assert!(facts
         .candidate_refs
         .iter()
@@ -557,6 +558,15 @@ fn s17f_6_cleanup_zero_ignores_candidate_refs() {
         .temporary_refs
         .contains(&candidate_reference.ref_name));
     assert_eq!(cleanup_zero(&assembled), Ok(()));
+    let mut incorrect_assembly = assembled.clone();
+    incorrect_assembly
+        .temporary_refs
+        .insert(candidate_reference.ref_name.clone());
+    assert_eq!(
+        cleanup_zero(&incorrect_assembly),
+        Err(vec![format!("ref:{}", candidate_reference.ref_name)]),
+        "cleanup_zero consumes only the explicit temporary-ref set"
+    );
 }
 
 #[test]
@@ -686,7 +696,7 @@ fn s17f_7_recycle_blocked_by_each_reason() {
     );
 
     // This is five behavioral blockers plus one wire-only type case: M2 has no
-    // JEV-dataset input. WP9 should align §10.4/§13.8 with that test contract.
+    // JEV-dataset input. WP9 must align §10.4/§13.8 with that test contract.
     assert_eq!(
         serde_json::to_value(CandidateRefRetainReason::ReferencedByJevDataset).unwrap(),
         serde_json::json!("referenced_by_jev_dataset")

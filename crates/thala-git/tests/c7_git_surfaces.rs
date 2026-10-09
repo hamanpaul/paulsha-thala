@@ -18,8 +18,8 @@ use thala_domain::git_operation::{
     ArchiveReceipt, GitOperation, GitOperationKind, GitOperationResult,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ClaimId, CommitId, EvidenceId, JobId,
-    OperationId, RepoId, ReservationId, Seq, ShipCandidateId, StageId,
+    AcceptanceCriterionId, BranchName, BudgetId, BuildId, CandidateId, ClaimId, CommitId,
+    EvidenceId, JobId, OperationId, RepoId, ReservationId, Seq, ShipCandidateId, StageId,
 };
 use thala_domain::job::JobRef;
 use thala_domain::job::JobState;
@@ -790,6 +790,7 @@ fn assert_only_required_gates_rerun(
         "actions: {:?}",
         step.actions()
     );
+    assert_c7_rerun_target_inputs(&step, &s0, &s1, &d0, &d1);
     assert!(
         !ready_stages.contains("review"),
         "review evidence remains reusable across the unchanged WorkDiff"
@@ -850,6 +851,7 @@ fn assert_only_required_gates_rerun(
         })
         .collect::<BTreeSet<_>>();
     assert_eq!(operation_ready_stages, ready_stages);
+    assert_c7_rerun_target_inputs(&operation_step, &s0, &s1, &d0, &d1);
     assert!(!operation_ready_stages.contains("review"));
     assert!(matches!(
         (operation_acceptance.by_job.as_ref(), operation_acceptance.by_operation.as_ref()),
@@ -1245,6 +1247,54 @@ fn identity_work_diff(identity: &CandidateIdentity) -> &thala_domain::ids::WorkD
     }
 }
 
+fn assert_c7_rerun_target_inputs(
+    step: &thala_domain::next_step::NextStep,
+    s0: &Candidate,
+    s1: &Candidate,
+    d0: &ShipCandidate,
+    d1: &ShipCandidate,
+) {
+    let ready_jobs = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(job) => Some(job),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ready_jobs.len(), 2, "ready jobs: {ready_jobs:#?}");
+
+    let unit = ready_jobs
+        .iter()
+        .find(|job| job.stage == StageId::from("unit-gate"))
+        .expect("the unit gate reruns");
+    assert_eq!(unit.input.candidate_input.as_ref(), Some(&s1.id));
+    assert_eq!(unit.input.ship_candidate_input, None);
+    assert_eq!(
+        unit.input.expected_build,
+        Some(BuildId::of_candidate(&s1.identity))
+    );
+    assert_ne!(unit.input.candidate_input.as_ref(), Some(&s0.id));
+
+    let integration = ready_jobs
+        .iter()
+        .find(|job| job.stage == StageId::from("integration-gate"))
+        .expect("the integration gate reruns");
+    assert_eq!(
+        integration.input.ship_candidate_input.as_ref(),
+        Some(&d1.id)
+    );
+    assert_eq!(
+        integration.input.expected_build,
+        Some(BuildId::of_integration_tree(&d1.result_tree))
+    );
+    assert_ne!(
+        integration.input.ship_candidate_input.as_ref(),
+        Some(&d0.id),
+        "integration evidence must rerun against D1, not the previous D0"
+    );
+}
+
 #[test]
 fn c1_1259_archive_surface_rerun_is_mechanical() {
     // §11 names c1_authority_evolution.rs, while WP8's §12 file allowlist names
@@ -1385,6 +1435,8 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         .candidate_touched_paths
         .insert(archive_candidate.id.clone(), receipt.touched_paths.clone());
     facts.candidates.push(archive_candidate.clone());
+    let authority_digest =
+        thala_domain::claim::Claim::authority_digest(&facts.spec, &facts.authorization);
 
     // `assert_both_paths_with_git` exercises lineage applicability for this surface fixture;
     // it does not stand in for WP4's ArchiveReceipt store transition test.
@@ -1454,6 +1506,14 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         );
         assert_eq!(variant_step.trace.criteria, step.trace.criteria);
         assert_eq!(variant_step.actions(), step.actions());
+        assert_eq!(
+            thala_domain::claim::Claim::authority_digest(
+                &variant_facts.spec,
+                &variant_facts.authorization,
+            ),
+            authority_digest,
+            "archive lineage origin does not change authority digest"
+        );
     }
 
     let original_source_job = manual_facts
@@ -1494,6 +1554,13 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     };
     assert_eq!(stage_variant_step.trace.criteria, step.trace.criteria);
     assert_eq!(stage_variant_step.actions(), step.actions());
+    assert_eq!(
+        thala_domain::claim::Claim::authority_digest(
+            &source_stage_variant.spec,
+            &source_stage_variant.authorization,
+        ),
+        authority_digest
+    );
 
     let mut source_persona_variant = manual_facts.clone();
     set_source_stage_variant(
@@ -1527,4 +1594,11 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     };
     assert_eq!(persona_variant_step.trace.criteria, step.trace.criteria);
     assert_eq!(persona_variant_step.actions(), step.actions());
+    assert_eq!(
+        thala_domain::claim::Claim::authority_digest(
+            &source_persona_variant.spec,
+            &source_persona_variant.authorization,
+        ),
+        authority_digest
+    );
 }

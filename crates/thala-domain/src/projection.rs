@@ -207,36 +207,42 @@ pub fn workflow_progress_with_trace(
     facts: &ClaimFacts,
     trace: &next_step::DerivationTrace,
 ) -> WorkflowProgress {
-    let mut progress = workflow_progress(workflow, facts);
-    if workflow.kind == WorkflowKind::SatisfyUntilDone
-        && matches!(
+    if workflow.kind == WorkflowKind::SatisfyUntilDone {
+        let satisfied = trace
+            .criteria
+            .iter()
+            .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. }))
+            .count();
+        let post_merge_snapshots = if matches!(
             &trace.reconciled.merge_reconciliation,
             Some(crate::git_operation::MergeReconciliation::Done { .. })
-        )
-    {
-        let evaluations = next_step::evaluate_criteria_for_progress(facts);
-        let post_merge_snapshots = facts
-            .spec
-            .acceptance_criteria
-            .iter()
-            .filter(|criterion| {
-                matches!(
-                    criterion.verification,
-                    crate::spec::VerificationKind::GitSnapshot { .. }
-                )
-            })
-            .filter(|criterion| {
-                evaluations.iter().any(|evaluation| {
-                    evaluation.id == criterion.id
-                        && !matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
+        ) {
+            facts
+                .spec
+                .acceptance_criteria
+                .iter()
+                .filter(|criterion| {
+                    matches!(
+                        criterion.verification,
+                        crate::spec::VerificationKind::GitSnapshot { .. }
+                    )
                 })
-            })
-            .count();
-        if let WorkflowProgress::Criteria { satisfied, .. } = &mut progress {
-            *satisfied += post_merge_snapshots;
-        }
+                .filter(|criterion| {
+                    !trace.criteria.iter().any(|evaluation| {
+                        evaluation.id == criterion.id
+                            && matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
+                    })
+                })
+                .count()
+        } else {
+            0
+        };
+        return WorkflowProgress::Criteria {
+            satisfied: satisfied + post_merge_snapshots,
+            total: facts.spec.acceptance_criteria.len(),
+        };
     }
-    progress
+    workflow_progress(workflow, facts)
 }
 
 fn latest_current_selection(facts: &ClaimFacts) -> Option<CandidateId> {
@@ -718,7 +724,12 @@ mod wp5_projection_tests {
                 problems: Vec::new(),
                 low_confidence: Vec::new(),
             },
-            criteria: Vec::new(),
+            criteria: vec![next_step::AcceptanceCriterionEvaluation {
+                id: facts.spec.acceptance_criteria[1].id.clone(),
+                verdict: next_step::CriterionVerdict::Satisfied {
+                    evidence: crate::ids::EvidenceId::from("trace-review-pass"),
+                },
+            }],
             producers: Vec::new(),
             authorized: Vec::new(),
             removed: Vec::new(),
@@ -731,7 +742,7 @@ mod wp5_projection_tests {
         let after = workflow_progress_with_trace(&facts.workflow, &facts, &trace);
         let (
             WorkflowProgress::Criteria {
-                satisfied: before_satisfied,
+                satisfied: _before_satisfied,
                 total: before_total,
             },
             WorkflowProgress::Criteria {
@@ -742,7 +753,7 @@ mod wp5_projection_tests {
         else {
             panic!("SatisfyUntilDone projects criterion progress");
         };
-        assert_eq!(after_satisfied, before_satisfied + 1);
+        assert_eq!(after_satisfied, 2);
         assert_eq!(after_total, before_total);
     }
 }

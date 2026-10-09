@@ -144,24 +144,48 @@ fn thala_domain_src_is_pure() {
 fn c2_no_phase_special_case() {
     let source = fs::read_to_string(domain_src_dir().join("next_step.rs"))
         .expect("read next_step derivation source");
+    let violations = c2_no_phase_special_case_violations(&source);
+    assert!(
+        violations.is_empty(),
+        "c2_no_phase_special_case: {violations:#?}"
+    );
+}
+
+#[test]
+fn c2_no_phase_special_case_rejects_the_legacy_m1_predicate() {
+    let legacy = r#"
+fn evaluate_criteria_with_diagnostics() {
+    evidence.provenance.persona == Persona::Reviewer
+        && matches!(criterion.verification, VerificationKind::Review { .. })
+        && evidence_subject_is_resync_ancestor()
+}
+fn reviewer_evidence_identity() {}
+let resync_count = 1;
+"#;
+    assert!(
+        !c2_no_phase_special_case_violations(legacy).is_empty(),
+        "the lint must reject the M1 persona/review/resync-specific predicate"
+    );
+}
+
+fn c2_no_phase_special_case_violations(source: &str) -> Vec<String> {
     let start = source
         .find("fn evaluate_criteria_with_diagnostics(")
-        .expect("criterion evaluator exists");
+        .unwrap_or(0);
     let end = source[start..]
         .find("\nfn reviewer_evidence_identity(")
         .map(|offset| start + offset)
-        .expect("criterion evaluator ends before review identity helper");
+        .unwrap_or(source.len());
     let evaluator = &source[start..end];
+    let mut violations = Vec::new();
     for forbidden in ["provenance.persona", "Persona::", "StageId::"] {
-        assert!(
-            !evaluator.contains(forbidden),
-            "c2_no_phase_special_case forbids {forbidden} in criterion evaluation"
-        );
+        if evaluator.contains(forbidden) {
+            violations.push(format!("forbidden {forbidden} in criterion evaluation"));
+        }
     }
-    assert!(
-        !source.contains("resync_count") && !source.contains("max_sync"),
-        "c2_no_phase_special_case forbids resync counters"
-    );
+    if source.contains("resync_count") || source.contains("max_sync") {
+        violations.push("resync counters are forbidden".to_owned());
+    }
     for (index, line) in evaluator.lines().enumerate() {
         if line.contains("VerificationKind::Review") {
             let marked = line.contains("c2-lint: contract-match")
@@ -170,10 +194,13 @@ fn c2_no_phase_special_case() {
                         .lines()
                         .nth(index - 1)
                         .is_some_and(|previous| previous.contains("c2-lint: contract-match"));
-            assert!(marked,
-                "Review-specific criterion contract needs an explicit c2-lint marker at evaluator line {}: {line}",
-                index + 1
-            );
+            if !marked {
+                violations.push(format!(
+                    "Review-specific criterion contract lacks c2-lint marker at evaluator line {}: {line}",
+                    index + 1
+                ));
+            }
         }
     }
+    violations
 }

@@ -4712,7 +4712,7 @@ mod wp15_resource_tests {
 #[cfg(test)]
 mod wp5_domain_rule_tests {
     use super::*;
-    use crate::authorization::IndependenceRequirement;
+    use crate::authorization::{AgentModel, IndependenceRequirement};
     use crate::candidate::Lineage;
     use crate::digest::Digest;
     use crate::evidence::{
@@ -4954,7 +4954,7 @@ mod wp5_domain_rule_tests {
         let job_index = 0;
         let mut job = facts.jobs[job_index].clone();
         job.stage = stage_id.clone();
-        let mut evidence_index = facts
+        let evidence_index = facts
             .evidence
             .iter()
             .position(|evidence| {
@@ -4996,11 +4996,20 @@ mod wp5_domain_rule_tests {
         assert!(reconciled.history_only.iter().any(|(job_ref, mismatches)| {
             job_ref == &job.r#ref && mismatches.contains(&BindingMismatch::BuildId)
         }));
+        let evaluations = evaluate_criteria(&facts, &reconciled, &definitions_ok());
+        assert_eq!(
+            evaluations
+                .iter()
+                .find(|evaluation| evaluation.id == AcceptanceCriterionId::from("AC-1"))
+                .unwrap()
+                .verdict,
+            CriterionVerdict::Missing
+        );
         let producers = find_producers_inner(
             &facts,
             &reconciled,
             &definitions_ok(),
-            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &evaluations,
             &TestGit::default(),
             &DeterministicFallback,
         );
@@ -5015,16 +5024,30 @@ mod wp5_domain_rule_tests {
             "BuildId mismatch must retry the same stage: {:#?}",
             producers.0
         );
-        evidence_index = facts
+    }
+
+    #[test]
+    fn c4_1302_agent_model_mismatch_filters_already_accepted_evidence() {
+        let facts = development_candidate();
+        let evidence = facts
             .evidence
             .iter()
-            .position(|evidence| {
+            .find(|evidence| {
                 evidence
                     .criteria
                     .contains(&AcceptanceCriterionId::from("AC-1"))
             })
-            .unwrap();
-        assert!(facts.evidence[evidence_index].accepted);
+            .expect("unit evidence");
+        let mut reconciled = reconcile_from_facts(&facts);
+        reconciled
+            .history_only
+            .push((evidence.origin.clone(), vec![BindingMismatch::AgentModel]));
+
+        let evaluation = evaluate_criteria(&facts, &reconciled, &definitions_ok())
+            .into_iter()
+            .find(|item| item.id == AcceptanceCriterionId::from("AC-1"))
+            .expect("AC-1 evaluation");
+        assert_eq!(evaluation.verdict, CriterionVerdict::Missing);
     }
 
     #[test]
@@ -5189,6 +5212,105 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
+    fn gate_self_modification_touched_path_cases_are_candidate_aware() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let unit_pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .identity();
+        facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == GateId::from("unit"))
+            .unwrap()
+            .implementation_paths = BTreeSet::from(["src/gate.rs/".to_owned()]);
+        let evidence = facts
+            .evidence
+            .iter()
+            .find(|evidence| evidence.producer == EvidenceProducer::Gate { identity: unit_pin })
+            .unwrap()
+            .clone();
+
+        facts.candidate_touched_paths.insert(
+            source.id.clone(),
+            BTreeSet::from(["src/gate.rs/check.rs".to_owned()]),
+        );
+        assert!(matches!(
+            gate_implementation_diagnostic(
+                &facts,
+                &EvidenceSubject::Candidate(source.id.clone()),
+                &evidence,
+            ),
+            Some(Diagnostic::GateImplementationTouched { path, .. }) if path == "src/gate.rs/"
+        ));
+
+        facts.candidate_touched_paths.remove(&source.id);
+        assert!(matches!(
+            gate_implementation_diagnostic(
+                &facts,
+                &EvidenceSubject::Candidate(source.id.clone()),
+                &evidence,
+            ),
+            Some(Diagnostic::GateImplementationTouched { path, .. }) if path == "<unknown>"
+        ));
+
+        let empty_diff = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("empty-diff-tree"),
+                base: CommitId::from("T0"),
+                work_diff: WorkDiffId::from(Digest::of("empty").to_string()),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::Imported,
+            },
+            None,
+        );
+        facts
+            .candidate_touched_paths
+            .insert(empty_diff.id.clone(), BTreeSet::new());
+        facts.candidates.push(empty_diff.clone());
+        assert!(gate_implementation_diagnostic(
+            &facts,
+            &EvidenceSubject::Candidate(empty_diff.id),
+            &evidence,
+        )
+        .is_none());
+
+        let blob = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Blob {
+                content_hash: Digest::of("blob-candidate"),
+                artifact_type: "text/plain".to_owned(),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::Imported,
+            },
+            None,
+        );
+        facts
+            .candidate_touched_paths
+            .insert(blob.id.clone(), BTreeSet::new());
+        facts.candidates.push(blob.clone());
+        assert!(gate_implementation_diagnostic(
+            &facts,
+            &EvidenceSubject::Candidate(blob.id),
+            &evidence,
+        )
+        .is_none());
+    }
+
+    #[test]
     fn cross_validation_requires_the_configured_independent_review_count() {
         let mut facts = workflow_facts(
             WorkflowKind::CrossValidation,
@@ -5242,6 +5364,14 @@ mod wp5_domain_rule_tests {
             },
             1,
         );
+        let independent_model = AgentModel {
+            harness: "claude".into(),
+            model: "reviewer-new-model".into(),
+        };
+        facts
+            .authorization
+            .allowed_agent_models
+            .push(independent_model.clone());
         let mut duplicate = facts
             .evidence
             .iter()
@@ -5265,6 +5395,31 @@ mod wp5_domain_rule_tests {
             .find(|item| item.id == AcceptanceCriterionId::from("AC-2"))
             .unwrap();
         assert_eq!(evaluation.verdict, CriterionVerdict::Missing);
+        let source = current_source_from_facts(&facts).unwrap();
+        let already_passing_model = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            })
+            .unwrap()
+            .provenance
+            .agent_model
+            .clone();
+        assert!(!model_independent_for_facts(
+            &facts,
+            Some(&source),
+            Persona::Reviewer,
+            &already_passing_model,
+        ));
+        assert!(model_independent_for_facts(
+            &facts,
+            Some(&source),
+            Persona::Reviewer,
+            &independent_model,
+        ));
         let producers = find_producers_inner(
             &facts,
             &reconciled,
@@ -5288,6 +5443,14 @@ mod wp5_domain_rule_tests {
             },
             1,
         );
+        let independent_harness_model = AgentModel {
+            harness: "openai".into(),
+            model: "reviewer-model".into(),
+        };
+        facts
+            .authorization
+            .allowed_agent_models
+            .push(independent_harness_model.clone());
         let mut duplicate = facts
             .evidence
             .iter()
@@ -5312,6 +5475,31 @@ mod wp5_domain_rule_tests {
             .find(|item| item.id == AcceptanceCriterionId::from("AC-2"))
             .unwrap();
         assert_eq!(evaluation.verdict, CriterionVerdict::Missing);
+        let source = current_source_from_facts(&facts).unwrap();
+        let already_passing_harness = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            })
+            .unwrap()
+            .provenance
+            .agent_model
+            .clone();
+        assert!(!model_independent_for_facts(
+            &facts,
+            Some(&source),
+            Persona::Reviewer,
+            &already_passing_harness,
+        ));
+        assert!(model_independent_for_facts(
+            &facts,
+            Some(&source),
+            Persona::Reviewer,
+            &independent_harness_model,
+        ));
         let producers = find_producers_inner(
             &facts,
             &reconciled,
@@ -5435,9 +5623,45 @@ mod wp5_domain_rule_tests {
             })
             .unwrap()
             .clone();
+        let selector_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap()
+            .clone();
+        facts.evidence.retain(|evidence| evidence.id != review.id);
+        facts
+            .jobs
+            .retain(|job| job.stage != StageId::from("review"));
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        assert!(producers.0.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage { stage, input: StageInput::Spec, .. }
+                if stage == &StageId::from("review")
+        )));
+        assert_eq!(
+            stage_seed_inputs(&facts, &selector_stage),
+            BTreeMap::from([(
+                source.id.0.clone(),
+                BuildId::of_candidate(&source.identity).0,
+            )])
+        );
+
         let mut selector_job = facts.jobs[0].clone();
         selector_job.r#ref = review.origin.clone();
         selector_job.stage = StageId::from("review");
+        facts.evidence.push(review);
         facts.jobs.push(selector_job);
         let reconciled = reconcile_from_facts(&facts);
         let producers = find_producers_inner(
@@ -5593,6 +5817,34 @@ mod wp5_domain_rule_tests {
         assert!(producers.0.iter().any(|producer| matches!(producer,
             Producer::Stage { stage, input: StageInput::Spec, .. } if stage == &StageId::from("review")
         )));
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap();
+        let current =
+            candidates_current_for_facts(&facts, &agent_model_contract_violation_jobs(&facts));
+        let (_, missing, _) =
+            comparison_schedule_state(&facts, &current, ComparisonSchedule::RoundRobin);
+        let (left, right) = missing.expect("two candidates require a comparison");
+        let identity_for = |id: &CandidateId| {
+            facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == id)
+                .map(|candidate| BuildId::of_candidate(&candidate.identity).0)
+                .unwrap()
+        };
+        assert_eq!(
+            stage_seed_inputs(&facts, review_stage),
+            BTreeMap::from([
+                ("left".to_owned(), identity_for(&left)),
+                ("right".to_owned(), identity_for(&right)),
+            ])
+        );
 
         facts
             .evidence
@@ -5802,6 +6054,32 @@ mod wp5_domain_rule_tests {
                 Derivation::Continue(step) if step.actions().iter().any(|action| matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { .. })))
             )
         );
+    }
+
+    #[test]
+    fn c2_1311_s0_green_target_advance_pins_the_literal_resync_rule() {
+        let (git, _, _, _) = target_history();
+        let mut facts = resync_facts();
+        let s0 = development_candidate();
+        facts
+            .evidence
+            .extend(s0.evidence.into_iter().filter(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            }));
+
+        // §6.5(b) requires an unsatisfied Base-sensitive criterion; §9.1 expects Resync
+        // when AC-1/AC-2 are already green. Keep the §6.5 reading pending adjudication.
+        let derivation = derive_next_step(&facts, &git, &DeterministicFallback);
+        assert!(matches!(derivation, Derivation::Continue(step)
+            if !step.actions().iter().any(|action| matches!(action,
+                NextAction::GitOperation(GitOperationIntent::Resync { .. })
+            ))
+                && step.actions().iter().any(|action| matches!(action,
+                    NextAction::GitOperation(GitOperationIntent::FormShipCandidate { .. })
+                ))
+        ));
     }
 
     #[test]

@@ -29,3 +29,4 @@ pub mod skill;
 pub mod snapshot;
 pub mod spec;
 pub mod workflow;
+pub mod worktree;

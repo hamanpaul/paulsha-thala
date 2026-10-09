@@ -139,3 +139,68 @@ fn thala_domain_src_is_pure() {
     }
     assert!(violations.is_empty(), "purity lint: {violations:#?}");
 }
+
+#[test]
+fn c2_no_phase_special_case() {
+    let source = fs::read_to_string(domain_src_dir().join("next_step.rs"))
+        .expect("read next_step derivation source");
+    let violations = c2_no_phase_special_case_violations(&source);
+    assert!(
+        violations.is_empty(),
+        "c2_no_phase_special_case: {violations:#?}"
+    );
+}
+
+#[test]
+fn c2_no_phase_special_case_rejects_the_legacy_m1_predicate() {
+    let legacy = r#"
+fn evaluate_criteria_with_diagnostics() {
+    evidence.provenance.persona == Persona::Reviewer
+        && matches!(criterion.verification, VerificationKind::Review { .. })
+        && evidence_subject_is_resync_ancestor()
+}
+fn reviewer_evidence_identity() {}
+let resync_count = 1;
+"#;
+    assert!(
+        !c2_no_phase_special_case_violations(legacy).is_empty(),
+        "the lint must reject the M1 persona/review/resync-specific predicate"
+    );
+}
+
+fn c2_no_phase_special_case_violations(source: &str) -> Vec<String> {
+    let start = source
+        .find("fn evaluate_criteria_with_diagnostics(")
+        .unwrap_or(0);
+    let end = source[start..]
+        .find("\nfn reviewer_evidence_identity(")
+        .map(|offset| start + offset)
+        .unwrap_or(source.len());
+    let evaluator = &source[start..end];
+    let mut violations = Vec::new();
+    for forbidden in ["provenance.persona", "Persona::", "StageId::"] {
+        if evaluator.contains(forbidden) {
+            violations.push(format!("forbidden {forbidden} in criterion evaluation"));
+        }
+    }
+    if source.contains("resync_count") || source.contains("max_sync") {
+        violations.push("resync counters are forbidden".to_owned());
+    }
+    for (index, line) in evaluator.lines().enumerate() {
+        if line.contains("VerificationKind::Review") {
+            let marked = line.contains("c2-lint: contract-match")
+                || index > 0
+                    && evaluator
+                        .lines()
+                        .nth(index - 1)
+                        .is_some_and(|previous| previous.contains("c2-lint: contract-match"));
+            if !marked {
+                violations.push(format!(
+                    "Review-specific criterion contract lacks c2-lint marker at evaluator line {}: {line}",
+                    index + 1
+                ));
+            }
+        }
+    }
+    violations
+}

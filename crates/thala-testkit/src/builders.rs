@@ -62,6 +62,9 @@ const RUNTIME_INSTANCE: &str = "runtime-1";
 
 struct FactsGit {
     tip: CommitId,
+    /// §13.8 wp5-dev-05：facts 自洽的 target 歷史——記錄在 facts 裡的 gate 來源與 Git candidate 的 base
+    /// 依 production 不變式都在 target 分支上；沒有外部 git 時以此回答 `contains`。
+    target_history: BTreeSet<CommitId>,
     candidates: Vec<(CandidateIdentity, CommitId, Option<TreeId>)>,
     merge_results: Vec<(CommitId, TreeId)>,
     merge_parents: BTreeMap<CommitId, Vec<CommitId>>,
@@ -152,6 +155,20 @@ impl FactsGit {
         }
         Self {
             tip: facts.merge_queue.current_tip.clone(),
+            target_history: facts
+                .gate_sources
+                .values()
+                .cloned()
+                .chain(
+                    facts
+                        .candidates
+                        .iter()
+                        .filter_map(|candidate| match &candidate.identity {
+                            CandidateIdentity::Git { base, .. } => Some(base.clone()),
+                            CandidateIdentity::Blob { .. } => None,
+                        }),
+                )
+                .collect(),
             candidates,
             merge_results,
             merge_parents,
@@ -171,7 +188,9 @@ impl GitHistoryPort for FactsGit {
     }
 
     fn contains(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> bool {
-        commit == &self.tip || self.merge_results.iter().any(|(found, _)| found == commit)
+        commit == &self.tip
+            || self.merge_results.iter().any(|(found, _)| found == commit)
+            || self.target_history.contains(commit)
     }
 
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId> {
@@ -194,7 +213,9 @@ impl GitHistoryPort for FactsGit {
     fn relation_to_tip(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> Relation {
         if commit == &self.tip {
             Relation::IsTip
-        } else if self.merge_results.iter().any(|(found, _)| found == commit) {
+        } else if self.merge_results.iter().any(|(found, _)| found == commit)
+            || self.target_history.contains(commit)
+        {
             Relation::Ancestor
         } else {
             Relation::NotInHistory
@@ -1239,6 +1260,26 @@ pub fn assert_both_paths_with_snapshot_history(
     assert_both_paths_inner(facts, judgment, None, historical_snapshots)
 }
 
+/// §13.8 wp5-dev-05：M1 的 git-aware fixture 以 builder 佔位 tip（例如 "T0"）填 `gate_sources`，事後才把 tip／候選
+/// 換成 SimGit 建立的 commit。推導前把 SimGit **不認識**的 gate source（`tree_of` 回 `None`）正規化為當前 target tip；
+/// SimGit 認識的 commit 一律不動，C4 的「gate 定義取自 candidate tree」反例仍會被 `GateSourceNotOnTarget` 拒絕。
+pub fn normalize_placeholder_gate_sources(
+    facts: &ClaimFacts,
+    git: Option<&dyn GitHistoryPort>,
+) -> ClaimFacts {
+    let Some(git) = git else {
+        return facts.clone();
+    };
+    let mut normalized = facts.clone();
+    let tip = git.tip(&facts.claim.repo, &facts.claim.target_branch);
+    for source in normalized.gate_sources.values_mut() {
+        if git.tree_of(source).is_none() {
+            *source = tip.clone();
+        }
+    }
+    normalized
+}
+
 fn assert_both_paths_inner(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,
@@ -1246,6 +1287,10 @@ fn assert_both_paths_inner(
     historical_snapshots: &[thala_domain::snapshot::Snapshot],
 ) -> thala_domain::next_step::Derivation {
     assert_facts_well_formed(facts);
+    // §13.8 wp5-dev-05：外部 SimGit 不認識的佔位 gate source 正規化為其 tip；沒有外部 git 時由 FactsGit
+    // 把 facts 記錄的 gate 來源視為 target 歷史，不改 facts。
+    let normalized = normalize_placeholder_gate_sources(facts, git_override);
+    let facts = &normalized;
     let json = serde_json::to_string(facts).expect("facts serialize");
     let back: ClaimFacts = serde_json::from_str(&json).expect("facts deserialize");
     assert_eq!(&back, facts, "facts must round-trip through JSON unchanged");
@@ -1254,7 +1299,7 @@ fn assert_both_paths_inner(
         thala_store::write::insert_snapshot(&connection, snapshot)
             .expect("insert immutable historical snapshot");
     }
-    let expected = fixture_writer::write_claim_facts_fixture_for_both_paths(&connection, &back)
+    let mut expected = fixture_writer::write_claim_facts_fixture_for_both_paths(&connection, &back)
         .expect("write fixture facts");
     let mut stored = thala_store::facts::load_claim_facts(&connection, &expected.claim.id)
         .expect("load fixture facts");
@@ -1323,6 +1368,9 @@ fn assert_both_paths_inner(
         stored.evidence_seq, evidence_rows,
         "evidence_seq must match evidence.created_seq rows"
     );
+    // §6.3-1／§13.8 wp5-dev-02：evidence_seq 由 store 發號；pure 路的 facts 必須帶同一份 seq，
+    // 否則 pure 走 M1 推定鏈、stored 走 seq，「最新 verdict」會分歧。
+    expected.evidence_seq = evidence_rows.clone();
     assert_eq!(
         stored.candidate_touched_paths, back.candidate_touched_paths,
         "candidate touched paths must come from input facts"
@@ -1482,8 +1530,8 @@ mod tests {
         MergeReceipt,
     };
     use thala_domain::ids::{
-        AcceptanceCriterionId, ClaimId, CommitId, DecisionId, EvidenceId, JobId, NonEmptyString,
-        OperationId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
+        AcceptanceCriterionId, ClaimId, CommitId, DecisionId, EvidenceId, GateId, JobId,
+        NonEmptyString, OperationId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
     };
     use thala_domain::job::{
         FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
@@ -1511,7 +1559,7 @@ mod tests {
     };
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
     use thala_domain::spec::VerificationKind;
-    use thala_domain::workflow::{Workflow, WorkflowKind};
+    use thala_domain::workflow::{KindParams, SelectionContract, Workflow, WorkflowKind};
 
     use crate::git_sim::SimGit;
     use crate::judgment_stub::JudgmentStub;
@@ -2530,6 +2578,99 @@ mod tests {
                     ship_candidate: Some(ship_id),
                     requested_seq: Seq(facts.observed_seq.0),
                     result: None,
+                });
+                facts
+            }),
+            ("SelectCandidate", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let mut workflow: Workflow = serde_json::from_str(include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/generate_select.json"
+                ))
+                .unwrap();
+                workflow.producers[1].name = "review".into();
+                workflow.params = KindParams::GenerateSelect {
+                    generators: 1,
+                    selection: SelectionContract {
+                        selector: "review".into(),
+                        criteria: vec![AcceptanceCriterionId::from("AC-2")],
+                    },
+                };
+                facts.workflow = workflow.clone();
+                facts.claim.workflow = workflow.identity();
+                facts.plan.as_mut().unwrap().workflow = workflow.identity();
+                let selector_evidence = facts
+                    .evidence
+                    .iter()
+                    .find(|evidence| {
+                        evidence
+                            .criteria
+                            .contains(&AcceptanceCriterionId::from("AC-2"))
+                    })
+                    .unwrap();
+                let mut selector_job = facts.jobs[0].clone();
+                selector_job.r#ref = selector_evidence.origin.clone();
+                selector_job.stage = StageId::from("review");
+                facts.jobs.push(selector_job);
+                facts
+            }),
+            ("ApproveGateChange", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let candidate = facts.candidates[0].id.clone();
+                facts
+                    .gates
+                    .iter_mut()
+                    .find(|gate| gate.id == GateId::from("unit"))
+                    .unwrap()
+                    .implementation_paths = BTreeSet::from(["src/gate.rs".to_owned()]);
+                facts
+                    .candidate_touched_paths
+                    .insert(candidate, BTreeSet::from(["src/gate.rs".to_owned()]));
+                facts
+            }),
+            ("Resync", {
+                let mut facts = ClaimFactsBuilder::development_m2()
+                    .accepted_candidate("s7-2-resync", "T0")
+                    .build();
+                facts.merge_queue.current_tip = CommitId::from("T1");
+                set_target_tip_hint(&mut facts, CommitId::from("T1"));
+                facts
+                    .authorization
+                    .allowed_git_operations
+                    .insert(GitOperationKind::Resync);
+                facts
+            }),
+            ("comparison", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let workflow: Workflow = serde_json::from_str(include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/compare_tournament.json"
+                ))
+                .expect("comparison workflow fixture");
+                facts.workflow = workflow.clone();
+                facts.claim.workflow = workflow.identity();
+                facts.plan.as_mut().unwrap().workflow = workflow.identity();
+                facts
+            }),
+            ("CandidateSelected", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let workflow: Workflow = serde_json::from_str(include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/generate_select.json"
+                ))
+                .expect("generate-select workflow fixture");
+                facts.workflow = workflow.clone();
+                facts.claim.workflow = workflow.identity();
+                facts.plan.as_mut().unwrap().workflow = workflow.identity();
+                let selected = facts.candidates[0].id.clone();
+                let selection_evidence = facts.evidence[0].id.clone();
+                facts.decisions.push(Decision {
+                    id: DecisionId::from("s7-2-selected-current-spec"),
+                    claim: Some(facts.claim.id.clone()),
+                    kind: thala_domain::decision::DecisionKind::CandidateSelected {
+                        selected: selected.clone(),
+                        considered: BTreeSet::from([selected]),
+                        selection_evidence: BTreeSet::from([selection_evidence]),
+                        spec_version: facts.spec.version,
+                    },
+                    seq: Seq(101),
                 });
                 facts
             }),
@@ -3667,11 +3808,39 @@ mod tests {
     }
 
     #[test]
+    fn placeholder_gate_sources_are_normalized_only_when_sim_git_does_not_know_them() {
+        let mut facts = ClaimFactsBuilder::scenario_a();
+        let mut git = SimGit::new();
+        let _base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
+        let tip = git.advance(&facts.claim.repo, &facts.claim.target_branch, "advanced");
+        let identities = facts.gate_sources.keys().cloned().collect::<Vec<_>>();
+        assert!(identities.len() >= 2, "scenario has at least two gates");
+        // SimGit 認識但不在 target 歷史的 commit（C4 反例的形狀）：不得被改。
+        let foreign = git.commit(&[], thala_domain::ids::TreeId::from("foreign-tree"));
+        facts.gate_sources.insert(identities[0], foreign.clone());
+        // builder 佔位 "T0"：SimGit 不認識，正規化為當前 tip。
+        facts
+            .gate_sources
+            .insert(identities[1], thala_domain::ids::CommitId::from("T0"));
+        let normalized = super::normalize_placeholder_gate_sources(&facts, Some(&git));
+        assert_eq!(normalized.gate_sources[&identities[0]], foreign);
+        assert_eq!(normalized.gate_sources[&identities[1]], tip);
+        assert_eq!(
+            super::normalize_placeholder_gate_sources(&facts, None),
+            facts
+        );
+    }
+
+    #[test]
     fn conflict_resolution_uses_sim_git_and_runs_reviewer_then_jev_without_preloaded_judgment() {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let mut git = SimGit::new();
         let base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
         set_target_tip_hint(&mut facts, base.clone());
+        // §13.8 wp5-dev-05：直接用 SimGit 推導時，gate 來源必須是 SimGit 歷史上的 commit。
+        for source in facts.gate_sources.values_mut() {
+            *source = base.clone();
+        }
         let mut ship = ship_candidate(&facts, "T0", "sim-git-conflict");
         ship.expected_target.commit = base.clone();
         ship.conflict = Some(ConflictInfo {
@@ -3896,21 +4065,29 @@ mod tests {
             findings: Vec::new(),
         };
         facts.evidence.push(failed);
+        // §13.8 wp5-dev-10：M2 以 store 發號的 evidence_seq 決定「最新」（§6.3-1），後推入的 Fail 才是最新；
+        // facts 路也明示同一份 seq，讓投影與推導一致。
+        facts.evidence_seq = facts
+            .evidence
+            .iter()
+            .enumerate()
+            .map(|(index, evidence)| (evidence.id.clone(), Seq(index as u64 + 1)))
+            .collect();
 
-        let step = continue_step("criterion fail is conservative", &facts);
+        let step = continue_step("criterion fail is latest", &facts);
         assert!(matches!(
             step.trace
                 .criteria
                 .iter()
                 .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
                 .map(|criterion| &criterion.verdict),
-            Some(thala_domain::next_step::CriterionVerdict::Satisfied { evidence })
-                if evidence == &EvidenceId::from("ev-unit-1")
+            Some(thala_domain::next_step::CriterionVerdict::Failed { evidence, .. })
+                if evidence == &EvidenceId::from("ac1-fail")
         ));
         assert_eq!(
             workflow_progress(&facts.workflow, &facts),
             WorkflowProgress::Criteria {
-                satisfied: 2,
+                satisfied: 1,
                 total: 3,
             }
         );
@@ -4524,6 +4701,39 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "requested action is not admitted"
+        );
+
+        let source = ClaimFactsBuilder::scenario_a().candidates[0].id.clone();
+        let facts = ClaimFactsBuilder::scenario_a();
+        let rendered = NextStep::new(
+            NextAction::AskMainAgent(Question::ApproveGateChange {
+                gate: GateId::from("unit"),
+                candidate: source.clone(),
+            }),
+            vec![
+                NextAction::AskMainAgent(Question::SelectCandidate {
+                    considered: BTreeSet::from([source.clone()]),
+                }),
+                NextAction::GitOperation(GitOperationIntent::Resync {
+                    source,
+                    source_commit: CommitId::from("source-commit"),
+                    new_base: TargetTip {
+                        repo: facts.claim.repo.clone(),
+                        branch: facts.claim.target_branch.clone(),
+                        commit: facts.merge_queue.current_tip.clone(),
+                    },
+                }),
+            ],
+            Vec::new(),
+            continue_step("M2 render labels", &facts).trace,
+        );
+        assert_eq!(
+            next_step_view(&rendered).actions,
+            vec![
+                "請主 agent 核准 gate 變更",
+                "請主 agent 選擇 candidate",
+                "git 操作：sync candidate 到新 target",
+            ]
         );
     }
 

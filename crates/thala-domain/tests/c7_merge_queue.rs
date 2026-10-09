@@ -1448,6 +1448,43 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
         last_runtime_envelope: None,
         current: true,
     });
+    // §13.8 wp5-dev-09：M2 C4（§9.2）不接受 builder job 產出的 gate／review evidence；修補後的驗證
+    // evidence 來源改為 reviewer job（期望不變：修補後的 claim 立即重新排隊）。
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let review_job_ref = JobRef {
+        job: JobId::from("job-repair-review-b"),
+        attempt: 1,
+    };
+    facts.jobs.push(Job {
+        r#ref: review_job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: review_stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: review_stage.contract_digest(),
+        input: InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(candidate.id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from("reservation-repair-review-b"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: None,
+        current: true,
+    });
     let surfaces = candidate.surfaces(facts.spec.content_digest()).surfaces;
     let unit_gate = facts
         .gates
@@ -1486,7 +1523,7 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
                     criteria: BTreeSet::from([criterion]),
                     required_surfaces,
                     verdict: EvidenceVerdict::Pass,
-                    origin: job_ref.clone(),
+                    origin: review_job_ref.clone(),
                     provenance: Provenance {
                         agent_model: model,
                         persona,

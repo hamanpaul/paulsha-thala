@@ -193,7 +193,7 @@ fn s9_launch_time_skill_list_readable_by_digest() {
         Snapshot::new(
             SnapshotKind::SkillList,
             current_list.scanned_seq,
-            SnapshotBody::SkillList(current_list),
+            SnapshotBody::SkillList(current_list.clone()),
         )
         .unwrap(),
     );
@@ -217,6 +217,20 @@ fn s9_launch_time_skill_list_readable_by_digest() {
         },
         launch_digest
     );
+    let persisted_launch_list = thala_testkit::builders::load_skill_list_by_digest_for_fixture(
+        &fixture.facts,
+        std::slice::from_ref(&launch_snapshot),
+        &fixture.facts.jobs[0].input.skill_list_digest,
+    )
+    .expect("launch-time skill list remains readable by the job's pinned digest");
+    assert_eq!(persisted_launch_list, launch_list);
+    let persisted_current_list = thala_testkit::builders::load_skill_list_by_digest_for_fixture(
+        &fixture.facts,
+        std::slice::from_ref(&launch_snapshot),
+        &current_digest,
+    )
+    .expect("the refreshed skill list is readable by its current digest");
+    assert_eq!(persisted_current_list, current_list);
 }
 
 #[test]
@@ -777,7 +791,12 @@ fn s9_m2_updated_named_skill_keeps_plan_and_uses_new_digest_on_launch() {
             NextAction::ReadyJob(job) if job.stage == StageId::from("review") => Some(job),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("updated required skill should allow a review job to launch: {:?}", step.actions()));
+        .unwrap_or_else(|| {
+            panic!(
+                "updated required skill should allow a review job to launch: {:?}",
+                step.actions()
+            )
+        });
     assert_eq!(ready_review.input.skill_list_digest, new_list_digest);
     assert_eq!(
         ready_review.input.required_skill_digests,

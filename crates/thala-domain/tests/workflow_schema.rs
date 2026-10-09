@@ -91,7 +91,9 @@ fn workflow_schema_development_fixture_is_pinned() {
         serde_json::from_str(include_str!("fixtures/workflow/development.json")).unwrap();
     assert_eq!(development.validate(), Ok(()));
     assert_eq!(
-        serde_json::to_value(development.identity()).unwrap().as_str(),
+        serde_json::to_value(development.identity())
+            .unwrap()
+            .as_str(),
         Some("476d12fe6d4b477eef2860886f95de2b9d6e7661d5d29812a0027532b9587127")
     );
     assert_eq!(development.kind, WorkflowKind::SatisfyUntilDone);
@@ -127,4 +129,10 @@ fn workflow_schema_development_fixture_is_pinned() {
             satisfies: vec!["AC-review".into()],
         }]
     );
+}
+
+#[test]
+fn workflow_schema_nine_fixtures_pinned() {
+    workflow_schema();
+    workflow_schema_development_fixture_is_pinned();
 }

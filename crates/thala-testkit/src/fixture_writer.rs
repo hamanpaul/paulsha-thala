@@ -5,10 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::{GateIdentity, GateRecord};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
-use thala_domain::ids::{CommitId, JobId, OperationId, Seq};
+use thala_domain::ids::{JobId, OperationId, Seq};
 use thala_domain::job::{Job, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
-use thala_domain::digest::Digest;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::worktree::WorktreeEvent;
 use thala_store::connection::{Connection, StoreError};
@@ -133,16 +132,6 @@ pub fn write_claim_facts_fixture_with_gate_records(
             thala_store::write::accept_candidate(connection, &candidate.id, acceptance)?;
         }
     }
-    let candidate_commits = materialized
-        .candidates
-        .iter()
-        .map(|candidate| {
-            (
-                candidate.id.clone(),
-                CommitId::from(format!("candidate-{}", Digest::of(&candidate.identity))),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
     let operations = materialized
         .git_operations
         .iter()
@@ -195,7 +184,10 @@ pub fn write_claim_facts_fixture_with_gate_records(
             };
             let source_ref_ready = materialized.candidate_refs.iter().any(|record| {
                 inserted_refs.contains(&record.ref_name)
-                    && candidate_commits.get(&record.candidate) == Some(source_commit)
+                    && operations
+                        .get(&record.created_by)
+                        .and_then(|ref_operation| ref_operation.expected_source.as_ref())
+                        == Some(source_commit)
                     && record.recycled_by.is_none()
             });
             if !source_ref_ready {

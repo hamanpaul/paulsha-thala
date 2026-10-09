@@ -1,15 +1,15 @@
 mod common;
 
-use common::{assert_paths, fixture};
+use common::{assert_paths, ensure_claim_budget, fixture};
 use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::candidate::Surface;
-use thala_domain::decision::{Decision, DecisionKind};
+use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
 use thala_domain::evidence::Evidence;
 use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance};
 use thala_domain::gate::{bootstrap_gate_pins, Gate};
 use thala_domain::ids::{
-    AcceptanceCriterionId, DecisionId, EvidenceId, GateId, GateRevision, JobId, SpecVersionRef,
-    StageId,
+    AcceptanceCriterionId, CommitId, DecisionId, EvidenceId, GateId, GateRevision, JobId,
+    SpecVersionRef, StageId,
 };
 use thala_domain::job::JobRef;
 use thala_domain::persona::Persona;
@@ -17,10 +17,13 @@ use thala_domain::plan::{
     validate_plan, validate_plan_against_gates, validate_plan_review, GatePin, PlanValidation,
     PlanValidationError,
 };
+use thala_domain::ship_candidate::{
+    ship_eligibility, MergeStrategy, ShipCandidate, ShipEligibility, TargetTip,
+};
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
-use thala_testkit::builders::reviewer_model;
+use thala_testkit::builders::{reviewer_model, ClaimFactsBuilder};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 #[test]
@@ -157,6 +160,7 @@ fn s8_producer_without_stage_rejected() {
 
     let mut facts = fixture.facts.clone();
     facts.plan = Some(plan);
+    ensure_claim_budget(&mut facts);
     let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
     let step = common::continue_step(&derivation);
     assert!(step
@@ -487,9 +491,85 @@ fn s8_m2_bootstrap_gate_pins_is_deterministic() {
 
 #[test]
 fn s8_m2_gate_classification_uses_pinned_revision_only() {
-    let fixture = fixture();
-    let baseline = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-    let mut reordered = fixture.facts.clone();
+    let mut facts = ClaimFactsBuilder::t0();
+    ensure_claim_budget(&mut facts);
+    facts.merge_queue.is_head = true;
+    facts.merge_queue.position = Some(0);
+    let source = facts.candidates[0].clone();
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        "s8-positive-integration-tree".into(),
+        None,
+        thala_domain::ids::Seq(facts.observed_seq.0 + 1),
+    );
+    let integration = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == GateId::from("integration"))
+        .unwrap()
+        .clone();
+    let integration_surface =
+        ship.surfaces(&source, facts.spec.content_digest()).surfaces[&Surface::IntegrationTree];
+    facts.evidence.push(
+        Evidence::new(
+            Evidence {
+                id: EvidenceId::from("s8-positive-integration-pass"),
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+                producer: EvidenceProducer::Gate {
+                    identity: integration.identity(),
+                },
+                criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-3")]),
+                required_surfaces: BTreeMap::from([
+                    (Surface::IntegrationTree, integration_surface),
+                    (
+                        Surface::Base,
+                        thala_domain::digest::Digest::of(&ship.expected_target.commit),
+                    ),
+                ]),
+                verdict: EvidenceVerdict::Pass,
+                origin: JobRef {
+                    job: JobId::from("s8-positive-integration-job"),
+                    attempt: 1,
+                },
+                provenance: Provenance {
+                    agent_model: reviewer_model(),
+                    persona: Persona::Reviewer,
+                    workflow_kind: facts.workflow.kind,
+                    candidate_origin: None,
+                },
+                freshness: None,
+                accepted: true,
+            },
+            Persona::Reviewer,
+        )
+        .expect("integration pass evidence is valid"),
+    );
+    facts.ship_candidates.push(ship.clone());
+    let work_diff = match &source.identity {
+        thala_domain::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        thala_domain::candidate::CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    facts.decisions.push(Decision {
+        id: DecisionId::from("s8-positive-final-approval"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::FinalApproval(FinalApproval {
+            work_diff,
+            spec_version: facts.spec.version,
+            source_candidate: source.id.clone(),
+        }),
+        seq: thala_domain::ids::Seq(facts.observed_seq.0 + 2),
+    });
+
+    let baseline = thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let mut reordered = facts.clone();
     let mut unpinned_revision = reordered
         .gates
         .iter()
@@ -498,8 +578,9 @@ fn s8_m2_gate_classification_uses_pinned_revision_only() {
         .clone();
     unpinned_revision.revision = GateRevision(unpinned_revision.revision.0 + 1);
     unpinned_revision.evidence_surfaces = BTreeSet::from([Surface::IntegrationTree]);
+    let unpinned_revision_identity = unpinned_revision.identity();
     reordered.gates.push(unpinned_revision);
-    reordered.gates.push(Gate {
+    let unpinned_gate = Gate {
         id: GateId::from("unpinned-integration"),
         revision: GateRevision(1),
         how_to_execute: "run integration gate".into(),
@@ -507,25 +588,56 @@ fn s8_m2_gate_classification_uses_pinned_revision_only() {
         evidence_surfaces: BTreeSet::from([Surface::IntegrationTree]),
         ship_required: false,
         implementation_paths: BTreeSet::new(),
-    });
-    reordered.gates.reverse();
-    let shuffled = assert_paths(&reordered, &fixture.git, &JudgmentStub::unavailable());
-
-    let criterion = |derivation: &thala_domain::next_step::Derivation| {
-        common::continue_step(derivation)
-            .trace
-            .criteria
-            .iter()
-            .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
-            .unwrap()
-            .verdict
-            .clone()
     };
-    assert_eq!(criterion(&baseline), criterion(&shuffled));
-    assert!(matches!(
-        criterion(&shuffled),
-        thala_domain::next_step::CriterionVerdict::Satisfied { .. }
+    let unpinned_gate_identity = unpinned_gate.identity();
+    reordered.gates.push(unpinned_gate);
+    reordered.gate_sources.insert(
+        unpinned_revision_identity,
+        reordered.merge_queue.current_tip.clone(),
+    );
+    reordered.gate_sources.insert(
+        unpinned_gate_identity,
+        reordered.merge_queue.current_tip.clone(),
+    );
+    reordered.gates.reverse();
+    let shuffled =
+        thala_testkit::builders::assert_both_paths(&reordered, &JudgmentStub::unavailable());
+    assert_eq!(
+        serde_json::to_vec(&baseline).unwrap(),
+        serde_json::to_vec(&shuffled).unwrap(),
+        "reordering gate definitions and adding unpinned revisions leaves the full derivation byte-identical"
+    );
+    assert_eq!(
+        common::continue_step(&baseline)
+            .trace
+            .reconciled
+            .active_ship,
+        Some(ship.clone())
+    );
+    let evaluations = facts
+        .spec
+        .acceptance_criteria
+        .iter()
+        .map(
+            |criterion| thala_domain::next_step::AcceptanceCriterionEvaluation {
+                id: criterion.id.clone(),
+                verdict: thala_domain::next_step::CriterionVerdict::Satisfied {
+                    evidence: EvidenceId::from("s8-positive-criterion"),
+                },
+            },
+        )
+        .collect::<Vec<_>>();
+    let source_commit = CommitId::from(format!(
+        "candidate-{}",
+        thala_domain::digest::Digest::of(&source.identity)
     ));
+    let baseline_eligibility = ship_eligibility(&facts, &ship, source_commit.clone(), &evaluations);
+    let reordered_eligibility = ship_eligibility(&reordered, &ship, source_commit, &evaluations);
+    assert!(
+        matches!(baseline_eligibility, ShipEligibility::Eligible(_)),
+        "positive fixture eligibility: {baseline_eligibility:?}"
+    );
+    assert_eq!(baseline_eligibility, reordered_eligibility);
 }
 
 #[test]

@@ -1957,6 +1957,182 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
 }
 
 #[test]
+fn s9_5_archive_resync_descendants_roundtrip_in_lineage_order() {
+    use thala_domain::candidate::CandidateRefRecord;
+    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::ids::OperationId;
+    use thala_domain::ports::GitOperationPort;
+
+    let mut fixture = fixture();
+    let mut facts = fixture.facts.clone();
+    add_claim_budget(&mut facts, "s9-archive-resync-lineage-budget");
+    let root = facts.candidates[0].clone();
+    let archive_child = add_archive_child(
+        &mut facts,
+        CandidateOrigin::Archive {
+            from: root.id.clone(),
+        },
+        &mut fixture.git,
+    );
+    let archive_receipt = facts
+        .git_operations
+        .iter()
+        .find(|operation| operation.kind == GitOperationKind::Archive)
+        .and_then(|operation| operation.result.as_ref())
+        .and_then(|result| match result {
+            GitOperationResult::Succeeded {
+                archive: Some(receipt),
+                ..
+            } => Some(receipt.clone()),
+            _ => None,
+        })
+        .expect("Archive receipt materializes the first child");
+
+    let ref_id = OperationId::from("s9-archive-resync-child-ref");
+    let ref_name = format!(
+        "refs/thala/candidates/{}/{}",
+        facts.claim.id, archive_child.id
+    );
+    let mut ref_operation = GitOperation {
+        id: ref_id.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(archive_receipt.commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(facts.observed_seq.0 + 3),
+        result: None,
+    };
+    fixture.git.bind_operation_ref(&ref_id, &ref_name);
+    ref_operation.result = Some(
+        fixture
+            .git
+            .execute(&ref_operation)
+            .expect("SimGit creates the Archive child's ref"),
+    );
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: archive_child.id.clone(),
+        ref_name,
+        created_by: ref_id,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+
+    let target = facts.merge_queue.current_tip.clone();
+    let touched_paths = BTreeSet::from(["src/resynced-after-archive.rs".to_owned()]);
+    fixture
+        .git
+        .set_changed_paths(&target, &archive_receipt.commit, touched_paths.clone());
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::Resync);
+    let resync_id = OperationId::from("s9-resync-after-archive");
+    let mut resync_operation = GitOperation {
+        id: resync_id.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::Resync,
+        expected_source: Some(archive_receipt.commit.clone()),
+        expected_target: Some(TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        }),
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(facts.observed_seq.0 + 4),
+        result: None,
+    };
+    let resync_result = fixture
+        .git
+        .execute(&resync_operation)
+        .expect("SimGit returns a Resync receipt for the Archive child");
+    let (resync_receipt, completed_seq) = match &resync_result {
+        GitOperationResult::Succeeded {
+            resync: Some(receipt),
+            completed_seq,
+            ..
+        } => (receipt.clone(), *completed_seq),
+        other => panic!("Resync must materialize the second child: {other:?}"),
+    };
+    resync_operation.result = Some(resync_result);
+    facts.git_operations.push(ref_operation);
+    facts.git_operations.push(resync_operation);
+    let acceptance = AcceptanceRecord::new(
+        None,
+        Some(resync_id),
+        completed_seq,
+        archive_child
+            .accepted
+            .as_ref()
+            .expect("Archive child is accepted")
+            .checks
+            .clone(),
+    )
+    .expect("Resync acceptance is attributed to its operation");
+    let resync_child = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: resync_receipt.tree,
+            base: target.clone(),
+            work_diff: resync_receipt.work_diff,
+        },
+        archive_child.spec_version,
+        Lineage {
+            parent: Some(archive_child.id.clone()),
+            origin: CandidateOrigin::Resync {
+                from: archive_child.id.clone(),
+                new_base: target.clone(),
+            },
+        },
+        Some(acceptance),
+    );
+    facts
+        .candidate_touched_paths
+        .insert(resync_child.id.clone(), touched_paths);
+    facts.candidates.push(resync_child.clone());
+    facts.ship_candidates.push(ShipCandidate::new(
+        facts.claim.id.clone(),
+        archive_child.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        archive_receipt.tree,
+        None,
+        Seq(facts.observed_seq.0 + 5),
+    ));
+    facts.ship_candidates.push(ShipCandidate::new(
+        facts.claim.id.clone(),
+        resync_child.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target,
+        },
+        MergeStrategy::MergeCommit,
+        match &resync_child.identity {
+            CandidateIdentity::Git { tree, .. } => tree.clone(),
+            CandidateIdentity::Blob { .. } => unreachable!(),
+        },
+        None,
+        Seq(facts.observed_seq.0 + 6),
+    ));
+    facts
+        .candidate_refs
+        .sort_by(|left, right| left.candidate.cmp(&right.candidate));
+
+    let derivation = assert_both_paths_with_git(&facts, &fixture.git, &DeterministicFallback);
+    assert!(matches!(derivation, Derivation::Continue(_)));
+}
+
+#[test]
 fn s12_2_row_14_archive_candidate_review_still_independent() {
     let mut fixture = fixture();
     let mut facts = fixture.facts;
@@ -3441,6 +3617,11 @@ fn s12_2_row_21_gate_pin_downgrade_unflagged_is_plan_invalid() {
     let mut ship_facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("row-21-ship-required-tree", "T0")
         .build();
+    add_claim_budget(&mut ship_facts, "row-21-planner-budget");
+    ship_facts.authorization.max_concurrent_jobs_global = 4;
+    ship_facts
+        .authorization
+        .max_concurrent_jobs_per_subscription = 4;
     let source = ship_facts.candidates[0].clone();
     let plan_before = ship_facts.plan.clone();
     let evidence_before = candidate_evidence_applicability(&ship_facts, &source);

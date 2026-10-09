@@ -13,7 +13,7 @@ use thala_domain::ids::{
     StageId, TreeId,
 };
 use thala_domain::job::{input_manifest_covers_stage, InputManifest, JobRef};
-use thala_domain::next_step::{BlockedReason, NextAction};
+use thala_domain::next_step::{BlockedReason, GitOperationIntent, NextAction};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{validate_plan_against_gates, GatePin, PlanValidationError};
 use thala_domain::ship_candidate::{
@@ -197,7 +197,6 @@ fn s9_launch_time_skill_list_readable_by_digest() {
         )
         .unwrap(),
     );
-    fixture.facts.plan.as_mut().unwrap().skill_list_digest = current_digest;
 
     let derivation = assert_both_paths_with_snapshot_history(
         &fixture.facts,
@@ -216,6 +215,27 @@ fn s9_launch_time_skill_list_readable_by_digest() {
             _ => unreachable!(),
         },
         launch_digest
+    );
+    assert_eq!(
+        thala_testkit::builders::load_skill_list_by_digest_for_test(
+            &fixture.facts,
+            std::slice::from_ref(&launch_snapshot),
+            &launch_digest,
+        )
+        .expect("load historical skill-list snapshot by the persisted job digest"),
+        match &launch_snapshot.body {
+            SnapshotBody::SkillList(list) => Some(list.clone()),
+            _ => unreachable!(),
+        }
+    );
+    assert_eq!(
+        thala_testkit::builders::load_skill_list_by_digest_for_test(
+            &fixture.facts,
+            std::slice::from_ref(&launch_snapshot),
+            &Digest::of("unknown-historical-skill-list"),
+        )
+        .expect("unknown skill-list digest lookup succeeds without a match"),
+        None
     );
 }
 
@@ -290,6 +310,7 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
         .accepted_candidate("ship-source-tree", "T0")
         .build();
     let ship = development_ship_candidate(&facts);
+    facts.ship_candidates.push(ship.clone());
     let criteria = satisfied_criteria(&facts);
     let skill = facts
         .snapshots
@@ -304,12 +325,31 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
     add_used_skill_result(&mut facts, skill_name.clone(), skill_digest);
     let derivation =
         thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
-    assert!(matches!(
-        derivation,
-        thala_domain::next_step::Derivation::Continue(_)
-    ));
+    let step = common::continue_step(&derivation);
+    assert_eq!(step.trace.reconciled.active_ship, Some(ship.clone()));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::Merge(_))
+    )));
 
     let without_gate_evidence = ship_eligibility(&facts, &ship, "source-commit".into(), &criteria);
+    let persisted = thala_testkit::builders::persist_claim_facts_for_test(&facts)
+        .expect("persist ship candidate and failed gate-evidence facts");
+    let persisted_ship = persisted
+        .ship_candidates
+        .iter()
+        .find(|candidate| candidate.id == ship.id)
+        .expect("SQLite projection retains the active ship candidate");
+    assert_eq!(
+        ship_eligibility(
+            &persisted,
+            persisted_ship,
+            "source-commit".into(),
+            &criteria
+        ),
+        without_gate_evidence,
+        "SQLite reload preserves the concrete ship blockers"
+    );
     assert!(matches!(
         without_gate_evidence,
         ShipEligibility::NotEligible(blockers)
@@ -333,7 +373,12 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
     authorized.merge_queue.is_head = true;
     authorized.merge_queue.position = Some(0);
     let authorized_ship = development_ship_candidate(&authorized);
+    authorized.ship_candidates.push(authorized_ship.clone());
     let source = authorized.candidates[0].clone();
+    authorized.candidate_touched_paths.insert(
+        source.id.clone(),
+        BTreeSet::from(["src/ship-gate-positive.rs".to_owned()]),
+    );
     let work_diff = match &source.identity {
         thala_domain::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
         thala_domain::candidate::CandidateIdentity::Blob { .. } => unreachable!(),
@@ -353,19 +398,45 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
     authorized.evidence.extend(gate_passes);
     let derivation =
         thala_testkit::builders::assert_both_paths(&authorized, &JudgmentStub::unavailable());
-    assert!(matches!(
-        derivation,
-        thala_domain::next_step::Derivation::Continue(_)
-    ));
-    assert!(matches!(
+    let step = common::continue_step(&derivation);
+    assert_eq!(
+        step.trace.reconciled.active_ship,
+        Some(authorized_ship.clone())
+    );
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::Merge(binding))
+                if binding.ship_candidate() == &authorized_ship.id
+        )),
+        "expected a merge action for the ship candidate, got {:?}",
+        step.actions()
+    );
+    let criteria = satisfied_criteria(&authorized);
+    let eligibility = ship_eligibility(
+        &authorized,
+        &authorized_ship,
+        "source-commit".into(),
+        &criteria,
+    );
+    assert!(matches!(eligibility, ShipEligibility::Eligible(_)));
+    let persisted = thala_testkit::builders::persist_claim_facts_for_test(&authorized)
+        .expect("persist ship candidate, approval, and gate evidence");
+    let persisted_ship = persisted
+        .ship_candidates
+        .iter()
+        .find(|candidate| candidate.id == authorized_ship.id)
+        .expect("SQLite projection retains the eligible ship candidate");
+    assert_eq!(
         ship_eligibility(
-            &authorized,
-            &authorized_ship,
+            &persisted,
+            persisted_ship,
             "source-commit".into(),
-            &satisfied_criteria(&authorized)
+            &criteria
         ),
-        ShipEligibility::Eligible(_)
-    ));
+        eligibility,
+        "SQLite reload preserves the concrete eligibility result"
+    );
 }
 
 #[test]
@@ -897,10 +968,11 @@ fn development_ship_gate_evidence(
         producer: EvidenceProducer::Gate {
             identity: gate.identity(),
         },
-        criteria: BTreeSet::from([AcceptanceCriterionId::from(if gate_id == "conventions" {
-            "AC-4"
-        } else {
-            "AC-5"
+        criteria: BTreeSet::from([AcceptanceCriterionId::from(match gate_id {
+            "conventions" => "AC-4",
+            "preflight-ci" => "AC-5",
+            "integration" => "AC-3",
+            _ => unreachable!("development fixture gate has a criterion"),
         })]),
         required_surfaces: ship
             .surfaces(&facts.candidates[0], facts.spec.content_digest())

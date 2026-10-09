@@ -14,7 +14,7 @@ use thala_domain::git_operation::{
     GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, ResyncReceipt,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
+    AcceptanceCriterionId, BudgetId, BuildId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
     LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
@@ -186,6 +186,41 @@ fn insert_origin_result(
         attempt: 1,
     };
     job.persona = thala_domain::persona::Persona::Reviewer;
+    job.agent_model = evidence.provenance.agent_model.clone();
+    match &evidence.subject {
+        EvidenceSubject::Candidate(candidate) => {
+            job.input.candidate_input = Some(candidate.clone());
+            job.input.ship_candidate_input = None;
+        }
+        EvidenceSubject::ShipCandidate(ship_candidate) => {
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = Some(ship_candidate.clone());
+        }
+        EvidenceSubject::CandidatePair { left, right } => {
+            let left_build = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == left)
+                .map(|candidate| BuildId::of_candidate(&candidate.identity).0);
+            let right_build = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == right)
+                .map(|candidate| BuildId::of_candidate(&candidate.identity).0);
+            if let (Some(left_build), Some(right_build)) = (left_build, right_build) {
+                job.input.seed_inputs = std::collections::BTreeMap::from([
+                    ("left".into(), left_build),
+                    ("right".into(), right_build),
+                ]);
+            }
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = None;
+        }
+        EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => {
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = None;
+        }
+    }
     job.reservation = ReservationId::from(format!("evidence-reservation-{suffix}"));
     let runtime = RuntimeEnvelope {
         runtime_instance_id: format!("evidence-runtime-{suffix}"),
@@ -432,6 +467,76 @@ fn adopt_plan_rejects_missing_plan_review_on_high_risk() {
 }
 
 #[test]
+fn m2_adv_03_uncompleted_builder_cannot_supply_plan_review() {
+    let mut input = ClaimFactsBuilder::scenario_a();
+    input.authorization.require_plan_review_on_risk = true;
+    input
+        .plan
+        .as_mut()
+        .unwrap()
+        .planning_risk
+        .privileged_git_operation = true;
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+    let plan = facts.plan.as_ref().unwrap();
+
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = JobRef {
+        job: JobId::from("uncompleted-builder-plan-review"),
+        attempt: 1,
+    };
+    origin.persona = thala_domain::persona::Persona::Builder;
+    origin.input.candidate_input = None;
+    origin.input.ship_candidate_input = None;
+    thala_store::write::insert_job(&connection, &origin).unwrap();
+    let result_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![origin.r#ref.job.as_ref(), origin.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result_count, 0);
+
+    let mut fake_review = facts.evidence[0].clone();
+    fake_review.id = EvidenceId::from("uncompleted-builder-plan-review-evidence");
+    fake_review.subject = EvidenceSubject::Plan {
+        plan: plan.id.clone(),
+        revision: plan.revision,
+    };
+    fake_review.producer = EvidenceProducer::Reviewer { round: 1 };
+    fake_review.origin = origin.r#ref.clone();
+    fake_review.provenance.agent_model = origin.agent_model.clone();
+    fake_review.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    fake_review.accepted = true;
+    assert!(matches!(
+        thala_store::write::insert_evidence(&connection, &fake_review),
+        Err(StoreError::InvalidData(message)) if message == "builder 不可自行產生 evidence"
+    ));
+
+    fake_review.accepted = false;
+    thala_store::write::insert_evidence(&connection, &fake_review).unwrap();
+    assert!(thala_store::write::accept_evidence(&connection, &fake_review.id).is_err());
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-uncompleted-builder-plan-review",
+        Some(fake_review.id),
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            true
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("PlanReviewMissing"))
+    );
+    assert_plan_revision_remains_unadopted(&connection, plan);
+}
+
+#[test]
 fn plan_adopted_with_review_writes_reviewer_evidence_id() {
     let (connection, facts) = seeded_facts();
     let plan = facts.plan.as_ref().unwrap();
@@ -444,7 +549,18 @@ fn plan_adopted_with_review_writes_reviewer_evidence_id() {
     review.producer = EvidenceProducer::Reviewer { round: 1 };
     review.accepted = true;
     review.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut review,
+        "plan-review-binding",
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        None,
+    );
     thala_store::write::insert_evidence(&connection, &review).unwrap();
+    thala_store::write::accept_evidence(&connection, &review.id).unwrap();
     let decision = plan_adoption_decision(
         &facts.claim.id,
         plan,

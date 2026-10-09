@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use thala_domain::candidate::{AcceptanceRecord, Candidate, CandidateIdentity, CandidateOrigin};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::{GateIdentity, GateRecord};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
-use thala_domain::ids::{JobId, OperationId, Seq};
+use thala_domain::ids::{BuildId, JobId, OperationId, Seq};
 use thala_domain::job::{Job, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -256,6 +257,8 @@ pub fn write_claim_facts_fixture_with_gate_records(
         {
             let accepted_seq = thala_store::write::insert_evidence_pending(connection, evidence)?;
             reserved_evidence.push((evidence.id.clone(), accepted_seq));
+        } else if evidence.accepted {
+            thala_store::write::insert_evidence_fixture_accepted(connection, evidence)?;
         } else {
             thala_store::write::insert_evidence(connection, evidence)?;
         }
@@ -326,6 +329,16 @@ pub fn write_claim_facts_fixture_with_gate_records(
         return Ok(materialized);
     }
     let loaded = thala_store::facts::load_claim_facts(connection, &materialized.claim.id)?;
+    if let Err(diff) = compare_fixture_round_trip(
+        &materialized.candidates,
+        &loaded.candidates,
+        &materialized.git_operations,
+        &loaded.git_operations,
+        &materialized.pending_results,
+        &loaded.pending_results,
+    ) {
+        panic!("fixture round-trip 不符：{diff}");
+    }
     materialized.observed_seq = loaded.observed_seq;
     materialized.candidates = loaded.candidates;
     materialized.git_operations = loaded.git_operations;
@@ -469,6 +482,257 @@ fn operation_materializes_candidate(operation: &GitOperation) -> bool {
     )
 }
 
+pub(crate) fn compare_fixture_round_trip(
+    expected_candidates: &[Candidate],
+    loaded_candidates: &[Candidate],
+    expected_operations: &[GitOperation],
+    loaded_operations: &[GitOperation],
+    expected_results: &[JobResult],
+    loaded_results: &[JobResult],
+) -> Result<(), String> {
+    let expected_candidate_ids = expected_candidates
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .collect::<BTreeSet<_>>();
+    let candidates_with_receipt_children = loaded_candidates
+        .iter()
+        .filter(|candidate| {
+            expected_candidate_ids.contains(&candidate.id)
+                || !candidate_materialized_by_success_receipt(
+                    candidate,
+                    expected_candidates,
+                    expected_operations,
+                )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut differences = Vec::new();
+    if let Some(diff) = compare_records(
+        "candidates",
+        expected_candidates,
+        &candidates_with_receipt_children,
+        |candidate| candidate.id.to_string(),
+        |candidate| {
+            if let Some(accepted) = candidate.accepted.as_mut() {
+                accepted.seq = Seq(0);
+            }
+        },
+    ) {
+        differences.push(diff);
+    }
+    if let Some(diff) = compare_records(
+        "git_operations",
+        expected_operations,
+        loaded_operations,
+        |operation| operation.id.to_string(),
+        |operation| {
+            operation.requested_seq = Seq(0);
+            if let Some(result) = operation.result.as_mut() {
+                match result {
+                    GitOperationResult::Succeeded { completed_seq, .. }
+                    | GitOperationResult::Failed { completed_seq, .. } => {
+                        *completed_seq = Seq(0);
+                    }
+                }
+            }
+        },
+    ) {
+        differences.push(diff);
+    }
+    if let Some(diff) = compare_records(
+        "pending_results",
+        expected_results,
+        loaded_results,
+        |result| format!("{}#{}", result.binding.job.job, result.binding.job.attempt),
+        |result| result.result_seq = Seq(0),
+    ) {
+        differences.push(diff);
+    }
+    if differences.is_empty() {
+        Ok(())
+    } else {
+        Err(differences.join("; "))
+    }
+}
+
+fn compare_records<T, Key, Normalize>(
+    name: &str,
+    expected: &[T],
+    actual: &[T],
+    key: Key,
+    normalize: Normalize,
+) -> Option<String>
+where
+    T: Clone + PartialEq,
+    Key: Fn(&T) -> String,
+    Normalize: Fn(&mut T),
+{
+    let mut expected = expected.to_vec();
+    let mut actual = actual.to_vec();
+    expected.iter_mut().for_each(&normalize);
+    actual.iter_mut().for_each(&normalize);
+    expected.sort_by_key(&key);
+    actual.sort_by_key(&key);
+
+    let expected_by_key = expected
+        .iter()
+        .map(|record| (key(record), record))
+        .collect::<BTreeMap<_, _>>();
+    let actual_by_key = actual
+        .iter()
+        .map(|record| (key(record), record))
+        .collect::<BTreeMap<_, _>>();
+    let missing = expected_by_key
+        .keys()
+        .filter(|record_key| !actual_by_key.contains_key(*record_key))
+        .cloned()
+        .collect::<Vec<_>>();
+    let added = actual_by_key
+        .keys()
+        .filter(|record_key| !expected_by_key.contains_key(*record_key))
+        .cloned()
+        .collect::<Vec<_>>();
+    let changed = expected_by_key
+        .iter()
+        .filter(|(record_key, expected)| {
+            actual_by_key
+                .get(*record_key)
+                .is_some_and(|actual| *actual != **expected)
+        })
+        .map(|(record_key, _)| record_key.clone())
+        .collect::<Vec<_>>();
+    (missing.len() + added.len() + changed.len() > 0)
+        .then(|| format!("{name}: missing={missing:?}, added={added:?}, changed={changed:?}"))
+}
+
+fn candidate_materialized_by_success_receipt(
+    candidate: &Candidate,
+    expected_candidates: &[Candidate],
+    operations: &[GitOperation],
+) -> bool {
+    let Some(accepted) = candidate.accepted.as_ref() else {
+        return false;
+    };
+    let Some(operation_id) = accepted.by_operation.as_ref() else {
+        return false;
+    };
+    let Some(operation) = operations
+        .iter()
+        .find(|operation| operation.id == *operation_id && operation.claim == candidate.claim)
+    else {
+        return false;
+    };
+    let Some(GitOperationResult::Succeeded { completed_seq, .. }) = operation.result.as_ref()
+    else {
+        return false;
+    };
+    let (CandidateOrigin::Resync { from, .. } | CandidateOrigin::Archive { from }) =
+        &candidate.lineage.origin
+    else {
+        return false;
+    };
+    if candidate.lineage.parent.as_ref() != Some(from) {
+        return false;
+    }
+    let Some(parent) = expected_candidates
+        .iter()
+        .find(|parent| parent.id == *from && parent.claim == candidate.claim)
+    else {
+        return false;
+    };
+    let Some(parent_acceptance) = parent.accepted.as_ref() else {
+        return false;
+    };
+    let (identity, expected_origin) = match (
+        &candidate.lineage.origin,
+        operation.kind,
+        operation.result.as_ref(),
+    ) {
+        (
+            CandidateOrigin::Resync { new_base, .. },
+            GitOperationKind::Resync,
+            Some(GitOperationResult::Succeeded {
+                resync: Some(receipt),
+                archive: None,
+                ..
+            }),
+        ) => {
+            let Some(target) = operation.expected_target.as_ref() else {
+                return false;
+            };
+            if new_base != &target.commit {
+                return false;
+            }
+            let CandidateIdentity::Git { work_diff, .. } = &parent.identity else {
+                return false;
+            };
+            if work_diff != &receipt.work_diff {
+                return false;
+            }
+            (
+                CandidateIdentity::Git {
+                    tree: receipt.tree.clone(),
+                    base: target.commit.clone(),
+                    work_diff: receipt.work_diff.clone(),
+                },
+                CandidateOrigin::Resync {
+                    from: from.clone(),
+                    new_base: target.commit.clone(),
+                },
+            )
+        }
+        (
+            CandidateOrigin::Archive { .. },
+            GitOperationKind::Archive,
+            Some(GitOperationResult::Succeeded {
+                archive: Some(receipt),
+                resync: None,
+                ..
+            }),
+        ) => {
+            let CandidateIdentity::Git { base, .. } = &parent.identity else {
+                return false;
+            };
+            (
+                CandidateIdentity::Git {
+                    tree: receipt.tree.clone(),
+                    base: base.clone(),
+                    work_diff: receipt.work_diff.clone(),
+                },
+                CandidateOrigin::Archive { from: from.clone() },
+            )
+        }
+        _ => return false,
+    };
+    let Ok(acceptance) = AcceptanceRecord::new(
+        None,
+        Some(operation.id.clone()),
+        *completed_seq,
+        parent_acceptance.checks.clone(),
+    ) else {
+        return false;
+    };
+    let expected = Candidate::new(
+        parent.claim.clone(),
+        identity,
+        parent.spec_version,
+        thala_domain::candidate::Lineage {
+            parent: Some(parent.id.clone()),
+            origin: expected_origin,
+        },
+        Some(acceptance),
+    );
+    let mut expected = expected;
+    let mut loaded = candidate.clone();
+    if let Some(acceptance) = expected.accepted.as_mut() {
+        acceptance.seq = Seq(0);
+    }
+    if let Some(acceptance) = loaded.accepted.as_mut() {
+        acceptance.seq = Seq(0);
+    }
+    loaded == expected
+}
+
 fn persisted_sequence(connection: &Connection) -> Result<Seq, StoreError> {
     let value: i64 = connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -545,6 +809,70 @@ fn add_evidence_origin_jobs_and_results(facts: &mut ClaimFacts) -> Result<(), St
         if facts.jobs.iter().any(|job| job.r#ref == evidence.origin) {
             continue;
         }
+        let (candidate_input, ship_candidate_input, seed_inputs, expected_build) =
+            match &evidence.subject {
+                thala_domain::evidence::EvidenceSubject::Candidate(candidate_id) => {
+                    let candidate = facts
+                        .candidates
+                        .iter()
+                        .find(|candidate| &candidate.id == candidate_id)
+                        .ok_or_else(|| {
+                            StoreError::InvalidData(format!(
+                                "evidence origin job candidate input 不存在：{candidate_id}"
+                            ))
+                        })?;
+                    (
+                        Some(candidate_id.clone()),
+                        None,
+                        BTreeMap::new(),
+                        Some(BuildId::of_candidate(&candidate.identity)),
+                    )
+                }
+                thala_domain::evidence::EvidenceSubject::ShipCandidate(ship_candidate_id) => {
+                    let ship_candidate = facts
+                        .ship_candidates
+                        .iter()
+                        .find(|ship_candidate| &ship_candidate.id == ship_candidate_id)
+                        .ok_or_else(|| {
+                            StoreError::InvalidData(format!(
+                            "evidence origin job ship candidate input 不存在：{ship_candidate_id}"
+                        ))
+                        })?;
+                    (
+                        None,
+                        Some(ship_candidate_id.clone()),
+                        BTreeMap::new(),
+                        Some(BuildId::of_integration_tree(&ship_candidate.result_tree)),
+                    )
+                }
+                thala_domain::evidence::EvidenceSubject::CandidatePair { left, right } => {
+                    let build = |candidate_id: &thala_domain::ids::CandidateId| {
+                        facts
+                            .candidates
+                            .iter()
+                            .find(|candidate| &candidate.id == candidate_id)
+                            .map(|candidate| BuildId::of_candidate(&candidate.identity).0)
+                            .ok_or_else(|| {
+                                StoreError::InvalidData(format!(
+                                "evidence origin job candidate pair input 不存在：{candidate_id}"
+                            ))
+                            })
+                    };
+                    (
+                        None,
+                        None,
+                        BTreeMap::from([
+                            ("left".to_owned(), build(left)?),
+                            ("right".to_owned(), build(right)?),
+                        ]),
+                        None,
+                    )
+                }
+                thala_domain::evidence::EvidenceSubject::Spec(_)
+                | thala_domain::evidence::EvidenceSubject::Plan { .. } => {
+                    (None, None, BTreeMap::new(), None)
+                }
+            };
         let stage = thala_domain::ids::StageId::from("fixture-evidence-origin");
         let runtime = RuntimeEnvelope {
             runtime_instance_id: format!(
@@ -567,11 +895,11 @@ fn add_evidence_origin_jobs_and_results(facts: &mut ClaimFacts) -> Result<(), St
             input: thala_domain::job::InputManifest {
                 skill_list_digest,
                 required_skill_digests: BTreeSet::new(),
-                seed_inputs: BTreeMap::new(),
-                candidate_input: None,
-                ship_candidate_input: None,
+                seed_inputs,
+                candidate_input,
+                ship_candidate_input,
                 memory_bundle: None,
-                expected_build: None,
+                expected_build,
             },
             reservation: thala_domain::ids::ReservationId::from(format!(
                 "fixture-{}-{}",
@@ -695,4 +1023,87 @@ fn persist_queue(connection: &Connection, facts: &ClaimFacts) -> Result<(), Stor
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compare_fixture_round_trip;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
+    use thala_domain::digest::Digest;
+    use thala_domain::ids::{ClaimId, CommitId, JobId, Seq, TreeId, WorkDiffId};
+    use thala_domain::job::{JobOutcome, JobRef, JobResult, JobResultBinding};
+
+    fn candidate(tree: &str) -> Candidate {
+        Candidate::new(
+            ClaimId::from("claim"),
+            CandidateIdentity::Git {
+                tree: TreeId::from(tree),
+                base: CommitId::from("base"),
+                work_diff: WorkDiffId::from("diff"),
+            },
+            1,
+            Lineage {
+                parent: None,
+                origin: CandidateOrigin::Imported,
+            },
+            None,
+        )
+    }
+
+    fn result() -> JobResult {
+        JobResult {
+            binding: JobResultBinding {
+                job: JobRef {
+                    job: JobId::from("result-job"),
+                    attempt: 1,
+                },
+                stage_contract_digest: Digest([1; 32]),
+                input_manifest_digest: Digest([2; 32]),
+                runtime_instance_id: "runtime".into(),
+                resolved_agent_model: AgentModel {
+                    harness: "test-harness".into(),
+                    model: "test-model".into(),
+                },
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(17),
+            terminal_exit: Some(0),
+        }
+    }
+
+    #[test]
+    fn m2_adv_15_fixture_round_trip_reports_missing_result_and_changed_candidate_identity() {
+        let expected_candidate = candidate("tree-a");
+        let expected_result = result();
+        let missing_result = compare_fixture_round_trip(
+            std::slice::from_ref(&expected_candidate),
+            std::slice::from_ref(&expected_candidate),
+            &[],
+            &[],
+            std::slice::from_ref(&expected_result),
+            &[],
+        )
+        .expect_err("a missing loaded result must fail round-trip comparison");
+        assert!(missing_result.contains("pending_results"));
+        assert!(missing_result.contains("result-job#1"));
+
+        let changed_candidate = candidate("tree-b");
+        let changed_identity = compare_fixture_round_trip(
+            std::slice::from_ref(&expected_candidate),
+            std::slice::from_ref(&changed_candidate),
+            &[],
+            &[],
+            std::slice::from_ref(&expected_result),
+            std::slice::from_ref(&expected_result),
+        )
+        .expect_err("a changed candidate identity must fail round-trip comparison");
+        assert!(changed_identity.contains("candidates"));
+        assert!(changed_identity.contains(expected_candidate.id.as_ref()));
+        assert!(changed_identity.contains(changed_candidate.id.as_ref()));
+    }
 }

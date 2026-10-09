@@ -800,6 +800,10 @@ pub enum DomainError {
     ManifestPathInvalid { path: String },
     #[error("acceptance 必須恰由一個 job 或一個 git 操作建立")]
     AcceptanceSourceInvalid,
+    #[error("evidence 的 subject 不是來源 job 的輸入")]
+    EvidenceSubjectNotJobInput,
+    #[error("evidence 的 provenance 與來源 job 不符")]
+    EvidenceProvenanceMismatch,
 }
 
 #[cfg(test)]

@@ -665,6 +665,7 @@ fn s5_5_preferred_on_non_pair_subject_rejected() {
             &origin,
             &[(result, ResultAcceptance::Applied)],
             &facts.gates,
+            &facts.candidates,
         ),
         Err(DomainError::EvidenceVerdictSubjectMismatch)
     );

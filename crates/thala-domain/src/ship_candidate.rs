@@ -460,13 +460,31 @@ fn eligibility_context(
         .as_ref()
         .map(|plan| plan.gate_pins.iter().map(|pin| pin.identity()).collect())
         .unwrap_or_default();
-    let required_integration_gates = facts
+    let required_integration_gates: BTreeSet<GateIdentity> = facts
         .gates
         .iter()
         .filter(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree))
         .map(|gate| gate.identity())
         .filter(|identity| pinned_gates.contains(identity))
         .collect();
+    let mut integration_evidence = facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.accepted
+                && evidence.subject == EvidenceSubject::ShipCandidate(sc.id.clone())
+                && matches!(
+                    evidence.producer,
+                    EvidenceProducer::Gate { identity }
+                        if required_integration_gates.contains(&identity)
+                )
+        })
+        .collect::<Vec<_>>();
+    let use_evidence_seq =
+        crate::next_step::evidence_order_sequence_complete(facts, &integration_evidence);
+    integration_evidence.sort_by_key(|evidence| {
+        crate::next_step::evidence_order(facts, evidence, use_evidence_seq)
+    });
     let source_candidate = facts
         .candidates
         .iter()
@@ -523,7 +541,7 @@ fn eligibility_context(
         required_integration_gates,
         required_ship_gate_blockers,
         selection_missing,
-        integration_evidence: facts.evidence.clone(),
+        integration_evidence: integration_evidence.into_iter().cloned().collect(),
         current_surfaces,
         pinned_gates,
         approval,
@@ -628,20 +646,24 @@ fn latest_integration_evidence_passes(
     current_surfaces: &SubjectSurfaces,
     pinned_gates: &[GateIdentity],
 ) -> bool {
-    facts
+    let mut evidence = facts
         .evidence
         .iter()
-        .rev()
-        .find(|evidence| {
+        .filter(|evidence| {
             evidence.accepted
                 && evidence.subject == EvidenceSubject::ShipCandidate(sc.id.clone())
                 && evidence.producer == (EvidenceProducer::Gate { identity: gate })
+                && integration_evidence_applicability(evidence, sc, current_surfaces, pinned_gates)
+                    == Applicability::Applicable
         })
-        .is_some_and(|evidence| {
-            integration_evidence_applicability(evidence, sc, current_surfaces, pinned_gates)
-                == Applicability::Applicable
-                && matches!(evidence.verdict, EvidenceVerdict::Pass)
-        })
+        .collect::<Vec<_>>();
+    let use_evidence_seq = crate::next_step::evidence_order_sequence_complete(facts, &evidence);
+    evidence.sort_by_key(|evidence| {
+        crate::next_step::evidence_order(facts, evidence, use_evidence_seq)
+    });
+    evidence
+        .last()
+        .is_some_and(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
 }
 
 fn integration_evidence_applicability(
@@ -886,40 +908,11 @@ fn latest_ship_gate_evidence<'a>(
                     == Applicability::Applicable
         })
         .collect::<Vec<_>>();
-    let use_evidence_seq = evidence
-        .iter()
-        .all(|evidence| facts.evidence_seq.contains_key(&evidence.id));
-    evidence.sort_by_key(|evidence| ship_evidence_order(facts, evidence, use_evidence_seq));
+    let use_evidence_seq = crate::next_step::evidence_order_sequence_complete(facts, &evidence);
+    evidence.sort_by_key(|evidence| {
+        crate::next_step::evidence_order(facts, evidence, use_evidence_seq)
+    });
     evidence.into_iter().last()
-}
-
-fn ship_evidence_order(
-    facts: &ClaimFacts,
-    evidence: &Evidence,
-    use_evidence_seq: bool,
-) -> (u64, EvidenceId) {
-    if use_evidence_seq {
-        if let Some(seq) = facts.evidence_seq.get(&evidence.id) {
-            return (seq.0, evidence.id.clone());
-        }
-    }
-    let result_seq = facts
-        .pending_results
-        .iter()
-        .filter(|result| result.binding.job == evidence.origin)
-        .map(|result| result.result_seq.0)
-        .max();
-    let accepted_seq = facts
-        .candidates
-        .iter()
-        .filter_map(|candidate| candidate.accepted.as_ref())
-        .filter(|accepted| accepted.by_job.as_ref() == Some(&evidence.origin))
-        .map(|accepted| accepted.seq.0)
-        .max();
-    (
-        result_seq.or(accepted_seq).unwrap_or_default(),
-        evidence.id.clone(),
-    )
 }
 
 fn has_current_selection(facts: &ClaimFacts) -> bool {
@@ -1096,6 +1089,7 @@ mod tests {
     use crate::ids::{ClaimId, JobId, WorkDiffId};
     use crate::job::JobRef;
     use crate::persona::Persona;
+    use crate::spec::AcceptanceCriterion;
     use crate::workflow::WorkflowKind;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -1566,6 +1560,92 @@ mod tests {
             ShipEligibility::Eligible(binding)
                 if binding.integration_evidence() == [EvidenceId("newest-pass".into())]
         ));
+    }
+
+    #[test]
+    fn m2_adv_11_ship_and_criterion_use_sequence_order_after_vector_permutation() {
+        let sc = ship(false);
+        let mut facts = facts_for(&sc);
+        facts.ship_candidates.push(sc.clone());
+        let gate = integration_gate(&mut facts, "integration-sequence", true);
+        let criterion = AcceptanceCriterion {
+            id: AcceptanceCriterionId::from("AC-INTEGRATION-SEQUENCE"),
+            statement: "integration passes".into(),
+            verification: crate::spec::VerificationKind::MachineGate {
+                gate: crate::ids::GateId::from("integration-sequence"),
+            },
+            gherkin: Vec::new(),
+        };
+        facts.spec.acceptance_criteria = vec![criterion.clone()];
+        let stage = crate::plan::Stage {
+            id: crate::ids::StageId::from("integration-stage"),
+            persona: Persona::Reviewer,
+            inputs: vec![crate::plan::StageInput::ShipCandidate],
+            outputs: vec![crate::plan::StageOutput::Evidence {
+                gate: crate::ids::GateId::from("integration-sequence"),
+            }],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        };
+        let plan = facts.plan.as_mut().unwrap();
+        plan.stages = vec![stage.clone()];
+        plan.acceptance_mapping.insert(
+            criterion.id.clone(),
+            crate::plan::AcceptanceProducer::Stage(stage.id),
+        );
+
+        let mut old_failure = integration(&sc, false, true);
+        old_failure.id = EvidenceId::from("old-failure-seq-10");
+        old_failure.producer = EvidenceProducer::Gate { identity: gate };
+        old_failure.criteria.insert(criterion.id.clone());
+        let mut new_pass = integration(&sc, true, true);
+        new_pass.id = EvidenceId::from("new-pass-seq-20");
+        new_pass.producer = EvidenceProducer::Gate { identity: gate };
+        new_pass.criteria.insert(criterion.id.clone());
+        facts.evidence = vec![new_pass.clone(), old_failure.clone()];
+        facts.evidence_seq = BTreeMap::from([
+            (old_failure.id.clone(), Seq(10)),
+            (new_pass.id.clone(), Seq(20)),
+        ]);
+
+        let evaluate_with_active_ship = |facts: &ClaimFacts| {
+            let mut reconciled = crate::next_step::reconcile_from_facts(facts);
+            reconciled.active_ship = Some(sc.clone());
+            crate::next_step::evaluate_criteria(
+                facts,
+                &reconciled,
+                &crate::next_step::DefinitionStatus {
+                    ok: true,
+                    problems: Vec::new(),
+                    low_confidence: Vec::new(),
+                },
+            )
+        };
+        let original_criteria = evaluate_with_active_ship(&facts);
+        assert!(matches!(
+            original_criteria[0].verdict,
+            CriterionVerdict::Satisfied { .. }
+        ));
+        let original_ship = ship_eligibility(
+            &facts,
+            &sc,
+            facts.merge_queue.current_tip.clone(),
+            &original_criteria,
+        );
+        assert!(matches!(original_ship, ShipEligibility::Eligible(_)));
+
+        let mut permuted = facts.clone();
+        permuted.evidence.reverse();
+        assert_eq!(evaluate_with_active_ship(&permuted), original_criteria);
+        assert_eq!(
+            ship_eligibility(
+                &permuted,
+                &sc,
+                permuted.merge_queue.current_tip.clone(),
+                &original_criteria,
+            ),
+            original_ship
+        );
     }
 
     #[test]

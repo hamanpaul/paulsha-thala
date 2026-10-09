@@ -4394,6 +4394,7 @@ fn add_admissible_unit_result(
         &origin,
         &[(result.clone(), acceptance)],
         &facts.gates,
+        &facts.candidates,
     )
     .is_ok();
     facts.jobs.push(origin);

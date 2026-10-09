@@ -1,11 +1,11 @@
 use crate::authorization::AgentModel;
-use crate::candidate::{CandidateOrigin, SubjectSurfaces, Surface};
+use crate::candidate::{Candidate, CandidateOrigin, SubjectSurfaces, Surface};
 use crate::digest::Digest;
 use crate::gate::Gate;
 use crate::gate::GateIdentity;
 use crate::ids::{
-    AcceptanceCriterionId, CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, PlanId,
-    Seq, ShipCandidateId, SpecVersionRef,
+    AcceptanceCriterionId, BuildId, CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString,
+    PlanId, Seq, ShipCandidateId, SpecVersionRef,
 };
 use crate::job::{Job, JobOutcome, JobRef, JobResult, ResultAcceptance};
 use crate::persona::Persona;
@@ -203,6 +203,7 @@ pub fn evidence_admissible(
     origin: &Job,
     results: &[(JobResult, ResultAcceptance)],
     gates: &[Gate],
+    candidates: &[Candidate],
 ) -> Result<(), DomainError> {
     if origin.persona == Persona::Builder || ev.provenance.persona == Persona::Builder {
         return Err(DomainError::EvidenceBuilderOrigin);
@@ -232,6 +233,36 @@ pub fn evidence_admissible(
         evidence_surfaces_complete(ev, gate)?;
     }
     validate_subject_verdict(&ev.subject, &ev.verdict)?;
+    let subject_is_job_input = match &ev.subject {
+        EvidenceSubject::Candidate(candidate) => {
+            origin.input.candidate_input.as_ref() == Some(candidate)
+        }
+        EvidenceSubject::ShipCandidate(ship_candidate) => {
+            origin.input.ship_candidate_input.as_ref() == Some(ship_candidate)
+        }
+        EvidenceSubject::CandidatePair { left, right } => {
+            let candidate_build = |id: &CandidateId| {
+                candidates
+                    .iter()
+                    .find(|candidate| &candidate.id == id)
+                    .map(|candidate| BuildId::of_candidate(&candidate.identity).0)
+            };
+            let left_build = candidate_build(left);
+            let right_build = candidate_build(right);
+            left_build.is_some_and(|build| origin.input.seed_inputs.get("left") == Some(&build))
+                && right_build
+                    .is_some_and(|build| origin.input.seed_inputs.get("right") == Some(&build))
+        }
+        EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => {
+            origin.input.candidate_input.is_none() && origin.input.ship_candidate_input.is_none()
+        }
+    };
+    if !subject_is_job_input {
+        return Err(DomainError::EvidenceSubjectNotJobInput);
+    }
+    if ev.provenance.agent_model != origin.agent_model || ev.provenance.persona != origin.persona {
+        return Err(DomainError::EvidenceProvenanceMismatch);
+    }
     Ok(())
 }
 

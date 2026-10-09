@@ -368,7 +368,8 @@ fn c4_379_failed_result_cannot_yield_pass_evidence() {
             &pass,
             &job,
             &[(failed.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
     );
@@ -416,7 +417,8 @@ fn c4_379_failed_result_cannot_yield_pass_evidence() {
         &accepted,
         &positive_job,
         &[(completed.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
     let mut positive_facts = facts.clone();
@@ -466,7 +468,8 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
                 &pass,
                 &job,
                 &[(result, ResultAcceptance::Applied)],
-                &facts.gates
+                &facts.gates,
+                &facts.candidates
             ),
             Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
         );
@@ -496,7 +499,8 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
         &fail,
         &job,
         &[(result.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
 
@@ -576,7 +580,8 @@ fn c4_379_payload_verdict_is_not_evidence_verdict() {
             &evidence,
             &job,
             &[(result.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
     );
@@ -587,7 +592,8 @@ fn c4_379_payload_verdict_is_not_evidence_verdict() {
         &evidence,
         &job,
         &[(successful_result.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
 
@@ -772,7 +778,8 @@ fn c4_gate_evidence_unknown_identity_not_admissible() {
             &unknown,
             &job,
             &[(result.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceGateUnknown(
             match unknown.producer {
@@ -826,7 +833,8 @@ fn c4_gate_evidence_unknown_identity_not_admissible() {
         &known,
         &job,
         &[(result, ResultAcceptance::Applied)],
-        &known_gates
+        &known_gates,
+        &facts.candidates
     )
     .is_ok());
     assert_eq!(
@@ -890,7 +898,8 @@ fn c4_1289_gate_evidence_surfaces_must_be_covered() {
         &complete_evidence,
         complete_job,
         &[(complete_result.clone(), acceptance)],
-        &complete_facts.gates
+        &complete_facts.gates,
+        &complete_facts.candidates
     )
     .is_ok());
 
@@ -931,7 +940,8 @@ fn c4_1289_gate_evidence_surfaces_must_be_covered() {
                 incomplete,
                 origin,
                 &[(result.clone(), result_acceptance)],
-                &incomplete_facts.gates
+                &incomplete_facts.gates,
+                &incomplete_facts.candidates
             ),
             Err(thala_domain::ids::DomainError::EvidenceSurfacesIncomplete(
                 missing
@@ -985,7 +995,8 @@ fn c4_gate_evidence_without_surfaces_not_admissible() {
             &empty,
             &job,
             &[(result.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceSurfacesIncomplete(
             _
@@ -1689,7 +1700,8 @@ fn c4_1302_actual_equals_expected_applied() {
         &evidence,
         &job,
         &[(result.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
     facts.jobs.push(job);
@@ -1746,7 +1758,8 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
             &pending,
             &job,
             &[(result.clone(), accept_job_result(&job, &result))],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
     );

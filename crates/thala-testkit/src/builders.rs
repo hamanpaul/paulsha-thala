@@ -34,8 +34,8 @@ use thala_domain::job::{
 use thala_domain::merge_queue::MergeQueueView;
 use thala_domain::persona::Persona;
 use thala_domain::plan::{
-    validate_plan, AcceptanceProducer, GatePin, Plan, PlanValidation, PlanningRisk, Stage,
-    StageInput, StageOutput,
+    validate_plan, validate_plan_against_gates, AcceptanceProducer, GatePin, Plan, PlanValidation,
+    PlanValidationError, PlanningRisk, Stage, StageInput, StageOutput,
 };
 use thala_domain::ports::{GitHistoryPort, JudgmentPort, MergePreview, Relation};
 use thala_domain::resource::ResourceFacts;
@@ -1017,6 +1017,13 @@ impl ClaimFactsBuilder {
 /// 把 facts 的不變式集中斷言（proptest 生成器與情境 fixture 共用）：
 /// spec／workflow 有效、plan 不是 `Invalid`、evidence 與 ship candidate 指向存在的 candidate。
 pub fn assert_facts_well_formed(facts: &ClaimFacts) {
+    assert_facts_well_formed_with_plan_errors(facts, &[]);
+}
+
+fn assert_facts_well_formed_with_plan_errors(
+    facts: &ClaimFacts,
+    allowed_plan_errors: &[PlanValidationError],
+) {
     assert!(
         facts.spec.validate().is_ok(),
         "spec invalid: {:?}",
@@ -1029,8 +1036,14 @@ pub fn assert_facts_well_formed(facts: &ClaimFacts) {
     );
     let plan = facts.plan.as_ref().expect("fixtures always carry a plan");
     match validate_plan(plan, &facts.spec, &facts.workflow) {
-        PlanValidation::Valid | PlanValidation::ValidLowConfidence { .. } => {}
-        PlanValidation::Invalid(errors) => panic!("plan invalid: {errors:?}"),
+        PlanValidation::Valid | PlanValidation::ValidLowConfidence { .. } => assert!(
+            allowed_plan_errors.is_empty(),
+            "expected plan validation errors {allowed_plan_errors:?}, got a valid plan"
+        ),
+        PlanValidation::Invalid(errors) => assert_eq!(
+            errors, allowed_plan_errors,
+            "plan validation errors must match the explicitly allowed fixture errors"
+        ),
     }
     let candidate_ids: BTreeSet<&CandidateId> = facts
         .candidates
@@ -1238,7 +1251,43 @@ pub fn assert_both_paths(
     facts: &ClaimFacts,
     judgment: &dyn JudgmentPort,
 ) -> thala_domain::next_step::Derivation {
-    assert_both_paths_inner(facts, judgment, None, &[])
+    assert_both_paths_inner(facts, judgment, None, &[], &[])
+}
+
+/// Compare both derivation paths for a fixture whose plan has a specifically expected M2 gate
+/// validation error and only the listed M1 structural plan errors.
+pub fn assert_both_paths_with_plan_validation_error(
+    facts: &ClaimFacts,
+    expected_gate_error: PlanValidationError,
+    allowed_plan_errors: &[PlanValidationError],
+    judgment: &dyn JudgmentPort,
+) -> thala_domain::next_step::Derivation {
+    let plan = facts.plan.as_ref().expect("fixtures always carry a plan");
+    let skills = facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::SkillList(skills) => Some(skills),
+            _ => None,
+        })
+        .expect("fixtures always carry a skill-list snapshot");
+    let errors = validate_plan_against_gates(
+        plan,
+        None,
+        &facts.gates,
+        &facts.gate_sources,
+        &|_| true,
+        skills,
+        &facts.spec,
+        &facts.workflow,
+    )
+    .expect_err("fixture must exercise an invalid gate definition");
+    assert!(
+        errors.contains(&expected_gate_error),
+        "expected gate validation error {expected_gate_error:?} in {errors:?}"
+    );
+    assert_facts_well_formed_with_plan_errors(facts, allowed_plan_errors);
+    assert_both_paths_inner(facts, judgment, None, &[], allowed_plan_errors)
 }
 
 /// Compare the pure-facts and SQLite-loaded derivations against the same external Git history.
@@ -1248,7 +1297,7 @@ pub fn assert_both_paths_with_git(
     git: &dyn GitHistoryPort,
     judgment: &dyn JudgmentPort,
 ) -> thala_domain::next_step::Derivation {
-    assert_both_paths_inner(facts, judgment, Some(git), &[])
+    assert_both_paths_inner(facts, judgment, Some(git), &[], &[])
 }
 
 /// Compare both paths while materializing historical snapshots referenced by immutable job input.
@@ -1257,7 +1306,7 @@ pub fn assert_both_paths_with_snapshot_history(
     historical_snapshots: &[thala_domain::snapshot::Snapshot],
     judgment: &dyn JudgmentPort,
 ) -> thala_domain::next_step::Derivation {
-    assert_both_paths_inner(facts, judgment, None, historical_snapshots)
+    assert_both_paths_inner(facts, judgment, None, historical_snapshots, &[])
 }
 
 /// §13.8 wp5-dev-05：M1 的 git-aware fixture 以 builder 佔位 tip（例如 "T0"）填 `gate_sources`，事後才把 tip／候選
@@ -1285,8 +1334,9 @@ fn assert_both_paths_inner(
     judgment: &dyn JudgmentPort,
     git_override: Option<&dyn GitHistoryPort>,
     historical_snapshots: &[thala_domain::snapshot::Snapshot],
+    allowed_plan_errors: &[PlanValidationError],
 ) -> thala_domain::next_step::Derivation {
-    assert_facts_well_formed(facts);
+    assert_facts_well_formed_with_plan_errors(facts, allowed_plan_errors);
     // §13.8 wp5-dev-05：外部 SimGit 不認識的佔位 gate source 正規化為其 tip；沒有外部 git 時由 FactsGit
     // 把 facts 記錄的 gate 來源視為 target 歷史，不改 facts。
     let normalized = normalize_placeholder_gate_sources(facts, git_override);

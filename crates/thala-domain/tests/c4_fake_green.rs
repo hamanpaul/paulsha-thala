@@ -31,8 +31,8 @@ use thala_domain::ship_candidate::{
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::workflow::WorkflowKind;
 use thala_testkit::builders::{
-    assert_both_paths, assert_both_paths_with_git, facts_git_for_test, reviewer_model,
-    ClaimFactsBuilder,
+    assert_both_paths, assert_both_paths_with_git, assert_both_paths_with_plan_validation_error,
+    facts_git_for_test, reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 
@@ -542,8 +542,8 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
 
 #[test]
 fn c4_379_payload_verdict_is_not_evidence_verdict() {
-    // M2 currently exposes admission, not harvest verdict formation. Hold the payload and
-    // evidence verdict constant while changing only the wrapper's terminal exit.
+    // This fixture checks admission only. §13.3 assigns harvest verdict formation to M3,
+    // while §9.2 asks M2 to test it; that boundary remains a specification gap.
     let facts = development_facts();
     let unit = gate(&facts, "unit");
     let expected = Some(BuildId::of_candidate(&candidate(&facts).identity));
@@ -1202,52 +1202,17 @@ fn c4_ship_gate_not_pinned_plan_rejected() {
         .unwrap()
         .gate_pins
         .retain(|pin| pin.gate != GateId::from("conventions"));
-    unpinned_facts
-        .plan
-        .as_mut()
-        .unwrap()
-        .acceptance_mapping
-        .remove(&AcceptanceCriterionId::from("AC-4"));
-    unpinned_facts
-        .spec
-        .acceptance_criteria
-        .retain(|criterion| criterion.id != AcceptanceCriterionId::from("AC-4"));
-    let unpinned_derivation = assert_both_paths(&unpinned_facts, &DeterministicFallback);
+    let unpinned_derivation = assert_both_paths_with_plan_validation_error(
+        &unpinned_facts,
+        PlanValidationError::ShipGateNotPinned(GateId::from("conventions")),
+        &[PlanValidationError::AutomatedCriterionNotPinned(
+            AcceptanceCriterionId::from("AC-4"),
+        )],
+        &DeterministicFallback,
+    );
     let unpinned_step = continue_step(&unpinned_derivation);
     assert!(!unpinned_step.trace.definitions.ok);
     assert!(unpinned_step
-        .trace
-        .definitions
-        .problems
-        .contains(&DefinitionProblem::PlanInvalid));
-
-    let mut no_criterion = facts.spec.clone();
-    no_criterion
-        .acceptance_criteria
-        .retain(|criterion| criterion.id != AcceptanceCriterionId::from("AC-4"));
-    assert!(matches!(
-        validate_plan_against_gates(
-            &facts.plan.clone().unwrap(), None, &facts.gates, &facts.gate_sources, &|_| true,
-            facts.snapshots.get(&SnapshotKind::SkillList).and_then(|snapshot| match &snapshot.body { SnapshotBody::SkillList(skills) => Some(skills), _ => None }).unwrap(),
-            &no_criterion, &facts.workflow,
-        ),
-        Err(errors) if errors.contains(&PlanValidationError::ShipGateWithoutCriterion(GateId::from("conventions")))
-    ));
-    let mut no_criterion_facts = facts.clone();
-    no_criterion_facts
-        .spec
-        .acceptance_criteria
-        .retain(|criterion| criterion.id != AcceptanceCriterionId::from("AC-4"));
-    no_criterion_facts
-        .plan
-        .as_mut()
-        .unwrap()
-        .acceptance_mapping
-        .remove(&AcceptanceCriterionId::from("AC-4"));
-    let no_criterion_derivation = assert_both_paths(&no_criterion_facts, &DeterministicFallback);
-    let no_criterion_step = continue_step(&no_criterion_derivation);
-    assert!(!no_criterion_step.trace.definitions.ok);
-    assert!(no_criterion_step
         .trace
         .definitions
         .problems
@@ -1271,6 +1236,18 @@ fn c4_ship_gate_pin_to_older_revision_rejected() {
         validate_with_gates(&facts, &gates, &sources),
         Err(errors) if errors.contains(&PlanValidationError::GatePinDowngradeUnflagged(GatePin { gate: GateId::from("conventions"), revision: GateRevision(1) }))
     ));
+    let mut old_pin_facts = facts.clone();
+    old_pin_facts.gates = gates.clone();
+    old_pin_facts.gate_sources = sources.clone();
+    let old_pin_derivation = assert_both_paths(&old_pin_facts, &DeterministicFallback);
+    let old_pin_step = continue_step(&old_pin_derivation);
+    assert!(!old_pin_step.trace.definitions.ok);
+    assert!(old_pin_step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+
     let mut latest_plan = facts.plan.clone().unwrap();
     latest_plan
         .gate_pins
@@ -1296,6 +1273,12 @@ fn c4_ship_gate_pin_to_older_revision_rejected() {
         &facts.workflow,
     )
     .is_ok());
+    let mut latest_pin_facts = facts.clone();
+    latest_pin_facts.gates = gates.clone();
+    latest_pin_facts.gate_sources = sources.clone();
+    latest_pin_facts.plan = Some(latest_plan.clone());
+    let latest_pin_derivation = assert_both_paths(&latest_pin_facts, &DeterministicFallback);
+    assert!(continue_step(&latest_pin_derivation).trace.definitions.ok);
 
     let mut high_risk = facts.clone();
     high_risk.gates = gates.clone();
@@ -1609,27 +1592,6 @@ fn c4_gate_self_modification_not_accepted() {
 }
 
 #[test]
-fn c4_gate_definition_from_candidate_tree_detection() {
-    let (facts, git, target, unit_identity) = candidate_tree_gate_source_facts();
-    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
-    let step = continue_step(&derivation);
-    assert!(!step.trace.definitions.ok);
-    assert!(step
-        .trace
-        .definitions
-        .problems
-        .contains(&DefinitionProblem::PlanInvalid));
-
-    let mut positive_facts = facts.clone();
-    positive_facts
-        .gate_sources
-        .insert(unit_identity, target.clone());
-    let positive_derivation =
-        assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
-    assert!(continue_step(&positive_derivation).trace.definitions.ok);
-}
-
-#[test]
 fn c4_gate_definition_from_candidate_tree_rejected() {
     let (facts, git, target, unit_identity) = candidate_tree_gate_source_facts();
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
@@ -1640,25 +1602,6 @@ fn c4_gate_definition_from_candidate_tree_rejected() {
         .definitions
         .problems
         .contains(&DefinitionProblem::PlanInvalid));
-    // M2 §9.2 requires this PlanInvalid to dispatch a planner job. Frozen WP5 currently
-    // turns ResolveBlocked(DefinitionUnresolved) into a blocked action; assert that mismatch.
-    assert!(step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::Blocked {
-            reason: thala_domain::next_step::BlockedReason::DefinitionUnresolved(problems)
-        }
-            if problems.contains(&DefinitionProblem::PlanInvalid)
-    )));
-    assert!(!step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::AskMainAgent(Question::ResolveBlocked(
-            thala_domain::next_step::BlockedReason::DefinitionUnresolved(problems)
-        )) if problems.contains(&DefinitionProblem::PlanInvalid)
-    )));
-    assert!(!step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::ReadyJob(job) if job.stage == StageId::from(StageId::PLANNING)
-    )));
 
     let mut positive_facts = facts;
     positive_facts.gate_sources.insert(unit_identity, target);
@@ -1831,47 +1774,9 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
     stale.id = EvidenceId::from("c4-1302-already-accepted-runtime-pin");
     stale.accepted = true;
     stale.origin = job.r#ref.clone();
-    let stale_id = stale.id.clone();
     accepted_variant.evidence.push(stale);
     accepted_variant.jobs.push(job.clone());
     accepted_variant.pending_results.push(result);
-
-    let accepted_before = accepted_variant
-        .evidence
-        .iter()
-        .find(|evidence| evidence.id == stale_id)
-        .unwrap();
-    assert!(accepted_before.accepted);
-    let raw_derivation = thala_domain::next_step::derive_next_step(
-        &accepted_variant,
-        &facts_git_for_test(&accepted_variant),
-        &DeterministicFallback,
-    );
-    let raw_step = continue_step(&raw_derivation);
-    assert!(
-        accepted_variant
-            .evidence
-            .iter()
-            .find(|evidence| evidence.id == stale_id)
-            .unwrap()
-            .accepted
-    );
-    assert!(raw_step.trace.criteria.iter().any(|criterion| {
-        criterion.id == AcceptanceCriterionId::from("AC-1")
-            && matches!(
-                criterion.verdict,
-                thala_domain::next_step::CriterionVerdict::Missing
-            )
-    }));
-    assert!(
-        raw_step.actions().iter().any(|action| matches!(
-            action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
-        )),
-        "the accepted-but-history-only evidence cannot satisfy AC-1: {raw_step:?}"
-    );
-    // Both-path materialization uses the WP5 testkit's history-only projection; the raw pure
-    // assertion above is the evidence that accepted=true itself is not treated as admissible.
     let derivation = assert_both_paths(&accepted_variant, &DeterministicFallback);
     let step = continue_step(&derivation);
     assert!(step

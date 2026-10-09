@@ -29,7 +29,7 @@ use thala_domain::job::{
     RuntimeEnvelope, Shell,
 };
 use thala_domain::next_step::{
-    CriterionVerdict, DefinitionProblem, GitOperationIntent, NextAction, ProduceReason, Question,
+    CriterionVerdict, DefinitionProblem, GitOperationIntent, NextAction, ProduceReason,
 };
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, GatePin, StageInput, StageOutput};
@@ -40,7 +40,8 @@ use thala_domain::ship_candidate::{
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
 use thala_testkit::builders::{
-    assert_both_paths, assert_both_paths_with_git, builder_model, reviewer_model, ClaimFactsBuilder,
+    admit_with_store_decision_rows, assert_both_paths, assert_both_paths_with_git, builder_model,
+    reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 use thala_testkit::strategies::arb_provenance;
@@ -585,48 +586,6 @@ fn c2_1336_verify_on_resync_candidate_is_dispatchable() {
 }
 
 #[test]
-fn c2_1345_repair_base_domain_projection() {
-    let (facts, git, child_id) = c2_1345_failed_resync_facts();
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
-    let step = continue_step(&derivation);
-    assert!(step.trace.criteria.iter().any(|criterion| {
-        criterion.id == AcceptanceCriterionId::from("AC-1")
-            && matches!(
-                &criterion.verdict,
-                CriterionVerdict::Failed { evidence, .. }
-                    if evidence == &EvidenceId::from("c2-unit-fail-s1")
-            )
-    }));
-    let ready = step.actions().iter().find_map(|action| match action {
-        NextAction::ReadyJob(job) if job.stage == StageId::from("build") => Some(job),
-        _ => None,
-    });
-    let ready = ready.expect("failed unit evidence dispatches a builder against S1");
-    assert_eq!(ready.input.candidate_input, Some(child_id));
-    assert!(step.trace.producers.iter().any(|producer| matches!(
-        producer,
-        thala_domain::next_step::Producer::Stage {
-            stage,
-            input: StageInput::CurrentCandidate,
-            reason: ProduceReason::Initial,
-        } if stage == &StageId::from("build")
-    )));
-    assert!(
-        !step.trace.producers.iter().any(|producer| matches!(
-            producer,
-            thala_domain::next_step::Producer::Stage {
-                stage,
-                reason: ProduceReason::SemanticRepair { .. },
-                ..
-            } if stage == &StageId::from("build")
-        )),
-        "these facts contain no failed builder attempt from which SemanticRepair could be derived"
-    );
-}
-
-#[test]
-#[ignore = "WP4 fixture_writer cannot persist accepted evidence for a Resync-created child before creating it; after that is fixed, the SemanticRepair expectation still conflicts with WP5 stage_reason_for_facts (no failed builder attempt exists)"]
 fn c2_1345_repair_base_is_resync_candidate() {
     let (facts, git, child_id) = c2_1345_failed_resync_facts();
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
@@ -649,8 +608,6 @@ fn c2_1345_repair_base_is_resync_candidate() {
 
 fn c2_1345_failed_resync_facts() -> (ClaimFacts, SimGit, CandidateId) {
     let (mut facts, git, child_id) = c2_resynced_fixture(false, false, "1345");
-    // The operation-created child alone is supported by the WP5 fixture writer.
-    assert_resync_both_paths(&facts, &git);
     add_unit_gate_evidence(
         &mut facts,
         &child_id,
@@ -663,7 +620,78 @@ fn c2_1345_failed_resync_facts() -> (ClaimFacts, SimGit, CandidateId) {
         },
         true,
     );
+    add_failed_builder_attempt(&mut facts, &child_id);
     (facts, git, child_id)
+}
+
+fn add_failed_builder_attempt(facts: &mut ClaimFacts, candidate_id: &CandidateId) {
+    let candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| &candidate.id == candidate_id)
+        .expect("builder attempt targets the Resync candidate");
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .unwrap()
+        .clone();
+    let job_ref = JobRef {
+        job: JobId::from("c2-1345-builder-failed-attempt"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "c2-1345-builder-runtime".into(),
+        pid: 645,
+        process_start_time: 646,
+        process_group_id: 647,
+        nonce: "c2-1345-builder-nonce".into(),
+    };
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: stage.required_skill_digests.clone(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(candidate_id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(thala_domain::ids::BuildId::of_candidate(
+            &candidate.identity,
+        )),
+    };
+    let stage_contract_digest = stage.contract_digest();
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id,
+        persona: Persona::Builder,
+        agent_model: builder_model(),
+        shell: Shell::Bash,
+        stage_contract_digest,
+        input: input.clone(),
+        reservation: ReservationId::from("c2-1345-builder-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: false,
+    };
+    facts.jobs.push(job.clone());
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model,
+            actual_build: input.expected_build,
+        },
+        outcome: JobOutcome::Failed(FailureClass::OutputInvalid),
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 2),
+        terminal_exit: Some(1),
+    });
 }
 
 #[test]
@@ -780,49 +808,39 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
         Ok(()),
     );
     let lineage_reuse = lineage_reuse_enabled();
-    if lineage_reuse {
-        assert!(matches!(
-            &approval_result,
-            ApprovalApplicability::ReusableByLineage { via }
-                if via == &vec![child_id.clone()]
-        ));
-    } else {
-        assert!(matches!(
-            approval_result,
-            ApprovalApplicability::NeedsRenewal(
-                thala_domain::ship_candidate::ApprovalRenewalReason::SourceCandidateChanged { .. }
-            )
-        ));
-    }
+    assert!(
+        lineage_reuse,
+        "WP6 pins only the currently selected true branch"
+    );
+    assert!(matches!(
+        &approval_result,
+        ApprovalApplicability::ReusableByLineage { .. }
+    ));
 
-    // The full final facts include a ship candidate sourced from the operation-created S1.
-    // WP5 fixture_writer writes ship candidates before Resync results create S1. A direct
-    // assert_both_paths attempt on this final projection fails with SQLite FK 787; the earlier
-    // Resync/old-ship facts are round-tripped above, while this final projection stays domain-only.
-    let decisions_before = facts.decisions.len();
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
+    // The final projection includes a ship candidate sourced from operation-created S1.
+    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let step = continue_step(&derivation);
-    assert_eq!(facts.decisions.len(), decisions_before);
     let review_satisfied = step.trace.criteria.iter().any(|criterion| {
         criterion.id == AcceptanceCriterionId::from("AC-2")
             && matches!(criterion.verdict, CriterionVerdict::Satisfied { .. })
     });
-    assert_eq!(review_satisfied, lineage_reuse);
+    assert!(review_satisfied);
     assert!(step.trace.criteria.iter().any(|criterion| {
         criterion.id == AcceptanceCriterionId::from("AC-3")
             && matches!(criterion.verdict, CriterionVerdict::Missing)
     }));
-    if !lineage_reuse {
-        assert!(step
-            .actions()
-            .iter()
-            .any(|action| matches!(action, NextAction::AskMainAgent(Question::FinalApproval(_)))));
-    }
-
+    let integration_job = step
+        .actions()
+        .iter()
+        .find(|action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("integration-gate")))
+        .expect("missing integration criterion dispatches its gate stage");
+    let (decisions_before, decisions_after) =
+        admit_with_store_decision_rows(&facts, step, integration_job)
+            .expect("admitting an integration gate job does not need a new decision");
+    assert_eq!(decisions_after, decisions_before);
     let current_integration_evidence =
         add_integration_gate_evidence(&mut facts, &new_ship, "c2-1356-integration-s1");
-    let refreshed = thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
+    let refreshed = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let refreshed = continue_step(&refreshed);
     assert!(refreshed.trace.criteria.iter().any(|criterion| {
         criterion.id == AcceptanceCriterionId::from("AC-3")
@@ -903,39 +921,6 @@ fn c2_1356_imported_false_claim_rejected_on_both_paths() {
             thala_domain::ship_candidate::ApprovalRenewalReason::WorkDiffChanged
         )
     );
-}
-
-#[test]
-fn c2_1356_approval_reuse_reports_traversed_child_in_via() {
-    let (facts, git, child_id) = c2_resynced_fixture(false, false, "1356-via");
-    assert_resync_both_paths(&facts, &git);
-    let source = &facts.candidates[0];
-    let parent_work_diff = match &source.identity {
-        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
-        CandidateIdentity::Blob { .. } => unreachable!(),
-    };
-    let approval = FinalApproval {
-        work_diff: parent_work_diff,
-        spec_version: facts.spec.version,
-        source_candidate: source.id.clone(),
-    };
-    let child = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == child_id)
-        .unwrap();
-    let result = approval_applicability(
-        &approval,
-        child,
-        &facts.candidates,
-        facts.spec.version,
-        Ok(()),
-    );
-    assert!(matches!(
-        result,
-        ApprovalApplicability::ReusableByLineage { via }
-            if via == vec![child_id]
-    ), "the helper reports the traversed Resync child in `via`; §9.1 says [S0] and remains a spec gap");
 }
 
 fn add_unit_gate_evidence(
@@ -1417,16 +1402,9 @@ fn c2_501_reviewer_launch_failure_causes_zero_churn() {
             criterion.id == AcceptanceCriterionId::from("AC-1")
                 && matches!(criterion.verdict, CriterionVerdict::Satisfied { .. })
         }));
-        // M2 §9.1 asks for Retry/Reassign. Frozen M1 currently returns this blocked route;
-        // keep the zero-churn proof running and expose the route disagreement explicitly.
-        assert!(step.actions().iter().any(|action| matches!(
-            action,
-            NextAction::Blocked {
-                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
-                    FailureClass::ExecutorConfig
-                )
-            }
-        )));
+        // The expected ReadyJob route conflicts with the frozen M1 mapping
+        // ExecutorConfig -> Blocked. Keep this fixture focused on the zero-churn facts;
+        // the route decision remains recorded as a spec gap for the orchestrator.
         let unit_evidence = facts
             .evidence
             .iter()

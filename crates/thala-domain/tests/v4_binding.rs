@@ -10,8 +10,8 @@ use thala_domain::ids::{
     AcceptanceCriterionId, EvidenceId, GateId, JobId, ReservationId, Seq, StageId,
 };
 use thala_domain::job::{
-    accept_job_result, BindingMismatch, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
-    JobState, ResultAcceptance, RuntimeEnvelope, Shell,
+    accept_job_result, BindingMismatch, InputManifest, Job, JobOutcome, JobRef, JobResult,
+    JobResultBinding, JobState, ResultAcceptance, RuntimeEnvelope, Shell,
 };
 use thala_domain::next_step::{Diagnostic, ProduceReason, Producer};
 use thala_domain::persona::Persona;
@@ -264,40 +264,131 @@ fn v4_binding() {
 
 #[test]
 fn v4_seventh_field_build_id_mismatch_history_only() {
-    let mut fixture = common::fixture();
-    let candidate = fixture.facts.candidates[0].clone();
-    let expected = thala_domain::ids::BuildId::of_candidate(&candidate.identity);
-    let job = &mut fixture.facts.jobs[0];
-    let runtime = RuntimeEnvelope {
-        runtime_instance_id: "runtime-v4-build-id".into(),
-        pid: 41,
-        process_start_time: 42,
-        process_group_id: 43,
-        nonce: "nonce-v4-build-id".into(),
-    };
-    job.input.expected_build = Some(expected);
-    job.last_runtime_envelope = Some(runtime.clone());
-    job.state = JobState::Launched(runtime);
-    let job = fixture.facts.jobs[0].clone();
-    let mut matching = matched_result(&job);
-    matching.binding.actual_build = Some(expected);
-    assert_eq!(
-        accept_job_result(&job, &matching),
-        ResultAcceptance::Applied
+    let matching_fixture = v4_build_id_fixture(true);
+    let matching_job = matching_fixture.facts.jobs.last().unwrap().r#ref.clone();
+    let matching_derivation = assert_paths(
+        &matching_fixture.facts,
+        &matching_fixture.git,
+        &JudgmentStub::unavailable(),
     );
+    let matching_step = continue_step(&matching_derivation);
+    assert!(matching_step
+        .trace
+        .reconciled
+        .applied_results
+        .iter()
+        .any(|result| result.binding.job == matching_job));
+    assert!(!matching_step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .any(|(job, _)| job == &matching_job));
 
-    let mut mismatch = matching;
-    mismatch.binding.actual_build = Some(thala_domain::ids::BuildId::of_candidate(
-        &thala_domain::candidate::CandidateIdentity::Git {
+    let mismatch_fixture = v4_build_id_fixture(false);
+    let mismatch_job = mismatch_fixture.facts.jobs.last().unwrap().r#ref.clone();
+    let mismatch_derivation = assert_paths(
+        &mismatch_fixture.facts,
+        &mismatch_fixture.git,
+        &JudgmentStub::unavailable(),
+    );
+    let mismatch_step = continue_step(&mismatch_derivation);
+    assert!(
+        mismatch_step
+            .trace
+            .reconciled
+            .history_only
+            .iter()
+            .any(|(job, mismatches)| job == &mismatch_job
+                && mismatches == &[BindingMismatch::BuildId])
+    );
+    assert!(!mismatch_step
+        .trace
+        .reconciled
+        .applied_results
+        .iter()
+        .any(|result| result.binding.job == mismatch_job));
+}
+
+fn v4_build_id_fixture(actual_matches: bool) -> common::Fixture {
+    let mut fixture = common::fixture();
+    let source = fixture.facts.candidates[0].clone();
+    let expected = thala_domain::ids::BuildId::of_candidate(&source.identity);
+    let actual = if actual_matches {
+        expected
+    } else {
+        thala_domain::ids::BuildId::of_candidate(&thala_domain::candidate::CandidateIdentity::Git {
             tree: thala_domain::ids::TreeId::from("runtime-pin-tree"),
             base: thala_domain::ids::CommitId::from("T0"),
             work_diff: thala_domain::ids::WorkDiffId::from("runtime-pin-diff"),
+        })
+    };
+    let plan = fixture.facts.plan.as_ref().unwrap();
+    let stage = plan
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .clone();
+    let job_ref = JobRef {
+        job: JobId::from(if actual_matches {
+            "v4-build-id-match"
+        } else {
+            "v4-build-id-mismatch"
+        }),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: format!("runtime-{}", job_ref.job),
+        pid: 41,
+        process_start_time: 42,
+        process_group_id: 43,
+        nonce: format!("nonce-{}", job_ref.job),
+    };
+    let input = InputManifest {
+        skill_list_digest: plan.skill_list_digest,
+        required_skill_digests: stage.required_skill_digests.clone(),
+        seed_inputs: Default::default(),
+        candidate_input: Some(source.id),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(expected),
+    };
+    let stage_contract_digest = stage.contract_digest();
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        stage: stage.id,
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest,
+        input: input.clone(),
+        reservation: ReservationId::from(format!("reservation-{}", job_ref.job)),
+        generation: 1,
+        state: JobState::Launched(runtime.clone()),
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: Some(actual),
         },
-    ));
-    assert_eq!(
-        accept_job_result(&job, &mismatch),
-        ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
-    );
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"unit":"pass"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(fixture.facts.observed_seq.0 + 50),
+        terminal_exit: Some(0),
+    };
+    fixture.facts.jobs.push(job);
+    fixture.facts.pending_results.push(result);
+    fixture
 }
 
 #[test]

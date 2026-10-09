@@ -332,7 +332,15 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
         NextAction::GitOperation(GitOperationIntent::Merge(_))
     )));
 
-    let without_gate_evidence = ship_eligibility(&facts, &ship, "source-commit".into(), &criteria);
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("ship-gate derivation retains its candidate");
+    assert_eq!(active_ship, &ship);
+    let without_gate_evidence =
+        ship_eligibility(&facts, active_ship, "source-commit".into(), &criteria);
     let persisted = thala_testkit::builders::persist_claim_facts_for_test(&facts)
         .expect("persist ship candidate and failed gate-evidence facts");
     let persisted_ship = persisted
@@ -413,12 +421,14 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
         step.actions()
     );
     let criteria = satisfied_criteria(&authorized);
-    let eligibility = ship_eligibility(
-        &authorized,
-        &authorized_ship,
-        "source-commit".into(),
-        &criteria,
-    );
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("authorized derivation retains its ship candidate");
+    assert_eq!(active_ship, &authorized_ship);
+    let eligibility = ship_eligibility(&authorized, active_ship, "source-commit".into(), &criteria);
     assert!(matches!(eligibility, ShipEligibility::Eligible(_)));
     let persisted = thala_testkit::builders::persist_claim_facts_for_test(&authorized)
         .expect("persist ship candidate, approval, and gate evidence");
@@ -507,21 +517,26 @@ fn s9_5_ship_gate_omitted_from_plan_is_plan_invalid() {
 
 #[test]
 fn s9_5_ship_gate_without_pass_is_ineligible_even_if_criteria_satisfied() {
-    let facts = ClaimFactsBuilder::development_m2()
+    let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("ship-source-tree", "T0")
         .build();
+    let ship = development_ship_candidate(&facts);
+    facts.ship_candidates.push(ship.clone());
     let derivation =
         thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
-    assert!(matches!(
-        derivation,
-        thala_domain::next_step::Derivation::Continue(_)
-    ));
-    let ship = development_ship_candidate(&facts);
+    let step = common::continue_step(&derivation);
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("both derivation paths retain the ship candidate without gate passes");
+    assert_eq!(active_ship, &ship);
     let criteria = satisfied_criteria(&facts);
     assert_eq!(criteria.len(), facts.spec.acceptance_criteria.len());
 
     assert!(matches!(
-        ship_eligibility(&facts, &ship, "source-commit".into(), &criteria),
+        ship_eligibility(&facts, active_ship, "source-commit".into(), &criteria),
         ShipEligibility::NotEligible(blockers)
             if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
                 && blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("preflight-ci")))
@@ -578,6 +593,8 @@ fn s9_5_ship_required_decided_by_latest_revision() {
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("ship-source-tree", "T0")
         .build();
+    let ship = development_ship_candidate(&facts);
+    facts.ship_candidates.push(ship.clone());
     let mut conventions = facts
         .gates
         .iter()
@@ -675,7 +692,6 @@ fn s9_5_ship_required_decided_by_latest_revision() {
         Ok(())
     );
 
-    let ship = development_ship_candidate(&facts);
     let surfaces = ship
         .surfaces(&facts.candidates[0], facts.spec.content_digest())
         .surfaces;
@@ -726,9 +742,19 @@ fn s9_5_ship_required_decided_by_latest_revision() {
     facts
         .evidence
         .push(make_evidence(&turned_on, "s9-revision-2-pass"));
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let step = common::continue_step(&derivation);
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("revision-2 evidence derivation retains the ship candidate");
+    assert_eq!(active_ship, &ship);
     let only_new_pin = ship_eligibility(
         &facts,
-        &ship,
+        active_ship,
         "source-commit".into(),
         &satisfied_criteria(&facts),
     );
@@ -740,9 +766,19 @@ fn s9_5_ship_required_decided_by_latest_revision() {
     facts
         .evidence
         .push(make_evidence(&pinned_revision, "s9-revision-1-pass"));
+    let derivation =
+        thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let step = common::continue_step(&derivation);
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("current-pin evidence derivation retains the ship candidate");
+    assert_eq!(active_ship, &ship);
     let current_pin_pass = ship_eligibility(
         &facts,
-        &ship,
+        active_ship,
         "source-commit".into(),
         &satisfied_criteria(&facts),
     );
@@ -868,6 +904,229 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
         input_manifest_covers_stage(&ready_review.input, &launch_stage, &launch_list),
         Ok(())
     );
+}
+
+#[test]
+fn s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("skill-update-source", "T0")
+        .build();
+    ensure_claim_budget(&mut facts);
+    let original_snapshot = facts.snapshots[&SnapshotKind::SkillList].clone();
+    let old_seq = original_snapshot.observed_seq;
+    let new_seq = Seq(old_seq.0 + 1);
+    let d1 = Digest::of("skill-x-v1");
+    let d2 = Digest::of("skill-x-v2");
+    let list1 = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "skill x revision one".into(),
+            digest: d1,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: old_seq,
+    };
+    let l1_digest = list1.list_digest();
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            old_seq,
+            SnapshotBody::SkillList(list1.clone()),
+        )
+        .expect("L1 skill snapshot is valid"),
+    );
+    let review_stage_id = StageId::from("review");
+    let review_stage = facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == review_stage_id)
+        .unwrap();
+    review_stage.required_skill_names = BTreeSet::from(["x".to_owned()]);
+    review_stage.required_skill_digests = BTreeSet::from([d1]);
+    facts.plan.as_mut().unwrap().skill_list_digest = l1_digest;
+    for job in &mut facts.jobs {
+        job.input.skill_list_digest = l1_digest;
+        job.input.required_skill_digests.insert(d1);
+    }
+    let old_job_ref = facts.jobs[0].r#ref.clone();
+    let old_job_manifest = facts.jobs[0].input.clone();
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+
+    let baseline = thala_testkit::builders::assert_both_paths(&facts, &JudgmentStub::unavailable());
+    assert!(common::continue_step(&baseline).trace.definitions.ok);
+    let l1_history = Snapshot::new(
+        SnapshotKind::SkillList,
+        old_seq,
+        SnapshotBody::SkillList(list1),
+    )
+    .expect("the job's L1 skill-list snapshot remains readable");
+
+    let list2 = SkillListSnapshot {
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "skill x revision two".into(),
+                digest: d2,
+                validation: SkillValidation::Valid,
+            },
+            // §6.6 unions the plan-pinned d1 with the newly resolved d2. Keep the immutable d1
+            // available under a distinct name so InputManifest validation can accept both while
+            // the required name x resolves to its updated digest. The spec does not state whether
+            // refreshed snapshots retain prior digests; this fixture records that needed condition.
+            SkillListEntry {
+                name: "x-previous-revision".into(),
+                description: "retained immutable skill x revision one".into(),
+                digest: d1,
+                validation: SkillValidation::Valid,
+            },
+        ],
+        scanned_seq: new_seq,
+    };
+    let l2_digest = list2.list_digest();
+    facts.observed_seq = new_seq;
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            new_seq,
+            SnapshotBody::SkillList(list2.clone()),
+        )
+        .expect("L2 skill snapshot is valid"),
+    );
+
+    let derivation = thala_testkit::builders::assert_both_paths_with_snapshot_history(
+        &facts,
+        std::slice::from_ref(&l1_history),
+        &JudgmentStub::unavailable(),
+    );
+    let step = common::continue_step(&derivation);
+    assert!(step.trace.definitions.ok);
+    assert!(!step
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    let old_job = facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == old_job_ref)
+        .expect("the old job remains in the facts");
+    assert_eq!(old_job.input, old_job_manifest);
+    assert_eq!(old_job.input.skill_list_digest, l1_digest);
+    assert!(old_job.input.required_skill_digests.contains(&d1));
+
+    let ready_review = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == review_stage_id => Some(job),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the review stage is not dispatched: {:?}", step.actions()));
+    assert_eq!(ready_review.input.skill_list_digest, l2_digest);
+    assert!(ready_review
+        .input
+        .required_skill_digests
+        .is_superset(&BTreeSet::from([d1, d2])));
+    let updated_review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == review_stage_id)
+        .unwrap();
+    assert_eq!(
+        input_manifest_covers_stage(&ready_review.input, updated_review_stage, &list2),
+        Ok(())
+    );
+
+    let list2_without_x = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x-previous-revision".into(),
+            description: "retained immutable skill x revision one".into(),
+            digest: d1,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: new_seq,
+    };
+    let mut missing_skill = facts.clone();
+    missing_skill.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            new_seq,
+            SnapshotBody::SkillList(list2_without_x),
+        )
+        .expect("skill-list snapshot without x is valid"),
+    );
+    let missing_derivation = thala_testkit::builders::assert_both_paths_with_snapshot_history(
+        &missing_skill,
+        std::slice::from_ref(&l1_history),
+        &JudgmentStub::unavailable(),
+    );
+    let missing_step = common::continue_step(&missing_derivation);
+    assert!(
+        missing_step
+            .trace
+            .definitions
+            .problems
+            .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid)
+            || missing_step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::RequiredSkillMissing { name }
+                } if name == "x"
+            )),
+        "removing required skill x is rejected as PlanInvalid or RequiredSkillMissing"
+    );
+
+    let mut wrong_stage_digest = facts.clone();
+    let wrong_digest = Digest::of("skill-x-wrong-stage-pin");
+    wrong_stage_digest
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == review_stage_id)
+        .unwrap()
+        .required_skill_digests = BTreeSet::from([wrong_digest]);
+    wrong_stage_digest.observed_seq = old_seq;
+    wrong_stage_digest.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            old_seq,
+            SnapshotBody::SkillList(SkillListSnapshot {
+                entries: vec![SkillListEntry {
+                    name: "x".into(),
+                    description: "skill x revision one".into(),
+                    digest: d1,
+                    validation: SkillValidation::Valid,
+                }],
+                scanned_seq: old_seq,
+            }),
+        )
+        .expect("L1 skill snapshot is valid for the wrong-pin counterexample"),
+    );
+    let wrong_pin_derivation = thala_testkit::builders::assert_both_paths(
+        &wrong_stage_digest,
+        &JudgmentStub::unavailable(),
+    );
+    assert!(common::continue_step(&wrong_pin_derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
 }
 
 fn add_used_skill_result(

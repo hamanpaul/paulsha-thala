@@ -1489,6 +1489,8 @@ fn s12_2_row_14_archive_changes_tree_reruns_by_surface() {
             .map(|criterion| &criterion.verdict),
         Some(CriterionVerdict::Satisfied { .. })
     ));
+    // wp7-dev-05: this candidate-level gate evidence declares WorkDiff, so its invalidation is
+    // determined by that surface. ShipCandidate gate evidence uses its own declared surfaces.
     assert!(step.diagnostics.iter().any(|diagnostic| matches!(
         diagnostic,
         thala_domain::next_step::Diagnostic::NonApplicableEvidence {
@@ -1566,7 +1568,18 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
                         identity: gate.identity(),
                     },
                     criteria: BTreeSet::from([AcceptanceCriterionId::from(criterion)]),
-                    required_surfaces: old_ship.surfaces(&source, spec_digest).surfaces,
+                    // wp7-dev-05: ship gate evidence declares IntegrationTree, Base, and Spec.
+                    required_surfaces: {
+                        let surfaces = old_ship.surfaces(&source, spec_digest).surfaces;
+                        BTreeMap::from([
+                            (
+                                Surface::IntegrationTree,
+                                surfaces[&Surface::IntegrationTree],
+                            ),
+                            (Surface::Base, surfaces[&Surface::Base]),
+                            (Surface::Spec, surfaces[&Surface::Spec]),
+                        ])
+                    },
                     verdict: EvidenceVerdict::Pass,
                     origin: JobRef {
                         job: JobId::from(format!("s9-archive-{gate_id}-job")),
@@ -1692,6 +1705,14 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
     let baseline = assert_both_paths(&facts, &DeterministicFallback);
     assert!(matches!(baseline, Derivation::Continue(_)));
     let baseline_step = common::continue_step(&baseline);
+    assert_eq!(
+        baseline_step.trace.reconciled.active_ship.as_ref(),
+        Some(&old_ship),
+        "both derivation paths retain the baseline ship candidate"
+    );
+    assert!(old_ship_gate_evidence
+        .iter()
+        .all(|evidence| { !evidence.required_surfaces.contains_key(&Surface::WorkDiff) }));
     assert!(
         baseline_step.trace.criteria.iter().any(|criterion| {
             criterion.id == lint_criterion
@@ -1738,7 +1759,12 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
         .collect::<Vec<_>>();
     let baseline_eligibility = thala_domain::ship_candidate::ship_eligibility(
         &facts,
-        &old_ship,
+        baseline_step
+            .trace
+            .reconciled
+            .active_ship
+            .as_ref()
+            .expect("baseline derivation has an active ship candidate"),
         facts.merge_queue.current_tip.clone(),
         &baseline_criteria,
     );
@@ -1772,6 +1798,11 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
     facts.ship_candidates.push(new_ship.clone());
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let step = common::continue_step(&derivation);
+    assert_eq!(
+        step.trace.reconciled.active_ship.as_ref(),
+        Some(&new_ship),
+        "both derivation paths select the replacement ship candidate"
+    );
     assert!(
         step.trace.criteria.iter().any(|criterion| {
             criterion.id == lint_criterion
@@ -1800,10 +1831,8 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
     }
     assert_ne!(old_ship.id, new_ship.id);
 
-    // §7.2 gives conventions and preflight-ci a ShipCandidate subject. §9.5 asks the Archive
-    // case to report WorkDiff invalidation; subject-first applicability necessarily reports
-    // SubjectMismatch for the replacement ShipCandidate. Candidate-level WorkDiff invalidation
-    // remains covered by row 14 above; WP9 must reconcile this specification conflict.
+    // wp7-dev-05: ship gate evidence follows its declared IntegrationTree, Base, and Spec
+    // surfaces. A changed tree forms a new ShipCandidate, so the old subject is mismatched.
     for evidence in &old_ship_gate_evidence {
         assert_eq!(
             evidence_applicability(
@@ -1817,7 +1846,11 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
     }
     let after_eligibility = thala_domain::ship_candidate::ship_eligibility(
         &facts,
-        &new_ship,
+        step.trace
+            .reconciled
+            .active_ship
+            .as_ref()
+            .expect("Archive derivation has the replacement ship candidate"),
         facts.merge_queue.current_tip.clone(),
         &baseline_criteria,
     );
@@ -2289,10 +2322,9 @@ fn add_archive_review(
     );
 }
 
-// Imported has no lineage parent and ChildOutput identifies another claim, so neither is a
-// semantically valid origin for this same Archive child. wp5-dev-03 also keeps untrusted
-// Imported/ChildOutput reviewer provenance fail-closed. This property varies every applicable
-// parent-bearing origin; WP9 should record this limit against §8.3's "任意 CandidateOrigin".
+// wp7-dev-04: persona and stage axes run through both paths with an ArchiveReceipt-backed child;
+// origin labels stay pure derivation because the store reconstructs only Archive from that
+// receipt. Resync and Git are covered by row 16/c2_1311; Imported/ChildOutput are not lineage origins.
 proptest! {
         #![proptest_config(ProptestConfig {
             failure_persistence: None,
@@ -2513,6 +2545,70 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
     let mut fixture = fixture();
     let mut facts = fixture.facts;
     let candidates = facts.candidates.clone();
+    let source = facts.candidates[0].clone();
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("row-15-integration-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 1),
+    );
+    facts.ship_candidates.push(ship.clone());
+    let ship_surfaces = ship.surfaces(&source, facts.spec.content_digest()).surfaces;
+    let mut ship_gate_evidence_ids = BTreeSet::new();
+    for (gate_id, criterion, suffix) in [
+        ("unit", "AC-1", "unit"),
+        ("integration", "AC-3", "integration"),
+    ] {
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == GateId::from(gate_id))
+            .unwrap();
+        let evidence = Evidence::new(
+            Evidence {
+                id: EvidenceId::from(format!("row-15-{suffix}-gate-pass")),
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+                producer: EvidenceProducer::Gate {
+                    identity: gate.identity(),
+                },
+                criteria: BTreeSet::from([AcceptanceCriterionId::from(criterion)]),
+                // wp7-dev-05: ship gate surfaces omit WorkDiff.
+                required_surfaces: BTreeMap::from([
+                    (
+                        Surface::IntegrationTree,
+                        ship_surfaces[&Surface::IntegrationTree],
+                    ),
+                    (Surface::Base, ship_surfaces[&Surface::Base]),
+                    (Surface::Spec, ship_surfaces[&Surface::Spec]),
+                ]),
+                verdict: EvidenceVerdict::Pass,
+                origin: JobRef {
+                    job: JobId::from(format!("row-15-{suffix}-gate-job")),
+                    attempt: 1,
+                },
+                provenance: Provenance {
+                    agent_model: reviewer_model(),
+                    persona: thala_domain::persona::Persona::Reviewer,
+                    workflow_kind: facts.workflow.kind,
+                    candidate_origin: None,
+                },
+                freshness: None,
+                accepted: true,
+            },
+            thala_domain::persona::Persona::Reviewer,
+        )
+        .expect("ship gate evidence uses the declared ship-candidate subject");
+        ship_gate_evidence_ids.insert(evidence.id.clone());
+        facts.evidence.push(evidence);
+    }
     let evidence = candidate_evidence_applicability(&facts, &facts.candidates[0]);
     let running = launch_job(&mut facts, 0);
     let before = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
@@ -2532,6 +2628,32 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
         candidate_evidence_applicability(&facts, &facts.candidates[0]),
         evidence
     );
+    assert_eq!(facts.ship_candidates, vec![ship.clone()]);
+    let pins = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .map(|pin| pin.identity())
+        .collect::<Vec<_>>();
+    let ship_surfaces_after = ship.surfaces(&source, facts.spec.content_digest());
+    for ship_evidence in facts
+        .evidence
+        .iter()
+        .filter(|evidence| ship_gate_evidence_ids.contains(&evidence.id))
+    {
+        assert_eq!(
+            evidence_applicability(
+                ship_evidence,
+                &EvidenceSubject::ShipCandidate(ship.id.clone()),
+                &ship_surfaces_after,
+                &pins,
+            ),
+            Applicability::Applicable,
+            "wp7-dev-05: unchanged Archive surfaces keep ship gate evidence applicable"
+        );
+    }
     assert_eq!(step.trace.reconciled.current_source, before_source);
     assert_eq!(
         step.trace.reconciled.running_current,
@@ -2981,8 +3103,71 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2()
         .accepted_candidate("row-17b-tree", "T0")
         .build();
+    add_claim_budget(&mut facts, "row-17b-planner-budget");
+    facts.authorization.max_concurrent_jobs_global = 4;
+    facts.authorization.max_concurrent_jobs_per_subscription = 4;
     let old_plan = facts.plan.clone().unwrap();
     let source_before = facts.candidates[0].clone();
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source_before.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("row-17b-integration-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 1),
+    );
+    facts.ship_candidates.push(ship.clone());
+    let conventions = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == GateId::from("conventions"))
+        .unwrap()
+        .clone();
+    assert_eq!(conventions.revision, thala_domain::ids::GateRevision(1));
+    let ship_surfaces = ship
+        .surfaces(&source_before, facts.spec.content_digest())
+        .surfaces;
+    facts.evidence.push(
+        Evidence::new(
+            Evidence {
+                id: EvidenceId::from("row-17b-conventions-pin-1-pass"),
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+                producer: EvidenceProducer::Gate {
+                    identity: conventions.identity(),
+                },
+                criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-4")]),
+                required_surfaces: BTreeMap::from([
+                    (
+                        Surface::IntegrationTree,
+                        ship_surfaces[&Surface::IntegrationTree],
+                    ),
+                    (Surface::Base, ship_surfaces[&Surface::Base]),
+                    (Surface::Spec, ship_surfaces[&Surface::Spec]),
+                ]),
+                verdict: EvidenceVerdict::Pass,
+                origin: JobRef {
+                    job: JobId::from("row-17b-conventions-pin-1-job"),
+                    attempt: 1,
+                },
+                provenance: Provenance {
+                    agent_model: reviewer_model(),
+                    persona: thala_domain::persona::Persona::Reviewer,
+                    workflow_kind: facts.workflow.kind,
+                    candidate_origin: None,
+                },
+                freshness: None,
+                accepted: true,
+            },
+            thala_domain::persona::Persona::Reviewer,
+        )
+        .expect("conventions Pass evidence is bound to the current pin and ship candidate"),
+    );
     let evidence_before = candidate_evidence_applicability(&facts, &source_before);
     let running = launch_job(&mut facts, 0);
     let baseline = assert_both_paths(&facts, &DeterministicFallback);
@@ -3013,6 +3198,16 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
         .definitions
         .problems
         .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from(StageId::PLANNING)
+    )));
+    assert!(step.actions().iter().all(|action| !matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::DefinitionUnresolved(_)
+        }
+    )));
     assert_eq!(facts.plan, Some(old_plan.clone()));
     assert_eq!(facts.plan.as_ref().unwrap().gate_pins, old_plan.gate_pins);
     assert_eq!(step.trace.reconciled.current_source, baseline_source);
@@ -3027,6 +3222,45 @@ fn s12_2_row_17b_ship_required_turned_on_binds_next_plan_revision() {
         candidate_evidence_applicability(&facts, &facts.candidates[0])
             .iter()
             .all(|result| *result == Applicability::Applicable)
+    );
+
+    let active_ship = step
+        .trace
+        .reconciled
+        .active_ship
+        .as_ref()
+        .expect("row 17b derivation retains the current ship candidate");
+    assert_eq!(active_ship, &ship);
+    let satisfied = facts
+        .spec
+        .acceptance_criteria
+        .iter()
+        .map(
+            |criterion| thala_domain::next_step::AcceptanceCriterionEvaluation {
+                id: criterion.id.clone(),
+                verdict: CriterionVerdict::Satisfied {
+                    evidence: EvidenceId::from("row-17b-satisfied"),
+                },
+            },
+        )
+        .collect::<Vec<_>>();
+    let eligibility = thala_domain::ship_candidate::ship_eligibility(
+        &facts,
+        active_ship,
+        facts.merge_queue.current_tip.clone(),
+        &satisfied,
+    );
+    let blockers = match eligibility {
+        thala_domain::ship_candidate::ShipEligibility::Eligible(_) => Vec::new(),
+        thala_domain::ship_candidate::ShipEligibility::NotEligible(blockers) => blockers,
+    };
+    assert!(
+        !blockers.contains(
+            &thala_domain::ship_candidate::ShipBlocker::ShipGateNotPassed(GateId::from(
+                "conventions"
+            ))
+        ),
+        "ship eligibility still reads the accepted evidence using the current pin (conventions, 1)"
     );
 
     let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {
@@ -3666,6 +3900,12 @@ fn s12_2_row_21_gate_pin_downgrade_unflagged_is_plan_invalid() {
         action,
         NextAction::ReadyJob(job)
             if job.stage == StageId::from(StageId::PLANNING)
+    )));
+    assert!(step.actions().iter().all(|action| !matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::DefinitionUnresolved(_)
+        }
     )));
     assert_eq!(step.trace.reconciled.current_source, current_source);
     assert_eq!(step.trace.reconciled.running_current, running_current);

@@ -613,6 +613,8 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
                 .contains(&AcceptanceCriterionId::from("AC-2"))
         })
         .unwrap();
+    // wp7-dev-05: these candidate-level entries declare WorkDiff, so Archive applicability
+    // follows those surfaces. ShipCandidate gate evidence is pinned to its own declared surfaces.
     assert_eq!(
         evidence_applicability(
             ac1,

@@ -378,24 +378,38 @@ impl GitHistoryPort for GitCli {
     }
 
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff {
-        let Ok(output) = self.run([
-            OsString::from("-c"),
-            OsString::from("core.quotePath=false"),
-            OsString::from("diff"),
-            OsString::from("--no-ext-diff"),
-            OsString::from("--no-color"),
-            OsString::from("--no-renames"),
-            OsString::from("--unified=0"),
-            auto_merge.as_ref().into(),
-            resolved.as_ref().into(),
-        ]) else {
-            return ResolutionDiff {
-                regions: Vec::new(),
-            };
-        };
-        ResolutionDiff {
-            regions: parse_resolution_regions(&output.stdout),
-        }
+        self.resolution_diff_checked(auto_merge, resolved)
+            .unwrap_or_else(|_| ResolutionDiff {
+                // Git paths cannot be empty; this preserves fail-closed behavior for legacy callers.
+                regions: vec![DiffRegion {
+                    file: String::new(),
+                    start: 0,
+                    end: 0,
+                }],
+            })
+    }
+
+    fn resolution_diff_checked(
+        &self,
+        auto_merge: &TreeId,
+        resolved: &TreeId,
+    ) -> Result<ResolutionDiff, String> {
+        let output = self
+            .run([
+                OsString::from("-c"),
+                OsString::from("core.quotePath=false"),
+                OsString::from("diff"),
+                OsString::from("--no-ext-diff"),
+                OsString::from("--no-color"),
+                OsString::from("--no-renames"),
+                OsString::from("--unified=0"),
+                auto_merge.as_ref().into(),
+                resolved.as_ref().into(),
+            ])
+            .map_err(|error| error.to_string())?;
+        Ok(ResolutionDiff {
+            regions: parse_resolution_regions(&output.stdout)?,
+        })
     }
 
     fn changed_paths(
@@ -453,24 +467,78 @@ fn parse_conflict_hunks(output: &[u8]) -> Vec<ConflictHunk> {
     hunks
 }
 
-fn parse_resolution_regions(output: &[u8]) -> Vec<DiffRegion> {
-    let text = String::from_utf8_lossy(output);
-    let mut file = None;
+fn parse_resolution_regions(output: &[u8]) -> Result<Vec<DiffRegion>, String> {
+    let text = std::str::from_utf8(output)
+        .map_err(|error| format!("resolution diff is not UTF-8: {error}"))?;
+    let mut current_file: Option<ResolutionFileBlock> = None;
     let mut regions = Vec::new();
     for line in text.lines() {
         if let Some(header) = line.strip_prefix("diff --git ") {
-            file = header.rsplit_once(" b/").map(|(_, path)| path.to_owned());
-        } else if line.starts_with("@@ ") {
-            if let (Some(file), Some((start, count))) = (file.as_ref(), added_range(line)) {
+            if let Some(block) = current_file.take() {
+                validate_resolution_file_block(&block)?;
+            }
+            let (_, path) = header
+                .rsplit_once(" b/")
+                .ok_or_else(|| format!("resolution diff has an invalid file header: {header}"))?;
+            current_file = Some(ResolutionFileBlock {
+                path: path.to_owned(),
+                has_text_hunk: false,
+            });
+        } else if let Some(block) = current_file.as_mut() {
+            if let Some(marker) = resolution_scope_marker(line) {
+                return Err(format!(
+                    "resolution diff file block {} contains {marker}",
+                    block.path
+                ));
+            }
+            if line.starts_with("@@ ") {
+                let (start, count) = added_range(line)
+                    .ok_or_else(|| format!("resolution diff has an invalid hunk: {line}"))?;
+                block.has_text_hunk = true;
                 regions.push(DiffRegion {
-                    file: file.clone(),
+                    file: block.path.clone(),
                     start,
                     end: start.saturating_add(count.saturating_sub(1)),
                 });
             }
         }
     }
-    regions
+    if let Some(block) = current_file {
+        validate_resolution_file_block(&block)?;
+    }
+    Ok(regions)
+}
+
+struct ResolutionFileBlock {
+    path: String,
+    has_text_hunk: bool,
+}
+
+fn validate_resolution_file_block(block: &ResolutionFileBlock) -> Result<(), String> {
+    if block.has_text_hunk {
+        Ok(())
+    } else {
+        Err(format!(
+            "resolution diff file block {} has no text hunk",
+            block.path
+        ))
+    }
+}
+
+fn resolution_scope_marker(line: &str) -> Option<&'static str> {
+    [
+        "Binary files",
+        "GIT binary patch",
+        "old mode",
+        "new mode",
+        "new file mode",
+        "deleted file mode",
+        "rename from",
+        "copy from",
+        "similarity index",
+    ]
+    .into_iter()
+    .find(|marker| line.starts_with(marker))
 }
 
 fn added_range(header: &str) -> Option<(u32, u32)> {

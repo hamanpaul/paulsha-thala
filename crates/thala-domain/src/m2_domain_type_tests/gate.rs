@@ -56,6 +56,44 @@ fn m2_gate_validate_rejects_all_four_invalid_definitions() {
 }
 
 #[test]
+fn m2_adv_05_gate_validate_rejects_noncanonical_implementation_paths() {
+    for path in [
+        "./scripts/gates.sh",
+        "scripts//gates.sh",
+        "scripts/./gates.sh",
+        "scripts/../x",
+        "scripts/cafe\u{301}.sh",
+    ] {
+        let mut value = gate("unit", 1, &[Surface::Spec]);
+        value.implementation_paths.insert(path.to_owned());
+        assert!(
+            value.validate().is_err(),
+            "accepted non-canonical path {path:?}"
+        );
+    }
+
+    for path in ["scripts/gates.sh", "scripts/", "scripts/caf\u{e9}.sh"] {
+        let mut value = gate("unit", 1, &[Surface::Spec]);
+        value.implementation_paths.insert(path.to_owned());
+        assert_eq!(value.validate(), Ok(()), "rejected canonical path {path:?}");
+    }
+}
+
+#[test]
+fn m2_adv_05_gate_self_modification_rejects_touched_canonical_path() {
+    let mut value = gate("unit", 1, &[Surface::Spec]);
+    let gate_path = "scripts/caf\u{e9}.sh";
+    value.implementation_paths.insert(gate_path.to_owned());
+    assert_eq!(value.validate(), Ok(()));
+
+    let touched = BTreeSet::from([gate_path.to_owned()]);
+    assert_eq!(
+        gate_self_modification(&value, Some(&touched)),
+        Err(gate_path.to_owned())
+    );
+}
+
+#[test]
 fn m2_gate_self_modification_matches_files_and_directory_prefixes() {
     let mut value = gate("unit", 1, &[Surface::Spec]);
     value.implementation_paths = BTreeSet::from(["scripts/gate.sh".into(), "ci/".into()]);

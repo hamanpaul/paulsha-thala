@@ -135,20 +135,26 @@ impl GitCli {
         base: &CommitId,
         commit: &CommitId,
     ) -> Result<WorkDiffId, GitCliError> {
-        let diff = self.run([
+        let mut diff_args = fixed_diff_config();
+        diff_args.extend([
             OsString::from("diff-tree"),
             OsString::from("-p"),
             OsString::from("-U0"),
             OsString::from("--no-color"),
             OsString::from("--no-renames"),
             OsString::from("--full-index"),
+            OsString::from("--no-ext-diff"),
+            OsString::from("--no-textconv"),
             base.as_ref().into(),
             commit.as_ref().into(),
-        ])?;
-        let output = self.run_input(
-            [OsString::from("patch-id"), OsString::from("--stable")],
-            &diff.stdout,
-        )?;
+        ]);
+        let diff = self.run(diff_args)?;
+        let mut patch_id_args = fixed_diff_config();
+        patch_id_args.extend([OsString::from("patch-id"), OsString::from("--stable")]);
+        let output = self.run_input(patch_id_args.clone(), &diff.stdout)?;
+        if !output.status.success() {
+            return Err(self.command_error(patch_id_args, &output.stderr));
+        }
         let patch_id = String::from_utf8(output.stdout)
             .map_err(|error| GitCliError::Parse(format!("git patch-id output: {error}")))?
             .split_whitespace()
@@ -158,6 +164,21 @@ impl GitCli {
             patch_id.unwrap_or_else(|| Digest::of(&"empty").to_string()),
         ))
     }
+}
+
+fn fixed_diff_config() -> Vec<OsString> {
+    [
+        "core.quotePath=true",
+        "diff.algorithm=myers",
+        "diff.indentHeuristic=true",
+        "diff.interHunkContext=0",
+        "diff.noprefix=false",
+        "diff.mnemonicPrefix=false",
+        "diff.relative=false",
+    ]
+    .into_iter()
+    .flat_map(|setting| [OsString::from("-c"), OsString::from(setting)])
+    .collect()
 }
 
 fn path_to_git_string(path: &Path) -> Result<String, GitCliError> {

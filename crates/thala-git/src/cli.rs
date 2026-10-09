@@ -5,6 +5,10 @@ use std::process::{Command, Output, Stdio};
 
 use thiserror::Error;
 
+#[path = "git_env.rs"]
+mod git_env;
+pub(crate) use git_env::isolated_git_command;
+
 #[derive(Debug, Error)]
 pub enum GitCliError {
     #[error("git 子程序失敗：{command}: {stderr}")]
@@ -133,38 +137,13 @@ impl GitCli {
         args: &[OsString],
         extra_env: &[(&str, OsString)],
     ) -> Result<(Command, tempfile::NamedTempFile), GitCliError> {
-        let global_config = tempfile::Builder::new()
-            .prefix("thala-git-empty-global-")
-            .tempfile()
-            .map_err(|error| {
-                GitCliError::Parse(format!("無法建立隔離的空 git global config：{error}"))
-            })?;
-        let mut command = Command::new(&self.git_bin);
-        command
-            .current_dir(&self.repo_dir)
-            .args(args)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", global_config.path())
-            .env("HOME", &self.repo_dir)
-            .env("LC_ALL", "C")
-            .env("GIT_TERMINAL_PROMPT", "0");
-        for key in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_PREFIX",
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_PARAMETERS",
-        ] {
-            command.env_remove(key);
-        }
-        for (key, value) in extra_env {
-            command.env(key, value);
-        }
-        Ok((command, global_config))
+        isolated_git_command(
+            &self.git_bin,
+            &self.repo_dir,
+            args.iter().cloned(),
+            extra_env,
+        )
+        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的空 git global config：{error}")))
     }
 
     pub(crate) fn command_error<I, S>(&self, args: I, stderr: &[u8]) -> GitCliError

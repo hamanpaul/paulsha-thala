@@ -31,10 +31,21 @@ impl Gate {
 
     pub fn validate(&self) -> Result<(), DomainError> {
         let valid_path = |path: &str| {
-            !path.is_empty()
-                && !path.starts_with('/')
-                && !path.contains('\\')
-                && !path.split('/').any(|part| part == "..")
+            if path.is_empty()
+                || path.starts_with('/')
+                || path.contains('\\')
+                || !unicode_normalization::is_nfc(path)
+            {
+                return false;
+            }
+            let parts = path.split('/').collect::<Vec<_>>();
+            parts.iter().enumerate().all(|(index, part)| {
+                if part.is_empty() {
+                    path.ends_with('/') && index == parts.len() - 1
+                } else {
+                    *part != "." && *part != ".."
+                }
+            })
         };
         if self.how_to_execute.trim().is_empty()
             || self.evidence_surfaces.is_empty()

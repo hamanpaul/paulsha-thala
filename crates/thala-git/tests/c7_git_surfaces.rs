@@ -35,6 +35,9 @@ use thala_domain::ship_candidate::{
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::workflow::{BindingSource, ProducerInput, WorkflowKind};
 use thala_git::fixture::RepoFixture;
+
+#[path = "../src/git_env.rs"]
+mod git_env;
 use thala_testkit::builders::{assert_both_paths_with_git, ClaimFactsBuilder};
 
 fn target(commit: &CommitId) -> TargetTip {
@@ -127,19 +130,7 @@ fn reset_fixture_to_with_inherited_env(
     }
     // The test injects these values to prove this destructive operation
     // discards inherited Git routing state before it is spawned.
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        command.env_remove(key);
-    }
+    git_env::remove_inherited_git_state(&mut command);
     let output = command
         .output()
         .expect("reset the isolated RepoFixture worktree");
@@ -151,30 +142,13 @@ fn reset_fixture_to_with_inherited_env(
 }
 
 fn isolated_fixture_git_command(fixture: &RepoFixture) -> (Command, tempfile::NamedTempFile) {
-    let empty_global_config =
-        tempfile::NamedTempFile::new().expect("create an isolated empty git global config");
-    let mut command = Command::new(&fixture.cli.git_bin);
-    command
-        .current_dir(&fixture.cli.repo_dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", empty_global_config.path())
-        .env("HOME", &fixture.cli.repo_dir)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        command.env_remove(key);
-    }
-    (command, empty_global_config)
+    git_env::isolated_git_command(
+        &fixture.cli.git_bin,
+        fixture.cli.repo_dir.as_path(),
+        std::iter::empty::<&OsStr>(),
+        &[],
+    )
+    .expect("construct isolated fixture git command")
 }
 
 fn set_core_eol(fixture: &RepoFixture, value: &str) {

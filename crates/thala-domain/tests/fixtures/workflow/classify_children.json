@@ -1,0 +1,15 @@
+{
+  "kind": "classify_children",
+  "version": 1,
+  "producers": [{"name":"classifier","persona":"planner","input":"spec","output":"plan"}],
+  "children": [
+    {"name":"child_a","workflow":"7e1db61018c74c95892c213e62816edf6f2329c973b5a987e9c6d797bd1130e6","spec_template":"first"},
+    {"name":"child_b","workflow":"7e1db61018c74c95892c213e62816edf6f2329c973b5a987e9c6d797bd1130e6","spec_template":"second"}
+  ],
+  "fan_in":{"all_of":{"of":["children"]}},
+  "params":{"classify_children":{"classifier":"classifier"}},
+  "bindings":[
+    {"from":{"child":"child_a"},"satisfies":["AC-1"]},
+    {"from":{"child":"child_b"},"satisfies":["AC-2"]}
+  ]
+}

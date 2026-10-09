@@ -1,0 +1,13 @@
+{
+  "kind":"satisfy_until_done","version":1,
+  "producers":[
+    {"name":"build","persona":"builder","input":"spec","output":"candidate"},
+    {"name":"review","persona":"reviewer","input":{"candidate_of":"build"},"output":"review"}
+  ],
+  "children":[],"fan_in":{"all_of":{"of":["producers"]}},
+  "params":{"satisfy_until_done":{}},
+  "bindings":[
+    {"from":{"producer":"build"},"satisfies":["AC-1"]},
+    {"from":{"producer":"review"},"satisfies":["AC-2"]}
+  ]
+}

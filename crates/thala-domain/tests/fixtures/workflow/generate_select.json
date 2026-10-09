@@ -1,0 +1,10 @@
+{
+  "kind":"generate_select","version":1,
+  "producers":[
+    {"name":"gen","persona":"builder","input":"spec","output":"candidate"},
+    {"name":"select","persona":"reviewer","input":"all_producers","output":"review"}
+  ],
+  "children":[],"fan_in":{"all_of":{"of":["producers"]}},
+  "params":{"generate_select":{"generators":3,"selection":{"selector":"select","criteria":["AC-1"]}}},
+  "bindings":[]
+}

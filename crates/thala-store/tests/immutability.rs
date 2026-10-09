@@ -1,0 +1,503 @@
+//! 不可變性 trigger 測試（規格 §5 設計要點 1、§11 C `immutability.rs`）。
+//!
+//! 每個守護 trigger 一個案例：先 insert（setup），再 UPDATE 或 DELETE（action），
+//! 期望 `ConstraintViolation` 且訊息為該 trigger 的 RAISE 文字（確認確實是該 trigger 擋下）。
+//! 另有「允許的一次性寫入」正向案例，證明 trigger 不會誤擋合法的 0→1 寫入。
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::seeded;
+use rusqlite::ffi::ErrorCode;
+use thala_store::immutability::{IMMUTABLE_TRIGGERS, INSERT_GUARD_TRIGGERS};
+use thala_store::schema::TRIGGERS;
+
+struct Case {
+    trigger: &'static str,
+    setup: &'static str,
+    action: &'static str,
+    /// trigger 的 RAISE(ABORT) 訊息（逐字取自 migrations/0001_init.sql）。
+    needle: &'static str,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        trigger: "specs_immutable",
+        setup: r#"INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
+                  VALUES ('spec-2', 1, '{}', 'd-s2', 2);"#,
+        action: "UPDATE specs SET content_digest = 'd-x' WHERE spec_id = 'spec-2';",
+        needle: "V1: spec 版本不可就地修改",
+    },
+    Case {
+        trigger: "specs_no_delete",
+        setup: "",
+        action: "DELETE FROM specs WHERE spec_id = 'spec-1' AND version = 1;",
+        needle: "V1: spec versions append-only",
+    },
+    Case {
+        trigger: "workflows_immutable",
+        setup: r#"INSERT INTO workflows(workflow_identity, kind, version, definition_json)
+                  VALUES ('wf-2', 'generate_select', 1, '{}');"#,
+        action: "UPDATE workflows SET version = 2 WHERE workflow_identity = 'wf-2';",
+        needle: "V5: workflow 定義不可變",
+    },
+    Case {
+        trigger: "workflows_no_delete",
+        setup: "",
+        action: "DELETE FROM workflows WHERE workflow_identity = 'wf-1';",
+        needle: "V1: workflows append-only",
+    },
+    Case {
+        trigger: "claims_closure_immutable",
+        setup: r#"INSERT INTO claims(claim_id, root_claim_id, repo, target_branch, spec_id, spec_version,
+                                     workflow_identity, authorization_version, created_seq,
+                                     closure_kind, closure_json, closure_seq)
+                  VALUES ('claim-c', 'claim-c', 'org/repo', 'main', 'spec-1', 1, 'wf-1', 1, 10,
+                          'done', '{}', 11);"#,
+        action: r#"UPDATE claims SET closure_json = '{"x":1}' WHERE claim_id = 'claim-c';"#,
+        needle: "V1: 結案不可改寫",
+    },
+    Case {
+        trigger: "claims_identity_immutable",
+        setup: "",
+        action: "UPDATE claims SET repo = 'org/other' WHERE claim_id = 'claim-1';",
+        needle: "V1: claim 身分不可改寫",
+    },
+    Case {
+        trigger: "claims_no_delete",
+        setup: "",
+        action: "DELETE FROM claims WHERE claim_id = 'claim-1';",
+        needle: "V1: claims append-only",
+    },
+    Case {
+        trigger: "authorization_immutable",
+        setup: "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
+                VALUES ('claim-1', 1, '{}', 'd-auth', 6);",
+        action: r#"UPDATE authorization SET content_json = '{"x":1}' WHERE claim_id = 'claim-1';"#,
+        needle: "V1: 授權版本不可就地修改",
+    },
+    Case {
+        trigger: "authorization_no_delete",
+        setup: "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
+                VALUES ('claim-1', 2, '{}', 'd-auth-2', 6);",
+        action: "DELETE FROM authorization WHERE claim_id = 'claim-1' AND version = 2;",
+        needle: "V1: authorization append-only",
+    },
+    Case {
+        trigger: "preparations_no_delete",
+        setup: "INSERT INTO preparations(preparation_id, spec_draft_json, created_seq)
+                VALUES ('prep-1', '{}', 6);",
+        action: "DELETE FROM preparations WHERE preparation_id = 'prep-1';",
+        needle: "V1: preparations append-only",
+    },
+    Case {
+        trigger: "budgets_no_delete",
+        setup: "",
+        action: "DELETE FROM budgets WHERE budget_id = 'b-1';",
+        needle: "V1: budgets append-only",
+    },
+    Case {
+        trigger: "plans_immutable_once_adopted",
+        setup: r#"INSERT INTO plans(plan_id, revision, claim_id, spec_version, workflow_identity,
+                                    content_json, content_digest, adopted_decision_id, created_seq)
+                  VALUES ('plan-a', 1, 'claim-1', 1, 'wf-1', '{}', 'd-plan-a', 'dec-adopt', 7);"#,
+        action: "UPDATE plans SET adopted_decision_id = 'dec-other' WHERE plan_id = 'plan-a';",
+        needle: "V1: 已採信 plan 不可變",
+    },
+    Case {
+        trigger: "plans_content_immutable",
+        setup: r#"INSERT INTO plans(plan_id, revision, claim_id, spec_version, workflow_identity,
+                                    content_json, content_digest, adopted_decision_id, created_seq)
+                  VALUES ('plan-b', 1, 'claim-1', 1, 'wf-1', '{}', 'd-plan-b', NULL, 7);"#,
+        action: r#"UPDATE plans SET content_json = '{"x":1}' WHERE plan_id = 'plan-b';"#,
+        needle: "V1: plan 內容不可改寫；請建新 revision",
+    },
+    Case {
+        trigger: "plans_no_delete",
+        setup: "INSERT INTO plans(plan_id, revision, claim_id, spec_version, workflow_identity,
+                                 content_json, content_digest, adopted_decision_id, created_seq)
+                VALUES ('plan-delete', 1, 'claim-1', 1, 'wf-1', '{}', 'd-plan-del', NULL, 7);",
+        action: "DELETE FROM plans WHERE plan_id = 'plan-delete' AND revision = 1;",
+        needle: "V1: plans append-only",
+    },
+    Case {
+        trigger: "candidates_immutable_when_accepted",
+        setup: r#"INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                         spec_version, lineage_json, created_seq,
+                                         accepted_seq, accepted_job_id, accepted_attempt, acceptance_json)
+                  VALUES ('cand-acc', 'claim-1', 'git', 'tree-2', 'base-1', 'wd-2', 1, '{}', 4,
+                          8, 'job-1', 1, '{}');"#,
+        action: r#"UPDATE candidates SET acceptance_json = '{"x":1}' WHERE candidate_id = 'cand-acc';"#,
+        needle: "V1: 已接受 candidate 不可變",
+    },
+    Case {
+        trigger: "candidates_identity_immutable",
+        setup: "",
+        action: "UPDATE candidates SET tree_id = 'tree-x' WHERE candidate_id = 'cand-1';",
+        needle: "V1: candidate 身分不可改寫",
+    },
+    Case {
+        trigger: "candidates_no_delete",
+        setup: "",
+        action: "DELETE FROM candidates WHERE candidate_id = 'cand-1';",
+        needle: "V1: candidates append-only",
+    },
+    Case {
+        trigger: "candidate_edges_no_delete",
+        setup: "INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind)
+                VALUES ('cand-1', 'cand-1', 'chain_input');",
+        action: "DELETE FROM candidate_edges WHERE parent_candidate_id = 'cand-1' AND child_candidate_id = 'cand-1';",
+        needle: "V1: candidate edges append-only",
+    },
+    Case {
+        trigger: "ship_candidates_immutable",
+        setup: "INSERT INTO ship_candidates(ship_candidate_id, claim_id, source_candidate_id, repo,
+                                            target_branch, expected_target_commit, strategy,
+                                            result_tree, created_seq)
+                VALUES ('sc-1', 'claim-1', 'cand-1', 'org/repo', 'main', 'T0', 'squash', 'RT-1', 12);",
+        action: "UPDATE ship_candidates SET result_tree = 'RT-2' WHERE ship_candidate_id = 'sc-1';",
+        needle: "V8: ship candidate 不可變",
+    },
+    Case {
+        trigger: "ship_candidates_no_delete",
+        setup: "INSERT INTO ship_candidates(ship_candidate_id, claim_id, source_candidate_id, repo,
+                                            target_branch, expected_target_commit, strategy,
+                                            result_tree, created_seq)
+                VALUES ('sc-2', 'claim-1', 'cand-1', 'org/repo', 'main', 'T0', 'squash', 'RT-1', 12);",
+        action: "DELETE FROM ship_candidates WHERE ship_candidate_id = 'sc-2';",
+        needle: "V8: ship candidates append-only",
+    },
+    Case {
+        trigger: "jobs_binding_immutable",
+        setup: "",
+        action: "UPDATE jobs SET stage_id = 'stage-2' WHERE job_id = 'job-1';",
+        needle: "V4: job 綁定欄位不可改寫",
+    },
+    Case {
+        trigger: "jobs_no_delete",
+        setup: "",
+        action: "DELETE FROM jobs WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "V1: jobs append-only",
+    },
+    Case {
+        trigger: "job_results_immutable",
+        setup: "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json, acceptance)
+                VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied');",
+        action: r#"UPDATE job_results SET payload_json = '{"x":1}' WHERE job_id = 'job-1';"#,
+        needle: "V1: job 結果不可改寫",
+    },
+    Case {
+        trigger: "job_results_no_delete",
+        setup: "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json, acceptance)
+                VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied');",
+        action: "DELETE FROM job_results WHERE job_id = 'job-1';",
+        needle: "V1: job 結果 append-only",
+    },
+    Case {
+        trigger: "evidence_immutable_when_accepted",
+        setup: "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+                                     gate_identity, origin_job_id, origin_attempt, criteria_json,
+                                     required_surfaces_json, verdict, provenance_json,
+                                     accepted, created_seq, accepted_seq)
+                VALUES ('ev-acc', 'claim-1', 'candidate', 'cand-1', 'gate', 'gate-2', 'job-1', 1,
+                        '[]', '{}', 'pass', '{}', 1, 6, 7);",
+        action: "UPDATE evidence SET accepted_seq = 8 WHERE evidence_id = 'ev-acc';",
+        needle: "V1: 已接受 evidence 不可變",
+    },
+    Case {
+        trigger: "evidence_content_immutable",
+        setup: "",
+        action: "UPDATE evidence SET verdict = 'fail' WHERE evidence_id = 'ev-1';",
+        needle: "V1: evidence 內容不可改寫",
+    },
+    Case {
+        trigger: "evidence_no_delete",
+        setup: "",
+        action: "DELETE FROM evidence WHERE evidence_id = 'ev-1';",
+        needle: "V1: evidence append-only",
+    },
+    Case {
+        trigger: "snapshots_immutable",
+        setup: "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+                VALUES ('snap-1', 'git_target_tip', 13, 'correctness', '{}', 'd-snap');",
+        action: r#"UPDATE snapshots SET body_json = '{"x":1}' WHERE snapshot_id = 'snap-1';"#,
+        needle: "V1: snapshot 不可改寫",
+    },
+    Case {
+        trigger: "snapshots_no_delete",
+        setup: "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+                VALUES ('snap-2', 'git_target_tip', 13, 'correctness', '{}', 'd-snap2');",
+        action: "DELETE FROM snapshots WHERE snapshot_id = 'snap-2';",
+        needle: "V1: snapshots append-only",
+    },
+    Case {
+        trigger: "judgements_immutable",
+        setup: "INSERT INTO judgements(judgment_id, claim_id, point, request_json, reply_kind, outcome, created_seq)
+                VALUES ('j-1', 'claim-1', 'claim_or_skip', '{}', 'unavailable', 'fallback', 14);",
+        action: r#"UPDATE judgements SET request_json = '{"x":1}' WHERE judgment_id = 'j-1';"#,
+        needle: "V1: 判斷不可改寫",
+    },
+    Case {
+        trigger: "judgements_no_delete",
+        setup: "INSERT INTO judgements(judgment_id, claim_id, point, request_json, reply_kind, outcome, created_seq)
+                VALUES ('j-2', 'claim-1', 'claim_or_skip', '{}', 'unavailable', 'fallback', 14);",
+        action: "DELETE FROM judgements WHERE judgment_id = 'j-2';",
+        needle: "V1: 判斷 append-only",
+    },
+    Case {
+        trigger: "decisions_immutable",
+        setup: r#"INSERT INTO decisions(decision_id, claim_id, kind, content_json, created_seq)
+                  VALUES ('dec-1', 'claim-1', 'reject', '{"reason":"no"}', 15);"#,
+        action: r#"UPDATE decisions SET content_json = '{"reason":"x"}' WHERE decision_id = 'dec-1';"#,
+        needle: "V1: 主 agent 決定不可改寫",
+    },
+    Case {
+        trigger: "decisions_no_delete",
+        setup: r#"INSERT INTO decisions(decision_id, claim_id, kind, content_json, created_seq)
+                  VALUES ('dec-2', 'claim-1', 'reject', '{"reason":"no"}', 15);"#,
+        action: "DELETE FROM decisions WHERE decision_id = 'dec-2';",
+        needle: "V1: 主 agent 決定 append-only",
+    },
+    Case {
+        trigger: "git_operations_result_immutable",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq, result_kind, completed_seq)
+                VALUES ('op-1', 'claim-1', 'archive', 16, 'succeeded', 17);",
+        action: "UPDATE git_operations SET receipt_commit = 'c-1' WHERE operation_id = 'op-1';",
+        needle: "V1: git 操作結果不可改寫",
+    },
+    Case {
+        trigger: "git_operations_request_immutable",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+                VALUES ('op-2', 'claim-1', 'archive', 18);",
+        action: "UPDATE git_operations SET requested_seq = 99 WHERE operation_id = 'op-2';",
+        needle: "V1: git 操作請求不可改寫",
+    },
+    Case {
+        trigger: "git_operations_no_delete",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+                VALUES ('op-3', 'claim-1', 'archive', 18);",
+        action: "DELETE FROM git_operations WHERE operation_id = 'op-3';",
+        needle: "V1: git 操作 append-only",
+    },
+    Case {
+        trigger: "budget_ledger_immutable",
+        setup: "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
+                VALUES ('l-1', 'b-1', 'res-1', 'estimate', 10, 19);",
+        action: "UPDATE budget_ledger SET amount = 11 WHERE entry_id = 'l-1';",
+        needle: "V1: ledger append-only",
+    },
+    Case {
+        trigger: "budget_ledger_no_delete",
+        setup: "INSERT INTO budget_ledger(entry_id, budget_id, reservation_id, kind, amount, seq)
+                VALUES ('l-2', 'b-1', 'res-1', 'estimate', 10, 19);",
+        action: "DELETE FROM budget_ledger WHERE entry_id = 'l-2';",
+        needle: "V1: ledger append-only",
+    },
+];
+
+#[test]
+fn every_update_or_delete_guard_aborts_with_its_own_message() {
+    for case in CASES {
+        let conn = seeded();
+        if !case.setup.is_empty() {
+            conn.execute_batch(case.setup)
+                .unwrap_or_else(|e| panic!("[{}] setup failed: {e}", case.trigger));
+        }
+        let err = match conn.execute_batch(case.action) {
+            Ok(()) => panic!("[{}] action was not blocked", case.trigger),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::ConstraintViolation),
+            "[{}] expected ConstraintViolation, got: {err}",
+            case.trigger
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(case.needle),
+            "[{}] expected message containing {:?}, got: {msg}",
+            case.trigger,
+            case.needle
+        );
+    }
+}
+
+#[test]
+fn replace_cannot_rewrite_historical_rows_by_primary_or_unique_conflict() {
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+         VALUES ('astra-snapshot', 'git_target_tip', 20, 'correctness', '{}', 'body_digest_old')",
+        [],
+    )
+    .unwrap();
+    let before: (String, String) = conn
+        .query_row(
+            "SELECT body_json, body_digest FROM snapshots WHERE snapshot_id = 'astra-snapshot'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let replace = conn.execute(
+        "INSERT OR REPLACE INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+         SELECT snapshot_id, kind, observed_seq, freshness_class, body_json || ' ', 'body_digest_new'
+         FROM snapshots WHERE snapshot_id = 'astra-snapshot'",
+        [],
+    );
+    assert!(
+        replace.is_err(),
+        "REPLACE must not replace the old snapshot"
+    );
+    let after: (String, String) = conn
+        .query_row(
+            "SELECT body_json, body_digest FROM snapshots WHERE snapshot_id = 'astra-snapshot'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before);
+
+    for (table, sql, predicate) in [
+        (
+            "evidence primary key",
+            "INSERT OR REPLACE INTO evidence SELECT evidence_id, claim_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, 'fail', findings_json, provenance_json, freshness_json, accepted, created_seq, accepted_seq FROM evidence WHERE evidence_id = 'ev-1'",
+            "SELECT count(*) FROM evidence WHERE evidence_id = 'ev-1' AND verdict = 'pass'",
+        ),
+        (
+            "candidate unique identity",
+            "INSERT OR REPLACE INTO candidates SELECT 'astra-candidate', claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq, accepted_seq, accepted_job_id, accepted_attempt, acceptance_json FROM candidates WHERE candidate_id = 'cand-1'",
+            "SELECT count(*) FROM candidates WHERE candidate_id = 'cand-1'",
+        ),
+        (
+            "job primary key",
+            "INSERT OR REPLACE INTO jobs SELECT job_id, attempt, claim_id, stage_id || '-replaced', persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce, created_seq FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
+            "SELECT count(*) FROM jobs WHERE job_id = 'job-1' AND attempt = 1 AND stage_id = 'stage-1'",
+        ),
+    ] {
+        let conn = seeded();
+        let result = conn.execute_batch(sql);
+        assert!(result.is_err(), "REPLACE bypassed the {table} guard");
+        let intact: i64 = conn.query_row(predicate, [], |row| row.get(0)).unwrap();
+        assert_eq!(intact, 1, "REPLACE changed the {table} row");
+    }
+}
+
+#[test]
+fn cases_cover_every_update_or_delete_trigger_exactly_once() {
+    let mut seen: Vec<&str> = CASES.iter().map(|c| c.trigger).collect();
+    seen.sort_unstable();
+    let before = seen.len();
+    seen.dedup();
+    assert_eq!(seen.len(), before, "duplicate trigger case");
+
+    let covered: BTreeSet<&str> = CASES.iter().map(|c| c.trigger).collect();
+    let expected: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
+    assert_eq!(covered, expected);
+}
+
+#[test]
+fn immutable_and_insert_guard_triggers_partition_schema_triggers() {
+    let mut union: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
+    let before = union.len() + INSERT_GUARD_TRIGGERS.len();
+    union.extend(INSERT_GUARD_TRIGGERS.iter().copied());
+    assert_eq!(union.len(), before, "two groups must be disjoint");
+    let schema: BTreeSet<&str> = TRIGGERS.iter().copied().collect();
+    assert_eq!(
+        union, schema,
+        "every §5 trigger belongs to exactly one group"
+    );
+}
+
+// ---- 允許的一次性寫入（0→1）：trigger 不得誤擋合法路徑 ----
+
+#[test]
+fn candidate_accepts_exactly_once() {
+    let conn = seeded();
+    conn.execute_batch(
+        "UPDATE candidates SET accepted_seq = 7, accepted_job_id = 'job-1', accepted_attempt = 1,
+                               acceptance_json = '{}' WHERE candidate_id = 'cand-1';",
+    )
+    .expect("first acceptance must succeed");
+    let err = conn
+        .execute_batch("UPDATE candidates SET accepted_seq = 8 WHERE candidate_id = 'cand-1';")
+        .expect_err("second acceptance must abort");
+    assert!(
+        err.to_string().contains("V1: 已接受 candidate 不可變"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn evidence_accepts_exactly_once() {
+    let conn = seeded();
+    conn.execute_batch(
+        "UPDATE evidence SET accepted = 1, accepted_seq = 7 WHERE evidence_id = 'ev-1';",
+    )
+    .expect("0→1 must succeed");
+    let err = conn
+        .execute_batch("UPDATE evidence SET accepted_seq = 8 WHERE evidence_id = 'ev-1';")
+        .expect_err("second write must abort");
+    assert!(
+        err.to_string().contains("V1: 已接受 evidence 不可變"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn git_operation_result_is_written_once() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
+         VALUES ('op-r', 'claim-1', 'archive', 3);",
+    )
+    .expect("request row");
+    conn.execute_batch(
+        "UPDATE git_operations SET result_kind = 'succeeded', completed_seq = 9 WHERE operation_id = 'op-r';",
+    )
+    .expect("NULL→value result must succeed");
+    let err = conn
+        .execute_batch(
+            "UPDATE git_operations SET receipt_commit = 'c-2' WHERE operation_id = 'op-r';",
+        )
+        .expect_err("result is immutable once written");
+    assert!(
+        err.to_string().contains("V1: git 操作結果不可改寫"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn plan_adoption_is_written_once() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO plans(plan_id, revision, claim_id, spec_version, workflow_identity,
+                           content_json, content_digest, adopted_decision_id, created_seq)
+         VALUES ('plan-z', 1, 'claim-1', 1, 'wf-1', '{}', 'd-z', NULL, 7);",
+    )
+    .expect("plan row");
+    conn.execute_batch("UPDATE plans SET adopted_decision_id = 'dec-z' WHERE plan_id = 'plan-z';")
+        .expect("first adoption must succeed");
+    let err = conn
+        .execute_batch("UPDATE plans SET adopted_decision_id = 'dec-y' WHERE plan_id = 'plan-z';")
+        .expect_err("adopted plan is immutable");
+    assert!(
+        err.to_string().contains("V1: 已採信 plan 不可變"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn claim_closes_exactly_once() {
+    let conn = seeded();
+    conn.execute_batch(
+        "UPDATE claims SET closure_kind = 'done', closure_json = '{}', closure_seq = 9
+         WHERE claim_id = 'claim-2';",
+    )
+    .expect("first closure must succeed");
+    let err = conn
+        .execute_batch("UPDATE claims SET closure_json = '{\"x\":1}' WHERE claim_id = 'claim-2';")
+        .expect_err("second closure write must abort");
+    assert!(err.to_string().contains("V1: 結案不可改寫"), "got: {err}");
+}

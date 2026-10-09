@@ -1697,6 +1697,8 @@ M1 教訓對應：型別層單包（避免 M1 WP1～5 循環引用）；WP2 不�
 | wp5-dev-02（2026-10-09） | `evidence_order` 在 `evidence_seq` 有值與缺項混用時比較尺度不一致 | 全有或全無：任一缺項 → 整組退回 M1 推定鏈；§6.3 已改。 |
 | wp5-dev-03（2026-10-09） | WP5 把 `model_independent_for_facts` 在 builder job 缺失時改成 fail-open（Imported／ChildOutput 在要求獨立時放行任意 reviewer，且與 `review_is_independent` 不一致 → 派工放行、評估永不 Satisfied 的 livelock） | 不是偏差而是回歸：維持 M1 fail-closed（builder 缺失且要求獨立 → 不獨立）；§6.3-4／§6.4 的修補範圍只有 `candidate_builder_job` 對 Archive 子代沿 parent。WP5 第 5 輪還原並補反例測試。 |
 | wp5-dev-04（2026-10-09） | §7.2 完整性 property 的具名情境集合實際位於 `crates/thala-testkit/src/builders.rs`，§12 WP5 的 allowFrozen 寫成 domain tests | WP5 可對 builders.rs 的具名情境集合**只追加**（SelectCandidate／ApproveGateChange／Resync／comparison／已選擇後）；不得改既有 fixture 輸入。 |
+| wp5-dev-05（2026-10-09） | M1 的 git-aware 測試（c7_merge_queue 10 條、v8、s7_4、invalidation_matrix row 09）在 WP5 落地 GateSourceNotOnTarget 後全紅：testkit `build()` 預設 `gate_sources = builder 佔位 tip "T0"`，而這些 M1 fixture 事後把 `merge_queue.current_tip`／候選換成 SimGit 建立的 commit，"T0" 不在 SimGit 歷史 → PlanInvalid。WP5 已用滿 8 輪 | 規則不變（gate 來源必須在 target 歷史）。修 fixture 接線而非 M1 測試：testkit 的 git-aware 入口（`assert_both_paths_with_git` 等）在推導前把「SimGit 不認識的佔位 gate source」正規化為 SimGit 當前 tip（SimGit 認識的 commit 一律不動，C4 的 candidate-tree 來源反例不受影響），store 路與 facts 路都用正規化後的 facts；M1 測試檔不動。另：`check_definitions` 的 on_target 在 git 可用時只信 live history（WP15 live tip 權威），`facts_prove_target_history` 只在 git 為 None 時使用。 |
+| wp5-dev-06（2026-10-09） | §6.2「previous 取前一個 PlanAdopted 的 plan」：ClaimFacts 只有現行 plan，沒有前版 pins，domain 推導無法取得 previous | domain 的 `check_definitions` 傳 `previous = None`（相對前一版的 GatePinDowngradeUnflagged 由 store `adopt_plan` 在採信時以兩個 revision 驗，WP4 已落地）；domain 只驗 ship_required gate 的最大 revision。§6.2 文字由 WP9 對齊。 |
 
 ---
 

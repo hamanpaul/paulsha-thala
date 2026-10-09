@@ -184,7 +184,7 @@ fn v4_binding() {
             candidate_origin: None,
         },
         freshness: None,
-        accepted: false,
+        accepted: true,
     });
     assert!(fixture.facts.evidence.iter().any(|evidence| {
         evidence.id == mismatch_evidence

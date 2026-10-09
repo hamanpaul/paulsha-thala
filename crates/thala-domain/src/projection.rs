@@ -266,43 +266,8 @@ fn latest_current_selection(facts: &ClaimFacts) -> Option<CandidateId> {
 }
 
 fn current_candidates(facts: &ClaimFacts) -> Vec<&crate::candidate::Candidate> {
-    let invalid_jobs = facts
-        .pending_results
-        .iter()
-        .filter_map(|result| {
-            let job = facts
-                .jobs
-                .iter()
-                .find(|job| job.r#ref == result.binding.job)?;
-            match crate::job::accept_job_result(job, result) {
-                crate::job::ResultAcceptance::HistoryOnly(mismatches)
-                    if mismatches.contains(&crate::job::BindingMismatch::AgentModel)
-                        || mismatches.contains(&crate::job::BindingMismatch::BuildId) =>
-                {
-                    Some(result.binding.job.clone())
-                }
-                crate::job::ResultAcceptance::Applied
-                | crate::job::ResultAcceptance::HistoryOnly(_) => None,
-            }
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut candidates = facts
-        .candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.claim == facts.claim.id
-                && candidate.spec_version == facts.spec.version
-                && candidate.accepted.is_some()
-                && !invalid_jobs.iter().any(|job| {
-                    matches!(
-                        &candidate.lineage.origin,
-                        CandidateOrigin::JobOutput(origin) if origin == job
-                    )
-                })
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| left.id.cmp(&right.id));
-    candidates
+    let contract_violation_jobs = next_step::agent_model_contract_violation_jobs(facts);
+    next_step::candidates_current_for_facts(facts, &contract_violation_jobs)
 }
 
 fn producer_complete(
@@ -493,13 +458,15 @@ mod m2_projection_wp1_tests;
 #[cfg(test)]
 mod wp5_projection_tests {
     use super::*;
-    use crate::candidate::{CandidateIdentity, Surface};
+    use crate::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage, Surface};
     use crate::decision::{Decision, DecisionKind};
     use crate::digest::Digest;
     use crate::evidence::{
         Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
     };
-    use crate::ids::{AcceptanceCriterionId, DecisionId, EvidenceId, JobId, Seq};
+    use crate::ids::{
+        AcceptanceCriterionId, CommitId, DecisionId, EvidenceId, JobId, OperationId, Seq, TreeId,
+    };
     use crate::job::JobRef;
     use crate::persona::Persona;
     use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
@@ -674,6 +641,73 @@ mod wp5_projection_tests {
         second.origin.job = JobId::from("review-job-2");
         second.provenance.agent_model.model = "different-model".into();
         facts.evidence.push(second);
+
+        assert_eq!(
+            workflow_progress(&facts.workflow, &facts),
+            WorkflowProgress::Reviews {
+                satisfied: 1,
+                required: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn cross_validation_projection_counts_applicable_lineage_reviews() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: crate::facts::ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::CrossValidation;
+        facts.workflow.params = KindParams::CrossValidation {
+            required_independent_reviews: 2,
+            independence: IndependenceRequirement::DifferentAgentModel,
+        };
+        let parent = facts.candidates[0].clone();
+        let parent_subject = EvidenceSubject::Candidate(parent.id.clone());
+        for evidence in &mut facts.evidence {
+            if evidence.subject == parent_subject
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            {
+                evidence
+                    .required_surfaces
+                    .retain(|surface, _| *surface != Surface::Base);
+            }
+        }
+        let CandidateIdentity::Git {
+            work_diff,
+            base: _,
+            tree: _,
+        } = &parent.identity
+        else {
+            unreachable!("fixture candidate is Git")
+        };
+        let mut accepted = parent.accepted.clone().unwrap();
+        accepted.by_job = None;
+        accepted.by_operation = Some(OperationId::from("projection-resync"));
+        accepted.seq = Seq(200);
+        let child = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("resync-tree"),
+                base: CommitId::from("T1"),
+                work_diff: work_diff.clone(),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: parent.id,
+                    new_base: CommitId::from("T1"),
+                },
+            },
+            Some(accepted),
+        );
+        facts.candidates.push(child);
 
         assert_eq!(
             workflow_progress(&facts.workflow, &facts),

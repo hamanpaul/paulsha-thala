@@ -2566,6 +2566,60 @@ mod wp5_ship_eligibility_tests {
     }
 
     #[test]
+    fn eligibility_context_uses_pinned_gate_revision_after_reordering() {
+        let (mut facts, ship) = facts_and_ship();
+        let pinned_integration = Gate {
+            id: GateId::from("revision-sensitive"),
+            revision: GateRevision(1),
+            how_to_execute: "integration check".into(),
+            required_environment: String::new(),
+            evidence_surfaces: BTreeSet::from([Surface::IntegrationTree]),
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
+        };
+        let unpinned_base_gate = Gate {
+            revision: GateRevision(2),
+            evidence_surfaces: BTreeSet::from([Surface::Base]),
+            ..pinned_integration.clone()
+        };
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .gate_pins
+            .push(crate::plan::GatePin {
+                gate: pinned_integration.id.clone(),
+                revision: pinned_integration.revision,
+            });
+        facts
+            .gates
+            .extend([pinned_integration.clone(), unpinned_base_gate.clone()]);
+
+        let context = eligibility_context(&facts, &ship, &[]).unwrap();
+        assert!(context
+            .required_integration_gates
+            .contains(&pinned_integration.identity()));
+        assert!(!context
+            .required_integration_gates
+            .contains(&unpinned_base_gate.identity()));
+        assert_eq!(
+            pinned_gate_definition(&facts, &pinned_integration.id),
+            Some(&pinned_integration)
+        );
+
+        facts.gates.reverse();
+        let reordered = eligibility_context(&facts, &ship, &[]).unwrap();
+        assert_eq!(
+            reordered.required_integration_gates,
+            context.required_integration_gates
+        );
+        assert_eq!(
+            pinned_gate_definition(&facts, &pinned_integration.id),
+            Some(&pinned_integration)
+        );
+    }
+
+    #[test]
     fn ship_eligibility_requires_selection_for_generate_select_workflow() {
         let (mut facts, ship) = facts_and_ship();
         facts.workflow.kind = WorkflowKind::GenerateSelect;

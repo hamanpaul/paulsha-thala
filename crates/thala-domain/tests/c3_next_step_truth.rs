@@ -27,6 +27,38 @@ use thala_domain::workflow::WorkflowKind;
 use thala_testkit::builders::{builder_model, reviewer_model};
 use thala_testkit::judgment_stub::JudgmentStub;
 
+fn empty_m2_trace() -> DerivationTrace {
+    DerivationTrace {
+        reconciled: ReconcileSummary {
+            applied_results: Vec::new(),
+            history_only: Vec::new(),
+            pending_git_ops: Vec::new(),
+            target_moved_to: None,
+            merge_reconciliation: None,
+            current_tip: thala_domain::ids::CommitId::from("T0"),
+            current_source: None,
+            active_ship: None,
+            children_terminal: Default::default(),
+            running_current: Vec::new(),
+            retry_counts: Default::default(),
+            adversarial_rounds: 0,
+        },
+        definitions: thala_domain::next_step::DefinitionStatus {
+            ok: true,
+            problems: Vec::new(),
+            low_confidence: Vec::new(),
+        },
+        criteria: Vec::new(),
+        producers: Vec::new(),
+        authorized: Vec::new(),
+        removed: Vec::new(),
+        scheduled: Vec::new(),
+        judgments: Vec::new(),
+        queue_event: None,
+        derived_approval: None,
+    }
+}
+
 fn disposition_case(disposition: FindingDisposition) -> (Vec<NextAction>, Derivation) {
     let mut fixture = fixture();
     let evidence = fixture
@@ -572,6 +604,62 @@ fn c3_m2_selection_and_gate_change_questions_have_render_text() {
     assert_eq!(
         thala_domain::projection::next_step_view(&step).actions,
         ["請主 agent 選擇 candidate", "請主 agent 核准 gate 變更"]
+    );
+}
+
+#[test]
+fn c3_m2_resync_operation_has_render_text() {
+    let step = NextStep::new(
+        NextAction::GitOperation(thala_domain::next_step::GitOperationIntent::Resync {
+            source: thala_domain::ids::CandidateId::from("candidate-1"),
+            source_commit: thala_domain::ids::CommitId::from("source-commit"),
+            new_base: thala_domain::ship_candidate::TargetTip {
+                repo: "repo".into(),
+                branch: "main".into(),
+                commit: "target-1".into(),
+            },
+        }),
+        Vec::new(),
+        Vec::new(),
+        empty_m2_trace(),
+    );
+
+    assert_eq!(
+        thala_domain::projection::next_step_view(&step).actions,
+        ["git 操作：sync candidate 到新 target"]
+    );
+}
+
+#[test]
+fn c3_m2_new_question_and_skill_blockers_have_render_text() {
+    let step = NextStep::new(
+        NextAction::Blocked {
+            reason: BlockedReason::RequiredSkillMissing {
+                name: "missing-digest".into(),
+            },
+        },
+        vec![
+            NextAction::Blocked {
+                reason: BlockedReason::RequiredSkillInvalid {
+                    name: "fixture-skill".into(),
+                },
+            },
+            NextAction::AskMainAgent(Question::FindingDisposition {
+                evidence: EvidenceId::from("finding-evidence"),
+                finding: "finding-1".into(),
+            }),
+        ],
+        Vec::new(),
+        empty_m2_trace(),
+    );
+
+    assert_eq!(
+        thala_domain::projection::next_step_view(&step).actions,
+        [
+            "目前受阻：缺少必要 skill missing-digest",
+            "目前受阻：必要 skill fixture-skill 無效",
+            "請主 agent 決定發現事項 finding-1 的處置",
+        ]
     );
 }
 

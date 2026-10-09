@@ -304,6 +304,12 @@ pub enum DomainError {
     ManifestPathInvalid { path: String },
     #[error("acceptance 必須恰由一個 job 或一個 git 操作建立")]
     AcceptanceSourceInvalid,
+    /// §13.8 m2-adv-01：evidence 的 subject 不是 origin job 的輸入（job 測的是 A，evidence 卻說 B）
+    #[error("evidence 的 subject 不是來源 job 的輸入")]
+    EvidenceSubjectNotJobInput,
+    /// §13.8 m2-adv-02：evidence 自報的 agent／persona 與來源 job 不符
+    #[error("evidence 的 provenance 與來源 job 不符")]
+    EvidenceProvenanceMismatch,
 }
 ```
 
@@ -469,9 +475,13 @@ pub enum EvidenceVerdict {
 /// (3) producer 為 Gate 且 verdict 為 Pass → 該結果 `terminal_exit == Some(0)`（`None` 或非 0 → `EvidenceOriginNotCompleted`，fail-closed；B8）；
 /// (4) producer 為 Gate{identity} → identity 必在 `gates`（`g.identity() == identity`；**不在 → `EvidenceGateUnknown(identity)`，fail-closed，不得接受**，§14 第 9 條），
 ///     且其 `evidence_surfaces` ⊆ `ev.required_surfaces.keys()`（`evidence_surfaces_complete`）；
-/// (5) subject 為 CandidatePair ⇔ verdict 為 Preferred（`EvidenceVerdictSubjectMismatch`）。
+/// (5) subject 為 CandidatePair ⇔ verdict 為 Preferred（`EvidenceVerdictSubjectMismatch`）；
+/// (6) subject 必須是 origin job 的輸入（§13.8 m2-adv-01，`EvidenceSubjectNotJobInput`）：`Candidate(c)` ⇒ `origin.input.candidate_input == Some(c)`；
+///     `ShipCandidate(s)` ⇒ `origin.input.ship_candidate_input == Some(s)`；`CandidatePair{left, right}` ⇒ `origin.input.seed_inputs["left"/"right"]`
+///     等於兩端 candidate 的 `BuildId::of_candidate(identity)`（candidate 由 `candidates` 查；查不到 → Err）；`Spec`／`Plan` ⇒ origin 的 candidate_input 與 ship_candidate_input 皆為 None；
+/// (7) provenance 必須等於 origin job（§13.8 m2-adv-02，`EvidenceProvenanceMismatch`）：`ev.provenance.agent_model == origin.agent_model` 且 `ev.provenance.persona == origin.persona`。
 /// 任一不成立 → Err；evidence 仍可 `accepted=0` 留歷史，但不得 0→1。gate evidence 的 verdict 由 harvest 自 wrapper 回報形成，不得取自 payload（§9.2 (2′)）。
-pub fn evidence_admissible(ev: &Evidence, origin: &Job, results: &[(JobResult, ResultAcceptance)], gates: &[Gate]) -> Result<(), DomainError>;
+pub fn evidence_admissible(ev: &Evidence, origin: &Job, results: &[(JobResult, ResultAcceptance)], gates: &[Gate], candidates: &[Candidate]) -> Result<(), DomainError>;
 
 pub fn evidence_surfaces_complete(ev: &Evidence, gate: &Gate) -> Result<(), DomainError>;
 ```
@@ -677,9 +687,16 @@ pub enum ShipBlocker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitOperationIntent {
-    // …M1 八變體不變…
+    // …M1 其餘七變體不變…
+    /// §13.8 m2-adv-06／08：M1 的 unit 變體改為帶 candidate 與其 commit（Core 據此建 GitOperation：expected_source = source_commit、
+    /// expected_result = ResultTree(candidate tree)、candidate = Some(candidate)）；接受時觸發與結案路徑共用。
+    CreateCandidateRef { candidate: CandidateId, source_commit: CommitId },
     Resync { source: CandidateId, source_commit: CommitId, new_base: TargetTip },
 }
+
+// git_operation.rs：`GitOperation` additive 一欄（§13.8 m2-adv-06／09；`git_operations.candidate_id` 欄於 0003 補）。
+// pub struct GitOperation { …M1 九欄不變…, #[serde(default, skip_serializing_if = "Option::is_none")] pub candidate: Option<CandidateId> }
+// kind = CreateCandidateRef 時 candidate、expected_source、expected_result(ResultTree) 皆必填；adapter 以 candidate 命名 ref、驗 tree，不再由 direct parent 推 identity。
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -767,7 +784,8 @@ pub struct WorktreeCondition {
     pub process_exited: bool,
     /// (2) terminal 結果已被 Core 收取：`jobs.terminal_collected`
     pub terminal_collected: bool,
-    /// (3) 有產出 commit 者已由 candidate ref 保留（`candidate_refs` 有列），或 Core 已明確記錄不接受（`DecisionKind::CandidateNotRetained{commit}`）；無產出 commit（唯讀 job）→ true
+    /// (3) 該 job 產出的 candidate 已被接受 → 必須有該 candidate 的 `candidate_refs` 列（未回收）；產出未被接受 → 必須有 `DecisionKind::CandidateNotRetained{job}`；
+    ///     無產出 commit（唯讀 job）→ true（§13.8 m2-adv-07：CandidateNotRetained 只適用未接受的產出，不能代替已接受 candidate 的 ref）
     pub output_preserved: bool,
     /// (4) 沒有其他 job／claim 把它列為輸入：無任何 current job 的 `InputManifest.candidate_input`／`ship_candidate_input` 指向此 worktree 產出的 candidate（或以它為 source 的 ship candidate），且無 child claim 以它為 ChildOutput
     pub not_referenced: bool,
@@ -796,6 +814,10 @@ pub enum WorktreeOutcome {
 
 /// §17F.4：四條件全成立且 record 處於 Created 才 Delete；否則 Keep。純函式。
 pub fn worktree_cleanup(record: &WorktreeRecord, cond: &WorktreeCondition) -> WorktreeOutcome;
+
+/// §10.2 條件事實組裝（§13.8 m2-adv-16）：由 `ClaimFacts`（store 載入的 jobs／candidates／candidate_refs／decisions／children 與
+/// `current_runtime_instance_id`）組出 record 所屬 job 的四條件。純函式；store 端測試以真實 SQLite 列驅動。
+pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> WorktreeCondition;
 
 /// §17F.2 中斷恢復決策（daemon 重啟時呼叫；M2 只測決策）：`path` 下的目錄是否對應某 intent。
 /// 無 intent → Keep{[NotRegistered]}；有 intent 無 Created 且目錄存在 → 回 `Ok(Created)` 補事件；有 intent 無 Created 且目錄不存在 → 回 `Ok(Deleted)` 直接回收意圖。
@@ -1470,12 +1492,12 @@ M2 只做 schema、純狀態機、四條件判定、Cleanup Zero、candidate ref
 `worktree_cleanup(record, cond)`：
 - `record.is_created()` 為 false → `Keep{[NotCreated]}` 或 `Keep{[AlreadyDeleted]}`。
 - 四條件逐一：`!process_exited → ProcessStillRunning`、`!terminal_collected → TerminalNotCollected`、`!output_preserved → OutputNotPreserved`、`!not_referenced → StillReferenced`；全真 → `Delete`。
-- 條件事實來源（store `facts.rs`）：(1) `liveness()`：`Impossible`→true、`Unknown`→false；(2) `jobs.terminal_collected`；(3) `candidate_refs` 有列 **或** `decisions` 有 `CandidateNotRetained{job}`（G2）；唯讀 job 恆 true；(4) 掃全部 current job 的 `candidate_input`／`ship_candidate_input`（含其 source）與 child claim 的 `ChildOutput`。
+- 條件事實來源（store `facts.rs`）：(1) `liveness()`：`Impossible`→true、`Unknown`→false；(2) `jobs.terminal_collected`；(3) 產出已被接受 → 該 candidate 有未回收的 `candidate_refs` 列；產出未被接受 → `decisions` 有 `CandidateNotRetained{job}`（G2；§13.8 m2-adv-07：兩者不可互代）；唯讀 job 恆 true；組裝函式 `worktree_condition`（§13.8 m2-adv-16）；(4) 掃全部 current job 的 `candidate_input`／`ship_candidate_input`（含其 source）與 child claim 的 `ChildOutput`。
 - 測試：`s17f_4_all_four_conditions_delete`、`s17f_4_each_condition_alone_keeps`（四反例）、`s17f_4_four_conditions_table`（2^4 表驅動：只有全真為 Delete，每個單一條件不成立對應唯一 reason）、property `s17f_no_single_condition_suffices`（任選三真一假永不 Delete；G11）、`s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision`、`s17f_4_keep_reasons_are_doctor_output`（reasons 非空且對外字串只用統一名稱）。
 - crash-injection 的 M2 替代（L1701 不宣稱滿足；§13.1 第 9 項）：`s17f_4_crash_between_terminal_and_collect_keeps`（Created、process_exited=true、terminal_collected=false → Keep）、`s17f_3_crash_between_candidate_ref_and_delete_keeps`（accepted candidate 無 candidate ref → Keep；store trigger `worktree_events_deleted_requires_preserved` 亦 RAISE）、`s17f_remove_requires_candidate_ref_result_persisted`（CreateCandidateRef 操作 intent 已存在但 result 未寫回 SQLite → `output_preserved=false` → Keep；G11、L2842）。
 
 ### 10.3 刪除時機（§17F.3）
-- builder 產出 candidate 被接受 → 下一步含 `Git(CreateCandidateRef)`（`Plan.required_closing_operations ∋ CreateCandidateRef`；M2 把觸發點提前到 candidate 接受時，不等結案）；`CreateCandidateRef` 成功寫 `candidate_refs` 後，`output_preserved` 才為 true。
+- builder 產出 candidate 被接受 → 下一步含 `Git(CreateCandidateRef{candidate, source_commit})`（`Plan.required_closing_operations ∋ CreateCandidateRef`；M2 把觸發點提前到 candidate 接受時，不等結案）；`CreateCandidateRef` 成功寫 `candidate_refs` 後，`output_preserved` 才為 true。觸發條件（§13.8 m2-adv-08）：accepted 的 Git candidate、`candidate_ref_required` 為真、尚無該 candidate 的 candidate_refs 列、尚無以它為 `candidate` 的 pending 或成功 CreateCandidateRef 操作、授權含 CreateCandidateRef、`git.commit_of_candidate` 找得到 commit；以附加 action 產出，不取代既有 first action。依賴工作在 ref 寫回前不阻擋（M2 無 live GC）；Resync／Archive 產物由 M3 adapter 在同一操作內保存 ref（m3 待辦）。
 - builder 產出 commit 但 Core 不接受（HistoryOnly／Failed 且無 accepted candidate）→ 主 agent 或 Core 寫 `CandidateNotRetained{commit, job, reason}`，條件 (3) 成立。
 - 唯讀 job（verify／review）：無產出 commit → `output_preserved=true`，終止即可刪。
 - claim 結案：`cleanup_zero(facts)` 為 `DoneRecord`／reject 流程的**事後**檢查（M5 merge gate）；M2 測試 `s17f_6_cleanup_zero_ignores_candidate_refs`、`s17f_6_leftover_branch_fails_cleanup_zero`。
@@ -1722,6 +1744,23 @@ M1 教訓對應：型別層單包（避免 M1 WP1～5 循環引用）；WP2 不�
 | wp7-dev-05（2026-10-10） | Archive 之後 ship gate evidence 的失效判定：§7.2 以 ShipCandidate 為 subject、§9.5 只講 surfaces，builder 問是否因 WorkDiff 失效 | 機械規則（G12）：只看該 evidence 宣告的 `required_surfaces`——ship gate evidence 的 surfaces 是 {IntegrationTree, Base, Spec}，不含 WorkDiff；Archive 改變 tree → 新 ship candidate → `SubjectMismatch`（與 row 16 integration 同路）；Archive 不改 tree（row 15）→ 全部 Applicable。沒有「因 WorkDiff 失效」的分支。 |
 | wp3-dev-01（2026-10-10） | §8.1 `touched_paths` 要求 NFC 正規化，WP3 因無 normalization 依賴改成「含 combining mark 即回錯」（fail-closed）；domain `ContentManifest::new` 以 combining-mark 粗判代替 NFC（會誤拒無預組字形的合法 NFC 序列，如 `q̇`） | 編排者補 workspace 依賴 `unicode-normalization`（純函式；domain-deps gate 綠）：adapter 端 `touched_paths`／`blob_manifest_hash` 路徑一律 `.nfc()` 正規化，domain 端以 `unicode_normalization::is_nfc` 驗證；測試 `crates/thala-git/tests/nfc_paths.rs`、`m2_content_manifest_nfc_rule_is_exact`。（WP9 核對狀態：依賴已補入根 `Cargo.toml` 與 thala-domain／thala-git 的 Cargo.toml，NFC 正規化已實作於 b234e19。） |
 | wp5-dev-13（2026-10-10） | wp5-dev-12 後，§6.6 的聯集 `stage.required_skill_digests ∪ resolve(names, 最新清單)` 在自然情境（清單更新後舊 digest 不再存在）仍把舊 digest 放進 manifest，`InputManifest::new` 要求每個 digest 都在清單 → `Blocked{RequiredSkillMissing}`，新 job 派不出去；WP7 builder 以「清單保留舊 digest」的 fixture 遮住（Sonnet r1 抓到） | 成立：新增純函式 `stage_required_skill_digests(stage, list)`（job.rs）供 `input_manifest` 與 `input_manifest_covers_stage` 同源使用——名稱以最新清單解析；stage 的 digest 仍在清單者保留；不在清單者在 stage 有名稱宣告時視為被取代而退休，無名稱宣告時保留（明確 pin 消失仍 fail-closed）。殘餘缺口：同一 stage 同時有名稱與「與名稱無關的明確 pin」且該 pin 被移除時會被靜默退休——精確判定需要採信當下的清單（`plan.skill_list_digest` 回查），列 M3 待辦（store 載入 facts 時附帶）。單元測試 `m2_stage_required_skill_digests_retire_superseded_name_resolutions`；WP7 的 `s9_skill_update_keeps_old_plan_valid_and_new_job_uses_new_digest` 必須用自然情境（L2 只有 x→d2）。 |
+| m2-adv-01（2026-10-10） | astra 整支分支審查：`evidence_admissible` 只驗 origin 有 Applied／Completed 結果，不驗 evidence 的 subject 是不是 origin job 的輸入——測 A 成功的 job 可替 B 背書（fake-green） | 成立。admission 加第 (6) 條（§4.3）：`Candidate(c)` ⇒ origin `candidate_input == Some(c)`；`ShipCandidate(s)` ⇒ `ship_candidate_input == Some(s)`；`CandidatePair` ⇒ origin `seed_inputs` 的 left／right 等於兩端 `BuildId::of_candidate`；`Spec`／`Plan` ⇒ origin 無 candidate／ship 輸入。新變體 `EvidenceSubjectNotJobInput`；簽名加 `candidates: &[Candidate]`。修正包 m2-adv-admission。 |
+| m2-adv-02（2026-10-10） | 獨立 reviewer 計數取 `evidence.provenance` 的自報 model／harness，admission 不驗它等於 origin job；同一 reviewer job 可自報兩個 model 湊滿 N | 成立。admission 加第 (7) 條：provenance 的 `agent_model`、`persona` 必須等於 origin job（`EvidenceProvenanceMismatch`）。store 已接受的 evidence 皆過 admission（m2-adv-03），計數沿用 provenance。修正包 m2-adv-admission。 |
+| m2-adv-03（2026-10-10） | store `insert_evidence` 帶 `accepted=true` 時直接寫入，不跑 admission；0003 trigger 只擋 Gate evidence——無結果的 job 可掛一筆已接受的 Reviewer plan review，`validate_plan_review` 因而通過 | 成立。`insert_evidence(accepted=true)` 在同一交易跑與 `accept_evidence` 相同的完整 admission（抽共用 helper）；fixture 專用入口（`insert_evidence_pending`／`accept_evidence_g1_at_seq`）維持 wp4-dev-03 的 M3 cfg gate 待辦。既有 store 測試若插入沒有來源的已接受 evidence，改為補齊 origin job 與 applied 結果（輸入補資料、不改期望；逐檔列於修正包回報）。修正包 m2-adv-admission。 |
+| m2-adv-04（2026-10-10） | thala-git `parse_resolution_regions` 只收 `@@` 文字 hunk：衝突修正若另外改 binary、檔案權限、空檔或 rename，額外變更不在 regions，`resolution_within_hunks` 仍通過、沿用 approval；git 失敗被當成空 diff | 成立。resolution diff 中每個檔案區塊都必須有文字 hunk 且不得帶 binary／mode／new／deleted／rename／copy 標記，否則視為超出衝突範圍（不自動沿用）；git 執行失敗回 Err。測試：binary、chmod、空檔、rename 各一反例。修正包 m2-adv-git-hygiene。 |
+| m2-adv-05（2026-10-10） | `Gate::validate` 接受 `./scripts/gates.sh`、`a//b`、`a/./b`、NFD 路徑；`gate_self_modification` 直接比字串，而 touched paths 是 canonical（無 `./`、NFC）→ 改 gate 檔可繞過自我修改防線 | 成立。`Gate::validate` 拒絕非 canonical implementation path：`.`／`..`／空區段（目錄前綴的結尾 `/` 除外）、前導 `/`、`\`、非 NFC（`unicode_normalization::is_nfc`）。store `insert_gate` 既有呼叫 validate。修正包 m2-adv-git-hygiene。 |
+| m2-adv-06（2026-10-10） | store `insert_candidate_ref` 只驗 created_by 是同 claim 的成功 create_candidate_ref 操作，未綁定該操作保存的是哪個 candidate——保存 A 的操作可替 B 登記 ref，刪除 guard 隨之誤判 B 已保存 | 成立。`GitOperation` additive `candidate: Option<CandidateId>`（`git_operations.candidate_id`，0003 以 ALTER 補欄並把它納入 request 不可變 trigger）；kind=create_candidate_ref 的操作 `candidate`、`expected_source`、`expected_result=ResultTree` 必填（insert trigger）；`insert_candidate_ref` 要求操作的 candidate == record.candidate；若該 candidate 已在 candidates 表，`expected_result` 的 tree 必須等於其 identity tree。`GitOperationIntent::CreateCandidateRef` 改為 `{candidate, source_commit}`（M1 unit 變體改形，M1 相關斷言隨之更新，逐處列報）。修正包 m2-adv-candidate-ref。 |
+| m2-adv-07（2026-10-10） | 0002 `worktree_events_deleted_requires_preserved` 對已接受 candidate 仍允許以 `CandidateNotRetained` 代替 ref，且只比 job／attempt；§10.2「ref 或決定」寫法與 §10.3「未接受的產出才寫 CandidateNotRetained」衝突 | 成立，以 §10.3 為準：已接受 candidate 刪 worktree 前必須有其未回收的 candidate ref；`CandidateNotRetained` 只適用沒有 accepted candidate 的 job 產出（插入該決定時，若該 job／attempt 已有 accepted candidate → RAISE）。trigger 於 0003 重建；domain `worktree_condition` 同規則；§4.6、§10.2 文字已改。測試：直接經 store 寫 Deleted 被拒（無 ref、只有 not_retained 決定）。修正包 m2-adv-candidate-ref。 |
+| m2-adv-08（2026-10-10） | §10.3 明定「candidate 接受時即產生 CreateCandidateRef」，實作只在 merge 後結案路徑產生；Resync 子代沒有 ref，`commit_of_candidate` 可能找不到 | 成立。第 4 段新增接受時觸發（條件見 §10.3），以附加 action 產出、不取代既有 first action；結案路徑共用新 intent 形狀；依賴工作在 ref 寫回前不阻擋（M2 無 live GC，worktree 刪除另由 m2-adv-07 fail-closed）。Resync／Archive 產物由 adapter 在同一操作內保存 ref 列 M3 待辦。M2 測試若因多一個附加 action 改期望，逐條列報（M1 fixture 的 plan 不含 CreateCandidateRef 則不受影響）。修正包 m2-adv-candidate-ref。 |
+| m2-adv-09（2026-10-10） | thala-git `CreateCandidateRef` 以 source commit 的唯一 direct parent 當 base 重算 identity：base B、提交 B→A→C 的多提交 candidate 會得到另一個 candidate 的 ref 名 | 成立，隨 m2-adv-06 解決：adapter 以 `operation.candidate` 命名 ref、以 `expected_result` 的 tree 驗 commit，不再由 parent 推 identity；補多提交 candidate 的保存與 GC 讀回測試。修正包 m2-adv-candidate-ref。 |
+| m2-adv-10（2026-10-10） | `RepoFixture` 的 init／config／add／commit 沒清 `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_CONFIG_PARAMETERS` 等環境變數；在帶這些變數的環境跑測試會碰到真實 repo | 成立。fixture 與 `GitCli` 共用同一個清除 git 環境的 command 建構函式（清除清單一處定義）；單元測試以 `Command::get_envs` 斷言清單被移除（不改測試行程的全域環境）。修正包 m2-adv-git-hygiene。 |
+| m2-adv-11（2026-10-10） | ship eligibility 的 integration evidence「最新一筆」用 `iter().rev().find`（Vec 順序），criterion 評估用 created_seq；同一 facts 換排列，兩邊可能選到不同 verdict，純 facts 與 SQLite 載回結果不同 | 成立。integration eligibility、approval 檢查與 criterion 評估共用同一個 seq 排序 helper（順帶合併 `ship_evidence_order` 與 `evidence_order` 的重複實作）；測試：evidence 向量置換、seq 不變 → 結果相同。修正包 m2-adv-admission。 |
+| m2-adv-12（2026-10-10） | 獨立 reviewer：`model_independent_for_stage` 只要該 model 有任何歷史 Pass 就排除，不看後來的 Fail；`reviewer_pass_count` 先濾掉 Fail 再數——A 先 Pass 後 Fail 時投影仍算兩份、重審又無 model 可用 | 成立。依 reviewer identity（`reviewer_evidence_identity` 同鍵）取最新且可採的一筆（seq 序），計數、投影、可派 reviewer 都由這份「最新 verdict」導出：最新為 Pass 才算一份、才排除該 model 重審。測試：A Pass→A Fail、B Pass → 計 1、A 可重審。修正包 m2-adv-admission。 |
+| m2-adv-13（2026-10-10） | `running_current` 要求 `job.input.skill_list_digest == plan.skill_list_digest`；wp5-dev-12／13 後清單更新、新 job 用 L2，合法 job 一啟動就被排除 → 不回 AlreadyRunning、同 stage 被重派 | 成立（wp5-dev-12／13 引入）。移除清單 digest 相等條件，running 判定只看 stage contract digest 與 candidate／ship 輸入適用性（M1 row 12：已建立 job 保留 launch 時 digest）。測試：清單更新後啟動的 job 連續兩輪推導皆為 AlreadyRunning、不重派。修正包 m2-adv-admission。 |
+| m2-adv-14（2026-10-10） | `work_diff_id_of` 的 diff-tree 未固定輸出設定，repo local config（`core.quotePath`、`diff.algorithm`、`diff.indentHeuristic`、`diff.interhunkcontext` 等）會改 patch 文字 → 同一 tree／base 的 WorkDiffId 不同 | 成立。identity 相關 diff 一律以 `-c` 固定為 git 預設值（`core.quotePath=true`、`diff.algorithm=myers`、`diff.indentHeuristic=true`、`diff.interhunkcontext=0`、`diff.noprefix=false`、`diff.mnemonicPrefix=false`、`diff.relative=false`）並帶 `--no-ext-diff --no-textconv`；預設設定下既有 id 不變。測試：上述 config 改成非預設值時 identity 相同。修正包 m2-adv-git-hygiene。 |
+| m2-adv-15（2026-10-10） | testkit fixture writer 把 store 載回的 candidates／git_operations／pending_results 整份覆蓋到 expected，再跑純推導——loader 漏載或錯載時兩路一起用錯值而通過 | 成立。覆蓋前先做語意 round-trip 比對：正規化 store 權威的序號欄（accepted.seq、result_seq、requested_seq、completed_seq）後，載回值必須等於輸入；唯一允許的差異是 store 依成功 receipt 物化的 Resync／Archive 子代。比對函式有單元測試（刻意刪一筆 result → 回報不符）。修正包 m2-adv-admission。 |
+| m2-adv-16（2026-10-10） | §10.2 指定刪除四條件的事實由 store facts 組出，實作只有吃四個布林的 `worktree_cleanup`，沒有組裝；測試多為手填布林 | 成立。新增純函式 `worktree_condition(facts, record)`（§4.6）：(1) liveness Impossible；(2) job terminal 已收取；(3) 依 m2-adv-07；(4) 無 current job 的 candidate／ship 輸入（含 ship 的 source）與 child ChildOutput 指向該 job 產出。store 測試以真實 jobs／candidate_refs／decisions／children 列驅動 `load_claim_facts → worktree_condition → worktree_cleanup` 端到端。實際 `git worktree remove` 仍屬 M3。修正包 m2-adv-candidate-ref。 |
+| m2-adv-review（2026-10-10） | astra 另列四項規格層議題：明確 skill pin 靜默退休（wp5-dev-13）、CandidateNotRetained 範圍、lineage 泛化（§13.1 第 1 項）、facts-only 不驗 gate 來源（wp5-dev-07） | 第二項由 m2-adv-07 解決；其餘三項維持既有裁決並列 owner 複核：skill pin 退休與 facts-only 來源驗證已列 M3 待辦（m3-todo）；lineage 泛化屬 §13.1 暫定裁決。 |
 
 ---
 

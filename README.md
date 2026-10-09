@@ -23,6 +23,8 @@ cargo check --workspace --all-targets --target x86_64-pc-windows-gnu   # Windows
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+**前置（thala-git）**：`thala-git` 以系統 `git` CLI 實作（`merge-tree --write-tree`、patch-id、worktree 等 plumbing），需要 git ≥ 2.38；`GitCli::open` 會檢查版本，低於 2.38 即回錯。若 git 不在 PATH 上，可設環境變數 `THALA_GIT_BIN` 指定 git 執行檔路徑。測試與 fixture 一律使用暫存目錄與空的 global git config，不讀寫使用者的 git 設定。
+
 **前置（Windows 交叉檢查）**：`rustup target add x86_64-pc-windows-gnu`，並安裝 mingw-w64（Debian／Ubuntu：`sudo apt-get install -y gcc-mingw-w64-x86-64`）。`rusqlite` 的 `bundled` 特性在交叉編譯時需要 mingw 編譯 `sqlite3.c`；linker 與 `CC_x86_64_pc_windows_gnu` 設定已寫在 `.cargo/config.toml`。Windows 原生（MSVC）環境不需要 mingw。
 
 ## Version

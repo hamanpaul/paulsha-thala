@@ -284,6 +284,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn succeeded_git_operation_result_loads_m1_json_without_resync() {
+        let m1_json = serde_json::json!({
+            "succeeded": {
+                "receipt": null,
+                "ship_candidate": null,
+                "pr_number": null,
+                "completed_seq": 3
+            }
+        });
+        let result: GitOperationResult = serde_json::from_value(m1_json).unwrap();
+        assert!(matches!(
+            &result,
+            GitOperationResult::Succeeded { resync: None, .. }
+        ));
+        assert!(!serde_json::to_value(result).unwrap()["succeeded"]
+            .as_object()
+            .unwrap()
+            .contains_key("resync"));
+    }
+
     struct GitHistory {
         expected_result: Option<ExpectedResult>,
         recovered: Option<CommitId>,

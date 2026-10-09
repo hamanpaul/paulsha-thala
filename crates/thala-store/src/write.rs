@@ -709,11 +709,11 @@ fn insert_evidence_at_seq_tx(
         thala_domain::evidence::EvidenceSubject::Spec(version) => {
             ("spec", format!("{}:{}", version.spec_id, version.version))
         }
-        thala_domain::evidence::EvidenceSubject::CandidatePair { left, right } => {
-            ("candidate_pair", format!("{}:{}", left, right))
-        }
-        thala_domain::evidence::EvidenceSubject::Plan { plan, revision } => {
-            ("plan", format!("{}:{}", plan, revision))
+        thala_domain::evidence::EvidenceSubject::CandidatePair { .. }
+        | thala_domain::evidence::EvidenceSubject::Plan { .. } => {
+            return Err(StoreError::InvalidData(
+                "待 WP4 支援 CandidatePair／Plan evidence subject 寫入".into(),
+            ));
         }
     };
     let (producer_kind, gate, review_round) = match evidence.producer {
@@ -727,10 +727,11 @@ fn insert_evidence_at_seq_tx(
     let (verdict, findings) = match &evidence.verdict {
         thala_domain::evidence::EvidenceVerdict::Pass => ("pass", "[]".to_owned()),
         thala_domain::evidence::EvidenceVerdict::Fail { findings } => ("fail", json(findings)?),
-        thala_domain::evidence::EvidenceVerdict::Preferred { winner } => (
-            "preferred",
-            json(&serde_json::Value::String(winner.to_string()))?,
-        ),
+        thala_domain::evidence::EvidenceVerdict::Preferred { .. } => {
+            return Err(StoreError::InvalidData(
+                "待 WP4 支援 Preferred evidence verdict 寫入".into(),
+            ));
+        }
     };
     tx.execute(
         "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, findings_json, provenance_json, freshness_json, accepted, created_seq, accepted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",

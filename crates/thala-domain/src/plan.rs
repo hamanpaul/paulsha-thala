@@ -290,25 +290,26 @@ pub fn validate_plan_against_gates(
 
     for stage in &plan.stages {
         match resolve_required_skills(&stage.required_skill_names, skills) {
-            Err(DomainError::RequiredSkillUnresolved { name }) => {
+            Err(error) => {
+                let name = match error {
+                    DomainError::RequiredSkillUnresolved { name } => name,
+                    other => other.to_string(),
+                };
                 errors.push(PlanValidationError::RequiredSkillUnresolved {
                     stage: stage.id.clone(),
                     name,
                 });
             }
-            Err(_) => unreachable!("required skill resolver only returns unresolved"),
             Ok(resolved) => {
-                for name in &stage.required_skill_names {
-                    if let Some(entry) = skills.entries.iter().find(|entry| &entry.name == name) {
-                        if !stage.required_skill_digests.contains(&entry.digest) {
-                            errors.push(PlanValidationError::RequiredSkillUnresolved {
-                                stage: stage.id.clone(),
-                                name: name.clone(),
-                            });
-                        }
+                for digest in resolved.difference(&stage.required_skill_digests) {
+                    if let Some(entry) = skills.entries.iter().find(|entry| entry.digest == *digest)
+                    {
+                        errors.push(PlanValidationError::RequiredSkillUnresolved {
+                            stage: stage.id.clone(),
+                            name: entry.name.clone(),
+                        });
                     }
                 }
-                let _ = resolved;
             }
         }
     }
@@ -741,3 +742,6 @@ mod tests {
         ));
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/plan.rs"]
+mod m2_plan_wp1_tests;

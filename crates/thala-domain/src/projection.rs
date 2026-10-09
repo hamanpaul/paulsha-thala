@@ -300,7 +300,7 @@ fn blocked_label(reason: &BlockedReason) -> String {
     }
 }
 
-pub fn question_label(question: &Question) -> String {
+fn question_label(question: &Question) -> String {
     match question {
         Question::ApproveSpecChange { .. } => "請主 agent 核准 spec 變更".into(),
         Question::ResolveBlocked(reason) => {
@@ -324,7 +324,7 @@ pub fn question_label(question: &Question) -> String {
     }
 }
 
-pub fn git_intent_label(intent: &GitOperationIntent) -> String {
+fn git_intent_label(intent: &GitOperationIntent) -> String {
     match intent {
         GitOperationIntent::FormShipCandidate { .. } => "建立 ship candidate".into(),
         GitOperationIntent::Merge(_) => "合併 ship candidate".into(),
@@ -338,36 +338,26 @@ pub fn git_intent_label(intent: &GitOperationIntent) -> String {
     }
 }
 
-pub fn diagnostic_label(diagnostic: &next_step::Diagnostic) -> String {
+#[allow(dead_code)]
+fn diagnostic_label(diagnostic: &next_step::Diagnostic) -> Option<&'static str> {
     match diagnostic {
-        next_step::Diagnostic::NonApplicableEvidence { .. } => "evidence 不適用".into(),
-        next_step::Diagnostic::ResourcePolicy(message) => message.clone(),
-        next_step::Diagnostic::DefinitionLowConfidence(_) => "spec 定義信心不足".into(),
-        next_step::Diagnostic::HistoryOnlyResult(_, _) => "job 結果僅保留歷史".into(),
         next_step::Diagnostic::GateImplementationTouched { .. } => {
-            "candidate 修改了 gate 實作路徑".into()
+            Some("candidate 修改了 gate 實作路徑")
         }
         next_step::Diagnostic::SelectionCriterionUnmapped { .. } => {
-            "selection 準則對不到 spec 驗收標準".into()
+            Some("selection 準則對不到 spec 驗收標準")
         }
+        _ => None,
     }
 }
 
-pub fn ship_blocker_label(blocker: &crate::ship_candidate::ShipBlocker) -> String {
+#[allow(dead_code)]
+fn ship_blocker_label(blocker: &crate::ship_candidate::ShipBlocker) -> Option<&'static str> {
     use crate::ship_candidate::ShipBlocker;
     match blocker {
-        ShipBlocker::ShipGateNotPassed(_) => "ship gate 尚未通過".into(),
-        ShipBlocker::SelectionMissing => "尚無 candidate 選擇".into(),
-        ShipBlocker::CriterionNotSatisfied(_) => "驗收標準尚未滿足".into(),
-        ShipBlocker::IntegrationEvidenceMissing(_) => "缺少 integration gate evidence".into(),
-        ShipBlocker::IntegrationEvidenceFailed(_) => "integration gate 未通過".into(),
-        ShipBlocker::IntegrationEvidenceNotApplicable(_) => "integration evidence 不適用".into(),
-        ShipBlocker::SourceCandidateMissing => "缺少 source candidate".into(),
-        ShipBlocker::ApprovalMissing => "缺少 final approval".into(),
-        ShipBlocker::ApprovalNeedsRenewal(_) => "final approval 需要更新".into(),
-        ShipBlocker::NotQueueHead => "claim 尚未輪到 merge queue".into(),
-        ShipBlocker::TargetMoved { .. } => "target 已移動".into(),
-        ShipBlocker::Conflict => "merge 發生衝突".into(),
+        ShipBlocker::ShipGateNotPassed(_) => Some("ship gate 尚未通過"),
+        ShipBlocker::SelectionMissing => Some("尚無 candidate 選擇"),
+        _ => None,
     }
 }
 
@@ -384,3 +374,6 @@ fn git_kind_label(kind: crate::git_operation::GitOperationKind) -> &'static str 
         crate::git_operation::GitOperationKind::Resync => "sync candidate 到新 target",
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/projection.rs"]
+mod m2_projection_wp1_tests;

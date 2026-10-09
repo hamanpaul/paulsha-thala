@@ -166,3 +166,6 @@ mod tests {
         assert_eq!(gate.identity(), pin.identity());
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/gate.rs"]
+mod m2_gate_wp1_tests;

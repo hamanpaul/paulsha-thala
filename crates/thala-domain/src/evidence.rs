@@ -141,6 +141,8 @@ impl<'de> Deserialize<'de> for Evidence {
             freshness: wire.freshness,
             accepted: wire.accepted,
         };
+        validate_preferred_wire_shape(&value.subject, &value.verdict)
+            .map_err(serde::de::Error::custom)?;
         let persona = value.provenance.persona;
         Self::new(value, persona).map_err(serde::de::Error::custom)
     }
@@ -151,9 +153,20 @@ impl Evidence {
         if origin_persona == Persona::Builder || value.provenance.persona == Persona::Builder {
             return Err(DomainError::EvidenceBuilderOrigin);
         }
-        validate_subject_verdict(&value.subject, &value.verdict)?;
         Ok(value)
     }
+}
+
+fn validate_preferred_wire_shape(
+    subject: &EvidenceSubject,
+    verdict: &EvidenceVerdict,
+) -> Result<(), DomainError> {
+    if matches!(verdict, EvidenceVerdict::Preferred { .. })
+        && !matches!(subject, EvidenceSubject::CandidatePair { .. })
+    {
+        return Err(DomainError::EvidenceVerdictSubjectMismatch);
+    }
+    Ok(())
 }
 
 fn validate_subject_verdict(
@@ -191,13 +204,12 @@ pub fn evidence_admissible(
     results: &[(JobResult, ResultAcceptance)],
     gates: &[Gate],
 ) -> Result<(), DomainError> {
+    if origin.persona == Persona::Builder || ev.provenance.persona == Persona::Builder {
+        return Err(DomainError::EvidenceBuilderOrigin);
+    }
     if origin.r#ref != ev.origin {
         return Err(DomainError::EvidenceOriginNotCompleted);
     }
-    if origin.persona == Persona::Builder {
-        return Err(DomainError::EvidenceBuilderOrigin);
-    }
-    validate_subject_verdict(&ev.subject, &ev.verdict)?;
     let completed = results.iter().find_map(|(result, acceptance)| {
         (result.binding.job == ev.origin
             && matches!(acceptance, ResultAcceptance::Applied)
@@ -219,6 +231,7 @@ pub fn evidence_admissible(
         };
         evidence_surfaces_complete(ev, gate)?;
     }
+    validate_subject_verdict(&ev.subject, &ev.verdict)?;
     Ok(())
 }
 
@@ -466,3 +479,6 @@ mod tests {
         assert!(serde_json::from_value::<Evidence>(value).is_err());
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/evidence.rs"]
+mod m2_evidence_wp1_tests;

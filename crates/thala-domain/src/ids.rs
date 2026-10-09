@@ -833,3 +833,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/ids.rs"]
+mod m2_ids_wp1_tests;

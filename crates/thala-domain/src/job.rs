@@ -689,3 +689,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/job.rs"]
+mod m2_job_wp1_tests;

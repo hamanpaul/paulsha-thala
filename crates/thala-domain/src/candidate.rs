@@ -6,6 +6,7 @@ use crate::ids::{
     TreeId, WorkDiffId,
 };
 use crate::job::JobRef;
+use crate::ship_candidate::ShipCandidate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -287,27 +288,35 @@ pub fn candidate_ref_required(
     candidate.accepted.is_some()
         || evidence
             .iter()
-            .any(|ev| evidence_references_candidate(ev, &candidate.id))
+            .any(|ev| evidence_references_candidate(ev, &candidate.id, &[]))
         || children
             .iter()
             .any(|child| child.terminal_candidate.as_ref() == Some(&candidate.id))
 }
 
-fn evidence_references_candidate(ev: &Evidence, candidate: &CandidateId) -> bool {
+fn evidence_references_candidate(
+    ev: &Evidence,
+    candidate: &CandidateId,
+    ship_candidates: &[ShipCandidate],
+) -> bool {
     match &ev.subject {
         EvidenceSubject::Candidate(id) => id == candidate,
         EvidenceSubject::CandidatePair { left, right } => left == candidate || right == candidate,
         EvidenceSubject::ShipCandidate(id) => {
-            ev.provenance
-                .candidate_origin
-                .as_ref()
-                .is_some_and(|origin| match origin {
-                    CandidateOrigin::ConflictResolution {
-                        from,
-                        ship_candidate,
-                    } => from == candidate && ship_candidate == id,
-                    _ => false,
-                })
+            ship_candidates
+                .iter()
+                .any(|ship| &ship.id == id && &ship.source == candidate)
+                || ev
+                    .provenance
+                    .candidate_origin
+                    .as_ref()
+                    .is_some_and(|origin| match origin {
+                        CandidateOrigin::ConflictResolution {
+                            from,
+                            ship_candidate,
+                        } => from == candidate && ship_candidate == id,
+                        _ => false,
+                    })
         }
         EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => false,
     }
@@ -333,11 +342,9 @@ pub fn candidate_ref_recyclable(
     {
         return Err(CandidateRefRetainReason::RetentionNotExpired);
     }
-    if let Some(evidence) = facts
-        .evidence
-        .iter()
-        .find(|evidence| evidence_references_candidate(evidence, &rec.candidate))
-    {
+    if let Some(evidence) = facts.evidence.iter().find(|evidence| {
+        evidence_references_candidate(evidence, &rec.candidate, &facts.ship_candidates)
+    }) {
         return Err(CandidateRefRetainReason::ReferencedByEvidence(
             evidence.id.clone(),
         ));
@@ -562,3 +569,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/candidate.rs"]
+mod m2_candidate_wp1_tests;

@@ -3605,6 +3605,24 @@ mod wp7_tests {
             }))
             .is_err()
         );
+
+        let additive_diagnostics = [
+            Diagnostic::GateImplementationTouched {
+                gate: crate::ids::GateId::from("ci"),
+                candidate: crate::ids::CandidateId::from("candidate"),
+                path: "ci/check.sh".into(),
+            },
+            Diagnostic::SelectionCriterionUnmapped {
+                criterion: crate::ids::AcceptanceCriterionId::from("AC-1"),
+            },
+        ];
+        for diagnostic in additive_diagnostics {
+            let value = serde_json::to_value(&diagnostic).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Diagnostic>(value).unwrap(),
+                diagnostic
+            );
+        }
     }
 }
 

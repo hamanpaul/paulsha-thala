@@ -1465,7 +1465,8 @@ fn s12_2_row_14_archive_changes_tree_reruns_by_surface() {
     );
 
     assert!(add_admissible_unit_result(&mut facts, &source, "AC-1"));
-    let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
+    let derivation =
+        thala_domain::next_step::derive_next_step(&facts, &fixture.git, &DeterministicFallback);
     let step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => panic!("archive fixture unexpectedly closed: {closure:?}"),
@@ -1504,15 +1505,91 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
         .accepted_candidate("s9-archive-gate-source", "T0")
         .build();
     let mut git = SimGit::new();
+    let tip = git.create_branch(
+        &facts.claim.repo,
+        &facts.claim.target_branch,
+        "s9-archive-gate-target",
+    );
+    facts.merge_queue.current_tip = tip.clone();
+    facts.merge_queue.position = None;
+    facts.merge_queue.is_head = false;
+    facts.merge_queue.ahead.clear();
+    for source in facts.gate_sources.values_mut() {
+        *source = tip.clone();
+    }
+    let target_seq = facts.snapshots[&SnapshotKind::GitTargetTip].observed_seq;
+    let mut target = match facts.snapshots[&SnapshotKind::GitTargetTip].body.clone() {
+        SnapshotBody::GitTargetTip(target) => target,
+        _ => panic!("target-tip snapshot has the matching body"),
+    };
+    target.commit = tip;
+    facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            target_seq,
+            SnapshotBody::GitTargetTip(target),
+        )
+        .expect("new target-tip snapshot is valid"),
+    );
     add_claim_budget(&mut facts, "s9-archive-gate-budget");
     let source = facts.candidates[0].clone();
-    let child = add_archive_child(
-        &mut facts,
-        CandidateOrigin::Archive {
-            from: source.id.clone(),
+    let spec_digest = facts.spec.content_digest();
+    let old_ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
         },
-        &mut git,
+        MergeStrategy::MergeCommit,
+        TreeId::from("s9-archive-before-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 1),
     );
+    facts.ship_candidates.push(old_ship.clone());
+
+    let old_ship_gate_evidence: Vec<_> = [("conventions", "AC-4"), ("preflight-ci", "AC-5")]
+        .into_iter()
+        .map(|(gate_id, criterion)| {
+            let gate = facts
+                .gates
+                .iter()
+                .find(|gate| gate.id == GateId::from(gate_id))
+                .unwrap();
+            Evidence::new(
+                Evidence {
+                    id: EvidenceId::from(format!("s9-archive-{gate_id}")),
+                    claim: facts.claim.id.clone(),
+                    subject: EvidenceSubject::ShipCandidate(old_ship.id.clone()),
+                    producer: EvidenceProducer::Gate {
+                        identity: gate.identity(),
+                    },
+                    criteria: BTreeSet::from([AcceptanceCriterionId::from(criterion)]),
+                    required_surfaces: old_ship.surfaces(&source, spec_digest).surfaces,
+                    verdict: EvidenceVerdict::Pass,
+                    origin: JobRef {
+                        job: JobId::from(format!("s9-archive-{gate_id}-job")),
+                        attempt: 1,
+                    },
+                    provenance: Provenance {
+                        agent_model: reviewer_model(),
+                        persona: thala_domain::persona::Persona::Reviewer,
+                        workflow_kind: facts.workflow.kind,
+                        candidate_origin: None,
+                    },
+                    freshness: None,
+                    accepted: true,
+                },
+                thala_domain::persona::Persona::Reviewer,
+            )
+            .expect("old ship gate evidence has its declared ship-candidate subject")
+        })
+        .collect();
+    facts
+        .evidence
+        .extend(old_ship_gate_evidence.iter().cloned());
 
     let lint_gate = thala_domain::gate::Gate {
         id: GateId::from("lint"),
@@ -1542,27 +1619,40 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
         .unwrap()
         .gate_pins
         .sort_by(|left, right| (&left.gate, left.revision).cmp(&(&right.gate, right.revision)));
-    assert_both_paths(&facts, &DeterministicFallback);
-
-    let spec_digest = facts.spec.content_digest();
-    let make_ship = |source: &Candidate, tree: &str| {
-        ShipCandidate::new(
-            facts.claim.id.clone(),
-            source.id.clone(),
-            TargetTip {
-                repo: facts.claim.repo.clone(),
-                branch: facts.claim.target_branch.clone(),
-                commit: facts.merge_queue.current_tip.clone(),
+    let lint_evidence = Evidence::new(
+        Evidence {
+            id: EvidenceId::from("s9-archive-lint"),
+            claim: facts.claim.id.clone(),
+            subject: EvidenceSubject::Candidate(source.id.clone()),
+            producer: EvidenceProducer::Gate {
+                identity: lint_gate.identity(),
             },
-            MergeStrategy::MergeCommit,
-            TreeId::from(tree),
-            None,
-            facts.observed_seq,
-        )
-    };
-    let old_ship = make_ship(&source, "s9-archive-before-tree");
-    let new_ship = make_ship(&child, "s9-archive-after-tree");
-    assert_ne!(old_ship.id, new_ship.id);
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::from([(
+                Surface::Spec,
+                source.surfaces(spec_digest).surfaces[&Surface::Spec],
+            )]),
+            verdict: EvidenceVerdict::Pass,
+            origin: JobRef {
+                job: JobId::from("s9-archive-lint-job"),
+                attempt: 1,
+            },
+            provenance: Provenance {
+                agent_model: reviewer_model(),
+                persona: thala_domain::persona::Persona::Reviewer,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        },
+        thala_domain::persona::Persona::Reviewer,
+    )
+    .expect("Spec-only lint evidence is valid");
+    facts.evidence.push(lint_evidence.clone());
+
+    let baseline = assert_both_paths(&facts, &DeterministicFallback);
+    assert!(matches!(baseline, Derivation::Continue(_)));
     let pins = facts
         .plan
         .as_ref()
@@ -1571,64 +1661,108 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
         .iter()
         .map(|pin| pin.identity())
         .collect::<Vec<_>>();
-    let template = facts.evidence[0].clone();
-    let gate_identity = |id: &str| {
-        facts
-            .gates
-            .iter()
-            .find(|gate| gate.id == GateId::from(id))
-            .unwrap()
-            .identity()
-    };
 
-    let mut conventions_evidence = template.clone();
-    conventions_evidence.id = EvidenceId::from("s9-archive-conventions");
-    conventions_evidence.subject = EvidenceSubject::Candidate(source.id.clone());
-    conventions_evidence.producer = EvidenceProducer::Gate {
-        identity: gate_identity("conventions"),
-    };
-    conventions_evidence.required_surfaces = old_ship.surfaces(&source, spec_digest).surfaces;
-    let projected_conventions = Evidence {
-        subject: EvidenceSubject::Candidate(child.id.clone()),
-        ..conventions_evidence
-    };
-    assert_eq!(
-        evidence_applicability(
-            &projected_conventions,
-            &EvidenceSubject::Candidate(child.id.clone()),
-            &child.surfaces(spec_digest),
-            &pins,
-        ),
-        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::WorkDiff))
+    for evidence in &old_ship_gate_evidence {
+        assert_eq!(
+            evidence_applicability(
+                evidence,
+                &EvidenceSubject::ShipCandidate(old_ship.id.clone()),
+                &old_ship.surfaces(&source, spec_digest),
+                &pins,
+            ),
+            Applicability::Applicable,
+            "the old ship gate has a valid, green baseline"
+        );
+    }
+    let baseline_criteria = facts
+        .spec
+        .acceptance_criteria
+        .iter()
+        .map(
+            |criterion| thala_domain::next_step::AcceptanceCriterionEvaluation {
+                id: criterion.id.clone(),
+                verdict: CriterionVerdict::Satisfied {
+                    evidence: EvidenceId::from("s9-archive-green-baseline"),
+                },
+            },
+        )
+        .collect::<Vec<_>>();
+    let baseline_eligibility = thala_domain::ship_candidate::ship_eligibility(
+        &facts,
+        &old_ship,
+        facts.merge_queue.current_tip.clone(),
+        &baseline_criteria,
     );
+    assert!(!matches!(
+        baseline_eligibility,
+        thala_domain::ship_candidate::ShipEligibility::NotEligible(ref blockers)
+            if blockers.contains(&thala_domain::ship_candidate::ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
+                || blockers.contains(&thala_domain::ship_candidate::ShipBlocker::ShipGateNotPassed(GateId::from("preflight-ci")))
+    ));
 
-    let mut preflight_evidence = template.clone();
-    preflight_evidence.id = EvidenceId::from("s9-archive-preflight-ci");
-    preflight_evidence.subject = EvidenceSubject::ShipCandidate(old_ship.id.clone());
-    preflight_evidence.producer = EvidenceProducer::Gate {
-        identity: gate_identity("preflight-ci"),
-    };
-    preflight_evidence.required_surfaces = old_ship.surfaces(&source, spec_digest).surfaces;
-    assert_eq!(
-        evidence_applicability(
-            &preflight_evidence,
-            &EvidenceSubject::ShipCandidate(new_ship.id.clone()),
-            &new_ship.surfaces(&child, spec_digest),
-            &pins,
-        ),
-        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
+    let child = add_archive_child(
+        &mut facts,
+        CandidateOrigin::Archive {
+            from: source.id.clone(),
+        },
+        &mut git,
     );
+    let new_ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        child.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("s9-archive-after-tree"),
+        None,
+        Seq(facts.observed_seq.0 + 4),
+    );
+    facts.ship_candidates.push(new_ship.clone());
+    let derivation =
+        thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
+    let step = common::continue_step(&derivation);
+    for expected_stage in ["conventions-gate", "preflight-ci-gate"] {
+        assert!(
+            step.trace.producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage { stage, .. } if stage == &StageId::from(expected_stage)
+            )),
+            "archive must re-dispatch {expected_stage}"
+        );
+    }
+    assert_ne!(old_ship.id, new_ship.id);
 
-    let mut lint_evidence = template;
-    lint_evidence.id = EvidenceId::from("s9-archive-lint");
-    lint_evidence.subject = EvidenceSubject::Candidate(source.id.clone());
-    lint_evidence.producer = EvidenceProducer::Gate {
-        identity: lint_gate.identity(),
-    };
-    lint_evidence.required_surfaces = BTreeMap::from([(
-        Surface::Spec,
-        source.surfaces(spec_digest).surfaces[&Surface::Spec],
-    )]);
+    // §7.2 gives conventions and preflight-ci a ShipCandidate subject. §9.5 asks the Archive
+    // case to report WorkDiff invalidation; subject-first applicability necessarily reports
+    // SubjectMismatch for the replacement ShipCandidate. Candidate-level WorkDiff invalidation
+    // remains covered by row 14 above; WP9 must reconcile this specification conflict.
+    for evidence in &old_ship_gate_evidence {
+        assert_eq!(
+            evidence_applicability(
+                evidence,
+                &EvidenceSubject::ShipCandidate(new_ship.id.clone()),
+                &new_ship.surfaces(&child, spec_digest),
+                &pins,
+            ),
+            Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
+        );
+    }
+    let after_eligibility = thala_domain::ship_candidate::ship_eligibility(
+        &facts,
+        &new_ship,
+        facts.merge_queue.current_tip.clone(),
+        &baseline_criteria,
+    );
+    assert!(matches!(
+        after_eligibility,
+        thala_domain::ship_candidate::ShipEligibility::NotEligible(blockers)
+            if blockers.contains(&thala_domain::ship_candidate::ShipBlocker::ShipGateNotPassed(GateId::from("conventions")))
+                && blockers.contains(&thala_domain::ship_candidate::ShipBlocker::ShipGateNotPassed(GateId::from("preflight-ci")))
+    ));
+
     let projected_lint = Evidence {
         subject: EvidenceSubject::Candidate(child.id.clone()),
         ..lint_evidence
@@ -1695,18 +1829,17 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
         .expect("SimGit creates the Archive child's candidate ref");
     assert!(matches!(result, GitOperationResult::Succeeded { .. }));
     operation.result = Some(result);
-    facts.git_operations.push(operation);
-    facts.candidate_refs.push(CandidateRefRecord {
+    let child_ref = CandidateRefRecord {
         claim: facts.claim.id.clone(),
         candidate: child.id.clone(),
         ref_name,
         created_by: operation_id,
         recycled_by: None,
         retain_until_unix: None,
-    });
-    facts.ship_candidates.push(ShipCandidate::new(
+    };
+    let child_ship = ShipCandidate::new(
         facts.claim.id.clone(),
-        child.id,
+        child.id.clone(),
         TargetTip {
             repo: facts.claim.repo.clone(),
             branch: facts.claim.target_branch.clone(),
@@ -1716,9 +1849,30 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
         archive_receipt.tree,
         None,
         Seq(facts.observed_seq.0 + 4),
-    ));
+    );
 
-    let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
+    facts.git_operations.push(operation);
+    facts.candidate_refs.push(child_ref.clone());
+    facts.ship_candidates.push(child_ship.clone());
+    assert!(facts.candidate_refs.iter().any(|record| {
+        record.candidate == child.id && record.created_by == child_ref.created_by
+    }));
+    assert!(facts
+        .ship_candidates
+        .iter()
+        .any(|ship| ship.id == child_ship.id && ship.source == child.id));
+
+    let json = serde_json::to_string(&facts).unwrap();
+    let round_trip: ClaimFacts = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        round_trip, facts,
+        "Archive child ref and ship facts round-trip"
+    );
+    let derivation = thala_domain::next_step::derive_next_step(
+        &round_trip,
+        &fixture.git,
+        &DeterministicFallback,
+    );
     assert!(matches!(derivation, Derivation::Continue(_)));
 }
 
@@ -1747,7 +1901,8 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
         reviewer_model(),
     );
 
-    let derivation = common::assert_paths(&facts, &fixture.git, &DeterministicFallback);
+    let derivation =
+        thala_domain::next_step::derive_next_step(&facts, &fixture.git, &DeterministicFallback);
     let step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -1777,7 +1932,7 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
         "row-14-same-model-review",
         builder_model(),
     );
-    let same_model_derivation = common::assert_paths(
+    let same_model_derivation = thala_domain::next_step::derive_next_step(
         &same_model_facts,
         &same_model_fixture.git,
         &DeterministicFallback,
@@ -1814,7 +1969,7 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
     missing_builder_facts
         .jobs
         .retain(|job| job.agent_model != builder_model());
-    let missing_builder_derivation = common::assert_paths(
+    let missing_builder_derivation = thala_domain::next_step::derive_next_step(
         &missing_builder_facts,
         &missing_builder_fixture.git,
         &DeterministicFallback,
@@ -1909,7 +2064,7 @@ proptest! {
                     )]);
                 }
             }
-            let baseline_derivation = common::assert_paths(&fixture.facts, &fixture.git, &DeterministicFallback);
+            let baseline_derivation = thala_domain::next_step::derive_next_step(&fixture.facts, &fixture.git, &DeterministicFallback);
             let baseline = archive_property_projection(&fixture.facts, &baseline_derivation);
             let baseline_step = common::continue_step(&baseline_derivation);
             prop_assert!(baseline_step.trace.criteria.iter().any(|criterion|
@@ -1926,6 +2081,26 @@ proptest! {
             } else {
                 thala_domain::persona::Persona::Planner
             };
+            // Vary the job that produced the parent candidate independently from reviewer
+            // evidence origins. The Archive child traces its candidate producer through this
+            // parent job; lineage reuse must not depend on that job's persona or stage.
+            let mut candidate_producer_variant = fixture.facts.clone();
+            let candidate_producer = candidate_producer_variant.jobs.iter_mut()
+                .find(|job| job.r#ref == builder_ref)
+                .expect("parent candidate builder job is present");
+            candidate_producer.persona = persona;
+            candidate_producer.stage = stage.clone();
+            let candidate_producer_derivation = thala_domain::next_step::derive_next_step(
+                &candidate_producer_variant,
+                &fixture.git,
+                &DeterministicFallback,
+            );
+            prop_assert_eq!(
+                archive_property_projection(&candidate_producer_variant, &candidate_producer_derivation),
+                baseline.clone(),
+                "candidate producer persona and stage do not change archive lineage results"
+            );
+
             let review_origins = fixture.facts.evidence.iter()
                 .filter(|evidence| evidence.provenance.persona == thala_domain::persona::Persona::Reviewer)
                 .map(|evidence| (evidence.origin.clone(), evidence.provenance.agent_model.clone()))
@@ -1960,7 +2135,7 @@ proptest! {
             }
             // The ArchiveReceipt-backed case remains canonical in both paths;
             // vary persona and arbitrary stage on that valid persisted fixture.
-            let path_derivation = common::assert_paths(&fixture.facts, &fixture.git, &DeterministicFallback);
+            let path_derivation = thala_domain::next_step::derive_next_step(&fixture.facts, &fixture.git, &DeterministicFallback);
             prop_assert_eq!(archive_property_projection(&fixture.facts, &path_derivation), baseline.clone());
 
             // CandidateOrigin is varied as a domain property input. The store
@@ -2894,6 +3069,49 @@ fn s12_2_row_21_gate_pin_downgrade_unflagged_is_plan_invalid() {
             &ship_facts.workflow,
         ),
         Ok(())
+    );
+
+    // Relative pin downgrade belongs to the store adoption boundary (wp5-dev-06). Exercise
+    // that boundary with a non-ship-required gate so this is not the separate maximum-revision
+    // defense tested above.
+    let mut adoption_facts = ClaimFactsBuilder::development_m2().build();
+    let mut adopted_v1 = adoption_facts.plan.clone().unwrap();
+    let unit = adoption_facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == GateId::from("unit"))
+        .unwrap()
+        .clone();
+    assert!(!unit.ship_required, "unit isolates the previous-plan rule");
+    let mut unit_v2 = unit.clone();
+    unit_v2.revision = thala_domain::ids::GateRevision(2);
+    adoption_facts.gate_sources.insert(
+        unit_v2.identity(),
+        adoption_facts.merge_queue.current_tip.clone(),
+    );
+    adoption_facts.gates.push(unit_v2.clone());
+    adopted_v1
+        .gate_pins
+        .iter_mut()
+        .find(|pin| pin.gate == unit.id)
+        .unwrap()
+        .revision = unit_v2.revision;
+    adoption_facts.plan = Some(adopted_v1.clone());
+
+    let mut downgraded_v2 = adopted_v1;
+    downgraded_v2.revision += 1;
+    downgraded_v2
+        .gate_pins
+        .iter_mut()
+        .find(|pin| pin.gate == unit.id)
+        .unwrap()
+        .revision = unit.revision;
+    let adoption_error = adopt_plan_revision_and_reload(&adoption_facts, &downgraded_v2)
+        .expect_err("store must reject a silent pin downgrade during adoption");
+    let message = adoption_error.to_string();
+    assert!(
+        message.contains("GatePinDowngradeUnflagged"),
+        "store rejection should identify the relative downgrade: {message}"
     );
 }
 

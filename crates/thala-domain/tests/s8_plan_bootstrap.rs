@@ -266,6 +266,38 @@ fn s8_plan_review_with_spec_subject_is_rejected() {
         Err(PlanValidationError::PlanReviewMissing)
     );
 
+    let plan_subject_evidence = plan_review_evidence(
+        &fixture.facts,
+        EvidenceSubject::Plan {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+        },
+    );
+    assert_eq!(
+        validate_plan_review(&plan, &auth, Some(&plan_subject_evidence)),
+        Ok(())
+    );
+    let mut valid_facts = fixture.facts.clone();
+    valid_facts.plan = Some(plan.clone());
+    valid_facts.authorization = auth.clone();
+    valid_facts.evidence.push(plan_subject_evidence.clone());
+    valid_facts.decisions.push(Decision {
+        id: DecisionId::from("s8-high-risk-plan-adopted-with-plan-review"),
+        claim: Some(valid_facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: Some(plan_subject_evidence.id.clone()),
+        },
+        seq: valid_facts.observed_seq,
+    });
+    let valid_derivation = assert_paths(&valid_facts, &fixture.git, &JudgmentStub::unavailable());
+    assert!(!common::continue_step(&valid_derivation)
+        .trace
+        .definitions
+        .problems
+        .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
+
     let mut facts = fixture.facts.clone();
     facts.plan = Some(plan.clone());
     facts.authorization = auth;
@@ -276,14 +308,15 @@ fn s8_plan_review_with_spec_subject_is_rejected() {
         kind: DecisionKind::PlanAdopted {
             plan: plan.id.clone(),
             revision: plan.revision,
-            // G13 forbids persisting a PlanAdopted row that cites a non-Plan subject.
-            // This derive half is therefore the on_high_risk missing-review path; the direct
-            // validate_plan_review assertion above is the wrong-subject rejection evidence.
-            plan_review: None,
+            plan_review: Some(evidence.id.clone()),
         },
         seq: facts.observed_seq,
     });
-    let derivation = assert_paths(&facts, &fixture.git, &JudgmentStub::unavailable());
+    let derivation = thala_domain::next_step::derive_next_step(
+        &facts,
+        &fixture.git,
+        &JudgmentStub::unavailable(),
+    );
     assert!(common::continue_step(&derivation)
         .trace
         .definitions

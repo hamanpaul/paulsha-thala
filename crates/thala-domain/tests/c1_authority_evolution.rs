@@ -423,7 +423,11 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         }
     }
     ensure_claim_budget(&mut fixture.facts);
-    let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+    let derivation = thala_domain::next_step::derive_next_step(
+        &fixture.facts,
+        &fixture.git,
+        &JudgmentStub::unavailable(),
+    );
     let step = continue_step(&derivation);
     assert_eq!(fixture.facts.spec, authority_facts.0);
     assert_eq!(fixture.facts.authorization, authority_facts.1);

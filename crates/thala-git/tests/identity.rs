@@ -7,7 +7,6 @@ use thala_domain::git_operation::{GitOperation, GitOperationKind};
 use thala_domain::ids::{BranchName, ClaimId, CommitId, OperationId, RepoId, Seq};
 use thala_domain::ports::GitOperationPort;
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
-use thala_git::cli::GitCliError;
 use thala_git::fixture::RepoFixture;
 
 fn isolated_git_command(fixture: &RepoFixture, args: &[&str]) -> (Command, tempfile::TempDir) {
@@ -308,14 +307,20 @@ fn git_touched_paths_non_ascii_unquoted() {
 }
 
 #[test]
-fn git_touched_paths_rejects_decomposed_unicode_fail_closed() {
+fn git_touched_paths_normalizes_decomposed_unicode_to_nfc() {
+    // §8.1／§13.8 wp3-dev-01：WP3 暫以「含 combining mark 即回錯」代替 NFC 正規化；
+    // 補上 unicode-normalization 後，分解形路徑一律正規化為 NFC，不再 fail-closed。
     let fixture = RepoFixture::init(false);
     let base = fixture.commit_file("base.txt", b"base\n", "base");
     let commit = fixture.commit_file("scripts/cafe\u{301}.sh", b"#!/bin/sh\n", "decomposed path");
-    assert!(matches!(
-        fixture.cli.touched_paths(&commit, &base),
-        Err(GitCliError::Parse(_))
-    ));
+    let touched = fixture
+        .cli
+        .touched_paths(&commit, &base)
+        .expect("decomposed paths are normalized instead of rejected");
+    assert_eq!(
+        touched,
+        std::collections::BTreeSet::from(["scripts/caf\u{e9}.sh".to_owned()])
+    );
 }
 
 #[test]

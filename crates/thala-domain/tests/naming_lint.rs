@@ -141,7 +141,13 @@ fn crate_sources() -> Vec<(String, String)> {
             continue;
         }
         let text = fs::read_to_string(path).expect("read rust source");
-        out.push((rel.display().to_string(), text));
+        // 標籤一律用 `/` 分隔：Windows 的 `\` 會讓 `starts_with("thala-testkit/")` 判錯模式。
+        let label = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        out.push((label, text));
     }
     out.sort();
     out

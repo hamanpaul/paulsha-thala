@@ -46,6 +46,10 @@ fn workflow_schema() {
             include_str!("fixtures/workflow/chained.json"),
             "2bc8ee02c50de224ca5552c3e5239cefcf8894294e11e65027e876fdd5f25c5b",
         ),
+        (
+            include_str!("fixtures/workflow/development.json"),
+            "476d12fe6d4b477eef2860886f95de2b9d6e7661d5d29812a0027532b9587127",
+        ),
     ];
     for (json, expected_identity) in fixtures {
         let workflow: Workflow = serde_json::from_str(json).unwrap();
@@ -77,4 +81,9 @@ fn workflow_schema() {
         value[key] = serde_json::json!("runtime");
         assert!(serde_json::from_value::<Workflow>(value).is_err(), "{key}");
     }
+}
+
+#[test]
+fn workflow_schema_nine_fixtures_pinned() {
+    workflow_schema();
 }

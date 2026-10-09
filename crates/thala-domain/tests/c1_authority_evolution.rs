@@ -283,3 +283,91 @@ fn c1_1339_pr_snapshot_changes_no_mismatch() {
         thala_domain::next_step::Diagnostic::NonApplicableEvidence { .. }
     )));
 }
+
+#[test]
+fn c1_1259_archive_tree_change_preserves_authority() {
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+    };
+    use thala_domain::git_operation::{
+        ArchiveReceipt, GitOperation, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{CommitId, OperationId, TreeId, WorkDiffId};
+
+    let mut fixture = fixture();
+    let authority = thala_domain::claim::Claim::authority_digest(
+        &fixture.facts.spec,
+        &fixture.facts.authorization,
+    );
+    let source = fixture.facts.candidates[0].clone();
+    let operation_id = OperationId::from("c1-1259-archive-operation");
+    let receipt = ArchiveReceipt {
+        commit: CommitId::from("c1-1259-archive-commit"),
+        tree: TreeId::from("c1-1259-archive-tree"),
+        work_diff: WorkDiffId::from("c1-1259-archive-work-diff"),
+        touched_paths: BTreeSet::from(["docs/renamed.md".to_owned()]),
+    };
+    let requested_seq = Seq(fixture.facts.observed_seq.0 + 1);
+    fixture.facts.git_operations.push(GitOperation {
+        id: operation_id.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        kind: GitOperationKind::Archive,
+        expected_source: None,
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq,
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            archive: Some(receipt.clone()),
+            completed_seq: Seq(requested_seq.0 + 1),
+            resync: None,
+        }),
+    });
+    let accepted = AcceptanceRecord::new(
+        None,
+        Some(operation_id),
+        Seq(source.accepted.as_ref().unwrap().seq.0 + 10),
+        CandidateChecks {
+            commit_exists: true,
+            lineage_ok: true,
+            within_allowed_scope: true,
+            branch_rules_ok: true,
+            terminal_collected: true,
+        },
+    )
+    .expect("Archive candidate acceptance is attributed to the operation");
+    let base = match &source.identity {
+        CandidateIdentity::Git { base, .. } => base.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!("the fixture source is a Git candidate"),
+    };
+    let child = Candidate::new(
+        source.claim.clone(),
+        CandidateIdentity::Git {
+            tree: receipt.tree,
+            base,
+            work_diff: receipt.work_diff,
+        },
+        source.spec_version,
+        Lineage {
+            parent: Some(source.id),
+            origin: CandidateOrigin::Archive {
+                from: fixture.facts.candidates[0].id.clone(),
+            },
+        },
+        Some(accepted),
+    );
+    fixture.facts.candidates.push(child);
+
+    assert_eq!(
+        thala_domain::claim::Claim::authority_digest(
+            &fixture.facts.spec,
+            &fixture.facts.authorization,
+        ),
+        authority,
+        "an Archive tree change does not change claim authority"
+    );
+}

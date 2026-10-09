@@ -228,42 +228,6 @@ pub fn validate_plan_against_gates(
     spec: &Spec,
     workflow: &Workflow,
 ) -> Result<(), Vec<PlanValidationError>> {
-    validate_plan_against_gates_with_skill_digest_check(
-        plan, previous, gates, sources, on_target, skills, spec, workflow, true,
-    )
-}
-
-/// Runtime derivation re-resolves named skills for each new launch. A newer valid digest is
-/// allowed there; plan adoption still uses `validate_plan_against_gates` and pins the digest
-/// recorded in the adopted plan.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_plan_for_launch(
-    plan: &Plan,
-    previous: Option<&Plan>,
-    gates: &[Gate],
-    sources: &BTreeMap<GateIdentity, CommitId>,
-    on_target: &dyn Fn(&CommitId) -> bool,
-    skills: &SkillListSnapshot,
-    spec: &Spec,
-    workflow: &Workflow,
-) -> Result<(), Vec<PlanValidationError>> {
-    validate_plan_against_gates_with_skill_digest_check(
-        plan, previous, gates, sources, on_target, skills, spec, workflow, false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_plan_against_gates_with_skill_digest_check(
-    plan: &Plan,
-    previous: Option<&Plan>,
-    gates: &[Gate],
-    sources: &BTreeMap<GateIdentity, CommitId>,
-    on_target: &dyn Fn(&CommitId) -> bool,
-    skills: &SkillListSnapshot,
-    spec: &Spec,
-    workflow: &Workflow,
-    check_skill_digests: bool,
-) -> Result<(), Vec<PlanValidationError>> {
     let mut errors = Vec::new();
     for pin in &plan.gate_pins {
         let Some(gate) = gates.iter().find(|gate| gate.identity() == pin.identity()) else {
@@ -336,7 +300,7 @@ fn validate_plan_against_gates_with_skill_digest_check(
                     name,
                 });
             }
-            Ok(resolved) if check_skill_digests => {
+            Ok(resolved) => {
                 for digest in resolved.difference(&stage.required_skill_digests) {
                     if let Some(entry) = skills.entries.iter().find(|entry| entry.digest == *digest)
                     {
@@ -347,7 +311,6 @@ fn validate_plan_against_gates_with_skill_digest_check(
                     }
                 }
             }
-            Ok(_) => {}
         }
     }
 

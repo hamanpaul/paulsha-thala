@@ -2752,10 +2752,12 @@ fn s12_2_row_17_gate_record_added_does_not_move_pin() {
     let plan = facts.plan.clone().unwrap();
     let candidate_before = facts.candidates[0].clone();
     let evidence_before = candidate_evidence_applicability(&facts, &candidate_before);
+    let running = launch_job(&mut facts, 0);
     let baseline = assert_both_paths(&facts, &DeterministicFallback);
     let baseline_step = common::continue_step(&baseline);
     let baseline_source = baseline_step.trace.reconciled.current_source.clone();
     let baseline_running = baseline_step.trace.reconciled.running_current.clone();
+    assert!(baseline_running.contains(&running));
     let mut newest = facts
         .gates
         .iter()
@@ -2785,6 +2787,7 @@ fn s12_2_row_17_gate_record_added_does_not_move_pin() {
     let step = common::continue_step(&derivation);
     assert_eq!(step.trace.reconciled.current_source, baseline_source);
     assert_eq!(step.trace.reconciled.running_current, baseline_running);
+    assert!(step.trace.reconciled.running_current.contains(&running));
     assert_eq!(facts.candidates[0], candidate_before);
     assert_eq!(
         candidate_evidence_applicability(&facts, &facts.candidates[0]),

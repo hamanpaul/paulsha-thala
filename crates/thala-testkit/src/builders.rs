@@ -1260,23 +1260,6 @@ pub fn assert_both_paths_with_snapshot_history(
     assert_both_paths_inner(facts, judgment, None, historical_snapshots)
 }
 
-/// Read a skill-list snapshot through the store's digest lookup after materializing fixture facts.
-pub fn load_skill_list_by_digest_for_fixture(
-    facts: &ClaimFacts,
-    historical_snapshots: &[Snapshot],
-    digest: &Digest,
-) -> Option<SkillListSnapshot> {
-    let connection = thala_store::connection::open_in_memory().expect("open fixture store");
-    for snapshot in historical_snapshots {
-        thala_store::write::insert_snapshot(&connection, snapshot)
-            .expect("insert historical fixture snapshot");
-    }
-    fixture_writer::write_claim_facts_fixture(&connection, facts)
-        .expect("write fixture facts for skill-list lookup");
-    thala_store::facts::load_skill_list_by_digest(&connection, digest)
-        .expect("load skill-list snapshot by digest")
-}
-
 /// §13.8 wp5-dev-05：M1 的 git-aware fixture 以 builder 佔位 tip（例如 "T0"）填 `gate_sources`，事後才把 tip／候選
 /// 換成 SimGit 建立的 commit。推導前把 SimGit **不認識**的 gate source（`tree_of` 回 `None`）正規化為當前 target tip；
 /// SimGit 認識的 commit 一律不動，C4 的「gate 定義取自 candidate tree」反例仍會被 `GateSourceNotOnTarget` 拒絕。

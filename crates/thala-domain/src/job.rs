@@ -72,12 +72,7 @@ pub fn input_manifest_covers_stage(
     list: &SkillListSnapshot,
 ) -> Result<(), DomainError> {
     let named = resolve_required_skills(&stage.required_skill_names, list)?;
-    let required = if stage.required_skill_names.is_empty() {
-        &stage.required_skill_digests
-    } else {
-        &named
-    };
-    for digest in required {
+    for digest in stage.required_skill_digests.union(&named) {
         if !manifest.required_skill_digests.contains(digest) {
             let name = list
                 .entries

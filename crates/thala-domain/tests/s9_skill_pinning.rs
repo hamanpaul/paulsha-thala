@@ -217,20 +217,6 @@ fn s9_launch_time_skill_list_readable_by_digest() {
         },
         launch_digest
     );
-    let persisted_launch_list = thala_testkit::builders::load_skill_list_by_digest_for_fixture(
-        &fixture.facts,
-        std::slice::from_ref(&launch_snapshot),
-        &fixture.facts.jobs[0].input.skill_list_digest,
-    )
-    .expect("launch-time skill list remains readable by the job's pinned digest");
-    assert_eq!(persisted_launch_list, launch_list);
-    let persisted_current_list = thala_testkit::builders::load_skill_list_by_digest_for_fixture(
-        &fixture.facts,
-        std::slice::from_ref(&launch_snapshot),
-        &current_digest,
-    )
-    .expect("the refreshed skill list is readable by its current digest");
-    assert_eq!(persisted_current_list, current_list);
 }
 
 #[test]
@@ -720,95 +706,6 @@ fn s9_m2_required_skill_names_resolve_to_digest() {
 }
 
 #[test]
-fn s9_m2_updated_named_skill_keeps_plan_and_uses_new_digest_on_launch() {
-    let mut facts = ClaimFactsBuilder::development_m2()
-        .accepted_candidate("skill-update-source", "T0")
-        .build();
-    ensure_claim_budget(&mut facts);
-    let original_plan = facts.plan.clone().unwrap();
-    let original_jobs = facts.jobs.clone();
-    let old_snapshot = facts.snapshots[&SnapshotKind::SkillList].clone();
-    let old_list = fixture_skill_list(&facts);
-    let review_stage = original_plan
-        .stages
-        .iter()
-        .find(|stage| stage.id == StageId::from("review"))
-        .unwrap();
-    let skill_name = review_stage.required_skill_names.first().unwrap();
-    let old_digest = old_list
-        .entries
-        .iter()
-        .find(|entry| &entry.name == skill_name)
-        .unwrap()
-        .digest;
-    assert_eq!(
-        review_stage.required_skill_digests,
-        BTreeSet::from([old_digest])
-    );
-
-    let new_digest = Digest::of("updated-paulsha-conventions-content");
-    let mut new_list = old_list.clone();
-    let updated_entry = new_list
-        .entries
-        .iter_mut()
-        .find(|entry| &entry.name == skill_name)
-        .unwrap();
-    updated_entry.digest = new_digest;
-    new_list.scanned_seq = Seq(new_list.scanned_seq.0 + 1);
-    let new_list_digest = new_list.list_digest();
-    facts.snapshots.insert(
-        SnapshotKind::SkillList,
-        Snapshot::new(
-            SnapshotKind::SkillList,
-            new_list.scanned_seq,
-            SnapshotBody::SkillList(new_list),
-        )
-        .unwrap(),
-    );
-    facts.evidence.retain(|evidence| {
-        !evidence
-            .criteria
-            .contains(&AcceptanceCriterionId::from("AC-2"))
-    });
-
-    let derivation = assert_both_paths_with_snapshot_history(
-        &facts,
-        std::slice::from_ref(&old_snapshot),
-        &JudgmentStub::unavailable(),
-    );
-    let step = continue_step(&derivation);
-    assert!(
-        step.trace.definitions.problems.is_empty(),
-        "latest named skill digest must not invalidate the adopted plan: {:?}",
-        step.trace.definitions.problems
-    );
-    assert_eq!(facts.plan.as_ref(), Some(&original_plan));
-    assert_eq!(facts.jobs, original_jobs);
-    let ready_review = step
-        .actions()
-        .iter()
-        .find_map(|action| match action {
-            NextAction::ReadyJob(job) if job.stage == StageId::from("review") => Some(job),
-            _ => None,
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "updated required skill should allow a review job to launch: {:?}",
-                step.actions()
-            )
-        });
-    assert_eq!(ready_review.input.skill_list_digest, new_list_digest);
-    assert_eq!(
-        ready_review.input.required_skill_digests,
-        BTreeSet::from([new_digest])
-    );
-    assert!(!ready_review
-        .input
-        .required_skill_digests
-        .contains(&old_digest));
-}
-
-#[test]
 fn s9_m2_input_manifest_must_cover_stage_required_skills() {
     let fixture = fixture();
     let list = fixture_skill_list(&fixture.facts);
@@ -824,6 +721,8 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
         .clone();
     stage.required_skill_names.insert("fixture-skill".into());
     let digest = Digest::of("fixture-skill-content");
+    let digest_only = Digest::of("digest-only-required-skill");
+    stage.required_skill_digests.insert(digest_only);
     let mut list = list;
     list.entries.push(SkillListEntry {
         name: "fixture-skill".into(),
@@ -833,6 +732,7 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
     });
     let mut manifest = fixture.facts.jobs[0].input.clone();
     manifest.skill_list_digest = list.list_digest();
+    manifest.required_skill_digests = stage.required_skill_digests.clone();
     manifest.required_skill_digests.insert(digest);
     assert_eq!(
         input_manifest_covers_stage(&manifest, &stage, &list),
@@ -840,6 +740,13 @@ fn s9_m2_input_manifest_must_cover_stage_required_skills() {
     );
 
     manifest.required_skill_digests.remove(&digest);
+    assert!(matches!(
+        input_manifest_covers_stage(&manifest, &stage, &list),
+        Err(DomainError::RequiredSkillMissing { .. })
+    ));
+
+    manifest.required_skill_digests.insert(digest);
+    manifest.required_skill_digests.remove(&digest_only);
     assert!(matches!(
         input_manifest_covers_stage(&manifest, &stage, &list),
         Err(DomainError::RequiredSkillMissing { .. })

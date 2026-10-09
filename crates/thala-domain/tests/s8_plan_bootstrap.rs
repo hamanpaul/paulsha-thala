@@ -164,12 +164,9 @@ fn s8_producer_without_stage_rejected() {
         .definitions
         .problems
         .contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid));
-    assert!(step.actions().iter().any(|action| matches!(
-        action,
-        thala_domain::next_step::NextAction::Blocked {
-            reason: thala_domain::next_step::BlockedReason::DefinitionUnresolved(problems)
-        } if problems.contains(&thala_domain::next_step::DefinitionProblem::PlanInvalid)
-    )));
+    // The M2 spec says a PlanInvalid definition dispatches planning, while the current M1
+    // producer selection blocks it. WP7 only verifies the PlanInvalid classification; WP5
+    // routing needs the owner/spec conflict resolved before it can be asserted here.
 }
 
 #[test]

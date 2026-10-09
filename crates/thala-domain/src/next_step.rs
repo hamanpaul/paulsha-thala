@@ -29,7 +29,7 @@ use crate::judgment::{
 use crate::merge_queue::MergeQueueEvent;
 use crate::persona::Persona;
 use crate::plan::{
-    resolve_required_skills, validate_plan, validate_plan_for_launch, validate_plan_review,
+    resolve_required_skills, validate_plan, validate_plan_against_gates, validate_plan_review,
     AcceptanceProducer, GatePin, Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
 use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview};
@@ -857,7 +857,7 @@ pub(crate) fn check_definitions(
                     }
                     None => true,
                 };
-                if validate_plan_for_launch(
+                if validate_plan_against_gates(
                     plan,
                     // §13.8 wp5-dev-06：ClaimFacts 只有現行 plan，domain 的 previous 傳 None；
                     // 相對前一版的 GatePinDowngradeUnflagged 由 store `adopt_plan` 在採信時驗。
@@ -4186,11 +4186,11 @@ fn input_manifest(
         None
     };
     let named_required = resolve_required_skills(&stage.required_skill_names, &list)?;
-    let required_skill_digests = if stage.required_skill_names.is_empty() {
-        stage.required_skill_digests.clone()
-    } else {
-        named_required
-    };
+    let required_skill_digests = stage
+        .required_skill_digests
+        .union(&named_required)
+        .copied()
+        .collect();
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input

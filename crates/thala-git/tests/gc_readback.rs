@@ -1,0 +1,177 @@
+use std::path::Path;
+use std::process::Command;
+
+use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
+use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+use thala_domain::ids::{
+    BranchName, CandidateId, ClaimId, CommitId, JobId, OperationId, RepoId, Seq, ShipCandidateId,
+};
+use thala_domain::job::JobRef;
+use thala_domain::ports::{GitHistoryPort, GitOperationPort};
+use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
+use thala_git::fixture::RepoFixture;
+
+fn git(repo: &Path, args: &[&str]) -> std::process::Output {
+    let global = repo.join(".empty-global-config");
+    std::fs::write(&global, []).unwrap();
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("HOME", repo)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap()
+}
+
+fn delete_main_branch(repo: &Path) {
+    let head = git(repo, &["symbolic-ref", "HEAD", "refs/heads/gc-unborn"]);
+    assert!(head.status.success());
+    let branch = git(repo, &["branch", "-D", "main"]);
+    assert!(
+        branch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&branch.stderr)
+    );
+    let index = git(repo, &["read-tree", "--empty"]);
+    assert!(
+        index.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index.stderr)
+    );
+}
+
+fn make_operation(
+    kind: GitOperationKind,
+    claim: &ClaimId,
+    source: &CommitId,
+    base: &CommitId,
+) -> GitOperation {
+    GitOperation {
+        id: OperationId::from("gc-operation"),
+        claim: claim.clone(),
+        kind,
+        expected_source: Some(source.clone()),
+        expected_target: Some(TargetTip {
+            repo: RepoId::from("repo"),
+            branch: BranchName::from("main"),
+            commit: base.clone(),
+        }),
+        strategy: Some(MergeStrategy::Squash),
+        expected_result: None,
+        ship_candidate: Some(ShipCandidateId::from("ship-candidate")),
+        requested_seq: Seq(5),
+        result: None,
+    }
+}
+
+fn candidate_id(claim: ClaimId, identity: CandidateIdentity) -> CandidateId {
+    Candidate::new(
+        claim,
+        identity,
+        1,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(JobRef {
+                job: JobId::from("builder"),
+                attempt: 1,
+            }),
+        },
+        None,
+    )
+    .id
+}
+
+fn keep_candidate_ref(
+    fixture: &mut RepoFixture,
+    claim: ClaimId,
+    source: &CommitId,
+    base: &CommitId,
+) {
+    let operation = make_operation(GitOperationKind::CreateCandidateRef, &claim, source, base);
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+}
+
+#[test]
+fn gc_readback_reject_candidate_tree_survives() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = fixture.commit_file("candidate.txt", b"candidate\n", "candidate");
+    let tree = fixture.cli.tree_of(&source).unwrap();
+    keep_candidate_ref(&mut fixture, ClaimId::from("claim"), &source, &base);
+    delete_main_branch(fixture.dir.path());
+
+    fixture.gc_prune_now();
+    assert!(fixture.tree_readable(&tree));
+    assert_eq!(fixture.cli.reachable(&source), Some(true));
+}
+
+#[test]
+fn gc_readback_squash_merge_source_survives() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = fixture.commit_file("candidate.txt", b"candidate\n", "candidate");
+    let tree = fixture.cli.tree_of(&source).unwrap();
+    keep_candidate_ref(&mut fixture, ClaimId::from("claim"), &source, &base);
+    let form = make_operation(
+        GitOperationKind::FormShipCandidate,
+        &ClaimId::from("claim"),
+        &source,
+        &base,
+    );
+    assert!(matches!(
+        fixture.cli.execute(&form).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+    delete_main_branch(fixture.dir.path());
+
+    fixture.gc_prune_now();
+    assert!(fixture.tree_readable(&tree));
+    assert_eq!(fixture.cli.reachable(&source), Some(true));
+}
+
+#[test]
+fn gc_readback_child_claim_closed_parent_open_survives() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = fixture.commit_file("child.txt", b"child output\n", "child output");
+    let tree = fixture.cli.tree_of(&source).unwrap();
+    let child_claim = ClaimId::from("child-claim");
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&child_claim, &source, &base)
+        .unwrap();
+    let expected_id = candidate_id(child_claim.clone(), identity);
+    keep_candidate_ref(&mut fixture, child_claim.clone(), &source, &base);
+    let ref_name = format!("refs/thala/candidates/{child_claim}/{expected_id}");
+    assert!(
+        git(fixture.dir.path(), &["show-ref", "--verify", &ref_name])
+            .status
+            .success()
+    );
+    delete_main_branch(fixture.dir.path());
+
+    fixture.gc_prune_now();
+    assert!(fixture.tree_readable(&tree));
+    assert_eq!(fixture.cli.reachable(&source), Some(true));
+}
+
+#[test]
+fn gc_readback_without_candidate_ref_tree_lost() {
+    let fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = fixture.commit_file("candidate.txt", b"candidate\n", "candidate");
+    let tree = fixture.cli.tree_of(&source).unwrap();
+    delete_main_branch(fixture.dir.path());
+
+    fixture.gc_prune_now();
+    assert!(!fixture.tree_readable(&tree));
+    assert_eq!(fixture.cli.reachable(&source), Some(false));
+    assert_ne!(base, source);
+}

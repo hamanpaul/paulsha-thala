@@ -40,7 +40,7 @@ use thala_domain::plan::{
 use thala_domain::ports::{GitHistoryPort, JudgmentPort, MergePreview, Relation};
 use thala_domain::resource::ResourceFacts;
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
-use thala_domain::skill::SkillListSnapshot;
+use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::spec::{
     AcceptanceCriterion, JevTypedFields, SizingInputs, Spec, VerificationKind,
@@ -666,8 +666,87 @@ impl ClaimFactsBuilder {
         plan.claim = builder.facts.claim.id.clone();
         plan.spec_version = builder.facts.spec.version;
         plan.workflow = builder.facts.workflow.identity();
-        plan.skill_list_digest = builder.facts.plan.as_ref().unwrap().skill_list_digest;
+        let skill_list = SkillListSnapshot {
+            entries: vec![SkillListEntry {
+                name: "paulsha-conventions".to_owned(),
+                description: "Repository conventions and preflight guidance".to_owned(),
+                digest: Digest::of("skill:paulsha-conventions"),
+                validation: SkillValidation::Valid,
+            }],
+            scanned_seq: builder.facts.observed_seq,
+        };
+        plan.skill_list_digest = skill_list.list_digest();
+        for stage in &mut plan.stages {
+            stage.required_skill_digests = thala_domain::plan::resolve_required_skills(
+                &stage.required_skill_names,
+                &skill_list,
+            )
+            .expect("development_m2 required skills exist in its fixture snapshot");
+        }
+        builder.facts.snapshots.insert(
+            SnapshotKind::SkillList,
+            Snapshot::new(
+                SnapshotKind::SkillList,
+                skill_list.scanned_seq,
+                SnapshotBody::SkillList(skill_list.clone()),
+            )
+            .expect("development_m2 skill-list snapshot matches its kind"),
+        );
+        for (id, statement, gate) in [
+            ("AC-4", "conventions gate passes", "conventions"),
+            ("AC-5", "preflight CI gate passes", "preflight-ci"),
+        ] {
+            builder
+                .facts
+                .spec
+                .acceptance_criteria
+                .push(AcceptanceCriterion {
+                    id: criterion_id(id),
+                    statement: statement.to_owned(),
+                    verification: VerificationKind::MachineGate {
+                        gate: GateId::from(gate),
+                    },
+                    gherkin: Vec::new(),
+                });
+        }
         builder.facts.plan = Some(plan);
+        let source_commit = builder.facts.merge_queue.current_tip.clone();
+        for (index, (id, paths)) in [
+            (
+                "conventions",
+                BTreeSet::from([
+                    ".project-policy.yml".to_owned(),
+                    "scripts/gates.sh".to_owned(),
+                ]),
+            ),
+            (
+                "preflight-ci",
+                BTreeSet::from([".github/workflows/".to_owned()]),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let gate = Gate {
+                id: GateId::from(id),
+                revision: GateRevision(1),
+                how_to_execute: "paulsha-conventions policy_check".to_owned(),
+                required_environment: String::new(),
+                evidence_surfaces: BTreeSet::from([
+                    Surface::IntegrationTree,
+                    Surface::Base,
+                    Surface::Spec,
+                ]),
+                ship_required: true,
+                implementation_paths: paths,
+            };
+            builder = builder.with_gate_record(GateRecord {
+                content_digest: Digest::of(&gate),
+                gate,
+                source_commit: source_commit.clone(),
+                created_seq: Seq(OBSERVED_SEQ + index as u64 + 1),
+            });
+        }
         builder
     }
 

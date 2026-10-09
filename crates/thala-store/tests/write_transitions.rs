@@ -119,6 +119,23 @@ fn plan_adoption_decision(
     }
 }
 
+fn assert_plan_revision_remains_unadopted(
+    connection: &thala_store::connection::Connection,
+    plan: &thala_domain::plan::Plan,
+) {
+    let adopted: Option<String> = connection
+        .query_row(
+            "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+            rusqlite::params![plan.id.as_ref(), plan.revision],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        adopted, None,
+        "failed validation must leave the plan unadopted"
+    );
+}
+
 fn insert_origin_result(
     connection: &thala_store::connection::Connection,
     facts: &thala_domain::facts::ClaimFacts,
@@ -276,6 +293,7 @@ fn adopt_plan_rejects_unpinned_ship_gate() {
     assert!(
         matches!(error, StoreError::InvalidData(message) if message.contains("ShipGateNotPinned"))
     );
+    assert_plan_revision_remains_unadopted(&connection, plan);
 }
 
 #[test]
@@ -299,6 +317,7 @@ fn adopt_plan_rejects_gate_source_not_on_target() {
     assert!(
         matches!(error, StoreError::InvalidData(message) if message.contains("GateSourceNotOnTarget"))
     );
+    assert_plan_revision_remains_unadopted(&connection, plan);
 }
 
 #[test]
@@ -340,6 +359,7 @@ fn adopt_plan_rejects_ship_gate_pinned_to_older_revision() {
     assert!(
         matches!(error, StoreError::InvalidData(message) if message.contains("GatePinDowngradeUnflagged"))
     );
+    assert_plan_revision_remains_unadopted(&connection, plan);
 }
 
 #[test]
@@ -372,6 +392,7 @@ fn adopt_plan_rejects_missing_plan_review_on_high_risk() {
     assert!(
         matches!(error, StoreError::InvalidData(message) if message.contains("PlanReviewMissing"))
     );
+    assert_plan_revision_remains_unadopted(&connection, plan);
 }
 
 #[test]

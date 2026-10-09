@@ -869,7 +869,96 @@ mod tests {
     fn development_m2_builder_loads_its_plan_fixture() {
         let facts = ClaimFactsBuilder::development_m2().build();
         assert_facts_well_formed(&facts);
-        assert_eq!(facts.plan.as_ref().unwrap().revision, 1);
+        let plan = facts.plan.as_ref().unwrap();
+        assert_eq!(plan.revision, 1);
+        assert!(plan.stages.iter().any(|stage| {
+            stage.id == StageId::from("conventions-gate")
+                && stage.persona == Persona::Reviewer
+                && stage.inputs == [thala_domain::plan::StageInput::ShipCandidate]
+                && stage.outputs
+                    == [thala_domain::plan::StageOutput::Evidence {
+                        gate: thala_domain::ids::GateId::from("conventions"),
+                    }]
+        }));
+        assert!(plan.stages.iter().any(|stage| {
+            stage.id == StageId::from("preflight-ci-gate")
+                && stage.persona == Persona::Reviewer
+                && stage.inputs == [thala_domain::plan::StageInput::ShipCandidate]
+                && stage.outputs
+                    == [thala_domain::plan::StageOutput::Evidence {
+                        gate: thala_domain::ids::GateId::from("preflight-ci"),
+                    }]
+        }));
+        let review = plan
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap();
+        assert!(review.required_skill_names.contains("paulsha-conventions"));
+        let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {
+            SnapshotBody::SkillList(list) => list,
+            _ => panic!("development_m2 must carry its skill list"),
+        };
+        let conventions_skill = skills
+            .entries
+            .iter()
+            .find(|entry| entry.name == "paulsha-conventions")
+            .unwrap();
+        assert!(review
+            .required_skill_digests
+            .contains(&conventions_skill.digest));
+        assert!(thala_domain::plan::validate_plan_against_gates(
+            plan,
+            None,
+            &facts.gates,
+            &facts.gate_sources,
+            &|_| true,
+            skills,
+            &facts.spec,
+            &facts.workflow,
+        )
+        .is_ok());
+        for gate_id in ["conventions", "preflight-ci"] {
+            let gate = facts
+                .gates
+                .iter()
+                .find(|gate| gate.id == thala_domain::ids::GateId::from(gate_id))
+                .unwrap();
+            assert!(gate.ship_required);
+            assert_eq!(
+                gate.evidence_surfaces,
+                BTreeSet::from([Surface::IntegrationTree, Surface::Base, Surface::Spec,])
+            );
+            assert_eq!(
+                facts.gate_sources.get(&gate.identity()),
+                Some(&facts.merge_queue.current_tip)
+            );
+            let expected_paths = match gate_id {
+                "conventions" => BTreeSet::from([
+                    ".project-policy.yml".to_owned(),
+                    "scripts/gates.sh".to_owned(),
+                ]),
+                "preflight-ci" => BTreeSet::from([".github/workflows/".to_owned()]),
+                _ => unreachable!(),
+            };
+            assert_eq!(gate.implementation_paths, expected_paths);
+            assert!(plan.gate_pins.iter().any(|pin| pin.gate == gate.id));
+            assert!(facts.spec.acceptance_criteria.iter().any(|criterion| {
+                matches!(
+                    &criterion.verification,
+                    thala_domain::spec::VerificationKind::MachineGate { gate: id }
+                        if id == &gate.id
+                )
+            }));
+        }
+        assert_eq!(
+            plan.required_closing_operations,
+            BTreeSet::from([
+                GitOperationKind::Archive,
+                GitOperationKind::DeleteBranch,
+                GitOperationKind::CreateCandidateRef,
+            ])
+        );
     }
 
     /// 依現行 candidate 的 surfaces 與 gate pins 重新判定一筆 evidence 的 applicability。

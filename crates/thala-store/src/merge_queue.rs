@@ -7,6 +7,7 @@ use thala_domain::merge_queue::{
 };
 
 use crate::connection::StoreError;
+use crate::seq::next_seq;
 
 /// Read the current queue for one repository and target branch.
 pub fn load(tx: &Transaction<'_>, key: &MergeQueueKey) -> Result<MergeQueue, StoreError> {
@@ -42,7 +43,20 @@ pub fn apply(
     event: &MergeQueueEvent,
 ) -> Result<(MergeQueue, bool), StoreError> {
     let current = load(tx, key)?;
-    let (next, applied) = match merge_queue_apply(&current, event) {
+    let event = match event {
+        MergeQueueEvent::ClaimReady { claim, .. }
+            if !current.entries.iter().any(|entry| &entry.claim == claim) =>
+        {
+            let allocated = u64::try_from(next_seq(tx)?)
+                .map_err(|_| StoreError::InvalidData("merge queue 序號為負值".into()))?;
+            MergeQueueEvent::ClaimReady {
+                claim: claim.clone(),
+                seq: Seq(allocated),
+            }
+        }
+        other => other.clone(),
+    };
+    let (next, applied) = match merge_queue_apply(&current, &event) {
         Ok(result) => result,
         Err(MergeQueueEvent::HeadMerged { claim, ready_seq }) => {
             let actual_head = current

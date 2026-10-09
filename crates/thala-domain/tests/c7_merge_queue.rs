@@ -1288,6 +1288,7 @@ fn s7_4_done_requires_closing_operations() {
             receipt: None,
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: Seq(merge.requested_seq.0 + 3),
 
             resync: None,

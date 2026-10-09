@@ -1,6 +1,6 @@
 //! §5 SQLite schema 常數（規格 §5「§5 常數」）。
 //!
-//! `TABLES`／`TRIGGERS` 與 migrations 0001＋0002 對應；migration 測試以名稱集合斷言兩者一致。
+//! `TABLES`／`TRIGGERS` 與 migrations 0001～0003 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
 /// §12.1 表名（16 張）、§12.6 允許的小表（5 張）與 M2 四表，共 25 張。`sqlite_sequence` 不在此列。
@@ -93,4 +93,6 @@ pub const TRIGGERS: &[&str] = &[
     "candidate_refs_no_delete",
     "decisions_plan_adopted_review_subject",
     "worktree_events_deleted_requires_preserved",
+    "evidence_requires_applied_gate_result",
+    "evidence_insert_requires_applied_gate_result",
 ];

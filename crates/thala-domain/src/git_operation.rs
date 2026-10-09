@@ -44,6 +44,16 @@ pub struct ResyncReceipt {
     pub touched_paths: std::collections::BTreeSet<String>,
 }
 
+/// Archive success receipt computed by the git adapter; the store persists its identity verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveReceipt {
+    pub commit: CommitId,
+    pub tree: TreeId,
+    pub work_diff: WorkDiffId,
+    pub touched_paths: std::collections::BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitOperation {
@@ -78,6 +88,8 @@ impl GitOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// The receipt field shape is pinned by the M2 wire contract; boxing it would change the Rust API.
+#[allow(clippy::large_enum_variant)]
 pub enum GitOperationResult {
     Succeeded {
         receipt: Option<MergeReceipt>,
@@ -85,6 +97,8 @@ pub enum GitOperationResult {
         pr_number: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resync: Option<ResyncReceipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive: Option<ArchiveReceipt>,
         completed_seq: Seq,
     },
     Failed {
@@ -297,12 +311,34 @@ mod tests {
         let result: GitOperationResult = serde_json::from_value(m1_json).unwrap();
         assert!(matches!(
             &result,
-            GitOperationResult::Succeeded { resync: None, .. }
+            GitOperationResult::Succeeded {
+                resync: None,
+                archive: None,
+                ..
+            }
         ));
-        assert!(!serde_json::to_value(result).unwrap()["succeeded"]
-            .as_object()
-            .unwrap()
-            .contains_key("resync"));
+        let encoded = serde_json::to_value(result).unwrap();
+        let succeeded = encoded["succeeded"].as_object().unwrap();
+        assert!(!succeeded.contains_key("resync"));
+        assert!(!succeeded.contains_key("archive"));
+    }
+
+    #[test]
+    fn archive_receipt_roundtrips_and_rejects_unknown_fields() {
+        let receipt = ArchiveReceipt {
+            commit: CommitId::from("archive-commit"),
+            tree: TreeId::from("archive-tree"),
+            work_diff: WorkDiffId::from("archive-work-diff"),
+            touched_paths: ["src/archive.rs".to_owned()].into(),
+        };
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ArchiveReceipt>(&encoded).unwrap(),
+            receipt
+        );
+        let mut unknown: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        unknown["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ArchiveReceipt>(unknown).is_err());
     }
 
     struct GitHistory {
@@ -438,6 +474,7 @@ mod tests {
             }),
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: Seq(3),
 
             resync: None,
@@ -470,6 +507,7 @@ mod tests {
             receipt: None,
             ship_candidate: Some(ShipCandidateId::from("ship")),
             pr_number: None,
+            archive: None,
             completed_seq: Seq(3),
 
             resync: None,
@@ -520,6 +558,7 @@ mod tests {
             }),
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: Seq(3),
 
             resync: None,
@@ -550,6 +589,7 @@ mod tests {
                 }),
                 ship_candidate: None,
                 pr_number: None,
+                archive: None,
                 completed_seq: Seq(3),
 
                 resync: None,

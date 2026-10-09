@@ -7,25 +7,36 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::{Budget, BudgetOwner, LedgerEntry};
-use thala_domain::candidate::{Candidate, CandidateIdentity};
+use thala_domain::candidate::{
+    candidate_ref_recyclable, Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord,
+};
 use thala_domain::claim::Claim;
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::{canonical_json, Digest};
-use thala_domain::evidence::Evidence;
+use thala_domain::evidence::{evidence_admissible, Evidence, EvidenceVerdict};
 use thala_domain::facts::ClaimFacts;
+use thala_domain::gate::GateRecord;
 use thala_domain::git_operation::{GitOperation, GitOperationResult};
-use thala_domain::ids::{CandidateId, ClaimId, DecisionId, EvidenceId, OperationId, Seq};
+use thala_domain::ids::{
+    CandidateId, ClaimId, CommitId, DecisionId, EvidenceId, OperationId, Seq, WorktreeId,
+};
 use thala_domain::job::{
     accept_job_result as compare_job_result, Job, JobOutcome, JobResult, ResultAcceptance,
 };
 use thala_domain::judgment::Judgment;
-use thala_domain::plan::Plan;
+use thala_domain::plan::{
+    validate_plan, validate_plan_against_gates, validate_plan_review, Plan, PlanValidation,
+};
 use thala_domain::preparation::Preparation;
 use thala_domain::ship_candidate::{ShipCandidate, TargetTip};
 use thala_domain::snapshot::{Snapshot, SnapshotBody};
 use thala_domain::spec::Spec;
 use thala_domain::workflow::{Workflow, WorkflowIdentity, WorkflowKind};
+use thala_domain::worktree::{
+    classify_directory, WorktreeEvent, WorktreeIntent, WorktreeOutcome, WorktreeReason,
+    WorktreeRecord,
+};
 
 use crate::connection::StoreError;
 use crate::merge_queue;
@@ -94,6 +105,8 @@ impl_json_value!(
     Vec<(String, Digest)>,
     thala_domain::budget::LedgerKind,
     thala_domain::judgment::JudgmentPoint,
+    BTreeSet<thala_domain::candidate::Surface>,
+    BTreeSet<String>,
 );
 
 fn json<T: JsonValue + ?Sized>(value: &T) -> Result<String, StoreError> {
@@ -305,6 +318,18 @@ pub fn insert_authorization(
     })
 }
 
+/// Insert an authorization payload under the claim's asserted version number.
+pub fn insert_authorization_version(
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    version: u32,
+    authorization: &Authorization,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        insert_authorization_version_tx(tx, claim, version, authorization)
+    })
+}
+
 pub(crate) fn insert_authorization_tx(
     tx: &Transaction<'_>,
     claim: &ClaimId,
@@ -336,6 +361,27 @@ pub fn insert_snapshot(
     snapshot: &Snapshot,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| insert_snapshot_tx(tx, snapshot))
+}
+
+/// Insert an observational snapshot without moving the fact-sequence watermark.
+///
+/// Testkit fixtures use this while assembling historical rows, then advance the watermark once
+/// all fixture facts have been inserted.
+#[doc(hidden)]
+pub fn insert_snapshot_without_sequence_advance(
+    connection: &rusqlite::Connection,
+    snapshot: &Snapshot,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| insert_snapshot_row_tx(tx, snapshot, false))
+}
+
+/// Advance the fact sequence to an externally observed watermark after fixture assembly.
+#[doc(hidden)]
+pub fn advance_sequence_to(
+    connection: &rusqlite::Connection,
+    observed: Seq,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| bump_sequence(tx, observed))
 }
 
 pub(crate) fn insert_snapshot_tx(
@@ -429,12 +475,148 @@ pub(crate) fn insert_plan_tx(tx: &Transaction<'_>, plan: &Plan) -> Result<(), St
     Ok(())
 }
 
+/// Insert one immutable gate revision; a replay is accepted only when its digest is identical.
+pub fn insert_gate(
+    connection: &rusqlite::Connection,
+    record: &GateRecord,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        record
+            .gate
+            .validate()
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+        let digest = Digest::of(&record.gate);
+        if digest != record.content_digest {
+            return Err(StoreError::InvalidData("gate content_digest 不一致".into()));
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT content_digest FROM gates WHERE gate_id = ?1 AND revision = ?2",
+                params![record.gate.id.as_ref(), record.gate.revision.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            if existing == record.content_digest.to_string() {
+                return Ok(());
+            }
+            return Err(StoreError::InvalidData(format!(
+                "gate {}@{} 已存在不同內容",
+                record.gate.id, record.gate.revision.0
+            )));
+        }
+        bump_sequence(tx, record.created_seq)?;
+        tx.execute(
+            "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json, ship_required, implementation_paths_json, source_commit, content_digest, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![record.gate.id.as_ref(), record.gate.revision.0, record.gate.how_to_execute, record.gate.required_environment, json(&record.gate.evidence_surfaces)?, i64::from(record.gate.ship_required), json(&record.gate.implementation_paths)?, record.source_commit.to_string(), record.content_digest.to_string(), sqlite_seq(record.created_seq)?],
+        )?;
+        Ok(())
+    })
+}
+
+/// Persist the worktree intent and its first `intended` event atomically.
+pub fn insert_worktree_intent(
+    connection: &rusqlite::Connection,
+    intent: &WorktreeIntent,
+) -> Result<Seq, StoreError> {
+    immediate(connection, |tx| {
+        let seq_value = allocate_seq(tx)?;
+        let seq = Seq(u64::try_from(seq_value)
+            .map_err(|_| StoreError::InvalidData("worktree seq 為負值".into()))?);
+        WorktreeRecord {
+            intent: intent.clone(),
+            events: Vec::new(),
+        }
+        .apply(seq, WorktreeEvent::Intended)
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+        tx.execute(
+            "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, temp_ref, created_seq, deleted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+            params![intent.id.0, intent.job.job.as_ref(), intent.job.attempt, intent.claim.as_ref(), intent.path, intent.branch.as_ref().map(|branch| branch.as_ref()), intent.temp_ref, seq_value],
+        )?;
+        insert_worktree_event_tx(tx, &intent.id, &WorktreeEvent::Intended, seq_value)?;
+        Ok(seq)
+    })
+}
+
+/// Append one validated worktree lifecycle event and mirror deletion into `worktrees.deleted_seq`.
+pub fn append_worktree_event(
+    connection: &rusqlite::Connection,
+    worktree: &WorktreeId,
+    event: &WorktreeEvent,
+) -> Result<Seq, StoreError> {
+    immediate(connection, |tx| {
+        let claim: String = tx.query_row(
+            "SELECT claim_id FROM worktrees WHERE worktree_id = ?1",
+            [worktree.0.as_str()],
+            |row| row.get(0),
+        )?;
+        let records = crate::facts::load_worktrees(tx, &ClaimId::from(claim))?;
+        let record = records
+            .iter()
+            .find(|record| record.intent.id == *worktree)
+            .ok_or_else(|| StoreError::InvalidData(format!("worktree 未登記：{}", worktree.0)))?;
+        let seq_value = allocate_seq(tx)?;
+        let seq = Seq(u64::try_from(seq_value)
+            .map_err(|_| StoreError::InvalidData("worktree seq 為負值".into()))?);
+        record
+            .apply(seq, event.clone())
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+        insert_worktree_event_tx(tx, worktree, event, seq_value)?;
+        if matches!(event, WorktreeEvent::Deleted) {
+            tx.execute("UPDATE worktrees SET deleted_seq = ?1 WHERE worktree_id = ?2 AND deleted_seq IS NULL", params![seq_value, worktree.0])?;
+        }
+        Ok(seq)
+    })
+}
+
+/// Classify a directory against this claim's registered worktrees and record the doctor hint for
+/// an unregistered directory without creating a worktree row.
+pub fn classify_worktree_directory(
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    path: &str,
+    exists: bool,
+) -> Result<Result<WorktreeEvent, WorktreeOutcome>, StoreError> {
+    let records = crate::facts::load_worktrees(connection, claim)?;
+    let outcome = classify_directory(path, exists, &records);
+    if matches!(
+        &outcome,
+        Err(WorktreeOutcome::Keep { reasons })
+            if reasons.contains(&WorktreeReason::NotRegistered)
+    ) {
+        insert_notification(connection, Some(claim), "worktree_not_registered")?;
+    }
+    Ok(outcome)
+}
+
+fn insert_worktree_event_tx(
+    tx: &Transaction<'_>,
+    worktree: &WorktreeId,
+    event: &WorktreeEvent,
+    seq: i64,
+) -> Result<(), StoreError> {
+    let (kind, detail) = match event {
+        WorktreeEvent::Intended => ("intended", serde_json::json!({})),
+        WorktreeEvent::Created => ("created", serde_json::json!({})),
+        WorktreeEvent::Deleted => ("deleted", serde_json::json!({})),
+        WorktreeEvent::CleanupFailed { reason } => {
+            ("cleanup_failed", serde_json::json!({"reason": reason}))
+        }
+    };
+    tx.execute(
+        "INSERT INTO worktree_events(worktree_id, seq, kind, detail_json) VALUES (?1, ?2, ?3, ?4)",
+        params![worktree.0, seq, kind, json(&detail)?],
+    )?;
+    Ok(())
+}
+
 /// Adopt a plan revision once; the decision is immutable and the trigger prevents a second adoption.
 pub fn adopt_plan(
     connection: &rusqlite::Connection,
     plan_id: &thala_domain::ids::PlanId,
     revision: u32,
     decision: &DecisionId,
+    on_target: &dyn Fn(&CommitId) -> bool,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
         let target: Option<(String, String)> = tx
@@ -449,6 +631,28 @@ pub fn adopt_plan(
                 "plan revision 不存在或已採信".into(),
             ));
         };
+        let plan: Plan = serde_json::from_str(&target_json)?;
+        let decision_json: String = tx
+            .query_row(
+                "SELECT content_json FROM decisions WHERE decision_id = ?1 AND claim_id = ?2 AND kind = 'plan_adopted'",
+                params![decision.as_ref(), claim_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError::InvalidData("plan adoption decision 不存在".into()))?;
+        let decision_kind: DecisionKind = serde_json::from_str(&decision_json)?;
+        let review_id = match decision_kind {
+            DecisionKind::PlanAdopted {
+                plan: decision_plan,
+                revision: decision_revision,
+                plan_review,
+            } if decision_plan == *plan_id && decision_revision == revision => plan_review,
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "plan adoption decision 與 revision 不一致".into(),
+                ))
+            }
+        };
+        validate_plan_for_adoption_tx(tx, &plan, review_id.as_ref(), on_target)?;
         let previous_json: Option<String> = tx
             .query_row(
                 "SELECT content_json FROM plans WHERE claim_id = ?1 AND adopted_decision_id IS NOT NULL ORDER BY revision DESC LIMIT 1",
@@ -472,6 +676,130 @@ pub fn adopt_plan(
         }
         Ok(())
     })
+}
+
+fn validate_plan_for_adoption_tx(
+    tx: &Transaction<'_>,
+    plan: &Plan,
+    review_id: Option<&EvidenceId>,
+    on_target: &dyn Fn(&CommitId) -> bool,
+) -> Result<(), StoreError> {
+    let (spec_json, workflow_json, auth_json, previous_json): (String, String, String, Option<String>) = tx.query_row(
+        "SELECT s.content_json, w.definition_json, a.content_json,
+                (SELECT p.content_json FROM plans p WHERE p.claim_id = c.claim_id AND p.adopted_decision_id IS NOT NULL ORDER BY p.revision DESC LIMIT 1)
+         FROM claims c JOIN specs s ON s.spec_id = c.spec_id AND s.version = ?2
+         JOIN workflows w ON w.workflow_identity = ?3
+         JOIN authorization a ON a.claim_id = c.claim_id AND a.version = c.authorization_version
+         WHERE c.claim_id = ?1",
+        params![plan.claim.as_ref(), plan.spec_version, identity_text(&plan.workflow)?],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let spec: Spec = serde_json::from_str(&spec_json)?;
+    let workflow: Workflow = serde_json::from_str(&workflow_json)?;
+    let authorization: Authorization = serde_json::from_str(&auth_json)?;
+    let previous = previous_json
+        .as_deref()
+        .map(serde_json::from_str::<Plan>)
+        .transpose()?;
+    match validate_plan(plan, &spec, &workflow) {
+        PlanValidation::Valid | PlanValidation::ValidLowConfidence { .. } => {}
+        PlanValidation::Invalid(errors) => {
+            return Err(StoreError::InvalidData(format!("plan 無效：{errors:?}")))
+        }
+    }
+    let mut statement = tx.prepare(
+        "SELECT gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json, ship_required, implementation_paths_json, source_commit, content_digest, created_seq FROM gates ORDER BY gate_id, revision",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, i64>(9)?,
+        ))
+    })?;
+    let records = rows
+        .map(|row| {
+            let (
+                id,
+                revision,
+                how_to_execute,
+                required_environment,
+                surfaces,
+                ship_required,
+                paths,
+                source_commit,
+                digest,
+                created_seq,
+            ) = row?;
+            let gate = thala_domain::gate::Gate {
+                id: thala_domain::ids::GateId::from(id),
+                revision: thala_domain::ids::GateRevision(revision),
+                how_to_execute,
+                required_environment,
+                evidence_surfaces: serde_json::from_str(&surfaces)?,
+                ship_required: ship_required != 0,
+                implementation_paths: serde_json::from_str(&paths)?,
+            };
+            Ok::<_, StoreError>(GateRecord {
+                gate,
+                source_commit: CommitId::from(source_commit),
+                content_digest: serde_json::from_str(&format!("\"{digest}\""))?,
+                created_seq: Seq(u64::try_from(created_seq)
+                    .map_err(|_| StoreError::InvalidData("gate created_seq 為負值".into()))?),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let gates = records
+        .iter()
+        .map(|record| record.gate.clone())
+        .collect::<Vec<_>>();
+    let sources = records
+        .iter()
+        .map(|record| (record.gate.identity(), record.source_commit.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let skill_digest: Option<String> = tx.query_row(
+        "SELECT body_digest FROM snapshots WHERE kind = 'skill_list' ORDER BY observed_seq DESC, snapshot_id LIMIT 1",
+        [], |row| row.get(0),
+    ).optional()?;
+    let skill_digest = skill_digest
+        .ok_or_else(|| StoreError::InvalidData("plan adoption 缺少 skill_list snapshot".into()))?;
+    let skill_digest: Digest = serde_json::from_str(&format!("\"{skill_digest}\""))?;
+    let skills = crate::facts::load_skill_list_by_digest(tx, &skill_digest)?.ok_or_else(|| {
+        StoreError::InvalidData("plan adoption skill_list snapshot 不存在".into())
+    })?;
+    validate_plan_against_gates(
+        plan,
+        previous.as_ref(),
+        &gates,
+        &sources,
+        on_target,
+        &skills,
+        &spec,
+        &workflow,
+    )
+    .map_err(|errors| StoreError::InvalidData(format!("plan 與 gates 不符：{errors:?}")))?;
+    let review = review_id
+        .map(|id| {
+            crate::facts::load_evidence(tx, &plan.claim)
+                .map(|rows| rows.into_iter().find(|row| &row.id == id))
+        })
+        .transpose()?
+        .flatten();
+    if review_id.is_some() && review.is_none() {
+        return Err(StoreError::InvalidData(
+            "plan review evidence 不存在".into(),
+        ));
+    }
+    validate_plan_review(plan, &authorization, review.as_ref())
+        .map_err(|error| StoreError::InvalidData(format!("plan review 不符：{error:?}")))?;
+    Ok(())
 }
 
 fn invalidate_changed_gate_jobs_tx(
@@ -518,9 +846,28 @@ pub fn insert_candidate(
     immediate(connection, |tx| insert_candidate_tx(tx, candidate))
 }
 
+/// Insert a candidate with an optional changed-path observation from the git adapter.
+pub fn insert_candidate_with_touched_paths(
+    connection: &rusqlite::Connection,
+    candidate: &Candidate,
+    touched_paths: Option<&BTreeSet<String>>,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        insert_candidate_with_touched_paths_tx(tx, candidate, touched_paths)
+    })
+}
+
 pub(crate) fn insert_candidate_tx(
     tx: &Transaction<'_>,
     candidate: &Candidate,
+) -> Result<(), StoreError> {
+    insert_candidate_with_touched_paths_tx(tx, candidate, None)
+}
+
+pub(crate) fn insert_candidate_with_touched_paths_tx(
+    tx: &Transaction<'_>,
+    candidate: &Candidate,
+    touched_paths: Option<&BTreeSet<String>>,
 ) -> Result<(), StoreError> {
     let (kind, tree, base, work_diff, content_hash, artifact_type) = match &candidate.identity {
         CandidateIdentity::Git {
@@ -547,24 +894,60 @@ pub(crate) fn insert_candidate_tx(
             Some(artifact_type.as_str()),
         ),
     };
-    let (accepted_seq, accepted_job, accepted_attempt, acceptance_json) = match &candidate.accepted
-    {
-        Some(accepted) => (
-            Some(sqlite_seq(accepted.seq)?),
-            accepted.by_job.as_ref().map(|job| job.job.as_ref()),
-            accepted.by_job.as_ref().map(|job| job.attempt),
-            Some(json(accepted)?),
-        ),
-        None => (None, None, None, None),
-    };
+    let (accepted_seq, accepted_job, accepted_attempt, accepted_operation, acceptance_json) =
+        match &candidate.accepted {
+            Some(accepted) => (
+                Some(sqlite_seq(accepted.seq)?),
+                accepted.by_job.as_ref().map(|job| job.job.as_ref()),
+                accepted.by_job.as_ref().map(|job| job.attempt),
+                accepted.by_operation.as_ref().map(OperationId::as_ref),
+                Some(json(accepted)?),
+            ),
+            None => (None, None, None, None, None),
+        };
     let created = allocate_seq(tx)?;
     if let Some(seq) = accepted_seq {
         bump_sequence(tx, Seq(seq as u64))?;
     }
     tx.execute(
-        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq, accepted_seq, accepted_job_id, accepted_attempt, acceptance_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        params![candidate.id.as_ref(), candidate.claim.as_ref(), kind, tree, base, work_diff, content_hash, artifact_type, candidate.spec_version, json(&candidate.lineage)?, created, accepted_seq, accepted_job, accepted_attempt, acceptance_json],
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq, accepted_seq, accepted_job_id, accepted_attempt, accepted_operation_id, acceptance_json, touched_paths_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![candidate.id.as_ref(), candidate.claim.as_ref(), kind, tree, base, work_diff, content_hash, artifact_type, candidate.spec_version, json(&candidate.lineage)?, created, accepted_seq, accepted_job, accepted_attempt, accepted_operation, acceptance_json, touched_paths.map(json).transpose()?],
     )?;
+    let edge = match &candidate.lineage.origin {
+        CandidateOrigin::Resync { from, .. } => Some((from.clone(), "resync")),
+        CandidateOrigin::ConflictResolution { from, .. } => {
+            Some((from.clone(), "conflict_resolution"))
+        }
+        CandidateOrigin::Archive { from } => Some((from.clone(), "archive")),
+        CandidateOrigin::ChildOutput(child) => {
+            // The child claim's terminal candidate is its latest accepted candidate, matching
+            // `load_children`; a ChildOutput without that authority is malformed, not edge-free.
+            let parent: String = tx.query_row(
+                "SELECT candidate_id FROM candidates WHERE claim_id = ?1 AND accepted_seq IS NOT NULL ORDER BY accepted_seq DESC, candidate_id LIMIT 1",
+                [child.as_ref()], |row| row.get(0),
+            ).optional()?.ok_or_else(|| {
+                StoreError::InvalidData(format!("ChildOutput claim {child} 沒有 terminal candidate"))
+            })?;
+            Some((CandidateId::from(parent), "child_output"))
+        }
+        CandidateOrigin::JobOutput(job) => {
+            let parent: Option<String> = tx.query_row(
+                "SELECT json_extract(input_manifest_json, '$.candidate_input') FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                params![job.job.as_ref(), job.attempt], |row| row.get(0),
+            ).optional()?.flatten();
+            parent
+                .map(CandidateId::from)
+                .filter(|parent| parent != &candidate.id)
+                .map(|parent| (parent, "chain_input"))
+        }
+        CandidateOrigin::Imported => None,
+    };
+    if let Some((parent, kind)) = edge {
+        tx.execute(
+            "INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind) VALUES (?1, ?2, ?3)",
+            params![parent.as_ref(), candidate.id.as_ref(), kind],
+        )?;
+    }
     Ok(())
 }
 
@@ -585,8 +968,8 @@ pub(crate) fn accept_candidate_tx(
     acceptance: &thala_domain::candidate::AcceptanceRecord,
 ) -> Result<(), StoreError> {
     let changed = tx.execute(
-        "UPDATE candidates SET accepted_seq = ?1, accepted_job_id = ?2, accepted_attempt = ?3, acceptance_json = ?4 WHERE candidate_id = ?5 AND accepted_seq IS NULL",
-        params![sqlite_seq(acceptance.seq)?, acceptance.by_job.as_ref().map(|job| job.job.as_ref()), acceptance.by_job.as_ref().map(|job| job.attempt), json(acceptance)?, candidate.as_ref()],
+        "UPDATE candidates SET accepted_seq = ?1, accepted_job_id = ?2, accepted_attempt = ?3, accepted_operation_id = ?4, acceptance_json = ?5 WHERE candidate_id = ?6 AND accepted_seq IS NULL",
+        params![sqlite_seq(acceptance.seq)?, acceptance.by_job.as_ref().map(|job| job.job.as_ref()), acceptance.by_job.as_ref().map(|job| job.attempt), acceptance.by_operation.as_ref().map(OperationId::as_ref), json(acceptance)?, candidate.as_ref()],
     )?;
     if changed != 1 {
         return Err(StoreError::InvalidData(format!(
@@ -594,6 +977,110 @@ pub(crate) fn accept_candidate_tx(
         )));
     }
     bump_sequence(tx, acceptance.seq)
+}
+
+/// Register the canonical ref created by a successful `create_candidate_ref` operation.
+pub fn insert_candidate_ref(
+    connection: &rusqlite::Connection,
+    record: &CandidateRefRecord,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        if record.ref_name
+            != format!(
+                "refs/thala/candidates/{}/{}",
+                record.claim, record.candidate
+            )
+        {
+            return Err(StoreError::InvalidData(
+                "candidate ref 名稱非 canonical 路徑".into(),
+            ));
+        }
+        require_successful_operation_tx(
+            tx,
+            &record.created_by,
+            "create_candidate_ref",
+            &record.claim,
+        )?;
+        if record.recycled_by.is_some() {
+            return Err(StoreError::InvalidData(
+                "新 candidate ref 不可預先帶 recycled_by".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by, recycled_by, retain_until_unix) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+            params![record.ref_name, record.claim.as_ref(), record.candidate.as_ref(), record.created_by.as_ref(), record.retain_until_unix],
+        )?;
+        Ok(())
+    })
+}
+
+/// Recycle a candidate ref only after the domain retention/reference checks pass.
+pub fn recycle_candidate_ref(
+    connection: &rusqlite::Connection,
+    ref_name: &str,
+    operation: &OperationId,
+    now_unix: i64,
+) -> Result<(), StoreError> {
+    immediate(connection, |tx| {
+        let (claim_text, recycled_by): (String, Option<String>) = tx.query_row(
+            "SELECT claim_id, recycled_by FROM candidate_refs WHERE ref_name = ?1",
+            [ref_name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if recycled_by.is_some() {
+            return Err(StoreError::InvalidData("candidate ref 已回收".into()));
+        }
+        let claim = ClaimId::from(claim_text);
+        require_successful_operation_tx(tx, operation, "recycle_candidate_ref", &claim)?;
+        let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
+        let parent_closed = if let Some(parent) = facts.claim.parent.as_ref() {
+            Some(tx.query_row(
+                "SELECT closure_kind IS NOT NULL FROM claims WHERE claim_id = ?1",
+                [parent.as_ref()],
+                |row| row.get::<_, bool>(0),
+            )?)
+        } else {
+            None
+        };
+        let record = facts
+            .candidate_refs
+            .iter()
+            .find(|record| record.ref_name == ref_name)
+            .ok_or_else(|| StoreError::InvalidData("candidate ref facts 不存在".into()))?;
+        candidate_ref_recyclable(record, &facts, parent_closed, now_unix).map_err(|reason| {
+            StoreError::InvalidData(format!("candidate ref 尚不可回收：{reason:?}"))
+        })?;
+        let changed = tx.execute(
+            "UPDATE candidate_refs SET recycled_by = ?1 WHERE ref_name = ?2 AND recycled_by IS NULL",
+            params![operation.as_ref(), ref_name],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::InvalidData(
+                "candidate ref 不存在或已回收".into(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn require_successful_operation_tx(
+    tx: &Transaction<'_>,
+    operation: &OperationId,
+    expected_kind: &str,
+    claim: &ClaimId,
+) -> Result<(), StoreError> {
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2 AND kind = ?3 AND result_kind = 'succeeded')",
+        params![operation.as_ref(), claim.as_ref(), expected_kind],
+        |row| row.get(0),
+    )?;
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidData(format!(
+            "git operation {operation} 未成功完成 {expected_kind}"
+        )))
+    }
 }
 
 /// Insert an immutable ship candidate. Ship bindings are derived and are never deserialized here.
@@ -666,8 +1153,8 @@ pub(crate) fn insert_job_tx(tx: &Transaction<'_>, job: &Job) -> Result<(), Store
     };
     let created_seq = allocate_seq(tx)?;
     tx.execute(
-        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
-        params![job.r#ref.job.as_ref(), job.r#ref.attempt, job.claim.as_ref(), job.stage.as_ref(), enum_tag(&job.persona)?, job.agent_model.harness, job.agent_model.model, enum_tag(&job.shell)?, job.stage_contract_digest.to_string(), job.input.digest().to_string(), json(&job.input)?, digest, job.reservation.as_ref(), job.generation, state, i64::from(job.current), i64::from(terminal_collected), runtime_id, pid, start, group, nonce, created_seq],
+        "INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce, created_seq, expected_build_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+        params![job.r#ref.job.as_ref(), job.r#ref.attempt, job.claim.as_ref(), job.stage.as_ref(), enum_tag(&job.persona)?, job.agent_model.harness, job.agent_model.model, enum_tag(&job.shell)?, job.stage_contract_digest.to_string(), job.input.digest().to_string(), json(&job.input)?, digest, job.reservation.as_ref(), job.generation, state, i64::from(job.current), i64::from(terminal_collected), runtime_id, pid, start, group, nonce, created_seq, job.input.expected_build.map(|build| build.0.to_string())],
     )?;
     Ok(())
 }
@@ -678,6 +1165,28 @@ pub fn insert_evidence(
     evidence: &Evidence,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| insert_evidence_tx(tx, evidence))
+}
+
+/// Insert evidence as unaccepted while reserving its accepted sequence for the testkit fixture writer.
+#[doc(hidden)]
+pub fn insert_evidence_pending(
+    connection: &rusqlite::Connection,
+    evidence: &Evidence,
+) -> Result<Seq, StoreError> {
+    if !evidence.accepted {
+        return Err(StoreError::InvalidData(
+            "insert_evidence_pending 需要 accepted evidence".into(),
+        ));
+    }
+    immediate(connection, |tx| {
+        let mut pending = evidence.clone();
+        pending.accepted = false;
+        insert_evidence_tx(tx, &pending)?;
+        let seq = allocate_seq(tx)?;
+        u64::try_from(seq)
+            .map(Seq)
+            .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{seq}")))
+    })
 }
 
 pub(crate) fn insert_evidence_tx(
@@ -699,21 +1208,25 @@ fn insert_evidence_at_seq_tx(
     created_seq: i64,
     accepted_seq: Option<i64>,
 ) -> Result<(), StoreError> {
-    let (subject_kind, subject_id) = match &evidence.subject {
+    let (subject_kind, subject_id, subject_right_id) = match &evidence.subject {
         thala_domain::evidence::EvidenceSubject::Candidate(id) => {
-            ("candidate", id.as_ref().to_owned())
+            ("candidate", id.as_ref().to_owned(), None)
         }
         thala_domain::evidence::EvidenceSubject::ShipCandidate(id) => {
-            ("ship_candidate", id.as_ref().to_owned())
+            ("ship_candidate", id.as_ref().to_owned(), None)
         }
-        thala_domain::evidence::EvidenceSubject::Spec(version) => {
-            ("spec", format!("{}:{}", version.spec_id, version.version))
-        }
-        thala_domain::evidence::EvidenceSubject::CandidatePair { .. }
-        | thala_domain::evidence::EvidenceSubject::Plan { .. } => {
-            return Err(StoreError::InvalidData(
-                "待 WP4 支援 CandidatePair／Plan evidence subject 寫入".into(),
-            ));
+        thala_domain::evidence::EvidenceSubject::Spec(version) => (
+            "spec",
+            format!("{}:{}", version.spec_id, version.version),
+            None,
+        ),
+        thala_domain::evidence::EvidenceSubject::CandidatePair { left, right } => (
+            "candidate_pair",
+            left.as_ref().to_owned(),
+            Some(right.as_ref()),
+        ),
+        thala_domain::evidence::EvidenceSubject::Plan { plan, revision } => {
+            ("plan", format!("{}@{}", plan, revision), None)
         }
     };
     let (producer_kind, gate, review_round) = match evidence.producer {
@@ -724,18 +1237,16 @@ fn insert_evidence_at_seq_tx(
             ("reviewer", None, Some(round))
         }
     };
-    let (verdict, findings) = match &evidence.verdict {
-        thala_domain::evidence::EvidenceVerdict::Pass => ("pass", "[]".to_owned()),
-        thala_domain::evidence::EvidenceVerdict::Fail { findings } => ("fail", json(findings)?),
-        thala_domain::evidence::EvidenceVerdict::Preferred { .. } => {
-            return Err(StoreError::InvalidData(
-                "待 WP4 支援 Preferred evidence verdict 寫入".into(),
-            ));
+    let (verdict, findings, winner) = match &evidence.verdict {
+        EvidenceVerdict::Pass => ("pass", "[]".to_owned(), None),
+        EvidenceVerdict::Fail { findings } => ("fail", json(findings)?, None),
+        EvidenceVerdict::Preferred { winner } => {
+            ("preferred", "[]".to_owned(), Some(winner.as_ref()))
         }
     };
     tx.execute(
-        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, findings_json, provenance_json, freshness_json, accepted, created_seq, accepted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-        params![evidence.id.as_ref(), evidence.claim.as_ref(), subject_kind, subject_id, producer_kind, gate, review_round, evidence.origin.job.as_ref(), evidence.origin.attempt, json(&evidence.criteria)?, json(&evidence.required_surfaces)?, verdict, findings, json(&evidence.provenance)?, evidence.freshness.as_ref().map(json).transpose()?, i64::from(evidence.accepted), created_seq, accepted_seq],
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, subject_right_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, winner_candidate_id, findings_json, provenance_json, freshness_json, accepted, created_seq, accepted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        params![evidence.id.as_ref(), evidence.claim.as_ref(), subject_kind, subject_id, subject_right_id, producer_kind, gate, review_round, evidence.origin.job.as_ref(), evidence.origin.attempt, json(&evidence.criteria)?, json(&evidence.required_surfaces)?, verdict, winner, findings, json(&evidence.provenance)?, evidence.freshness.as_ref().map(json).transpose()?, i64::from(evidence.accepted), created_seq, accepted_seq],
     )?;
     Ok(())
 }
@@ -745,8 +1256,30 @@ pub fn accept_evidence(
     connection: &rusqlite::Connection,
     evidence: &EvidenceId,
 ) -> Result<(), StoreError> {
+    immediate(connection, |tx| accept_evidence_tx(tx, evidence))
+}
+
+/// Accept staged fixture evidence at its reserved sequence, relying on the G1 trigger for the
+/// applied/completed/terminal-exit invariant. Domain-level admissibility remains in
+/// `accept_evidence` for production transitions.
+#[doc(hidden)]
+pub fn accept_evidence_g1_at_seq(
+    connection: &rusqlite::Connection,
+    evidence: &EvidenceId,
+    accepted_seq: Seq,
+) -> Result<(), StoreError> {
     immediate(connection, |tx| {
-        let accepted_seq = allocate_seq(tx)?;
+        let producer_kind: String = tx.query_row(
+            "SELECT producer_kind FROM evidence WHERE evidence_id = ?1",
+            [evidence.as_ref()],
+            |row| row.get(0),
+        )?;
+        if producer_kind != "gate" {
+            return Err(StoreError::InvalidData(
+                "G1 fixture acceptance 只適用於 gate evidence".into(),
+            ));
+        }
+        let accepted_seq = sqlite_seq(accepted_seq)?;
         let changed = tx.execute(
             "UPDATE evidence SET accepted = 1, accepted_seq = ?1 WHERE evidence_id = ?2 AND accepted = 0",
             params![accepted_seq, evidence.as_ref()],
@@ -756,8 +1289,76 @@ pub fn accept_evidence(
                 "evidence 不存在或已接受：{evidence}"
             )));
         }
+        bump_sequence(tx, Seq(accepted_seq as u64))?;
         Ok(())
     })
+}
+
+fn accept_evidence_tx(tx: &Transaction<'_>, evidence: &EvidenceId) -> Result<(), StoreError> {
+    let evidence_rows = crate::facts::load_evidence(tx, &claim_for_evidence_tx(tx, evidence)?)?;
+    let value = evidence_rows
+        .into_iter()
+        .find(|row| row.id == *evidence)
+        .ok_or_else(|| StoreError::InvalidData(format!("evidence 不存在：{evidence}")))?;
+    let jobs = crate::facts::load_jobs(tx, &value.claim)?;
+    let origin = jobs
+        .iter()
+        .find(|job| job.r#ref == value.origin)
+        .ok_or_else(|| StoreError::InvalidData("evidence origin job 不存在".into()))?;
+    let results = crate::facts::load_job_results(tx, &value.claim)?;
+    let mut paired_results = Vec::with_capacity(results.len());
+    for result in results {
+        let (acceptance, mismatch): (String, Option<String>) = tx.query_row(
+                "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND result_seq = ?3",
+                params![result.binding.job.job.as_ref(), result.binding.job.attempt, sqlite_seq(result.result_seq)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        let acceptance = match acceptance.as_str() {
+            "applied" => ResultAcceptance::Applied,
+            "history_only" => ResultAcceptance::HistoryOnly(
+                mismatch
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+            other => {
+                return Err(StoreError::InvalidData(format!(
+                    "未知 job result acceptance：{other}"
+                )))
+            }
+        };
+        paired_results.push((result, acceptance));
+    }
+    let gates = crate::facts::load_gate_records(tx)?
+        .into_iter()
+        .map(|record| record.gate)
+        .collect::<Vec<_>>();
+    evidence_admissible(&value, origin, &paired_results, &gates)
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let accepted_seq = allocate_seq(tx)?;
+    let changed = tx.execute(
+            "UPDATE evidence SET accepted = 1, accepted_seq = ?1 WHERE evidence_id = ?2 AND accepted = 0",
+            params![accepted_seq, evidence.as_ref()],
+        )?;
+    if changed != 1 {
+        return Err(StoreError::InvalidData(format!(
+            "evidence 不存在或已接受：{evidence}"
+        )));
+    }
+    Ok(())
+}
+
+fn claim_for_evidence_tx(
+    tx: &Transaction<'_>,
+    evidence: &EvidenceId,
+) -> Result<ClaimId, StoreError> {
+    let claim: String = tx.query_row(
+        "SELECT claim_id FROM evidence WHERE evidence_id = ?1",
+        [evidence.as_ref()],
+        |row| row.get(0),
+    )?;
+    Ok(ClaimId::from(claim))
 }
 
 /// Insert a preparation row; M1 stores only the immutable spec draft.
@@ -839,42 +1440,103 @@ pub(crate) fn insert_decision_tx(
     decision: &Decision,
 ) -> Result<(), StoreError> {
     let kind = enum_tag(&decision.kind)?;
-    let (original, source, resolution_digest, reviewer_evidence, judgment, auth_version) =
-        match &decision.kind {
-            DecisionKind::FinalApproval(value) => (
-                None,
-                Some(value.source_candidate.as_ref()),
-                None,
-                None,
-                None,
-                None,
-            ),
-            DecisionKind::DerivedApproval {
-                original,
-                new_source,
-                resolution_diff,
-                reviewer_evidence,
-                judgment,
-                authorization_version,
-            } => (
-                Some(original.as_ref()),
-                Some(new_source.as_ref()),
-                Some(resolution_diff.to_string()),
-                Some(reviewer_evidence.as_ref()),
-                Some(judgment.as_ref()),
-                Some(*authorization_version),
-            ),
-            _ => (None, None, None, None, None, None),
-        };
+    let (
+        original,
+        source,
+        resolution_digest,
+        reviewer_evidence,
+        judgment,
+        auth_version,
+        not_retained_commit,
+        not_retained_job,
+        not_retained_attempt,
+    ) = match &decision.kind {
+        DecisionKind::FinalApproval(value) => (
+            None,
+            Some(value.source_candidate.as_ref()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        DecisionKind::DerivedApproval {
+            original,
+            new_source,
+            resolution_diff,
+            reviewer_evidence,
+            judgment,
+            authorization_version,
+        } => (
+            Some(original.as_ref()),
+            Some(new_source.as_ref()),
+            Some(resolution_diff.to_string()),
+            Some(reviewer_evidence.as_ref()),
+            Some(judgment.as_ref()),
+            Some(*authorization_version),
+            None,
+            None,
+            None,
+        ),
+        DecisionKind::PlanAdopted { plan_review, .. } => (
+            None,
+            None,
+            None,
+            plan_review.as_ref().map(EvidenceId::as_ref),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        DecisionKind::CandidateSelected { selected, .. } => (
+            None,
+            Some(selected.as_ref()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        DecisionKind::CandidateNotRetained { commit, job, .. } => (
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(commit.to_string()),
+            Some(job.job.as_ref()),
+            Some(job.attempt),
+        ),
+        _ => (None, None, None, None, None, None, None, None, None),
+    };
     bump_sequence(tx, decision.seq)?;
     let content = match &decision.kind {
         DecisionKind::Reject { reason } => json(&serde_json::json!({"reason": reason.as_str()}))?,
         _ => json(&decision.kind)?,
     };
     tx.execute(
-        "INSERT INTO decisions(decision_id, claim_id, kind, content_json, original_decision_id, source_candidate_id, resolution_diff_digest, reviewer_evidence_id, judgment_id, authorization_version, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![decision.id.as_ref(), decision.claim.as_ref().map(ClaimId::as_ref), kind, content, original, source, resolution_digest, reviewer_evidence, judgment, auth_version, sqlite_seq(decision.seq)?],
+        "INSERT INTO decisions(decision_id, claim_id, kind, content_json, original_decision_id, source_candidate_id, resolution_diff_digest, reviewer_evidence_id, judgment_id, authorization_version, not_retained_commit, not_retained_job_id, not_retained_attempt, created_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![decision.id.as_ref(), decision.claim.as_ref().map(ClaimId::as_ref), kind, content, original, source, resolution_digest, reviewer_evidence, judgment, auth_version, not_retained_commit, not_retained_job, not_retained_attempt, sqlite_seq(decision.seq)?],
     )?;
+    if let DecisionKind::CandidateSelected {
+        selected,
+        considered,
+        ..
+    } = &decision.kind
+    {
+        for candidate in considered.iter().filter(|candidate| *candidate != selected) {
+            tx.execute(
+                "INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind) VALUES (?1, ?2, 'selection')",
+                params![candidate.as_ref(), selected.as_ref()],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -928,6 +1590,194 @@ pub(crate) fn record_git_operation_result_tx(
     result: &GitOperationResult,
 ) -> Result<(), StoreError> {
     use thala_domain::git_operation::GitOperationResult as ResultValue;
+    let (operation_kind, claim, expected_source, expected_target): (
+        String,
+        ClaimId,
+        Option<CommitId>,
+        Option<CommitId>,
+    ) = tx.query_row(
+        "SELECT kind, claim_id, expected_source_commit, expected_target_commit
+         FROM git_operations WHERE operation_id = ?1 AND result_kind IS NULL",
+        [operation.as_ref()],
+        |row| {
+            Ok((
+                row.get(0)?,
+                ClaimId::from(row.get::<_, String>(1)?),
+                row.get::<_, Option<String>>(2)?.map(CommitId::from),
+                row.get::<_, Option<String>>(3)?.map(CommitId::from),
+            ))
+        },
+    )?;
+    let mut result_candidate = None;
+    let mut result_tree = None;
+    let mut result_work_diff = None;
+    if let ResultValue::Succeeded {
+        receipt,
+        resync,
+        archive,
+        completed_seq,
+        ..
+    } = result
+    {
+        if operation_kind == "archive" {
+            if receipt.is_some() || resync.is_some() {
+                return Err(StoreError::InvalidData(
+                    "Archive 結果不可攜帶 merge／Resync receipt".into(),
+                ));
+            }
+            if let Some(archive_receipt) = archive {
+                let source_commit = expected_source.as_ref().ok_or_else(|| {
+                    StoreError::InvalidData("Archive operation 缺少 source commit".into())
+                })?;
+                let source_id = candidate_for_operation_source_tx(tx, &claim, source_commit)?;
+                let source = crate::facts::load_candidates(tx, &claim)?
+                    .into_iter()
+                    .find(|candidate| candidate.id == source_id)
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("Archive source candidate 不存在".into())
+                    })?;
+                let (source_tree, source_base) = match &source.identity {
+                    CandidateIdentity::Git { tree, base, .. } => (tree, base),
+                    CandidateIdentity::Blob { .. } => {
+                        return Err(StoreError::InvalidData(
+                            "Archive source candidate 必須是 Git candidate".into(),
+                        ))
+                    }
+                };
+                if &archive_receipt.tree == source_tree {
+                    return Err(StoreError::InvalidData(
+                        "Archive receipt tree 未改變".into(),
+                    ));
+                }
+                let checks = source
+                    .accepted
+                    .as_ref()
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("Archive source candidate 尚未採信".into())
+                    })?
+                    .checks
+                    .clone();
+                let candidate = Candidate::new(
+                    claim.clone(),
+                    CandidateIdentity::Git {
+                        tree: archive_receipt.tree.clone(),
+                        base: source_base.clone(),
+                        work_diff: archive_receipt.work_diff.clone(),
+                    },
+                    source.spec_version,
+                    thala_domain::candidate::Lineage {
+                        parent: Some(source.id.clone()),
+                        origin: CandidateOrigin::Archive {
+                            from: source.id.clone(),
+                        },
+                    },
+                    Some(
+                        thala_domain::candidate::AcceptanceRecord::new(
+                            None,
+                            Some(operation.clone()),
+                            *completed_seq,
+                            checks,
+                        )
+                        .map_err(|error| StoreError::InvalidData(error.to_string()))?,
+                    ),
+                );
+                insert_candidate_with_touched_paths_tx(
+                    tx,
+                    &candidate,
+                    Some(&archive_receipt.touched_paths),
+                )?;
+                result_candidate = Some(candidate.id.to_string());
+                result_tree = Some(archive_receipt.tree.to_string());
+                result_work_diff = Some(archive_receipt.work_diff.to_string());
+            }
+        } else if archive.is_some() {
+            return Err(StoreError::InvalidData(
+                "非 Archive 操作不可帶 ArchiveReceipt".into(),
+            ));
+        }
+        match (operation_kind.as_str(), resync) {
+            ("resync", Some(receipt)) => {
+                let source_commit = expected_source.as_ref().ok_or_else(|| {
+                    StoreError::InvalidData("Resync operation 缺少 source commit".into())
+                })?;
+                let base = expected_target.as_ref().ok_or_else(|| {
+                    StoreError::InvalidData("Resync operation 缺少 target commit".into())
+                })?;
+                let source_id = candidate_for_operation_source_tx(tx, &claim, source_commit)?;
+                let source = crate::facts::load_candidates(tx, &claim)?
+                    .into_iter()
+                    .find(|candidate| candidate.id == source_id)
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("Resync source candidate 不存在".into())
+                    })?;
+                let source_work_diff = match &source.identity {
+                    CandidateIdentity::Git { work_diff, .. } => work_diff,
+                    CandidateIdentity::Blob { .. } => {
+                        return Err(StoreError::InvalidData(
+                            "Resync source candidate 必須是 Git candidate".into(),
+                        ))
+                    }
+                };
+                if source_work_diff != &receipt.work_diff {
+                    return Err(StoreError::InvalidData(
+                        "Resync work_diff 與 source candidate 不一致".into(),
+                    ));
+                }
+                let checks = source
+                    .accepted
+                    .as_ref()
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("Resync source candidate 尚未採信".into())
+                    })?
+                    .checks
+                    .clone();
+                let candidate = Candidate::new(
+                    claim.clone(),
+                    CandidateIdentity::Git {
+                        tree: receipt.tree.clone(),
+                        base: base.clone(),
+                        work_diff: receipt.work_diff.clone(),
+                    },
+                    source.spec_version,
+                    thala_domain::candidate::Lineage {
+                        parent: Some(source.id.clone()),
+                        origin: CandidateOrigin::Resync {
+                            from: source.id,
+                            new_base: base.clone(),
+                        },
+                    },
+                    Some(
+                        thala_domain::candidate::AcceptanceRecord::new(
+                            None,
+                            Some(operation.clone()),
+                            *completed_seq,
+                            checks,
+                        )
+                        .map_err(|error| StoreError::InvalidData(error.to_string()))?,
+                    ),
+                );
+                insert_candidate_with_touched_paths_tx(
+                    tx,
+                    &candidate,
+                    Some(&receipt.touched_paths),
+                )?;
+                result_candidate = Some(candidate.id.to_string());
+                result_tree = Some(receipt.tree.to_string());
+                result_work_diff = Some(receipt.work_diff.to_string());
+            }
+            ("resync", None) => {
+                return Err(StoreError::InvalidData(
+                    "Resync 成功結果缺少 ResyncReceipt".into(),
+                ))
+            }
+            (_, Some(_)) => {
+                return Err(StoreError::InvalidData(
+                    "非 Resync 操作不可帶 ResyncReceipt".into(),
+                ))
+            }
+            (_, None) => {}
+        }
+    }
     let (kind, commit, tree, strategy, ship_candidate, pr_number, failure, completed) = match result
     {
         ResultValue::Succeeded {
@@ -976,9 +1826,28 @@ pub(crate) fn record_git_operation_result_tx(
             *completed_seq,
         ),
     };
+    let commit = if operation_kind == "resync" {
+        match result {
+            ResultValue::Succeeded {
+                resync: Some(receipt),
+                ..
+            } => Some(receipt.commit.to_string()),
+            _ => None,
+        }
+    } else if operation_kind == "archive" {
+        match result {
+            ResultValue::Succeeded {
+                archive: Some(receipt),
+                ..
+            } => Some(receipt.commit.to_string()),
+            _ => None,
+        }
+    } else {
+        commit
+    };
     let changed = tx.execute(
-        "UPDATE git_operations SET result_kind = ?1, receipt_commit = ?2, receipt_tree = ?3, receipt_strategy = ?4, result_ship_candidate_id = ?5, result_pr_number = ?6, failure_json = ?7, completed_seq = ?8 WHERE operation_id = ?9 AND result_kind IS NULL",
-        params![kind, commit, tree, strategy, ship_candidate, pr_number, failure, sqlite_seq(completed)?, operation.as_ref()],
+        "UPDATE git_operations SET result_kind = ?1, receipt_commit = ?2, receipt_tree = ?3, receipt_strategy = ?4, result_ship_candidate_id = ?5, result_pr_number = ?6, failure_json = ?7, completed_seq = ?8, result_candidate_id = ?9, result_tree = ?10, result_work_diff_id = ?11 WHERE operation_id = ?12 AND result_kind IS NULL",
+        params![kind, commit, tree, strategy, ship_candidate, pr_number, failure, sqlite_seq(completed)?, result_candidate, result_tree, result_work_diff, operation.as_ref()],
     )?;
     if changed != 1 {
         return Err(StoreError::InvalidData(format!(
@@ -986,6 +1855,33 @@ pub(crate) fn record_git_operation_result_tx(
         )));
     }
     bump_sequence(tx, completed)
+}
+
+fn candidate_for_operation_source_tx(
+    tx: &Transaction<'_>,
+    claim: &ClaimId,
+    source_commit: &CommitId,
+) -> Result<CandidateId, StoreError> {
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT r.candidate_id FROM candidate_refs r
+         JOIN git_operations o ON o.operation_id = r.created_by
+         WHERE r.claim_id = ?1 AND r.recycled_by IS NULL AND o.expected_source_commit = ?2
+           AND o.kind = 'create_candidate_ref' AND o.result_kind = 'succeeded'
+         ORDER BY r.candidate_id",
+    )?;
+    let rows = statement.query_map(params![claim.as_ref(), source_commit.to_string()], |row| {
+        row.get::<_, String>(0)
+    })?;
+    let candidates = rows.collect::<Result<Vec<_>, _>>()?;
+    match candidates.as_slice() {
+        [candidate] => Ok(CandidateId::from(candidate.as_str())),
+        [] => Err(StoreError::InvalidData(format!(
+            "source commit {source_commit} 沒有對應的 live candidate ref"
+        ))),
+        _ => Err(StoreError::InvalidData(format!(
+            "source commit {source_commit} 對應多個 candidate ref"
+        ))),
+    }
 }
 
 /// Insert a job result and classify it as applied or history-only in that same transaction.
@@ -1025,8 +1921,8 @@ pub(crate) fn accept_job_result_tx(
     };
     bump_sequence(tx, result.result_seq)?;
     tx.execute(
-        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json, failure_class, used_skills_json, acceptance, mismatch_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![result.binding.job.job.as_ref(), result.binding.job.attempt, sqlite_seq(result.result_seq)?, json(&result.binding)?, outcome, payload, failure, json(&result.used_skills)?, acceptance_tag, mismatch],
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json, failure_class, used_skills_json, acceptance, mismatch_json, actual_build_id, terminal_exit) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![result.binding.job.job.as_ref(), result.binding.job.attempt, sqlite_seq(result.result_seq)?, json(&result.binding)?, outcome, payload, failure, json(&result.used_skills)?, acceptance_tag, mismatch, result.binding.actual_build.map(|build| build.0.to_string()), result.terminal_exit],
     )?;
     Ok(acceptance)
 }
@@ -1060,7 +1956,28 @@ pub fn close_claim(
     connection: &rusqlite::Connection,
     claim: &ClaimId,
     closure: &Closure,
+    closure_unix: i64,
+    retention_secs: i64,
 ) -> Result<(), StoreError> {
+    close_claim_with_retention(connection, claim, closure, closure_unix, retention_secs)
+}
+
+/// Close a claim and set its live candidate-ref retention deadline using caller-supplied time.
+pub fn close_claim_with_retention(
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    closure: &Closure,
+    closure_unix: i64,
+    retention_secs: i64,
+) -> Result<(), StoreError> {
+    if retention_secs < 0 {
+        return Err(StoreError::InvalidData(
+            "candidate ref retention_secs 不可為負值".into(),
+        ));
+    }
+    let retain_until = closure_unix
+        .checked_add(retention_secs)
+        .ok_or_else(|| StoreError::InvalidData("candidate ref retain_until_unix 溢位".into()))?;
     immediate(connection, |tx| {
         let (kind, value) = match closure {
             Closure::Done(_) => ("done", closure_json(closure)?),
@@ -1068,14 +1985,18 @@ pub fn close_claim(
         };
         let seq = allocate_seq(tx)?;
         let changed = tx.execute(
-            "UPDATE claims SET closure_kind = ?1, closure_json = ?2, closure_seq = ?3 WHERE claim_id = ?4 AND closure_kind IS NULL",
-            params![kind, value, seq, claim.as_ref()],
+            "UPDATE claims SET closure_kind = ?1, closure_json = ?2, closure_seq = ?3, closure_unix = ?4 WHERE claim_id = ?5 AND closure_kind IS NULL",
+            params![kind, value, seq, closure_unix, claim.as_ref()],
         )?;
         if changed != 1 {
             return Err(StoreError::InvalidData(format!(
                 "claim 不存在或已結案：{claim}"
             )));
         }
+        tx.execute(
+            "UPDATE candidate_refs SET retain_until_unix = ?1 WHERE claim_id = ?2 AND recycled_by IS NULL",
+            params![retain_until, claim.as_ref()],
+        )?;
         Ok(())
     })
 }
@@ -1129,124 +2050,14 @@ pub fn admit(
     })
 }
 
-/// Write a complete, fully materialized fact fixture in dependency order for store roundtrips.
-///
-/// This bulk fixture helper does not invent origin jobs or queue claims. Referenced rows must be
-/// supplied explicitly, and queue fixture events are written by thala-testkit.
+/// Deprecated bulk-fixture compatibility entrypoint. The fixture writer now lives in testkit;
+/// callers must use `thala_testkit::builders::write_claim_facts_fixture` instead.
 #[doc(hidden)]
 pub fn insert_claim_facts(
-    connection: &rusqlite::Connection,
-    facts: &ClaimFacts,
+    _connection: &rusqlite::Connection,
+    _facts: &ClaimFacts,
 ) -> Result<Seq, StoreError> {
-    immediate(connection, |tx| {
-        insert_claim_facts_tx(tx, facts)?;
-        let value: i64 = tx.query_row(
-            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-            [],
-            |row| row.get(0),
-        )?;
-        u64::try_from(value)
-            .map(Seq)
-            .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{value}")))
-    })
-}
-
-fn insert_claim_facts_tx(tx: &Transaction<'_>, facts: &ClaimFacts) -> Result<(), StoreError> {
-    insert_spec_tx(tx, &facts.spec)?;
-    if let Some(latest) = &facts.latest_spec {
-        if latest.id != facts.claim.spec.spec_id || latest.version <= facts.claim.spec.version {
-            return Err(StoreError::InvalidData(
-                "latest_spec 必須是 claim 所綁 spec 的更新版本".into(),
-            ));
-        }
-        insert_spec_tx(tx, latest)?;
-    }
-    insert_workflow_tx(tx, &facts.workflow)?;
-    insert_claim_tx(tx, &facts.claim)?;
-    insert_authorization_version_tx(
-        tx,
-        &facts.claim.id,
-        facts.claim.authorization_version,
-        &facts.authorization,
-    )?;
-    if let Some(latest) = &facts.latest_authorization {
-        if latest.version != facts.claim.authorization_version {
-            insert_authorization_tx(tx, &facts.claim.id, latest)?;
-        }
-    }
-    for snapshot in facts.snapshots.values() {
-        // A fixture snapshot records the sequence it observed; it does not create a new fact
-        // sequence. The fixture advances the store to ClaimFacts::observed_seq after seeding.
-        insert_snapshot_row_tx(tx, snapshot, false)?;
-    }
-    for budget in &facts.budgets {
-        insert_budget_tx(tx, budget)?;
-    }
-    if let Some(plan) = &facts.plan {
-        insert_plan_tx(tx, plan)?;
-    }
-    for job in &facts.jobs {
-        insert_job_tx(tx, job)?;
-    }
-    for candidate in &facts.candidates {
-        let mut identity = candidate.clone();
-        identity.accepted = None;
-        insert_candidate_tx(tx, &identity)?;
-    }
-    for ship in &facts.ship_candidates {
-        insert_ship_candidate_tx(tx, ship)?;
-    }
-    for evidence in &facts.evidence {
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2 AND claim_id = ?3)",
-            params![evidence.origin.job.as_ref(), evidence.origin.attempt, facts.claim.id.as_ref()],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(StoreError::InvalidData(format!(
-                "evidence {} 的 origin job {}#{} 未寫入 facts",
-                evidence.id, evidence.origin.job, evidence.origin.attempt
-            )));
-        }
-    }
-    for evidence in &facts.evidence {
-        insert_evidence_tx(tx, evidence)?;
-    }
-    for candidate in &facts.candidates {
-        if let Some(acceptance) = &candidate.accepted {
-            accept_candidate_tx(tx, &candidate.id, acceptance)?;
-        }
-    }
-    for result in &facts.pending_results {
-        let job = facts
-            .jobs
-            .iter()
-            .find(|job| job.r#ref == result.binding.job)
-            .ok_or_else(|| {
-                StoreError::InvalidData(format!(
-                    "job result {}#{} 沒有對應 job",
-                    result.binding.job.job, result.binding.job.attempt
-                ))
-            })?;
-        accept_job_result_tx(tx, &job.r#ref, result)?;
-    }
-    for judgment in &facts.judgments {
-        insert_judgment_tx(tx, judgment)?;
-    }
-    for decision in &facts.decisions {
-        insert_decision_tx(tx, decision)?;
-    }
-    for operation in &facts.git_operations {
-        insert_git_operation_tx(tx, operation)?;
-    }
-    for entry in &facts.ledger {
-        insert_ledger_entry_tx(tx, entry)?;
-    }
-    if facts.merge_queue.position.is_some() || !facts.merge_queue.ahead.is_empty() {
-        return Err(StoreError::InvalidData(
-            "insert_claim_facts 不建立 synthetic merge queue claims；請由 testkit 明確寫入 queue fixture".into(),
-        ));
-    }
-    bump_sequence(tx, facts.observed_seq)?;
-    Ok(())
+    Err(StoreError::InvalidData(
+        "bulk facts writer 已移至 thala-testkit::builders::write_claim_facts_fixture".into(),
+    ))
 }

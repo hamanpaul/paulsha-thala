@@ -56,6 +56,7 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "candidate_refs_recycle_once",
     "candidate_refs_identity_immutable",
     "candidate_refs_no_delete",
+    "evidence_requires_applied_gate_result",
 ];
 
 /// BEFORE INSERT 守護 trigger。
@@ -69,4 +70,5 @@ pub const INSERT_GUARD_TRIGGERS: &[&str] = &[
     "worktree_events_no_after_deleted",
     "worktree_events_created_requires_intended",
     "worktree_events_deleted_requires_preserved",
+    "evidence_insert_requires_applied_gate_result",
 ];

@@ -59,7 +59,7 @@ fn legacy_alter_table_is_off() {
 #[test]
 fn foreign_keys_on_after_migrate() {
     let conn = open_in_memory().expect("open_in_memory");
-    assert_eq!(pragma_i64(&conn, "user_version"), 2);
+    assert_eq!(pragma_i64(&conn, "user_version"), 3);
     assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
 }
 
@@ -116,5 +116,5 @@ fn reopening_an_existing_file_keeps_schema_version() {
     let path = dir.path().join("thala.db");
     drop(open_path(&path).expect("first open"));
     let conn = open_path(&path).expect("reopen must succeed and be idempotent");
-    assert_eq!(pragma_i64(&conn, "user_version"), 2);
+    assert_eq!(pragma_i64(&conn, "user_version"), 3);
 }

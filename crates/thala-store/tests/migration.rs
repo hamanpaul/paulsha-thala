@@ -14,8 +14,11 @@ mod common;
 
 const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
 const M2_SQL: &str = include_str!("../migrations/0002_m2.sql");
+const M3_SQL: &str = include_str!("../migrations/0003_m2_evidence_guards.sql");
 const BROKEN_0002_SQL: &str =
     "CREATE TABLE broken_extra (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
+const BROKEN_0004_SQL: &str =
+    "CREATE TABLE broken_0004 (id INTEGER PRIMARY KEY);\nTHIS IS NOT SQL;\n";
 
 fn user_version(conn: &Connection) -> i64 {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -195,11 +198,11 @@ fn seed_v1_with_cross_table_references(
 }
 
 #[test]
-fn empty_database_migrates_to_user_version_2() {
+fn empty_database_migrates_to_user_version_3() {
     let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
     assert_eq!(user_version(&conn), 0, "fresh database starts at version 0");
     migrate(&mut conn).expect("migrate empty database");
-    assert_eq!(user_version(&conn), 2);
+    assert_eq!(user_version(&conn), 3);
 }
 
 #[test]
@@ -239,7 +242,7 @@ fn migrate_is_idempotent_on_already_migrated_database() {
     migrate(&mut conn).expect("first migrate");
     let before = names_of(&conn, "table");
     migrate(&mut conn).expect("second migrate must be a no-op");
-    assert_eq!(user_version(&conn), 2);
+    assert_eq!(user_version(&conn), 3);
     assert_eq!(names_of(&conn, "table"), before);
 }
 
@@ -276,12 +279,14 @@ fn failed_first_migration_rolls_back_everything() {
 }
 
 #[test]
-fn shipped_migration_list_is_exactly_0001_0002() {
-    assert_eq!(MIGRATIONS.len(), 2);
+fn shipped_migration_list_is_exactly_0001_0002_0003() {
+    assert_eq!(MIGRATIONS.len(), 3);
     assert_eq!(MIGRATIONS[0].0, 1);
     assert_eq!(MIGRATIONS[0].1, INIT_SQL);
     assert_eq!(MIGRATIONS[1].0, 2);
     assert_eq!(MIGRATIONS[1].1, M2_SQL);
+    assert_eq!(MIGRATIONS[2].0, 3);
+    assert_eq!(MIGRATIONS[2].1, M3_SQL);
 }
 
 #[test]
@@ -291,8 +296,8 @@ fn v1_database_migrates_to_v2_preserving_rows() {
         .expect("enable foreign keys");
     let before = seed_v1_with_cross_table_references(&mut conn);
 
-    migrate(&mut conn).expect("migrate M1 database to v2");
-    assert_eq!(user_version(&conn), 2);
+    migrate(&mut conn).expect("migrate M1 database to v3");
+    assert_eq!(user_version(&conn), 3);
     for (table, columns, expected_count, expected_digest) in before {
         let count: i64 = conn
             .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
@@ -342,6 +347,22 @@ fn migration_rebuild_with_cross_table_trigger_reference_succeeds() {
         )
         .expect("candidate row retained");
     assert_eq!((decisions, candidates), (1, 1));
+}
+
+#[test]
+fn broken_0004_migration_fails_and_leaves_version_3() {
+    let mut conn = Connection::open_in_memory().expect("raw in-memory connection");
+    migrate(&mut conn).expect("migrate through 0003");
+    let tables_before = names_of(&conn, "table");
+    let triggers_before = names_of(&conn, "trigger");
+    let injected = [MIGRATIONS, &[(4, BROKEN_0004_SQL)][..]].concat();
+
+    let result = migrate_with(&mut conn, &injected);
+
+    assert!(result.is_err(), "broken 0004 must fail");
+    assert_eq!(user_version(&conn), 3);
+    assert_eq!(names_of(&conn, "table"), tables_before);
+    assert_eq!(names_of(&conn, "trigger"), triggers_before);
 }
 
 #[test]

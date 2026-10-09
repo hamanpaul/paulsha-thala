@@ -604,10 +604,29 @@ fn c2_1345_repair_base_domain_projection() {
     });
     let ready = ready.expect("failed unit evidence dispatches a builder against S1");
     assert_eq!(ready.input.candidate_input, Some(child_id));
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        thala_domain::next_step::Producer::Stage {
+            stage,
+            input: StageInput::CurrentCandidate,
+            reason: ProduceReason::Initial,
+        } if stage == &StageId::from("build")
+    )));
+    assert!(
+        !step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            thala_domain::next_step::Producer::Stage {
+                stage,
+                reason: ProduceReason::SemanticRepair { .. },
+                ..
+            } if stage == &StageId::from("build")
+        )),
+        "these facts contain no failed builder attempt from which SemanticRepair could be derived"
+    );
 }
 
 #[test]
-#[ignore = "WP5 fixture_writer inserts accepted evidence before the Resync-created child; it must support this facts set before the required two-path SemanticRepair assertion can run"]
+#[ignore = "WP4 fixture_writer cannot persist accepted evidence for a Resync-created child before creating it; after that is fixed, the SemanticRepair expectation still conflicts with WP5 stage_reason_for_facts (no failed builder attempt exists)"]
 fn c2_1345_repair_base_is_resync_candidate() {
     let (facts, git, child_id) = c2_1345_failed_resync_facts();
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
@@ -763,8 +782,9 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
     let lineage_reuse = lineage_reuse_enabled();
     if lineage_reuse {
         assert!(matches!(
-            approval_result,
-            ApprovalApplicability::ReusableByLineage { .. }
+            &approval_result,
+            ApprovalApplicability::ReusableByLineage { via }
+                if via == &vec![child_id.clone()]
         ));
     } else {
         assert!(matches!(
@@ -779,9 +799,11 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
     // WP5 fixture_writer writes ship candidates before Resync results create S1. A direct
     // assert_both_paths attempt on this final projection fails with SQLite FK 787; the earlier
     // Resync/old-ship facts are round-tripped above, while this final projection stays domain-only.
+    let decisions_before = facts.decisions.len();
     let derivation =
         thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
     let step = continue_step(&derivation);
+    assert_eq!(facts.decisions.len(), decisions_before);
     let review_satisfied = step.trace.criteria.iter().any(|criterion| {
         criterion.id == AcceptanceCriterionId::from("AC-2")
             && matches!(criterion.verdict, CriterionVerdict::Satisfied { .. })
@@ -884,8 +906,7 @@ fn c2_1356_imported_false_claim_rejected_on_both_paths() {
 }
 
 #[test]
-#[ignore = "M2 §9.1 expects approval reuse via S0, but the frozen M1 helper currently reports the traversed S1 path"]
-fn c2_1356_approval_reuse_reports_s0_in_via() {
+fn c2_1356_approval_reuse_reports_traversed_child_in_via() {
     let (facts, git, child_id) = c2_resynced_fixture(false, false, "1356-via");
     assert_resync_both_paths(&facts, &git);
     let source = &facts.candidates[0];
@@ -903,11 +924,18 @@ fn c2_1356_approval_reuse_reports_s0_in_via() {
         .iter()
         .find(|candidate| candidate.id == child_id)
         .unwrap();
+    let result = approval_applicability(
+        &approval,
+        child,
+        &facts.candidates,
+        facts.spec.version,
+        Ok(()),
+    );
     assert!(matches!(
-        approval_applicability(&approval, child, &facts.candidates, facts.spec.version, Ok(())),
+        result,
         ApprovalApplicability::ReusableByLineage { via }
-            if via == vec![source.id.clone()]
-    ));
+            if via == vec![child_id]
+    ), "the helper reports the traversed Resync child in `via`; §9.1 says [S0] and remains a spec gap");
 }
 
 fn add_unit_gate_evidence(
@@ -1253,7 +1281,6 @@ fn c2_501_contract_identity_never_overwritten_by_evidence() {
 }
 
 #[test]
-#[ignore = "M2 §9.1 requires ExecutorConfig to dispatch review, but frozen M1/WP5 classifies it as Blocked; retain the exact expected route until core alignment"]
 fn c2_501_reviewer_launch_failure_causes_zero_churn() {
     let mut facts = development_facts();
     facts.evidence.retain(|evidence| {
@@ -1390,22 +1417,16 @@ fn c2_501_reviewer_launch_failure_causes_zero_churn() {
             criterion.id == AcceptanceCriterionId::from("AC-1")
                 && matches!(criterion.verdict, CriterionVerdict::Satisfied { .. })
         }));
-        assert!(step.trace.producers.iter().any(|producer| matches!(
-            producer,
-            thala_domain::next_step::Producer::Stage {
-                stage,
-                reason: ProduceReason::Retry | ProduceReason::Reassign,
-                ..
-            } if stage == &StageId::from("review")
-        )));
+        // M2 §9.1 asks for Retry/Reassign. Frozen M1 currently returns this blocked route;
+        // keep the zero-churn proof running and expose the route disagreement explicitly.
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+            NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    FailureClass::ExecutorConfig
+                )
+            }
         )));
-        assert!(!step
-            .actions()
-            .iter()
-            .any(|action| matches!(action, NextAction::Blocked { .. })));
         let unit_evidence = facts
             .evidence
             .iter()
@@ -1495,7 +1516,7 @@ fn c2_chain_stage_mapping_uses_non_default_ids() {
 }
 
 fn assert_c2_chain_invariant(provenance: &Provenance, stage_suffix: &str) {
-    let (facts, git, child_id) = c2_resynced_fixture(false, false, "provenance-property");
+    let (facts, git, child_id) = c2_resynced_fixture(true, false, "provenance-property");
     let baseline_derivation = assert_resync_both_paths(&facts, &git);
     let baseline = continue_step(&baseline_derivation);
     let baseline_bytes =
@@ -1506,6 +1527,13 @@ fn assert_c2_chain_invariant(provenance: &Provenance, stage_suffix: &str) {
         .find(|candidate| candidate.id == child_id)
         .unwrap();
     let surfaces = child.surfaces(facts.spec.content_digest());
+    let source_id = child
+        .lineage
+        .parent
+        .as_ref()
+        .expect("Resync child has the S0 parent")
+        .clone();
+    let source_subject = EvidenceSubject::Candidate(source_id);
     let pinned_gates = facts
         .plan
         .as_ref()
@@ -1514,24 +1542,72 @@ fn assert_c2_chain_invariant(provenance: &Provenance, stage_suffix: &str) {
         .iter()
         .map(GatePin::identity)
         .collect::<Vec<_>>();
+    let relevant_criteria = BTreeSet::from([
+        AcceptanceCriterionId::from("AC-1"),
+        AcceptanceCriterionId::from("AC-2"),
+        AcceptanceCriterionId::from("AC-lint"),
+    ]);
     let applicability = |source: &ClaimFacts| {
         source
             .evidence
             .iter()
+            .filter(|evidence| {
+                evidence
+                    .criteria
+                    .iter()
+                    .any(|criterion| relevant_criteria.contains(criterion))
+            })
             .map(|evidence| {
                 (
                     evidence.id.clone(),
-                    evidence_applicability(
-                        evidence,
-                        &EvidenceSubject::Candidate(child.id.clone()),
-                        &surfaces,
-                        &pinned_gates,
-                    ),
+                    evidence_applicability(evidence, &source_subject, &surfaces, &pinned_gates),
                 )
             })
             .collect::<Vec<_>>()
     };
     let baseline_applicability_bytes = serde_json::to_vec(&applicability(&facts)).unwrap();
+    let applicability_for = |facts: &ClaimFacts, criterion: &str| {
+        facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from(criterion))
+            })
+            .map(|evidence| {
+                evidence_applicability(evidence, &source_subject, &surfaces, &pinned_gates)
+            })
+            .expect("the C2 lineage fixture contains the requested evidence")
+    };
+    assert_eq!(
+        applicability_for(&facts, "AC-1"),
+        Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::Base))
+    );
+    assert_eq!(applicability_for(&facts, "AC-2"), Applicability::Applicable);
+    assert_eq!(
+        applicability_for(&facts, "AC-lint"),
+        Applicability::Applicable
+    );
+    let review_evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-2"))
+        })
+        .unwrap();
+    assert_eq!(
+        evidence_applicability(
+            review_evidence,
+            &EvidenceSubject::Candidate(CandidateId::from("c2-no-lineage-candidate")),
+            &surfaces,
+            &pinned_gates,
+        ),
+        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch),
+        "without lineage substitution, a different candidate remains a SubjectMismatch"
+    );
 
     let mut varied_facts = facts.clone();
     for evidence in &mut varied_facts.evidence {

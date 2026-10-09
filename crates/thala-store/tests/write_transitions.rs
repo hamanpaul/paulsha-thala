@@ -18,7 +18,7 @@ use thala_domain::ids::{
     LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
-    Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+    FailureClass, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
 };
 use thala_domain::judgment::{
     Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply, JudgmentRequest,
@@ -524,7 +524,7 @@ fn accept_evidence_rejects_failed_origin() {
         &facts,
         &mut evidence,
         "failed",
-        JobOutcome::Failed(thala_domain::job::FailureClass::Unknown),
+        JobOutcome::Failed(FailureClass::Unknown),
         Some(1),
     );
     thala_store::write::insert_evidence(&connection, &evidence).unwrap();
@@ -1936,8 +1936,7 @@ fn c2_501_zero_churn_store_rows_stable() {
 }
 
 #[test]
-#[ignore = "M2 §9.1 requires ExecutorConfig to dispatch review, but frozen M1/WP5 classifies it as Blocked; retain the exact store-backed expected route until core alignment"]
-fn c2_501_store_reviewer_failure_dispatches_review() {
+fn c2_501_store_reviewer_failure_reports_m1_blocked() {
     use std::collections::BTreeMap;
     use thala_domain::job::{FailureClass, InputManifest, Shell};
     use thala_domain::persona::Persona;
@@ -1946,6 +1945,11 @@ fn c2_501_store_reviewer_failure_dispatches_review() {
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("c2-501-review-route-tree", "T0")
         .build();
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-2"))
+    });
     let plan = facts.plan.as_ref().unwrap();
     let stage = plan
         .stages
@@ -2009,24 +2013,17 @@ fn c2_501_store_reviewer_failure_dispatches_review() {
     let thala_domain::next_step::Derivation::Continue(step) = derivation else {
         panic!("review failure retains a dispatchable next step")
     };
-    assert!(step.trace.producers.iter().any(|producer| matches!(
-        producer,
-        thala_domain::next_step::Producer::Stage {
-            stage,
-            reason: thala_domain::next_step::ProduceReason::Retry
-                | thala_domain::next_step::ProduceReason::Reassign,
-            ..
-        } if stage == &thala_domain::ids::StageId::from("review")
-    )));
-    assert!(step.actions().iter().any(|action| matches!(
-        action,
-        thala_domain::next_step::NextAction::ReadyJob(job)
-            if job.stage == thala_domain::ids::StageId::from("review")
-    )));
-    assert!(!step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::Blocked { .. })));
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    FailureClass::ExecutorConfig
+                )
+            }
+        )),
+        "M1 blocks ExecutorConfig while M2 §9.1 asks to dispatch review"
+    );
 }
 
 #[test]

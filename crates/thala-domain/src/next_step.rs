@@ -1195,7 +1195,7 @@ fn evaluate_criteria_with_diagnostics(
                 });
             }
         }
-        let mut latest_by_identity = BTreeMap::<String, &Evidence>::new();
+        let mut usable = Vec::new();
         for evidence in applicable {
             if matches!(evidence.producer, EvidenceProducer::Gate { .. }) {
                 if let Some(diagnostic) =
@@ -1205,24 +1205,15 @@ fn evaluate_criteria_with_diagnostics(
                     continue;
                 }
             }
-            let producer_identity = match evidence.producer {
+            usable.push(evidence);
+        }
+        let latest =
+            latest_evidence_by_identity(facts, &usable, |evidence| match evidence.producer {
                 EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
                 EvidenceProducer::Reviewer { .. } => {
                     reviewer_evidence_identity(facts, evidence, Some(criterion))
                 }
-            };
-            let identity = producer_identity;
-            match latest_by_identity.get(&identity) {
-                Some(previous)
-                    if evidence_order(facts, evidence, use_evidence_seq)
-                        <= evidence_order(facts, previous, use_evidence_seq) => {}
-                _ => {
-                    latest_by_identity.insert(identity, evidence);
-                }
-            }
-        }
-        let mut latest = latest_by_identity.into_values().collect::<Vec<_>>();
-        latest.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+            });
         let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
             (
                 WorkflowKind::CrossValidation,
@@ -1246,8 +1237,7 @@ fn evaluate_criteria_with_diagnostics(
             .collect::<Vec<_>>();
         let failed = latest
             .iter()
-            .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
-            .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+            .find(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
         let verdict = if required_reviews > 0 && passing_reviews.len() >= required_reviews {
             CriterionVerdict::Satisfied {
                 evidence: passing_reviews.last().expect("review count met").id.clone(),
@@ -1314,20 +1304,9 @@ fn latest_reviewer_evidence_by_identity<'a>(
     evidence: &[&'a Evidence],
     criterion: Option<&crate::spec::AcceptanceCriterion>,
 ) -> Vec<&'a Evidence> {
-    let use_evidence_seq = evidence_order_sequence_complete(facts, evidence);
-    let mut latest_by_identity = BTreeMap::<String, &'a Evidence>::new();
-    for item in evidence {
-        let identity = reviewer_evidence_identity(facts, item, criterion);
-        match latest_by_identity.get(&identity) {
-            Some(previous)
-                if evidence_order(facts, item, use_evidence_seq)
-                    <= evidence_order(facts, previous, use_evidence_seq) => {}
-            _ => {
-                latest_by_identity.insert(identity, item);
-            }
-        }
-    }
-    latest_by_identity.into_values().collect()
+    latest_evidence_by_identity(facts, evidence, |item| {
+        reviewer_evidence_identity(facts, item, criterion)
+    })
 }
 
 fn gate_implementation_diagnostic(
@@ -3398,6 +3377,33 @@ pub(crate) fn evidence_order(
         result_seq.or(accepted_seq).unwrap_or_default(),
         evidence.id.clone(),
     )
+}
+
+/// Select one latest evidence per identity, choosing seq ordering independently for each
+/// identity. A missing seq on an unrelated gate or reviewer must not change another group's
+/// verdict ordering.
+pub(crate) fn latest_evidence_by_identity<'a, Identity, Identify>(
+    facts: &ClaimFacts,
+    evidence: &[&'a Evidence],
+    identify: Identify,
+) -> Vec<&'a Evidence>
+where
+    Identity: Ord,
+    Identify: Fn(&Evidence) -> Identity,
+{
+    let mut groups = BTreeMap::<Identity, Vec<&Evidence>>::new();
+    for item in evidence {
+        groups.entry(identify(item)).or_default().push(item);
+    }
+    groups
+        .into_values()
+        .filter_map(|group| {
+            let use_evidence_seq = evidence_order_sequence_complete(facts, &group);
+            group
+                .into_iter()
+                .max_by_key(|item| evidence_order(facts, item, use_evidence_seq))
+        })
+        .collect()
 }
 
 fn completed_ship<'a>(facts: &'a ClaimFacts, reconciled: &Reconciled) -> Option<&'a ShipCandidate> {
@@ -7552,7 +7558,6 @@ mod wp5_domain_rule_tests {
         let skill_list_l2 = Digest([2; 32]);
         facts.plan.as_mut().unwrap().skill_list_digest = skill_list_l1;
         // The authoritative list advances before this job launches with L2.
-        facts.plan.as_mut().unwrap().skill_list_digest = skill_list_l2;
         let mut running = facts.jobs[0].clone();
         running.r#ref = JobRef {
             job: JobId::from("unit-gate-skill-list-v2"),

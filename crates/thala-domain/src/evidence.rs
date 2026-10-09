@@ -236,6 +236,17 @@ pub fn evidence_admissible(
     let subject_is_job_input = match &ev.subject {
         EvidenceSubject::Candidate(candidate) => {
             origin.input.candidate_input.as_ref() == Some(candidate)
+                || candidates
+                    .iter()
+                    .find(|input| &input.id == candidate)
+                    .is_some_and(|input| {
+                        // §4.3(6) names candidate_input, while §6.4(2)'s selector
+                        // explicitly receives the candidate set through seed_inputs.
+                        // Treat that exact ID -> BuildId manifest entry as the same
+                        // subject binding; candidates outside it remain inadmissible.
+                        origin.input.seed_inputs.get(candidate.as_ref())
+                            == Some(&BuildId::of_candidate(&input.identity).0)
+                    })
         }
         EvidenceSubject::ShipCandidate(ship_candidate) => {
             origin.input.ship_candidate_input.as_ref() == Some(ship_candidate)

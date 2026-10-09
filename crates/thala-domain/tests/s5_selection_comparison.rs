@@ -11,11 +11,11 @@ use thala_domain::evidence::{
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
-    AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ChildName, ClaimId, DecisionId,
-    DomainError, EvidenceId, JobId, RepoId, Seq, StageId,
+    AcceptanceCriterionId, BranchName, BudgetId, BuildId, CandidateId, ChildName, ClaimId,
+    DecisionId, DomainError, EvidenceId, JobId, RepoId, Seq, StageId,
 };
 use thala_domain::job::{
-    JobOutcome, JobRef, JobResult, JobResultBinding, JobState, ResultAcceptance,
+    JobOutcome, JobRef, JobResult, JobResultBinding, JobState, ResultAcceptance, RuntimeEnvelope,
 };
 use thala_domain::next_step::{
     CriterionVerdict, Diagnostic, GitOperationIntent, NextAction, Question,
@@ -338,6 +338,143 @@ fn s5_4_kind4_without_selection_asks_main_agent() {
     assert!(continue_step(&after).actions().iter().any(|action| {
         matches!(action, NextAction::AskMainAgent(Question::SelectCandidate { considered: asked }) if asked == &considered)
     }), "accepted selector evidence leads to an explicit main-agent choice");
+}
+
+#[test]
+fn m2_adv_01_generate_select_ready_job_admits_only_seeded_candidates() {
+    let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let evidence_template = selection_evidence(&facts, &facts.candidates[0]);
+    facts.evidence.retain(|evidence| {
+        !(matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+            && evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-2")))
+    });
+    let review_stage = facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    review_stage.inputs = vec![StageInput::Spec];
+    let thala_domain::next_step::Derivation::Continue(before) =
+        thala_domain::next_step::derive_next_step(
+            &facts,
+            &thala_testkit::builders::facts_git_for_test(&facts),
+            &JudgmentStub::unavailable(),
+        )
+    else {
+        panic!("selector job must be dispatched");
+    };
+    let ready = before
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review") => Some(job.clone()),
+            _ => None,
+        })
+        .expect("selector stage must produce a ReadyJob");
+    assert_eq!(ready.input.candidate_input, None);
+    assert_eq!(ready.input.ship_candidate_input, None);
+    assert_eq!(ready.input.seed_inputs.len(), facts.candidates.len());
+    for candidate in &facts.candidates {
+        assert_eq!(
+            ready.input.seed_inputs.get(candidate.id.as_ref()),
+            Some(&BuildId::of_candidate(&candidate.identity).0)
+        );
+    }
+
+    let selector_ref = JobRef {
+        job: JobId::from("m2-adv-01-selector-job"),
+        attempt: ready.attempt,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "m2-adv-01-selector-runtime".into(),
+        pid: 41,
+        process_start_time: 42,
+        process_group_id: 43,
+        nonce: "m2-adv-01-selector-nonce".into(),
+    };
+    let mut selector = facts.jobs[0].clone();
+    selector.r#ref = selector_ref.clone();
+    selector.stage = ready.stage.clone();
+    selector.persona = ready.persona;
+    selector.agent_model = ready.agent_model.clone();
+    selector.input = ready.input.clone();
+    selector.stage_contract_digest = ready.stage_contract_digest;
+    selector.state = JobState::Launched(runtime.clone());
+    selector.last_runtime_envelope = Some(runtime.clone());
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: selector_ref.clone(),
+            stage_contract_digest: selector.stage_contract_digest,
+            input_manifest_digest: selector.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: selector.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"recommended": facts.candidates[0].id}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(700),
+        terminal_exit: Some(0),
+    };
+    let acceptance = thala_domain::job::accept_job_result(&selector, &result);
+    assert_eq!(acceptance, ResultAcceptance::Applied);
+
+    let mut evidence = evidence_template;
+    evidence.id = EvidenceId::from("m2-adv-01-selector-recommendation");
+    evidence.origin = selector_ref.clone();
+    evidence.provenance.agent_model = selector.agent_model.clone();
+    evidence.provenance.persona = Persona::Reviewer;
+    evidence.accepted = true;
+    assert_eq!(
+        evidence_admissible(
+            &evidence,
+            &selector,
+            &[(result.clone(), acceptance.clone())],
+            &facts.gates,
+            &facts.candidates,
+        ),
+        Ok(()),
+        "§6.4 selector input binds candidate recommendations through seed_inputs"
+    );
+
+    let mut outside = evidence.clone();
+    outside.id = EvidenceId::from("m2-adv-01-selector-outside-candidate-set");
+    outside.subject =
+        EvidenceSubject::Candidate(CandidateId::from("candidate-outside-selector-input"));
+    assert_eq!(
+        evidence_admissible(
+            &outside,
+            &selector,
+            &[(result.clone(), acceptance)],
+            &facts.gates,
+            &facts.candidates,
+        ),
+        Err(DomainError::EvidenceSubjectNotJobInput)
+    );
+
+    facts.jobs.push(selector);
+    facts.evidence.push(evidence);
+    facts.pending_results.push(result);
+    let after = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let considered = facts
+        .candidates
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .collect::<BTreeSet<_>>();
+    assert!(continue_step(&after)
+        .actions()
+        .iter()
+        .any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::SelectCandidate { considered: asked })
+                if asked == &considered
+        )));
 }
 
 #[test]

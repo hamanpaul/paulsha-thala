@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use thala_domain::candidate::{AcceptanceRecord, Candidate, CandidateIdentity, CandidateOrigin};
+use thala_domain::candidate::{
+    AcceptanceRecord, Candidate, CandidateIdentity, CandidateOrigin, CandidateRefRecord,
+};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::{GateIdentity, GateRecord};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
@@ -334,6 +336,7 @@ pub fn write_claim_facts_fixture_with_gate_records(
         &loaded.candidates,
         &materialized.git_operations,
         &loaded.git_operations,
+        &materialized.candidate_refs,
         &materialized.pending_results,
         &loaded.pending_results,
     ) {
@@ -487,6 +490,7 @@ pub(crate) fn compare_fixture_round_trip(
     loaded_candidates: &[Candidate],
     expected_operations: &[GitOperation],
     loaded_operations: &[GitOperation],
+    expected_candidate_refs: &[CandidateRefRecord],
     expected_results: &[JobResult],
     loaded_results: &[JobResult],
 ) -> Result<(), String> {
@@ -502,11 +506,20 @@ pub(crate) fn compare_fixture_round_trip(
                     candidate,
                     expected_candidates,
                     expected_operations,
+                    expected_candidate_refs,
                 )
         })
         .cloned()
         .collect::<Vec<_>>();
     let mut differences = Vec::new();
+    if let Some(diff) = duplicate_record_keys(
+        "candidates",
+        expected_candidates,
+        loaded_candidates,
+        |candidate| candidate.id.to_string(),
+    ) {
+        differences.push(diff);
+    }
     if let Some(diff) = compare_records(
         "candidates",
         expected_candidates,
@@ -517,6 +530,14 @@ pub(crate) fn compare_fixture_round_trip(
                 accepted.seq = Seq(0);
             }
         },
+    ) {
+        differences.push(diff);
+    }
+    if let Some(diff) = duplicate_record_keys(
+        "git_operations",
+        expected_operations,
+        loaded_operations,
+        |operation| operation.id.to_string(),
     ) {
         differences.push(diff);
     }
@@ -563,7 +584,7 @@ fn compare_records<T, Key, Normalize>(
     normalize: Normalize,
 ) -> Option<String>
 where
-    T: Clone + PartialEq,
+    T: Clone + PartialEq + std::fmt::Debug,
     Key: Fn(&T) -> String,
     Normalize: Fn(&mut T),
 {
@@ -571,44 +592,91 @@ where
     let mut actual = actual.to_vec();
     expected.iter_mut().for_each(&normalize);
     actual.iter_mut().for_each(&normalize);
-    expected.sort_by_key(&key);
-    actual.sort_by_key(&key);
-
-    let expected_by_key = expected
+    let expected = expected
         .iter()
-        .map(|record| (key(record), record))
-        .collect::<BTreeMap<_, _>>();
-    let actual_by_key = actual
-        .iter()
-        .map(|record| (key(record), record))
-        .collect::<BTreeMap<_, _>>();
-    let missing = expected_by_key
-        .keys()
-        .filter(|record_key| !actual_by_key.contains_key(*record_key))
-        .cloned()
+        .map(|record| (key(record), format!("{record:?}")))
         .collect::<Vec<_>>();
-    let added = actual_by_key
-        .keys()
-        .filter(|record_key| !expected_by_key.contains_key(*record_key))
-        .cloned()
-        .collect::<Vec<_>>();
-    let changed = expected_by_key
+    let actual = actual
         .iter()
-        .filter(|(record_key, expected)| {
-            actual_by_key
-                .get(*record_key)
-                .is_some_and(|actual| *actual != **expected)
+        .map(|record| (key(record), format!("{record:?}")))
+        .collect::<Vec<_>>();
+    let mut expected_by_key = BTreeMap::<String, Vec<String>>::new();
+    let mut actual_by_key = BTreeMap::<String, Vec<String>>::new();
+    for (record_key, signature) in expected {
+        expected_by_key
+            .entry(record_key)
+            .or_default()
+            .push(signature);
+    }
+    for (record_key, signature) in actual {
+        actual_by_key.entry(record_key).or_default().push(signature);
+    }
+    expected_by_key
+        .values_mut()
+        .for_each(|values| values.sort());
+    actual_by_key.values_mut().for_each(|values| values.sort());
+    let all_keys = expected_by_key
+        .keys()
+        .chain(actual_by_key.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let differences = all_keys
+        .into_iter()
+        .filter_map(|record_key| {
+            let expected_values = expected_by_key.get(&record_key).cloned().unwrap_or_default();
+            let actual_values = actual_by_key.get(&record_key).cloned().unwrap_or_default();
+            (expected_values != actual_values).then(|| {
+                let mut remaining_actual = actual_values.clone();
+                let mut missing = Vec::new();
+                for expected_value in &expected_values {
+                    if let Some(index) = remaining_actual.iter().position(|value| value == expected_value) {
+                        remaining_actual.remove(index);
+                    } else {
+                        missing.push(expected_value.clone());
+                    }
+                }
+                format!(
+                    "{record_key}: expected_count={}, actual_count={}, missing={missing:?}, added={remaining_actual:?}",
+                    expected_values.len(),
+                    actual_values.len(),
+                )
+            })
         })
-        .map(|(record_key, _)| record_key.clone())
         .collect::<Vec<_>>();
-    (missing.len() + added.len() + changed.len() > 0)
-        .then(|| format!("{name}: missing={missing:?}, added={added:?}, changed={changed:?}"))
+    (!differences.is_empty()).then(|| format!("{name}: {}", differences.join(", ")))
+}
+
+fn duplicate_record_keys<T, Key>(
+    name: &str,
+    expected: &[T],
+    actual: &[T],
+    key: Key,
+) -> Option<String>
+where
+    Key: Fn(&T) -> String,
+{
+    let duplicates = [expected, actual]
+        .into_iter()
+        .flat_map(|records| {
+            let mut counts = BTreeMap::<String, usize>::new();
+            for record in records {
+                *counts.entry(key(record)).or_default() += 1;
+            }
+            counts
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .map(|(record_key, count)| format!("{record_key} x{count}"))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    (!duplicates.is_empty()).then(|| format!("{name}: duplicate keys={duplicates:?}"))
 }
 
 fn candidate_materialized_by_success_receipt(
     candidate: &Candidate,
     expected_candidates: &[Candidate],
     operations: &[GitOperation],
+    candidate_refs: &[CandidateRefRecord],
 ) -> bool {
     let Some(accepted) = candidate.accepted.as_ref() else {
         return false;
@@ -626,23 +694,44 @@ fn candidate_materialized_by_success_receipt(
     else {
         return false;
     };
-    let (CandidateOrigin::Resync { from, .. } | CandidateOrigin::Archive { from }) =
-        &candidate.lineage.origin
-    else {
+    let Some(expected_source) = operation.expected_source.as_ref() else {
         return false;
     };
-    if candidate.lineage.parent.as_ref() != Some(from) {
+    let parents = candidate_refs
+        .iter()
+        .filter(|candidate_ref| candidate_ref.claim == operation.claim)
+        .filter_map(|candidate_ref| {
+            let has_successful_source_ref = operations.iter().any(|create_ref| {
+                create_ref.id == candidate_ref.created_by
+                    && create_ref.claim == candidate_ref.claim
+                    && create_ref.kind == GitOperationKind::CreateCandidateRef
+                    && create_ref.expected_source.as_ref() == Some(expected_source)
+                    && matches!(
+                        create_ref.result.as_ref(),
+                        Some(GitOperationResult::Succeeded { .. })
+                    )
+            });
+            if !has_successful_source_ref {
+                return None;
+            }
+            let parent = expected_candidates.iter().find(|parent| {
+                parent.id == candidate_ref.candidate && parent.claim == candidate_ref.claim
+            })?;
+            Some(parent)
+        })
+        .map(|parent| (parent.id.clone(), parent))
+        .collect::<BTreeMap<_, _>>();
+    if parents.len() != 1 {
         return false;
     }
-    let Some(parent) = expected_candidates
-        .iter()
-        .find(|parent| parent.id == *from && parent.claim == candidate.claim)
-    else {
-        return false;
-    };
+    let parent = *parents
+        .values()
+        .next()
+        .expect("one resolved source candidate");
     let Some(parent_acceptance) = parent.accepted.as_ref() else {
         return false;
     };
+    let from = &parent.id;
     let (identity, expected_origin) = match (
         &candidate.lineage.origin,
         operation.kind,
@@ -1028,10 +1117,19 @@ fn persist_queue(connection: &Connection, facts: &ClaimFacts) -> Result<(), Stor
 #[cfg(test)]
 mod tests {
     use super::compare_fixture_round_trip;
+    use std::collections::BTreeSet;
     use thala_domain::authorization::AgentModel;
-    use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
+        CandidateRefRecord, Lineage,
+    };
     use thala_domain::digest::Digest;
-    use thala_domain::ids::{ClaimId, CommitId, JobId, Seq, TreeId, WorkDiffId};
+    use thala_domain::git_operation::{
+        ArchiveReceipt, ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{
+        CandidateId, ClaimId, CommitId, JobId, OperationId, Seq, TreeId, WorkDiffId,
+    };
     use thala_domain::job::{JobOutcome, JobRef, JobResult, JobResultBinding};
 
     fn candidate(tree: &str) -> Candidate {
@@ -1085,6 +1183,7 @@ mod tests {
             std::slice::from_ref(&expected_candidate),
             &[],
             &[],
+            &[],
             std::slice::from_ref(&expected_result),
             &[],
         )
@@ -1098,6 +1197,7 @@ mod tests {
             std::slice::from_ref(&changed_candidate),
             &[],
             &[],
+            &[],
             std::slice::from_ref(&expected_result),
             std::slice::from_ref(&expected_result),
         )
@@ -1105,5 +1205,255 @@ mod tests {
         assert!(changed_identity.contains("candidates"));
         assert!(changed_identity.contains(expected_candidate.id.as_ref()));
         assert!(changed_identity.contains(changed_candidate.id.as_ref()));
+    }
+
+    #[test]
+    fn m2_adv_15_fixture_round_trip_preserves_multiple_results_for_one_attempt() {
+        let expected_candidate = candidate("tree-a");
+        let mut first = result();
+        first.result_seq = Seq(17);
+        first.used_skills = vec![("first-result".into(), Digest([1; 32]))];
+        let mut second = result();
+        second.result_seq = Seq(18);
+        second.used_skills = vec![("second-result".into(), Digest([2; 32]))];
+
+        let missing_earlier = compare_fixture_round_trip(
+            std::slice::from_ref(&expected_candidate),
+            std::slice::from_ref(&expected_candidate),
+            &[],
+            &[],
+            &[],
+            &[first.clone(), second.clone()],
+            std::slice::from_ref(&second),
+        )
+        .expect_err("dropping the earlier same-attempt result must be detected");
+        assert!(missing_earlier.contains("pending_results"));
+        assert!(missing_earlier.contains("expected_count=2"));
+        assert!(missing_earlier.contains("actual_count=1"));
+
+        let mut changed_earlier = first.clone();
+        changed_earlier.binding.runtime_instance_id = "wrong-runtime".into();
+        let modified_earlier = compare_fixture_round_trip(
+            std::slice::from_ref(&expected_candidate),
+            std::slice::from_ref(&expected_candidate),
+            &[],
+            &[],
+            &[],
+            &[first, second.clone()],
+            &[changed_earlier, second],
+        )
+        .expect_err("changing an earlier result must be detected even when a later one exists");
+        assert!(modified_earlier.contains("pending_results"));
+        assert!(modified_earlier.contains("result-job#1"));
+    }
+
+    fn accepted_candidate(tree: &str) -> Candidate {
+        let mut candidate = candidate(tree);
+        candidate.accepted = Some(
+            AcceptanceRecord::new(
+                Some(JobRef {
+                    job: JobId::from("source-job"),
+                    attempt: 1,
+                }),
+                None,
+                Seq(10),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .unwrap(),
+        );
+        candidate
+    }
+
+    fn successful_create_ref(
+        id: &str,
+        source: &str,
+        tree: &str,
+        completed_seq: u64,
+    ) -> GitOperation {
+        GitOperation {
+            id: OperationId::from(id),
+            claim: ClaimId::from("claim"),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from(source)),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from(tree))),
+            ship_candidate: None,
+            requested_seq: Seq(completed_seq - 1),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(completed_seq),
+            }),
+        }
+    }
+
+    fn candidate_ref(candidate: &Candidate, created_by: &GitOperation) -> CandidateRefRecord {
+        CandidateRefRecord {
+            claim: candidate.claim.clone(),
+            candidate: candidate.id.clone(),
+            ref_name: format!("refs/thala/candidates/{}/{}", candidate.claim, candidate.id),
+            created_by: created_by.id.clone(),
+            recycled_by: None,
+            retain_until_unix: None,
+        }
+    }
+
+    fn archive_receipt_fixture(from: &CandidateId) -> (GitOperation, Candidate) {
+        let receipt = ArchiveReceipt {
+            commit: CommitId::from("archive-commit"),
+            tree: TreeId::from("archive-child-tree"),
+            work_diff: WorkDiffId::from("archive-child-diff"),
+            touched_paths: BTreeSet::from(["src/archive.rs".into()]),
+        };
+        let source = CommitId::from("source-commit-a");
+        let operation = GitOperation {
+            id: OperationId::from("archive-operation"),
+            claim: ClaimId::from("claim"),
+            kind: GitOperationKind::Archive,
+            expected_source: Some(source),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(receipt.tree.clone())),
+            ship_candidate: None,
+            requested_seq: Seq(29),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: Some(receipt.clone()),
+                completed_seq: Seq(30),
+            }),
+        };
+        let acceptance = AcceptanceRecord::new(
+            None,
+            Some(operation.id.clone()),
+            Seq(30),
+            CandidateChecks {
+                commit_exists: true,
+                lineage_ok: true,
+                within_allowed_scope: true,
+                branch_rules_ok: true,
+                terminal_collected: true,
+            },
+        )
+        .unwrap();
+        let child = Candidate::new(
+            ClaimId::from("claim"),
+            CandidateIdentity::Git {
+                tree: receipt.tree,
+                base: CommitId::from("base"),
+                work_diff: receipt.work_diff,
+            },
+            1,
+            Lineage {
+                parent: Some(from.clone()),
+                origin: CandidateOrigin::Archive { from: from.clone() },
+            },
+            Some(acceptance),
+        );
+        (operation, child)
+    }
+
+    #[test]
+    fn m2_adv_15_receipt_child_lineage_is_resolved_from_successful_source_ref() {
+        let source_a = accepted_candidate("tree-a");
+        let source_b = accepted_candidate("tree-b");
+        let create_a = successful_create_ref("create-ref-a", "source-commit-a", "tree-a", 20);
+        let create_b = successful_create_ref("create-ref-b", "source-commit-b", "tree-b", 21);
+        let refs = vec![
+            candidate_ref(&source_a, &create_a),
+            candidate_ref(&source_b, &create_b),
+        ];
+        let (archive, correct_child) = archive_receipt_fixture(&source_a.id);
+        let operations = vec![create_a, create_b, archive];
+        let expected = vec![source_a.clone(), source_b.clone()];
+        let loaded = vec![source_a.clone(), source_b.clone(), correct_child.clone()];
+
+        assert!(compare_fixture_round_trip(
+            &expected,
+            &loaded,
+            &operations,
+            &operations,
+            &refs,
+            &[],
+            &[],
+        )
+        .is_ok());
+
+        let wrong_parent_child = match &correct_child.identity {
+            CandidateIdentity::Git {
+                tree,
+                base,
+                work_diff,
+            } => Candidate::new(
+                correct_child.claim.clone(),
+                CandidateIdentity::Git {
+                    tree: tree.clone(),
+                    base: base.clone(),
+                    work_diff: work_diff.clone(),
+                },
+                correct_child.spec_version,
+                Lineage {
+                    parent: Some(source_b.id.clone()),
+                    origin: CandidateOrigin::Archive {
+                        from: source_b.id.clone(),
+                    },
+                },
+                correct_child.accepted.clone(),
+            ),
+            CandidateIdentity::Blob { .. } => unreachable!("archive receipt is Git"),
+        };
+        let wrong_lineage = compare_fixture_round_trip(
+            &expected,
+            &[source_a, source_b, wrong_parent_child],
+            &operations,
+            &operations,
+            &refs,
+            &[],
+            &[],
+        )
+        .expect_err("receipt child parent must come from its source commit ref");
+        assert!(wrong_lineage.contains("candidates"));
+        assert!(wrong_lineage.contains("archive-child"));
+    }
+
+    #[test]
+    fn m2_adv_15_round_trip_reports_duplicate_candidate_and_operation_keys() {
+        let duplicate_candidate = candidate("duplicate-candidate");
+        let candidate_error = compare_fixture_round_trip(
+            &[duplicate_candidate.clone(), duplicate_candidate.clone()],
+            &[duplicate_candidate.clone(), duplicate_candidate.clone()],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .expect_err("duplicate candidate identity keys must be reported");
+        assert!(candidate_error.contains("candidates: duplicate keys"));
+
+        let operation = successful_create_ref("duplicate-create-ref", "source", "tree", 2);
+        let operation_error = compare_fixture_round_trip(
+            &[],
+            &[],
+            &[operation.clone(), operation.clone()],
+            &[operation.clone(), operation],
+            &[],
+            &[],
+            &[],
+        )
+        .expect_err("duplicate operation identity keys must be reported");
+        assert!(operation_error.contains("git_operations: duplicate keys"));
     }
 }

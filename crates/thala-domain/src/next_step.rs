@@ -848,13 +848,14 @@ pub(crate) fn check_definitions(
                 .get(&SnapshotKind::SkillList)
                 .map(|snapshot| &snapshot.body)
             {
-                // §13.8 wp5-dev-05：git 可用時只信 live history（WP15：live tip 是權威）；
-                // 只有拿不到 git 時才退回 facts 自證，無法證明一律 GateSourceNotOnTarget。
+                // §13.8 wp5-dev-05／07：gate 來源檢查是 git-backed——git 可用時只信 live history
+                // （WP15：live tip 是權威）；facts-only 推導（git 為 None，只在測試與投影）沒有權威可判，
+                // 不驗來源（production daemon 必帶 git，M3 契約）。
                 let on_target = |commit: &CommitId| match git {
                     Some(history) => {
                         history.contains(&facts.claim.repo, &facts.claim.target_branch, commit)
                     }
-                    None => facts_prove_target_history(facts, commit),
+                    None => true,
                 };
                 if validate_plan_against_gates(
                     plan,
@@ -954,26 +955,6 @@ fn definition_problem_order(problem: &DefinitionProblem) -> u8 {
         DefinitionProblem::SkillSnapshotMissing => 7,
         DefinitionProblem::WorkflowMismatch => 8,
     }
-}
-
-fn facts_prove_target_history(facts: &ClaimFacts, commit: &CommitId) -> bool {
-    commit == &facts.merge_queue.current_tip
-        || facts.candidates.iter().any(|candidate| {
-            matches!(
-                &candidate.identity,
-                CandidateIdentity::Git { base, .. } if base == commit
-            )
-        })
-        || facts.git_operations.iter().any(|operation| {
-            operation
-                .expected_target
-                .as_ref()
-                .is_some_and(|target| &target.commit == commit)
-                && matches!(
-                    &operation.result,
-                    Some(GitOperationResult::Succeeded { .. })
-                )
-        })
 }
 
 pub(crate) fn evaluate_criteria(
@@ -5256,7 +5237,8 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
-    fn facts_only_gate_source_check_fails_closed_for_unknown_target_history() {
+    fn gate_source_check_is_git_backed_facts_only_skips_and_history_rejects_foreign_source() {
+        // §13.8 wp5-dev-05／07：facts-only 推導沒有歷史權威，不驗 gate 來源；有 git 時只信 live history。
         let mut facts = development_candidate();
         let reconciled = reconcile_from_facts(&facts);
         let current = check_definitions(&facts, &reconciled, None);
@@ -5266,8 +5248,31 @@ mod wp5_domain_rule_tests {
             *source = CommitId::from("unknown-target-history");
         }
         let reconciled = reconcile_from_facts(&facts);
-        let unknown = check_definitions(&facts, &reconciled, None);
-        assert!(unknown.problems.contains(&DefinitionProblem::PlanInvalid));
+        let facts_only = check_definitions(&facts, &reconciled, None);
+        assert!(
+            !facts_only
+                .problems
+                .contains(&DefinitionProblem::PlanInvalid),
+            "facts-only 推導不驗 gate 來源（wp5-dev-07）"
+        );
+
+        let tip = facts.merge_queue.current_tip.clone();
+        let mut git = TestGit {
+            tip: Some(tip.clone()),
+            ..TestGit::default()
+        };
+        git.history.insert(tip);
+        let foreign = check_definitions(&facts, &reconciled, Some(&git as &dyn GitHistoryPort));
+        assert!(
+            foreign.problems.contains(&DefinitionProblem::PlanInvalid),
+            "live history 不含 gate 來源 → GateSourceNotOnTarget → PlanInvalid"
+        );
+
+        git.history.insert(CommitId::from("unknown-target-history"));
+        let on_history = check_definitions(&facts, &reconciled, Some(&git as &dyn GitHistoryPort));
+        assert!(!on_history
+            .problems
+            .contains(&DefinitionProblem::PlanInvalid));
     }
 
     #[test]

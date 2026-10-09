@@ -3791,18 +3791,18 @@ mod tests {
         assert!(identities.len() >= 2, "scenario has at least two gates");
         // SimGit 認識但不在 target 歷史的 commit（C4 反例的形狀）：不得被改。
         let foreign = git.commit(&[], thala_domain::ids::TreeId::from("foreign-tree"));
+        facts.gate_sources.insert(identities[0], foreign.clone());
+        // builder 佔位 "T0"：SimGit 不認識，正規化為當前 tip。
         facts
             .gate_sources
-            .insert(identities[0].clone(), foreign.clone());
-        // builder 佔位 "T0"：SimGit 不認識，正規化為當前 tip。
-        facts.gate_sources.insert(
-            identities[1].clone(),
-            thala_domain::ids::CommitId::from("T0"),
-        );
+            .insert(identities[1], thala_domain::ids::CommitId::from("T0"));
         let normalized = super::normalize_placeholder_gate_sources(&facts, Some(&git));
         assert_eq!(normalized.gate_sources[&identities[0]], foreign);
         assert_eq!(normalized.gate_sources[&identities[1]], tip);
-        assert_eq!(super::normalize_placeholder_gate_sources(&facts, None), facts);
+        assert_eq!(
+            super::normalize_placeholder_gate_sources(&facts, None),
+            facts
+        );
     }
 
     #[test]

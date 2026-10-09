@@ -1780,3 +1780,682 @@ fn admit_rolls_back_queue_event_when_p4_rejects_derived_approval() {
         .unwrap();
     assert_eq!(derived_count, 0);
 }
+
+#[test]
+fn c2_501_zero_churn_store_rows_stable() {
+    use std::collections::BTreeMap;
+    use thala_domain::job::{FailureClass, InputManifest, Shell};
+    use thala_domain::persona::Persona;
+    use thala_testkit::builders::{assert_both_paths, reviewer_model};
+
+    let connection = open_in_memory().unwrap();
+    let mut input = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("c2-501-zero-churn-tree", "T0")
+        .build();
+    input.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+    let review_stage = input
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == thala_domain::ids::StageId::from("review"))
+        .unwrap()
+        .clone();
+    let candidate = input.candidates[0].clone();
+    let review_ref = JobRef {
+        job: JobId::from("c2-501-store-review-attempt"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "c2-501-store-review-runtime".into(),
+        pid: 501,
+        process_start_time: 502,
+        process_group_id: 503,
+        nonce: "c2-501-store-review-nonce".into(),
+    };
+    let review_input = InputManifest {
+        skill_list_digest: input.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: review_stage.required_skill_digests.clone(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(candidate.id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(thala_domain::ids::BuildId::of_candidate(
+            &candidate.identity,
+        )),
+    };
+    let review_job = Job {
+        r#ref: review_ref.clone(),
+        claim: input.claim.id.clone(),
+        stage: review_stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: review_stage.contract_digest(),
+        input: review_input.clone(),
+        reservation: ReservationId::from("c2-501-store-review-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    input.jobs.push(review_job.clone());
+    input.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: review_ref,
+            stage_contract_digest: review_job.stage_contract_digest,
+            input_manifest_digest: review_input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: review_job.agent_model.clone(),
+            actual_build: review_input.expected_build,
+        },
+        outcome: JobOutcome::Failed(FailureClass::ExecutorConfig),
+        used_skills: Vec::new(),
+        result_seq: Seq(input.observed_seq.0 + 1),
+        terminal_exit: Some(1),
+    });
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+    let evidence_id = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence.accepted
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .expect("#501 fixture retains the original accepted unit evidence")
+        .id
+        .clone();
+    let evidence_count: i64 = connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    let jobs_count: i64 = connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    let decision_count: i64 = connection
+        .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
+        .unwrap();
+    let contracts = || {
+        let mut statement = connection
+            .prepare(
+                "SELECT job_id, attempt, stage_contract_digest, input_manifest_digest,
+                        skill_list_digest
+                 FROM jobs ORDER BY job_id, attempt",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let contract_columns = contracts();
+    let observed_seq = facts.observed_seq;
+    let jobs_len = facts.jobs.len();
+    let evidence_len = facts.evidence.len();
+    assert_both_paths(&facts, &DeterministicFallback);
+    let mut diagnostic_count = None;
+    let mut previous_derivation: Option<Vec<u8>> = None;
+    for _ in 0..5 {
+        let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let git = facts_git_for_test(&loaded);
+        let derivation =
+            thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback);
+        let serialized = serde_json::to_vec(&derivation).unwrap();
+        let thala_domain::next_step::Derivation::Continue(step) = derivation else {
+            panic!("#501 facts keep a usable next step")
+        };
+        assert!(step.trace.definitions.ok);
+        assert!(step.trace.criteria.iter().any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    &criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Satisfied { evidence }
+                        if evidence == &evidence_id
+                )
+        }));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    FailureClass::ExecutorConfig
+                )
+            }
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::ReadyJob(job) if job.stage == review_stage.id
+        )));
+        assert_eq!(loaded.observed_seq, observed_seq);
+        assert_eq!(loaded.jobs.len(), jobs_len);
+        assert_eq!(loaded.evidence.len(), evidence_len);
+        assert_eq!(contracts(), contract_columns);
+        let count = step.diagnostics.len();
+        if let Some(previous) = diagnostic_count {
+            assert_eq!(
+                count, previous,
+                "diagnostic count stays stable across rounds"
+            );
+        }
+        diagnostic_count = Some(count);
+        if let Some(previous) = &previous_derivation {
+            assert_eq!(
+                &serialized, previous,
+                "five store derives serialize byte-for-byte equally"
+            );
+        }
+        previous_derivation = Some(serialized);
+    }
+    let jobs_count_after: i64 = connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    let evidence_count_after: i64 = connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    let decision_count_after: i64 = connection
+        .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(jobs_count_after, jobs_count);
+    assert_eq!(evidence_count_after, evidence_count);
+    assert_eq!(decision_count_after, decision_count);
+    assert_eq!(contracts(), contract_columns);
+
+    let mut failed_input = input.clone();
+    failed_input
+        .evidence
+        .iter_mut()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap()
+        .verdict = EvidenceVerdict::Fail {
+        findings: Vec::new(),
+    };
+    let failed_connection = open_in_memory().unwrap();
+    let failed_facts = write_claim_facts_fixture(&failed_connection, &failed_input).unwrap();
+    let failed_jobs_len = failed_facts.jobs.len();
+    let failed_evidence_len = failed_facts.evidence.len();
+    let failed_observed_seq = failed_facts.observed_seq;
+    let failed_evidence_count: i64 = failed_connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    let failed_jobs_count: i64 = failed_connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    let failed_contracts = || {
+        let mut statement = failed_connection
+            .prepare(
+                "SELECT job_id, attempt, stage_contract_digest, input_manifest_digest,
+                        skill_list_digest
+                 FROM jobs ORDER BY job_id, attempt",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let failed_contract_columns = failed_contracts();
+    let mut failed_diagnostic_count = None;
+    let mut failed_previous_derivation: Option<Vec<u8>> = None;
+    for _ in 0..5 {
+        let loaded = load_claim_facts(&failed_connection, &failed_facts.claim.id).unwrap();
+        let git = facts_git_for_test(&loaded);
+        let derivation =
+            thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback);
+        let serialized = serde_json::to_vec(&derivation).unwrap();
+        let thala_domain::next_step::Derivation::Continue(step) = derivation else {
+            panic!("#501 fail-evidence facts keep a usable next step")
+        };
+        assert!(step.trace.definitions.ok);
+        assert!(step.trace.criteria.iter().any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    &criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Failed { .. }
+                )
+        }));
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
+                    FailureClass::ExecutorConfig
+                )
+            }
+        )));
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::ReadyJob(job) if job.stage == review_stage.id
+        )));
+        assert_eq!(loaded.observed_seq, failed_observed_seq);
+        assert_eq!(loaded.jobs.len(), failed_jobs_len);
+        assert_eq!(loaded.evidence.len(), failed_evidence_len);
+        assert_eq!(failed_contracts(), failed_contract_columns);
+        let count = step.diagnostics.len();
+        if let Some(previous) = failed_diagnostic_count {
+            assert_eq!(count, previous, "fail-evidence diagnostics stay stable");
+        }
+        failed_diagnostic_count = Some(count);
+        if let Some(previous) = &failed_previous_derivation {
+            assert_eq!(
+                &serialized, previous,
+                "five fail-evidence store derives serialize byte-for-byte equally"
+            );
+        }
+        failed_previous_derivation = Some(serialized);
+    }
+    let failed_jobs_count_after: i64 = failed_connection
+        .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))
+        .unwrap();
+    let failed_evidence_count_after: i64 = failed_connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(failed_jobs_count_after, failed_jobs_count);
+    assert_eq!(failed_evidence_count_after, failed_evidence_count);
+    assert_eq!(failed_contracts(), failed_contract_columns);
+}
+
+#[test]
+fn c4_1302_store_rejects_accepted_history_only_evidence() {
+    use std::collections::BTreeMap;
+    use thala_domain::job::{InputManifest, Shell};
+    use thala_domain::persona::Persona;
+    use thala_testkit::builders::reviewer_model;
+
+    let connection = open_in_memory().unwrap();
+    let facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("c4-store-runtime-pin-tree", "T0")
+        .build();
+    let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
+    let source = facts.candidates[0].clone();
+    let unit_pin = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .gate_pins
+        .iter()
+        .find(|pin| pin.gate == thala_domain::ids::GateId::from("unit"))
+        .unwrap()
+        .identity();
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == thala_domain::ids::StageId::from("unit-gate"))
+        .unwrap()
+        .clone();
+    let expected = thala_domain::ids::BuildId::of_candidate(&source.identity);
+    let thala_domain::candidate::CandidateIdentity::Git {
+        base, work_diff, ..
+    } = &source.identity
+    else {
+        unreachable!("M2 development candidate has a Git identity")
+    };
+    let wrong_build = thala_domain::ids::BuildId::of_candidate(&CandidateIdentity::Git {
+        tree: TreeId::from("c4-store-runtime-pin-wrong-tree"),
+        base: base.clone(),
+        work_diff: work_diff.clone(),
+    });
+    let original = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap()
+        .clone();
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "c4-store-runtime-pin-runtime".into(),
+        pid: 1302,
+        process_start_time: 1303,
+        process_group_id: 1304,
+        nonce: "c4-store-runtime-pin-nonce".into(),
+    };
+    let job_ref = JobRef {
+        job: JobId::from("c4-store-runtime-pin-job"),
+        attempt: 1,
+    };
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: stage.required_skill_digests.clone(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(source.id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(expected),
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("c4-store-runtime-pin-reservation"),
+        generation: 1,
+        state: JobState::Launched(runtime.clone()),
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    thala_store::write::insert_job(&connection, &job).unwrap();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job_ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: Some(wrong_build),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"target":expected.0.to_string()}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        thala_store::write::accept_job_result(&connection, &job, &result).unwrap(),
+        thala_domain::job::ResultAcceptance::HistoryOnly(vec![
+            thala_domain::job::BindingMismatch::BuildId
+        ])
+    );
+    let mut pending = original;
+    pending.id = EvidenceId::from("c4-store-runtime-pin-history-only");
+    pending.origin = job_ref;
+    pending.producer = EvidenceProducer::Gate { identity: unit_pin };
+    pending.accepted = false;
+    thala_store::write::insert_evidence(&connection, &pending).unwrap();
+
+    let before: (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+            [pending.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(before, (0, None));
+    let error = thala_store::write::accept_evidence(&connection, &pending.id)
+        .expect_err("production accept_evidence must reject a history-only origin result");
+    assert!(matches!(
+        &error,
+        StoreError::InvalidData(message)
+            if message == "evidence 的來源 job 沒有已套用且成功（terminal exit 0）的結果"
+    ));
+    let after: (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+            [pending.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before);
+
+    let err = connection
+        .execute(
+            "UPDATE evidence SET accepted = 1, accepted_seq = 999 WHERE evidence_id = ?1",
+            [pending.id.as_ref()],
+        )
+        .expect_err("the SQL guard also rejects direct acceptance of a history-only result");
+    let sqlite_error = err
+        .sqlite_error()
+        .expect("history-only accepted flag is rejected by the SQLite trigger");
+    assert_eq!(
+        sqlite_error.code,
+        rusqlite::ffi::ErrorCode::ConstraintViolation
+    );
+    assert_eq!(
+        sqlite_error.extended_code,
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+    );
+
+    let successful_ref = JobRef {
+        job: JobId::from("c4-store-runtime-pin-success-job"),
+        attempt: 1,
+    };
+    let successful_runtime = RuntimeEnvelope {
+        runtime_instance_id: "c4-store-runtime-pin-success-runtime".into(),
+        pid: 1305,
+        process_start_time: 1306,
+        process_group_id: 1307,
+        nonce: "c4-store-runtime-pin-success-nonce".into(),
+    };
+    let successful_job = Job {
+        r#ref: successful_ref.clone(),
+        reservation: ReservationId::from("c4-store-runtime-pin-success-reservation"),
+        state: JobState::Launched(successful_runtime.clone()),
+        last_runtime_envelope: Some(successful_runtime.clone()),
+        current: true,
+        ..job
+    };
+    thala_store::write::insert_job(&connection, &successful_job).unwrap();
+    let successful_result = JobResult {
+        binding: JobResultBinding {
+            job: successful_ref.clone(),
+            stage_contract_digest: successful_job.stage_contract_digest,
+            input_manifest_digest: successful_job.input.digest(),
+            runtime_instance_id: successful_runtime.runtime_instance_id,
+            resolved_agent_model: successful_job.agent_model.clone(),
+            actual_build: Some(expected),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"target":"unneeded"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 2),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        thala_store::write::accept_job_result(&connection, &successful_job, &successful_result)
+            .unwrap(),
+        thala_domain::job::ResultAcceptance::Applied
+    );
+    let mut successful_evidence = pending;
+    successful_evidence.id = EvidenceId::from("c4-store-runtime-pin-applied-evidence");
+    successful_evidence.origin = successful_ref;
+    thala_store::write::insert_evidence(&connection, &successful_evidence).unwrap();
+    thala_store::write::accept_evidence(&connection, &successful_evidence.id)
+        .expect("matching actual build can be accepted through production API");
+    let accepted: (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+            [successful_evidence.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(accepted.0, 1);
+    assert!(accepted.1.is_some());
+}
+
+#[test]
+fn c4_1289_store_acceptance_checks_gate_surfaces() {
+    use std::collections::BTreeMap;
+    use thala_domain::candidate::Surface;
+    use thala_domain::digest::Digest;
+
+    for (suffix, surfaces, missing_surface, should_accept) in [
+        ("empty", BTreeMap::new(), Some(Surface::Base), false),
+        (
+            "missing_integration_tree",
+            BTreeMap::from([(Surface::Base, Digest::of("surface-base"))]),
+            Some(Surface::IntegrationTree),
+            false,
+        ),
+        (
+            "missing_base",
+            BTreeMap::from([(
+                Surface::IntegrationTree,
+                Digest::of("surface-integration-tree"),
+            )]),
+            Some(Surface::Base),
+            false,
+        ),
+        (
+            "complete",
+            BTreeMap::from([
+                (
+                    Surface::IntegrationTree,
+                    Digest::of("surface-integration-tree"),
+                ),
+                (Surface::Base, Digest::of("surface-base")),
+            ]),
+            None,
+            true,
+        ),
+    ] {
+        let connection = open_in_memory().unwrap();
+        let mut input = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("c4-1289-store-surface-tree", "T0")
+            .build();
+        input
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == thala_domain::ids::GateId::from("integration"))
+            .unwrap()
+            .evidence_surfaces = BTreeSet::from([Surface::IntegrationTree, Surface::Base]);
+        let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+        let integration_gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == thala_domain::ids::GateId::from("integration"))
+            .unwrap();
+        let mut evidence = facts.evidence[0].clone();
+        evidence.id = EvidenceId::from(format!("c4-1289-store-{suffix}"));
+        evidence.producer = EvidenceProducer::Gate {
+            identity: integration_gate.identity(),
+        };
+        evidence.criteria = BTreeSet::from([AcceptanceCriterionId::from("AC-3")]);
+        evidence.required_surfaces = surfaces;
+        evidence.verdict = EvidenceVerdict::Pass;
+        insert_origin_result(
+            &connection,
+            &facts,
+            &mut evidence,
+            &format!("c4-1289-{suffix}"),
+            JobOutcome::Completed {
+                payload: serde_json::json!({"integration":"pass"}),
+            },
+            Some(0),
+        );
+        thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+
+        let result = thala_store::write::accept_evidence(&connection, &evidence.id);
+        let accepted: (i64, Option<i64>) = connection
+            .query_row(
+                "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+                [evidence.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        if should_accept {
+            result.expect("complete gate surfaces are accepted by production API");
+            assert_eq!(accepted.0, 1);
+            assert!(accepted.1.is_some());
+        } else {
+            let missing_surface = missing_surface.unwrap();
+            assert!(matches!(
+                &result,
+                Err(StoreError::InvalidData(message))
+                    if message.contains(&format!("surface：{missing_surface:?}"))
+            ));
+            assert_eq!(accepted, (0, None));
+        }
+    }
+}
+
+#[test]
+fn c4_380_store_adopt_plan_checks_automated_gate_pin() {
+    use thala_domain::ids::{GateId, GateRevision};
+
+    for (suffix, unresolved) in [("missing_revision", true), ("pinned_revision", false)] {
+        let mut input = ClaimFactsBuilder::development_m2()
+            .accepted_candidate(&format!("c4-380-adopt-{suffix}"), "T0")
+            .build();
+        let plan = input.plan.as_mut().unwrap();
+        let unit_pin = plan
+            .gate_pins
+            .iter_mut()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .expect("development plan pins the ordinary unit gate");
+        assert!(
+            !input
+                .gates
+                .iter()
+                .find(|gate| gate.id == GateId::from("unit"))
+                .unwrap()
+                .ship_required
+        );
+        if unresolved {
+            unit_pin.revision = GateRevision(2);
+        }
+
+        let connection = open_in_memory().unwrap();
+        let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+        let plan = facts.plan.as_ref().unwrap();
+        let decision = plan_adoption_decision(
+            &facts.claim.id,
+            plan,
+            &format!("c4-380-adopt-{suffix}-decision"),
+            None,
+            1_000,
+        );
+        thala_store::write::insert_decision(&connection, &decision).unwrap();
+
+        let result = thala_store::write::adopt_plan(
+            &connection,
+            &plan.id,
+            plan.revision,
+            &decision.id,
+            &|_| true,
+        );
+        if unresolved {
+            assert!(matches!(
+                result,
+                Err(StoreError::InvalidData(message))
+                    if message.contains("GatePinUnresolved")
+            ));
+            assert_plan_revision_remains_unadopted(&connection, plan);
+        } else {
+            result.expect("the pinned ordinary automated gate permits plan adoption");
+            let adopted: Option<String> = connection
+                .query_row(
+                    "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+                    rusqlite::params![plan.id.as_ref(), plan.revision],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(adopted.as_deref(), Some(decision.id.as_ref()));
+        }
+    }
+}

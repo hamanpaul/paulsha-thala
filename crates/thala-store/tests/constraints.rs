@@ -881,3 +881,218 @@ fn gates_ship_required_requires_implementation_paths() {
         .expect_err("ship-required gate must name implementation paths");
     assert_constraint(&err, "CHECK constraint failed");
 }
+
+fn insert_accepted_review_evidence(conn: &rusqlite::Connection, evidence_id: &str) {
+    conn.execute(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+                             review_round, origin_job_id, origin_attempt, criteria_json,
+                             required_surfaces_json, verdict, provenance_json, accepted,
+                             created_seq, accepted_seq)
+         VALUES (?1, 'claim-1', 'candidate', 'cand-1', 'reviewer', 1, 'job-1', 1, '[]',
+                 '{}', 'pass', '{}', 1, 60, 61)",
+        [evidence_id],
+    )
+    .expect("accepted review evidence setup");
+}
+
+#[test]
+fn jobs_binding_columns_reject_update_after_evidence_accept() {
+    let conn = seeded();
+    insert_accepted_review_evidence(&conn, "accepted-review-contract-lock");
+
+    let err = conn
+        .execute(
+            "UPDATE jobs SET stage_contract_digest = 'accepted-review-contract-lock' WHERE job_id = 'job-1' AND attempt = 1",
+            [],
+        )
+        .expect_err("accepted evidence does not permit contract replacement");
+    assert_constraint(&err, "V4: job 綁定欄位不可改寫");
+
+    let err = conn
+        .execute(
+            "UPDATE jobs SET input_manifest_digest = 'accepted-review-contract-lock' WHERE job_id = 'job-1' AND attempt = 1",
+            [],
+        )
+        .expect_err("accepted evidence does not permit input replacement");
+    assert_constraint(&err, "V4: job 綁定欄位不可改寫");
+}
+
+#[test]
+fn c2_501_contract_columns_immutable_store() {
+    use thala_store::connection::open_in_memory;
+    use thala_store::facts::load_claim_facts;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    use thala_domain::evidence::EvidenceProducer;
+    use thala_domain::evidence::EvidenceVerdict;
+    use thala_domain::ids::{BuildId, GateId, JobId, ReservationId, StageId};
+    use thala_domain::job::{
+        InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
+        RuntimeEnvelope, Shell,
+    };
+    use thala_domain::persona::Persona;
+    use thala_domain::plan::StageInput;
+    use thala_testkit::builders::reviewer_model;
+
+    for verdict in [
+        EvidenceVerdict::Pass,
+        EvidenceVerdict::Fail {
+            findings: Vec::new(),
+        },
+    ] {
+        let conn = open_in_memory().unwrap();
+        let mut input = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("c2-501-contract-tree", "T0")
+            .build();
+        let original_evidence = input
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-1"))
+            })
+            .expect("#501 fixture includes the original accepted E1")
+            .clone();
+        let expected_evidence = original_evidence.id.clone();
+        input
+            .evidence
+            .retain(|evidence| evidence.id != expected_evidence);
+
+        let source = input.candidates[0].clone();
+        let stage = input
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .unwrap()
+            .clone();
+        assert!(stage
+            .inputs
+            .iter()
+            .any(|stage_input| matches!(stage_input, StageInput::CurrentCandidate)));
+        let unit_pin = input
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .identity();
+        let origin = JobRef {
+            job: JobId::from("c2-501-contract-j1"),
+            attempt: 1,
+        };
+        let runtime = RuntimeEnvelope {
+            runtime_instance_id: "c2-501-contract-runtime".into(),
+            pid: 501,
+            process_start_time: 502,
+            process_group_id: 503,
+            nonce: "c2-501-contract-nonce".into(),
+        };
+        let manifest = InputManifest {
+            skill_list_digest: input.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: stage.required_skill_digests.clone(),
+            seed_inputs: Default::default(),
+            candidate_input: Some(source.id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: Some(BuildId::of_candidate(&source.identity)),
+        };
+        let job = Job {
+            r#ref: origin.clone(),
+            claim: input.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Reviewer,
+            agent_model: reviewer_model(),
+            shell: Shell::Bash,
+            stage_contract_digest: stage.contract_digest(),
+            input: manifest.clone(),
+            reservation: ReservationId::from("c2-501-contract-reservation"),
+            generation: 1,
+            state: JobState::Terminal { collected: true },
+            last_runtime_envelope: Some(runtime.clone()),
+            current: false,
+        };
+        let contract_before = job.stage_contract_digest.to_string();
+        let input_before = job.input.digest().to_string();
+        let skills_before = job.input.skill_list_digest.to_string();
+        input.jobs.push(job.clone());
+        input.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: origin.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: manifest.digest(),
+                runtime_instance_id: runtime.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: manifest.expected_build,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"unit":"pass"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: thala_domain::ids::Seq(input.observed_seq.0 + 1),
+            terminal_exit: Some(0),
+        });
+        let persisted = write_claim_facts_fixture(&conn, &input).unwrap();
+        let origin_job = origin.job.to_string();
+        let origin_attempt = origin.attempt;
+        let before: (String, String, String) = conn
+            .query_row(
+                "SELECT stage_contract_digest, input_manifest_digest, skill_list_digest
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![origin_job, origin_attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(before, (contract_before, input_before, skills_before));
+
+        let mut evidence = original_evidence;
+        evidence.origin = origin.clone();
+        evidence.producer = EvidenceProducer::Gate { identity: unit_pin };
+        evidence.verdict = verdict;
+        evidence.accepted = false;
+        thala_store::write::insert_evidence(&conn, &evidence).unwrap();
+        thala_store::write::accept_evidence(&conn, &evidence.id)
+            .expect("production acceptance preserves the input job contract");
+        let loaded = load_claim_facts(&conn, &persisted.claim.id).unwrap();
+        let evidence = loaded
+            .evidence
+            .iter()
+            .find(|evidence| evidence.id == expected_evidence)
+            .expect("production accept_evidence persists E1");
+        assert!(evidence.accepted);
+        let evidence_id = evidence.id.to_string();
+        assert!(loaded.jobs.iter().all(|job| {
+            job.stage_contract_digest.to_string() != evidence_id
+                && job.input.digest().to_string() != evidence_id
+                && job.input.skill_list_digest.to_string() != evidence_id
+        }));
+
+        for (column, evidence_id) in [
+            ("stage_contract_digest", evidence.id.to_string()),
+            ("input_manifest_digest", evidence.id.to_string()),
+        ] {
+            let sql = format!("UPDATE jobs SET {column} = ?1 WHERE job_id = ?2 AND attempt = ?3");
+            let err = conn
+                .execute(
+                    &sql,
+                    rusqlite::params![evidence_id, origin_job, origin_attempt],
+                )
+                .expect_err("evidence identity cannot overwrite a job contract");
+            assert_constraint(&err, "V4: job 綁定欄位不可改寫");
+        }
+        let after: (String, String, String) = conn
+            .query_row(
+                "SELECT stage_contract_digest, input_manifest_digest, skill_list_digest
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![origin_job, origin_attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(after, before);
+    }
+}

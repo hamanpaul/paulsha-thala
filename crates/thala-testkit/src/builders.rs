@@ -182,6 +182,29 @@ pub fn facts_git_for_test(facts: &ClaimFacts) -> impl GitHistoryPort {
     FactsGit::new(facts)
 }
 
+/// Persist and reload fixture facts for assertions against SQLite-backed authorities.
+pub fn persist_claim_facts_for_test(
+    facts: &ClaimFacts,
+) -> Result<ClaimFacts, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    write_claim_facts_fixture(&connection, facts)
+}
+
+/// Persist prior skill snapshots before the current fixture, then perform the production digest
+/// lookup used to recover a job's immutable launch-time skill list.
+pub fn load_skill_list_by_digest_for_test(
+    facts: &ClaimFacts,
+    historical_snapshots: &[Snapshot],
+    wanted: &Digest,
+) -> Result<Option<SkillListSnapshot>, thala_store::connection::StoreError> {
+    let connection = thala_store::connection::open_in_memory()?;
+    for snapshot in historical_snapshots {
+        thala_store::write::insert_snapshot(&connection, snapshot)?;
+    }
+    write_claim_facts_fixture(&connection, facts)?;
+    thala_store::facts::load_skill_list_by_digest(&connection, wanted)
+}
+
 impl GitHistoryPort for FactsGit {
     fn tip(&self, _repo: &RepoId, _branch: &BranchName) -> CommitId {
         self.tip.clone()

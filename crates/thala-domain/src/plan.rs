@@ -301,6 +301,11 @@ pub fn validate_plan_against_gates(
                 });
             }
             Ok(resolved) => {
+                // §13.8 wp5-dev-12：digest 漂移只在採信當下那份清單（`plan.skill_list_digest`）上才是
+                // 錯誤；清單更新後舊 plan 不因此 PlanInvalid，新 job 依 §6.6 取聯集（§7.5(a)）。
+                if plan.skill_list_digest != skills.list_digest() {
+                    continue;
+                }
                 for digest in resolved.difference(&stage.required_skill_digests) {
                     if let Some(entry) = skills.entries.iter().find(|entry| entry.digest == *digest)
                     {

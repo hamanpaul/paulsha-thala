@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::{GateIdentity, GateRecord};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
-use thala_domain::ids::{JobId, Seq};
+use thala_domain::ids::{JobId, OperationId, Seq};
 use thala_domain::job::{Job, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -90,8 +90,28 @@ pub fn write_claim_facts_fixture_with_gate_records(
     for job in &materialized.jobs {
         thala_store::write::insert_job(connection, job)?;
     }
+    let generated_candidate_operations = materialized
+        .git_operations
+        .iter()
+        .filter(|operation| operation_materializes_candidate(operation))
+        .map(|operation| operation.id.clone())
+        .collect::<BTreeSet<_>>();
+    let generated_candidate_ids = materialized
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.accepted.as_ref().is_some_and(|acceptance| {
+                acceptance
+                    .by_operation
+                    .as_ref()
+                    .is_some_and(|operation| generated_candidate_operations.contains(operation))
+            })
+        })
+        .map(|candidate| candidate.id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut available_candidates = BTreeSet::new();
     for candidate in &materialized.candidates {
-        if is_resync_candidate(candidate, &materialized.git_operations) {
+        if generated_candidate_ids.contains(&candidate.id) {
             continue;
         }
         let mut identity = candidate.clone();
@@ -101,33 +121,128 @@ pub fn write_claim_facts_fixture_with_gate_records(
             &identity,
             materialized.candidate_touched_paths.get(&candidate.id),
         )?;
+        available_candidates.insert(candidate.id.clone());
     }
     for candidate in &materialized.candidates {
-        if let Some(acceptance) = &candidate.accepted {
-            if is_resync_candidate(candidate, &materialized.git_operations) {
-                continue;
-            }
+        if let Some(acceptance) = candidate
+            .accepted
+            .as_ref()
+            .filter(|acceptance| acceptance.by_operation.is_none())
+        {
             thala_store::write::accept_candidate(connection, &candidate.id, acceptance)?;
         }
     }
-    for operation in &materialized.git_operations {
-        if operation.kind == GitOperationKind::CreateCandidateRef {
+    let operations = materialized
+        .git_operations
+        .iter()
+        .map(|operation| (operation.id.clone(), operation))
+        .collect::<BTreeMap<OperationId, &GitOperation>>();
+    let mut inserted_operations = BTreeSet::new();
+    let mut inserted_refs = BTreeSet::new();
+
+    // Candidate refs for root candidates make those commits available to Archive and Resync.
+    // Each receipt then materializes its accepted child, which can unlock the next ref and
+    // operation in a multi-level lineage.
+    loop {
+        let mut progressed = false;
+        for record in &materialized.candidate_refs {
+            if inserted_refs.contains(&record.ref_name)
+                || !available_candidates.contains(&record.candidate)
+            {
+                continue;
+            }
+            let operation = operations.get(&record.created_by).ok_or_else(|| {
+                StoreError::InvalidData(format!(
+                    "candidate ref {} 缺少建立 operation {}",
+                    record.ref_name, record.created_by
+                ))
+            })?;
+            if operation.kind != GitOperationKind::CreateCandidateRef {
+                return Err(StoreError::InvalidData(format!(
+                    "candidate ref {} 的建立 operation 類型錯誤",
+                    record.ref_name
+                )));
+            }
+            if inserted_operations.insert(operation.id.clone()) {
+                thala_store::write::insert_git_operation(connection, operation)?;
+            }
+            let mut created = record.clone();
+            created.recycled_by = None;
+            thala_store::write::insert_candidate_ref(connection, &created)?;
+            inserted_refs.insert(record.ref_name.clone());
+            progressed = true;
+        }
+
+        for operation in &materialized.git_operations {
+            if inserted_operations.contains(&operation.id)
+                || !operation_materializes_candidate(operation)
+            {
+                continue;
+            }
+            let Some(source_commit) = operation.expected_source.as_ref() else {
+                continue;
+            };
+            let source_ref_ready = materialized.candidate_refs.iter().any(|record| {
+                inserted_refs.contains(&record.ref_name)
+                    && operations
+                        .get(&record.created_by)
+                        .and_then(|ref_operation| ref_operation.expected_source.as_ref())
+                        == Some(source_commit)
+                    && record.recycled_by.is_none()
+            });
+            if !source_ref_ready {
+                continue;
+            }
             thala_store::write::insert_git_operation(connection, operation)?;
+            inserted_operations.insert(operation.id.clone());
+            for candidate in &materialized.candidates {
+                if candidate.accepted.as_ref().is_some_and(|acceptance| {
+                    acceptance.by_operation.as_ref() == Some(&operation.id)
+                }) {
+                    available_candidates.insert(candidate.id.clone());
+                }
+            }
+            progressed = true;
+        }
+        if !progressed {
+            break;
         }
     }
-    for record in &materialized.candidate_refs {
-        let mut created = record.clone();
-        created.recycled_by = None;
-        thala_store::write::insert_candidate_ref(connection, &created)?;
-    }
+
     for operation in &materialized.git_operations {
-        if is_resync_result(operation) {
-            thala_store::write::insert_git_operation(connection, operation)?;
+        if inserted_operations.contains(&operation.id)
+            || operation.ship_candidate.is_some()
+            || operation.kind == GitOperationKind::CreateCandidateRef
+            || operation_materializes_candidate(operation)
+        {
+            continue;
+        }
+        thala_store::write::insert_git_operation(connection, operation)?;
+        inserted_operations.insert(operation.id.clone());
+    }
+    for candidate in &materialized.candidates {
+        if generated_candidate_ids.contains(&candidate.id) {
+            continue;
+        }
+        if let Some(acceptance) = candidate
+            .accepted
+            .as_ref()
+            .filter(|acceptance| acceptance.by_operation.is_some())
+        {
+            thala_store::write::accept_candidate(connection, &candidate.id, acceptance)?;
         }
     }
-    // A successful Resync materializes its accepted child while recording the operation result.
-    // Persist dependent ship candidates and evidence after that child exists so both-path fixtures
-    // can represent the complete S0 -> S1 -> ShipCandidate facts in one round trip.
+    if available_candidates.len() < materialized.candidates.len() {
+        let missing = materialized
+            .candidates
+            .iter()
+            .filter(|candidate| !available_candidates.contains(&candidate.id))
+            .map(|candidate| candidate.id.as_ref())
+            .collect::<Vec<_>>();
+        return Err(StoreError::InvalidData(format!(
+            "Archive／Resync lineage 無法依賴序寫入 candidates：{missing:?}"
+        )));
+    }
     for ship_candidate in &materialized.ship_candidates {
         thala_store::write::insert_ship_candidate(connection, ship_candidate)?;
     }
@@ -146,7 +261,7 @@ pub fn write_claim_facts_fixture_with_gate_records(
         }
     }
     for operation in &materialized.git_operations {
-        if operation.kind != GitOperationKind::CreateCandidateRef && !is_resync_result(operation) {
+        if inserted_operations.insert(operation.id.clone()) {
             thala_store::write::insert_git_operation(connection, operation)?;
         }
     }
@@ -335,30 +450,23 @@ pub(crate) fn write_claim_facts_fixture_for_both_paths(
     write_claim_facts_fixture(connection, &persisted)
 }
 
-fn is_resync_result(operation: &GitOperation) -> bool {
-    operation.kind == GitOperationKind::Resync
-        && matches!(
-            operation.result.as_ref(),
+fn operation_materializes_candidate(operation: &GitOperation) -> bool {
+    matches!(
+        (operation.kind, operation.result.as_ref()),
+        (
+            GitOperationKind::Archive,
+            Some(GitOperationResult::Succeeded {
+                archive: Some(_),
+                ..
+            })
+        ) | (
+            GitOperationKind::Resync,
             Some(GitOperationResult::Succeeded {
                 resync: Some(_),
                 ..
             })
         )
-}
-
-fn is_resync_candidate(
-    candidate: &thala_domain::candidate::Candidate,
-    operations: &[GitOperation],
-) -> bool {
-    candidate
-        .accepted
-        .as_ref()
-        .and_then(|acceptance| acceptance.by_operation.as_ref())
-        .is_some_and(|operation_id| {
-            operations
-                .iter()
-                .any(|operation| &operation.id == operation_id && is_resync_result(operation))
-        })
+    )
 }
 
 fn persisted_sequence(connection: &Connection) -> Result<Seq, StoreError> {

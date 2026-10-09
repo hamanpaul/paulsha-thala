@@ -6,14 +6,15 @@ use crate::evidence::{
     EvidenceVerdict,
 };
 use crate::facts::ClaimFacts;
-use crate::gate::GateIdentity;
+use crate::gate::{ship_required_gate_ids, GateIdentity};
 use crate::ids::{
     AcceptanceCriterionId, BranchName, CandidateId, ClaimId, CommitId, DecisionId, EvidenceId,
-    RepoId, Seq, ShipCandidateId, TreeId,
+    GateId, RepoId, Seq, ShipCandidateId, TreeId,
 };
 use crate::judgment::{JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply};
 use crate::next_step::{AcceptanceCriterionEvaluation, CriterionVerdict};
 use crate::plan::{AcceptanceProducer, StageOutput};
+use crate::workflow::WorkflowKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -89,6 +90,127 @@ impl ShipCandidate {
         surfaces.insert(Surface::Base, Digest::of(&self.expected_target.commit));
         // This projection has no observed-sequence input; Seq(0) marks it unavailable.
         SubjectSurfaces::new(surfaces, crate::ids::Seq(0))
+    }
+}
+
+#[cfg(test)]
+mod wp5_ship_eligibility_tests {
+    use super::*;
+    use crate::candidate::{CandidateIdentity, Surface};
+    use crate::decision::{Decision, DecisionKind, FinalApproval};
+    use crate::gate::Gate;
+    use crate::ids::{DecisionId, GateId, GateRevision, Seq, TreeId};
+    use crate::workflow::{KindParams, WorkflowKind};
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn facts_and_ship() -> (ClaimFacts, ShipCandidate) {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("source-tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).unwrap();
+        let source = facts.candidates[0].clone();
+        let work_diff = match &source.identity {
+            CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+            CandidateIdentity::Blob { .. } => unreachable!("fixture source is Git"),
+        };
+        let target = TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        };
+        let ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            source.id.clone(),
+            target,
+            MergeStrategy::MergeCommit,
+            TreeId::from("integration-tree"),
+            None,
+            Seq(100),
+        );
+        facts.ship_candidates.push(ship.clone());
+        facts.merge_queue.position = Some(0);
+        facts.merge_queue.is_head = true;
+        facts.decisions.push(Decision {
+            id: DecisionId::from("approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::FinalApproval(FinalApproval {
+                work_diff,
+                spec_version: facts.spec.version,
+                source_candidate: source.id,
+            }),
+            seq: Seq(101),
+        });
+        let required_gate = Gate {
+            id: GateId::from("ship-gate"),
+            revision: GateRevision(1),
+            how_to_execute: "check".into(),
+            required_environment: String::new(),
+            evidence_surfaces: BTreeSet::from([Surface::Base]),
+            ship_required: true,
+            implementation_paths: BTreeSet::from(["ci/check.sh".into()]),
+        };
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .gate_pins
+            .push(crate::plan::GatePin {
+                gate: required_gate.id.clone(),
+                revision: required_gate.revision,
+            });
+        facts.gate_sources.insert(
+            required_gate.identity(),
+            facts.merge_queue.current_tip.clone(),
+        );
+        facts.gates.push(required_gate);
+        (facts, ship)
+    }
+
+    #[test]
+    fn c4_ship_eligibility_blocks_when_latest_ship_gate_is_not_passed() {
+        let (facts, ship) = facts_and_ship();
+        let result = ship_eligibility(&facts, &ship, CommitId::from("source-commit"), &[]);
+        let ShipEligibility::NotEligible(blockers) = result else {
+            panic!("ship eligibility must fail without the required ship gate")
+        };
+        let gate = blockers
+            .iter()
+            .position(|blocker| {
+                blocker == &ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate"))
+            })
+            .expect("missing required ship gate blocker");
+        let criterion = blockers
+            .iter()
+            .position(|blocker| matches!(blocker, ShipBlocker::CriterionNotSatisfied(_)))
+            .expect("criterion blockers remain earlier");
+        let integration = blockers
+            .iter()
+            .position(|blocker| matches!(blocker, ShipBlocker::IntegrationEvidenceMissing(_)))
+            .expect("integration blockers remain later");
+        assert!(criterion < gate && gate < integration);
+    }
+
+    #[test]
+    fn ship_eligibility_requires_selection_for_generate_select_workflow() {
+        let (mut facts, ship) = facts_and_ship();
+        facts.workflow.kind = WorkflowKind::GenerateSelect;
+        facts.workflow.params = KindParams::GenerateSelect {
+            generators: 1,
+            selection: crate::workflow::SelectionContract {
+                selector: "review".into(),
+                criteria: Vec::new(),
+            },
+        };
+        let result = ship_eligibility(&facts, &ship, CommitId::from("source-commit"), &[]);
+        assert!(matches!(
+            result,
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::SelectionMissing)
+        ));
     }
 }
 
@@ -349,6 +471,8 @@ struct EligibilityContext {
     pub required_criteria: BTreeSet<AcceptanceCriterionId>,
     pub satisfied_criteria: BTreeSet<AcceptanceCriterionId>,
     pub required_integration_gates: BTreeSet<GateIdentity>,
+    pub required_ship_gate_blockers: BTreeSet<GateId>,
+    pub selection_missing: bool,
     /// Ordered oldest to newest; `Evidence` itself has no sequence field.
     pub integration_evidence: Vec<Evidence>,
     pub current_surfaces: SubjectSurfaces,
@@ -426,11 +550,10 @@ fn eligibility_context(
                         let StageOutput::Evidence { gate } = output else {
                             return false;
                         };
-                        facts.gates.iter().any(|definition| {
-                            &definition.id == gate
-                                && definition
-                                    .evidence_surfaces
-                                    .contains(&Surface::IntegrationTree)
+                        pinned_gate_definition(facts, gate).is_some_and(|definition| {
+                            definition
+                                .evidence_surfaces
+                                .contains(&Surface::IntegrationTree)
                         })
                     });
                     is_integration_gate.then_some(criterion.clone())
@@ -477,6 +600,28 @@ fn eligibility_context(
         .content_digest();
     let projected = sc.surfaces(source_candidate, spec_digest);
     let current_surfaces = SubjectSurfaces::new(projected.surfaces, facts.observed_seq);
+    let mut required_ship_gate_blockers = BTreeSet::new();
+    for gate_id in ship_required_gate_ids(&facts.gates) {
+        let pin = facts
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.gate_pins.iter().find(|pin| pin.gate == gate_id));
+        let Some(pin) = pin else {
+            required_ship_gate_blockers.insert(gate_id);
+            continue;
+        };
+        let identity = pin.identity();
+        let has_pass =
+            latest_ship_gate_evidence(facts, sc, identity, &current_surfaces, &pinned_gates)
+                .is_some_and(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass));
+        if !has_pass {
+            required_ship_gate_blockers.insert(gate_id);
+        }
+    }
+    let selection_missing = matches!(
+        facts.workflow.kind,
+        WorkflowKind::GenerateSelect | WorkflowKind::CompareTournament
+    ) && !has_current_selection(facts);
     let approval = latest_approval(
         facts,
         sc,
@@ -497,6 +642,8 @@ fn eligibility_context(
         required_criteria,
         satisfied_criteria,
         required_integration_gates,
+        required_ship_gate_blockers,
+        selection_missing,
         integration_evidence: facts.evidence.clone(),
         current_surfaces,
         pinned_gates,
@@ -830,6 +977,79 @@ fn derived_approval_is_valid(
     ) == Applicability::Applicable
 }
 
+fn pinned_gate_definition<'a>(facts: &'a ClaimFacts, id: &GateId) -> Option<&'a crate::gate::Gate> {
+    let pin = facts
+        .plan
+        .as_ref()?
+        .gate_pins
+        .iter()
+        .find(|pin| &pin.gate == id)?;
+    let identity = pin.identity();
+    facts.gates.iter().find(|gate| gate.identity() == identity)
+}
+
+fn latest_ship_gate_evidence<'a>(
+    facts: &'a ClaimFacts,
+    ship: &ShipCandidate,
+    identity: GateIdentity,
+    current_surfaces: &SubjectSurfaces,
+    pinned_gates: &[GateIdentity],
+) -> Option<&'a Evidence> {
+    let subject = EvidenceSubject::ShipCandidate(ship.id.clone());
+    facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.subject == subject
+                && evidence.producer == (EvidenceProducer::Gate { identity })
+                && evidence.accepted
+                && evidence_applicability(evidence, &subject, current_surfaces, pinned_gates)
+                    == Applicability::Applicable
+        })
+        .max_by_key(|evidence| {
+            let seq = facts
+                .evidence_seq
+                .get(&evidence.id)
+                .map(|seq| seq.0)
+                .or_else(|| {
+                    facts
+                        .pending_results
+                        .iter()
+                        .filter(|result| result.binding.job == evidence.origin)
+                        .map(|result| result.result_seq.0)
+                        .max()
+                })
+                .unwrap_or_default();
+            (seq, evidence.id.clone())
+        })
+}
+
+fn has_current_selection(facts: &ClaimFacts) -> bool {
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::CandidateSelected {
+                selected,
+                spec_version,
+                ..
+            } if *spec_version == facts.spec.version
+                && facts.candidates.iter().any(|candidate| {
+                    candidate.id == *selected
+                        && candidate.claim == facts.claim.id
+                        && candidate.spec_version == facts.spec.version
+                        && candidate.accepted.is_some()
+                }) =>
+            {
+                Some(decision.seq)
+            }
+            _ => None,
+        })
+        .max()
+        .is_some()
+}
+
 fn evaluate_ship_eligibility(
     inputs: &EligibilityContext,
     sc: &ShipCandidate,
@@ -853,6 +1073,16 @@ fn evaluate_ship_eligibility(
         .difference(&inputs.satisfied_criteria)
     {
         blockers.push(ShipBlocker::CriterionNotSatisfied(criterion.clone()));
+    }
+    blockers.extend(
+        inputs
+            .required_ship_gate_blockers
+            .iter()
+            .cloned()
+            .map(ShipBlocker::ShipGateNotPassed),
+    );
+    if inputs.selection_missing {
+        blockers.push(ShipBlocker::SelectionMissing);
     }
     let mut evidence_ids = Vec::new();
     for gate in &inputs.required_integration_gates {
@@ -941,6 +1171,8 @@ pub(crate) fn ship_eligibility_from_inputs(
             required_criteria: inputs.required_criteria.clone(),
             satisfied_criteria: inputs.satisfied_criteria.clone(),
             required_integration_gates: inputs.required_integration_gates.clone(),
+            required_ship_gate_blockers: BTreeSet::new(),
+            selection_missing: false,
             integration_evidence: inputs.integration_evidence.clone(),
             current_surfaces: inputs.current_surfaces.clone(),
             pinned_gates: inputs.pinned_gates.clone(),

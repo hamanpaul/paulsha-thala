@@ -290,6 +290,9 @@ fn ready_facts_with_sim_git(claim: &str) -> (ClaimFacts, SimGit, CommitId, Commi
     let branch = facts.claim.target_branch.clone();
     let mut git = SimGit::new();
     let base = git.create_branch(&repo, &branch, "target-base");
+    for source in facts.gate_sources.values_mut() {
+        *source = base.clone();
+    }
     let source_tree = match &facts.candidates[0].identity {
         CandidateIdentity::Git { tree, .. } => tree.clone(),
         CandidateIdentity::Blob { .. } => unreachable!(),
@@ -719,10 +722,10 @@ fn c7_a_missing_integration_keeps_head() {
         panic!("missing evidence is not done")
     };
     assert!(step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::ReadyJob(job)
-            if job.stage == StageId::from("integration-gate")
-                && job.input.ship_candidate_input == Some(d1.id.clone())
+            action,
+            NextAction::ReadyJob(job)
+                if job.stage == StageId::from("integration-gate")
+                    && job.input.ship_candidate_input == Some(d1.id.clone())
     )));
     assert_eq!(step.trace.queue_event, None);
     let mut queue = queue_abc();

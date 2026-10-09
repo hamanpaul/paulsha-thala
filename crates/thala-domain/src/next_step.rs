@@ -9,14 +9,14 @@ use crate::evidence::{
     EvidenceVerdict, FindingDisposition, NotApplicableReason,
 };
 use crate::facts::ClaimFacts;
-use crate::gate::GateIdentity;
+use crate::gate::{gate_self_modification, Gate, GateIdentity};
 use crate::git_operation::{
     reconcile_merge, ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind,
     GitOperationResult, MergeReconciliation,
 };
 use crate::ids::{
-    AcceptanceCriterionId, CandidateId, ChildName, ClaimId, CommitId, EvidenceId, JudgmentId,
-    OperationId, Seq, ShipCandidateId, StageId,
+    AcceptanceCriterionId, BuildId, CandidateId, ChildName, ClaimId, CommitId, EvidenceId,
+    JudgmentId, OperationId, Seq, ShipCandidateId, StageId, WorkDiffId,
 };
 use crate::job::{
     accept_job_result, BindingMismatch, FailureClass, InputManifest, JobOutcome, JobRef, JobResult,
@@ -29,9 +29,10 @@ use crate::judgment::{
 use crate::merge_queue::MergeQueueEvent;
 use crate::persona::Persona;
 use crate::plan::{
-    validate_plan, AcceptanceProducer, Plan, PlanValidation, Stage, StageInput, StageOutput,
+    resolve_required_skills, validate_plan, validate_plan_against_gates, validate_plan_review,
+    AcceptanceProducer, GatePin, Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
-use crate::ports::{GitHistoryPort, JudgmentPort};
+use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview};
 use crate::resource::{decide_availability, AvailabilityDecision};
 use crate::ship_candidate::{
     resolution_within_hunks, ship_eligibility, MergeStrategy, ResolutionSurface, ShipBinding,
@@ -39,8 +40,11 @@ use crate::ship_candidate::{
 };
 use crate::snapshot::{SnapshotBody, SnapshotKind};
 use crate::spec::VerificationKind;
+use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+const LINEAGE_REUSE: bool = true;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -464,7 +468,7 @@ pub fn derive_next_step(
     let mut current_facts = facts.clone();
     current_facts.merge_queue.current_tip = live_tip.clone();
     let reconciled = reconcile(&current_facts, git);
-    let definitions = check_definitions(&current_facts, &reconciled);
+    let definitions = check_definitions(&current_facts, &reconciled, Some(git));
     let (criteria, mut diagnostics) =
         evaluate_criteria_with_diagnostics(&current_facts, &reconciled, &definitions);
     if facts.merge_queue.current_tip != live_tip {
@@ -633,9 +637,9 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     let contract_violation_jobs = history_only
         .iter()
         .filter_map(|(job, mismatches)| {
-            mismatches
-                .contains(&BindingMismatch::AgentModel)
-                .then_some(job.clone())
+            (mismatches.contains(&BindingMismatch::AgentModel)
+                || mismatches.contains(&BindingMismatch::BuildId))
+            .then_some(job.clone())
         })
         .collect::<BTreeSet<_>>();
 
@@ -810,7 +814,11 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     }
 }
 
-pub(crate) fn check_definitions(facts: &ClaimFacts, _reconciled: &Reconciled) -> DefinitionStatus {
+pub(crate) fn check_definitions(
+    facts: &ClaimFacts,
+    _reconciled: &Reconciled,
+    git: Option<&dyn GitHistoryPort>,
+) -> DefinitionStatus {
     let mut problems = Vec::new();
     let mut low_confidence = Vec::new();
     if facts.spec.validate().is_err() {
@@ -834,6 +842,69 @@ pub(crate) fn check_definitions(facts: &ClaimFacts, _reconciled: &Reconciled) ->
                     low_confidence = missing_jev_fields;
                 }
                 PlanValidation::Valid => {}
+            }
+            if let Some(SnapshotBody::SkillList(skills)) = facts
+                .snapshots
+                .get(&SnapshotKind::SkillList)
+                .map(|snapshot| &snapshot.body)
+            {
+                let on_target = |commit: &CommitId| {
+                    git.map_or(true, |history| {
+                        history.contains(&facts.claim.repo, &facts.claim.target_branch, commit)
+                    })
+                };
+                if validate_plan_against_gates(
+                    plan,
+                    None,
+                    &facts.gates,
+                    &facts.gate_sources,
+                    &on_target,
+                    skills,
+                    &facts.spec,
+                    &facts.workflow,
+                )
+                .is_err()
+                {
+                    problems.push(DefinitionProblem::PlanInvalid);
+                }
+                let plan_review = facts
+                    .decisions
+                    .iter()
+                    .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+                    .filter_map(|decision| match &decision.kind {
+                        DecisionKind::PlanAdopted {
+                            plan: adopted,
+                            revision,
+                            plan_review,
+                        } if adopted == &plan.id && *revision == plan.revision => {
+                            plan_review.as_ref()
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|evidence_id| {
+                        facts
+                            .evidence
+                            .iter()
+                            .find(|evidence| &evidence.id == *evidence_id)
+                            .and_then(|evidence| facts.evidence_seq.get(&evidence.id))
+                            .map(|seq| seq.0)
+                            .unwrap_or_default()
+                    })
+                    .and_then(|evidence_id| {
+                        facts
+                            .evidence
+                            .iter()
+                            .find(|evidence| &evidence.id == evidence_id)
+                    });
+                if validate_plan_review(plan, &facts.authorization, plan_review).is_err() {
+                    problems.push(DefinitionProblem::PlanInvalid);
+                }
+            } else if plan
+                .stages
+                .iter()
+                .any(|stage| !stage.required_skill_names.is_empty())
+            {
+                problems.push(DefinitionProblem::PlanInvalid);
             }
             for pin in &plan.gate_pins {
                 if !facts
@@ -892,7 +963,7 @@ pub(crate) fn evaluate_criteria_for_progress(
     facts: &ClaimFacts,
 ) -> Vec<AcceptanceCriterionEvaluation> {
     let reconciled = reconcile_from_facts(facts);
-    let definitions = check_definitions(facts, &reconciled);
+    let definitions = check_definitions(facts, &reconciled, None);
     evaluate_criteria(facts, &reconciled, &definitions)
 }
 
@@ -997,17 +1068,27 @@ fn evaluate_criteria_with_diagnostics(
                 evidence.accepted
                     && evidence.criteria.contains(&criterion.id)
                     && !reconciled.history_only.iter().any(|(job, mismatches)| {
-                        job == &evidence.origin && mismatches.contains(&BindingMismatch::AgentModel)
+                        job == &evidence.origin
+                            && (mismatches.contains(&BindingMismatch::AgentModel)
+                                || mismatches.contains(&BindingMismatch::BuildId))
                     })
+                    && !matches!(
+                        (&evidence.subject, &evidence.verdict),
+                        (
+                            EvidenceSubject::CandidatePair { .. },
+                            EvidenceVerdict::Preferred { .. }
+                        ) | (EvidenceSubject::Plan { .. }, _)
+                            | (EvidenceSubject::CandidatePair { .. }, _)
+                            | (_, EvidenceVerdict::Preferred { .. })
+                    )
             })
             .collect::<Vec<_>>();
         seen_evidence.sort_by_key(|evidence| evidence_order(facts, evidence));
         for evidence in seen_evidence {
-            let applicability_subject = if evidence.provenance.persona == Persona::Reviewer
+            let applicability_subject = if LINEAGE_REUSE
                 && !integration
-                && matches!(criterion.verification, VerificationKind::Review { .. })
                 && evidence.subject != subject
-                && evidence_subject_is_resync_ancestor(facts, &subject, &evidence.subject)
+                && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
             {
                 &evidence.subject
             } else {
@@ -1021,9 +1102,10 @@ fn evaluate_criteria_with_diagnostics(
                         .iter()
                         .any(|pin| &pin.gate == gate && pin.identity() == identity)
                 }
-                (VerificationKind::Review { independence }, EvidenceProducer::Reviewer { .. }) => {
-                    review_is_independent(facts, &subject, evidence, *independence)
-                }
+                (
+                    VerificationKind::Review { independence }, // c2-lint: contract-match
+                    EvidenceProducer::Reviewer { .. },
+                ) => review_is_independent(facts, &subject, evidence, *independence),
                 _ => false,
             };
             if applicability == Applicability::Applicable && contract_matches {
@@ -1041,9 +1123,15 @@ fn evaluate_criteria_with_diagnostics(
         }
         let mut latest_by_identity = BTreeMap::<(String, String), &Evidence>::new();
         for evidence in applicable {
+            if let Some(diagnostic) = gate_implementation_diagnostic(facts, &subject, evidence) {
+                diagnostics.push(diagnostic);
+                continue;
+            }
             let producer_identity = match evidence.producer {
                 EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
-                EvidenceProducer::Reviewer { .. } => "reviewer".to_owned(),
+                EvidenceProducer::Reviewer { .. } => {
+                    reviewer_evidence_identity(facts, evidence, criterion)
+                }
             };
             let subject_identity = serde_json::to_string(&evidence.subject)
                 .expect("evidence subject has a canonical serde representation");
@@ -1058,20 +1146,49 @@ fn evaluate_criteria_with_diagnostics(
         }
         let mut latest = latest_by_identity.into_values().collect::<Vec<_>>();
         latest.sort_by_key(|evidence| evidence_order(facts, evidence));
+        let required_reviews = match (&facts.workflow.kind, &facts.workflow.params) {
+            (
+                WorkflowKind::CrossValidation,
+                KindParams::CrossValidation {
+                    required_independent_reviews,
+                    ..
+                },
+            ) if matches!(criterion.verification, VerificationKind::Review { .. }) => {
+                usize::from(*required_independent_reviews)
+            }
+            _ if matches!(criterion.verification, VerificationKind::Review { .. }) => 1,
+            _ => 0,
+        };
+        let passing_reviews = latest
+            .iter()
+            .filter(|evidence| {
+                matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                    && matches!(evidence.verdict, EvidenceVerdict::Pass)
+            })
+            .collect::<Vec<_>>();
         let failed = latest
             .iter()
-            .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
-        let verdict = if let Some(evidence) = failed {
+            .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
+            .max_by_key(|evidence| evidence_order(facts, evidence));
+        let verdict = if required_reviews > 0 && passing_reviews.len() >= required_reviews {
+            CriterionVerdict::Satisfied {
+                evidence: passing_reviews.last().expect("review count met").id.clone(),
+            }
+        } else if let Some(evidence) = failed {
             CriterionVerdict::Failed {
                 evidence: evidence.id.clone(),
                 dispositions: evidence_dispositions(facts, evidence),
             }
-        } else if let Some(evidence) = latest
-            .iter()
-            .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
-        {
-            CriterionVerdict::Satisfied {
-                evidence: evidence.id.clone(),
+        } else if required_reviews == 0 {
+            if let Some(evidence) = latest
+                .iter()
+                .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
+            {
+                CriterionVerdict::Satisfied {
+                    evidence: evidence.id.clone(),
+                }
+            } else {
+                CriterionVerdict::Missing
             }
         } else {
             CriterionVerdict::Missing
@@ -1082,6 +1199,77 @@ fn evaluate_criteria_with_diagnostics(
         });
     }
     (evaluations, diagnostics)
+}
+
+fn reviewer_evidence_identity(
+    facts: &ClaimFacts,
+    evidence: &Evidence,
+    criterion: &crate::spec::AcceptanceCriterion,
+) -> String {
+    let independence = match (&facts.workflow.kind, &facts.workflow.params) {
+        (WorkflowKind::CrossValidation, KindParams::CrossValidation { independence, .. }) => {
+            *independence
+        }
+        _ => match criterion.verification {
+            VerificationKind::Review { independence } => independence,
+            VerificationKind::MachineGate { .. } | VerificationKind::GitSnapshot { .. } => {
+                IndependenceRequirement::None
+            }
+        },
+    };
+    match independence {
+        IndependenceRequirement::None => format!("job:{:?}", evidence.origin),
+        IndependenceRequirement::DifferentAgentModel => {
+            format!("model:{:?}", evidence.provenance.agent_model)
+        }
+        IndependenceRequirement::DifferentHarness => {
+            format!("harness:{}", evidence.provenance.agent_model.harness)
+        }
+    }
+}
+
+fn gate_implementation_diagnostic(
+    facts: &ClaimFacts,
+    subject: &EvidenceSubject,
+    evidence: &Evidence,
+) -> Option<Diagnostic> {
+    let EvidenceProducer::Gate { identity } = evidence.producer else {
+        return None;
+    };
+    let gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.identity() == identity)?;
+    let candidate_id = match subject {
+        EvidenceSubject::Candidate(candidate) => candidate.clone(),
+        EvidenceSubject::ShipCandidate(ship) => facts
+            .ship_candidates
+            .iter()
+            .find(|candidate| &candidate.id == ship)?
+            .source
+            .clone(),
+        EvidenceSubject::Spec(_)
+        | EvidenceSubject::CandidatePair { .. }
+        | EvidenceSubject::Plan { .. } => return None,
+    };
+    let candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == candidate_id)?;
+    let mut touched = facts.candidate_touched_paths.get(&candidate_id);
+    if let (CandidateIdentity::Git { work_diff, .. }, Some(paths)) = (&candidate.identity, touched)
+    {
+        let empty_diff = WorkDiffId::from(Digest::of("empty").to_string());
+        if work_diff != &empty_diff && paths.is_empty() {
+            touched = None;
+        }
+    }
+    let path = gate_self_modification(gate, touched).err()?;
+    Some(Diagnostic::GateImplementationTouched {
+        gate: gate.id.clone(),
+        candidate: candidate_id,
+        path,
+    })
 }
 
 fn find_producers_with_trace(
@@ -1115,6 +1303,486 @@ fn find_producers_with_trace(
         _ => true,
     });
     trace
+}
+
+fn workflow_producers(facts: &ClaimFacts, plan: &Plan) -> Option<(Vec<Producer>, Vec<Diagnostic>)> {
+    match (&facts.workflow.kind, &facts.workflow.params) {
+        (
+            WorkflowKind::GenerateSelect,
+            KindParams::GenerateSelect {
+                generators,
+                selection,
+            },
+        ) => {
+            let candidates =
+                candidates_current_for_facts(facts, &agent_model_contract_violation_jobs(facts));
+            let generator_roles = facts
+                .workflow
+                .producers
+                .iter()
+                .filter(|role| role.output == crate::workflow::ProducerOutput::Candidate)
+                .collect::<Vec<_>>();
+            let complete_roles = generator_roles
+                .iter()
+                .filter(|role| {
+                    candidates.iter().any(|candidate| {
+                        let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
+                            return false;
+                        };
+                        facts
+                            .jobs
+                            .iter()
+                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                    })
+                })
+                .count();
+            if candidates.len() < usize::from(*generators) || complete_roles < generator_roles.len()
+            {
+                if let Some(role) = generator_roles.iter().find(|role| {
+                    !candidates.iter().any(|candidate| {
+                        let CandidateOrigin::JobOutput(origin) = &candidate.lineage.origin else {
+                            return false;
+                        };
+                        facts
+                            .jobs
+                            .iter()
+                            .any(|job| &job.r#ref == origin && job.stage.0 == role.name)
+                    })
+                }) {
+                    let stage = plan.stages.iter().find(|stage| stage.id.0 == role.name);
+                    return Some((
+                        vec![Producer::Stage {
+                            stage: StageId::from(role.name.as_str()),
+                            input: stage
+                                .and_then(|stage| stage.inputs.first())
+                                .cloned()
+                                .unwrap_or(StageInput::Spec),
+                            reason: stage
+                                .map(|stage| {
+                                    stage_reason_for_facts(
+                                        facts,
+                                        &reconcile_from_facts(facts),
+                                        &stage.id,
+                                    )
+                                })
+                                .unwrap_or(ProduceReason::Initial),
+                        }],
+                        Vec::new(),
+                    ));
+                }
+                if let Some(stage) = builder_stage(plan) {
+                    return Some((
+                        vec![Producer::Stage {
+                            stage: stage.id.clone(),
+                            input: preferred_stage_input(stage),
+                            reason: stage_reason_for_facts(
+                                facts,
+                                &reconcile_from_facts(facts),
+                                &stage.id,
+                            ),
+                        }],
+                        Vec::new(),
+                    ));
+                }
+            }
+
+            let spec_ids = facts
+                .spec
+                .acceptance_criteria
+                .iter()
+                .map(|criterion| criterion.id.clone())
+                .collect::<BTreeSet<_>>();
+            let mapped = selection
+                .criteria
+                .iter()
+                .filter(|criterion| spec_ids.contains(*criterion))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let diagnostics = selection
+                .criteria
+                .iter()
+                .filter(|criterion| !spec_ids.contains(*criterion))
+                .cloned()
+                .map(|criterion| Diagnostic::SelectionCriterionUnmapped { criterion })
+                .collect::<Vec<_>>();
+            let selector_stage = plan
+                .stages
+                .iter()
+                .find(|stage| stage.id.0 == selection.selector);
+            let selector_evidence_exists = selector_stage.is_some_and(|stage| {
+                candidates.iter().any(|candidate| {
+                    let subject = EvidenceSubject::Candidate(candidate.id.clone());
+                    let surfaces = SubjectSurfaces::new(
+                        candidate
+                            .surfaces(
+                                facts
+                                    .latest_spec
+                                    .as_ref()
+                                    .unwrap_or(&facts.spec)
+                                    .content_digest(),
+                            )
+                            .surfaces,
+                        facts.observed_seq,
+                    );
+                    facts.evidence.iter().any(|evidence| {
+                        evidence.accepted
+                            && evidence.subject == subject
+                            && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                            && facts
+                                .jobs
+                                .iter()
+                                .any(|job| job.r#ref == evidence.origin && job.stage == stage.id)
+                            && (mapped.is_empty() || mapped.is_subset(&evidence.criteria))
+                            && evidence_applicability(
+                                evidence,
+                                &subject,
+                                &surfaces,
+                                &plan
+                                    .gate_pins
+                                    .iter()
+                                    .map(GatePin::identity)
+                                    .collect::<Vec<_>>(),
+                            ) == Applicability::Applicable
+                    })
+                })
+            });
+            if let Some(stage) = selector_stage.filter(|_| !selector_evidence_exists) {
+                return Some((
+                    vec![Producer::Stage {
+                        stage: stage.id.clone(),
+                        input: StageInput::Spec,
+                        reason: stage_reason_for_facts(
+                            facts,
+                            &reconcile_from_facts(facts),
+                            &stage.id,
+                        ),
+                    }],
+                    diagnostics,
+                ));
+            }
+            Some((
+                vec![Producer::Ask(Question::SelectCandidate {
+                    considered: candidates
+                        .iter()
+                        .map(|candidate| candidate.id.clone())
+                        .collect(),
+                })],
+                diagnostics,
+            ))
+        }
+        (WorkflowKind::CompareTournament, KindParams::CompareTournament { comparisons }) => {
+            let candidates =
+                candidates_current_for_facts(facts, &agent_model_contract_violation_jobs(facts));
+            let (pairs, missing, winners) =
+                comparison_schedule_state(facts, &candidates, *comparisons);
+            let _ = pairs;
+            if let Some(_pair) = missing {
+                if let Some(stage) = review_stage(plan) {
+                    return Some((
+                        vec![Producer::Stage {
+                            stage: stage.id.clone(),
+                            input: StageInput::Spec,
+                            reason: stage_reason_for_facts(
+                                facts,
+                                &reconcile_from_facts(facts),
+                                &stage.id,
+                            ),
+                        }],
+                        Vec::new(),
+                    ));
+                }
+            }
+            Some((
+                vec![Producer::Ask(Question::SelectCandidate {
+                    considered: winners,
+                })],
+                Vec::new(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn comparison_schedule_state(
+    facts: &ClaimFacts,
+    candidates: &[&Candidate],
+    schedule: ComparisonSchedule,
+) -> (
+    Vec<(CandidateId, CandidateId)>,
+    Option<(CandidateId, CandidateId)>,
+    BTreeSet<CandidateId>,
+) {
+    let mut candidates = candidates.to_vec();
+    candidates.sort_by(|left, right| left.id.cmp(&right.id));
+    match schedule {
+        ComparisonSchedule::RoundRobin => {
+            let mut pairs = Vec::new();
+            let mut wins = BTreeMap::<CandidateId, usize>::new();
+            let mut missing = None;
+            for left in 0..candidates.len() {
+                for right in (left + 1)..candidates.len() {
+                    let pair = (candidates[left].id.clone(), candidates[right].id.clone());
+                    pairs.push(pair.clone());
+                    match preferred_winner(facts, &pair) {
+                        Some(winner) => *wins.entry(winner).or_default() += 1,
+                        None => {
+                            missing.get_or_insert(pair);
+                        }
+                    };
+                }
+            }
+            let winners = if missing.is_some() || wins.is_empty() {
+                BTreeSet::new()
+            } else {
+                let max = wins.values().copied().max().unwrap_or_default();
+                wins.into_iter()
+                    .filter_map(|(candidate, count)| (count == max).then_some(candidate))
+                    .collect()
+            };
+            (pairs, missing, winners)
+        }
+        ComparisonSchedule::SingleElimination => {
+            let mut round = candidates
+                .iter()
+                .map(|candidate| candidate.id.clone())
+                .collect::<Vec<_>>();
+            let mut pairs = Vec::new();
+            while round.len() > 1 {
+                let mut next = Vec::new();
+                let mut chunks = round.chunks_exact(2);
+                for pair in &mut chunks {
+                    let key = canonical_pair(pair[0].clone(), pair[1].clone());
+                    pairs.push(key.clone());
+                    let Some(winner) = preferred_winner(facts, &key) else {
+                        return (pairs, Some(key), BTreeSet::new());
+                    };
+                    next.push(winner);
+                }
+                if let Some(bye) = chunks.remainder().first() {
+                    next.push(bye.clone());
+                }
+                round = next;
+            }
+            let winners = round.into_iter().collect();
+            (pairs, None, winners)
+        }
+    }
+}
+
+fn canonical_pair(left: CandidateId, right: CandidateId) -> (CandidateId, CandidateId) {
+    if left < right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+pub(crate) fn preferred_winner(
+    facts: &ClaimFacts,
+    pair: &(CandidateId, CandidateId),
+) -> Option<CandidateId> {
+    let subject = EvidenceSubject::CandidatePair {
+        left: pair.0.clone(),
+        right: pair.1.clone(),
+    };
+    let surfaces = candidate_pair_surfaces(facts, pair)?;
+    let mut evidence = facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.subject == subject
+                && evidence.accepted
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(&evidence.verdict, EvidenceVerdict::Preferred { winner }
+                    if winner == &pair.0 || winner == &pair.1)
+                && evidence_applicability(evidence, &subject, &surfaces, &[])
+                    == Applicability::Applicable
+        })
+        .collect::<Vec<_>>();
+    evidence.sort_by_key(|evidence| evidence_order(facts, evidence));
+    evidence
+        .last()
+        .and_then(|evidence| match &evidence.verdict {
+            EvidenceVerdict::Preferred { winner } => Some(winner.clone()),
+            EvidenceVerdict::Pass | EvidenceVerdict::Fail { .. } => None,
+        })
+}
+
+fn candidate_pair_surfaces(
+    facts: &ClaimFacts,
+    pair: &(CandidateId, CandidateId),
+) -> Option<SubjectSurfaces> {
+    let left = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == pair.0)?;
+    let right = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == pair.1)?;
+    let spec = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    let mut surfaces = BTreeMap::from([(Surface::Spec, spec)]);
+    if let (
+        CandidateIdentity::Git {
+            work_diff: left_diff,
+            ..
+        },
+        CandidateIdentity::Git {
+            work_diff: right_diff,
+            ..
+        },
+    ) = (&left.identity, &right.identity)
+    {
+        surfaces.insert(Surface::WorkDiff, Digest::of(&(left_diff, right_diff)));
+    }
+    Some(SubjectSurfaces::new(surfaces, facts.observed_seq))
+}
+
+fn resync_required(
+    facts: &ClaimFacts,
+    current_source: &CandidateId,
+    tip: &TargetTip,
+    source_commit: &CommitId,
+    preview: &MergePreview,
+    evaluations: &[AcceptanceCriterionEvaluation],
+) -> Option<GitOperationIntent> {
+    if !facts
+        .authorization
+        .allowed_git_operations
+        .contains(&GitOperationKind::Resync)
+        || !preview.conflicts.is_empty()
+    {
+        return None;
+    }
+    let candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| &candidate.id == current_source)?;
+    let CandidateIdentity::Git { base, .. } = &candidate.identity else {
+        return None;
+    };
+    if base == &tip.commit {
+        return None;
+    }
+    let plan = facts.plan.as_ref()?;
+    let criterion_requires_resync = evaluations.iter().any(|evaluation| {
+        if matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. }) {
+            return false;
+        }
+        let Some(criterion) = facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|criterion| criterion.id == evaluation.id)
+        else {
+            return false;
+        };
+        let mapped_gate_rechecks_on_base = plan
+            .acceptance_mapping
+            .get(&criterion.id)
+            .and_then(|mapping| match mapping {
+                AcceptanceProducer::Stage(stage_id) => {
+                    plan.stages.iter().find(|stage| &stage.id == stage_id)
+                }
+                AcceptanceProducer::ChildClaim(_) | AcceptanceProducer::GitSnapshot(_) => None,
+            })
+            .is_some_and(|stage| {
+                stage.inputs.contains(&StageInput::CurrentCandidate)
+                    && stage.outputs.iter().any(|output| {
+                        let StageOutput::Evidence { gate } = output else {
+                            return false;
+                        };
+                        pinned_gate(facts, gate)
+                            .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::Base))
+                    })
+            });
+        let repair_uses_current_candidate =
+            matches!(evaluation.verdict, CriterionVerdict::Failed { .. })
+                && builder_stage(plan)
+                    .is_some_and(|stage| stage.inputs.contains(&StageInput::CurrentCandidate));
+        mapped_gate_rechecks_on_base || repair_uses_current_candidate
+    });
+    criterion_requires_resync.then(|| GitOperationIntent::Resync {
+        source: current_source.clone(),
+        source_commit: source_commit.clone(),
+        new_base: tip.clone(),
+    })
+}
+
+fn gate_change_needs_approval(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    criterion: &crate::spec::AcceptanceCriterion,
+    verdict: &CriterionVerdict,
+) -> Option<(crate::ids::GateId, CandidateId)> {
+    if matches!(
+        verdict,
+        CriterionVerdict::Satisfied { .. } | CriterionVerdict::Unknown(_)
+    ) {
+        return None;
+    }
+    let VerificationKind::MachineGate { gate } = &criterion.verification else {
+        return None;
+    };
+    let mapped = facts.plan.as_ref()?.acceptance_mapping.get(&criterion.id);
+    let integration = is_integration_criterion(facts, mapped, &criterion.id);
+    let subject = if integration {
+        EvidenceSubject::ShipCandidate(reconciled.active_ship.as_ref()?.id.clone())
+    } else {
+        EvidenceSubject::Candidate(reconciled.current_source.as_ref()?.clone())
+    };
+    let candidate = match &subject {
+        EvidenceSubject::Candidate(candidate) => candidate.clone(),
+        EvidenceSubject::ShipCandidate(ship) => facts
+            .ship_candidates
+            .iter()
+            .find(|item| &item.id == ship)?
+            .source
+            .clone(),
+        EvidenceSubject::Spec(_)
+        | EvidenceSubject::CandidatePair { .. }
+        | EvidenceSubject::Plan { .. } => return None,
+    };
+    let pin = facts
+        .plan
+        .as_ref()?
+        .gate_pins
+        .iter()
+        .find(|pin| &pin.gate == gate)?;
+    let identity = pin.identity();
+    let current_surfaces = subject_surfaces(facts, reconciled, &subject);
+    let pins = facts
+        .plan
+        .as_ref()?
+        .gate_pins
+        .iter()
+        .map(GatePin::identity)
+        .collect::<Vec<_>>();
+    let touched = facts.evidence.iter().any(|evidence| {
+        if !evidence.accepted
+            || !evidence.criteria.contains(&criterion.id)
+            || evidence.producer != (EvidenceProducer::Gate { identity })
+        {
+            return false;
+        }
+        let applicability_subject = if !integration
+            && evidence.subject != subject
+            && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
+        {
+            &evidence.subject
+        } else {
+            &subject
+        };
+        evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins)
+            == Applicability::Applicable
+            && gate_implementation_diagnostic(facts, &subject, evidence).is_some()
+    });
+    touched.then(|| (gate.clone(), candidate))
 }
 
 fn find_producers_inner(
@@ -1281,7 +1949,9 @@ fn find_producers_inner(
     };
 
     for (job_ref, mismatches) in &reconciled.history_only {
-        if !mismatches.contains(&BindingMismatch::AgentModel) {
+        if !mismatches.contains(&BindingMismatch::AgentModel)
+            && !mismatches.contains(&BindingMismatch::BuildId)
+        {
             continue;
         }
         let Some(job) = facts.jobs.iter().find(|job| &job.r#ref == job_ref) else {
@@ -1320,6 +1990,60 @@ fn find_producers_inner(
         );
     }
 
+    if let Some((workflow_producers, workflow_diagnostics)) = workflow_producers(facts, plan) {
+        producers.extend(workflow_producers);
+        diagnostics.extend(workflow_diagnostics);
+        return (
+            producers,
+            queue_event,
+            derived_approval,
+            judgments,
+            diagnostics,
+        );
+    }
+
+    if let Some(source_id) = reconciled.current_source.as_ref() {
+        let source = facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == source_id);
+        if let Some(Candidate {
+            identity: CandidateIdentity::Git { base, .. },
+            ..
+        }) = source
+        {
+            let tip = TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: reconciled.current_tip.clone(),
+            };
+            if base != &tip.commit {
+                if let Some(source_commit) =
+                    source.and_then(|candidate| git.commit_of_candidate(&candidate.identity))
+                {
+                    let preview = git.merge_preview(&tip, &source_commit, plan.merge_strategy);
+                    if let Some(intent) = resync_required(
+                        facts,
+                        source_id,
+                        &tip,
+                        &source_commit,
+                        &preview,
+                        evaluations,
+                    ) {
+                        producers.push(Producer::Git(intent));
+                        return (
+                            producers,
+                            queue_event,
+                            derived_approval,
+                            judgments,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let mut ship_front_missing = false;
     let mut integration_missing = false;
     let mut integration_failed = false;
@@ -1353,6 +2077,15 @@ fn find_producers_inner(
                 judgments,
                 diagnostics,
             );
+        }
+        if let Some((gate, candidate)) =
+            gate_change_needs_approval(facts, reconciled, criterion, &evaluation.verdict)
+        {
+            producers.push(Producer::Ask(Question::ApproveGateChange {
+                gate,
+                candidate,
+            }));
+            continue;
         }
         if integration {
             match &evaluation.verdict {
@@ -1610,7 +2343,9 @@ fn find_producers_inner(
                 evidence.subject == reviewer_subject
                     && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
                     && !reconciled.history_only.iter().any(|(job, mismatches)| {
-                        job == &evidence.origin && mismatches.contains(&BindingMismatch::AgentModel)
+                        job == &evidence.origin
+                            && (mismatches.contains(&BindingMismatch::AgentModel)
+                                || mismatches.contains(&BindingMismatch::BuildId))
                     })
                     && evidence_applicability(evidence, &reviewer_subject, &reviewer_surfaces, &[])
                         == Applicability::Applicable
@@ -2388,6 +3123,9 @@ fn lineage_ids(
 }
 
 fn evidence_order(facts: &ClaimFacts, evidence: &Evidence) -> (u64, EvidenceId) {
+    if let Some(seq) = facts.evidence_seq.get(&evidence.id) {
+        return (seq.0, evidence.id.clone());
+    }
     let result_seq = facts
         .pending_results
         .iter()
@@ -2628,17 +3366,26 @@ fn is_integration_criterion(
                     StageOutput::Candidate | StageOutput::Review | StageOutput::Plan => None,
                 })
             })
-            .and_then(|gate_id| facts.gates.iter().find(|gate| &gate.id == gate_id))
+            .and_then(|gate_id| pinned_gate(facts, gate_id))
             .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree)),
-        _ => gate.is_some_and(|gate_id| {
-            facts.gates.iter().any(|gate| {
-                &gate.id == gate_id && gate.evidence_surfaces.contains(&Surface::IntegrationTree)
-            })
-        }),
+        _ => gate
+            .and_then(|gate_id| pinned_gate(facts, gate_id))
+            .is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::IntegrationTree)),
     }
 }
 
-fn evidence_subject_is_resync_ancestor(
+fn pinned_gate<'a>(facts: &'a ClaimFacts, gate_id: &crate::ids::GateId) -> Option<&'a Gate> {
+    let pin = facts
+        .plan
+        .as_ref()?
+        .gate_pins
+        .iter()
+        .find(|pin| &pin.gate == gate_id)?;
+    let identity = pin.identity();
+    facts.gates.iter().find(|gate| gate.identity() == identity)
+}
+
+fn evidence_subject_is_lineage_ancestor(
     facts: &ClaimFacts,
     current_subject: &EvidenceSubject,
     evidence_subject: &EvidenceSubject,
@@ -2661,18 +3408,8 @@ fn evidence_subject_is_resync_ancestor(
         let Some(parent) = cursor.lineage.parent.as_ref() else {
             return false;
         };
-        if !matches!(cursor.lineage.origin, CandidateOrigin::Resync { .. }) {
-            return false;
-        }
         if parent == ancestor {
-            return candidates_share_work_diff(
-                current_candidate,
-                facts
-                    .candidates
-                    .iter()
-                    .find(|candidate| &candidate.id == ancestor)
-                    .unwrap_or(cursor),
-            );
+            return true;
         }
         if !seen.insert(parent.clone()) {
             return false;
@@ -2686,16 +3423,6 @@ fn evidence_subject_is_resync_ancestor(
         };
         cursor = parent_candidate;
     }
-}
-
-fn candidates_share_work_diff(left: &Candidate, right: &Candidate) -> bool {
-    matches!(
-        (&left.identity, &right.identity),
-        (
-            CandidateIdentity::Git { work_diff: left, .. },
-            CandidateIdentity::Git { work_diff: right, .. }
-        ) if left == right
-    )
 }
 
 pub(crate) fn review_is_independent(
@@ -2742,7 +3469,9 @@ fn candidate_builder_job<'a>(
     loop {
         match &cursor.lineage.origin {
             CandidateOrigin::JobOutput(job) => return Some(job),
-            CandidateOrigin::Resync { .. } | CandidateOrigin::ConflictResolution { .. } => {
+            CandidateOrigin::Resync { .. }
+            | CandidateOrigin::ConflictResolution { .. }
+            | CandidateOrigin::Archive { .. } => {
                 let parent = cursor.lineage.parent.as_ref()?;
                 if !seen.insert(parent.clone()) {
                     return None;
@@ -2751,9 +3480,7 @@ fn candidate_builder_job<'a>(
                     .iter()
                     .find(|candidate| &candidate.id == parent)?;
             }
-            CandidateOrigin::ChildOutput(_)
-            | CandidateOrigin::Imported
-            | CandidateOrigin::Archive { .. } => return None,
+            CandidateOrigin::ChildOutput(_) | CandidateOrigin::Imported => return None,
         }
     }
 }
@@ -2794,7 +3521,7 @@ pub(crate) fn reviewer_pass_count(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let mut reviewers = std::collections::BTreeSet::new();
+    let mut reviews = Vec::new();
     for evidence in &facts.evidence {
         let subject = EvidenceSubject::Candidate(source.clone());
         if !evidence.accepted
@@ -2807,9 +3534,9 @@ pub(crate) fn reviewer_pass_count(
         {
             continue;
         }
-        reviewers.insert(evidence.provenance.agent_model.clone());
+        reviews.push(evidence.clone());
     }
-    reviewers.len()
+    crate::projection::independent_review_count(&reviews, independence)
 }
 
 fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<FindingDisposition> {
@@ -2947,6 +3674,9 @@ fn stage_reason_for_facts(
     reconciled: &Reconciled,
     stage: &StageId,
 ) -> ProduceReason {
+    if let Some(reason) = resync_reason_for_stage(facts, stage) {
+        return reason;
+    }
     if reconciled.running_current.iter().any(|reference| {
         facts
             .jobs
@@ -2965,6 +3695,32 @@ fn stage_reason_for_facts(
     }
 }
 
+fn resync_reason_for_stage(facts: &ClaimFacts, stage_id: &StageId) -> Option<ProduceReason> {
+    let plan = facts.plan.as_ref()?;
+    let stage = plan.stages.iter().find(|stage| &stage.id == stage_id)?;
+    if !stage.inputs.contains(&StageInput::CurrentCandidate) {
+        return None;
+    }
+    let current = current_source_from_facts(facts)?;
+    let candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == current)?;
+    let CandidateOrigin::Resync { from, .. } = &candidate.lineage.origin else {
+        return None;
+    };
+    let base_sensitive_gate = stage.outputs.iter().any(|output| {
+        let StageOutput::Evidence { gate } = output else {
+            return false;
+        };
+        pinned_gate(facts, gate).is_some_and(|gate| gate.evidence_surfaces.contains(&Surface::Base))
+    });
+    base_sensitive_gate.then(|| ProduceReason::Resync {
+        from: from.clone(),
+        to: candidate.id.clone(),
+    })
+}
+
 fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureClass, JobRef)> {
     let latest = facts
         .pending_results
@@ -2980,7 +3736,8 @@ fn latest_stage_failure(facts: &ClaimFacts, stage: &StageId) -> Option<(FailureC
                     JobOutcome::Completed { .. } => None,
                 },
                 crate::job::ResultAcceptance::HistoryOnly(mismatches)
-                    if mismatches.contains(&BindingMismatch::AgentModel) =>
+                    if mismatches.contains(&BindingMismatch::AgentModel)
+                        || mismatches.contains(&BindingMismatch::BuildId) =>
                 {
                     Some(FailureClass::ContractViolation)
                 }
@@ -3171,16 +3928,80 @@ fn input_manifest(
     } else {
         None
     };
+    let named_required = resolve_required_skills(&stage.required_skill_names, &list)?;
+    let required_skill_digests = stage
+        .required_skill_digests
+        .union(&named_required)
+        .copied()
+        .collect();
+    let expected_build = match stage_input {
+        StageInput::Spec => None,
+        StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input
+            .as_ref()
+            .and_then(|id| {
+                facts
+                    .candidates
+                    .iter()
+                    .find(|candidate| &candidate.id == id)
+            })
+            .map(|candidate| BuildId::of_candidate(&candidate.identity)),
+        StageInput::ShipCandidate => reconciled
+            .active_ship
+            .as_ref()
+            .map(|ship| BuildId::of_integration_tree(&ship.result_tree)),
+    };
+    let seed_inputs = stage_seed_inputs(facts, stage);
     let manifest = InputManifest {
         skill_list_digest: list_digest,
-        required_skill_digests: stage.required_skill_digests.clone(),
-        seed_inputs: BTreeMap::new(),
+        required_skill_digests,
+        seed_inputs,
         candidate_input,
         ship_candidate_input,
         memory_bundle: None,
-        expected_build: None,
+        expected_build,
     };
     InputManifest::new(manifest, &list)
+}
+
+fn stage_seed_inputs(facts: &ClaimFacts, stage: &Stage) -> BTreeMap<String, Digest> {
+    match (&facts.workflow.kind, &facts.workflow.params) {
+        (WorkflowKind::GenerateSelect, KindParams::GenerateSelect { selection, .. })
+            if stage.id.0 == selection.selector =>
+        {
+            candidates_current_for_facts(facts, &agent_model_contract_violation_jobs(facts))
+                .into_iter()
+                .map(|candidate| {
+                    let build = BuildId::of_candidate(&candidate.identity);
+                    (candidate.id.0.clone(), build.0)
+                })
+                .collect()
+        }
+        (WorkflowKind::CompareTournament, KindParams::CompareTournament { comparisons })
+            if facts
+                .plan
+                .as_ref()
+                .and_then(review_stage)
+                .is_some_and(|review| review.id == stage.id) =>
+        {
+            let candidates =
+                candidates_current_for_facts(facts, &agent_model_contract_violation_jobs(facts));
+            let (_, missing, _) = comparison_schedule_state(facts, &candidates, *comparisons);
+            let Some((left, right)) = missing else {
+                return BTreeMap::new();
+            };
+            [("left", left), ("right", right)]
+                .into_iter()
+                .filter_map(|(key, id)| {
+                    let candidate = facts
+                        .candidates
+                        .iter()
+                        .find(|candidate| candidate.id == id)?;
+                    Some((key.to_owned(), BuildId::of_candidate(&candidate.identity).0))
+                })
+                .collect()
+        }
+        _ => BTreeMap::new(),
+    }
 }
 
 fn stage_persona(facts: &ClaimFacts, stage: &StageId) -> Persona {
@@ -3221,14 +4042,56 @@ fn model_independent_for_facts(
     };
     let builder = candidate_builder_job(candidate, &facts.candidates)
         .and_then(|job| facts.jobs.iter().find(|candidate| &candidate.r#ref == job));
-    let Some(builder) = builder else {
-        return facts.authorization.independence == IndependenceRequirement::None;
+    let independence = match (&facts.workflow.kind, &facts.workflow.params) {
+        (WorkflowKind::CrossValidation, KindParams::CrossValidation { independence, .. }) => {
+            *independence
+        }
+        _ => facts.authorization.independence,
     };
-    match facts.authorization.independence {
+    let builder_independent = builder.map_or(true, |builder| match independence {
         IndependenceRequirement::None => true,
         IndependenceRequirement::DifferentAgentModel => &builder.agent_model != model,
         IndependenceRequirement::DifferentHarness => builder.agent_model.harness != model.harness,
+    });
+    if !builder_independent {
+        return false;
     }
+    if independence == IndependenceRequirement::None {
+        return true;
+    }
+    if !matches!(facts.workflow.kind, WorkflowKind::CrossValidation) {
+        return true;
+    }
+    let subject = EvidenceSubject::Candidate(source.clone());
+    let current = SubjectSurfaces::new(
+        candidate
+            .surfaces(
+                facts
+                    .latest_spec
+                    .as_ref()
+                    .unwrap_or(&facts.spec)
+                    .content_digest(),
+            )
+            .surfaces,
+        facts.observed_seq,
+    );
+    !facts.evidence.iter().any(|evidence| {
+        evidence.accepted
+            && evidence.subject == subject
+            && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+            && matches!(evidence.verdict, EvidenceVerdict::Pass)
+            && evidence_applicability(evidence, &subject, &current, &[])
+                == Applicability::Applicable
+            && match independence {
+                IndependenceRequirement::None => false,
+                IndependenceRequirement::DifferentAgentModel => {
+                    &evidence.provenance.agent_model == model
+                }
+                IndependenceRequirement::DifferentHarness => {
+                    evidence.provenance.agent_model.harness == model.harness
+                }
+            }
+    })
 }
 
 fn latest_reviewer_failed(facts: &ClaimFacts, reconciled: &Reconciled) -> bool {
@@ -3363,12 +4226,35 @@ fn current_source_for(
     contract_violation_jobs: &BTreeSet<JobRef>,
 ) -> Option<CandidateId> {
     let candidates = candidates_current_for_facts(facts, contract_violation_jobs);
+    let selected = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::CandidateSelected {
+                selected,
+                spec_version,
+                ..
+            } if *spec_version == facts.spec.version
+                && candidates.iter().any(|candidate| &candidate.id == selected) =>
+            {
+                Some((decision.seq, selected.clone()))
+            }
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, selected)| selected);
+    if selected.is_some() {
+        return selected;
+    }
     let replaced = candidates
         .iter()
         .filter_map(|candidate| {
             matches!(
                 candidate.lineage.origin,
-                CandidateOrigin::Resync { .. } | CandidateOrigin::ConflictResolution { .. }
+                CandidateOrigin::Resync { .. }
+                    | CandidateOrigin::ConflictResolution { .. }
+                    | CandidateOrigin::Archive { .. }
             )
             .then(|| candidate.lineage.parent.clone())
             .flatten()
@@ -3392,7 +4278,8 @@ fn agent_model_contract_violation_jobs(facts: &ClaimFacts) -> BTreeSet<JobRef> {
                 .find(|job| job.r#ref == result.binding.job)?;
             match accept_job_result(job, result) {
                 crate::job::ResultAcceptance::HistoryOnly(mismatches)
-                    if mismatches.contains(&BindingMismatch::AgentModel) =>
+                    if mismatches.contains(&BindingMismatch::AgentModel)
+                        || mismatches.contains(&BindingMismatch::BuildId) =>
                 {
                     Some(result.binding.job.clone())
                 }
@@ -3661,6 +4548,649 @@ mod wp15_resource_tests {
         assert_eq!(
             resource_capacity_wait(&facts, &model),
             Some(WaitingCondition::AgentCapacity)
+        );
+    }
+}
+
+#[cfg(test)]
+mod wp5_domain_rule_tests {
+    use super::*;
+    use crate::authorization::IndependenceRequirement;
+    use crate::candidate::Lineage;
+    use crate::digest::Digest;
+    use crate::evidence::{
+        Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+    };
+    use crate::gate::Gate;
+    use crate::git_operation::GitOperationKind;
+    use crate::ids::{
+        AcceptanceCriterionId, CommitId, EvidenceId, GateId, GateRevision, JobId, OperationId, Seq,
+        TreeId, WorkDiffId,
+    };
+    use crate::persona::Persona;
+    use crate::plan::{GatePin, StageInput};
+    use crate::ports::DeterministicFallback;
+    use crate::ports::MergePreview;
+    use crate::ship_candidate::{ConflictHunk, ResolutionDiff};
+    use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn development_candidate() -> ClaimFacts {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        serde_json::from_value(encoded).unwrap()
+    }
+
+    fn definitions_ok() -> DefinitionStatus {
+        DefinitionStatus {
+            ok: true,
+            problems: Vec::new(),
+            low_confidence: Vec::new(),
+        }
+    }
+
+    fn candidate(facts: &ClaimFacts) -> Candidate {
+        facts.candidates[0].clone()
+    }
+
+    fn archive_child(parent: &Candidate) -> Candidate {
+        let mut accepted = parent.accepted.clone().expect("source is accepted");
+        accepted.by_job = None;
+        accepted.by_operation = Some(OperationId::from("archive-op"));
+        accepted.seq = Seq(100);
+        Candidate::new(
+            parent.claim.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("archive-tree"),
+                base: CommitId::from("T0"),
+                work_diff: WorkDiffId::from("archive-diff"),
+            },
+            parent.spec_version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::Archive {
+                    from: parent.id.clone(),
+                },
+            },
+            Some(accepted),
+        )
+    }
+
+    fn workflow_facts(
+        kind: WorkflowKind,
+        params: KindParams,
+        candidate_count: usize,
+    ) -> ClaimFacts {
+        let mut facts = ClaimFactsBuilder::development_m2().accepted_candidate("tree-a", "T0");
+        if candidate_count > 1 {
+            facts = facts.accepted_candidate("tree-b", "T0");
+        }
+        let encoded = serde_json::to_value(facts.build()).unwrap();
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = kind;
+        facts.workflow.params = params;
+        let identity = facts.workflow.identity();
+        facts.claim.workflow = identity.clone();
+        facts.plan.as_mut().expect("development plan").workflow = identity;
+        facts
+    }
+
+    fn preferred_evidence(facts: &ClaimFacts, left: &Candidate, right: &Candidate) -> Evidence {
+        let (first, second) = if left.id < right.id {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let first_diff = match &first.identity {
+            CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+            CandidateIdentity::Blob { .. } => unreachable!("fixture candidates are Git"),
+        };
+        let second_diff = match &second.identity {
+            CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+            CandidateIdentity::Blob { .. } => unreachable!("fixture candidates are Git"),
+        };
+        Evidence {
+            id: EvidenceId::from("preferred-a-b"),
+            claim: facts.claim.id.clone(),
+            subject: EvidenceSubject::CandidatePair {
+                left: first.id.clone(),
+                right: second.id.clone(),
+            },
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::from([
+                (Surface::WorkDiff, Digest::of(&(first_diff, second_diff))),
+                (
+                    Surface::Spec,
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest(),
+                ),
+            ]),
+            verdict: EvidenceVerdict::Preferred {
+                winner: first.id.clone(),
+            },
+            origin: JobRef {
+                job: JobId::from("job-comparison"),
+                attempt: 1,
+            },
+            provenance: Provenance {
+                agent_model: AgentModel {
+                    harness: "review-harness".into(),
+                    model: "review-model".into(),
+                },
+                persona: Persona::Reviewer,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        }
+    }
+
+    #[test]
+    fn s8_m2_gate_classification_uses_pinned_revision_only() {
+        let facts = development_candidate();
+        let pin = GatePin {
+            gate: GateId::from("unit"),
+            revision: GateRevision(1),
+        };
+        let criterion = AcceptanceCriterionId::from("AC-1");
+        for reverse in [false, true] {
+            let mut shuffled = facts.clone();
+            let old = shuffled
+                .gates
+                .iter_mut()
+                .find(|gate| gate.id == pin.gate && gate.revision == pin.revision)
+                .expect("pinned gate");
+            old.evidence_surfaces =
+                BTreeSet::from([Surface::WorkDiff, Surface::Base, Surface::Spec]);
+            let mut newer = old.clone();
+            newer.revision = GateRevision(2);
+            newer.evidence_surfaces = BTreeSet::from([Surface::IntegrationTree]);
+            shuffled.gates.push(newer);
+            shuffled.gates.push(Gate {
+                id: GateId::from("un-pinned-integration"),
+                revision: GateRevision(1),
+                how_to_execute: "test".into(),
+                required_environment: String::new(),
+                evidence_surfaces: BTreeSet::from([Surface::IntegrationTree]),
+                ship_required: false,
+                implementation_paths: BTreeSet::new(),
+            });
+            if reverse {
+                shuffled.gates.reverse();
+            }
+            let plan = shuffled.plan.as_ref().expect("plan");
+            assert!(plan.gate_pins.iter().any(|candidate| candidate == &pin));
+            let mapping = plan.acceptance_mapping.get(&criterion);
+            assert!(!is_integration_criterion(&shuffled, mapping, &criterion));
+            let reconciled = reconcile_from_facts(&shuffled);
+            assert!(matches!(
+                evaluate_criteria(&shuffled, &reconciled, &definitions_ok())
+                    .into_iter()
+                    .find(|item| item.id == criterion)
+                    .expect("AC-1 evaluation")
+                    .verdict,
+                CriterionVerdict::Satisfied { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn c4_1302_build_id_mismatch_filters_already_accepted_evidence() {
+        let facts = development_candidate();
+        let evidence = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .expect("unit evidence");
+        let mut reconciled = reconcile_from_facts(&facts);
+        reconciled
+            .history_only
+            .push((evidence.origin.clone(), vec![BindingMismatch::BuildId]));
+        let result = evaluate_criteria(&facts, &reconciled, &definitions_ok())
+            .into_iter()
+            .find(|item| item.id == AcceptanceCriterionId::from("AC-1"))
+            .expect("AC-1 evaluation");
+        assert_eq!(result.verdict, CriterionVerdict::Missing);
+    }
+
+    #[test]
+    fn c2_lineage_reuses_spec_only_gate_evidence_for_archive_descendant() {
+        let mut facts = development_candidate();
+        let parent = candidate(&facts);
+        let child = archive_child(&parent);
+        let unit_pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("unit"))
+            .unwrap()
+            .identity();
+        let evidence = facts
+            .evidence
+            .iter_mut()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .unwrap();
+        evidence.required_surfaces = BTreeMap::from([(Surface::Spec, facts.spec.content_digest())]);
+        facts.candidates.push(child.clone());
+        let mut reconciled = reconcile_from_facts(&facts);
+        reconciled.current_source = Some(child.id.clone());
+        assert!(facts.gates.iter().any(|gate| gate.identity() == unit_pin));
+        let evaluation = evaluate_criteria(&facts, &reconciled, &definitions_ok())
+            .into_iter()
+            .find(|item| item.id == AcceptanceCriterionId::from("AC-1"))
+            .unwrap();
+        assert!(matches!(
+            evaluation.verdict,
+            CriterionVerdict::Satisfied { .. }
+        ));
+        assert_eq!(
+            candidate_builder_job(&child, &facts.candidates),
+            parent
+                .accepted
+                .as_ref()
+                .and_then(|accepted| accepted.by_job.as_ref())
+        );
+    }
+
+    #[test]
+    fn c4_gate_self_modification_with_empty_touched_paths_asks_for_approval() {
+        let mut facts = development_candidate();
+        let current = candidate(&facts);
+        facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == GateId::from("unit"))
+            .unwrap()
+            .implementation_paths = BTreeSet::from(["src/gate.rs".to_owned()]);
+        facts
+            .candidate_touched_paths
+            .insert(current.id.clone(), BTreeSet::new());
+        let reconciled = reconcile_from_facts(&facts);
+        let (evaluations, diagnostics) =
+            evaluate_criteria_with_diagnostics(&facts, &reconciled, &definitions_ok());
+        assert!(diagnostics.iter().any(|item| matches!(
+            item,
+            Diagnostic::GateImplementationTouched { gate, candidate, path }
+                if gate == &GateId::from("unit") && candidate == &current.id && path == "<unknown>"
+        )));
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluations,
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        assert!(producers
+            .0
+            .contains(&Producer::Ask(Question::ApproveGateChange {
+                gate: GateId::from("unit"),
+                candidate: current.id,
+            })));
+    }
+
+    #[test]
+    fn cross_validation_requires_the_configured_independent_review_count() {
+        let mut facts = workflow_facts(
+            WorkflowKind::CrossValidation,
+            KindParams::CrossValidation {
+                required_independent_reviews: 2,
+                independence: IndependenceRequirement::DifferentAgentModel,
+            },
+            1,
+        );
+        let candidate = candidate(&facts);
+        let reconciled = reconcile_from_facts(&facts);
+        let initial = evaluate_criteria(&facts, &reconciled, &definitions_ok())
+            .into_iter()
+            .find(|item| item.id == AcceptanceCriterionId::from("AC-2"))
+            .unwrap()
+            .verdict;
+        assert_eq!(initial, CriterionVerdict::Missing);
+        let mut second = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            })
+            .unwrap()
+            .clone();
+        second.id = EvidenceId::from("second-independent-review");
+        second.origin = JobRef {
+            job: JobId::from("reviewer-b"),
+            attempt: 1,
+        };
+        second.provenance.agent_model.model = "different-model".into();
+        facts.evidence.push(second);
+        let satisfied = evaluate_criteria(&facts, &reconciled, &definitions_ok())
+            .into_iter()
+            .find(|item| item.id == AcceptanceCriterionId::from("AC-2"))
+            .unwrap()
+            .verdict;
+        assert!(matches!(satisfied, CriterionVerdict::Satisfied { .. }));
+        assert_eq!(current_source_from_facts(&facts), Some(candidate.id));
+    }
+
+    #[test]
+    fn generate_select_dispatches_selector_then_asks_for_selection() {
+        let mut facts = workflow_facts(
+            WorkflowKind::GenerateSelect,
+            KindParams::GenerateSelect {
+                generators: 1,
+                selection: crate::workflow::SelectionContract {
+                    selector: "review".into(),
+                    criteria: vec![AcceptanceCriterionId::from("AC-2")],
+                },
+            },
+            1,
+        );
+        let source = candidate(&facts);
+        let review = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            })
+            .unwrap()
+            .clone();
+        let mut selector_job = facts.jobs[0].clone();
+        selector_job.r#ref = review.origin.clone();
+        selector_job.stage = StageId::from("review");
+        facts.jobs.push(selector_job);
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        assert!(producers
+            .0
+            .contains(&Producer::Ask(Question::SelectCandidate {
+                considered: BTreeSet::from([source.id]),
+            })));
+
+        let unmapped = AcceptanceCriterionId::from("AC-unmapped");
+        facts.workflow.params = KindParams::GenerateSelect {
+            generators: 1,
+            selection: crate::workflow::SelectionContract {
+                selector: "review".into(),
+                criteria: vec![unmapped.clone()],
+            },
+        };
+        let reconciled = reconcile_from_facts(&facts);
+        let (_, _, _, _, diagnostics) = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        assert!(
+            diagnostics.contains(&Diagnostic::SelectionCriterionUnmapped {
+                criterion: unmapped,
+            })
+        );
+    }
+
+    #[test]
+    fn comparison_tournament_dispatches_missing_pair_then_asks_for_selection() {
+        let mut facts = workflow_facts(
+            WorkflowKind::CompareTournament,
+            KindParams::CompareTournament {
+                comparisons: ComparisonSchedule::RoundRobin,
+            },
+            2,
+        );
+        let first = facts.candidates[0].clone();
+        let second = facts.candidates[1].clone();
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        assert!(producers.0.iter().any(|producer| matches!(producer,
+            Producer::Stage { stage, input: StageInput::Spec, .. } if stage == &StageId::from("review")
+        )));
+
+        facts
+            .evidence
+            .push(preferred_evidence(&facts, &first, &second));
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &TestGit::default(),
+            &DeterministicFallback,
+        );
+        let winner = if first.id < second.id {
+            first.id.clone()
+        } else {
+            second.id.clone()
+        };
+        assert!(producers.0.iter().any(|producer| matches!(producer,
+            Producer::Ask(Question::SelectCandidate { considered }) if considered == &BTreeSet::from([winner.clone()])
+        )));
+    }
+
+    fn resync_facts() -> ClaimFacts {
+        let mut facts = development_candidate();
+        facts.evidence.retain(|evidence| {
+            !evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        });
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::Resync);
+        facts
+    }
+
+    #[derive(Clone, Default)]
+    struct TestGit {
+        tip: Option<CommitId>,
+        history: BTreeSet<CommitId>,
+        candidate_commits: Vec<(CandidateIdentity, CommitId)>,
+        conflicts: bool,
+    }
+
+    impl GitHistoryPort for TestGit {
+        fn tip(&self, _repo: &crate::ids::RepoId, _branch: &crate::ids::BranchName) -> CommitId {
+            self.tip.clone().expect("test Git has a target tip")
+        }
+
+        fn contains(
+            &self,
+            _repo: &crate::ids::RepoId,
+            _branch: &crate::ids::BranchName,
+            commit: &CommitId,
+        ) -> bool {
+            self.history.contains(commit)
+        }
+
+        fn tree_of(&self, _commit: &CommitId) -> Option<TreeId> {
+            None
+        }
+
+        fn parents(&self, _commit: &CommitId) -> Option<Vec<CommitId>> {
+            None
+        }
+
+        fn relation_to_tip(
+            &self,
+            _repo: &crate::ids::RepoId,
+            _branch: &crate::ids::BranchName,
+            commit: &CommitId,
+        ) -> crate::ports::Relation {
+            if self.tip.as_ref() == Some(commit) {
+                crate::ports::Relation::IsTip
+            } else if self.history.contains(commit) {
+                crate::ports::Relation::Ancestor
+            } else {
+                crate::ports::Relation::NotInHistory
+            }
+        }
+
+        fn merge_preview(
+            &self,
+            _target: &TargetTip,
+            _source: &CommitId,
+            _strategy: MergeStrategy,
+        ) -> MergePreview {
+            MergePreview {
+                result_tree: TreeId::from("preview-tree"),
+                conflicts: if self.conflicts {
+                    vec![ConflictHunk {
+                        file: "src/lib.rs".into(),
+                        start: 1,
+                        end: 1,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+
+        fn find_by_expected_result(
+            &self,
+            _repo: &crate::ids::RepoId,
+            _branch: &crate::ids::BranchName,
+            _expected_target: &CommitId,
+            _expected_source: Option<&CommitId>,
+            _strategy: MergeStrategy,
+            _expected: &ExpectedResult,
+        ) -> Option<CommitId> {
+            None
+        }
+
+        fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId> {
+            self.candidate_commits
+                .iter()
+                .find(|(identity, _)| identity == candidate)
+                .map(|(_, commit)| commit.clone())
+        }
+
+        fn resolution_diff(&self, _auto_merge: &TreeId, _resolved: &TreeId) -> ResolutionDiff {
+            ResolutionDiff {
+                regions: Vec::new(),
+            }
+        }
+    }
+
+    fn target_history() -> (TestGit, CommitId, CommitId, CommitId) {
+        let facts = development_candidate();
+        let t0 = CommitId::from("T0");
+        let t1 = CommitId::from("T1");
+        let candidate = &facts.candidates[0];
+        let CandidateIdentity::Git {
+            tree,
+            base,
+            work_diff,
+        } = &candidate.identity
+        else {
+            unreachable!("fixture source is Git")
+        };
+        assert_eq!(base, &t0);
+        let source = CommitId::from("source-commit");
+        let git = TestGit {
+            tip: Some(t1.clone()),
+            history: BTreeSet::from([t0.clone(), t1.clone()]),
+            candidate_commits: vec![(
+                CandidateIdentity::Git {
+                    tree: tree.clone(),
+                    base: base.clone(),
+                    work_diff: work_diff.clone(),
+                },
+                source.clone(),
+            )],
+            conflicts: false,
+        };
+        (git, source, t0, t1)
+    }
+
+    #[test]
+    fn c2_resync_requires_moved_base_base_sensitive_criterion_clean_preview_and_authority() {
+        let (git, source_commit, t0, t1) = target_history();
+        let facts = resync_facts();
+        let derivation = derive_next_step(&facts, &git, &DeterministicFallback);
+        assert!(matches!(derivation, Derivation::Continue(step)
+            if step.actions().iter().any(|action| matches!(action,
+                NextAction::GitOperation(GitOperationIntent::Resync { source, source_commit: actual, new_base })
+                    if source == &facts.candidates[0].id && actual == &source_commit && new_base.commit == t1
+            ))
+        ));
+
+        let mut no_authority = facts.clone();
+        no_authority
+            .authorization
+            .allowed_git_operations
+            .remove(&GitOperationKind::Resync);
+        assert!(
+            !matches!(derive_next_step(&no_authority, &git, &DeterministicFallback),
+                Derivation::Continue(step) if step.actions().iter().any(|action| matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { .. })))
+            )
+        );
+        let mut no_base_sensitive_work = facts.clone();
+        no_base_sensitive_work
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id == GateId::from("unit"))
+            .unwrap()
+            .evidence_surfaces = BTreeSet::from([Surface::WorkDiff, Surface::Spec]);
+        assert!(
+            !matches!(derive_next_step(&no_base_sensitive_work, &git, &DeterministicFallback),
+                Derivation::Continue(step) if step.actions().iter().any(|action| matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { .. })))
+            )
+        );
+
+        let mut conflicted_git = git.clone();
+        conflicted_git.conflicts = true;
+        assert!(
+            !matches!(derive_next_step(&facts, &conflicted_git, &DeterministicFallback),
+                Derivation::Continue(step) if step.actions().iter().any(|action| matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { .. })))
+            )
+        );
+
+        let mut unchanged_git = git;
+        unchanged_git.tip = Some(t0);
+        assert!(
+            !matches!(derive_next_step(&facts, &unchanged_git, &DeterministicFallback),
+                Derivation::Continue(step) if step.actions().iter().any(|action| matches!(action, NextAction::GitOperation(GitOperationIntent::Resync { .. })))
+            )
         );
     }
 }

@@ -23,6 +23,9 @@ pub fn fixture() -> Fixture {
         &facts.claim.target_branch,
         "fixture-target",
     );
+    for source in facts.gate_sources.values_mut() {
+        *source = tip.clone();
+    }
     facts.merge_queue.current_tip = tip.clone();
     facts.merge_queue.position = None;
     facts.merge_queue.is_head = false;
@@ -51,7 +54,7 @@ pub fn assert_paths(facts: &ClaimFacts, git: &SimGit, judgment: &dyn JudgmentPor
         facts.merge_queue.current_tip,
         "SimGit and ClaimFacts must share the current target tip"
     );
-    let stored = thala_testkit::builders::assert_both_paths(facts, judgment);
+    let stored = thala_testkit::builders::assert_both_paths_with_git(facts, git, judgment);
     let simulated = thala_domain::next_step::derive_next_step(facts, git, judgment);
     match (&simulated, &stored) {
         (Derivation::Close(left), Derivation::Close(right)) => assert_eq!(left, right),

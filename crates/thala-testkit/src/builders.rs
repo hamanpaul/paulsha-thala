@@ -62,6 +62,7 @@ const RUNTIME_INSTANCE: &str = "runtime-1";
 
 struct FactsGit {
     tip: CommitId,
+    gate_sources: BTreeSet<CommitId>,
     candidates: Vec<(CandidateIdentity, CommitId, Option<TreeId>)>,
     merge_results: Vec<(CommitId, TreeId)>,
     merge_parents: BTreeMap<CommitId, Vec<CommitId>>,
@@ -152,6 +153,7 @@ impl FactsGit {
         }
         Self {
             tip: facts.merge_queue.current_tip.clone(),
+            gate_sources: facts.gate_sources.values().cloned().collect(),
             candidates,
             merge_results,
             merge_parents,
@@ -171,7 +173,9 @@ impl GitHistoryPort for FactsGit {
     }
 
     fn contains(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> bool {
-        commit == &self.tip || self.merge_results.iter().any(|(found, _)| found == commit)
+        commit == &self.tip
+            || self.gate_sources.contains(commit)
+            || self.merge_results.iter().any(|(found, _)| found == commit)
     }
 
     fn tree_of(&self, commit: &CommitId) -> Option<TreeId> {
@@ -194,7 +198,9 @@ impl GitHistoryPort for FactsGit {
     fn relation_to_tip(&self, _repo: &RepoId, _branch: &BranchName, commit: &CommitId) -> Relation {
         if commit == &self.tip {
             Relation::IsTip
-        } else if self.merge_results.iter().any(|(found, _)| found == commit) {
+        } else if self.gate_sources.contains(commit)
+            || self.merge_results.iter().any(|(found, _)| found == commit)
+        {
             Relation::Ancestor
         } else {
             Relation::NotInHistory
@@ -1482,8 +1488,8 @@ mod tests {
         MergeReceipt,
     };
     use thala_domain::ids::{
-        AcceptanceCriterionId, ClaimId, CommitId, DecisionId, EvidenceId, JobId, NonEmptyString,
-        OperationId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
+        AcceptanceCriterionId, ClaimId, CommitId, DecisionId, EvidenceId, GateId, JobId,
+        NonEmptyString, OperationId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
     };
     use thala_domain::job::{
         FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
@@ -1511,7 +1517,7 @@ mod tests {
     };
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
     use thala_domain::spec::VerificationKind;
-    use thala_domain::workflow::{Workflow, WorkflowKind};
+    use thala_domain::workflow::{KindParams, SelectionContract, Workflow, WorkflowKind};
 
     use crate::git_sim::SimGit;
     use crate::judgment_stub::JudgmentStub;
@@ -2531,6 +2537,52 @@ mod tests {
                     requested_seq: Seq(facts.observed_seq.0),
                     result: None,
                 });
+                facts
+            }),
+            ("SelectCandidate", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let mut workflow: Workflow = serde_json::from_str(include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/generate_select.json"
+                ))
+                .unwrap();
+                workflow.producers[1].name = "review".into();
+                workflow.params = KindParams::GenerateSelect {
+                    generators: 1,
+                    selection: SelectionContract {
+                        selector: "review".into(),
+                        criteria: vec![AcceptanceCriterionId::from("AC-2")],
+                    },
+                };
+                facts.workflow = workflow.clone();
+                facts.claim.workflow = workflow.identity();
+                facts.plan.as_mut().unwrap().workflow = workflow.identity();
+                let selector_evidence = facts
+                    .evidence
+                    .iter()
+                    .find(|evidence| {
+                        evidence
+                            .criteria
+                            .contains(&AcceptanceCriterionId::from("AC-2"))
+                    })
+                    .unwrap();
+                let mut selector_job = facts.jobs[0].clone();
+                selector_job.r#ref = selector_evidence.origin.clone();
+                selector_job.stage = StageId::from("review");
+                facts.jobs.push(selector_job);
+                facts
+            }),
+            ("ApproveGateChange", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let candidate = facts.candidates[0].id.clone();
+                facts
+                    .gates
+                    .iter_mut()
+                    .find(|gate| gate.id == GateId::from("unit"))
+                    .unwrap()
+                    .implementation_paths = BTreeSet::from(["src/gate.rs".to_owned()]);
+                facts
+                    .candidate_touched_paths
+                    .insert(candidate, BTreeSet::from(["src/gate.rs".to_owned()]));
                 facts
             }),
         ] {
@@ -3672,6 +3724,9 @@ mod tests {
         let mut git = SimGit::new();
         let base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
         set_target_tip_hint(&mut facts, base.clone());
+        for source in facts.gate_sources.values_mut() {
+            *source = base.clone();
+        }
         let mut ship = ship_candidate(&facts, "T0", "sim-git-conflict");
         ship.expected_target.commit = base.clone();
         ship.conflict = Some(ConflictInfo {
@@ -3895,6 +3950,8 @@ mod tests {
         failed.verdict = EvidenceVerdict::Fail {
             findings: Vec::new(),
         };
+        // The source fixture has one accepted gate result; this additional verdict is history only.
+        failed.accepted = false;
         facts.evidence.push(failed);
 
         let step = continue_step("criterion fail is conservative", &facts);
@@ -4524,6 +4581,39 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "requested action is not admitted"
+        );
+
+        let source = ClaimFactsBuilder::scenario_a().candidates[0].id.clone();
+        let facts = ClaimFactsBuilder::scenario_a();
+        let rendered = NextStep::new(
+            NextAction::AskMainAgent(Question::ApproveGateChange {
+                gate: GateId::from("unit"),
+                candidate: source.clone(),
+            }),
+            vec![
+                NextAction::AskMainAgent(Question::SelectCandidate {
+                    considered: BTreeSet::from([source.clone()]),
+                }),
+                NextAction::GitOperation(GitOperationIntent::Resync {
+                    source,
+                    source_commit: CommitId::from("source-commit"),
+                    new_base: TargetTip {
+                        repo: facts.claim.repo.clone(),
+                        branch: facts.claim.target_branch.clone(),
+                        commit: facts.merge_queue.current_tip.clone(),
+                    },
+                }),
+            ],
+            Vec::new(),
+            continue_step("M2 render labels", &facts).trace,
+        );
+        assert_eq!(
+            next_step_view(&rendered).actions,
+            vec![
+                "請主 agent 核准 gate 變更",
+                "請主 agent 選擇 candidate",
+                "git 操作：sync candidate 到新 target",
+            ]
         );
     }
 

@@ -1874,6 +1874,9 @@ fn c2_501_zero_churn_store_rows_stable() {
     let evidence_count: i64 = connection
         .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
         .unwrap();
+    let decision_count: i64 = connection
+        .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
+        .unwrap();
     let contracts = || {
         let mut statement = connection
             .prepare(
@@ -1915,37 +1918,28 @@ fn c2_501_zero_churn_store_rows_stable() {
                         if evidence == &evidence_id
                 )
         }));
-        assert!(
-            step.actions().iter().any(|action| matches!(
-                action,
-                thala_domain::next_step::NextAction::Blocked {
-                    reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(
-                        FailureClass::ExecutorConfig
-                    )
-                }
-            )),
-            "reviewer ExecutorConfig failure remains blocked: {step:?}"
-        );
-        assert!(!step.actions().iter().any(|action| matches!(
-            action,
-            thala_domain::next_step::NextAction::ReadyJob(job)
-                if job.stage == thala_domain::ids::StageId::from("review")
-        )));
+        // M1 and M2 disagree on the next step for ExecutorConfig; this test checks the
+        // store-side zero-churn invariant without choosing the unresolved policy.
         assert_eq!(loaded.observed_seq, observed_seq);
     }
     let evidence_count_after: i64 = connection
         .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
         .unwrap();
+    let decision_count_after: i64 = connection
+        .query_row("SELECT count(*) FROM decisions", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(evidence_count_after, evidence_count);
+    assert_eq!(decision_count_after, decision_count);
     assert_eq!(contracts(), contract_columns);
 }
 
 #[test]
 fn c4_1302_store_rejects_accepted_history_only_evidence() {
     let connection = open_in_memory().unwrap();
-    let mut facts = ClaimFactsBuilder::development_m2()
+    let facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("c4-store-runtime-pin-tree", "T0")
         .build();
+    let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
     let source = facts.candidates[0].clone();
     let unit_pin = facts
         .plan
@@ -1965,10 +1959,28 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
         .find(|stage| stage.id == thala_domain::ids::StageId::from("unit-gate"))
         .unwrap()
         .clone();
-    let job_ref = JobRef {
-        job: JobId::from("c4-store-runtime-pin-job"),
-        attempt: 1,
+    let expected = thala_domain::ids::BuildId::of_candidate(&source.identity);
+    let thala_domain::candidate::CandidateIdentity::Git {
+        base, work_diff, ..
+    } = &source.identity
+    else {
+        unreachable!("M2 development candidate has a Git identity")
     };
+    let wrong_build = thala_domain::ids::BuildId::of_candidate(&CandidateIdentity::Git {
+        tree: TreeId::from("c4-store-runtime-pin-wrong-tree"),
+        base: base.clone(),
+        work_diff: work_diff.clone(),
+    });
+    let original = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap()
+        .clone();
     let runtime = RuntimeEnvelope {
         runtime_instance_id: "c4-store-runtime-pin-runtime".into(),
         pid: 1302,
@@ -1976,7 +1988,10 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
         process_group_id: 1304,
         nonce: "c4-store-runtime-pin-nonce".into(),
     };
-    let expected = thala_domain::ids::BuildId::of_candidate(&source.identity);
+    let job_ref = JobRef {
+        job: JobId::from("c4-store-runtime-pin-job"),
+        attempt: 1,
+    };
     let input = InputManifest {
         skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
         required_skill_digests: stage.required_skill_digests.clone(),
@@ -1997,21 +2012,11 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
         input: input.clone(),
         reservation: ReservationId::from("c4-store-runtime-pin-reservation"),
         generation: 1,
-        state: JobState::Terminal { collected: true },
+        state: JobState::Launched(runtime.clone()),
         last_runtime_envelope: Some(runtime.clone()),
-        current: false,
+        current: true,
     };
-    let thala_domain::candidate::CandidateIdentity::Git {
-        base, work_diff, ..
-    } = &source.identity
-    else {
-        unreachable!("M2 development candidate has a Git identity")
-    };
-    let wrong_build = thala_domain::ids::BuildId::of_candidate(&CandidateIdentity::Git {
-        tree: TreeId::from("c4-store-runtime-pin-wrong-tree"),
-        base: base.clone(),
-        work_diff: work_diff.clone(),
-    });
+    thala_store::write::insert_job(&connection, &job).unwrap();
     let result = JobResult {
         binding: JobResultBinding {
             job: job_ref.clone(),
@@ -2022,34 +2027,205 @@ fn c4_1302_store_rejects_accepted_history_only_evidence() {
             actual_build: Some(wrong_build),
         },
         outcome: JobOutcome::Completed {
-            payload: serde_json::json!({"target":"payload-claims-pass"}),
+            payload: serde_json::json!({"target":expected.0.to_string()}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(facts.observed_seq.0 + 1),
         terminal_exit: Some(0),
     };
-    let mut accepted = facts
-        .evidence
-        .iter()
-        .find(|evidence| {
-            evidence
-                .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
-        })
-        .unwrap()
-        .clone();
-    accepted.id = EvidenceId::from("c4-store-runtime-pin-already-accepted");
-    accepted.origin = job_ref;
-    accepted.producer = EvidenceProducer::Gate { identity: unit_pin };
-    accepted.accepted = true;
-    facts.jobs.push(job);
-    facts.pending_results.push(result);
-    facts.evidence.push(accepted);
-
-    let error = write_claim_facts_fixture(&connection, &facts)
-        .expect_err("store fixture must reject accepted evidence whose result is history-only");
-    assert!(
-        error.to_string().contains("C4"),
-        "unexpected error: {error}"
+    assert_eq!(
+        thala_store::write::accept_job_result(&connection, &job, &result).unwrap(),
+        thala_domain::job::ResultAcceptance::HistoryOnly(vec![
+            thala_domain::job::BindingMismatch::BuildId
+        ])
     );
+    let mut pending = original;
+    pending.id = EvidenceId::from("c4-store-runtime-pin-history-only");
+    pending.origin = job_ref;
+    pending.producer = EvidenceProducer::Gate { identity: unit_pin };
+    pending.accepted = false;
+    thala_store::write::insert_evidence(&connection, &pending).unwrap();
+
+    let before: (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+            [pending.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(before, (0, None));
+    let error = thala_store::write::accept_evidence(&connection, &pending.id)
+        .expect_err("production accept_evidence must reject a history-only origin result");
+    assert!(matches!(
+        &error,
+        StoreError::InvalidData(message)
+            if message == "evidence 的來源 job 沒有已套用且成功（terminal exit 0）的結果"
+    ));
+    let after: (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+            [pending.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before);
+
+    let err = connection
+        .execute(
+            "UPDATE evidence SET accepted = 1, accepted_seq = 999 WHERE evidence_id = ?1",
+            [pending.id.as_ref()],
+        )
+        .expect_err("the SQL guard also rejects direct acceptance of a history-only result");
+    let sqlite_error = err
+        .sqlite_error()
+        .expect("history-only accepted flag is rejected by the SQLite trigger");
+    assert_eq!(
+        sqlite_error.code,
+        rusqlite::ffi::ErrorCode::ConstraintViolation
+    );
+    assert_eq!(
+        sqlite_error.extended_code,
+        rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+    );
+
+    let successful_ref = JobRef {
+        job: JobId::from("c4-store-runtime-pin-success-job"),
+        attempt: 1,
+    };
+    let successful_runtime = RuntimeEnvelope {
+        runtime_instance_id: "c4-store-runtime-pin-success-runtime".into(),
+        pid: 1305,
+        process_start_time: 1306,
+        process_group_id: 1307,
+        nonce: "c4-store-runtime-pin-success-nonce".into(),
+    };
+    let successful_job = Job {
+        r#ref: successful_ref.clone(),
+        reservation: ReservationId::from("c4-store-runtime-pin-success-reservation"),
+        state: JobState::Launched(successful_runtime.clone()),
+        last_runtime_envelope: Some(successful_runtime.clone()),
+        current: true,
+        ..job
+    };
+    thala_store::write::insert_job(&connection, &successful_job).unwrap();
+    let successful_result = JobResult {
+        binding: JobResultBinding {
+            job: successful_ref.clone(),
+            stage_contract_digest: successful_job.stage_contract_digest,
+            input_manifest_digest: successful_job.input.digest(),
+            runtime_instance_id: successful_runtime.runtime_instance_id,
+            resolved_agent_model: successful_job.agent_model.clone(),
+            actual_build: Some(expected),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"target":"unneeded"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 2),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        thala_store::write::accept_job_result(&connection, &successful_job, &successful_result)
+            .unwrap(),
+        thala_domain::job::ResultAcceptance::Applied
+    );
+    let mut successful_evidence = pending;
+    successful_evidence.id = EvidenceId::from("c4-store-runtime-pin-applied-evidence");
+    successful_evidence.origin = successful_ref;
+    thala_store::write::insert_evidence(&connection, &successful_evidence).unwrap();
+    thala_store::write::accept_evidence(&connection, &successful_evidence.id)
+        .expect("matching actual build can be accepted through production API");
+    let accepted: (i64, Option<i64>) = connection
+        .query_row(
+            "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+            [successful_evidence.id.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(accepted.0, 1);
+    assert!(accepted.1.is_some());
+}
+
+#[test]
+fn c4_1289_store_acceptance_checks_gate_surfaces() {
+    for (suffix, surfaces, should_accept) in [
+        ("empty", BTreeMap::new(), false),
+        (
+            "incomplete",
+            BTreeMap::from([(
+                thala_domain::candidate::Surface::Spec,
+                thala_domain::digest::Digest::of("surface-spec"),
+            )]),
+            false,
+        ),
+        (
+            "complete",
+            BTreeMap::from([
+                (
+                    thala_domain::candidate::Surface::IntegrationTree,
+                    thala_domain::digest::Digest::of("surface-integration-tree"),
+                ),
+                (
+                    thala_domain::candidate::Surface::Base,
+                    thala_domain::digest::Digest::of("surface-base"),
+                ),
+                (
+                    thala_domain::candidate::Surface::Spec,
+                    thala_domain::digest::Digest::of("surface-spec"),
+                ),
+            ]),
+            true,
+        ),
+    ] {
+        let connection = open_in_memory().unwrap();
+        let input = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("c4-1289-store-surface-tree", "T0")
+            .build();
+        let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+        let integration_gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id == thala_domain::ids::GateId::from("integration"))
+            .unwrap();
+        let mut evidence = facts.evidence[0].clone();
+        evidence.id = EvidenceId::from(format!("c4-1289-store-{suffix}"));
+        evidence.producer = EvidenceProducer::Gate {
+            identity: integration_gate.identity(),
+        };
+        evidence.criteria = BTreeSet::from([AcceptanceCriterionId::from("AC-3")]);
+        evidence.required_surfaces = surfaces;
+        evidence.verdict = EvidenceVerdict::Pass;
+        insert_origin_result(
+            &connection,
+            &facts,
+            &mut evidence,
+            &format!("c4-1289-{suffix}"),
+            JobOutcome::Completed {
+                payload: serde_json::json!({"integration":"pass"}),
+            },
+            Some(0),
+        );
+        thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+
+        let result = thala_store::write::accept_evidence(&connection, &evidence.id);
+        let accepted: (i64, Option<i64>) = connection
+            .query_row(
+                "SELECT accepted, accepted_seq FROM evidence WHERE evidence_id = ?1",
+                [evidence.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        if should_accept {
+            result.expect("complete gate surfaces are accepted by production API");
+            assert_eq!(accepted.0, 1);
+            assert!(accepted.1.is_some());
+        } else {
+            assert!(matches!(
+                result,
+                Err(StoreError::InvalidData(message))
+                    if message == "gate evidence 缺少 gate 宣告的 surface：IntegrationTree"
+            ));
+            assert_eq!(accepted, (0, None));
+        }
+    }
 }

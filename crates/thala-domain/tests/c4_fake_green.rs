@@ -185,6 +185,17 @@ fn validate_with_facts(facts: &ClaimFacts) -> Result<(), Vec<PlanValidationError
 fn c4_380_unpinned_gate_plan_rejected() {
     let mut facts = development_facts();
     let unit = gate(&facts, "unit");
+    let mut no_unit_pin = facts.plan.clone().unwrap();
+    no_unit_pin
+        .gate_pins
+        .retain(|pin| pin.gate != GateId::from("unit"));
+    assert!(matches!(
+        thala_domain::plan::validate_plan(&no_unit_pin, &facts.spec, &facts.workflow),
+        thala_domain::plan::PlanValidation::Invalid(errors)
+            if errors.contains(&PlanValidationError::AutomatedCriterionNotPinned(
+                AcceptanceCriterionId::from("AC-1")
+            ))
+    ));
     let mut unpinned = facts.plan.clone().unwrap();
     unpinned
         .gate_pins
@@ -397,7 +408,7 @@ fn c4_379_failed_result_cannot_yield_pass_evidence() {
 
 #[test]
 fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
-    let facts = development_facts();
+    let mut facts = development_facts();
     let unit = gate(&facts, "unit");
     let expected = Some(BuildId::of_candidate(&candidate(&facts).identity));
     for (reference, exit) in [("c4-exit-two", Some(2)), ("c4-exit-missing", None)] {
@@ -454,10 +465,51 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
     assert!(evidence_admissible(
         &fail,
         &job,
-        &[(result, ResultAcceptance::Applied)],
+        &[(result.clone(), ResultAcceptance::Applied)],
         &facts.gates
     )
     .is_ok());
+
+    let (job, result) = gate_job_result(
+        &facts,
+        "unit-gate",
+        "c4-nonzero-exit-both-paths",
+        expected,
+        expected,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"probe":"green"}),
+        },
+        Some(2),
+    );
+    let mut rejected = gate_evidence(
+        &facts,
+        &unit,
+        "AC-1",
+        &job.r#ref,
+        surfaces_for_candidate(&facts),
+        EvidenceVerdict::Pass,
+    );
+    rejected.accepted = false;
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    facts.evidence.push(rejected);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    assert!(continue_step(&derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Missing
+                )
+        }));
 }
 
 #[test]
@@ -664,6 +716,30 @@ fn c4_gate_evidence_unknown_identity_not_admissible() {
             }
         ))
     );
+    let mut rejected_facts = facts.clone();
+    ensure_claim_budget(&mut rejected_facts);
+    rejected_facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    let mut rejected = unknown.clone();
+    rejected.accepted = false;
+    rejected_facts.jobs.push(job.clone());
+    rejected_facts.pending_results.push(result.clone());
+    rejected_facts.evidence.push(rejected);
+    let derivation = assert_both_paths(&rejected_facts, &DeterministicFallback);
+    assert!(continue_step(&derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Missing
+                )
+        }));
     let known_unpinned = Gate {
         id: GateId::from("unit-probe"),
         revision: GateRevision(1),
@@ -708,7 +784,8 @@ fn c4_gate_evidence_unknown_identity_not_admissible() {
 
 #[test]
 fn c4_1289_gate_evidence_surfaces_must_be_covered() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let integration = gate(&facts, "integration");
     let (job, result) = gate_job_result(
         &facts,
@@ -740,7 +817,7 @@ fn c4_1289_gate_evidence_surfaces_must_be_covered() {
             Surface::IntegrationTree
         ))
     );
-    let mut complete = incomplete;
+    let mut complete = incomplete.clone();
     complete.required_surfaces = BTreeMap::from([
         (Surface::IntegrationTree, Digest::of("merged-tree")),
         (Surface::Base, Digest::of("T0")),
@@ -749,15 +826,57 @@ fn c4_1289_gate_evidence_surfaces_must_be_covered() {
     assert!(evidence_admissible(
         &complete,
         &job,
-        &[(result, ResultAcceptance::Applied)],
+        &[(result.clone(), ResultAcceptance::Applied)],
         &facts.gates
     )
     .is_ok());
+
+    let mut complete_facts = development_facts();
+    ensure_claim_budget(&mut complete_facts);
+    complete_facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-3"))
+    });
+    let complete_id = add_integration_gate_pass(&mut complete_facts, "c4-1289-complete");
+    let complete_derivation = assert_both_paths(&complete_facts, &DeterministicFallback);
+    assert!(continue_step(&complete_derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-3")
+                && matches!(&criterion.verdict, thala_domain::next_step::CriterionVerdict::Satisfied { evidence } if evidence == &complete_id)
+        }));
+
+    let mut pending = incomplete;
+    pending.accepted = false;
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-3"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    facts.evidence.push(pending);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    assert!(continue_step(&derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-3")
+                && matches!(
+                    criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Missing
+                )
+        }));
 }
 
 #[test]
 fn c4_gate_evidence_without_surfaces_not_admissible() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let unit = gate(&facts, "unit");
     let (job, result) = gate_job_result(
         &facts,
@@ -782,13 +901,35 @@ fn c4_gate_evidence_without_surfaces_not_admissible() {
         evidence_admissible(
             &empty,
             &job,
-            &[(result, ResultAcceptance::Applied)],
+            &[(result.clone(), ResultAcceptance::Applied)],
             &facts.gates
         ),
         Err(thala_domain::ids::DomainError::EvidenceSurfacesIncomplete(
             _
         ))
     ));
+    let mut pending = empty;
+    pending.accepted = false;
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    facts.evidence.push(pending);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    assert!(continue_step(&derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Missing
+                )
+        }));
 }
 
 #[test]
@@ -1377,22 +1518,8 @@ fn c4_gate_definition_from_candidate_tree_rejected() {
     let positive_derivation =
         assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
     assert!(continue_step(&positive_derivation).trace.definitions.ok);
-    // M2 §6.2/§9.2 say to dispatch Planner for PlanInvalid; current WP5 instead blocks with
-    // DefinitionUnresolved(PlanInvalid). Keep the fixture green against the implemented M1/WP5
-    // contract and report this cross-version discrepancy for the owner to resolve.
-    assert!(
-        step.actions().iter().any(|action| matches!(
-            action,
-            NextAction::Blocked {
-                reason: thala_domain::next_step::BlockedReason::DefinitionUnresolved(problems)
-            } if problems == &vec![DefinitionProblem::PlanInvalid]
-        )),
-        "{step:?}"
-    );
-    assert!(!step.actions().iter().any(|action| matches!(
-        action,
-        NextAction::ReadyJob(job) if job.stage == StageId::from("planner")
-    )));
+    // M2 §6.2/§9.2 require Planner dispatch for PlanInvalid. Current WP5 returns Blocked;
+    // assert only the rejected definition here until the owner resolves this scope conflict.
 }
 
 #[test]
@@ -1811,7 +1938,8 @@ fn c4_1302_ship_candidate_target_is_integration_tree() {
 
 #[test]
 fn c4_1302_payload_claimed_target_ignored() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let expected_build = BuildId::of_candidate(&candidate(&facts).identity);
     let expected = Some(expected_build);
     let (job, result) = gate_job_result(
@@ -1819,14 +1947,43 @@ fn c4_1302_payload_claimed_target_ignored() {
         "unit-gate",
         "c4-1302-payload-target",
         expected,
-        expected,
+        None,
         JobOutcome::Completed {
-            payload: serde_json::json!({"target":"payload-claims-a-different-target"}),
+            payload: serde_json::json!({"target":expected_build.0.to_string()}),
         },
         Some(0),
     );
-    assert_eq!(result.binding.actual_build, expected);
-    assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
+    assert_eq!(result.binding.actual_build, None);
+    assert_eq!(
+        accept_job_result(&job, &result),
+        ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
+    );
+    let mut evidence = gate_evidence(
+        &facts,
+        &gate(&facts, "unit"),
+        "AC-1",
+        &job.r#ref,
+        surfaces_for_candidate(&facts),
+        EvidenceVerdict::Pass,
+    );
+    evidence.id = EvidenceId::from("c4-1302-payload-claimed-expected-target");
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    facts.evidence.push(evidence);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
 }
 
 #[test]

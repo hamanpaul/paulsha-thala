@@ -1299,7 +1299,7 @@ fn assert_both_paths_inner(
         thala_store::write::insert_snapshot(&connection, snapshot)
             .expect("insert immutable historical snapshot");
     }
-    let expected = fixture_writer::write_claim_facts_fixture_for_both_paths(&connection, &back)
+    let mut expected = fixture_writer::write_claim_facts_fixture_for_both_paths(&connection, &back)
         .expect("write fixture facts");
     let mut stored = thala_store::facts::load_claim_facts(&connection, &expected.claim.id)
         .expect("load fixture facts");
@@ -1368,6 +1368,9 @@ fn assert_both_paths_inner(
         stored.evidence_seq, evidence_rows,
         "evidence_seq must match evidence.created_seq rows"
     );
+    // §6.3-1／§13.8 wp5-dev-02：evidence_seq 由 store 發號；pure 路的 facts 必須帶同一份 seq，
+    // 否則 pure 走 M1 推定鏈、stored 走 seq，「最新 verdict」會分歧。
+    expected.evidence_seq = evidence_rows.clone();
     assert_eq!(
         stored.candidate_touched_paths, back.candidate_touched_paths,
         "candidate touched paths must come from input facts"
@@ -3834,6 +3837,10 @@ mod tests {
         let mut git = SimGit::new();
         let base = git.create_branch(&facts.claim.repo, &facts.claim.target_branch, "target");
         set_target_tip_hint(&mut facts, base.clone());
+        // §13.8 wp5-dev-05：直接用 SimGit 推導時，gate 來源必須是 SimGit 歷史上的 commit。
+        for source in facts.gate_sources.values_mut() {
+            *source = base.clone();
+        }
         let mut ship = ship_candidate(&facts, "T0", "sim-git-conflict");
         ship.expected_target.commit = base.clone();
         ship.conflict = Some(ConflictInfo {
@@ -4058,21 +4065,29 @@ mod tests {
             findings: Vec::new(),
         };
         facts.evidence.push(failed);
+        // §13.8 wp5-dev-10：M2 以 store 發號的 evidence_seq 決定「最新」（§6.3-1），後推入的 Fail 才是最新；
+        // facts 路也明示同一份 seq，讓投影與推導一致。
+        facts.evidence_seq = facts
+            .evidence
+            .iter()
+            .enumerate()
+            .map(|(index, evidence)| (evidence.id.clone(), Seq(index as u64 + 1)))
+            .collect();
 
-        let step = continue_step("criterion fail is conservative", &facts);
+        let step = continue_step("criterion fail is latest", &facts);
         assert!(matches!(
             step.trace
                 .criteria
                 .iter()
                 .find(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"))
                 .map(|criterion| &criterion.verdict),
-            Some(thala_domain::next_step::CriterionVerdict::Satisfied { evidence })
-                if evidence == &EvidenceId::from("ev-unit-1")
+            Some(thala_domain::next_step::CriterionVerdict::Failed { evidence, .. })
+                if evidence == &EvidenceId::from("ac1-fail")
         ));
         assert_eq!(
             workflow_progress(&facts.workflow, &facts),
             WorkflowProgress::Criteria {
-                satisfied: 2,
+                satisfied: 1,
                 total: 3,
             }
         );

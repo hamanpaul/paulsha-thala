@@ -710,6 +710,7 @@ fn s9_m2_updated_named_skill_keeps_plan_and_uses_new_digest_on_launch() {
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("skill-update-source", "T0")
         .build();
+    ensure_claim_budget(&mut facts);
     let original_plan = facts.plan.clone().unwrap();
     let original_jobs = facts.jobs.clone();
     let old_snapshot = facts.snapshots[&SnapshotKind::SkillList].clone();
@@ -776,7 +777,7 @@ fn s9_m2_updated_named_skill_keeps_plan_and_uses_new_digest_on_launch() {
             NextAction::ReadyJob(job) if job.stage == StageId::from("review") => Some(job),
             _ => None,
         })
-        .expect("updated required skill should allow a review job to launch");
+        .unwrap_or_else(|| panic!("updated required skill should allow a review job to launch: {:?}", step.actions()));
     assert_eq!(ready_review.input.skill_list_digest, new_list_digest);
     assert_eq!(
         ready_review.input.required_skill_digests,

@@ -1465,8 +1465,7 @@ fn s12_2_row_14_archive_changes_tree_reruns_by_surface() {
     );
 
     assert!(add_admissible_unit_result(&mut facts, &source, "AC-1"));
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &fixture.git, &DeterministicFallback);
+    let derivation = assert_both_paths_with_git(&facts, &fixture.git, &DeterministicFallback);
     let step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => panic!("archive fixture unexpectedly closed: {closure:?}"),
@@ -1721,8 +1720,7 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
         Seq(facts.observed_seq.0 + 4),
     );
     facts.ship_candidates.push(new_ship.clone());
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
+    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let step = common::continue_step(&derivation);
     for expected_stage in ["conventions-gate", "preflight-ci-gate"] {
         assert!(
@@ -1868,11 +1866,7 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
         round_trip, facts,
         "Archive child ref and ship facts round-trip"
     );
-    let derivation = thala_domain::next_step::derive_next_step(
-        &round_trip,
-        &fixture.git,
-        &DeterministicFallback,
-    );
+    let derivation = assert_both_paths_with_git(&round_trip, &fixture.git, &DeterministicFallback);
     assert!(matches!(derivation, Derivation::Continue(_)));
 }
 
@@ -1901,8 +1895,7 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
         reviewer_model(),
     );
 
-    let derivation =
-        thala_domain::next_step::derive_next_step(&facts, &fixture.git, &DeterministicFallback);
+    let derivation = assert_both_paths_with_git(&facts, &fixture.git, &DeterministicFallback);
     let step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -1932,7 +1925,7 @@ fn s12_2_row_14_archive_candidate_review_still_independent() {
         "row-14-same-model-review",
         builder_model(),
     );
-    let same_model_derivation = thala_domain::next_step::derive_next_step(
+    let same_model_derivation = assert_both_paths_with_git(
         &same_model_facts,
         &same_model_fixture.git,
         &DeterministicFallback,
@@ -2064,7 +2057,7 @@ proptest! {
                     )]);
                 }
             }
-            let baseline_derivation = thala_domain::next_step::derive_next_step(&fixture.facts, &fixture.git, &DeterministicFallback);
+            let baseline_derivation = assert_both_paths_with_git(&fixture.facts, &fixture.git, &DeterministicFallback);
             let baseline = archive_property_projection(&fixture.facts, &baseline_derivation);
             let baseline_step = common::continue_step(&baseline_derivation);
             prop_assert!(baseline_step.trace.criteria.iter().any(|criterion|
@@ -2090,7 +2083,7 @@ proptest! {
                 .expect("parent candidate builder job is present");
             candidate_producer.persona = persona;
             candidate_producer.stage = stage.clone();
-            let candidate_producer_derivation = thala_domain::next_step::derive_next_step(
+            let candidate_producer_derivation = assert_both_paths_with_git(
                 &candidate_producer_variant,
                 &fixture.git,
                 &DeterministicFallback,
@@ -2133,16 +2126,14 @@ proptest! {
                     fixture.facts.jobs.push(review_job);
                 }
             }
-            // The ArchiveReceipt-backed case remains canonical in both paths;
-            // vary persona and arbitrary stage on that valid persisted fixture.
-            let path_derivation = thala_domain::next_step::derive_next_step(&fixture.facts, &fixture.git, &DeterministicFallback);
+            // Vary persona and arbitrary stage on the ArchiveReceipt-backed fixture in both paths.
+            let path_derivation = assert_both_paths_with_git(&fixture.facts, &fixture.git, &DeterministicFallback);
             prop_assert_eq!(archive_property_projection(&fixture.facts, &path_derivation), baseline.clone());
 
-            // CandidateOrigin is varied as a domain property input. The store
-            // path above keeps the ArchiveReceipt-owned Archive origin.
+            // Every supported parent-bearing origin must round-trip through both paths.
             child.lineage.origin = archive_test_origin(origin_selector, &source.id, "T0", &builder_ref);
             fixture.facts.candidates.last_mut().unwrap().lineage.origin = child.lineage.origin;
-            let derivation = thala_domain::next_step::derive_next_step(&fixture.facts, &fixture.git, &DeterministicFallback);
+            let derivation = assert_both_paths_with_git(&fixture.facts, &fixture.git, &DeterministicFallback);
             let projection = archive_property_projection(&fixture.facts, &derivation);
             prop_assert_eq!(projection, baseline);
         }
@@ -2721,6 +2712,8 @@ fn s12_2_row_18_gate_self_modification_blocks_only_that_gate() {
 
 #[test]
 fn s12_2_row_19_selection_does_not_change_applicability() {
+    use thala_domain::ids::BuildId;
+
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("row-19-selection")
         .accepted_candidate("row-19-tree-a", "T0")
         .accepted_candidate("row-19-tree-b", "T0")
@@ -2752,6 +2745,29 @@ fn s12_2_row_19_selection_does_not_change_applicability() {
     facts.jobs.push(spec_job);
     let spec_job_index = facts.jobs.len() - 1;
     let spec_job_ref = launch_job(&mut facts, spec_job_index);
+
+    let candidate_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .clone();
+    let mut candidate_job = facts.jobs[0].clone();
+    candidate_job.r#ref = JobRef {
+        job: JobId::from("row-19-candidate-running"),
+        attempt: 1,
+    };
+    candidate_job.stage = candidate_stage.id.clone();
+    candidate_job.persona = candidate_stage.persona;
+    candidate_job.input.candidate_input = Some(source_a.clone());
+    candidate_job.input.expected_build = Some(BuildId::of_candidate(&facts.candidates[0].identity));
+    candidate_job.stage_contract_digest = candidate_stage.contract_digest();
+    facts.jobs.push(candidate_job);
+    let candidate_job_index = facts.jobs.len() - 1;
+    let candidate_job_ref = launch_job(&mut facts, candidate_job_index);
     add_claim_budget(&mut facts, "row-19-selection-budget");
     let baseline_applicability = all_candidate_evidence_applicability(&facts);
     let baseline = assert_both_paths(&facts, &DeterministicFallback);
@@ -2765,6 +2781,17 @@ fn s12_2_row_19_selection_does_not_change_applicability() {
         .reconciled
         .running_current
         .contains(&spec_job_ref));
+    assert!(baseline_step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&candidate_job_ref));
+    let launched_states_before_selection = facts
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.state, JobState::Launched(_)))
+        .map(|job| (job.r#ref.clone(), job.state.clone()))
+        .collect::<Vec<_>>();
     let considered = facts
         .candidates
         .iter()
@@ -2792,15 +2819,23 @@ fn s12_2_row_19_selection_does_not_change_applicability() {
         Some(selected_candidate)
     );
     assert_ne!(step.trace.reconciled.current_source, Some(source_a));
-    assert_eq!(
-        step.trace.reconciled.running_current,
-        baseline_step.trace.reconciled.running_current
-    );
     assert!(step
         .trace
         .reconciled
         .running_current
         .contains(&spec_job_ref));
+    assert!(!step
+        .trace
+        .reconciled
+        .running_current
+        .contains(&candidate_job_ref));
+    let launched_states_after_selection = facts
+        .jobs
+        .iter()
+        .filter(|job| matches!(job.state, JobState::Launched(_)))
+        .map(|job| (job.r#ref.clone(), job.state.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(launched_states_after_selection, launched_states_before_selection);
 }
 
 #[test]

@@ -1,5 +1,3 @@
-use std::process::Command;
-
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
@@ -10,32 +8,13 @@ use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
 use thala_git::fixture::RepoFixture;
 
+#[path = "../src/git_env.rs"]
+mod git_env;
+
 fn git(fixture: &RepoFixture, args: &[&str]) -> std::process::Output {
-    let global_dir = tempfile::tempdir().unwrap();
-    let global = global_dir.path().join("empty-global-config");
-    std::fs::write(&global, []).unwrap();
-    let mut command = Command::new(&fixture.cli.git_bin);
-    command
-        .current_dir(fixture.dir.path())
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &global)
-        .env("HOME", fixture.dir.path())
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        command.env_remove(key);
-    }
+    let (mut command, _global_config) =
+        git_env::isolated_git_command(&fixture.cli.git_bin, fixture.dir.path(), args, &[])
+            .expect("construct isolated test git command");
     command.output().unwrap()
 }
 

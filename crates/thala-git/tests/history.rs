@@ -1,41 +1,23 @@
-use std::process::Command;
-
 use thala_domain::candidate::CandidateIdentity;
 use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationKind};
 use thala_domain::ids::{
     BranchName, ClaimId, CommitId, OperationId, RepoId, Seq, ShipCandidateId, TreeId,
 };
 use thala_domain::ports::{GitHistoryPort, GitOperationPort, Relation};
-use thala_domain::ship_candidate::{DiffRegion, MergeStrategy, ResolutionDiff, TargetTip};
+use thala_domain::ship_candidate::{
+    resolution_within_hunks, ConflictHunk, DiffRegion, MergeStrategy, ResolutionDiff,
+    ResolutionSurface, TargetTip,
+};
 use thala_git::cli::GitCli;
 use thala_git::fixture::RepoFixture;
 
+#[path = "../src/git_env.rs"]
+mod git_env;
+
 fn git(fixture: &RepoFixture, args: &[&str]) -> std::process::Output {
-    let global_dir = tempfile::tempdir().unwrap();
-    let global = global_dir.path().join("empty-global-config");
-    std::fs::write(&global, []).unwrap();
-    let mut command = Command::new(&fixture.cli.git_bin);
-    command
-        .current_dir(fixture.dir.path())
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &global)
-        .env("HOME", fixture.dir.path())
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        command.env_remove(key);
-    }
+    let (mut command, _global_config) =
+        git_env::isolated_git_command(&fixture.cli.git_bin, fixture.dir.path(), args, &[])
+            .expect("construct isolated test git command");
     command.output().unwrap()
 }
 
@@ -230,7 +212,10 @@ fn git_history_resolution_diff_reports_changed_line_ranges() {
     let auto_tree = fixture.cli.tree_of(&auto).unwrap();
     let resolved = fixture.commit_file("src.txt", b"one\nTWO\nthree\n", "resolved");
     let resolved_tree = fixture.cli.tree_of(&resolved).unwrap();
-    let diff = fixture.cli.resolution_diff(&auto_tree, &resolved_tree);
+    let diff = fixture
+        .cli
+        .resolution_diff_checked(&auto_tree, &resolved_tree)
+        .expect("resolution diff command succeeds");
     assert_eq!(
         diff,
         ResolutionDiff {
@@ -241,6 +226,124 @@ fn git_history_resolution_diff_reports_changed_line_ranges() {
             }],
         }
     );
+    assert_eq!(
+        resolution_within_hunks(
+            &diff,
+            &[ConflictHunk {
+                file: "src.txt".into(),
+                start: 2,
+                end: 2,
+            }]
+        ),
+        ResolutionSurface::WithinHunks
+    );
+}
+
+fn resolution_base_tree(fixture: &RepoFixture) -> TreeId {
+    fixture.commit_file(
+        "conflict.txt",
+        b"before\noriginal\nafter\n",
+        "base conflict",
+    );
+    fixture.commit_file("unrelated.bin", &[0, 1, 255], "base binary");
+    fixture.commit_file("tool.sh", b"#!/bin/sh\nexit 0\n", "base script");
+    let head = fixture.commit_file("rename.txt", b"unchanged\n", "base rename target");
+    fixture.cli.tree_of(&head).expect("base tree exists")
+}
+
+fn resolution_commit(fixture: &RepoFixture) -> CommitId {
+    fixture.commit_file(
+        "conflict.txt",
+        b"before\nresolved\nafter\n",
+        "resolve only the conflict hunk",
+    )
+}
+
+fn assert_resolution_not_reused(fixture: &RepoFixture, auto_tree: &TreeId, commit: &CommitId) {
+    let resolved_tree = fixture.cli.tree_of(commit).expect("resolved tree exists");
+    let hunks = [ConflictHunk {
+        file: "conflict.txt".into(),
+        start: 2,
+        end: 2,
+    }];
+    let result = fixture
+        .cli
+        .resolution_diff_checked(auto_tree, &resolved_tree);
+    let within_hunks = result
+        .as_ref()
+        .is_ok_and(|diff| resolution_within_hunks(diff, &hunks) == ResolutionSurface::WithinHunks);
+    assert!(
+        !within_hunks,
+        "resolution with an extra file change must not be reused: {result:?}"
+    );
+}
+
+#[test]
+fn m2_adv_04_resolution_rejects_binary_change_outside_conflict_hunk() {
+    let fixture = RepoFixture::init(false);
+    let auto_tree = resolution_base_tree(&fixture);
+    resolution_commit(&fixture);
+    let commit = fixture.commit_file("unrelated.bin", &[0, 2, 254], "change binary file");
+
+    assert_resolution_not_reused(&fixture, &auto_tree, &commit);
+}
+
+#[test]
+fn m2_adv_04_resolution_rejects_chmod_outside_conflict_hunk() {
+    let fixture = RepoFixture::init(false);
+    let auto_tree = resolution_base_tree(&fixture);
+    resolution_commit(&fixture);
+    let mode = git(&fixture, &["update-index", "--chmod=+x", "--", "tool.sh"]);
+    assert!(mode.status.success(), "stage executable bit: {mode:?}");
+    let commit = git(&fixture, &["commit", "-m", "chmod non-conflict file"]);
+    assert!(commit.status.success(), "commit executable bit: {commit:?}");
+    let commit = fixture
+        .cli
+        .tip(&RepoId::from("repo"), &BranchName::from("main"));
+
+    assert_resolution_not_reused(&fixture, &auto_tree, &commit);
+}
+
+#[test]
+fn m2_adv_04_resolution_rejects_empty_file_outside_conflict_hunk() {
+    let fixture = RepoFixture::init(false);
+    let auto_tree = resolution_base_tree(&fixture);
+    resolution_commit(&fixture);
+    let commit = fixture.commit_file("new-empty.txt", b"", "add an empty file");
+
+    assert_resolution_not_reused(&fixture, &auto_tree, &commit);
+}
+
+#[test]
+fn m2_adv_04_resolution_rejects_rename_outside_conflict_hunk() {
+    let fixture = RepoFixture::init(false);
+    let auto_tree = resolution_base_tree(&fixture);
+    resolution_commit(&fixture);
+    let rename = git(&fixture, &["mv", "rename.txt", "renamed.txt"]);
+    assert!(rename.status.success(), "rename file: {rename:?}");
+    let commit = git(&fixture, &["commit", "-m", "rename non-conflict file"]);
+    assert!(commit.status.success(), "commit rename: {commit:?}");
+    let commit = fixture
+        .cli
+        .tip(&RepoId::from("repo"), &BranchName::from("main"));
+
+    assert_resolution_not_reused(&fixture, &auto_tree, &commit);
+}
+
+#[test]
+fn m2_adv_04_resolution_diff_git_failure_returns_error() {
+    let fixture = RepoFixture::init(false);
+    let resolved = fixture.commit_file("resolved.txt", b"resolved\n", "resolved");
+    let resolved_tree = fixture
+        .cli
+        .tree_of(&resolved)
+        .expect("resolved tree exists");
+
+    let result = fixture
+        .cli
+        .resolution_diff_checked(&TreeId::from("missing-tree"), &resolved_tree);
+
+    assert!(result.is_err(), "git failure must not become an empty diff");
 }
 
 #[test]

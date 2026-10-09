@@ -9,33 +9,15 @@ use thala_domain::ports::GitOperationPort;
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
 use thala_git::fixture::RepoFixture;
 
-fn isolated_git_command(fixture: &RepoFixture, args: &[&str]) -> (Command, tempfile::TempDir) {
-    let global_dir = tempfile::tempdir().unwrap();
-    let global = global_dir.path().join("empty-global-config");
-    std::fs::write(&global, []).unwrap();
-    let mut command = Command::new(&fixture.cli.git_bin);
-    command
-        .current_dir(fixture.dir.path())
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", &global)
-        .env("HOME", fixture.dir.path())
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-    ] {
-        command.env_remove(key);
-    }
-    (command, global_dir)
+#[path = "../src/git_env.rs"]
+mod git_env;
+
+fn isolated_git_command(
+    fixture: &RepoFixture,
+    args: &[&str],
+) -> (Command, tempfile::NamedTempFile) {
+    git_env::isolated_git_command(&fixture.cli.git_bin, fixture.dir.path(), args, &[])
+        .expect("construct isolated test git command")
 }
 
 fn git(fixture: &RepoFixture, args: &[&str]) -> std::process::Output {
@@ -176,6 +158,107 @@ fn git_work_diff_crlf_checkout_same_digest() {
         work_diffs.push(work_diff);
     }
     assert_eq!(work_diffs[0], work_diffs[1]);
+}
+
+#[test]
+fn git_work_diff_ignores_non_default_repo_diff_configuration() {
+    fn fixture_with_candidate() -> (RepoFixture, CommitId, CommitId) {
+        let fixture = RepoFixture::init(false);
+        let base = fixture.commit_file(
+            "scripts/caf\u{e9}.rs",
+            b"alpha\nrepeat\nrepeat\nmarker-a\nrepeat\nrepeat\nmarker-b\nrepeat\nrepeat\nomega\n",
+            "base with non-ascii path",
+        );
+        let commit = fixture.commit_file(
+            "scripts/caf\u{e9}.rs",
+            b"ALPHA\nrepeat\nrepeat\nmarker-a\nrepeat\nREPEAT\nMARKER-B\nrepeat\nrepeat\nOMEGA\n",
+            "candidate with adjacent changes",
+        );
+        (fixture, base, commit)
+    }
+
+    let (default_fixture, default_base, default_commit) = fixture_with_candidate();
+    let (configured_fixture, configured_base, configured_commit) = fixture_with_candidate();
+    assert_eq!(default_base, configured_base);
+    assert_eq!(default_commit, configured_commit);
+
+    for (key, value) in [
+        ("core.quotePath", "false"),
+        ("diff.algorithm", "histogram"),
+        ("diff.indentHeuristic", "false"),
+        ("diff.interHunkContext", "5"),
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.relative", "true"),
+    ] {
+        let configured = git(&configured_fixture, &["config", "--local", key, value]);
+        assert!(configured.status.success(), "set {key}: {configured:?}");
+    }
+
+    let raw_default = git(
+        &default_fixture,
+        &[
+            "diff-tree",
+            "-p",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--full-index",
+            default_base.as_ref(),
+            default_commit.as_ref(),
+        ],
+    );
+    let raw_configured = git(
+        &configured_fixture,
+        &[
+            "diff-tree",
+            "-p",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--full-index",
+            configured_base.as_ref(),
+            configured_commit.as_ref(),
+        ],
+    );
+    assert!(raw_default.status.success());
+    assert!(raw_configured.status.success());
+    assert_ne!(
+        raw_default.stdout, raw_configured.stdout,
+        "the local settings must affect an unfixed diff"
+    );
+
+    let default_identity = default_fixture
+        .cli
+        .candidate_identity_of(
+            &thala_domain::ids::ClaimId::from("claim"),
+            &default_commit,
+            &default_base,
+        )
+        .expect("default identity succeeds");
+    let configured_identity = configured_fixture
+        .cli
+        .candidate_identity_of(
+            &thala_domain::ids::ClaimId::from("claim"),
+            &configured_commit,
+            &configured_base,
+        )
+        .expect("identity ignores local diff configuration");
+    let CandidateIdentity::Git {
+        work_diff: default_work_diff,
+        ..
+    } = default_identity
+    else {
+        panic!("default candidate identity must be Git")
+    };
+    let CandidateIdentity::Git {
+        work_diff: configured_work_diff,
+        ..
+    } = configured_identity
+    else {
+        panic!("configured candidate identity must be Git")
+    };
+    assert_eq!(default_work_diff, configured_work_diff);
 }
 
 #[test]

@@ -2503,7 +2503,22 @@ fn find_producers_inner(
                 diagnostics,
             );
         };
-        let resolution_diff = git.resolution_diff(&ship.result_tree, resolved_tree);
+        let resolution_diff = match git.resolution_diff_checked(&ship.result_tree, resolved_tree) {
+            Ok(diff) => diff,
+            Err(error) => {
+                diagnostics.push(Diagnostic::ResourcePolicy(format!(
+                    "conflict resolution diff failed: {error}"
+                )));
+                producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())));
+                return (
+                    producers,
+                    queue_event,
+                    derived_approval,
+                    judgments,
+                    diagnostics,
+                );
+            }
+        };
         match resolution_within_hunks(&resolution_diff, &conflict.hunks) {
             ResolutionSurface::OutsideHunks { .. } => {
                 diagnostics.push(Diagnostic::ResourcePolicy(

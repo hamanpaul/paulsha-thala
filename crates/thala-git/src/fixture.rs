@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 
-use crate::cli::GitCli;
+use crate::cli::{isolated_git_command, GitCli};
 use thala_domain::ids::{CommitId, TreeId};
 
 #[derive(Debug)]
@@ -16,16 +16,12 @@ pub struct RepoFixture {
 impl RepoFixture {
     pub fn init(autocrlf: bool) -> RepoFixture {
         let dir = tempfile::tempdir().expect("create git fixture temp directory");
-        let global_dir = tempfile::tempdir().expect("create git config temp directory");
         let git_bin = std::env::var_os("THALA_GIT_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("git"));
-        let global = global_dir.path().join("empty-global-config");
-        fs::write(&global, []).expect("write empty global git config");
         run_git(
             &git_bin,
             dir.path(),
-            &global,
             &[
                 OsString::from("-c"),
                 OsString::from("init.defaultBranch=main"),
@@ -33,7 +29,7 @@ impl RepoFixture {
             ],
             &[],
         );
-        configure_repo(&git_bin, dir.path(), &global, autocrlf);
+        configure_repo(&git_bin, dir.path(), autocrlf);
         fs::write(
             dir.path().join(".gitattributes"),
             b"* text=auto\n*.bin -text\n",
@@ -42,7 +38,6 @@ impl RepoFixture {
         run_git(
             &git_bin,
             dir.path(),
-            &global,
             &[
                 OsString::from("add"),
                 OsString::from("--"),
@@ -53,7 +48,6 @@ impl RepoFixture {
         run_git(
             &git_bin,
             dir.path(),
-            &global,
             &[
                 OsString::from("commit"),
                 OsString::from("--allow-empty"),
@@ -174,9 +168,6 @@ impl RepoFixture {
 
     pub fn clone_shallow(&self) -> RepoFixture {
         let dir = tempfile::tempdir().expect("create shallow clone directory");
-        let global_dir = tempfile::tempdir().expect("create shallow clone config directory");
-        let global = global_dir.path().join("empty-global-config");
-        fs::write(&global, []).expect("write empty global git config");
         let git_bin = self.cli.git_bin.clone();
         let mut source_path = self.dir.path().to_string_lossy().replace('\\', "/");
         if cfg!(windows) && !source_path.starts_with('/') {
@@ -196,7 +187,6 @@ impl RepoFixture {
         run_git(
             &git_bin,
             dir.path(),
-            &global,
             &[
                 OsString::from("-c"),
                 OsString::from(format!("core.autocrlf={autocrlf}")),
@@ -210,7 +200,7 @@ impl RepoFixture {
             ],
             &[],
         );
-        configure_repo(&git_bin, dir.path(), &global, autocrlf == "true");
+        configure_repo(&git_bin, dir.path(), autocrlf == "true");
         let cli = GitCli::open(dir.path()).expect("open shallow git clone");
         RepoFixture { dir, cli }
     }
@@ -233,7 +223,7 @@ impl RepoFixture {
     }
 }
 
-fn configure_repo(git_bin: &Path, repo: &Path, global: &Path, autocrlf: bool) {
+fn configure_repo(git_bin: &Path, repo: &Path, autocrlf: bool) {
     let autocrlf = if autocrlf { "true" } else { "false" };
     for (key, value) in [
         ("user.name", "thala"),
@@ -244,7 +234,6 @@ fn configure_repo(git_bin: &Path, repo: &Path, global: &Path, autocrlf: bool) {
         run_git(
             git_bin,
             repo,
-            global,
             &[
                 OsString::from("config"),
                 OsString::from(key),
@@ -258,22 +247,11 @@ fn configure_repo(git_bin: &Path, repo: &Path, global: &Path, autocrlf: bool) {
 fn run_git(
     git_bin: &Path,
     repo: &Path,
-    global: &Path,
     args: &[OsString],
     extra_env: &[(&str, OsString)],
 ) -> std::process::Output {
-    let mut command = std::process::Command::new(git_bin);
-    command
-        .current_dir(repo)
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", global)
-        .env("HOME", repo)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for (key, value) in extra_env {
-        command.env(key, value);
-    }
+    let (mut command, _global_config) = isolated_git_command(git_bin, repo, args, extra_env)
+        .expect("construct isolated fixture git command");
     let output = command.output().expect("spawn fixture git command");
     assert!(
         output.status.success(),

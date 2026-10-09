@@ -218,6 +218,8 @@ fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
                 ship_candidate: None,
                 pr_number: Some(78),
                 completed_seq: Seq(905),
+
+                resync: None,
             }),
         },
     )

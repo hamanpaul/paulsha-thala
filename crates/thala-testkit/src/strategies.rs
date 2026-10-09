@@ -389,6 +389,8 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
                 candidate_input: Some(candidate),
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             };
             let old_envelope = RuntimeEnvelope {
                 runtime_instance_id: "runtime-old".to_owned(),
@@ -470,10 +472,14 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
                     input_manifest_digest: input.digest(),
                     runtime_instance_id: old_envelope.runtime_instance_id,
                     resolved_agent_model: reviewer_model(),
+
+                    actual_build: None,
                 },
                 outcome: JobOutcome::Failed(FailureClass::Timeout),
                 used_skills: Vec::new(),
                 result_seq: Seq(facts.observed_seq.0 + 2),
+
+                terminal_exit: None,
             });
             facts
         })
@@ -541,6 +547,8 @@ pub fn pr_created(mut facts: ClaimFacts) -> ClaimFacts {
             ship_candidate: None,
             pr_number: Some(7),
             completed_seq: completed,
+
+            resync: None,
         },
     );
     facts
@@ -557,6 +565,8 @@ pub fn archived(mut facts: ClaimFacts) -> ClaimFacts {
             ship_candidate: None,
             pr_number: None,
             completed_seq: completed,
+
+            resync: None,
         },
     );
     facts

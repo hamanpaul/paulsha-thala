@@ -1,1 +1,260 @@
+#[cfg(test)]
+#[path = "m2_test_support.rs"]
+pub(crate) mod m2_test_support;
 
+use crate::ids::{BranchName, ClaimId, DomainError, Seq, ShipCandidateId, WorktreeId};
+use crate::job::JobRef;
+use crate::persona::Persona;
+use crate::plan::{Stage, StageInput};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeIntent {
+    pub id: WorktreeId,
+    pub job: JobRef,
+    pub claim: ClaimId,
+    pub path: String,
+    pub branch: Option<BranchName>,
+    pub temp_ref: Option<String>,
+}
+
+pub fn worktree_intent_for(
+    job: &JobRef,
+    stage: &Stage,
+    claim: &ClaimId,
+    ship_candidate: Option<&ShipCandidateId>,
+    root: &str,
+) -> WorktreeIntent {
+    let id = WorktreeId(format!("{}@{}", job.job, job.attempt));
+    let path = format!(
+        "{}/{}/{}/{}",
+        root.trim_end_matches('/'),
+        claim,
+        job.job,
+        job.attempt
+    );
+    let branch = (stage.persona == Persona::Builder)
+        .then(|| BranchName(format!("thala/{}/{}/{}", claim, stage.id, job.attempt)));
+    let temp_ref = stage
+        .inputs
+        .iter()
+        .any(|input| matches!(input, StageInput::ShipCandidate))
+        .then(|| ship_candidate.map(|candidate| format!("refs/thala/ship/{claim}/{candidate}")))
+        .flatten();
+    WorktreeIntent {
+        id,
+        job: job.clone(),
+        claim: claim.clone(),
+        path,
+        branch,
+        temp_ref,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeEvent {
+    Intended,
+    Created,
+    Deleted,
+    CleanupFailed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRecord {
+    pub intent: WorktreeIntent,
+    pub events: Vec<(Seq, WorktreeEvent)>,
+}
+
+impl WorktreeRecord {
+    pub fn is_created(&self) -> bool {
+        self.events
+            .iter()
+            .any(|(_, event)| matches!(event, WorktreeEvent::Created))
+            && !self.is_deleted()
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.events
+            .iter()
+            .any(|(_, event)| matches!(event, WorktreeEvent::Deleted))
+    }
+
+    pub fn apply(&self, seq: Seq, event: WorktreeEvent) -> Result<WorktreeRecord, DomainError> {
+        if self.events.last().is_some_and(|(last, _)| seq <= *last) {
+            return Err(DomainError::WorktreeEventIllegal);
+        }
+        let has_intended = self
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, WorktreeEvent::Intended));
+        let has_created = self
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, WorktreeEvent::Created));
+        let has_deleted = self.is_deleted();
+        let valid = match event {
+            WorktreeEvent::Intended => self.events.is_empty(),
+            WorktreeEvent::Created => has_intended && !has_created && !has_deleted,
+            // Recovery may retire an Intended record directly when its path is absent.
+            WorktreeEvent::Deleted => (has_created || has_intended) && !has_deleted,
+            WorktreeEvent::CleanupFailed { .. } => has_created && !has_deleted,
+        };
+        if !valid {
+            return Err(DomainError::WorktreeEventIllegal);
+        }
+        let mut updated = self.clone();
+        updated.events.push((seq, event));
+        Ok(updated)
+    }
+}
+
+pub fn worktree_apply(
+    record: &WorktreeRecord,
+    seq: Seq,
+    event: WorktreeEvent,
+) -> Result<WorktreeRecord, DomainError> {
+    record.apply(seq, event)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeCondition {
+    pub process_exited: bool,
+    pub terminal_collected: bool,
+    pub output_preserved: bool,
+    pub not_referenced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeReason {
+    ProcessStillRunning,
+    TerminalNotCollected,
+    OutputNotPreserved,
+    StillReferenced,
+    NotCreated,
+    AlreadyDeleted,
+    NotRegistered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeOutcome {
+    Delete,
+    Keep { reasons: Vec<WorktreeReason> },
+}
+
+pub fn worktree_cleanup(record: &WorktreeRecord, cond: &WorktreeCondition) -> WorktreeOutcome {
+    if record.is_deleted() {
+        return WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::AlreadyDeleted],
+        };
+    }
+    if !record.is_created() {
+        return WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::NotCreated],
+        };
+    }
+    let mut reasons = Vec::new();
+    if !cond.process_exited {
+        reasons.push(WorktreeReason::ProcessStillRunning);
+    }
+    if !cond.terminal_collected {
+        reasons.push(WorktreeReason::TerminalNotCollected);
+    }
+    if !cond.output_preserved {
+        reasons.push(WorktreeReason::OutputNotPreserved);
+    }
+    if !cond.not_referenced {
+        reasons.push(WorktreeReason::StillReferenced);
+    }
+    if reasons.is_empty() {
+        WorktreeOutcome::Delete
+    } else {
+        WorktreeOutcome::Keep { reasons }
+    }
+}
+
+pub fn classify_directory(
+    path: &str,
+    exists: bool,
+    records: &[WorktreeRecord],
+) -> Result<WorktreeEvent, WorktreeOutcome> {
+    let Some(record) = records
+        .iter()
+        .rev()
+        .find(|record| record.intent.path == path && !record.is_deleted())
+        .or_else(|| {
+            records
+                .iter()
+                .rev()
+                .find(|record| record.intent.path == path)
+        })
+    else {
+        return Err(WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::NotRegistered],
+        });
+    };
+    if record.is_deleted() {
+        return Err(WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::AlreadyDeleted],
+        });
+    }
+    // A live Created record is already reconciled. No event should be appended.
+    if record
+        .events
+        .iter()
+        .any(|(_, event)| matches!(event, WorktreeEvent::Created))
+    {
+        return Err(WorktreeOutcome::Keep {
+            reasons: Vec::new(),
+        });
+    }
+    if exists {
+        Ok(WorktreeEvent::Created)
+    } else {
+        Ok(WorktreeEvent::Deleted)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeFacts {
+    pub worktrees: Vec<WorktreeRecord>,
+    pub local_branches: BTreeSet<BranchName>,
+    pub temporary_refs: BTreeSet<String>,
+}
+
+pub fn cleanup_zero(facts: &WorktreeFacts) -> Result<(), Vec<String>> {
+    let mut residuals: Vec<String> = facts
+        .worktrees
+        .iter()
+        .filter(|record| record.is_created())
+        .map(|record| format!("worktree:{}", record.intent.path))
+        .collect();
+    residuals.extend(
+        facts
+            .local_branches
+            .iter()
+            .map(|branch| format!("branch:{branch}")),
+    );
+    residuals.extend(
+        facts
+            .temporary_refs
+            .iter()
+            .map(|reference| format!("ref:{reference}")),
+    );
+    if residuals.is_empty() {
+        Ok(())
+    } else {
+        Err(residuals)
+    }
+}
+
+#[cfg(test)]
+#[path = "m2_domain_type_tests/worktree.rs"]
+mod m2_worktree_wp1_tests;

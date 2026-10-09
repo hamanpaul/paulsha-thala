@@ -748,6 +748,7 @@ pub fn load_git_operations(
                                 .map_err(|_| StoreError::InvalidData("PR number 為負值".into()))
                         })
                         .transpose()?,
+                    resync: None,
                     completed_seq: seq(required(row.18, "git operation completed_seq")?)?,
                 })
             }
@@ -815,6 +816,7 @@ pub fn load_job_results(
             outcome,
             used_skills: decode(&row.4)?,
             result_seq: seq(row.5)?,
+            terminal_exit: None,
         })
     })
     .collect()
@@ -1029,6 +1031,11 @@ fn load_claim_facts_in_transaction(
         resources,
         blocked_deadline_passed,
         current_runtime_instance_id,
+        evidence_seq: BTreeMap::new(),
+        candidate_touched_paths: BTreeMap::new(),
+        gate_sources: BTreeMap::new(),
+        worktrees: Vec::new(),
+        candidate_refs: Vec::new(),
     })
 }
 
@@ -1236,6 +1243,8 @@ fn assemble_gates(plan: Option<&Plan>, evidence: &[Evidence]) -> Vec<Gate> {
             how_to_execute: String::new(),
             required_environment: String::new(),
             evidence_surfaces: surfaces,
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
         });
     }
     gates

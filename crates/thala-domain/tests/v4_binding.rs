@@ -31,12 +31,16 @@ fn matched_result(job: &thala_domain::job::Job) -> JobResult {
             input_manifest_digest: job.input.digest(),
             runtime_instance_id: runtime.runtime_instance_id.clone(),
             resolved_agent_model: job.agent_model.clone(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"result": "no payload hash required"}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(101),
+
+        terminal_exit: None,
     }
 }
 
@@ -198,12 +202,16 @@ fn v4_binding() {
             input_manifest_digest: input.digest(),
             runtime_instance_id: runtime.runtime_instance_id,
             resolved_agent_model: builder_model(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"unit": "pass"}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(fixture.facts.observed_seq.0 + 1),
+
+        terminal_exit: None,
     };
     assert_eq!(mismatch_result.binding.job, job_ref);
     fixture.facts.pending_results.push(mismatch_result);

@@ -49,6 +49,8 @@ fn s9_skill_pinning() {
         candidate_input: None,
         ship_candidate_input: None,
         memory_bundle: None,
+
+        expected_build: None,
     };
     assert!(matches!(
         InputManifest::new(manifest, &list),
@@ -170,6 +172,8 @@ fn s9_required_skill_invalid_rejected() {
         candidate_input: None,
         ship_candidate_input: None,
         memory_bundle: None,
+
+        expected_build: None,
     };
     assert!(matches!(
         InputManifest::new(manifest, &list),

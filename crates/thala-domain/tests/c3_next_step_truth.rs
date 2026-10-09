@@ -142,12 +142,16 @@ fn c3_rereview_then_new_pass_satisfies_the_same_subject() {
             input_manifest_digest: source_job.input.digest(),
             runtime_instance_id: "review-runtime-after-rereview".into(),
             resolved_agent_model: reviewer_model(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(1_000),
+
+        terminal_exit: None,
     });
 
     let derivation = thala_domain::next_step::derive_next_step(
@@ -305,6 +309,8 @@ fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) ->
         candidate_input: None,
         ship_candidate_input: None,
         memory_bundle: None,
+
+        expected_build: None,
     };
     let job = Job {
         r#ref: reference.clone(),
@@ -328,10 +334,14 @@ fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) ->
             input_manifest_digest: input.digest(),
             runtime_instance_id: runtime.runtime_instance_id,
             resolved_agent_model: model,
+
+            actual_build: None,
         },
         outcome: JobOutcome::Failed(class),
         used_skills: Vec::new(),
         result_seq: Seq(fixture.facts.observed_seq.0 + 1),
+
+        terminal_exit: None,
     };
     fixture.facts.jobs.push(job);
     fixture.facts.pending_results.push(result);
@@ -595,12 +605,16 @@ fn c3_1338_restart_reconcile_has_exit() {
             input_manifest_digest: old_attempt_job.input.digest(),
             runtime_instance_id: "stale-runtime-result".into(),
             resolved_agent_model: old_attempt_job.agent_model.clone(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"late": true}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(fixture.facts.observed_seq.0 + 1),
+
+        terminal_exit: None,
     };
     assert_eq!(late_result.binding.job, old_attempt);
     assert_eq!(late_result.binding.job.job, running_ref.job);

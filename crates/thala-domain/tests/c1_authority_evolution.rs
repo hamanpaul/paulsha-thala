@@ -61,6 +61,9 @@ fn assert_accepted_evidence_applicable(facts: &thala_domain::facts::ClaimFacts) 
                 std::collections::BTreeMap::from([(Surface::Spec, facts.spec.content_digest())]),
                 facts.observed_seq,
             ),
+            EvidenceSubject::CandidatePair { .. } | EvidenceSubject::Plan { .. } => {
+                SubjectSurfaces::new(std::collections::BTreeMap::new(), facts.observed_seq)
+            }
         };
         assert_eq!(
             evidence_applicability(evidence, &evidence.subject, &current, &pins),

@@ -16,7 +16,7 @@ use walkdir::WalkDir;
 
 const SKIP_KEYWORDS: &[&str] = &["黑名單", "禁止", "禁用", "不得"];
 const ALLOW_MARKER: &str = "<!-- naming-lint: allow -->";
-const MARKDOWN_FILES: &[&str] = &["docs/m1-spec.md", "README.md"];
+const MARKDOWN_FILES: &[&str] = &["docs/m1-spec.md", "docs/m2-spec.md", "README.md"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -477,20 +477,21 @@ fn markdown_docs_pass_naming_lint() {
 
 /// 抽出整份規格所有 code block 內的 pub struct／enum／trait 名稱。
 fn spec_type_names() -> Vec<String> {
-    let text = normalize(
-        &fs::read_to_string(repo_root().join("docs").join("m1-spec.md")).expect("read spec"),
-    );
     let re = pub_type_regex();
-    let mut in_fence = false;
     let mut names = Vec::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            for cap in re.captures_iter(line) {
-                names.push(cap[1].to_string());
+    for spec in ["m1-spec.md", "m2-spec.md"] {
+        let text =
+            normalize(&fs::read_to_string(repo_root().join("docs").join(spec)).expect("read spec"));
+        let mut in_fence = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                for cap in re.captures_iter(line) {
+                    names.push(cap[1].to_string());
+                }
             }
         }
     }
@@ -514,5 +515,156 @@ fn spec_types_are_whitelisted() {
     assert!(
         rejected.is_empty(),
         "規格型別未被 naming 規則接受: {rejected:#?}"
+    );
+}
+
+fn markdown_code_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current = String::new();
+    let mut in_fence = false;
+    for line in normalize(text).lines() {
+        if line.trim_start().starts_with("```") {
+            if in_fence {
+                blocks.push(std::mem::take(&mut current));
+            }
+            in_fence = !in_fence;
+        } else if in_fence {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    blocks
+}
+
+fn m2_spec_prose_type_tokens(text: &str) -> Vec<String> {
+    let inline_code = Regex::new(r"`([^`]+)`").expect("valid inline code pattern");
+    let camel_type =
+        Regex::new(r"[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+").expect("valid CamelCase pattern");
+    let mut tokens = Vec::new();
+    let mut in_fence = false;
+    for line in normalize(text).lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        for code in inline_code.captures_iter(line) {
+            let code = &code[1];
+            for found in camel_type.find_iter(code) {
+                let start = found.start();
+                if code[..start].ends_with("::") {
+                    continue;
+                }
+                tokens.push(found.as_str().to_owned());
+            }
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
+fn declared_source_type_names() -> Vec<String> {
+    let declaration = Regex::new(r"\b(?:struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        .expect("valid source type declaration pattern");
+    let mut names = Vec::new();
+    for (_, source) in crate_sources() {
+        for cap in declaration.captures_iter(&mask_comments_and_literals(&source)) {
+            names.push(cap[1].to_owned());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn public_type_aliases(source: &str) -> Vec<String> {
+    let alias = Regex::new(r"\bpub(?:\s*\([^)]*\))?\s+type\s+([A-Za-z_][A-Za-z0-9_]*)")
+        .expect("valid public type alias pattern");
+    alias
+        .captures_iter(&mask_comments_and_literals(source))
+        .map(|cap| cap[1].to_owned())
+        .collect()
+}
+
+#[test]
+fn public_type_alias_scanner_finds_public_aliases() {
+    assert_eq!(
+        public_type_aliases(
+            "pub type ArtifactType = String; pub(crate) type Internal = u8; type Private = bool;"
+        ),
+        vec!["ArtifactType", "Internal"]
+    );
+}
+
+#[test]
+fn m2_spec_prose_types_are_declared() {
+    const COMMON_TYPES: &[&str] = &[
+        "BTreeMap",
+        "BTreeSet",
+        "Option",
+        "Vec",
+        "String",
+        "PathBuf",
+        "TempDir",
+        "Result",
+        "Box",
+        "Some",
+        "None",
+        "Ok",
+        "Err",
+        "Command",
+        "Connection",
+    ];
+    let docs_dir = repo_root().join("docs");
+    let m1 = fs::read_to_string(docs_dir.join("m1-spec.md")).expect("read M1 spec");
+    let m2 = fs::read_to_string(docs_dir.join("m2-spec.md")).expect("read M2 spec");
+    let code = [markdown_code_blocks(&m1), markdown_code_blocks(&m2)]
+        .concat()
+        .join("\n");
+    let source_names = declared_source_type_names();
+    let violations: Vec<_> = m2_spec_prose_type_tokens(&m2)
+        .into_iter()
+        .filter(|name| !COMMON_TYPES.contains(&name.as_str()))
+        .filter(|name| {
+            !code.contains(name.as_str())
+                && check_rust_name(name).is_some()
+                && !source_names.contains(name)
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "M2 規格散文引用未宣告型別名稱: {violations:#?}"
+    );
+}
+
+#[test]
+fn no_pub_type_alias_for_new_types() {
+    const ALLOWED_M1_ALIASES: &[&str] = &[
+        "ArtifactType",
+        "ProducerName",
+        "UnknownReason",
+        "RequestedAction",
+    ];
+    let allowed: std::collections::HashSet<_> = ALLOWED_M1_ALIASES.iter().copied().collect();
+    let violations: Vec<_> = crate_sources()
+        .into_iter()
+        .filter(|(label, _)| {
+            ["thala-domain/src/", "thala-store/src/", "thala-git/src/"]
+                .iter()
+                .any(|prefix| label.starts_with(prefix))
+        })
+        .flat_map(|(label, source)| {
+            public_type_aliases(&source)
+                .into_iter()
+                .filter(|name| !allowed.contains(name.as_str()))
+                .map(move |name| format!("{label}: pub type {name}"))
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "新增 pub type alias 不在允許清單: {violations:#?}"
     );
 }

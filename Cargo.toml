@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/thala-domain", "crates/thala-store", "crates/thala-testkit"]
+members = ["crates/thala-domain", "crates/thala-git", "crates/thala-store", "crates/thala-testkit"]
 resolver = "2"
 
 [workspace.package]

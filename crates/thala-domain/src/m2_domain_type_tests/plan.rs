@@ -318,3 +318,102 @@ fn m2_required_skills_resolve_only_valid_named_entries() {
         matches!(resolve_required_skills(&BTreeSet::from(["required".into()]), &invalid), Err(DomainError::RequiredSkillUnresolved { name }) if name == "required")
     );
 }
+
+#[test]
+fn required_skill_digest_drift_is_not_a_plan_error_after_list_update() {
+    // §13.8 wp5-dev-12／§7.5(a)：digest 漂移只在採信當下那份清單上才是錯誤；清單更新後舊 plan 不因此
+    // PlanInvalid（舊 plan／舊 job 綁定不變，新 job 依 §6.6 取聯集）；名稱解析失敗則一律錯誤。
+    let wf = workflow();
+    let empty_spec = spec(Vec::new());
+    let old_digest = Digest::of(&"lint-v1");
+    let new_digest = Digest::of(&"lint-v2");
+    let mut stages = workflow_stages();
+    let first = stages.first_mut().expect("workflow has a stage");
+    first.required_skill_names = BTreeSet::from(["lint".to_owned()]);
+    first.required_skill_digests = BTreeSet::from([old_digest]);
+    let stage_id = first.id.clone();
+    let mut plan = plan(&wf, Vec::new(), stages);
+    let adopted_list = skills(vec![skill("lint", old_digest, SkillValidation::Valid)]);
+    plan.skill_list_digest = adopted_list.list_digest();
+    let updated_list = skills(vec![skill("lint", new_digest, SkillValidation::Valid)]);
+    let unresolved = |result: Result<(), Vec<PlanValidationError>>| {
+        result
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|error| matches!(error, PlanValidationError::RequiredSkillUnresolved { .. }))
+            .collect::<Vec<_>>()
+    };
+
+    // 採信當下的清單且 planner 填的 digest 一致 → 無 RequiredSkillUnresolved。
+    assert!(unresolved(validate_plan_against_gates(
+        &plan,
+        None,
+        &[],
+        &BTreeMap::new(),
+        &|_| true,
+        &adopted_list,
+        &empty_spec,
+        &wf
+    ))
+    .is_empty());
+    // 清單更新（同名 skill 新 digest）→ 漂移不是錯誤。
+    assert!(unresolved(validate_plan_against_gates(
+        &plan,
+        None,
+        &[],
+        &BTreeMap::new(),
+        &|_| true,
+        &updated_list,
+        &empty_spec,
+        &wf
+    ))
+    .is_empty());
+    // 採信當下那份清單解析出的 digest 不在 stage.required_skill_digests → 仍是錯誤（planner 填錯）。
+    let mut inconsistent = plan.clone();
+    inconsistent.skill_list_digest = updated_list.list_digest();
+    assert!(unresolved(validate_plan_against_gates(
+        &inconsistent,
+        None,
+        &[],
+        &BTreeMap::new(),
+        &|_| true,
+        &updated_list,
+        &empty_spec,
+        &wf
+    ))
+    .iter()
+    .any(|error| matches!(error, PlanValidationError::RequiredSkillUnresolved { stage, name } if stage == &stage_id && name == "lint")));
+    // 名稱解析失敗（Invalid／缺名）不看清單 digest，一律錯誤。
+    let invalid = skills(vec![skill(
+        "lint",
+        new_digest,
+        SkillValidation::Invalid {
+            reason: "bad".into(),
+        },
+    )]);
+    assert!(unresolved(validate_plan_against_gates(
+        &plan,
+        None,
+        &[],
+        &BTreeMap::new(),
+        &|_| true,
+        &invalid,
+        &empty_spec,
+        &wf
+    ))
+    .iter()
+    .any(|error| matches!(error, PlanValidationError::RequiredSkillUnresolved { name, .. } if name == "lint")));
+    assert!(unresolved(validate_plan_against_gates(
+        &plan,
+        None,
+        &[],
+        &BTreeMap::new(),
+        &|_| true,
+        &skills(Vec::new()),
+        &empty_spec,
+        &wf
+    ))
+    .iter()
+    .any(|error| matches!(error, PlanValidationError::RequiredSkillUnresolved { name, .. } if name == "lint")));
+}

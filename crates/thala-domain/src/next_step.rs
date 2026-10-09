@@ -2092,6 +2092,7 @@ fn find_producers_inner(
 
     if !definitions.ok {
         if definitions.problems.iter().any(|problem| {
+            // §13.8 wp5-dev-11：§6.2「七個新錯誤都歸 PlanInvalid → 派 planner」（m1-spec §13.4）。
             matches!(
                 problem,
                 DefinitionProblem::PlanMissing
@@ -5024,6 +5025,54 @@ mod wp5_domain_rule_tests {
             freshness: None,
             accepted: true,
         }
+    }
+
+    #[test]
+    fn plan_invalid_dispatches_planner_instead_of_blocking() {
+        // §13.8 wp5-dev-11：§6.2「七個新錯誤都歸 PlanInvalid → 派 planner」（m1-spec §13.4）。
+        // 拿掉 ship_required gate 的 pin → validate_plan_against_gates 回 ShipGateNotPinned → PlanInvalid。
+        let mut facts = development_candidate();
+        facts
+            .plan
+            .as_mut()
+            .expect("development plan")
+            .gate_pins
+            .retain(|pin| pin.gate != GateId::from("conventions"));
+        facts.budgets.push(
+            crate::budget::Budget::new(
+                crate::ids::BudgetId::from("plan-invalid-planner-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+        );
+        let (mut git, _, t0, _) = target_history();
+        git.tip = Some(t0.clone());
+        git.history = BTreeSet::from([t0]);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("definition problems keep the derivation on the Continue path");
+        };
+        assert!(step
+            .trace
+            .definitions
+            .problems
+            .contains(&DefinitionProblem::PlanInvalid));
+        let planner = planner_stage(&facts).id;
+        assert!(
+            step.actions().iter().any(|action| matches!(action,
+                NextAction::ReadyJob(job) if job.stage == planner
+            )),
+            "PlanInvalid dispatches the planner stage: {:?}",
+            step.actions()
+        );
+        assert!(!step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: BlockedReason::DefinitionUnresolved(_)
+            }
+        )));
     }
 
     #[test]

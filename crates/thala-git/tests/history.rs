@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::process::Command;
 
 use thala_domain::candidate::CandidateIdentity;
@@ -11,20 +10,33 @@ use thala_domain::ship_candidate::{DiffRegion, MergeStrategy, ResolutionDiff, Ta
 use thala_git::cli::GitCli;
 use thala_git::fixture::RepoFixture;
 
-fn git(repo: &Path, args: &[&str]) -> std::process::Output {
-    let global = repo.join(".empty-global-config");
+fn git(fixture: &RepoFixture, args: &[&str]) -> std::process::Output {
+    let global_dir = tempfile::tempdir().unwrap();
+    let global = global_dir.path().join("empty-global-config");
     std::fs::write(&global, []).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let mut command = Command::new(&fixture.cli.git_bin);
+    command
+        .current_dir(fixture.dir.path())
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", &global)
-        .env("HOME", repo)
+        .env("HOME", fixture.dir.path())
         .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap()
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+    command.output().unwrap()
 }
 
 fn ship_operation(
@@ -86,13 +98,10 @@ fn git_history_reads_tip_tree_parents_and_relations() {
 fn git_history_merge_preview_reports_clean_and_conflicting_merges() {
     let fixture = RepoFixture::init(false);
     let base = fixture.commit_file("src.txt", b"one\ntwo\nthree\n", "base");
-    let output = git(
-        fixture.dir.path(),
-        &["switch", "-c", "source", base.as_ref()],
-    );
+    let output = git(&fixture, &["switch", "-c", "source", base.as_ref()]);
     assert!(output.status.success());
     let source = fixture.commit_file("src.txt", b"ONE\ntwo\nthree\n", "source");
-    let output = git(fixture.dir.path(), &["switch", "main"]);
+    let output = git(&fixture, &["switch", "main"]);
     assert!(output.status.success());
     let target_commit = fixture.commit_file("src.txt", b"one\ntwo\nTHREE\n", "target");
     let target = TargetTip {
@@ -106,14 +115,11 @@ fn git_history_merge_preview_reports_clean_and_conflicting_merges() {
     assert!(preview.conflicts.is_empty());
     assert!(fixture.cli.tree_of(&base).is_some());
 
-    let output = git(
-        fixture.dir.path(),
-        &["switch", "-c", "conflict", base.as_ref()],
-    );
+    let output = git(&fixture, &["switch", "-c", "conflict", base.as_ref()]);
     assert!(output.status.success());
     let conflict_source =
         fixture.commit_file("src.txt", b"one\nSOURCE\nthree\n", "conflict source");
-    let output = git(fixture.dir.path(), &["switch", "main"]);
+    let output = git(&fixture, &["switch", "main"]);
     assert!(output.status.success());
     let conflict_target_commit =
         fixture.commit_file("src.txt", b"one\nTARGET\nthree\n", "conflict target");
@@ -128,6 +134,10 @@ fn git_history_merge_preview_reports_clean_and_conflicting_merges() {
             .merge_preview(&conflict_target, &conflict_source, MergeStrategy::Squash);
     assert!(!preview.conflicts.is_empty());
     assert!(preview.conflicts.iter().all(|hunk| hunk.file == "src.txt"));
+    assert_eq!(
+        (preview.conflicts[0].start, preview.conflicts[0].end),
+        (2, 6)
+    );
 }
 
 #[test]
@@ -147,13 +157,10 @@ fn git_history_finds_merge_result_by_tree_and_parent_topology() {
         thala_domain::git_operation::GitOperationResult::Succeeded { .. }
     ));
     let ship_ref = "refs/thala/ship/claim/ship-candidate";
-    let output = git(fixture.dir.path(), &["rev-parse", ship_ref]);
+    let output = git(&fixture, &["rev-parse", ship_ref]);
     assert!(output.status.success());
     let merge_commit = CommitId::from(String::from_utf8(output.stdout).unwrap().trim().to_owned());
-    let output = git(
-        fixture.dir.path(),
-        &["branch", "ship-result", merge_commit.as_ref()],
-    );
+    let output = git(&fixture, &["branch", "ship-result", merge_commit.as_ref()]);
     assert!(output.status.success());
     let tree = fixture.cli.tree_of(&merge_commit).unwrap();
 
@@ -210,7 +217,7 @@ fn git_history_changed_paths_and_reachable_follow_git_objects() {
         )
     );
     assert_eq!(fixture.cli.reachable(&commit), Some(true));
-    let output = git(fixture.dir.path(), &["update-ref", "-d", "refs/heads/main"]);
+    let output = git(&fixture, &["update-ref", "-d", "refs/heads/main"]);
     assert!(output.status.success());
     fixture.gc_prune_now();
     assert_eq!(fixture.cli.reachable(&commit), Some(false));
@@ -246,4 +253,16 @@ fn git_parents_shallow_returns_none() {
 
     assert!(history.is_shallow());
     assert_eq!(history.parents(&boundary), None);
+}
+
+#[test]
+fn git_parents_shallow_detection_error_returns_none() {
+    let fixture = RepoFixture::init(false);
+    let head = fixture.commit_file("head.txt", b"head\n", "head");
+    let unavailable_git = GitCli {
+        repo_dir: fixture.dir.path().to_path_buf(),
+        git_bin: fixture.dir.path().join("missing-git-binary"),
+    };
+
+    assert_eq!(unavailable_git.parents(&head), None);
 }

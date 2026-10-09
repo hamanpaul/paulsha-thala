@@ -1,5 +1,6 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use thala_domain::candidate::CandidateIdentity;
 use thala_domain::digest::Digest;
@@ -7,22 +8,54 @@ use thala_domain::git_operation::{GitOperation, GitOperationKind};
 use thala_domain::ids::{BranchName, ClaimId, CommitId, OperationId, RepoId, Seq};
 use thala_domain::ports::GitOperationPort;
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
+#[cfg(unix)]
+use thala_git::cli::GitCliError;
 use thala_git::fixture::RepoFixture;
 
-fn git(repo: &Path, args: &[&str]) -> std::process::Output {
-    let global = repo.join(".empty-global-config");
+fn isolated_git_command(fixture: &RepoFixture, args: &[&str]) -> (Command, tempfile::TempDir) {
+    let global_dir = tempfile::tempdir().unwrap();
+    let global = global_dir.path().join("empty-global-config");
     std::fs::write(&global, []).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let mut command = Command::new(&fixture.cli.git_bin);
+    command
+        .current_dir(fixture.dir.path())
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", &global)
-        .env("HOME", repo)
+        .env("HOME", fixture.dir.path())
         .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap()
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+    (command, global_dir)
+}
+
+fn git(fixture: &RepoFixture, args: &[&str]) -> std::process::Output {
+    let (mut command, _global_dir) = isolated_git_command(fixture, args);
+    command.output().unwrap()
+}
+
+fn git_input(fixture: &RepoFixture, args: &[&str], input: &[u8]) -> std::process::Output {
+    let (mut command, _global_dir) = isolated_git_command(fixture, args);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn resync_operation(source: CommitId, target: CommitId) -> GitOperation {
@@ -44,10 +77,15 @@ fn resync_operation(source: CommitId, target: CommitId) -> GitOperation {
     }
 }
 
-fn diff_with_context(repo: &Path, base: &CommitId, commit: &CommitId, context: u32) -> Vec<u8> {
+fn diff_with_context(
+    fixture: &RepoFixture,
+    base: &CommitId,
+    commit: &CommitId,
+    context: u32,
+) -> Vec<u8> {
     let context = format!("-U{context}");
     let diff = git(
-        repo,
+        fixture,
         &[
             "diff-tree",
             "-p",
@@ -61,6 +99,17 @@ fn diff_with_context(repo: &Path, base: &CommitId, commit: &CommitId, context: u
     );
     assert!(diff.status.success());
     diff.stdout
+}
+
+fn patch_id(fixture: &RepoFixture, diff: &[u8]) -> String {
+    let output = git_input(fixture, &["patch-id", "--stable"], diff);
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
@@ -130,17 +179,14 @@ fn git_work_diff_context_change_upstream_keeps_patch_id() {
     let mut fixture = RepoFixture::init(false);
     let original = b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
     let base = fixture.commit_file("src.txt", original, "base");
-    let output = git(
-        fixture.dir.path(),
-        &["switch", "-c", "candidate", base.as_ref()],
-    );
+    let output = git(&fixture, &["switch", "-c", "candidate", base.as_ref()]);
     assert!(output.status.success());
     let candidate = fixture.commit_file(
         "src.txt",
         b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nTEN\n",
         "candidate",
     );
-    let output = git(fixture.dir.path(), &["switch", "main"]);
+    let output = git(&fixture, &["switch", "main"]);
     assert!(output.status.success());
     let target = fixture.commit_file(
         "src.txt",
@@ -183,9 +229,17 @@ fn git_work_diff_context_change_upstream_keeps_patch_id() {
         panic!("Git commit must produce Git identity")
     };
     assert_eq!(before_diff, after_diff);
+    let before_u0 = diff_with_context(&fixture, &base, &candidate, 0);
+    let after_u0 = diff_with_context(&fixture, &target, &receipt.commit, 0);
+    let before_u3 = diff_with_context(&fixture, &base, &candidate, 3);
+    let after_u3 = diff_with_context(&fixture, &target, &receipt.commit, 3);
+    assert_eq!(
+        patch_id(&fixture, &before_u0),
+        patch_id(&fixture, &after_u0)
+    );
     assert_ne!(
-        diff_with_context(fixture.dir.path(), &base, &candidate, 3),
-        diff_with_context(fixture.dir.path(), &target, &receipt.commit, 3),
+        patch_id(&fixture, &before_u3),
+        patch_id(&fixture, &after_u3),
         "the upstream edit must change context around the candidate patch"
     );
 }
@@ -227,6 +281,34 @@ fn git_touched_paths_non_ascii_unquoted() {
     let paths = fixture.cli.touched_paths(&commit, &base).unwrap();
     assert!(paths.contains("scripts/閘門.sh"));
     assert!(!paths.iter().any(|path| path.contains("\\")));
+
+    let quoted = git(
+        &fixture,
+        &[
+            "-c",
+            "core.quotePath=true",
+            "diff-tree",
+            "-r",
+            "--name-only",
+            base.as_ref(),
+            commit.as_ref(),
+        ],
+    );
+    assert!(quoted.status.success());
+    let quoted = String::from_utf8(quoted.stdout).unwrap();
+    assert!(quoted.contains(r#""scripts/\351\226\230\351\226\200.sh""#));
+}
+
+#[cfg(unix)]
+#[test]
+fn git_touched_paths_rejects_decomposed_unicode_fail_closed() {
+    let fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let commit = fixture.commit_file("scripts/cafe\u{301}.sh", b"#!/bin/sh\n", "decomposed path");
+    assert!(matches!(
+        fixture.cli.touched_paths(&commit, &base),
+        Err(GitCliError::Parse(_))
+    ));
 }
 
 #[test]
@@ -237,12 +319,15 @@ fn blob_manifest_crlf_checkout_same_content_hash() {
     let external_file = external.path().join("outside.txt");
     std::fs::write(&external_file, b"same raw bytes\r\n").unwrap();
     let mut external_hashes = Vec::new();
+    let mut internal_hashes = Vec::new();
 
     for (autocrlf, text, binary) in [
         (true, &b"text\r\n"[..], &b"binary\r\n"[..]),
         (false, &b"text\n"[..], &b"binary\n"[..]),
     ] {
         let fixture = RepoFixture::init(autocrlf);
+        let internal_raw_file = fixture.dir.path().join("outside.txt");
+        std::fs::write(&internal_raw_file, b"same raw bytes\r\n").unwrap();
         let text_path = fixture.dir.path().join("document.md");
         let binary_path = fixture.dir.path().join("asset.bin");
         std::fs::write(&text_path, text).unwrap();
@@ -262,11 +347,24 @@ fn blob_manifest_crlf_checkout_same_content_hash() {
                 &[("outside.txt".into(), PathBuf::from(&external_file))],
             )
             .unwrap();
+        let internal_manifest = fixture
+            .cli
+            .blob_manifest_hash(
+                "external".into(),
+                &[("outside.txt".into(), internal_raw_file)],
+            )
+            .unwrap();
         text_hashes.push(text_manifest.content_hash());
         binary_hashes.push(binary_manifest.content_hash());
         external_hashes.push(external_manifest.content_hash());
+        internal_hashes.push(internal_manifest.content_hash());
     }
     assert_eq!(text_hashes[0], text_hashes[1]);
     assert_ne!(binary_hashes[0], binary_hashes[1]);
     assert_eq!(external_hashes[0], external_hashes[1]);
+    assert_eq!(
+        external_hashes[0].to_string(),
+        "e44723135527c13210852ac9c91e75d212aceb1219ffc1bf84cf1b4702bc47c8"
+    );
+    assert_ne!(external_hashes[0], internal_hashes[0]);
 }

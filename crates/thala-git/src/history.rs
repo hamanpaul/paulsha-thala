@@ -15,33 +15,50 @@ use crate::identity::output_text;
 
 impl GitCli {
     pub fn is_shallow(&self) -> bool {
-        self.run_raw([
-            OsString::from("rev-parse"),
-            OsString::from("--is-shallow-repository"),
-        ])
-        .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"true"))
+        self.shallow_status() == Some(true)
     }
 
-    fn is_shallow_boundary(&self, commit: &CommitId) -> bool {
-        if !self.is_shallow() {
-            return false;
+    fn shallow_status(&self) -> Option<bool> {
+        let output = self
+            .run_raw([
+                OsString::from("rev-parse"),
+                OsString::from("--is-shallow-repository"),
+            ])
+            .ok()?;
+        if !output.status.success() {
+            return None;
         }
-        let Ok(output) = self.run([
-            OsString::from("rev-parse"),
-            OsString::from("--git-path"),
-            OsString::from("shallow"),
-        ]) else {
-            return false;
-        };
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        match output_text(output.stdout, "rev-parse shallow status")
+            .ok()?
+            .trim()
+        {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn is_shallow_boundary(&self, commit: &CommitId) -> Option<bool> {
+        if !self.shallow_status()? {
+            return Some(false);
+        }
+        let output = self
+            .run([
+                OsString::from("rev-parse"),
+                OsString::from("--git-path"),
+                OsString::from("shallow"),
+            ])
+            .ok()?;
+        let path = output_text(output.stdout, "rev-parse shallow path").ok()?;
+        let path = path.trim();
         let path = PathBuf::from(path);
         let path = if path.is_absolute() {
             path
         } else {
             self.repo_dir.join(path)
         };
-        fs::read_to_string(path)
-            .is_ok_and(|contents| contents.lines().any(|line| line.trim() == commit.as_ref()))
+        let contents = fs::read_to_string(path).ok()?;
+        Some(contents.lines().any(|line| line.trim() == commit.as_ref()))
     }
 
     fn conflict_hunks(
@@ -176,7 +193,7 @@ impl GitHistoryPort for GitCli {
     }
 
     fn parents(&self, commit: &CommitId) -> Option<Vec<CommitId>> {
-        if self.is_shallow_boundary(commit) {
+        if self.is_shallow_boundary(commit)? {
             return None;
         }
         let output = self

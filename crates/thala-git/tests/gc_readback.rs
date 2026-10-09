@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::process::Command;
 
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
@@ -11,32 +10,45 @@ use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
 use thala_git::fixture::RepoFixture;
 
-fn git(repo: &Path, args: &[&str]) -> std::process::Output {
-    let global = repo.join(".empty-global-config");
+fn git(fixture: &RepoFixture, args: &[&str]) -> std::process::Output {
+    let global_dir = tempfile::tempdir().unwrap();
+    let global = global_dir.path().join("empty-global-config");
     std::fs::write(&global, []).unwrap();
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
+    let mut command = Command::new(&fixture.cli.git_bin);
+    command
+        .current_dir(fixture.dir.path())
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", &global)
-        .env("HOME", repo)
+        .env("HOME", fixture.dir.path())
         .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .unwrap()
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+    command.output().unwrap()
 }
 
-fn delete_main_branch(repo: &Path) {
-    let head = git(repo, &["symbolic-ref", "HEAD", "refs/heads/gc-unborn"]);
+fn delete_main_branch(fixture: &RepoFixture) {
+    let head = git(fixture, &["symbolic-ref", "HEAD", "refs/heads/gc-unborn"]);
     assert!(head.status.success());
-    let branch = git(repo, &["branch", "-D", "main"]);
+    let branch = git(fixture, &["branch", "-D", "main"]);
     assert!(
         branch.status.success(),
         "{}",
         String::from_utf8_lossy(&branch.stderr)
     );
-    let index = git(repo, &["read-tree", "--empty"]);
+    let index = git(fixture, &["read-tree", "--empty"]);
     assert!(
         index.status.success(),
         "{}",
@@ -105,7 +117,7 @@ fn gc_readback_reject_candidate_tree_survives() {
     let source = fixture.commit_file("candidate.txt", b"candidate\n", "candidate");
     let tree = fixture.cli.tree_of(&source).unwrap();
     keep_candidate_ref(&mut fixture, ClaimId::from("claim"), &source, &base);
-    delete_main_branch(fixture.dir.path());
+    delete_main_branch(&fixture);
 
     fixture.gc_prune_now();
     assert!(fixture.tree_readable(&tree));
@@ -129,7 +141,7 @@ fn gc_readback_squash_merge_source_survives() {
         fixture.cli.execute(&form).unwrap(),
         GitOperationResult::Succeeded { .. }
     ));
-    delete_main_branch(fixture.dir.path());
+    delete_main_branch(&fixture);
 
     fixture.gc_prune_now();
     assert!(fixture.tree_readable(&tree));
@@ -150,12 +162,10 @@ fn gc_readback_child_claim_closed_parent_open_survives() {
     let expected_id = candidate_id(child_claim.clone(), identity);
     keep_candidate_ref(&mut fixture, child_claim.clone(), &source, &base);
     let ref_name = format!("refs/thala/candidates/{child_claim}/{expected_id}");
-    assert!(
-        git(fixture.dir.path(), &["show-ref", "--verify", &ref_name])
-            .status
-            .success()
-    );
-    delete_main_branch(fixture.dir.path());
+    assert!(git(&fixture, &["show-ref", "--verify", &ref_name])
+        .status
+        .success());
+    delete_main_branch(&fixture);
 
     fixture.gc_prune_now();
     assert!(fixture.tree_readable(&tree));
@@ -168,7 +178,7 @@ fn gc_readback_without_candidate_ref_tree_lost() {
     let base = fixture.commit_file("base.txt", b"base\n", "base");
     let source = fixture.commit_file("candidate.txt", b"candidate\n", "candidate");
     let tree = fixture.cli.tree_of(&source).unwrap();
-    delete_main_branch(fixture.dir.path());
+    delete_main_branch(&fixture);
 
     fixture.gc_prune_now();
     assert!(!fixture.tree_readable(&tree));

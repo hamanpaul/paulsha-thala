@@ -48,6 +48,16 @@ impl GitCli {
             let path = std::str::from_utf8(raw_path).map_err(|error| {
                 GitCliError::Parse(format!("diff-tree path is not UTF-8: {error}"))
             })?;
+            if path.chars().any(is_combining_mark) {
+                return Err(GitCliError::Parse(format!(
+                    "diff-tree path is not NFC-normalized: {path}"
+                )));
+            }
+            if path.contains('\\') {
+                return Err(GitCliError::Parse(format!(
+                    "diff-tree path contains a non-canonical separator: {path}"
+                )));
+            }
             paths.insert(path.to_owned());
         }
         Ok(paths)
@@ -92,7 +102,7 @@ impl GitCli {
                 let oid = output_text(output.stdout, "git hash-object")?;
                 Digest::of(&("git-blob", oid.trim()))
             } else {
-                Digest::of(&("raw", sha256(&bytes)))
+                Digest::of(&("raw", encode_hex(&sha256(&bytes))))
             };
             if entries.insert(manifest_path.clone(), entry).is_some() {
                 return Err(GitCliError::Parse(format!(
@@ -164,6 +174,25 @@ fn path_to_git_string(path: &Path) -> Result<String, GitCliError> {
 
 pub(crate) fn output_text(output: Vec<u8>, source: &str) -> Result<String, GitCliError> {
     String::from_utf8(output).map_err(|error| GitCliError::Parse(format!("{source}: {error}")))
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2 |
+        0x05c4..=0x05c5 | 0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
+        0x0711 | 0x0730..=0x074a | 0x07a6..=0x07b0 | 0x07eb..=0x07f3 | 0x0816..=0x082d |
+        0x0859..=0x085b | 0x08d3..=0x0903 | 0x093a..=0x094f | 0x0951..=0x0957 |
+        0x0962..=0x0963 | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

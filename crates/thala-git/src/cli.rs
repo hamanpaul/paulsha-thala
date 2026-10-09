@@ -2,7 +2,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 
 use thiserror::Error;
 
@@ -22,22 +21,6 @@ pub enum GitCliError {
 pub struct GitCli {
     pub repo_dir: PathBuf,
     pub git_bin: PathBuf,
-}
-
-static EMPTY_GLOBAL_CONFIG: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-
-fn empty_global_config() -> Result<&'static PathBuf, GitCliError> {
-    EMPTY_GLOBAL_CONFIG
-        .get_or_init(|| {
-            let file = tempfile::Builder::new()
-                .prefix("thala-git-empty-global-")
-                .tempfile()
-                .map_err(|error| error.to_string())?;
-            let (_, path) = file.keep().map_err(|error| error.error.to_string())?;
-            Ok(path)
-        })
-        .as_ref()
-        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的空 git global config：{error}")))
 }
 
 impl GitCli {
@@ -101,7 +84,7 @@ impl GitCli {
         S: AsRef<OsStr>,
     {
         let args = collect_args(args);
-        let mut command = self.command(&args, extra_env)?;
+        let (mut command, _global_config) = self.command(&args, extra_env)?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -138,7 +121,7 @@ impl GitCli {
         S: AsRef<OsStr>,
     {
         let args = collect_args(args);
-        let mut command = self.command(&args, extra_env)?;
+        let (mut command, _global_config) = self.command(&args, extra_env)?;
         command.output().map_err(|error| GitCliError::Command {
             command: self.command_label(&args),
             stderr: error.to_string(),
@@ -149,19 +132,39 @@ impl GitCli {
         &self,
         args: &[OsString],
         extra_env: &[(&str, OsString)],
-    ) -> Result<Command, GitCliError> {
+    ) -> Result<(Command, tempfile::NamedTempFile), GitCliError> {
+        let global_config = tempfile::Builder::new()
+            .prefix("thala-git-empty-global-")
+            .tempfile()
+            .map_err(|error| {
+                GitCliError::Parse(format!("無法建立隔離的空 git global config：{error}"))
+            })?;
         let mut command = Command::new(&self.git_bin);
         command
             .current_dir(&self.repo_dir)
             .args(args)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", empty_global_config()?)
+            .env("GIT_CONFIG_GLOBAL", global_config.path())
+            .env("HOME", &self.repo_dir)
             .env("LC_ALL", "C")
             .env("GIT_TERMINAL_PROMPT", "0");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            command.env_remove(key);
+        }
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        Ok(command)
+        Ok((command, global_config))
     }
 
     pub(crate) fn command_error<I, S>(&self, args: I, stderr: &[u8]) -> GitCliError

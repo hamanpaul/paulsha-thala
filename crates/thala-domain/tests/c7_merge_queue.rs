@@ -22,10 +22,12 @@ use thala_domain::git_operation::{
     GitOperationResult, MergeReconciliation,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, BranchName, BudgetId, ClaimId, CommitId, DecisionId, EvidenceId, JobId,
-    OperationId, RepoId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
+    AcceptanceCriterionId, BranchName, BudgetId, BuildId, ClaimId, CommitId, DecisionId,
+    EvidenceId, JobId, OperationId, RepoId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
 };
-use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+use thala_domain::job::{
+    InputManifest, Job, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope, Shell,
+};
 use thala_domain::merge_queue::{
     merge_queue_apply as merge_queue_reduce, MergeQueue, MergeQueueEvent, MergeQueueKey,
 };
@@ -722,10 +724,10 @@ fn c7_a_missing_integration_keeps_head() {
         panic!("missing evidence is not done")
     };
     assert!(step.actions().iter().any(|action| matches!(
-            action,
-            NextAction::ReadyJob(job)
-                if job.stage == StageId::from("integration-gate")
-                    && job.input.ship_candidate_input == Some(d1.id.clone())
+        action,
+        NextAction::ReadyJob(job)
+            if job.stage == StageId::from("integration-gate")
+                && job.input.ship_candidate_input == Some(d1.id.clone())
     )));
     assert_eq!(step.trace.queue_event, None);
     let mut queue = queue_abc();
@@ -1451,6 +1453,66 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
         last_runtime_envelope: None,
         current: true,
     });
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let reviewer_job_ref = JobRef {
+        job: JobId::from("job-repair-b-reviewer"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "runtime-repair-b-reviewer".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "nonce-repair-b-reviewer".into(),
+    };
+    let build_id = BuildId::of_candidate(&candidate.identity);
+    let input = InputManifest {
+        skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: review_stage.required_skill_digests.clone(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: Some(candidate.id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(build_id),
+    };
+    facts.jobs.push(Job {
+        r#ref: reviewer_job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: review_stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: review_stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("reservation-repair-b-reviewer"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    });
+    facts.pending_results.push(JobResult {
+        binding: JobResultBinding {
+            job: reviewer_job_ref.clone(),
+            stage_contract_digest: review_stage.contract_digest(),
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: reviewer_model(),
+            actual_build: Some(build_id),
+        },
+        outcome: thala_domain::job::JobOutcome::Completed {
+            payload: serde_json::json!({}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 21),
+        terminal_exit: Some(0),
+    });
     let surfaces = candidate.surfaces(facts.spec.content_digest()).surfaces;
     let unit_gate = facts
         .gates
@@ -1489,7 +1551,7 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
                     criteria: BTreeSet::from([criterion]),
                     required_surfaces,
                     verdict: EvidenceVerdict::Pass,
-                    origin: job_ref.clone(),
+                    origin: reviewer_job_ref.clone(),
                     provenance: Provenance {
                         agent_model: model,
                         persona,

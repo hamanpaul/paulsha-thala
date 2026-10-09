@@ -139,3 +139,41 @@ fn thala_domain_src_is_pure() {
     }
     assert!(violations.is_empty(), "purity lint: {violations:#?}");
 }
+
+#[test]
+fn c2_no_phase_special_case() {
+    let source = fs::read_to_string(domain_src_dir().join("next_step.rs"))
+        .expect("read next_step derivation source");
+    let start = source
+        .find("fn evaluate_criteria_with_diagnostics(")
+        .expect("criterion evaluator exists");
+    let end = source[start..]
+        .find("\nfn reviewer_evidence_identity(")
+        .map(|offset| start + offset)
+        .expect("criterion evaluator ends before review identity helper");
+    let evaluator = &source[start..end];
+    for forbidden in ["provenance.persona", "Persona::", "StageId::"] {
+        assert!(
+            !evaluator.contains(forbidden),
+            "c2_no_phase_special_case forbids {forbidden} in criterion evaluation"
+        );
+    }
+    assert!(
+        !source.contains("resync_count") && !source.contains("max_sync"),
+        "c2_no_phase_special_case forbids resync counters"
+    );
+    for (index, line) in evaluator.lines().enumerate() {
+        if line.contains("VerificationKind::Review") {
+            let marked = line.contains("c2-lint: contract-match")
+                || index > 0
+                    && evaluator
+                        .lines()
+                        .nth(index - 1)
+                        .is_some_and(|previous| previous.contains("c2-lint: contract-match"));
+            assert!(marked,
+                "Review-specific criterion contract needs an explicit c2-lint marker at evaluator line {}: {line}",
+                index + 1
+            );
+        }
+    }
+}

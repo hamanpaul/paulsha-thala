@@ -17,7 +17,10 @@ use thala_domain::job::{
     generation_after, FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult,
     JobResultBinding, JobState, Recovery, RuntimeEnvelope, RuntimeEvent, Shell, WaitKind,
 };
-use thala_domain::next_step::{BlockedReason, Derivation, NextAction, Question, WaitingCondition};
+use thala_domain::next_step::{
+    BlockedReason, Derivation, DerivationTrace, NextAction, NextStep, Question, ReconcileSummary,
+    WaitingCondition,
+};
 use thala_domain::persona::Persona;
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::workflow::WorkflowKind;
@@ -134,13 +137,37 @@ fn c3_rereview_then_new_pass_satisfies_the_same_subject() {
     .expect("reviewer evidence is valid");
     let pass_origin = accepted.origin.clone();
     fixture.facts.evidence.push(accepted);
-    let source_job = &fixture.facts.jobs[0];
+    let review_stage = fixture
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "review-runtime-after-rereview".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "review-nonce-after-rereview".into(),
+    };
+    let mut review_job = fixture.facts.jobs[0].clone();
+    review_job.r#ref = pass_origin.clone();
+    review_job.stage = review_stage.id.clone();
+    review_job.persona = Persona::Reviewer;
+    review_job.agent_model = reviewer_model();
+    review_job.stage_contract_digest = review_stage.contract_digest();
+    review_job.reservation = ReservationId::from("review-reservation-after-rereview");
+    review_job.last_runtime_envelope = Some(runtime.clone());
+    fixture.facts.jobs.push(review_job.clone());
     fixture.facts.pending_results.push(JobResult {
         binding: JobResultBinding {
             job: pass_origin,
-            stage_contract_digest: source_job.stage_contract_digest,
-            input_manifest_digest: source_job.input.digest(),
-            runtime_instance_id: "review-runtime-after-rereview".into(),
+            stage_contract_digest: review_job.stage_contract_digest,
+            input_manifest_digest: review_job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
             resolved_agent_model: reviewer_model(),
 
             actual_build: None,
@@ -521,6 +548,55 @@ fn c3_1306_mechanical_failure_not_blocked() {
             } if agent_model == &builder_model() && failed_attempt == &semantic_reference
         )));
     }
+}
+
+#[test]
+fn c3_m2_selection_and_gate_change_questions_have_render_text() {
+    let trace = DerivationTrace {
+        reconciled: ReconcileSummary {
+            applied_results: Vec::new(),
+            history_only: Vec::new(),
+            pending_git_ops: Vec::new(),
+            target_moved_to: None,
+            merge_reconciliation: None,
+            current_tip: thala_domain::ids::CommitId::from("T0"),
+            current_source: None,
+            active_ship: None,
+            children_terminal: Default::default(),
+            running_current: Vec::new(),
+            retry_counts: Default::default(),
+            adversarial_rounds: 0,
+        },
+        definitions: thala_domain::next_step::DefinitionStatus {
+            ok: true,
+            problems: Vec::new(),
+            low_confidence: Vec::new(),
+        },
+        criteria: Vec::new(),
+        producers: Vec::new(),
+        authorized: Vec::new(),
+        removed: Vec::new(),
+        scheduled: Vec::new(),
+        judgments: Vec::new(),
+        queue_event: None,
+        derived_approval: None,
+    };
+    let step = NextStep::new(
+        NextAction::AskMainAgent(Question::SelectCandidate {
+            considered: BTreeSet::from([thala_domain::ids::CandidateId::from("candidate-1")]),
+        }),
+        vec![NextAction::AskMainAgent(Question::ApproveGateChange {
+            gate: thala_domain::ids::GateId::from("unit"),
+            candidate: thala_domain::ids::CandidateId::from("candidate-1"),
+        })],
+        Vec::new(),
+        trace,
+    );
+
+    assert_eq!(
+        thala_domain::projection::next_step_view(&step).actions,
+        ["請主 agent 選擇 candidate", "請主 agent 核准 gate 變更"]
+    );
 }
 
 #[test]

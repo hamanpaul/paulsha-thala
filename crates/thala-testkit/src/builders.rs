@@ -2585,6 +2585,58 @@ mod tests {
                     .insert(candidate, BTreeSet::from(["src/gate.rs".to_owned()]));
                 facts
             }),
+            ("Resync", {
+                let mut facts = ClaimFactsBuilder::development_m2()
+                    .accepted_candidate("s7-2-resync", "T0")
+                    .build();
+                facts.merge_queue.current_tip = CommitId::from("T1");
+                set_target_tip_hint(&mut facts, CommitId::from("T1"));
+                facts
+                    .authorization
+                    .allowed_git_operations
+                    .insert(GitOperationKind::Resync);
+                facts.evidence.retain(|evidence| {
+                    !evidence
+                        .criteria
+                        .contains(&AcceptanceCriterionId::from("AC-1"))
+                });
+                facts
+            }),
+            ("comparison", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let workflow: Workflow = serde_json::from_str(include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/compare_tournament.json"
+                ))
+                .expect("comparison workflow fixture");
+                facts.workflow = workflow.clone();
+                facts.claim.workflow = workflow.identity();
+                facts.plan.as_mut().unwrap().workflow = workflow.identity();
+                facts
+            }),
+            ("CandidateSelected", {
+                let mut facts = ClaimFactsBuilder::scenario_a();
+                let workflow: Workflow = serde_json::from_str(include_str!(
+                    "../../thala-domain/tests/fixtures/workflow/generate_select.json"
+                ))
+                .expect("generate-select workflow fixture");
+                facts.workflow = workflow.clone();
+                facts.claim.workflow = workflow.identity();
+                facts.plan.as_mut().unwrap().workflow = workflow.identity();
+                let selected = facts.candidates[0].id.clone();
+                let selection_evidence = facts.evidence[0].id.clone();
+                facts.decisions.push(Decision {
+                    id: DecisionId::from("s7-2-selected-current-spec"),
+                    claim: Some(facts.claim.id.clone()),
+                    kind: thala_domain::decision::DecisionKind::CandidateSelected {
+                        selected: selected.clone(),
+                        considered: BTreeSet::from([selected]),
+                        selection_evidence: BTreeSet::from([selection_evidence]),
+                        spec_version: facts.spec.version,
+                    },
+                    seq: Seq(101),
+                });
+                facts
+            }),
         ] {
             check_no_legal_path(name, &facts);
         }
@@ -3950,9 +4002,20 @@ mod tests {
         failed.verdict = EvidenceVerdict::Fail {
             findings: Vec::new(),
         };
-        // The source fixture has one accepted gate result; this additional verdict is history only.
-        failed.accepted = false;
-        facts.evidence.push(failed);
+        let pass_id = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+            })
+            .unwrap()
+            .id
+            .clone();
+        facts.evidence_seq.insert(pass_id, Seq(152));
+        facts.evidence_seq.insert(failed.id.clone(), Seq(151));
+        facts.evidence.insert(0, failed);
 
         let step = continue_step("criterion fail is conservative", &facts);
         assert!(matches!(

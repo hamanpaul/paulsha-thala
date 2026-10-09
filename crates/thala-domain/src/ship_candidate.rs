@@ -98,8 +98,12 @@ mod wp5_ship_eligibility_tests {
     use super::*;
     use crate::candidate::{CandidateIdentity, Surface};
     use crate::decision::{Decision, DecisionKind, FinalApproval};
+    use crate::evidence::{
+        Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+    };
     use crate::gate::Gate;
     use crate::ids::{DecisionId, GateId, GateRevision, Seq, TreeId};
+    use crate::persona::Persona;
     use crate::workflow::{KindParams, WorkflowKind};
     use std::collections::BTreeSet;
     use thala_testkit::builders::ClaimFactsBuilder;
@@ -170,6 +174,42 @@ mod wp5_ship_eligibility_tests {
         (facts, ship)
     }
 
+    fn ship_gate_evidence(
+        facts: &ClaimFacts,
+        ship: &ShipCandidate,
+        producer: EvidenceProducer,
+        id: &str,
+    ) -> Evidence {
+        let source = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == ship.source)
+            .unwrap();
+        let spec_digest = facts
+            .latest_spec
+            .as_ref()
+            .unwrap_or(&facts.spec)
+            .content_digest();
+        Evidence {
+            id: EvidenceId::from(id),
+            claim: facts.claim.id.clone(),
+            subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+            producer,
+            criteria: BTreeSet::new(),
+            required_surfaces: ship.surfaces(source, spec_digest).surfaces,
+            verdict: EvidenceVerdict::Pass,
+            origin: facts.jobs[0].r#ref.clone(),
+            provenance: Provenance {
+                agent_model: facts.jobs[0].agent_model.clone(),
+                persona: Persona::Reviewer,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        }
+    }
+
     #[test]
     fn c4_ship_eligibility_blocks_when_latest_ship_gate_is_not_passed() {
         let (facts, ship) = facts_and_ship();
@@ -192,6 +232,85 @@ mod wp5_ship_eligibility_tests {
             .position(|blocker| matches!(blocker, ShipBlocker::IntegrationEvidenceMissing(_)))
             .expect("integration blockers remain later");
         assert!(criterion < gate && gate < integration);
+    }
+
+    #[test]
+    fn ship_gate_pass_requires_the_current_plan_pin_and_gate_producer() {
+        let (mut facts, ship) = facts_and_ship();
+        let pin = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .gate_pins
+            .iter()
+            .find(|pin| pin.gate == GateId::from("ship-gate"))
+            .unwrap()
+            .identity();
+        facts.evidence.push(ship_gate_evidence(
+            &facts,
+            &ship,
+            EvidenceProducer::Gate { identity: pin },
+            "ship-gate-pass",
+        ));
+        let result = ship_eligibility(&facts, &ship, CommitId::from("source-commit"), &[]);
+        assert!(matches!(result, ShipEligibility::NotEligible(blockers)
+            if !blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate")))
+        ));
+
+        let (mut unpinned, unpinned_ship) = facts_and_ship();
+        unpinned
+            .plan
+            .as_mut()
+            .unwrap()
+            .gate_pins
+            .retain(|pin| pin.gate != GateId::from("ship-gate"));
+        let old_pin = crate::plan::GatePin {
+            gate: GateId::from("ship-gate"),
+            revision: GateRevision(1),
+        }
+        .identity();
+        unpinned.evidence.push(ship_gate_evidence(
+            &unpinned,
+            &unpinned_ship,
+            EvidenceProducer::Gate { identity: old_pin },
+            "unpinned-pass",
+        ));
+        assert!(matches!(
+            ship_eligibility(&unpinned, &unpinned_ship, CommitId::from("source-commit"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate")))
+        ));
+
+        let (mut old_revision, old_revision_ship) = facts_and_ship();
+        let mut newer_gate = old_revision.gates.last().unwrap().clone();
+        newer_gate.revision = GateRevision(2);
+        old_revision.gates.push(newer_gate.clone());
+        old_revision.evidence.push(ship_gate_evidence(
+            &old_revision,
+            &old_revision_ship,
+            EvidenceProducer::Gate {
+                identity: newer_gate.identity(),
+            },
+            "newer-unpinned-revision-pass",
+        ));
+        assert!(matches!(
+            ship_eligibility(&old_revision, &old_revision_ship, CommitId::from("source-commit"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate")))
+        ));
+
+        let (mut non_gate, non_gate_ship) = facts_and_ship();
+        non_gate.evidence.push(ship_gate_evidence(
+            &non_gate,
+            &non_gate_ship,
+            EvidenceProducer::Reviewer { round: 1 },
+            "reviewer-pass-is-not-a-gate-pass",
+        ));
+        assert!(matches!(
+            ship_eligibility(&non_gate, &non_gate_ship, CommitId::from("source-commit"), &[]),
+            ShipEligibility::NotEligible(blockers)
+                if blockers.contains(&ShipBlocker::ShipGateNotPassed(GateId::from("ship-gate")))
+        ));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, ClaimId, CommitId, TreeId, WorkDiffId};
 
 use crate::cli::{GitCli, GitCliError};
+use unicode_normalization::UnicodeNormalization;
 
 impl GitCli {
     pub fn candidate_identity_of(
@@ -48,17 +49,14 @@ impl GitCli {
             let path = std::str::from_utf8(raw_path).map_err(|error| {
                 GitCliError::Parse(format!("diff-tree path is not UTF-8: {error}"))
             })?;
-            if path.chars().any(is_combining_mark) {
-                return Err(GitCliError::Parse(format!(
-                    "diff-tree path is not NFC-normalized: {path}"
-                )));
-            }
+            // §8.1：UTF-8 解碼後 NFC 正規化（§13.8 wp3-dev-01；adapter 正規化、domain 驗證）。
+            let path: String = path.nfc().collect();
             if path.contains('\\') {
                 return Err(GitCliError::Parse(format!(
                     "diff-tree path contains a non-canonical separator: {path}"
                 )));
             }
-            paths.insert(path.to_owned());
+            paths.insert(path);
         }
         Ok(paths)
     }
@@ -74,7 +72,8 @@ impl GitCli {
             .map_err(|error| GitCliError::Unavailable(error.to_string()))?;
         let mut entries = std::collections::BTreeMap::new();
         for (manifest_path, file_path) in files {
-            let manifest_path = manifest_path.replace('\\', "/");
+            // 路徑規則見 §4.7：adapter 把分隔符與 NFC 正規化，domain `ContentManifest::new` 驗證。
+            let manifest_path: String = manifest_path.replace('\\', "/").nfc().collect();
             let actual_path = if file_path.is_absolute() {
                 file_path.clone()
             } else {
@@ -174,15 +173,6 @@ fn path_to_git_string(path: &Path) -> Result<String, GitCliError> {
 
 pub(crate) fn output_text(output: Vec<u8>, source: &str) -> Result<String, GitCliError> {
     String::from_utf8(output).map_err(|error| GitCliError::Parse(format!("{source}: {error}")))
-}
-
-fn is_combining_mark(ch: char) -> bool {
-    matches!(ch as u32,
-        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2 |
-        0x05c4..=0x05c5 | 0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
-        0x0711 | 0x0730..=0x074a | 0x07a6..=0x07b0 | 0x07eb..=0x07f3 | 0x0816..=0x082d |
-        0x0859..=0x085b | 0x08d3..=0x0903 | 0x093a..=0x094f | 0x0951..=0x0957 |
-        0x0962..=0x0963 | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

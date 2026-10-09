@@ -154,6 +154,83 @@ fn gate_job_result(
     (job, result)
 }
 
+fn matching_result_for_ready_job(
+    facts: &ClaimFacts,
+    ready: &thala_domain::next_step::ReadyJob,
+    reference: &str,
+    actual_build: Option<BuildId>,
+) -> (Job, JobResult) {
+    let job_ref = JobRef {
+        job: JobId::from(reference),
+        attempt: ready.attempt,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: format!("runtime-{reference}"),
+        pid: 1302,
+        process_start_time: 1303,
+        process_group_id: 1304,
+        nonce: format!("nonce-{reference}"),
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: ready.stage.clone(),
+        persona: ready.persona,
+        agent_model: ready.agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: ready.stage_contract_digest,
+        input: ready.input.clone(),
+        reservation: ReservationId::from(format!("reservation-{reference}")),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: false,
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"target":"untrusted-claim"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(0),
+    };
+    (job, result)
+}
+
+fn candidate_tree_gate_source_facts() -> (ClaimFacts, SimGit, CommitId, GateIdentity) {
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
+    let mut git = SimGit::new();
+    let target = CommitId::from("T0");
+    git.seed_branch_history(
+        &facts.claim.repo,
+        &facts.claim.target_branch,
+        std::slice::from_ref(&target),
+    );
+    let candidate_commit = git.commit_with_work_diff(
+        std::slice::from_ref(&target),
+        TreeId::from("candidate-edited-gate-tree"),
+        WorkDiffId::from("candidate-edited-gate-diff"),
+    );
+    let unit_identity = gate(&facts, "unit").identity();
+    facts.gate_sources.insert(unit_identity, candidate_commit);
+    let mut planner = facts.plan.as_ref().unwrap().stages[0].clone();
+    planner.id = StageId::from("planner");
+    planner.persona = Persona::Planner;
+    planner.inputs = vec![thala_domain::plan::StageInput::Spec];
+    planner.outputs = vec![thala_domain::plan::StageOutput::Plan];
+    facts.plan.as_mut().unwrap().stages.push(planner);
+    (facts, git, target, unit_identity)
+}
+
 fn surfaces_for_candidate(facts: &ClaimFacts) -> BTreeMap<Surface, Digest> {
     candidate(facts)
         .surfaces(facts.spec.content_digest())
@@ -1111,6 +1188,33 @@ fn c4_ship_gate_not_pinned_plan_rejected() {
         ),
         Err(errors) if errors.contains(&PlanValidationError::ShipGateNotPinned(GateId::from("conventions")))
     ));
+
+    let mut unpinned_facts = facts.clone();
+    unpinned_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .gate_pins
+        .retain(|pin| pin.gate != GateId::from("conventions"));
+    unpinned_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .acceptance_mapping
+        .remove(&AcceptanceCriterionId::from("AC-4"));
+    unpinned_facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id != AcceptanceCriterionId::from("AC-4"));
+    let unpinned_derivation = assert_both_paths(&unpinned_facts, &DeterministicFallback);
+    let unpinned_step = continue_step(&unpinned_derivation);
+    assert!(!unpinned_step.trace.definitions.ok);
+    assert!(unpinned_step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+
     let mut no_criterion = facts.spec.clone();
     no_criterion
         .acceptance_criteria
@@ -1123,6 +1227,28 @@ fn c4_ship_gate_not_pinned_plan_rejected() {
         ),
         Err(errors) if errors.contains(&PlanValidationError::ShipGateWithoutCriterion(GateId::from("conventions")))
     ));
+    let mut no_criterion_facts = facts.clone();
+    no_criterion_facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id != AcceptanceCriterionId::from("AC-4"));
+    no_criterion_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .acceptance_mapping
+        .remove(&AcceptanceCriterionId::from("AC-4"));
+    let no_criterion_derivation = assert_both_paths(&no_criterion_facts, &DeterministicFallback);
+    let no_criterion_step = continue_step(&no_criterion_derivation);
+    assert!(!no_criterion_step.trace.definitions.ok);
+    assert!(no_criterion_step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+
+    let positive_derivation = assert_both_paths(&facts, &DeterministicFallback);
+    assert!(continue_step(&positive_derivation).trace.definitions.ok);
 }
 
 #[test]
@@ -1478,31 +1604,7 @@ fn c4_gate_self_modification_not_accepted() {
 
 #[test]
 fn c4_gate_definition_from_candidate_tree_rejected() {
-    let facts = development_facts();
-    let mut git = SimGit::new();
-    let t0 = CommitId::from("T0");
-    git.seed_branch_history(
-        &facts.claim.repo,
-        &facts.claim.target_branch,
-        std::slice::from_ref(&t0),
-    );
-    let CandidateOrigin::JobOutput(_) = candidate(&facts).lineage.origin else {
-        unreachable!("development candidate is a job output")
-    };
-    let candidate_commit = git.commit_with_work_diff(
-        std::slice::from_ref(&t0),
-        TreeId::from("candidate-edited-gate-tree"),
-        WorkDiffId::from("candidate-edited-gate-diff"),
-    );
-    let mut facts = facts;
-    let unit = gate(&facts, "unit");
-    facts.gate_sources.insert(unit.identity(), candidate_commit);
-    let mut planner = facts.plan.as_ref().unwrap().stages[0].clone();
-    planner.id = StageId::from("planner");
-    planner.persona = Persona::Planner;
-    planner.inputs = vec![thala_domain::plan::StageInput::Spec];
-    planner.outputs = vec![thala_domain::plan::StageOutput::Plan];
-    facts.plan.as_mut().unwrap().stages.push(planner);
+    let (facts, git, target, unit_identity) = candidate_tree_gate_source_facts();
     let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
     let step = continue_step(&derivation);
     assert!(!step.trace.definitions.ok);
@@ -1511,15 +1613,42 @@ fn c4_gate_definition_from_candidate_tree_rejected() {
         .definitions
         .problems
         .contains(&DefinitionProblem::PlanInvalid));
+
+    let planner = step.actions().iter().find_map(|action| match action {
+        NextAction::ReadyJob(job) if job.persona == Persona::Planner => Some(job),
+        _ => None,
+    });
+    let planner = planner.unwrap_or_else(|| {
+        panic!("PlanInvalid from candidate-tree gate source must dispatch planner: {step:?}")
+    });
+    assert_eq!(planner.stage, StageId::from("planner"));
+    assert_eq!(planner.input.candidate_input, None);
+    assert_eq!(planner.input.ship_candidate_input, None);
+    assert_eq!(planner.input.expected_build, None);
+    let planner_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == planner.stage)
+        .unwrap();
+    assert_eq!(
+        planner_stage.inputs,
+        vec![thala_domain::plan::StageInput::Spec]
+    );
+    assert_eq!(
+        planner_stage.outputs,
+        vec![thala_domain::plan::StageOutput::Plan]
+    );
+
     let mut positive_facts = facts.clone();
     positive_facts
         .gate_sources
-        .insert(unit.identity(), t0.clone());
+        .insert(unit_identity, target.clone());
     let positive_derivation =
         assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
     assert!(continue_step(&positive_derivation).trace.definitions.ok);
-    // M2 §6.2/§9.2 require Planner dispatch for PlanInvalid. Current WP5 returns Blocked;
-    // assert only the rejected definition here until the owner resolves this scope conflict.
 }
 
 #[test]
@@ -1577,7 +1706,8 @@ fn c4_1302_actual_equals_expected_applied() {
 
 #[test]
 fn c4_1302_actual_is_runtime_pin_rejected() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let expected = BuildId::of_candidate(&candidate(&facts).identity);
     let wrong = BuildId::of_candidate(&thala_domain::candidate::CandidateIdentity::Git {
         tree: TreeId::from("runtime-pin-tree"),
@@ -1616,6 +1746,53 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
             &facts.gates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
+    );
+
+    let mut pending_variant = facts.clone();
+    pending_variant.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    let mut pending_evidence = pending.clone();
+    pending_evidence.id = EvidenceId::from("c4-1302-pending-runtime-pin");
+    pending_variant.evidence.push(pending_evidence);
+    pending_variant.jobs.push(job.clone());
+    pending_variant.pending_results.push(result.clone());
+    let pending_derivation = assert_both_paths(&pending_variant, &DeterministicFallback);
+    let pending_step = continue_step(&pending_derivation);
+    assert!(pending_step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .any(|(reference, mismatches)| reference == &job.r#ref
+            && mismatches.contains(&BindingMismatch::BuildId)));
+    assert!(pending_step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(
+        pending_step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage {
+                stage,
+                input: thala_domain::plan::StageInput::CurrentCandidate,
+                reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
+            } if stage == &StageId::from("unit-gate") && failed_attempt == &job.r#ref
+        )),
+        "runtime pin mismatch must be attributed to its failed attempt: {pending_step:?}"
+    );
+    assert!(
+        pending_step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(retry)
+                if retry.stage == StageId::from("unit-gate") && retry.agent_model == job.agent_model
+        )),
+        "runtime pin repair must retain the failed attempt's model: {pending_step:?}"
     );
 
     let mut accepted_variant = facts.clone();
@@ -1694,6 +1871,25 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
             thala_domain::next_step::CriterionVerdict::Missing
         )));
     assert!(step.actions().iter().any(|action| matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate"))), "{step:?}");
+    assert!(
+        step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage {
+                stage,
+                input: thala_domain::plan::StageInput::CurrentCandidate,
+                reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
+            } if stage == &StageId::from("unit-gate") && failed_attempt == &job.r#ref
+        )),
+        "accepted runtime pin evidence must still identify the failed attempt: {step:?}"
+    );
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(retry)
+                if retry.stage == StageId::from("unit-gate") && retry.agent_model == job.agent_model
+        )),
+        "accepted runtime pin repair must retain the failed attempt's model: {step:?}"
+    );
 }
 
 #[test]
@@ -1717,6 +1913,16 @@ fn c4_1302_actual_missing_rejected() {
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
     );
+    let failed_attempt = job.r#ref.clone();
+    let pending_evidence = gate_evidence(
+        &facts,
+        &gate(&facts, "unit"),
+        "AC-1",
+        &failed_attempt,
+        surfaces_for_candidate(&facts),
+        EvidenceVerdict::Pass,
+    );
+    assert!(!pending_evidence.accepted);
     facts.evidence.retain(|evidence| {
         !evidence
             .criteria
@@ -1724,6 +1930,7 @@ fn c4_1302_actual_missing_rejected() {
     });
     facts.jobs.push(job);
     facts.pending_results.push(result);
+    facts.evidence.push(pending_evidence);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let step = continue_step(&derivation);
     assert!(step.trace.criteria.iter().any(|criterion| {
@@ -1737,6 +1944,24 @@ fn c4_1302_actual_missing_rejected() {
         action,
         NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
     )));
+    let failed_job = facts
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == failed_attempt)
+        .unwrap();
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            input: thala_domain::plan::StageInput::CurrentCandidate,
+            reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt: actual },
+        } if stage == &StageId::from("unit-gate") && actual == &failed_attempt
+    )), "missing actual build must be attributed as a contract violation: {step:?}");
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(retry)
+            if retry.stage == StageId::from("unit-gate") && retry.agent_model == failed_job.agent_model
+    )), "missing actual build repair must retain the failed attempt's model: {step:?}");
 }
 
 #[test]
@@ -1988,44 +2213,78 @@ fn c4_1302_payload_claimed_target_ignored() {
 
 #[test]
 fn c4_1302_planner_job_without_target_not_checked() {
-    let mut facts = development_facts();
-    let mut planner = facts
+    let mut candidate_facts = development_facts();
+    ensure_claim_budget(&mut candidate_facts);
+    candidate_facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    let candidate_derivation = assert_both_paths(&candidate_facts, &DeterministicFallback);
+    let candidate_step = continue_step(&candidate_derivation);
+    let candidate_job = candidate_step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate") => Some(job),
+            _ => None,
+        })
+        .expect("CurrentCandidate gate stage is dispatched");
+    assert_eq!(
+        candidate_job.input.candidate_input,
+        Some(candidate_facts.candidates[0].id.clone())
+    );
+    assert_eq!(
+        candidate_job.input.expected_build,
+        Some(BuildId::of_candidate(
+            &candidate_facts.candidates[0].identity
+        ))
+    );
+
+    let (facts, git, target, unit_identity) = candidate_tree_gate_source_facts();
+    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(!step.trace.definitions.ok);
+    assert!(step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+    let ready = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(job) if job.persona == Persona::Planner => Some(job),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("PlanInvalid should derive a Planner ReadyJob: {step:?}"));
+    assert_eq!(ready.input.candidate_input, None);
+    assert_eq!(ready.input.ship_candidate_input, None);
+    assert_eq!(ready.input.expected_build, None);
+    let planner_stage = facts
         .plan
         .as_ref()
         .unwrap()
         .stages
         .iter()
-        .find(|stage| stage.id == StageId::from("build"))
-        .unwrap()
-        .clone();
-    planner.id = StageId::from("planner");
-    planner.persona = Persona::Planner;
-    planner.inputs = vec![thala_domain::plan::StageInput::Spec];
-    planner.outputs = vec![thala_domain::plan::StageOutput::Plan];
-    facts.plan.as_mut().unwrap().stages.push(planner.clone());
-    let (mut job, mut result) = gate_job_result(
-        &facts,
-        "planner",
-        "c4-1302-planner-no-target",
-        None,
-        None,
-        JobOutcome::Completed {
-            payload: serde_json::json!({"target":"untrusted-claim"}),
-        },
-        Some(0),
+        .find(|stage| stage.id == ready.stage)
+        .unwrap();
+    assert_eq!(
+        planner_stage.inputs,
+        vec![thala_domain::plan::StageInput::Spec]
     );
-    job.persona = Persona::Planner;
-    job.stage_contract_digest = planner.contract_digest();
-    job.input.required_skill_digests = planner.required_skill_digests.clone();
-    job.input.candidate_input = None;
-    job.input.ship_candidate_input = None;
-    job.input.expected_build = None;
-    result.binding.stage_contract_digest = job.stage_contract_digest;
-    result.binding.input_manifest_digest = job.input.digest();
-    result.binding.resolved_agent_model = job.agent_model.clone();
-    result.binding.actual_build = None;
+    assert_eq!(
+        planner_stage.outputs,
+        vec![thala_domain::plan::StageOutput::Plan]
+    );
+    let (job, result) =
+        matching_result_for_ready_job(&facts, ready, "c4-1302-planner-no-target", None);
     assert_eq!(job.persona, Persona::Planner);
-    assert_eq!(planner.inputs, vec![thala_domain::plan::StageInput::Spec]);
-    assert_eq!(job.input.expected_build, None);
     assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
+
+    let mut positive_facts = facts;
+    positive_facts.gate_sources.insert(unit_identity, target);
+    let positive_derivation =
+        assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
+    assert!(continue_step(&positive_derivation).trace.definitions.ok);
 }

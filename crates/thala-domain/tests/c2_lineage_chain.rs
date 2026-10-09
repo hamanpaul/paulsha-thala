@@ -26,7 +26,7 @@ use thala_domain::ids::{
 };
 use thala_domain::job::{
     FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
-    Recovery, RuntimeEnvelope, Shell,
+    RuntimeEnvelope, Shell,
 };
 use thala_domain::next_step::{
     CriterionVerdict, DefinitionProblem, GitOperationIntent, NextAction, ProduceReason, Question,
@@ -40,7 +40,7 @@ use thala_domain::ship_candidate::{
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
 use thala_testkit::builders::{
-    assert_both_paths, assert_both_paths_with_git, reviewer_model, ClaimFactsBuilder,
+    assert_both_paths, assert_both_paths_with_git, builder_model, reviewer_model, ClaimFactsBuilder,
 };
 use thala_testkit::git_sim::SimGit;
 use thala_testkit::strategies::arb_provenance;
@@ -586,13 +586,18 @@ fn c2_1345_repair_base_is_resync_candidate() {
             )
         })
         .expect("a gate failure schedules the builder against the current candidate");
-    // M2 §9.1 requires SemanticRepair for this gate-failure repair. WP5 currently derives
-    // Initial because it associates SemanticRepair only with a failed builder attempt. The
-    // failed_attempt attribution is unspecified, so do not pin either interpretation here.
-    assert!(matches!(
-        repair_producer,
-        thala_domain::next_step::Producer::Stage { .. }
-    ));
+    let failed_attempt = failed_evidence.origin.clone();
+    assert!(
+        matches!(
+            repair_producer,
+            thala_domain::next_step::Producer::Stage {
+                stage,
+                input: StageInput::CurrentCandidate,
+                reason: ProduceReason::SemanticRepair { failed_attempt: actual },
+            } if stage == &StageId::from("build") && actual == &failed_attempt
+        ),
+        "gate failure repair must identify the failed gate attempt: {step:?}"
+    );
     let ready = step.actions().iter().find_map(|action| match action {
         NextAction::ReadyJob(job) if job.stage == StageId::from("build") => Some(job),
         _ => None,
@@ -752,48 +757,75 @@ fn c2_1356_review_reused_by_lineage_integration_not() {
         criterion.id == AcceptanceCriterionId::from("AC-3")
             && matches!(&criterion.verdict, CriterionVerdict::Satisfied { evidence } if evidence == &current_integration_evidence)
     }));
+}
 
-    let CandidateIdentity::Git { base, .. } = &facts.candidates[0].identity else {
-        unreachable!("#1356 fixture candidates are Git-backed")
+#[test]
+fn c2_1356_imported_false_claim_rejected_on_both_paths() {
+    let mut imported_facts = development_facts();
+    let original = imported_facts.candidates[0].clone();
+    let CandidateIdentity::Git {
+        base, work_diff, ..
+    } = &original.identity
+    else {
+        unreachable!("#1356 Imported counterexample is Git-backed")
     };
+    let origin_job = original
+        .accepted
+        .as_ref()
+        .and_then(|acceptance| acceptance.by_job.clone())
+        .expect("development candidate is accepted by its builder job");
+    let imported_acceptance = AcceptanceRecord::new(
+        Some(origin_job),
+        None,
+        Seq(imported_facts.observed_seq.0 + 1),
+        original.accepted.as_ref().unwrap().checks.clone(),
+    )
+    .expect("Imported counterexample has a valid acceptance source");
     let imported = Candidate::new(
-        facts.claim.id.clone(),
+        imported_facts.claim.id.clone(),
         CandidateIdentity::Git {
             tree: TreeId::from("c2-1356-imported-false-claim-tree"),
             base: base.clone(),
             work_diff: thala_domain::ids::WorkDiffId::from("different-imported-work-diff"),
         },
-        facts.spec.version,
+        imported_facts.spec.version,
         Lineage {
             parent: None,
             origin: CandidateOrigin::Imported,
         },
-        None,
+        Some(imported_acceptance),
     );
-    let old_review = facts
-        .evidence
-        .iter()
-        .find(|evidence| {
-            evidence
-                .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
-        })
-        .unwrap();
-    assert_eq!(
-        evidence_applicability(
-            old_review,
-            &EvidenceSubject::Candidate(imported.id.clone()),
-            &imported.surfaces(facts.spec.content_digest()),
-            &pinned_gates,
-        ),
-        Applicability::NotApplicable(NotApplicableReason::SubjectMismatch)
-    );
+    imported_facts.candidates.push(imported.clone());
+    let imported_approval = FinalApproval {
+        work_diff: work_diff.clone(),
+        spec_version: imported_facts.spec.version,
+        source_candidate: original.id.clone(),
+    };
+    imported_facts.decisions.push(Decision {
+        id: DecisionId::from("c2-1356-imported-final-approval"),
+        claim: Some(imported_facts.claim.id.clone()),
+        kind: DecisionKind::FinalApproval(imported_approval.clone()),
+        seq: Seq(imported_facts.observed_seq.0 + 2),
+    });
+    let imported_derivation = assert_both_paths(&imported_facts, &DeterministicFallback);
+    let imported_step = continue_step(&imported_derivation);
+    assert!(imported_step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-2")
+            && matches!(criterion.verdict, CriterionVerdict::Missing)
+    }));
+    assert!(imported_step.diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic,
+        thala_domain::next_step::Diagnostic::NonApplicableEvidence {
+            reason: NotApplicableReason::SubjectMismatch,
+            ..
+        }
+    )));
     assert_eq!(
         approval_applicability(
-            &approval,
+            &imported_approval,
             &imported,
-            &[facts.candidates[0].clone(), imported.clone()],
-            facts.spec.version,
+            &imported_facts.candidates,
+            imported_facts.spec.version,
             Ok(()),
         ),
         ApprovalApplicability::NeedsRenewal(
@@ -1154,7 +1186,6 @@ fn c2_501_contract_identity_never_overwritten_by_evidence() {
 
 #[test]
 fn c2_501_reviewer_launch_failure_causes_zero_churn() {
-    assert_eq!(FailureClass::ExecutorConfig.recovery(), Recovery::Blocked);
     let mut facts = development_facts();
     facts.evidence.retain(|evidence| {
         !evidence
@@ -1333,8 +1364,13 @@ fn c2_501_reviewer_launch_failure_causes_zero_churn() {
         }
         diagnostic_count = Some(count);
         assert_eq!(facts.evidence.len(), expected_evidence_count);
-        // M1 maps ExecutorConfig to Blocked, while M2 §9.1 expects a review Retry/Reassign.
-        // Do not encode either next-step choice until the owner records the cross-version ruling.
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+            )),
+            "ExecutorConfig launch failure must leave review dispatchable: {step:?}"
+        );
         assert_eq!(facts.observed_seq, observed_seq_before);
         let serialized = serde_json::to_vec(&(
             &step.actions(),
@@ -1355,9 +1391,19 @@ proptest! {
 
     #[test]
     fn c2_chain_ignores_persona_job_kind_and_stage(
-    provenance in arb_provenance().prop_filter(
-        "C2 evidence provenance uses Reviewer or Planner",
-        |provenance| provenance.persona != Persona::Builder,
+    provenance in arb_provenance().prop_filter_map(
+        "C2 evidence provenance stays non-builder and review-independent",
+        |mut provenance| {
+            if provenance.persona == Persona::Builder {
+                return None;
+            }
+            // Review evidence must remain independent of the lineage builder. Keep a
+            // second non-builder model in the generated set so model metadata still varies.
+            if provenance.agent_model == builder_model() {
+                provenance.agent_model.model = "gpt-6-astra".into();
+            }
+            Some(provenance)
+        },
     ),
     stage_id in "[a-z][a-z0-9-]{0,20}"
     ) {
@@ -1395,4 +1441,30 @@ proptest! {
         let varied_applicability_bytes = serde_json::to_vec(&applicability(&varied_facts)).unwrap();
         prop_assert_eq!(varied_applicability_bytes, baseline_applicability_bytes);
     }
+}
+
+#[test]
+fn c2_no_phase_special_case() {
+    let source = include_str!("../src/next_step.rs");
+    let start = source
+        .find("let applicability_subject = if LINEAGE_REUSE")
+        .expect("lineage applicability selection exists");
+    let end = source[start..]
+        .find("let applicability =")
+        .map(|offset| start + offset)
+        .expect("lineage applicability selection has a following check");
+    let selection = &source[start..end];
+    for forbidden in [
+        "provenance.persona",
+        "Persona::",
+        "StageId::",
+        "VerificationKind::Review",
+    ] {
+        assert!(
+            !selection.contains(forbidden),
+            "lineage selection must not depend on {forbidden}"
+        );
+    }
+    assert!(!source.contains("resync_count"));
+    assert!(!source.contains("max_sync"));
 }

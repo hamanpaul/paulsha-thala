@@ -83,6 +83,7 @@ fn add_candidate(
     let parent = facts.candidates[0].clone();
     let acceptance = AcceptanceRecord::new(
         parent.accepted.as_ref().unwrap().by_job.clone(),
+        None,
         Seq(seq),
         CandidateChecks {
             commit_exists: true,
@@ -513,7 +514,7 @@ fn s12_2_row_07_work_diff_changed() {
             work_diff: WorkDiffId::from("work-diff-v2"),
         },
         old.accepted.as_ref().unwrap().seq.0 + 1,
-        CandidateOrigin::JobOutput(old.accepted.as_ref().unwrap().by_job.clone()),
+        CandidateOrigin::JobOutput(old.accepted.as_ref().unwrap().by_job.clone().unwrap()),
     );
     assert_ne!(candidate.id, old.id);
     let derivation = assert_both_paths(&facts, &DeterministicFallback);

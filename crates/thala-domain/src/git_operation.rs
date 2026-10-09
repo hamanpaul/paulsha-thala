@@ -1,4 +1,4 @@
-use crate::ids::{ClaimId, OperationId, Seq, ShipCandidateId};
+use crate::ids::{ClaimId, OperationId, Seq, ShipCandidateId, WorkDiffId};
 use crate::ids::{CommitId, TreeId};
 use crate::ports::{GitHistoryPort, Relation};
 use crate::ship_candidate::{MergeStrategy, ShipBinding, ShipCandidate, TargetTip};
@@ -16,6 +16,7 @@ pub enum GitOperationKind {
     CreateCandidateRef,
     RecycleCandidateRef,
     DeleteBranch,
+    Resync,
 }
 
 /// Expected merge output referenced by the ship binding contract.
@@ -32,6 +33,15 @@ pub struct MergeReceipt {
     pub commit: CommitId,
     pub tree: TreeId,
     pub strategy_used: MergeStrategy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResyncReceipt {
+    pub commit: CommitId,
+    pub tree: TreeId,
+    pub work_diff: WorkDiffId,
+    pub touched_paths: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +83,8 @@ pub enum GitOperationResult {
         receipt: Option<MergeReceipt>,
         ship_candidate: Option<ShipCandidateId>,
         pr_number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resync: Option<ResyncReceipt>,
         completed_seq: Seq,
     },
     Failed {
@@ -406,6 +418,8 @@ mod tests {
             ship_candidate: None,
             pr_number: None,
             completed_seq: Seq(3),
+
+            resync: None,
         }));
 
         assert_eq!(
@@ -436,6 +450,8 @@ mod tests {
             ship_candidate: Some(ShipCandidateId::from("ship")),
             pr_number: None,
             completed_seq: Seq(3),
+
+            resync: None,
         }));
         assert_eq!(
             reconcile_merge(&operation, &ship_candidate(), &history),
@@ -484,6 +500,8 @@ mod tests {
             ship_candidate: None,
             pr_number: None,
             completed_seq: Seq(3),
+
+            resync: None,
         }));
         let mut absent = GitHistory::with_receipt("tested-tree", Relation::IsTip);
         absent.included = false;
@@ -512,6 +530,8 @@ mod tests {
                 ship_candidate: None,
                 pr_number: None,
                 completed_seq: Seq(3),
+
+                resync: None,
             }))
         };
 

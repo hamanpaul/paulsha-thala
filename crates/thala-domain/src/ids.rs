@@ -1,3 +1,4 @@
+use crate::digest::Digest;
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
@@ -596,6 +597,13 @@ impl Display for ChildName {
     }
 }
 
+#[allow(clippy::derivable_impls)]
+impl Default for ChildName {
+    fn default() -> Self {
+        Self(String::new())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CommitId(String);
@@ -680,6 +688,34 @@ impl Display for WorkDiffId {
     }
 }
 
+/// worktree 登記列的 id，canonical 字串為 `<job_id>@<attempt>`。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct WorktreeId(pub String);
+
+/// candidate target identity；domain 只用它比對執行 target。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BuildId(pub Digest);
+
+impl BuildId {
+    pub fn of_candidate(identity: &crate::candidate::CandidateIdentity) -> BuildId {
+        match identity {
+            crate::candidate::CandidateIdentity::Git { tree, .. } => {
+                Self(Digest::of(&("git-tree", tree)))
+            }
+            crate::candidate::CandidateIdentity::Blob {
+                content_hash,
+                artifact_type,
+            } => Self(Digest::of(&("blob", content_hash, artifact_type))),
+        }
+    }
+
+    pub fn of_integration_tree(result_tree: &TreeId) -> BuildId {
+        Self(Digest::of(&("git-tree", result_tree)))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Seq(pub u64);
@@ -746,6 +782,24 @@ pub enum DomainError {
     RequiredSkillMissing { name: String },
     #[error("required skill 無效：{name}: {reason}")]
     RequiredSkillInvalid { name: String, reason: String },
+    #[error("evidence 的來源 job 沒有已套用且成功（terminal exit 0）的結果")]
+    EvidenceOriginNotCompleted,
+    #[error("gate evidence 缺少 gate 宣告的 surface：{0:?}")]
+    EvidenceSurfacesIncomplete(crate::candidate::Surface),
+    #[error("gate evidence 的 gate identity 不在權威 gate 清單")]
+    EvidenceGateUnknown(crate::gate::GateIdentity),
+    #[error("evidence verdict 與 subject 形狀不一致")]
+    EvidenceVerdictSubjectMismatch,
+    #[error("comparison pair 的兩端不可相同")]
+    CandidatePairDegenerate,
+    #[error("required skill 名稱無法解析到清單：{name}")]
+    RequiredSkillUnresolved { name: String },
+    #[error("worktree 事件在目前狀態不合法")]
+    WorktreeEventIllegal,
+    #[error("blob manifest 路徑不合法：{path}")]
+    ManifestPathInvalid { path: String },
+    #[error("acceptance 必須恰由一個 job 或一個 git 操作建立")]
+    AcceptanceSourceInvalid,
 }
 
 #[cfg(test)]

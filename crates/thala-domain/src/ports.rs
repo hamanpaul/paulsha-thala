@@ -5,6 +5,7 @@ use crate::ids::{BranchName, CommitId, RepoId};
 use crate::judgment::{JudgmentReply, JudgmentRequest};
 use crate::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, TargetTip};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -44,6 +45,12 @@ pub trait GitHistoryPort {
     ) -> Option<CommitId>;
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId>;
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff;
+    fn changed_paths(&self, _base: &CommitId, _commit: &CommitId) -> Option<BTreeSet<String>> {
+        None
+    }
+    fn reachable(&self, _commit: &CommitId) -> Option<bool> {
+        None
+    }
 }
 
 pub trait GitOperationPort {

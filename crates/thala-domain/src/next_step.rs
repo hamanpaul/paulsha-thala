@@ -144,6 +144,11 @@ pub enum GitOperationIntent {
     DeleteBranch,
     CloseIssue,
     Archive,
+    Resync {
+        source: CandidateId,
+        source_commit: CommitId,
+        new_base: TargetTip,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +181,13 @@ pub enum Question {
     RejectOrAdjustAuthorization(crate::git_operation::GitOperationKind),
     JudgmentFallback(JudgmentPoint),
     ApproveChildClaim(ChildName),
+    ApproveGateChange {
+        gate: crate::ids::GateId,
+        candidate: CandidateId,
+    },
+    SelectCandidate {
+        considered: BTreeSet<CandidateId>,
+    },
     FindingDisposition {
         evidence: EvidenceId,
         finding: String,
@@ -192,6 +204,14 @@ pub enum Diagnostic {
     ResourcePolicy(String),
     DefinitionLowConfidence(Vec<&'static str>),
     HistoryOnlyResult(JobRef, Vec<BindingMismatch>),
+    GateImplementationTouched {
+        gate: crate::ids::GateId,
+        candidate: CandidateId,
+        path: String,
+    },
+    SelectionCriterionUnmapped {
+        criterion: AcceptanceCriterionId,
+    },
 }
 
 #[derive(Deserialize)]
@@ -204,6 +224,14 @@ enum DiagnosticWire {
     ResourcePolicy(String),
     DefinitionLowConfidence(Vec<String>),
     HistoryOnlyResult(JobRef, Vec<BindingMismatch>),
+    GateImplementationTouched {
+        gate: crate::ids::GateId,
+        candidate: CandidateId,
+        path: String,
+    },
+    SelectionCriterionUnmapped {
+        criterion: AcceptanceCriterionId,
+    },
 }
 
 impl<'de> Deserialize<'de> for Diagnostic {
@@ -224,6 +252,18 @@ impl<'de> Deserialize<'de> for Diagnostic {
             )),
             DiagnosticWire::HistoryOnlyResult(job, mismatches) => {
                 Ok(Self::HistoryOnlyResult(job, mismatches))
+            }
+            DiagnosticWire::GateImplementationTouched {
+                gate,
+                candidate,
+                path,
+            } => Ok(Self::GateImplementationTouched {
+                gate,
+                candidate,
+                path,
+            }),
+            DiagnosticWire::SelectionCriterionUnmapped { criterion } => {
+                Ok(Self::SelectionCriterionUnmapped { criterion })
             }
         }
     }
@@ -325,6 +365,7 @@ pub enum ProduceReason {
     IntegrationRepair { evidence: EvidenceId },
     Retry,
     Reassign,
+    Resync { from: CandidateId, to: CandidateId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1799,6 +1840,7 @@ fn find_producers_inner(
                     ShipBlocker::SourceCandidateMissing => {
                         producers.push(Producer::Ask(Question::FinalApproval(ship.id.clone())))
                     }
+                    ShipBlocker::ShipGateNotPassed(_) | ShipBlocker::SelectionMissing => {}
                 }
             }
         }
@@ -2320,7 +2362,10 @@ pub(crate) fn produce(
 fn subject_candidate(subject: &EvidenceSubject) -> Option<CandidateId> {
     match subject {
         EvidenceSubject::Candidate(candidate) => Some(candidate.clone()),
-        EvidenceSubject::ShipCandidate(_) | EvidenceSubject::Spec(_) => None,
+        EvidenceSubject::ShipCandidate(_)
+        | EvidenceSubject::Spec(_)
+        | EvidenceSubject::CandidatePair { .. }
+        | EvidenceSubject::Plan { .. } => None,
     }
 }
 
@@ -2353,7 +2398,7 @@ fn evidence_order(facts: &ClaimFacts, evidence: &Evidence) -> (u64, EvidenceId) 
         .candidates
         .iter()
         .filter_map(|candidate| candidate.accepted.as_ref())
-        .filter(|accepted| accepted.by_job == evidence.origin)
+        .filter(|accepted| accepted.by_job.as_ref() == Some(&evidence.origin))
         .map(|accepted| accepted.seq.0)
         .max();
     (
@@ -2464,7 +2509,9 @@ fn closing_intent(kind: GitOperationKind, source: &CandidateId) -> Option<GitOpe
         GitOperationKind::CreateCandidateRef => Some(GitOperationIntent::CreateCandidateRef),
         GitOperationKind::RecycleCandidateRef => Some(GitOperationIntent::RecycleCandidateRef),
         GitOperationKind::DeleteBranch => Some(GitOperationIntent::DeleteBranch),
-        GitOperationKind::FormShipCandidate | GitOperationKind::Merge => None,
+        GitOperationKind::FormShipCandidate
+        | GitOperationKind::Merge
+        | GitOperationKind::Resync => None,
     }
 }
 
@@ -2548,6 +2595,9 @@ fn subject_surfaces(
                 )]),
                 facts.observed_seq,
             )
+        }
+        EvidenceSubject::CandidatePair { .. } | EvidenceSubject::Plan { .. } => {
+            SubjectSurfaces::new(BTreeMap::new(), facts.observed_seq)
         }
     }
 }
@@ -2701,7 +2751,9 @@ fn candidate_builder_job<'a>(
                     .iter()
                     .find(|candidate| &candidate.id == parent)?;
             }
-            CandidateOrigin::ChildOutput(_) | CandidateOrigin::Imported => return None,
+            CandidateOrigin::ChildOutput(_)
+            | CandidateOrigin::Imported
+            | CandidateOrigin::Archive { .. } => return None,
         }
     }
 }
@@ -2836,7 +2888,7 @@ fn producers_for_criterion(
                 decision.claim.as_ref() == Some(&facts.claim.id)
                     && matches!(
                         &decision.kind,
-                        DecisionKind::ChildClaimAuthorized { child }
+                        DecisionKind::ChildClaimAuthorized { child, .. }
                             if child == &declared_child_id
                     )
             });
@@ -2965,6 +3017,7 @@ fn bootstrap_stage(id: StageId) -> Stage {
         inputs: vec![StageInput::Spec],
         outputs: vec![StageOutput::Plan],
         required_skill_digests: Default::default(),
+        required_skill_names: Default::default(),
     }
 }
 
@@ -3125,6 +3178,7 @@ fn input_manifest(
         candidate_input,
         ship_candidate_input,
         memory_bundle: None,
+        expected_build: None,
     };
     InputManifest::new(manifest, &list)
 }
@@ -3205,6 +3259,7 @@ fn intent_kind(intent: &GitOperationIntent) -> GitOperationKind {
         GitOperationIntent::DeleteBranch => GitOperationKind::DeleteBranch,
         GitOperationIntent::CloseIssue => GitOperationKind::CloseIssue,
         GitOperationIntent::Archive => GitOperationKind::Archive,
+        GitOperationIntent::Resync { .. } => GitOperationKind::Resync,
     }
 }
 

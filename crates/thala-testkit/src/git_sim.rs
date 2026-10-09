@@ -257,6 +257,8 @@ impl SimGit {
             ship_candidate: operation.ship_candidate.clone(),
             pr_number: None,
             completed_seq,
+
+            resync: None,
         }
     }
 }
@@ -392,12 +394,16 @@ impl GitOperationPort for SimGit {
                 ship_candidate: operation.ship_candidate.clone(),
                 pr_number: Some(1),
                 completed_seq: Seq(seq.0 + 1),
+
+                resync: None,
             },
             _ => GitOperationResult::Succeeded {
                 receipt: None,
                 ship_candidate: operation.ship_candidate.clone(),
                 pr_number: None,
                 completed_seq: Seq(seq.0 + 1),
+
+                resync: None,
             },
         };
         let applied = matches!(result, GitOperationResult::Succeeded { .. });

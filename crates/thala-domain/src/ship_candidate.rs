@@ -161,6 +161,8 @@ pub enum ShipBlocker {
         actual: CommitId,
     },
     Conflict,
+    ShipGateNotPassed(crate::ids::GateId),
+    SelectionMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1087,6 +1089,8 @@ mod tests {
             how_to_execute: "integration gate".into(),
             required_environment: "test".into(),
             evidence_surfaces: BTreeSet::from([Surface::IntegrationTree]),
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
         };
         let identity = gate.identity();
         facts.gates.push(gate.clone());

@@ -411,7 +411,7 @@ fn replace_source(
         job.last_runtime_envelope = None;
         job.current = false;
         fixture.facts.jobs.push(job);
-        accepted.by_job = job_ref.clone();
+        accepted.by_job = Some(job_ref.clone());
     }
     let candidate = Candidate::new(
         old.claim.clone(),

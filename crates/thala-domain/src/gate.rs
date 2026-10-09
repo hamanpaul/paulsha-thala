@@ -1,8 +1,10 @@
 use crate::candidate::Surface;
 use crate::digest::Digest;
-use crate::ids::{GateId, GateRevision};
+use crate::ids::{CommitId, DomainError, GateId, GateRevision, Seq};
+use crate::plan::{GatePin, PlanValidationError};
+use crate::spec::{Spec, VerificationKind};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -16,11 +18,126 @@ pub struct Gate {
     pub how_to_execute: String,
     pub required_environment: String,
     pub evidence_surfaces: BTreeSet<Surface>,
+    #[serde(default)]
+    pub ship_required: bool,
+    #[serde(default)]
+    pub implementation_paths: BTreeSet<String>,
 }
 
 impl Gate {
     pub fn identity(&self) -> GateIdentity {
         GateIdentity(Digest::of(&(&self.id, self.revision)))
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let valid_path = |path: &str| {
+            !path.is_empty()
+                && !path.starts_with('/')
+                && !path.contains('\\')
+                && !path.split('/').any(|part| part == "..")
+        };
+        if self.how_to_execute.trim().is_empty()
+            || self.evidence_surfaces.is_empty()
+            || (self.ship_required && self.implementation_paths.is_empty())
+            || self
+                .implementation_paths
+                .iter()
+                .any(|path| !valid_path(path))
+        {
+            return Err(DomainError::EmptyString);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateRecord {
+    pub gate: Gate,
+    pub source_commit: CommitId,
+    pub content_digest: Digest,
+    pub created_seq: Seq,
+}
+
+pub fn ship_required_gate_ids(gates: &[Gate]) -> BTreeSet<GateId> {
+    let mut latest = BTreeMap::<&GateId, &Gate>::new();
+    for gate in gates {
+        match latest.get(&gate.id) {
+            Some(previous) if previous.revision >= gate.revision => {}
+            _ => {
+                latest.insert(&gate.id, gate);
+            }
+        }
+    }
+    latest
+        .into_iter()
+        .filter(|(_, gate)| gate.ship_required)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+pub fn gate_self_modification(
+    gate: &Gate,
+    touched: Option<&BTreeSet<String>>,
+) -> Result<(), String> {
+    if gate.implementation_paths.is_empty() {
+        return Ok(());
+    }
+    let Some(touched) = touched else {
+        return Err("<unknown>".to_owned());
+    };
+    for path in touched {
+        if let Some(implementation) = gate.implementation_paths.iter().find(|implementation| {
+            path == *implementation
+                || (implementation.ends_with('/') && path.starts_with(implementation.as_str()))
+        }) {
+            return Err(implementation.clone());
+        }
+    }
+    Ok(())
+}
+
+pub fn bootstrap_gate_pins(
+    gates: &[Gate],
+    spec: &Spec,
+) -> Result<Vec<GatePin>, Vec<PlanValidationError>> {
+    let required: BTreeSet<_> = spec
+        .acceptance_criteria
+        .iter()
+        .filter_map(|criterion| match &criterion.verification {
+            VerificationKind::MachineGate { gate } => Some(gate.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut errors = Vec::new();
+    let mut pins = Vec::new();
+    for id in &required {
+        if let Some(gate) = gates
+            .iter()
+            .filter(|gate| &gate.id == id)
+            .max_by_key(|gate| gate.revision)
+        {
+            pins.push(GatePin {
+                gate: id.clone(),
+                revision: gate.revision,
+            });
+        } else {
+            errors.push(PlanValidationError::GatePinUnresolved(GatePin {
+                gate: id.clone(),
+                revision: GateRevision(0),
+            }));
+        }
+    }
+    for id in ship_required_gate_ids(gates) {
+        if !required.contains(&id) {
+            errors.push(PlanValidationError::ShipGateWithoutCriterion(id));
+        }
+    }
+    if errors.is_empty() {
+        pins.sort_by(|left, right| left.gate.cmp(&right.gate));
+        Ok(pins)
+    } else {
+        Err(errors)
     }
 }
 
@@ -37,6 +154,9 @@ mod tests {
             how_to_execute: "cargo fmt".to_owned(),
             required_environment: "Rust".to_owned(),
             evidence_surfaces: BTreeSet::new(),
+
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
         };
         let pin = GatePin {
             gate: gate.id.clone(),

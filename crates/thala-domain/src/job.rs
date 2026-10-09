@@ -1,8 +1,11 @@
 use crate::authorization::AgentModel;
 use crate::digest::Digest;
 use crate::ids::CandidateId;
-use crate::ids::{ClaimId, DomainError, JobId, ReservationId, Seq, ShipCandidateId, StageId};
+use crate::ids::{
+    BuildId, ClaimId, DomainError, JobId, ReservationId, Seq, ShipCandidateId, StageId,
+};
 use crate::persona::Persona;
+use crate::plan::{resolve_required_skills, Stage};
 use crate::skill::SkillListSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +33,8 @@ pub struct InputManifest {
     pub candidate_input: Option<CandidateId>,
     pub ship_candidate_input: Option<ShipCandidateId>,
     pub memory_bundle: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_build: Option<BuildId>,
 }
 
 impl InputManifest {
@@ -59,6 +64,26 @@ impl InputManifest {
     pub fn digest(&self) -> Digest {
         Digest::of(self)
     }
+}
+
+pub fn input_manifest_covers_stage(
+    manifest: &InputManifest,
+    stage: &Stage,
+    list: &SkillListSnapshot,
+) -> Result<(), DomainError> {
+    let named = resolve_required_skills(&stage.required_skill_names, list)?;
+    for digest in stage.required_skill_digests.union(&named) {
+        if !manifest.required_skill_digests.contains(digest) {
+            let name = list
+                .entries
+                .iter()
+                .find(|entry| entry.digest == *digest)
+                .map(|entry| entry.name.clone())
+                .unwrap_or_else(|| digest.to_string());
+            return Err(DomainError::RequiredSkillMissing { name });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +180,8 @@ pub struct JobResultBinding {
     pub input_manifest_digest: Digest,
     pub runtime_instance_id: String,
     pub resolved_agent_model: AgentModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_build: Option<BuildId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -171,6 +198,8 @@ pub struct JobResult {
     pub outcome: JobOutcome,
     pub used_skills: Vec<(String, Digest)>,
     pub result_seq: Seq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_exit: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +218,7 @@ pub enum BindingMismatch {
     InputManifest,
     RuntimeInstance,
     AgentModel,
+    BuildId,
 }
 
 /// Compares immutable result bindings; callers turn an AgentModel mismatch into a
@@ -224,6 +254,13 @@ pub fn accept_job_result(job: &Job, result: &JobResult) -> ResultAcceptance {
     }
     if job.agent_model != binding.resolved_agent_model {
         mismatches.push(BindingMismatch::AgentModel);
+    }
+    if job
+        .input
+        .expected_build
+        .is_some_and(|expected| binding.actual_build != Some(expected))
+    {
+        mismatches.push(BindingMismatch::BuildId);
     }
     if mismatches.is_empty() {
         ResultAcceptance::Applied
@@ -319,7 +356,7 @@ pub enum Liveness {
 }
 
 pub fn liveness(envelope: &RuntimeEnvelope, current_instance: &str) -> Liveness {
-    if envelope.runtime_instance_id == current_instance {
+    if current_instance.is_empty() || envelope.runtime_instance_id == current_instance {
         Liveness::Unknown
     } else {
         Liveness::Impossible(LivenessReason::DifferentRuntimeInstance)
@@ -403,6 +440,8 @@ mod tests {
             candidate_input: None,
             ship_candidate_input: None,
             memory_bundle: None,
+
+            expected_build: None,
         }
     }
     fn job() -> Job {
@@ -440,6 +479,8 @@ mod tests {
             },
             used_skills: Vec::new(),
             result_seq: Seq(9),
+
+            terminal_exit: None,
         }
     }
     fn binding(job: &Job) -> JobResultBinding {
@@ -449,6 +490,8 @@ mod tests {
             input_manifest_digest: job.input.digest(),
             runtime_instance_id: "instance".into(),
             resolved_agent_model: job.agent_model.clone(),
+
+            actual_build: None,
         }
     }
 

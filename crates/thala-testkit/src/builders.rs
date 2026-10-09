@@ -381,6 +381,9 @@ fn gates() -> Vec<Gate> {
             how_to_execute: "cargo test".to_owned(),
             required_environment: "rust".to_owned(),
             evidence_surfaces: BTreeSet::from([Surface::WorkDiff, Surface::Base, Surface::Spec]),
+
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
         },
         Gate {
             id: GateId::from("integration"),
@@ -388,6 +391,9 @@ fn gates() -> Vec<Gate> {
             how_to_execute: "cargo test --workspace".to_owned(),
             required_environment: "rust".to_owned(),
             evidence_surfaces: BTreeSet::from([Surface::IntegrationTree]),
+
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
         },
     ]
 }
@@ -399,6 +405,8 @@ fn plan_for(claim: &ClaimId, spec: &Spec, workflow: &Workflow) -> Plan {
         inputs,
         outputs,
         required_skill_digests: BTreeSet::new(),
+
+        required_skill_names: BTreeSet::new(),
     };
     Plan {
         id: PlanId::from(format!("plan-{}", claim.0)),
@@ -585,15 +593,22 @@ fn scaffold(claim: &str) -> ClaimFacts {
         },
         blocked_deadline_passed: false,
         current_runtime_instance_id: RUNTIME_INSTANCE.to_owned(),
+
+        evidence_seq: BTreeMap::new(),
+        candidate_touched_paths: BTreeMap::new(),
+        gate_sources: BTreeMap::new(),
+        worktrees: Vec::new(),
+        candidate_refs: Vec::new(),
     }
 }
 
 fn accepted_record(job: &str, seq: u64) -> AcceptanceRecord {
     AcceptanceRecord::new(
-        JobRef {
+        Some(JobRef {
             job: JobId::from(job),
             attempt: 1,
-        },
+        }),
+        None,
         Seq(seq),
         CandidateChecks {
             commit_exists: true,
@@ -688,6 +703,8 @@ impl ClaimFactsBuilder {
                 candidate_input: None,
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             },
             reservation: ReservationId::from(format!("reservation-build-{}", self.candidate_count)),
             generation: 1,
@@ -1081,6 +1098,8 @@ fn materialize_evidence_origin_jobs(
                 candidate_input: None,
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             },
             reservation: ReservationId::from(format!(
                 "fixture-evidence-origin-{}-{}",
@@ -1580,12 +1599,16 @@ mod tests {
                 input_manifest_digest: build.input.digest(),
                 runtime_instance_id: "runtime-1".into(),
                 resolved_agent_model: reviewer_model(),
+
+                actual_build: None,
             },
             outcome: JobOutcome::Completed {
                 payload: serde_json::json!({"candidate": "must-not-be-accepted"}),
             },
             used_skills: Vec::new(),
             result_seq: Seq(facts.observed_seq.0 + 1),
+
+            terminal_exit: None,
         });
         add_claim_budget(&mut facts, 10);
 
@@ -1750,6 +1773,8 @@ mod tests {
             candidate_input: Some(facts.candidates[0].id.clone()),
             ship_candidate_input: None,
             memory_bundle: None,
+
+            expected_build: None,
         };
         let job_ref = JobRef {
             job: JobId::from("unit-gate-failed"),
@@ -1784,10 +1809,14 @@ mod tests {
                 input_manifest_digest: input.digest(),
                 runtime_instance_id: envelope.runtime_instance_id,
                 resolved_agent_model: reviewer_model(),
+
+                actual_build: None,
             },
             outcome: JobOutcome::Failed(failure),
             used_skills: Vec::new(),
             result_seq: Seq(facts.observed_seq.0 + 1),
+
+            terminal_exit: None,
         });
         facts
     }
@@ -2042,6 +2071,8 @@ mod tests {
                 ship_candidate: Some(ship_id.clone()),
                 pr_number: None,
                 completed_seq: Seq(facts.observed_seq.0 + 3),
+
+                resync: None,
             }),
         });
         if with_close_operation {
@@ -2060,6 +2091,8 @@ mod tests {
                     ship_candidate: Some(ship_id),
                     pr_number: None,
                     completed_seq: Seq(facts.observed_seq.0 + 5),
+
+                    resync: None,
                 }),
             });
         }
@@ -2378,6 +2411,8 @@ mod tests {
             ship_candidate: ship,
             pr_number: None,
             completed_seq: Seq(facts.observed_seq.0 + 3),
+
+            resync: None,
         });
         let operation_id = operation.id.clone();
 
@@ -2480,6 +2515,8 @@ mod tests {
                 ship_candidate: Some(ship.id),
                 pr_number: None,
                 completed_seq: Seq(failed_at.0 + 2),
+
+                resync: None,
             }),
         });
         facts.observed_seq = Seq(failed_at.0 + 2);
@@ -2811,12 +2848,16 @@ mod tests {
                 input_manifest_digest: newer.input.digest(),
                 runtime_instance_id: facts.current_runtime_instance_id.clone(),
                 resolved_agent_model: newer.agent_model,
+
+                actual_build: None,
             },
             outcome: JobOutcome::Completed {
                 payload: serde_json::json!({}),
             },
             used_skills: Vec::new(),
             result_seq: Seq(facts.observed_seq.0 + 2),
+
+            terminal_exit: None,
         });
 
         let step = continue_step("newer success", &facts);
@@ -2943,6 +2984,8 @@ mod tests {
                     ship_candidate: None,
                     pr_number: Some(17),
                     completed_seq: Seq(completed.observed_seq.0 + 11),
+
+                    resync: None,
                 }),
             });
             assert!(matches!(
@@ -3183,6 +3226,8 @@ mod tests {
                 candidate_input: Some(resolution_id.clone()),
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             },
             reservation: ReservationId::from("resolution-review-reservation"),
             generation: 1,
@@ -3427,6 +3472,8 @@ mod tests {
                 candidate_input: Some(resolution_id.clone()),
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             },
             reservation: ReservationId::from("sim-resolution-review-reservation"),
             generation: 1,
@@ -3693,12 +3740,16 @@ mod tests {
                     input_manifest_digest: job.input.digest(),
                     runtime_instance_id: envelope.runtime_instance_id,
                     resolved_agent_model: job.agent_model.clone(),
+
+                    actual_build: None,
                 },
                 outcome: JobOutcome::Completed {
                     payload: serde_json::json!({}),
                 },
                 used_skills: Vec::new(),
                 result_seq: Seq(seq),
+
+                terminal_exit: None,
             });
             let mut evidence = template.clone();
             evidence.id = EvidenceId::from(id);
@@ -3834,6 +3885,7 @@ mod tests {
             claim: Some(facts.claim.id.clone()),
             kind: DecisionKind::ChildClaimAuthorized {
                 child: ClaimId::from(name.as_ref()),
+                name: name.clone(),
             },
             seq: Seq(facts.observed_seq.0 + 1),
         });
@@ -3995,10 +4047,14 @@ mod tests {
                     input_manifest_digest: job.input.digest(),
                     runtime_instance_id: format!("history-only-{index}"),
                     resolved_agent_model: job.agent_model.clone(),
+
+                    actual_build: None,
                 },
                 outcome: JobOutcome::Failed(FailureClass::Timeout),
                 used_skills: Vec::new(),
                 result_seq: Seq(facts.observed_seq.0 + index as u64 + 1),
+
+                terminal_exit: None,
             });
         }
         for (id, kind, seq) in [

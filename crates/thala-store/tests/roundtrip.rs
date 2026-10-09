@@ -264,6 +264,7 @@ fn roundtrips_all_nine_decision_kinds() {
             claim: Some(facts.claim.id.clone()),
             kind: DecisionKind::ChildClaimAuthorized {
                 child: thala_domain::ids::ClaimId::from("child"),
+                name: thala_domain::ids::ChildName::default(),
             },
             seq: Seq(207),
         },

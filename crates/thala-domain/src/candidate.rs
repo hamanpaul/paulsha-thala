@@ -1,6 +1,9 @@
 use crate::digest::Digest;
+use crate::evidence::{Evidence, EvidenceSubject};
+use crate::facts::{ChildClaimFact, ClaimFacts};
 use crate::ids::{
-    CandidateId, ClaimId, CommitId, DomainError, Seq, ShipCandidateId, TreeId, WorkDiffId,
+    CandidateId, ClaimId, CommitId, DomainError, EvidenceId, OperationId, Seq, ShipCandidateId,
+    TreeId, WorkDiffId,
 };
 use crate::job::JobRef;
 use serde::{Deserialize, Serialize};
@@ -142,12 +145,17 @@ pub enum CandidateOrigin {
     },
     ChildOutput(ClaimId),
     Imported,
+    Archive {
+        from: CandidateId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceRecord {
-    pub by_job: JobRef,
+    pub by_job: Option<JobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_operation: Option<OperationId>,
     pub seq: Seq,
     pub checks: CandidateChecks,
 }
@@ -155,7 +163,9 @@ pub struct AcceptanceRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AcceptanceRecordWire {
-    by_job: JobRef,
+    by_job: Option<JobRef>,
+    #[serde(default)]
+    by_operation: Option<OperationId>,
     seq: Seq,
     checks: CandidateChecks,
 }
@@ -166,13 +176,21 @@ impl<'de> Deserialize<'de> for AcceptanceRecord {
         D: serde::Deserializer<'de>,
     {
         let wire = AcceptanceRecordWire::deserialize(deserializer)?;
-        Self::new(wire.by_job, wire.seq, wire.checks)
+        Self::new(wire.by_job, wire.by_operation, wire.seq, wire.checks)
             .map_err(<D::Error as serde::de::Error>::custom)
     }
 }
 
 impl AcceptanceRecord {
-    pub fn new(by_job: JobRef, seq: Seq, checks: CandidateChecks) -> Result<Self, DomainError> {
+    pub fn new(
+        by_job: Option<JobRef>,
+        by_operation: Option<OperationId>,
+        seq: Seq,
+        checks: CandidateChecks,
+    ) -> Result<Self, DomainError> {
+        if by_job.is_some() == by_operation.is_some() {
+            return Err(DomainError::AcceptanceSourceInvalid);
+        }
         if !checks.commit_exists
             || !checks.lineage_ok
             || !checks.within_allowed_scope
@@ -183,10 +201,157 @@ impl AcceptanceRecord {
         }
         Ok(Self {
             by_job,
+            by_operation,
             seq,
             checks,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentManifest {
+    pub artifact_type: ArtifactType,
+    pub entries: BTreeMap<String, Digest>,
+}
+
+impl ContentManifest {
+    pub fn new(
+        artifact_type: ArtifactType,
+        entries: BTreeMap<String, Digest>,
+    ) -> Result<Self, DomainError> {
+        for path in entries.keys() {
+            if !manifest_path_is_valid(path) {
+                return Err(DomainError::ManifestPathInvalid { path: path.clone() });
+            }
+        }
+        Ok(Self {
+            artifact_type,
+            entries,
+        })
+    }
+
+    pub fn content_hash(&self) -> Digest {
+        Digest::of(self)
+    }
+}
+
+fn manifest_path_is_valid(path: &str) -> bool {
+    // Without a direct normalization dependency, reject decomposed combining sequences
+    // conservatively. This keeps common decomposed NFC violations fail-closed.
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        && !path.chars().any(is_combining_mark)
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf | 0x05c1..=0x05c2 |
+        0x05c4..=0x05c5 | 0x0610..=0x061a | 0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
+        0x0711 | 0x0730..=0x074a | 0x07a6..=0x07b0 | 0x07eb..=0x07f3 | 0x0816..=0x082d |
+        0x0859..=0x085b | 0x08d3..=0x0903 | 0x093a..=0x094f | 0x0951..=0x0957 |
+        0x0962..=0x0963 | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateRefRecord {
+    pub claim: ClaimId,
+    pub candidate: CandidateId,
+    pub ref_name: String,
+    pub created_by: OperationId,
+    pub recycled_by: Option<OperationId>,
+    pub retain_until_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateRefRetainReason {
+    ClaimOpen,
+    RetentionNotExpired,
+    ReferencedByEvidence(EvidenceId),
+    ReferencedByChildClaim(ClaimId),
+    ParentClaimOpen(ClaimId),
+    ReferencedByJevDataset,
+}
+
+pub fn candidate_ref_required(
+    candidate: &Candidate,
+    evidence: &[Evidence],
+    children: &[ChildClaimFact],
+) -> bool {
+    candidate.accepted.is_some()
+        || evidence
+            .iter()
+            .any(|ev| evidence_references_candidate(ev, &candidate.id))
+        || children
+            .iter()
+            .any(|child| child.terminal_candidate.as_ref() == Some(&candidate.id))
+}
+
+fn evidence_references_candidate(ev: &Evidence, candidate: &CandidateId) -> bool {
+    match &ev.subject {
+        EvidenceSubject::Candidate(id) => id == candidate,
+        EvidenceSubject::CandidatePair { left, right } => left == candidate || right == candidate,
+        EvidenceSubject::ShipCandidate(id) => {
+            ev.provenance
+                .candidate_origin
+                .as_ref()
+                .is_some_and(|origin| match origin {
+                    CandidateOrigin::ConflictResolution {
+                        from,
+                        ship_candidate,
+                    } => from == candidate && ship_candidate == id,
+                    _ => false,
+                })
+        }
+        EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => false,
+    }
+}
+
+pub fn candidate_ref_recyclable(
+    rec: &CandidateRefRecord,
+    facts: &ClaimFacts,
+    parent_closed: Option<bool>,
+    now_unix: i64,
+) -> Result<(), CandidateRefRetainReason> {
+    if facts.claim.closure.is_none() {
+        return Err(CandidateRefRetainReason::ClaimOpen);
+    }
+    if let Some(parent) = facts.claim.parent.as_ref() {
+        if parent_closed != Some(true) {
+            return Err(CandidateRefRetainReason::ParentClaimOpen(parent.clone()));
+        }
+    }
+    if rec
+        .retain_until_unix
+        .map_or(true, |deadline| now_unix < deadline)
+    {
+        return Err(CandidateRefRetainReason::RetentionNotExpired);
+    }
+    if let Some(evidence) = facts
+        .evidence
+        .iter()
+        .find(|evidence| evidence_references_candidate(evidence, &rec.candidate))
+    {
+        return Err(CandidateRefRetainReason::ReferencedByEvidence(
+            evidence.id.clone(),
+        ));
+    }
+    if let Some(child) = facts
+        .children
+        .iter()
+        .find(|child| child.terminal_candidate.as_ref() == Some(&rec.candidate))
+    {
+        return Err(CandidateRefRetainReason::ReferencedByChildClaim(
+            child.id.clone(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,7 +516,7 @@ mod tests {
             branch_rules_ok: true,
             terminal_collected: true,
         };
-        assert!(AcceptanceRecord::new(job.clone(), Seq(1), all_pass.clone()).is_ok());
+        assert!(AcceptanceRecord::new(Some(job.clone()), None, Seq(1), all_pass.clone()).is_ok());
         for field in 0..5 {
             let mut checks = all_pass.clone();
             match field {
@@ -362,7 +527,7 @@ mod tests {
                 _ => checks.terminal_collected = false,
             }
             assert_eq!(
-                AcceptanceRecord::new(job.clone(), Seq(1), checks),
+                AcceptanceRecord::new(Some(job.clone()), None, Seq(1), checks),
                 Err(DomainError::CandidateChecksInvalid)
             );
         }
@@ -371,10 +536,11 @@ mod tests {
     #[test]
     fn acceptance_record_deserialization_rejects_invalid_checks() {
         let record = AcceptanceRecord::new(
-            JobRef {
+            Some(JobRef {
                 job: JobId("job".into()),
                 attempt: 1,
-            },
+            }),
+            None,
             Seq(1),
             CandidateChecks {
                 commit_exists: true,

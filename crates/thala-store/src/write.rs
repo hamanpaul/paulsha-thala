@@ -551,8 +551,8 @@ pub(crate) fn insert_candidate_tx(
     {
         Some(accepted) => (
             Some(sqlite_seq(accepted.seq)?),
-            Some(accepted.by_job.job.as_ref()),
-            Some(accepted.by_job.attempt),
+            accepted.by_job.as_ref().map(|job| job.job.as_ref()),
+            accepted.by_job.as_ref().map(|job| job.attempt),
             Some(json(accepted)?),
         ),
         None => (None, None, None, None),
@@ -586,7 +586,7 @@ pub(crate) fn accept_candidate_tx(
 ) -> Result<(), StoreError> {
     let changed = tx.execute(
         "UPDATE candidates SET accepted_seq = ?1, accepted_job_id = ?2, accepted_attempt = ?3, acceptance_json = ?4 WHERE candidate_id = ?5 AND accepted_seq IS NULL",
-        params![sqlite_seq(acceptance.seq)?, acceptance.by_job.job.as_ref(), acceptance.by_job.attempt, json(acceptance)?, candidate.as_ref()],
+        params![sqlite_seq(acceptance.seq)?, acceptance.by_job.as_ref().map(|job| job.job.as_ref()), acceptance.by_job.as_ref().map(|job| job.attempt), json(acceptance)?, candidate.as_ref()],
     )?;
     if changed != 1 {
         return Err(StoreError::InvalidData(format!(
@@ -709,6 +709,12 @@ fn insert_evidence_at_seq_tx(
         thala_domain::evidence::EvidenceSubject::Spec(version) => {
             ("spec", format!("{}:{}", version.spec_id, version.version))
         }
+        thala_domain::evidence::EvidenceSubject::CandidatePair { left, right } => {
+            ("candidate_pair", format!("{}:{}", left, right))
+        }
+        thala_domain::evidence::EvidenceSubject::Plan { plan, revision } => {
+            ("plan", format!("{}:{}", plan, revision))
+        }
     };
     let (producer_kind, gate, review_round) = match evidence.producer {
         thala_domain::evidence::EvidenceProducer::Gate { identity } => {
@@ -721,6 +727,10 @@ fn insert_evidence_at_seq_tx(
     let (verdict, findings) = match &evidence.verdict {
         thala_domain::evidence::EvidenceVerdict::Pass => ("pass", "[]".to_owned()),
         thala_domain::evidence::EvidenceVerdict::Fail { findings } => ("fail", json(findings)?),
+        thala_domain::evidence::EvidenceVerdict::Preferred { winner } => (
+            "preferred",
+            json(&serde_json::Value::String(winner.to_string()))?,
+        ),
     };
     tx.execute(
         "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, findings_json, provenance_json, freshness_json, accepted, created_seq, accepted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
@@ -924,6 +934,7 @@ pub(crate) fn record_git_operation_result_tx(
             ship_candidate,
             pr_number,
             completed_seq,
+            ..
         } => {
             let (commit, tree, strategy) = match receipt {
                 Some(receipt) => (

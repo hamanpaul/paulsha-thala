@@ -1,15 +1,20 @@
-use crate::authorization::IndependenceRequirement;
+use crate::authorization::{Authorization, IndependenceRequirement};
 use crate::digest::Digest;
-use crate::gate::GateIdentity;
+use crate::gate::{ship_required_gate_ids, Gate, GateIdentity};
 use crate::git_operation::GitOperationKind;
 use crate::ids::{
-    AcceptanceCriterionId, ChildName, ClaimId, GateId, GateRevision, PlanId, StageId,
+    AcceptanceCriterionId, ChildName, ClaimId, CommitId, DomainError, GateId, GateRevision, PlanId,
+    StageId,
 };
 use crate::persona::Persona;
 use crate::ship_candidate::MergeStrategy;
 use crate::snapshot::SnapshotKind;
 use crate::spec::{Spec, VerificationKind};
-use crate::workflow::{Workflow, WorkflowIdentity};
+use crate::workflow::{ProducerName, Workflow, WorkflowIdentity};
+use crate::{
+    evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict},
+    skill::{SkillListSnapshot, SkillValidation},
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +51,8 @@ pub struct Stage {
     pub inputs: Vec<StageInput>,
     pub outputs: Vec<StageOutput>,
     pub required_skill_digests: BTreeSet<Digest>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_skill_names: BTreeSet<String>,
 }
 
 impl Stage {
@@ -175,6 +182,175 @@ pub enum PlanValidationError {
     StageIdDuplicate(StageId),
     UnknownStageInMapping(StageId),
     BindingCriterionUnknown(AcceptanceCriterionId),
+    GatePinUnresolved(GatePin),
+    GateSourceUnknown(GatePin),
+    GateSourceNotOnTarget(GatePin),
+    ShipGateNotPinned(GateId),
+    ShipGateWithoutCriterion(GateId),
+    GatePinDowngradeUnflagged(GatePin),
+    RequiredSkillUnresolved {
+        stage: StageId,
+        name: String,
+    },
+    ProducerWithoutStage(ProducerName),
+    PlanReviewMissing,
+}
+
+pub fn resolve_required_skills(
+    names: &BTreeSet<String>,
+    list: &SkillListSnapshot,
+) -> Result<BTreeSet<Digest>, DomainError> {
+    let mut resolved = BTreeSet::new();
+    for name in names {
+        let Some(entry) = list.entries.iter().find(|entry| &entry.name == name) else {
+            return Err(DomainError::RequiredSkillUnresolved { name: name.clone() });
+        };
+        match &entry.validation {
+            SkillValidation::Valid => {
+                resolved.insert(entry.digest);
+            }
+            SkillValidation::Invalid { .. } => {
+                return Err(DomainError::RequiredSkillUnresolved { name: name.clone() });
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_plan_against_gates(
+    plan: &Plan,
+    previous: Option<&Plan>,
+    gates: &[Gate],
+    sources: &BTreeMap<GateIdentity, CommitId>,
+    on_target: &dyn Fn(&CommitId) -> bool,
+    skills: &SkillListSnapshot,
+    spec: &Spec,
+    workflow: &Workflow,
+) -> Result<(), Vec<PlanValidationError>> {
+    let mut errors = Vec::new();
+    for pin in &plan.gate_pins {
+        let Some(gate) = gates.iter().find(|gate| gate.identity() == pin.identity()) else {
+            errors.push(PlanValidationError::GatePinUnresolved(pin.clone()));
+            continue;
+        };
+        match sources.get(&gate.identity()) {
+            None => errors.push(PlanValidationError::GateSourceUnknown(pin.clone())),
+            Some(source) if !on_target(source) => {
+                errors.push(PlanValidationError::GateSourceNotOnTarget(pin.clone()))
+            }
+            Some(_) => {}
+        }
+    }
+
+    let ship_required = ship_required_gate_ids(gates);
+    let criterion_gates: BTreeSet<_> = spec
+        .acceptance_criteria
+        .iter()
+        .filter_map(|criterion| match &criterion.verification {
+            VerificationKind::MachineGate { gate } => Some(gate.clone()),
+            _ => None,
+        })
+        .collect();
+    for id in &ship_required {
+        if !plan.gate_pins.iter().any(|pin| &pin.gate == id) {
+            errors.push(PlanValidationError::ShipGateNotPinned(id.clone()));
+        }
+        if !criterion_gates.contains(id) {
+            errors.push(PlanValidationError::ShipGateWithoutCriterion(id.clone()));
+        }
+    }
+
+    for pin in &plan.gate_pins {
+        if plan.planning_risk.modifies_gate_infrastructure {
+            continue;
+        }
+        let previous_revision = previous
+            .and_then(|old| {
+                old.gate_pins
+                    .iter()
+                    .find(|old_pin| old_pin.gate == pin.gate)
+            })
+            .map(|old_pin| old_pin.revision);
+        let latest_required_revision = if ship_required.contains(&pin.gate) {
+            gates
+                .iter()
+                .filter(|gate| gate.id == pin.gate)
+                .map(|gate| gate.revision)
+                .max()
+        } else {
+            None
+        };
+        if previous_revision.is_some_and(|revision| pin.revision < revision)
+            || latest_required_revision.is_some_and(|revision| pin.revision < revision)
+        {
+            errors.push(PlanValidationError::GatePinDowngradeUnflagged(pin.clone()));
+        }
+    }
+
+    for stage in &plan.stages {
+        match resolve_required_skills(&stage.required_skill_names, skills) {
+            Err(DomainError::RequiredSkillUnresolved { name }) => {
+                errors.push(PlanValidationError::RequiredSkillUnresolved {
+                    stage: stage.id.clone(),
+                    name,
+                });
+            }
+            Err(_) => unreachable!("required skill resolver only returns unresolved"),
+            Ok(resolved) => {
+                for name in &stage.required_skill_names {
+                    if let Some(entry) = skills.entries.iter().find(|entry| &entry.name == name) {
+                        if !stage.required_skill_digests.contains(&entry.digest) {
+                            errors.push(PlanValidationError::RequiredSkillUnresolved {
+                                stage: stage.id.clone(),
+                                name: name.clone(),
+                            });
+                        }
+                    }
+                }
+                let _ = resolved;
+            }
+        }
+    }
+
+    let stage_ids: BTreeSet<_> = plan.stages.iter().map(|stage| stage.id.as_ref()).collect();
+    for producer in &workflow.producers {
+        if !stage_ids.contains(producer.name.as_str()) {
+            errors.push(PlanValidationError::ProducerWithoutStage(
+                producer.name.clone(),
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn validate_plan_review(
+    plan: &Plan,
+    auth: &Authorization,
+    plan_review: Option<&Evidence>,
+) -> Result<(), PlanValidationError> {
+    if !plan.planning_risk.is_high() || !auth.require_plan_review_on_risk {
+        return Ok(());
+    }
+    let Some(evidence) = plan_review else {
+        return Err(PlanValidationError::PlanReviewMissing);
+    };
+    if evidence.subject
+        != (EvidenceSubject::Plan {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+        })
+        || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+        || !matches!(evidence.verdict, EvidenceVerdict::Pass)
+        || !evidence.accepted
+    {
+        return Err(PlanValidationError::PlanReviewMissing);
+    }
+    Ok(())
 }
 
 pub fn validate_plan(plan: &Plan, spec: &Spec, workflow: &Workflow) -> PlanValidation {
@@ -329,6 +505,8 @@ mod tests {
                 inputs: vec![StageInput::Spec],
                 outputs: vec![StageOutput::Evidence { gate: gate.clone() }],
                 required_skill_digests: BTreeSet::new(),
+
+                required_skill_names: BTreeSet::new(),
             }],
             gate_pins: vec![GatePin {
                 gate,

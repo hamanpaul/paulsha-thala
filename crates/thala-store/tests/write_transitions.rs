@@ -115,7 +115,8 @@ fn accept_candidate_evidence_and_plan_are_one_time_transitions() {
     );
     thala_store::write::insert_candidate(&connection, &candidate).unwrap();
     let acceptance = AcceptanceRecord::new(
-        facts.jobs[0].r#ref.clone(),
+        Some(facts.jobs[0].r#ref.clone()),
+        None,
         Seq(110),
         CandidateChecks {
             commit_exists: true,
@@ -295,12 +296,16 @@ fn git_job_result_and_ledger_writes_persist_once() {
             input_manifest_digest: job.input.digest(),
             runtime_instance_id: runtime.runtime_instance_id,
             resolved_agent_model: job.agent_model.clone(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"ok": true}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(112),
+
+        terminal_exit: None,
     };
     let mut stale_job = job.clone();
     stale_job.stage_contract_digest = Digest::of("stale-stage-contract");

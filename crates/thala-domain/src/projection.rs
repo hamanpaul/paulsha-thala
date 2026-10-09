@@ -2,7 +2,7 @@
 
 use crate::authorization::IndependenceRequirement;
 use crate::candidate::CandidateOrigin;
-use crate::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict};
+use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
 use crate::ids::CandidateId;
 use crate::ids::NonEmptyString;
@@ -21,6 +21,37 @@ pub struct NextStepView {
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
+
+pub fn independent_review_count(
+    evidence: &[Evidence],
+    requirement: IndependenceRequirement,
+) -> usize {
+    let mut jobs = std::collections::BTreeSet::new();
+    let mut models = std::collections::BTreeSet::new();
+    let mut harnesses = std::collections::BTreeSet::new();
+    for item in evidence.iter().filter(|item| {
+        item.accepted
+            && matches!(item.producer, EvidenceProducer::Reviewer { .. })
+            && matches!(item.verdict, EvidenceVerdict::Pass)
+    }) {
+        match requirement {
+            IndependenceRequirement::None => {
+                jobs.insert(item.origin.clone());
+            }
+            IndependenceRequirement::DifferentAgentModel => {
+                models.insert(item.provenance.agent_model.clone());
+            }
+            IndependenceRequirement::DifferentHarness => {
+                harnesses.insert(item.provenance.agent_model.harness.clone());
+            }
+        }
+    }
+    match requirement {
+        IndependenceRequirement::None => jobs.len(),
+        IndependenceRequirement::DifferentAgentModel => models.len(),
+        IndependenceRequirement::DifferentHarness => harnesses.len(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -269,7 +300,7 @@ fn blocked_label(reason: &BlockedReason) -> String {
     }
 }
 
-fn question_label(question: &Question) -> String {
+pub fn question_label(question: &Question) -> String {
     match question {
         Question::ApproveSpecChange { .. } => "請主 agent 核准 spec 變更".into(),
         Question::ResolveBlocked(reason) => {
@@ -285,13 +316,15 @@ fn question_label(question: &Question) -> String {
         }
         Question::JudgmentFallback(_) => "請主 agent 決定判斷結果".into(),
         Question::ApproveChildClaim(name) => format!("請主 agent 核准子 claim {name}"),
+        Question::ApproveGateChange { .. } => "請主 agent 核准 gate 變更".into(),
+        Question::SelectCandidate { .. } => "請主 agent 選擇 candidate".into(),
         Question::FindingDisposition { finding, .. } => {
             format!("請主 agent 決定發現事項 {finding} 的處置")
         }
     }
 }
 
-fn git_intent_label(intent: &GitOperationIntent) -> String {
+pub fn git_intent_label(intent: &GitOperationIntent) -> String {
     match intent {
         GitOperationIntent::FormShipCandidate { .. } => "建立 ship candidate".into(),
         GitOperationIntent::Merge(_) => "合併 ship candidate".into(),
@@ -301,6 +334,40 @@ fn git_intent_label(intent: &GitOperationIntent) -> String {
         GitOperationIntent::DeleteBranch => "刪除 branch".into(),
         GitOperationIntent::CloseIssue => "關閉 issue".into(),
         GitOperationIntent::Archive => "封存 claim".into(),
+        GitOperationIntent::Resync { .. } => "git 操作：sync candidate 到新 target".into(),
+    }
+}
+
+pub fn diagnostic_label(diagnostic: &next_step::Diagnostic) -> String {
+    match diagnostic {
+        next_step::Diagnostic::NonApplicableEvidence { .. } => "evidence 不適用".into(),
+        next_step::Diagnostic::ResourcePolicy(message) => message.clone(),
+        next_step::Diagnostic::DefinitionLowConfidence(_) => "spec 定義信心不足".into(),
+        next_step::Diagnostic::HistoryOnlyResult(_, _) => "job 結果僅保留歷史".into(),
+        next_step::Diagnostic::GateImplementationTouched { .. } => {
+            "candidate 修改了 gate 實作路徑".into()
+        }
+        next_step::Diagnostic::SelectionCriterionUnmapped { .. } => {
+            "selection 準則對不到 spec 驗收標準".into()
+        }
+    }
+}
+
+pub fn ship_blocker_label(blocker: &crate::ship_candidate::ShipBlocker) -> String {
+    use crate::ship_candidate::ShipBlocker;
+    match blocker {
+        ShipBlocker::ShipGateNotPassed(_) => "ship gate 尚未通過".into(),
+        ShipBlocker::SelectionMissing => "尚無 candidate 選擇".into(),
+        ShipBlocker::CriterionNotSatisfied(_) => "驗收標準尚未滿足".into(),
+        ShipBlocker::IntegrationEvidenceMissing(_) => "缺少 integration gate evidence".into(),
+        ShipBlocker::IntegrationEvidenceFailed(_) => "integration gate 未通過".into(),
+        ShipBlocker::IntegrationEvidenceNotApplicable(_) => "integration evidence 不適用".into(),
+        ShipBlocker::SourceCandidateMissing => "缺少 source candidate".into(),
+        ShipBlocker::ApprovalMissing => "缺少 final approval".into(),
+        ShipBlocker::ApprovalNeedsRenewal(_) => "final approval 需要更新".into(),
+        ShipBlocker::NotQueueHead => "claim 尚未輪到 merge queue".into(),
+        ShipBlocker::TargetMoved { .. } => "target 已移動".into(),
+        ShipBlocker::Conflict => "merge 發生衝突".into(),
     }
 }
 
@@ -314,5 +381,6 @@ fn git_kind_label(kind: crate::git_operation::GitOperationKind) -> &'static str 
         crate::git_operation::GitOperationKind::CreateCandidateRef => "建立 candidate ref",
         crate::git_operation::GitOperationKind::RecycleCandidateRef => "回收 candidate ref",
         crate::git_operation::GitOperationKind::DeleteBranch => "刪除 branch",
+        crate::git_operation::GitOperationKind::Resync => "sync candidate 到新 target",
     }
 }

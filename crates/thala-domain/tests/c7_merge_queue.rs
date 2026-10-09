@@ -1289,6 +1289,8 @@ fn s7_4_done_requires_closing_operations() {
             ship_candidate: None,
             pr_number: None,
             completed_seq: Seq(merge.requested_seq.0 + 3),
+
+            resync: None,
         }),
     });
     assert!(matches!(
@@ -1396,7 +1398,8 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
         },
         Some(
             AcceptanceRecord::new(
-                job_ref.clone(),
+                Some(job_ref.clone()),
+                None,
                 Seq(facts.observed_seq.0 + 20),
                 CandidateChecks {
                     commit_exists: true,
@@ -1435,6 +1438,8 @@ fn add_repaired_candidate(facts: &mut ClaimFacts, tree: &str, base: &str) {
             candidate_input: None,
             ship_candidate_input: None,
             memory_bundle: None,
+
+            expected_build: None,
         },
         reservation: ReservationId::from("reservation-repair-b"),
         generation: 1,

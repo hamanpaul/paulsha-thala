@@ -1,10 +1,11 @@
 use crate::digest::Digest;
 use crate::evidence::FindingDisposition;
 use crate::ids::{
-    CandidateId, ClaimId, DecisionId, EvidenceId, JudgmentId, NonEmptyString, PlanId, Seq,
-    SpecVersionRef,
+    CandidateId, ChildName, ClaimId, CommitId, DecisionId, EvidenceId, JudgmentId, NonEmptyString,
+    PlanId, Seq, SpecVersionRef,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +53,19 @@ pub enum DecisionKind {
     },
     ChildClaimAuthorized {
         child: ClaimId,
+        #[serde(default)]
+        name: ChildName,
+    },
+    CandidateSelected {
+        selected: CandidateId,
+        considered: BTreeSet<CandidateId>,
+        selection_evidence: BTreeSet<EvidenceId>,
+        spec_version: u32,
+    },
+    CandidateNotRetained {
+        commit: CommitId,
+        job: crate::job::JobRef,
+        reason: NonEmptyString,
     },
     BlockedResolved {
         reason_resolved: String,
@@ -104,6 +118,7 @@ mod tests {
             DecisionKind::AuthorizationChanged { version: 2 },
             DecisionKind::ChildClaimAuthorized {
                 child: ClaimId("child".into()),
+                name: ChildName::default(),
             },
             DecisionKind::BlockedResolved {
                 reason_resolved: "fixed".into(),

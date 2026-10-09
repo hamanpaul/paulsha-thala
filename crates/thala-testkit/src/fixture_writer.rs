@@ -8,7 +8,7 @@ use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationRe
 use thala_domain::ids::{JobId, Seq};
 use thala_domain::job::{Job, JobOutcome, JobResult, JobResultBinding, RuntimeEnvelope};
 use thala_domain::merge_queue::{MergeQueueEvent, MergeQueueKey};
-use thala_domain::snapshot::SnapshotKind;
+use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::worktree::WorktreeEvent;
 use thala_store::connection::{Connection, StoreError};
 
@@ -158,28 +158,39 @@ pub fn write_claim_facts_fixture(
     }
     persist_queue(connection, &materialized)?;
 
-    let loaded = match thala_store::facts::load_claim_facts(connection, &materialized.claim.id) {
-        Ok(loaded) => loaded,
-        Err(StoreError::InvalidData(message)) if message.contains("缺少目標分支 snapshot") => {
-            materialized.observed_seq = persisted_sequence(connection)?;
-            return Ok(materialized);
-        }
-        Err(error) => return Err(error),
-    };
+    let has_target_snapshot = materialized.snapshots.values().any(|snapshot| {
+        matches!(
+            &snapshot.body,
+            SnapshotBody::GitTargetTip(target)
+                if target.repo == materialized.claim.repo
+                    && target.branch == materialized.claim.target_branch
+        )
+    });
+    if !has_target_snapshot {
+        materialized.observed_seq = persisted_sequence(connection)?;
+        return Ok(materialized);
+    }
+    let loaded = thala_store::facts::load_claim_facts(connection, &materialized.claim.id)?;
     materialized.observed_seq = loaded.observed_seq;
-    materialized.evidence_seq = loaded.evidence_seq;
-    materialized.gates = loaded.gates;
-    materialized.gate_sources = loaded.gate_sources;
-    materialized.candidate_touched_paths = loaded.candidate_touched_paths;
     materialized.candidates = loaded.candidates;
     materialized.git_operations = loaded.git_operations;
-    materialized.worktrees = loaded.worktrees;
-    materialized.candidate_refs = loaded.candidate_refs;
     materialized.pending_results = loaded.pending_results;
     materialized.resources.running_jobs_global = loaded.resources.running_jobs_global;
     materialized.resources.running_jobs_per_subscription =
         loaded.resources.running_jobs_per_subscription;
-    materialized.resources.workspace_capacity = loaded.resources.workspace_capacity;
+    let active_worktrees: u32 = connection.query_row(
+        "SELECT count(*) FROM worktrees w
+         WHERE w.deleted_seq IS NULL AND EXISTS (
+             SELECT 1 FROM worktree_events e
+             WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    materialized.resources.workspace_capacity = materialized
+        .authorization
+        .max_concurrent_jobs_global
+        .saturating_sub(active_worktrees);
     if materialized
         .budgets
         .iter()
@@ -215,8 +226,64 @@ pub fn write_claim_facts_fixture(
                 right.binding.job.attempt,
             ))
     });
-    // Child facts can refer to separately seeded child claims. Keep explicit fixture rows only
-    // when the fixture's workflow has no matching relational declaration yet.
+    Ok(materialized)
+}
+
+/// Materialize the nearest persistable projection for a both-path derivation comparison.
+///
+/// An explicitly supplied history-only result can coexist with `accepted: true` in adversarial
+/// pure facts used by #1302. G1 forbids that impossible row in SQLite, so this comparison-only
+/// entrypoint stores it as unaccepted while retaining the original evidence in the returned
+/// facts for the pure derivation. The strict fixture writer above remains the path for testing
+/// G1 rejection directly.
+pub(crate) fn write_claim_facts_fixture_for_both_paths(
+    connection: &Connection,
+    facts: &ClaimFacts,
+) -> Result<ClaimFacts, StoreError> {
+    let mut persisted = facts.clone();
+    add_evidence_origin_jobs_and_results(&mut persisted)?;
+    for evidence in &mut persisted.evidence {
+        if !evidence.accepted
+            || !matches!(
+                evidence.producer,
+                thala_domain::evidence::EvidenceProducer::Gate { .. }
+            )
+        {
+            continue;
+        }
+        let Some(origin) = persisted
+            .jobs
+            .iter()
+            .find(|job| job.r#ref == evidence.origin)
+        else {
+            return Err(StoreError::InvalidData(format!(
+                "gate evidence origin job 不存在：{}",
+                evidence.origin.job
+            )));
+        };
+        let explicit_results = persisted
+            .pending_results
+            .iter()
+            .filter(|result| result.binding.job == evidence.origin)
+            .collect::<Vec<_>>();
+        let has_g1_eligible_result = explicit_results.iter().any(|result| {
+            matches!(
+                thala_domain::job::accept_job_result(origin, result),
+                thala_domain::job::ResultAcceptance::Applied
+            ) && matches!(
+                result.outcome,
+                thala_domain::job::JobOutcome::Completed { .. }
+            ) && (!matches!(
+                evidence.verdict,
+                thala_domain::evidence::EvidenceVerdict::Pass
+            ) || result.terminal_exit == Some(0))
+        });
+        if !has_g1_eligible_result {
+            evidence.accepted = false;
+        }
+    }
+    let mut materialized = write_claim_facts_fixture(connection, &persisted)?;
+    materialized.evidence = facts.evidence.clone();
     Ok(materialized)
 }
 

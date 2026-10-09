@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use thala_domain::candidate::CandidateIdentity;
+use thala_domain::digest::Digest;
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
     MergeReceipt, OutcomeUnknown, ResyncReceipt,
@@ -36,6 +37,7 @@ pub struct SimGit {
     refs: BTreeMap<String, CommitId>,
     operation_refs: BTreeMap<OperationId, String>,
     changed_paths: BTreeMap<(CommitId, CommitId), BTreeSet<String>>,
+    resync_work_diff_overrides: BTreeMap<CommitId, WorkDiffId>,
     reachable_overrides: BTreeMap<CommitId, bool>,
     forced_strategy: Option<MergeStrategy>,
     tampered_trees: VecDeque<TreeId>,
@@ -160,6 +162,12 @@ impl SimGit {
     ) {
         self.changed_paths
             .insert((base.clone(), commit.clone()), paths);
+    }
+
+    /// Override the recomputed Resync patch id for one source to model adapter drift.
+    pub fn set_resync_work_diff(&mut self, source: &CommitId, work_diff: WorkDiffId) {
+        self.resync_work_diff_overrides
+            .insert(source.clone(), work_diff);
     }
 
     /// 設定指定 commit 的 reachable 覆寫，供 gc 邊界反例使用。
@@ -337,11 +345,37 @@ impl SimGit {
                 completed_seq,
             };
         };
-        let Some(work_diff) = self.patch_id(source) else {
+        let Some(source_work_diff) = self.patch_id(source) else {
             return GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedSourceMissing,
                 completed_seq,
             };
+        };
+        let work_diff = self
+            .resync_work_diff_overrides
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| source_work_diff.clone());
+        if work_diff != source_work_diff {
+            return reject_result(
+                "resync_work_diff_mismatch",
+                "resync changed the candidate work diff",
+                completed_seq,
+            );
+        }
+        let touched_paths = self
+            .changed_paths
+            .get(&(actual.clone(), source.clone()))
+            .cloned();
+        let empty_work_diff = WorkDiffId::from(Digest::of("empty").to_string());
+        let Some(touched_paths) =
+            touched_paths.filter(|paths| !paths.is_empty() || work_diff == empty_work_diff)
+        else {
+            return reject_result(
+                "resync_changed_paths_unavailable",
+                "resync changed paths are required for a non-empty work diff",
+                completed_seq,
+            );
         };
         let tree = TreeId::from(format!("resync:{}:{}", self.tree_label(&actual), work_diff));
         let commit = self.commit_with_work_diff(
@@ -349,11 +383,6 @@ impl SimGit {
             tree.clone(),
             work_diff.clone(),
         );
-        let touched_paths = self
-            .changed_paths
-            .get(&(actual, source.clone()))
-            .cloned()
-            .unwrap_or_default();
         GitOperationResult::Succeeded {
             receipt: None,
             ship_candidate: None,
@@ -464,13 +493,28 @@ impl SimGit {
                 completed_seq,
             );
         };
-        if self.refs.remove(&ref_name).is_none() {
+        let Some(actual) = self.refs.get(&ref_name) else {
             return reject_result(
                 "ref_not_found",
                 "candidate ref does not exist",
                 completed_seq,
             );
+        };
+        let Some(expected) = operation.expected_source.as_ref() else {
+            return reject_result(
+                "missing_expected_source",
+                "recycle without expected candidate commit",
+                completed_seq,
+            );
+        };
+        if actual != expected {
+            return reject_result(
+                "ref_target_mismatch",
+                "candidate ref points at a different commit",
+                completed_seq,
+            );
         }
+        self.refs.remove(&ref_name);
         succeeded(operation, completed_seq, None)
     }
 
@@ -483,13 +527,17 @@ impl SimGit {
                 completed_seq,
             );
         };
-        if self
-            .branches
-            .remove(&(target.repo.clone(), target.branch.clone()))
-            .is_none()
-        {
+        let key = (target.repo.clone(), target.branch.clone());
+        let Some(actual) = self.branches.get(&key).cloned() else {
             return reject_result("branch_not_found", "branch does not exist", completed_seq);
+        };
+        if actual != target.commit {
+            return GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedTargetMismatch { actual },
+                completed_seq,
+            };
         }
+        self.branches.remove(&key);
         succeeded(operation, completed_seq, None)
     }
 }
@@ -843,6 +891,103 @@ mod tests {
     }
 
     #[test]
+    fn resync_without_changed_paths_fails_closed_for_nonempty_diff() {
+        let mut f = fixture();
+        let operation = simple_operation(
+            &f,
+            "op-resync-without-paths",
+            GitOperationKind::Resync,
+            Some(f.source.clone()),
+        );
+        let result = f.git.execute(&operation).unwrap();
+        assert!(matches!(
+            result,
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "resync_changed_paths_unavailable"
+        ));
+    }
+
+    #[test]
+    fn resync_work_diff_drift_fails_without_creating_receipt() {
+        let mut f = fixture();
+        f.git
+            .set_resync_work_diff(&f.source, WorkDiffId::from("drifted-patch-id"));
+        let operation = simple_operation(
+            &f,
+            "op-resync-drifted-work-diff",
+            GitOperationKind::Resync,
+            Some(f.source.clone()),
+        );
+        let result = f.git.execute(&operation).unwrap();
+        assert!(matches!(
+            result,
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "resync_work_diff_mismatch"
+        ));
+    }
+
+    #[test]
+    fn recycle_candidate_ref_rejects_a_different_commit() {
+        let mut f = fixture();
+        let ref_name = "refs/thala/candidates/claim/ref-target-check";
+        let create = simple_operation(
+            &f,
+            "op-create-target-check",
+            GitOperationKind::CreateCandidateRef,
+            Some(f.source.clone()),
+        );
+        f.git.bind_operation_ref(&create.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&create).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        let other = f
+            .git
+            .commit(&[f.t0.clone()], TreeId::from("recycle-other-target"));
+        let recycle = simple_operation(
+            &f,
+            "op-recycle-target-check",
+            GitOperationKind::RecycleCandidateRef,
+            Some(other),
+        );
+        f.git.bind_operation_ref(&recycle.id, ref_name);
+
+        assert!(matches!(
+            f.git.execute(&recycle).unwrap(),
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "ref_target_mismatch"
+        ));
+        assert_eq!(f.git.refs()[ref_name], f.source);
+    }
+
+    #[test]
+    fn delete_branch_rejects_stale_expected_target() {
+        let mut f = fixture();
+        let operation = simple_operation(
+            &f,
+            "op-delete-stale-tip",
+            GitOperationKind::DeleteBranch,
+            None,
+        );
+        let advanced = f.git.advance(&f.repo, &f.branch, "externally-advanced");
+
+        assert!(matches!(
+            f.git.execute(&operation).unwrap(),
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ExpectedTargetMismatch { actual },
+                ..
+            } if actual == advanced
+        ));
+        assert_eq!(f.git.tip(&f.repo, &f.branch), advanced);
+    }
+
+    #[test]
     fn candidate_refs_and_branch_deletion_change_state_and_gc_marks_refs() {
         let mut f = fixture();
         let ref_name = "refs/thala/candidates/claim/candidate-1";
@@ -853,6 +998,11 @@ mod tests {
             Some(f.source.clone()),
         );
         f.git.bind_operation_ref(&create.id, ref_name);
+        let additional_root = f
+            .git
+            .commit(std::slice::from_ref(&f.t0), TreeId::from("gc-extra-root"));
+        f.git
+            .insert_ref("refs/fixture/extra-root", &additional_root);
         assert!(matches!(
             f.git.execute(&create).unwrap(),
             GitOperationResult::Succeeded { .. }
@@ -875,6 +1025,7 @@ mod tests {
         f.git.gc();
         assert!(!f.git.refs().contains_key(ref_name));
         assert!(f.git.tree_of(&f.source).is_none());
+        assert!(f.git.tree_of(&additional_root).is_some());
 
         let branch = (f.repo.clone(), f.branch.clone());
         let delete = simple_operation(&f, "op-delete-branch", GitOperationKind::DeleteBranch, None);

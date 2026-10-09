@@ -11,14 +11,15 @@ use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::git_operation::{
-    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, ResyncReceipt,
+    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, MergeReceipt,
+    ResyncReceipt,
 };
 use thala_domain::ids::{
     AcceptanceCriterionId, BudgetId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
     LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
-    Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+    FailureClass, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
 };
 use thala_domain::judgment::{
     Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply, JudgmentRequest,
@@ -99,6 +100,71 @@ fn insert_plan_adoption(
         .unwrap();
 }
 
+fn plan_adoption_decision(
+    claim: &ClaimId,
+    plan: &thala_domain::plan::Plan,
+    decision_id: &str,
+    plan_review: Option<EvidenceId>,
+    seq: u64,
+) -> Decision {
+    Decision {
+        id: DecisionId::from(decision_id),
+        claim: Some(claim.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review,
+        },
+        seq: Seq(seq),
+    }
+}
+
+fn insert_origin_result(
+    connection: &thala_store::connection::Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    evidence: &mut Evidence,
+    suffix: &str,
+    outcome: JobOutcome,
+    terminal_exit: Option<i32>,
+) {
+    let mut job = facts.jobs[0].clone();
+    job.r#ref = JobRef {
+        job: JobId::from(format!("evidence-origin-{suffix}")),
+        attempt: 1,
+    };
+    job.persona = thala_domain::persona::Persona::Reviewer;
+    job.reservation = ReservationId::from(format!("evidence-reservation-{suffix}"));
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: format!("evidence-runtime-{suffix}"),
+        pid: 700,
+        process_start_time: 701,
+        process_group_id: 702,
+        nonce: format!("evidence-nonce-{suffix}"),
+    };
+    job.state = JobState::Launched(runtime.clone());
+    job.last_runtime_envelope = Some(runtime.clone());
+    job.current = true;
+    thala_store::write::insert_job(connection, &job).unwrap();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: job.input.expected_build,
+        },
+        outcome,
+        used_skills: Vec::new(),
+        result_seq: Seq(800),
+        terminal_exit,
+    };
+    thala_store::write::accept_job_result(connection, &job, &result).unwrap();
+    evidence.origin = job.r#ref;
+    evidence.accepted = false;
+    evidence.provenance.persona = thala_domain::persona::Persona::Reviewer;
+}
+
 #[test]
 fn accept_candidate_evidence_and_plan_are_one_time_transitions() {
     let (connection, facts) = seeded_facts();
@@ -177,6 +243,171 @@ fn accept_candidate_evidence_and_plan_are_one_time_transitions() {
 }
 
 #[test]
+fn adopt_plan_rejects_unpinned_ship_gate() {
+    let mut input = ClaimFactsBuilder::scenario_a();
+    let mut ship_gate = input.gates[0].clone();
+    ship_gate.id = thala_domain::ids::GateId::from("ship-release");
+    ship_gate.revision = thala_domain::ids::GateRevision(1);
+    ship_gate.ship_required = true;
+    ship_gate
+        .implementation_paths
+        .insert("src/release.rs".into());
+    input
+        .gate_sources
+        .insert(ship_gate.identity(), input.merge_queue.current_tip.clone());
+    input.gates.push(ship_gate);
+
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+    let plan = facts.plan.as_ref().unwrap();
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-unpinned-ship-gate",
+        None,
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            true
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("ShipGateNotPinned"))
+    );
+}
+
+#[test]
+fn adopt_plan_rejects_gate_source_not_on_target() {
+    let (connection, facts) = seeded_facts();
+    let plan = facts.plan.as_ref().unwrap();
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-gate-source-off-target",
+        None,
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            false
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("GateSourceNotOnTarget"))
+    );
+}
+
+#[test]
+fn adopt_plan_rejects_ship_gate_pinned_to_older_revision() {
+    let mut input = ClaimFactsBuilder::scenario_a();
+    let mut newest = input
+        .gates
+        .iter()
+        .find(|gate| gate.id.as_ref() == "integration")
+        .unwrap()
+        .clone();
+    newest.revision = thala_domain::ids::GateRevision(newest.revision.0 + 1);
+    newest.ship_required = true;
+    newest
+        .implementation_paths
+        .insert("src/integration.rs".into());
+    let newest_identity = newest.identity();
+    input.gates.push(newest);
+    input
+        .gate_sources
+        .insert(newest_identity, input.merge_queue.current_tip.clone());
+
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+    let plan = facts.plan.as_ref().unwrap();
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-old-ship-gate-pin",
+        None,
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            true
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("GatePinDowngradeUnflagged"))
+    );
+}
+
+#[test]
+fn adopt_plan_rejects_missing_plan_review_on_high_risk() {
+    let mut input = ClaimFactsBuilder::scenario_a();
+    input.authorization.require_plan_review_on_risk = true;
+    input
+        .plan
+        .as_mut()
+        .unwrap()
+        .planning_risk
+        .privileged_git_operation = true;
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+    let plan = facts.plan.as_ref().unwrap();
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-missing-high-risk-review",
+        None,
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            true
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("PlanReviewMissing"))
+    );
+}
+
+#[test]
+fn plan_adopted_with_review_writes_reviewer_evidence_id() {
+    let (connection, facts) = seeded_facts();
+    let plan = facts.plan.as_ref().unwrap();
+    let mut review = facts.evidence[0].clone();
+    review.id = EvidenceId::from("plan-review-evidence-binding");
+    review.subject = EvidenceSubject::Plan {
+        plan: plan.id.clone(),
+        revision: plan.revision,
+    };
+    review.producer = EvidenceProducer::Reviewer { round: 1 };
+    review.accepted = true;
+    review.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    thala_store::write::insert_evidence(&connection, &review).unwrap();
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-plan-review-binding",
+        Some(review.id.clone()),
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT reviewer_evidence_id FROM decisions WHERE decision_id = ?1",
+            [decision.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(review.id.as_ref()));
+}
+
+#[test]
 fn claim_ready_seq_allocated_by_store() {
     let (connection, facts) = seeded_facts();
     let key = MergeQueueKey {
@@ -224,6 +455,170 @@ fn claim_ready_seq_allocated_by_store() {
     assert_eq!(ready_seq, next_before);
     assert_ne!(ready_seq, 1, "caller-provided sequence is ignored");
     assert_eq!(next_after, next_before + 1);
+}
+
+#[test]
+fn accept_evidence_rejects_failed_origin() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-failed-origin-rejected");
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "failed",
+        JobOutcome::Failed(FailureClass::Unknown),
+        Some(1),
+    );
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+
+    let result = thala_store::write::accept_evidence(&connection, &evidence.id);
+    assert!(
+        matches!(&result, Err(StoreError::InvalidData(message)) if message.contains("來源 job 沒有已套用且成功")),
+        "failed origin must be rejected before acceptance: {result:?}"
+    );
+}
+
+#[test]
+fn accept_evidence_rejects_pass_without_terminal_exit_zero() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-pass-without-zero-exit");
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "no-exit",
+        JobOutcome::Completed {
+            payload: serde_json::json!({"done": true}),
+        },
+        None,
+    );
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+
+    let result = thala_store::write::accept_evidence(&connection, &evidence.id);
+    assert!(
+        matches!(&result, Err(StoreError::InvalidData(message)) if message.contains("來源 job 沒有已套用且成功")),
+        "Pass evidence without terminal exit zero must be rejected: {result:?}"
+    );
+}
+
+#[test]
+fn accept_evidence_rejects_unknown_gate_identity() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("evidence-unknown-gate");
+    evidence.producer = EvidenceProducer::Gate {
+        identity: thala_domain::gate::GateIdentity(Digest::of("unknown-gate-identity")),
+    };
+    evidence.accepted = false;
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+
+    assert!(matches!(
+        thala_store::write::accept_evidence(&connection, &evidence.id),
+        Err(StoreError::InvalidData(message)) if message.contains("gate identity 不在權威 gate 清單")
+    ));
+}
+
+#[test]
+fn worktree_deleted_event_mirrors_deleted_seq() {
+    let (connection, facts) = seeded_facts();
+    let mut job = facts.jobs[0].clone();
+    job.r#ref.job = JobId::from("deleted-seq-worktree-job");
+    job.reservation = ReservationId::from("deleted-seq-worktree-reservation");
+    thala_store::write::insert_job(&connection, &job).unwrap();
+    let intent = thala_domain::worktree::WorktreeIntent {
+        id: thala_domain::ids::WorktreeId("deleted-seq-worktree".into()),
+        job: job.r#ref.clone(),
+        claim: facts.claim.id.clone(),
+        path: "tmp/deleted-seq-worktree".into(),
+        branch: None,
+        temp_ref: None,
+    };
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    let deleted_seq = thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted,
+    )
+    .unwrap();
+
+    let mirrored: i64 = connection
+        .query_row(
+            "SELECT deleted_seq FROM worktrees WHERE worktree_id = ?1",
+            [intent.id.0.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let event_seq: i64 = connection
+        .query_row(
+            "SELECT seq FROM worktree_events WHERE worktree_id = ?1 AND kind = 'deleted'",
+            [intent.id.0.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mirrored, i64::try_from(deleted_seq.0).unwrap());
+    assert_eq!(mirrored, event_seq);
+}
+
+#[test]
+fn candidate_selected_writes_selection_edges() {
+    let (connection, facts) = seeded_facts();
+    let selected = facts.candidates[0].id.clone();
+    let other = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: TreeId::from("selection-edge-other-tree"),
+            base: thala_domain::ids::CommitId::from("T0"),
+            work_diff: WorkDiffId::from("selection-edge-other-diff"),
+        },
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::Imported,
+        },
+        None,
+    );
+    thala_store::write::insert_candidate(&connection, &other).unwrap();
+    let considered = facts
+        .candidates
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .chain(std::iter::once(other.id.clone()))
+        .collect::<BTreeSet<_>>();
+    assert!(considered.len() >= 2);
+    let decision = Decision {
+        id: DecisionId::from("candidate-selection-decision"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateSelected {
+            selected: selected.clone(),
+            considered: considered.clone(),
+            selection_evidence: BTreeSet::new(),
+            spec_version: facts.spec.version,
+        },
+        seq: Seq(950),
+    };
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+
+    let edges = connection
+        .prepare("SELECT parent_candidate_id, child_candidate_id FROM candidate_edges WHERE kind = 'selection' ORDER BY parent_candidate_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let expected = considered
+        .into_iter()
+        .filter(|candidate| candidate != &selected)
+        .map(|candidate| (candidate.to_string(), selected.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(edges, expected);
 }
 
 #[test]
@@ -392,6 +787,36 @@ fn insert_candidate_writes_edges_mechanically() {
         )
         .unwrap();
     assert_eq!(untouched, None, "missing paths persist as SQL NULL, not []");
+}
+
+#[test]
+fn insert_gate_is_idempotent_for_same_digest() {
+    let (connection, facts) = seeded_facts();
+    let gate = facts.gates[0].clone();
+    let record = thala_domain::gate::GateRecord {
+        content_digest: Digest::of(&gate),
+        source_commit: facts.gate_sources[&gate.identity()].clone(),
+        gate,
+        created_seq: Seq(1),
+    };
+    thala_store::write::insert_gate(&connection, &record).unwrap();
+}
+
+#[test]
+fn insert_gate_rejects_conflicting_digest() {
+    let (connection, facts) = seeded_facts();
+    let mut gate = facts.gates[0].clone();
+    gate.how_to_execute.push_str(" --conflicting-content");
+    let record = thala_domain::gate::GateRecord {
+        content_digest: Digest::of(&gate),
+        source_commit: facts.gate_sources[&facts.gates[0].identity()].clone(),
+        gate,
+        created_seq: Seq(1),
+    };
+    assert!(matches!(
+        thala_store::write::insert_gate(&connection, &record),
+        Err(StoreError::InvalidData(message)) if message.contains("已存在不同內容")
+    ));
 }
 
 fn seeded_resync_operation() -> (
@@ -566,6 +991,57 @@ fn resync_result_with_drifted_work_diff_is_invalid_data() {
         result_kind, None,
         "failed transaction leaves the operation pending"
     );
+}
+
+#[test]
+fn archive_result_with_tree_change_requires_authoritative_work_diff() {
+    let (connection, facts, _, source_commit) = seeded_resync_operation();
+    let operation = GitOperation {
+        id: OperationId::from("archive-tree-change-missing-diff"),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::Archive,
+        expected_source: Some(source_commit),
+        expected_target: None,
+        strategy: None,
+        expected_result: None,
+        ship_candidate: None,
+        requested_seq: Seq(710),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(&connection, &operation).unwrap();
+    let source_tree = match &facts.candidates[0].identity {
+        CandidateIdentity::Git { tree, .. } => tree.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    let error = thala_store::write::record_git_operation_result(
+        &connection,
+        &operation.id,
+        &GitOperationResult::Succeeded {
+            receipt: Some(MergeReceipt {
+                commit: thala_domain::ids::CommitId::from("archive-result-commit"),
+                tree: TreeId::from("archive-changed-tree"),
+                strategy_used: thala_domain::ship_candidate::MergeStrategy::Rebase,
+            }),
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            completed_seq: Seq(711),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        StoreError::InvalidData(message) if message.contains("no authoritative work_diff source")
+    ));
+    let result_kind: Option<String> = connection
+        .query_row(
+            "SELECT result_kind FROM git_operations WHERE operation_id = ?1",
+            [operation.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result_kind, None);
+    assert_ne!(source_tree, TreeId::from("archive-changed-tree"));
 }
 
 #[test]

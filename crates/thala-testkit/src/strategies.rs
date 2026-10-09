@@ -653,47 +653,39 @@ pub fn arb_provenance() -> BoxedStrategy<Provenance> {
 
 /// Generate legal worktree lifecycle histories, including direct retirement of an Intended row.
 pub fn arb_worktree_events() -> BoxedStrategy<WorktreeRecord> {
-    (0u8..5)
-        .prop_map(|case| {
+    (0u32..10_000, vec(0u8..4, 0..=12))
+        .prop_map(|(seed, attempted_events)| {
             let intent = WorktreeIntent {
-                id: WorktreeId(format!("worktree-{case}")),
+                id: WorktreeId(format!("worktree-{seed}")),
                 job: JobRef {
-                    job: JobId::from(format!("job-{case}")),
+                    job: JobId::from(format!("job-{seed}")),
                     attempt: 1,
                 },
                 claim: ClaimId::from("claim-worktree-events"),
-                path: format!("/tmp/worktree-{case}"),
+                path: format!("/tmp/worktree-{seed}"),
                 branch: None,
                 temp_ref: None,
             };
-            let events = match case {
-                0 => vec![WorktreeEvent::Intended],
-                1 => vec![WorktreeEvent::Intended, WorktreeEvent::Created],
-                2 => vec![WorktreeEvent::Intended, WorktreeEvent::Deleted],
-                3 => vec![
-                    WorktreeEvent::Intended,
-                    WorktreeEvent::Created,
-                    WorktreeEvent::CleanupFailed {
-                        reason: "fixture".into(),
+            let mut record = WorktreeRecord {
+                intent,
+                events: Vec::new(),
+            }
+            .apply(Seq(1), WorktreeEvent::Intended)
+            .expect("intent starts a legal lifecycle");
+            for (index, choice) in attempted_events.into_iter().enumerate() {
+                let event = match choice {
+                    0 => WorktreeEvent::Created,
+                    1 => WorktreeEvent::Deleted,
+                    2 => WorktreeEvent::CleanupFailed {
+                        reason: format!("cleanup-{seed}-{index}"),
                     },
-                ],
-                _ => vec![
-                    WorktreeEvent::Intended,
-                    WorktreeEvent::Created,
-                    WorktreeEvent::Deleted,
-                ],
-            };
-            events.into_iter().enumerate().fold(
-                WorktreeRecord {
-                    intent,
-                    events: Vec::new(),
-                },
-                |record, (index, event)| {
-                    record
-                        .apply(Seq(index as u64 + 1), event)
-                        .expect("generated lifecycle is legal")
-                },
-            )
+                    _ => WorktreeEvent::Intended,
+                };
+                if let Ok(updated) = record.apply(Seq(index as u64 + 2), event) {
+                    record = updated;
+                }
+            }
+            record
         })
         .boxed()
 }
@@ -788,6 +780,23 @@ mod tests {
                 .unwrap()
                 .current();
             assert!(!(record.is_created() && record.is_deleted()));
+            let replayed = record.events.iter().fold(
+                WorktreeRecord {
+                    intent: record.intent.clone(),
+                    events: Vec::new(),
+                },
+                |state, (seq, event)| state.apply(*seq, event.clone()).unwrap(),
+            );
+            assert_eq!(
+                replayed, record,
+                "generated events are a valid arbitrary history"
+            );
+            let mut facts = ClaimFactsBuilder::t0();
+            let mut fact_record = record;
+            fact_record.intent.claim = facts.claim.id.clone();
+            fact_record.intent.job = facts.jobs[0].r#ref.clone();
+            facts.worktrees.push(fact_record);
+            assert_facts_well_formed(&facts);
         }
     }
 
@@ -799,13 +808,60 @@ mod tests {
                 .new_tree(&mut runner)
                 .unwrap()
                 .current();
-            let EvidenceSubject::CandidatePair { left, right } = evidence.subject else {
+            let EvidenceSubject::CandidatePair { left, right } = &evidence.subject else {
                 panic!("pair subject expected")
             };
             assert!(left < right);
             assert!(
-                matches!(evidence.verdict, EvidenceVerdict::Preferred { winner } if winner == left || winner == right)
+                matches!(&evidence.verdict, EvidenceVerdict::Preferred { winner } if winner == left || winner == right)
             );
+            let mut facts = ClaimFactsBuilder::new("claim-candidate-pair").build();
+            let left_candidate = thala_domain::candidate::Candidate::new(
+                facts.claim.id.clone(),
+                thala_domain::candidate::CandidateIdentity::Git {
+                    tree: thala_domain::ids::TreeId::from("pair-left-tree"),
+                    base: thala_domain::ids::CommitId::from("T0"),
+                    work_diff: thala_domain::ids::WorkDiffId::from("pair-left-diff"),
+                },
+                facts.spec.version,
+                thala_domain::candidate::Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::Imported,
+                },
+                None,
+            );
+            let right_candidate = thala_domain::candidate::Candidate::new(
+                facts.claim.id.clone(),
+                thala_domain::candidate::CandidateIdentity::Git {
+                    tree: thala_domain::ids::TreeId::from("pair-right-tree"),
+                    base: thala_domain::ids::CommitId::from("T0"),
+                    work_diff: thala_domain::ids::WorkDiffId::from("pair-right-diff"),
+                },
+                facts.spec.version,
+                thala_domain::candidate::Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::Imported,
+                },
+                None,
+            );
+            let (pair_left, pair_right) = if left_candidate.id < right_candidate.id {
+                (left_candidate.id.clone(), right_candidate.id.clone())
+            } else {
+                (right_candidate.id.clone(), left_candidate.id.clone())
+            };
+            let pair_evidence = Evidence {
+                id: evidence.id,
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::CandidatePair {
+                    left: pair_left.clone(),
+                    right: pair_right.clone(),
+                },
+                verdict: EvidenceVerdict::Preferred { winner: pair_left },
+                ..evidence
+            };
+            facts.candidates.extend([left_candidate, right_candidate]);
+            facts.evidence.push(pair_evidence);
+            assert_facts_well_formed(&facts);
         }
     }
 
@@ -979,7 +1035,10 @@ mod tests {
         fn provenance_strategy_round_trips(provenance in arb_provenance()) {
             let json = serde_json::to_string(&provenance).expect("serialize");
             let back: Provenance = serde_json::from_str(&json).expect("deserialize");
-            prop_assert_eq!(back, provenance);
+            prop_assert_eq!(&back, &provenance);
+            let mut facts = ClaimFactsBuilder::t0();
+            facts.evidence[0].provenance = provenance;
+            assert_facts_well_formed(&facts);
         }
 
         #[test]

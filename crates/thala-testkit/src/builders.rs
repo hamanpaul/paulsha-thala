@@ -910,12 +910,40 @@ pub fn assert_facts_well_formed(facts: &ClaimFacts) {
         .map(|candidate| &candidate.id)
         .collect();
     for evidence in &facts.evidence {
-        if let EvidenceSubject::Candidate(id) = &evidence.subject {
-            assert!(
+        match &evidence.subject {
+            EvidenceSubject::Candidate(id) => assert!(
                 candidate_ids.contains(id),
                 "evidence {} points at missing candidate {id}",
                 evidence.id
-            );
+            ),
+            EvidenceSubject::CandidatePair { left, right } => {
+                assert!(
+                    candidate_ids.contains(left),
+                    "evidence {} has missing pair candidate {left}",
+                    evidence.id
+                );
+                assert!(
+                    candidate_ids.contains(right),
+                    "evidence {} has missing pair candidate {right}",
+                    evidence.id
+                );
+                assert!(
+                    left < right,
+                    "evidence {} pair must be ordered",
+                    evidence.id
+                );
+                assert!(
+                    matches!(
+                        &evidence.verdict,
+                        EvidenceVerdict::Preferred { winner } if winner == left || winner == right
+                    ),
+                    "evidence {} pair winner must be one of its candidates",
+                    evidence.id
+                );
+            }
+            EvidenceSubject::ShipCandidate(_)
+            | EvidenceSubject::Spec(_)
+            | EvidenceSubject::Plan { .. } => {}
         }
     }
     for ship in &facts.ship_candidates {
@@ -1102,7 +1130,8 @@ fn assert_both_paths_inner(
         thala_store::write::insert_snapshot(&connection, snapshot)
             .expect("insert immutable historical snapshot");
     }
-    let expected = write_claim_facts_fixture(&connection, &back).expect("write fixture facts");
+    let expected = fixture_writer::write_claim_facts_fixture_for_both_paths(&connection, &back)
+        .expect("write fixture facts");
     let mut stored = thala_store::facts::load_claim_facts(&connection, &expected.claim.id)
         .expect("load fixture facts");
     assert_eq!(stored.observed_seq, expected.observed_seq);
@@ -1110,14 +1139,69 @@ fn assert_both_paths_inner(
     assert_eq!(stored.latest_spec, expected.latest_spec);
     assert_eq!(stored.authorization, expected.authorization);
     assert_eq!(stored.latest_authorization, expected.latest_authorization);
-    assert_eq!(stored.gates, expected.gates);
-    assert_eq!(stored.gate_sources, expected.gate_sources);
-    assert_eq!(stored.worktrees, expected.worktrees);
-    assert_eq!(stored.candidate_refs, expected.candidate_refs);
-    assert_eq!(stored.evidence_seq, expected.evidence_seq);
+    let mut expected_gates = back.gates.clone();
+    expected_gates
+        .sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
     assert_eq!(
-        stored.candidate_touched_paths,
-        expected.candidate_touched_paths
+        stored.gates, expected_gates,
+        "gates must come from fixture rows"
+    );
+    let expected_gate_sources = back
+        .gates
+        .iter()
+        .map(|gate| {
+            (
+                gate.identity(),
+                back.gate_sources
+                    .get(&gate.identity())
+                    .cloned()
+                    .unwrap_or_else(|| back.merge_queue.current_tip.clone()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(stored.gate_sources, expected_gate_sources);
+    let worktree_projection = |records: &[WorktreeRecord]| {
+        let mut projected = records
+            .iter()
+            .map(|record| {
+                (
+                    record.intent.clone(),
+                    record
+                        .events
+                        .iter()
+                        .map(|(_, event)| event.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        projected.sort_by(|left, right| left.0.id.cmp(&right.0.id));
+        projected
+    };
+    assert_eq!(
+        worktree_projection(&stored.worktrees),
+        worktree_projection(&back.worktrees),
+        "worktree intents and event kinds must round-trip from input facts"
+    );
+    assert_eq!(stored.candidate_refs, back.candidate_refs);
+    let evidence_rows = connection
+        .prepare("SELECT evidence_id, created_seq FROM evidence WHERE claim_id = ?1")
+        .unwrap()
+        .query_map([back.claim.id.as_ref()], |row| {
+            Ok((
+                EvidenceId::from(row.get::<_, String>(0)?),
+                Seq(row.get::<_, u64>(1)?),
+            ))
+        })
+        .unwrap()
+        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
+        .expect("read evidence source rows");
+    assert_eq!(
+        stored.evidence_seq, evidence_rows,
+        "evidence_seq must match evidence.created_seq rows"
+    );
+    assert_eq!(
+        stored.candidate_touched_paths, back.candidate_touched_paths,
+        "candidate touched paths must come from input facts"
     );
     assert_eq!(stored.merge_queue.position, expected.merge_queue.position);
     assert_eq!(stored.merge_queue.is_head, expected.merge_queue.is_head);
@@ -1189,9 +1273,28 @@ fn assert_both_paths_inner(
         // Without quota snapshots there is no persisted subscription authority.
         stored.resources.subscriptions = expected.resources.subscriptions.clone();
     }
+    let active_worktrees: u32 = connection
+        .query_row(
+            "SELECT count(*) FROM worktrees w
+             WHERE w.deleted_seq IS NULL AND EXISTS (
+                 SELECT 1 FROM worktree_events e
+                 WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count active worktrees for workspace capacity");
+    let expected_workspace_capacity = back
+        .authorization
+        .max_concurrent_jobs_global
+        .saturating_sub(active_worktrees);
     assert_eq!(
         stored.resources.workspace_capacity,
-        expected.resources.workspace_capacity
+        expected_workspace_capacity
+    );
+    assert_eq!(
+        expected.resources.workspace_capacity, expected_workspace_capacity,
+        "fixture writer must compute workspace capacity independently"
     );
 
     // These caller-supplied inputs have no authoritative store row.
@@ -1301,6 +1404,59 @@ mod tests {
             assert_facts_well_formed(&facts);
             assert_both_paths(&facts, &stub);
         }
+    }
+
+    #[test]
+    fn development_m2_builder_additive_fact_setters_are_applied() {
+        let seed = ClaimFactsBuilder::t0();
+        let gate = seed.gates[0].clone();
+        let gate_source = CommitId::from("builder-gate-source");
+        let gate_record = thala_domain::gate::GateRecord {
+            content_digest: thala_domain::digest::Digest::of(&gate),
+            gate: gate.clone(),
+            source_commit: gate_source.clone(),
+            created_seq: Seq(150),
+        };
+        let worktree = thala_domain::worktree::WorktreeRecord {
+            intent: thala_domain::worktree::WorktreeIntent {
+                id: thala_domain::ids::WorktreeId("builder-worktree".into()),
+                job: seed.jobs[0].r#ref.clone(),
+                claim: seed.claim.id.clone(),
+                path: "tmp/builder-worktree".into(),
+                branch: None,
+                temp_ref: None,
+            },
+            events: vec![(Seq(151), thala_domain::worktree::WorktreeEvent::Intended)],
+        };
+        let candidate_ref = thala_domain::candidate::CandidateRefRecord {
+            claim: seed.claim.id.clone(),
+            candidate: seed.candidates[0].id.clone(),
+            ref_name: "refs/thala/candidates/builder".into(),
+            created_by: thala_domain::ids::OperationId::from("builder-create-ref"),
+            recycled_by: None,
+            retain_until_unix: None,
+        };
+        let evidence_id = seed.evidence[0].id.clone();
+        let candidate_id = seed.candidates[0].id.clone();
+        let facts = ClaimFactsBuilder::new("claim-builder-setters")
+            .with_gate_record(gate_record)
+            .with_worktree(worktree.clone())
+            .with_candidate_ref(candidate_ref.clone())
+            .with_evidence_seq(evidence_id.clone(), Seq(152))
+            .with_touched_paths(
+                candidate_id.clone(),
+                BTreeSet::from(["src/builder.rs".to_owned()]),
+            )
+            .build();
+
+        assert_eq!(facts.gate_sources[&gate.identity()], gate_source);
+        assert_eq!(facts.worktrees, [worktree]);
+        assert_eq!(facts.candidate_refs, [candidate_ref]);
+        assert_eq!(facts.evidence_seq[&evidence_id], Seq(152));
+        assert_eq!(
+            facts.candidate_touched_paths[&candidate_id],
+            BTreeSet::from(["src/builder.rs".to_owned()])
+        );
     }
 
     #[test]
@@ -4068,7 +4224,13 @@ mod tests {
                 seq: Seq(facts.observed_seq.0 + 40 + index as u64),
             });
         }
-        facts.gates.push(facts.gates[0].clone());
+        let mut newer_gate = facts.gates[0].clone();
+        newer_gate.revision = thala_domain::ids::GateRevision(newer_gate.revision.0 + 1);
+        newer_gate.how_to_execute.push_str(" --revision-2");
+        facts
+            .gate_sources
+            .insert(newer_gate.identity(), facts.merge_queue.current_tip.clone());
+        facts.gates.push(newer_gate);
         assert!(facts.candidates.len() >= 2);
         assert!(facts.jobs.len() >= 2);
         assert!(facts.pending_results.len() >= 2);
@@ -4247,7 +4409,76 @@ mod tests {
     }
 
     #[test]
-    fn fixture_writer_materializes_applied_gate_results_and_preserves_c4_counterexample() {
+    fn fixture_writer_writes_gate_rows_from_facts() {
+        let mut facts = ClaimFactsBuilder::t0();
+        let mut added = facts.gates[0].clone();
+        added.revision = thala_domain::ids::GateRevision(added.revision.0 + 1);
+        facts.gates.push(added.clone());
+        let source = thala_domain::ids::CommitId::from("fixture-gate-source");
+        facts.gate_sources.insert(added.identity(), source.clone());
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+
+        let sql = format!(
+            "SELECT source_commit, created_seq FROM gates WHERE gate_id = '{}' AND revision = {}",
+            added.id, added.revision.0
+        );
+        let row: (String, i64) = connection
+            .query_row(&sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        assert_eq!(row.0, source.as_ref());
+        assert!(row.1 > 0);
+        let touched_paths: Option<String> = connection
+            .query_row(
+                "SELECT touched_paths_json FROM candidates WHERE candidate_id = ?1",
+                [facts.candidates[0].id.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            touched_paths, None,
+            "missing touched_paths must be SQL NULL"
+        );
+    }
+
+    #[test]
+    fn fixture_writer_cannot_write_accepted_gate_evidence_without_applied_result() {
+        let mut invalid = ClaimFactsBuilder::t0();
+        let evidence = invalid
+            .evidence
+            .iter()
+            .find(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { .. }))
+            .unwrap()
+            .clone();
+        let mut origin_job = invalid.jobs[0].clone();
+        origin_job.r#ref = evidence.origin.clone();
+        origin_job.reservation = ReservationId::from("reservation-no-completed-result");
+        invalid.jobs.push(origin_job.clone());
+        invalid.pending_results.push(JobResult {
+            binding: JobResultBinding {
+                job: origin_job.r#ref.clone(),
+                stage_contract_digest: origin_job.stage_contract_digest,
+                input_manifest_digest: origin_job.input.digest(),
+                runtime_instance_id: "explicit-failed-origin".into(),
+                resolved_agent_model: origin_job.agent_model.clone(),
+                actual_build: origin_job.input.expected_build,
+            },
+            outcome: JobOutcome::Failed(thala_domain::job::FailureClass::Unknown),
+            used_skills: Vec::new(),
+            result_seq: Seq(900),
+            terminal_exit: Some(1),
+        });
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let error = write_claim_facts_fixture(&connection, &invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("C4: gate evidence"),
+            "accepted gate evidence without a completed applied result must be rejected: {error}"
+        );
+    }
+
+    #[test]
+    fn fixture_writer_materializes_applied_gate_results_and_preserves_history_only_counterexample()
+    {
         let facts = ClaimFactsBuilder::t0();
         let gate_origins = facts
             .evidence

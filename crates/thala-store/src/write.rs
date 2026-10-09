@@ -499,7 +499,7 @@ pub fn insert_worktree_intent(
         let seq_value = allocate_seq(tx)?;
         let seq = Seq(u64::try_from(seq_value)
             .map_err(|_| StoreError::InvalidData("worktree seq 為負值".into()))?);
-        let record = WorktreeRecord {
+        WorktreeRecord {
             intent: intent.clone(),
             events: Vec::new(),
         }
@@ -509,7 +509,6 @@ pub fn insert_worktree_intent(
             "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, temp_ref, created_seq, deleted_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
             params![intent.id.0, intent.job.job.as_ref(), intent.job.attempt, intent.claim.as_ref(), intent.path, intent.branch.as_ref().map(|branch| branch.as_ref()), intent.temp_ref, seq_value],
         )?;
-        let _ = record;
         insert_worktree_event_tx(tx, &intent.id, &WorktreeEvent::Intended, seq_value)?;
         Ok(seq)
     })
@@ -877,11 +876,15 @@ pub(crate) fn insert_candidate_with_touched_paths_tx(
         }
         CandidateOrigin::Archive { from } => Some((from.clone(), "archive")),
         CandidateOrigin::ChildOutput(child) => {
-            let parent: Option<String> = tx.query_row(
+            // The child claim's terminal candidate is its latest accepted candidate, matching
+            // `load_children`; a ChildOutput without that authority is malformed, not edge-free.
+            let parent: String = tx.query_row(
                 "SELECT candidate_id FROM candidates WHERE claim_id = ?1 AND accepted_seq IS NOT NULL ORDER BY accepted_seq DESC, candidate_id LIMIT 1",
                 [child.as_ref()], |row| row.get(0),
-            ).optional()?;
-            parent.map(|parent| (CandidateId::from(parent), "child_output"))
+            ).optional()?.ok_or_else(|| {
+                StoreError::InvalidData(format!("ChildOutput claim {child} 沒有 terminal candidate"))
+            })?;
+            Some((CandidateId::from(parent), "child_output"))
         }
         CandidateOrigin::JobOutput(job) => {
             let parent: Option<String> = tx.query_row(
@@ -896,12 +899,6 @@ pub(crate) fn insert_candidate_with_touched_paths_tx(
         CandidateOrigin::Imported => None,
     };
     if let Some((parent, kind)) = edge {
-        if candidate.lineage.parent.as_ref() != Some(&parent) {
-            return Err(StoreError::InvalidData(format!(
-                "candidate {} lineage parent 與來源不符",
-                candidate.id
-            )));
-        }
         tx.execute(
             "INSERT INTO candidate_edges(parent_candidate_id, child_candidate_id, kind) VALUES (?1, ?2, ?3)",
             params![parent.as_ref(), candidate.id.as_ref(), kind],
@@ -1512,11 +1509,37 @@ pub(crate) fn record_git_operation_result_tx(
     let mut result_tree = None;
     let mut result_work_diff = None;
     if let ResultValue::Succeeded {
+        receipt,
         resync,
         completed_seq,
         ..
     } = result
     {
+        if operation_kind == "archive" {
+            if let (Some(source_commit), Some(receipt)) = (expected_source.as_ref(), receipt) {
+                let source_id = candidate_for_operation_source_tx(tx, &claim, source_commit)?;
+                let source = crate::facts::load_candidates(tx, &claim)?
+                    .into_iter()
+                    .find(|candidate| candidate.id == source_id)
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("Archive source candidate 不存在".into())
+                    })?;
+                let source_tree = match &source.identity {
+                    CandidateIdentity::Git { tree, .. } => tree,
+                    CandidateIdentity::Blob { .. } => {
+                        return Err(StoreError::InvalidData(
+                            "Archive source candidate 必須是 Git candidate".into(),
+                        ))
+                    }
+                };
+                if &receipt.tree != source_tree {
+                    return Err(StoreError::InvalidData(
+                        "Archive tree changed but store has no authoritative work_diff source"
+                            .into(),
+                    ));
+                }
+            }
+        }
         match (operation_kind.as_str(), resync) {
             ("resync", Some(receipt)) => {
                 let source_commit = expected_source.as_ref().ok_or_else(|| {

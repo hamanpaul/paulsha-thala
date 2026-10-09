@@ -803,7 +803,16 @@ pub fn load_git_operations(
                             "Resync 不可攜帶 merge receipt 欄位".into(),
                         ));
                     }
-                    let _ = candidate;
+                    let candidate_exists: bool = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2 AND accepted_operation_id = ?3)",
+                        params![candidate, claim.as_ref(), row.0],
+                        |value| value.get(0),
+                    )?;
+                    if !candidate_exists {
+                        return Err(StoreError::InvalidData(
+                            "Resync result candidate 不存在或 operation 綁定不一致".into(),
+                        ));
+                    }
                     (
                         None,
                         Some(thala_domain::git_operation::ResyncReceipt {
@@ -1049,13 +1058,14 @@ pub(crate) fn load_claim_facts_in_transaction(
         )?
         .map_or(Ok((authorization.version, None)), |latest| {
             if latest > authorization.version {
-                load_authorization(connection, id, latest).map(|value| {
-                    if value.version == latest {
-                        (latest, Some(value))
-                    } else {
-                        (latest, None)
-                    }
-                })
+                let value = load_authorization(connection, id, latest)?;
+                if value.version != latest {
+                    return Err(StoreError::InvalidData(format!(
+                        "authorization row 身分與版本不一致：預期 {id} v{latest}，實際 v{}",
+                        value.version
+                    )));
+                }
+                Ok((latest, Some(value)))
             } else {
                 Ok((latest, None))
             }

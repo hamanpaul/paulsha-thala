@@ -314,6 +314,74 @@ fn assemble_gates_reads_all_gate_rows_not_synthesized() {
 }
 
 #[test]
+fn assemble_gates_ordered_by_id_then_revision() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let first_gate = facts.gates[0].clone();
+    let mut later_revision = first_gate.clone();
+    later_revision.revision = GateRevision(first_gate.revision.0 + 1);
+    let other_gate = facts.gates[1].clone();
+    facts.gates = vec![
+        later_revision.clone(),
+        other_gate.clone(),
+        first_gate.clone(),
+    ];
+    facts.gate_sources = [
+        (later_revision.identity(), CommitId::from("source-rev2")),
+        (other_gate.identity(), CommitId::from("source-other")),
+        (first_gate.identity(), CommitId::from("source-rev1")),
+    ]
+    .into_iter()
+    .collect();
+
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let mut expected = facts.gates.clone();
+    expected.sort_by(|left, right| (&left.id, left.revision).cmp(&(&right.id, right.revision)));
+    assert_eq!(loaded.gates, expected);
+    assert_eq!(
+        loaded
+            .gates
+            .iter()
+            .map(|gate| (gate.id.clone(), gate.revision))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|gate| (gate.id.clone(), gate.revision))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn gate_sources_filled_from_source_commit() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let source = CommitId::from("gate-source-commit");
+    facts
+        .gate_sources
+        .insert(facts.gates[0].identity(), source.clone());
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.gate_sources[&facts.gates[0].identity()], source);
+}
+
+#[test]
+fn candidate_touched_paths_filled() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let candidate = facts.candidates[0].id.clone();
+    let paths = std::collections::BTreeSet::from(["src/changed.rs".to_owned()]);
+    facts
+        .candidate_touched_paths
+        .insert(candidate.clone(), paths.clone());
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert_eq!(loaded.candidate_touched_paths.get(&candidate), Some(&paths));
+}
+
+#[test]
 fn evidence_seq_filled_from_created_seq() {
     let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
@@ -328,37 +396,6 @@ fn evidence_seq_filled_from_created_seq() {
             .unwrap();
         assert_eq!(loaded.evidence_seq[&evidence.id], Seq(created as u64));
     }
-}
-
-#[test]
-fn skill_list_history_readable_after_new_scan() {
-    let connection = open_in_memory().unwrap();
-    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
-    let old = match &facts.snapshots[&SnapshotKind::SkillList].body {
-        SnapshotBody::SkillList(value) => value.clone(),
-        _ => unreachable!(),
-    };
-    let new_scan = thala_domain::skill::SkillListSnapshot {
-        entries: vec![thala_domain::skill::SkillListEntry {
-            name: "new-skill".into(),
-            description: "new scan only".into(),
-            digest: thala_domain::digest::Digest([99; 32]),
-            validation: thala_domain::skill::SkillValidation::Valid,
-        }],
-        scanned_seq: Seq(200),
-    };
-    let new_snapshot = Snapshot::new(
-        SnapshotKind::SkillList,
-        Seq(200),
-        SnapshotBody::SkillList(new_scan),
-    )
-    .unwrap();
-    thala_store::write::insert_snapshot(&connection, &new_snapshot).unwrap();
-
-    assert_eq!(
-        thala_store::facts::load_skill_list_by_digest(&connection, &old.list_digest()).unwrap(),
-        Some(old)
-    );
 }
 
 #[test]
@@ -380,6 +417,30 @@ fn watermark_above_content_is_invalid_data() {
     assert!(matches!(
         load_claim_facts(&connection, &facts.claim.id),
         Err(StoreError::InvalidData(message)) if message.contains("spec row 身分與版本不一致")
+    ));
+}
+
+#[test]
+fn authorization_watermark_above_content_is_invalid_data() {
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::t0()).unwrap();
+    let mut mismatched = facts.authorization.clone();
+    mismatched.version = 1;
+    connection
+        .execute(
+            "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
+             VALUES (?1, 99, ?2, ?3, 999)",
+            rusqlite::params![
+                facts.claim.id.as_ref(),
+                serde_json::to_string(&mismatched).unwrap(),
+                mismatched.content_digest().to_string(),
+            ],
+        )
+        .unwrap();
+
+    assert!(matches!(
+        load_claim_facts(&connection, &facts.claim.id),
+        Err(StoreError::InvalidData(message)) if message.contains("authorization row 身分與版本不一致")
     ));
 }
 

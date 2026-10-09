@@ -135,6 +135,50 @@ fn evidence_requires_applied_gate_result_on_insert() {
 }
 
 #[test]
+fn evidence_insert_guard_accepts_applied_pass_with_zero_exit() {
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json,
+                                 used_skills_json, acceptance, terminal_exit)
+         VALUES ('job-1', 1, 39, '{}', 'completed', '{}', '[]', 'applied', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+                              gate_identity, origin_job_id, origin_attempt, criteria_json,
+                              required_surfaces_json, verdict, provenance_json, accepted,
+                              created_seq, accepted_seq)
+         VALUES ('ev-insert-valid', 'claim-1', 'candidate', 'cand-1', 'gate', 'gate-1',
+                 'job-1', 1, '[]', '{}', 'pass', '{}', 1, 40, 41)",
+        [],
+    )
+    .expect("applied completed result with exit zero permits accepted Pass insert");
+}
+
+#[test]
+fn evidence_fail_with_nonzero_exit_does_not_require_zero_exit() {
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json,
+                                 used_skills_json, acceptance, terminal_exit)
+         VALUES ('job-1', 1, 39, '{}', 'completed', '{}', '[]', 'applied', 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+                              gate_identity, origin_job_id, origin_attempt, criteria_json,
+                              required_surfaces_json, verdict, findings_json, provenance_json,
+                              accepted, created_seq, accepted_seq)
+         VALUES ('ev-insert-fail', 'claim-1', 'candidate', 'cand-1', 'gate', 'gate-1',
+                 'job-1', 1, '[]', '{}', 'fail', '[]', '{}', 1, 40, 41)",
+        [],
+    )
+    .expect("non-Pass gate evidence only requires applied completed result");
+}
+
+#[test]
 fn evidence_pass_requires_terminal_exit_zero() {
     let conn = seeded();
     conn.execute(

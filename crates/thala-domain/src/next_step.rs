@@ -19,8 +19,8 @@ use crate::ids::{
     JudgmentId, OperationId, Seq, ShipCandidateId, StageId, WorkDiffId,
 };
 use crate::job::{
-    accept_job_result, input_manifest_covers_stage, BindingMismatch, FailureClass, InputManifest,
-    JobOutcome, JobRef, JobResult, JobState, Recovery,
+    accept_job_result, input_manifest_covers_stage, stage_required_skill_digests, BindingMismatch,
+    FailureClass, InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
 };
 use crate::judgment::{
     promote, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
@@ -29,8 +29,8 @@ use crate::judgment::{
 use crate::merge_queue::MergeQueueEvent;
 use crate::persona::Persona;
 use crate::plan::{
-    resolve_required_skills, validate_plan, validate_plan_against_gates, validate_plan_review,
-    AcceptanceProducer, GatePin, Plan, PlanValidation, Stage, StageInput, StageOutput,
+    validate_plan, validate_plan_against_gates, validate_plan_review, AcceptanceProducer, GatePin,
+    Plan, PlanValidation, Stage, StageInput, StageOutput,
 };
 use crate::ports::{GitHistoryPort, JudgmentPort, MergePreview};
 use crate::resource::{decide_availability, AvailabilityDecision};
@@ -4187,12 +4187,8 @@ fn input_manifest(
     } else {
         None
     };
-    let named_required = resolve_required_skills(&stage.required_skill_names, &list)?;
-    let required_skill_digests = stage
-        .required_skill_digests
-        .union(&named_required)
-        .copied()
-        .collect();
+    // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
+    let required_skill_digests = stage_required_skill_digests(stage, &list)?;
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input

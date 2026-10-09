@@ -66,13 +66,33 @@ impl InputManifest {
     }
 }
 
+/// §6.6／§7.5(a)（§13.8 wp5-dev-13）：stage 在 launch 當下實際需要的 skill digest 集合。
+/// 名稱以最新清單解析（新 job 用新 digest）；`stage.required_skill_digests` 中仍在清單（不論 Valid／Invalid）
+/// 的 digest 保留；不在清單的 digest 在 stage **有**名稱宣告時視為被名稱解析取代而退休，stage **沒有**
+/// 名稱宣告時一律保留（明確 pin 消失 → `InputManifest::new` 回 `RequiredSkillMissing`，fail-closed）。
+/// `input_manifest`（§6.6）與 `input_manifest_covers_stage`（G8）同源使用。
+pub fn stage_required_skill_digests(
+    stage: &Stage,
+    list: &SkillListSnapshot,
+) -> Result<BTreeSet<Digest>, DomainError> {
+    let named = resolve_required_skills(&stage.required_skill_names, list)?;
+    let known: BTreeSet<Digest> = list.entries.iter().map(|entry| entry.digest).collect();
+    let retire_unknown = !stage.required_skill_names.is_empty();
+    Ok(stage
+        .required_skill_digests
+        .iter()
+        .copied()
+        .filter(|digest| !retire_unknown || known.contains(digest))
+        .chain(named)
+        .collect())
+}
+
 pub fn input_manifest_covers_stage(
     manifest: &InputManifest,
     stage: &Stage,
     list: &SkillListSnapshot,
 ) -> Result<(), DomainError> {
-    let named = resolve_required_skills(&stage.required_skill_names, list)?;
-    for digest in stage.required_skill_digests.union(&named) {
+    for digest in &stage_required_skill_digests(stage, list)? {
         if !manifest.required_skill_digests.contains(digest) {
             let name = list
                 .entries

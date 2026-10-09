@@ -299,3 +299,30 @@ fn v4_seventh_field_build_id_mismatch_history_only() {
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
     );
 }
+
+#[test]
+fn v4_unpinned_build_does_not_claim_runtime_identity() {
+    let mut fixture = common::fixture();
+    let job = &mut fixture.facts.jobs[0];
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "runtime-v4-unpinned-build".into(),
+        pid: 51,
+        process_start_time: 52,
+        process_group_id: 53,
+        nonce: "nonce-v4-unpinned-build".into(),
+    };
+    job.input.expected_build = None;
+    job.last_runtime_envelope = Some(runtime);
+    let job = fixture.facts.jobs[0].clone();
+    let mut result = matched_result(&job);
+    result.binding.actual_build = Some(thala_domain::ids::BuildId::of_candidate(
+        &thala_domain::candidate::CandidateIdentity::Git {
+            tree: thala_domain::ids::TreeId::from("unrequested-runtime-tree"),
+            base: thala_domain::ids::CommitId::from("T0"),
+            work_diff: thala_domain::ids::WorkDiffId::from("unrequested-runtime-diff"),
+        },
+    ));
+
+    assert_eq!(job.input.expected_build, None);
+    assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
+}

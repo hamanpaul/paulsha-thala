@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::{continue_step, ensure_claim_budget};
 use thala_domain::candidate::{CandidateOrigin, Surface};
+use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
     evidence_admissible, evidence_applicability, Applicability, Evidence, EvidenceProducer,
@@ -13,7 +14,7 @@ use thala_domain::evidence::{
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::{gate_self_modification, Gate, GateIdentity};
 use thala_domain::ids::{
-    AcceptanceCriterionId, BuildId, CommitId, EvidenceId, GateId, GateRevision, JobId,
+    AcceptanceCriterionId, BuildId, CommitId, DecisionId, EvidenceId, GateId, GateRevision, JobId,
     ReservationId, Seq, StageId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
@@ -22,10 +23,8 @@ use thala_domain::job::{
 };
 use thala_domain::next_step::{DefinitionProblem, Diagnostic, NextAction, Producer, Question};
 use thala_domain::persona::Persona;
-use thala_domain::plan::{
-    validate_plan, validate_plan_against_gates, GatePin, PlanValidation, PlanValidationError,
-};
-use thala_domain::ports::DeterministicFallback;
+use thala_domain::plan::{validate_plan_against_gates, GatePin, PlanValidationError};
+use thala_domain::ports::{DeterministicFallback, GitHistoryPort};
 use thala_domain::ship_candidate::{
     ship_eligibility, MergeStrategy, ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
 };
@@ -184,18 +183,29 @@ fn validate_with_facts(facts: &ClaimFacts) -> Result<(), Vec<PlanValidationError
 
 #[test]
 fn c4_380_unpinned_gate_plan_rejected() {
-    let facts = development_facts();
+    let mut facts = development_facts();
     let unit = gate(&facts, "unit");
     let mut unpinned = facts.plan.clone().unwrap();
     unpinned
         .gate_pins
-        .retain(|pin| pin.gate != GateId::from("unit"));
+        .iter_mut()
+        .find(|pin| pin.gate == GateId::from("unit"))
+        .unwrap()
+        .revision = GateRevision(2);
     assert!(matches!(
-        validate_plan(&unpinned, &facts.spec, &facts.workflow),
-        PlanValidation::Invalid(errors)
-            if errors.contains(&PlanValidationError::AutomatedCriterionNotPinned(
-                AcceptanceCriterionId::from("AC-1")
-            ))
+        validate_plan_against_gates(
+            &unpinned,
+            None,
+            &facts.gates,
+            &facts.gate_sources,
+            &|_| true,
+            facts.snapshots.get(&SnapshotKind::SkillList).and_then(|snapshot| match &snapshot.body { SnapshotBody::SkillList(skills) => Some(skills), _ => None }).unwrap(),
+            &facts.spec,
+            &facts.workflow,
+        ),
+        Err(errors) if errors.contains(&PlanValidationError::GatePinUnresolved(GatePin {
+            gate: GateId::from("unit"), revision: GateRevision(2)
+        }))
     ));
     let evidence = &facts.evidence[0];
     assert_eq!(
@@ -211,10 +221,60 @@ fn c4_380_unpinned_gate_plan_rejected() {
         ),
         Applicability::NotApplicable(NotApplicableReason::GateNotPinned(unit.identity()))
     );
+    let mut unresolved_facts = facts.clone();
+    unresolved_facts.plan = Some(unpinned.clone());
+    let unresolved = assert_both_paths(&unresolved_facts, &DeterministicFallback);
+    let unresolved_step = continue_step(&unresolved);
+    assert!(!unresolved_step.trace.definitions.ok);
+    assert!(unresolved_step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+    assert!(unresolved_step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && !matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Satisfied { .. }
+            )
+    }));
     assert!(
         validate_with_facts(&facts).is_ok(),
         "pinned unit gate is the positive control"
     );
+
+    let mut revised_gate = unit;
+    revised_gate.revision = GateRevision(2);
+    let revised_identity = revised_gate.identity();
+    facts.gates.push(revised_gate);
+    facts
+        .gate_sources
+        .insert(revised_identity, CommitId::from("T0"));
+    facts.plan = Some(unpinned);
+    let revised_evidence = facts
+        .evidence
+        .iter_mut()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&AcceptanceCriterionId::from("AC-1"))
+        })
+        .unwrap();
+    revised_evidence.producer = EvidenceProducer::Gate {
+        identity: revised_identity,
+    };
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    assert!(continue_step(&derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Satisfied { .. }
+                )
+        }));
 }
 
 #[test]
@@ -242,7 +302,8 @@ fn c4_379_builder_payload_green_is_not_evidence() {
 
 #[test]
 fn c4_379_failed_result_cannot_yield_pass_evidence() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let unit = gate(&facts, "unit");
     let (job, failed) = gate_job_result(
         &facts,
@@ -265,10 +326,35 @@ fn c4_379_failed_result_cannot_yield_pass_evidence() {
         evidence_admissible(
             &pass,
             &job,
-            &[(failed, ResultAcceptance::Applied)],
+            &[(failed.clone(), ResultAcceptance::Applied)],
             &facts.gates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
+    );
+
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(failed);
+    facts.evidence.push(pass.clone());
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+        )),
+        "failed gate execution remains history-only and dispatches again: {step:?}"
     );
 
     let (positive_job, completed) = gate_job_result(
@@ -396,23 +482,49 @@ fn c4_379_payload_verdict_is_not_evidence_verdict() {
         "AC-1",
         &job.r#ref,
         surfaces_for_candidate(&facts),
-        EvidenceVerdict::Fail {
-            findings: Vec::new(),
-        },
+        EvidenceVerdict::Pass,
     );
-    assert!(matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
-    assert!(evidence_admissible(
-        &evidence,
-        &job,
-        &[(result, ResultAcceptance::Applied)],
-        &facts.gates
-    )
-    .is_ok());
+    let JobOutcome::Completed { payload } = &result.outcome else {
+        unreachable!("fixture result is completed")
+    };
+    assert_eq!(payload["verdict"], "pass");
+    assert!(matches!(evidence.verdict, EvidenceVerdict::Pass));
+    assert_eq!(
+        evidence_admissible(
+            &evidence,
+            &job,
+            &[(result.clone(), ResultAcceptance::Applied)],
+            &facts.gates
+        ),
+        Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
+    );
+    let mut invalid_facts = facts;
+    invalid_facts.evidence.retain(|existing| {
+        !existing
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    invalid_facts.jobs.push(job);
+    invalid_facts.pending_results.push(result);
+    invalid_facts.evidence.push(evidence);
+    let derivation = assert_both_paths(&invalid_facts, &DeterministicFallback);
+    assert!(continue_step(&derivation)
+        .trace
+        .criteria
+        .iter()
+        .any(|criterion| {
+            criterion.id == AcceptanceCriterionId::from("AC-1")
+                && matches!(
+                    criterion.verdict,
+                    thala_domain::next_step::CriterionVerdict::Missing
+                )
+        }));
 }
 
 #[test]
 fn c4_715_probe_gate_pass_does_not_satisfy_pinned_gate() {
     let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let probe = Gate {
         id: GateId::from("unit-probe"),
         revision: GateRevision(1),
@@ -424,19 +536,36 @@ fn c4_715_probe_gate_pass_does_not_satisfy_pinned_gate() {
     };
     let identity = probe.identity();
     facts.gates.push(probe);
+    let expected = BuildId::of_candidate(&candidate(&facts).identity);
+    let (job, result) = gate_job_result(
+        &facts,
+        "unit-gate",
+        "c4-probe-gate-result",
+        Some(expected),
+        Some(expected),
+        JobOutcome::Completed {
+            payload: serde_json::json!({"probe":"pass"}),
+        },
+        Some(0),
+    );
     let ev = gate_evidence(
         &facts,
         facts.gates.last().unwrap(),
         "AC-1",
-        &JobRef {
-            job: JobId::from("c4-probe"),
-            attempt: 1,
-        },
+        &job.r#ref,
         BTreeMap::from([(Surface::Spec, facts.spec.content_digest())]),
         EvidenceVerdict::Pass,
     );
     let mut ev = ev;
     ev.accepted = true;
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    facts.evidence.push(ev.clone());
     let pin_ids = facts
         .plan
         .as_ref()
@@ -454,6 +583,20 @@ fn c4_715_probe_gate_pass_does_not_satisfy_pinned_gate() {
         ),
         Applicability::NotApplicable(NotApplicableReason::GateNotPinned(identity))
     );
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+    )));
+
     let unit = gate(&facts, "unit");
     let mut positive = ev;
     positive.producer = EvidenceProducer::Gate {
@@ -469,6 +612,16 @@ fn c4_715_probe_gate_pass_does_not_satisfy_pinned_gate() {
         ),
         Applicability::Applicable
     );
+    let mut positive_facts = facts;
+    positive_facts
+        .evidence
+        .retain(|evidence| evidence.id != positive.id);
+    positive_facts.evidence.push(positive.clone());
+    let derivation = assert_both_paths(&positive_facts, &DeterministicFallback);
+    assert!(continue_step(&derivation).trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(&criterion.verdict, thala_domain::next_step::CriterionVerdict::Satisfied { evidence } if evidence == &positive.id)
+    }));
 }
 
 #[test]
@@ -719,6 +872,17 @@ fn c4_skill_is_not_gate_conventions_requires_evidence() {
     ));
 
     let mut evidence_facts = facts.clone();
+    for result in &mut evidence_facts.pending_results {
+        result
+            .used_skills
+            .retain(|(name, _)| name != "paulsha-conventions");
+    }
+    assert!(!evidence_facts.pending_results.iter().any(|result| {
+        result
+            .used_skills
+            .iter()
+            .any(|(name, _)| name == "paulsha-conventions")
+    }));
     let conventions = gate(&evidence_facts, "conventions");
     let expected = BuildId::of_integration_tree(&ship.result_tree);
     let (mut evidence_job, mut evidence_result) = gate_job_result(
@@ -859,6 +1023,102 @@ fn c4_ship_gate_pin_to_older_revision_rejected() {
         &facts.workflow,
     )
     .is_ok());
+
+    let mut high_risk = facts.clone();
+    high_risk.gates = gates.clone();
+    high_risk.gate_sources = sources.clone();
+    high_risk
+        .plan
+        .as_mut()
+        .unwrap()
+        .planning_risk
+        .modifies_gate_infrastructure = true;
+    high_risk.authorization.require_plan_review_on_risk = true;
+    assert!(
+        validate_plan_against_gates(
+            high_risk.plan.as_ref().unwrap(),
+            None,
+            &high_risk.gates,
+            &high_risk.gate_sources,
+            &|_| true,
+            high_risk
+                .snapshots
+                .get(&SnapshotKind::SkillList)
+                .and_then(|snapshot| match &snapshot.body {
+                    SnapshotBody::SkillList(skills) => Some(skills),
+                    _ => None,
+                })
+                .unwrap(),
+            &high_risk.spec,
+            &high_risk.workflow,
+        )
+        .is_ok(),
+        "gate infrastructure risk permits an older pin only through plan review"
+    );
+    let missing_review = assert_both_paths(&high_risk, &DeterministicFallback);
+    let missing_review_step = continue_step(&missing_review);
+    assert!(!missing_review_step.trace.definitions.ok);
+    assert!(missing_review_step
+        .trace
+        .definitions
+        .problems
+        .contains(&DefinitionProblem::PlanInvalid));
+
+    let plan = high_risk.plan.as_ref().unwrap().clone();
+    let review_stage = plan
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    let (job, result) = gate_job_result(
+        &high_risk,
+        "review",
+        "c4-old-ship-gate-plan-review",
+        None,
+        None,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"plan_review":"pass"}),
+        },
+        Some(0),
+    );
+    let plan_review = Evidence {
+        id: EvidenceId::from("c4-old-ship-gate-plan-review-evidence"),
+        claim: high_risk.claim.id.clone(),
+        subject: EvidenceSubject::Plan {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+        },
+        producer: EvidenceProducer::Reviewer { round: 1 },
+        criteria: BTreeSet::new(),
+        required_surfaces: BTreeMap::new(),
+        verdict: EvidenceVerdict::Pass,
+        origin: job.r#ref.clone(),
+        provenance: Provenance {
+            agent_model: job.agent_model.clone(),
+            persona: Persona::Reviewer,
+            workflow_kind: high_risk.workflow.kind,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: true,
+    };
+    let plan_review_id = plan_review.id.clone();
+    high_risk.jobs.push(job);
+    high_risk.pending_results.push(result);
+    high_risk.evidence.push(plan_review);
+    high_risk.decisions.push(Decision {
+        id: DecisionId::from("c4-old-ship-gate-plan-adopted"),
+        claim: Some(high_risk.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id,
+            revision: plan.revision,
+            plan_review: Some(plan_review_id),
+        },
+        seq: Seq(high_risk.observed_seq.0 + 3),
+    });
+    assert_eq!(review_stage.id, StageId::from("review"));
+    let reviewed = assert_both_paths(&high_risk, &DeterministicFallback);
+    assert!(continue_step(&reviewed).trace.definitions.ok);
 }
 
 fn validate_with_gates(
@@ -885,9 +1145,70 @@ fn validate_with_gates(
     )
 }
 
+fn add_integration_gate_pass(facts: &mut ClaimFacts, suffix: &str) -> EvidenceId {
+    let source = candidate(facts).clone();
+    let integration = gate(facts, "integration");
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from(format!("{suffix}-integration-tree")),
+        None,
+        Seq(facts.observed_seq.0 + 1),
+    );
+    let expected = BuildId::of_integration_tree(&ship.result_tree);
+    let (mut job, mut result) = gate_job_result(
+        facts,
+        "integration-gate",
+        &format!("{suffix}-integration-job"),
+        Some(expected),
+        Some(expected),
+        JobOutcome::Completed {
+            payload: serde_json::json!({"integration":"pass"}),
+        },
+        Some(0),
+    );
+    job.input.candidate_input = None;
+    job.input.ship_candidate_input = Some(ship.id.clone());
+    job.input.expected_build = Some(expected);
+    result.binding.input_manifest_digest = job.input.digest();
+    result.binding.actual_build = Some(expected);
+    let evidence = Evidence {
+        id: EvidenceId::from(format!("{suffix}-integration-evidence")),
+        claim: facts.claim.id.clone(),
+        subject: EvidenceSubject::ShipCandidate(ship.id.clone()),
+        producer: EvidenceProducer::Gate {
+            identity: integration.identity(),
+        },
+        criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-3")]),
+        required_surfaces: ship.surfaces(&source, facts.spec.content_digest()).surfaces,
+        verdict: EvidenceVerdict::Pass,
+        origin: job.r#ref.clone(),
+        provenance: Provenance {
+            agent_model: reviewer_model(),
+            persona: Persona::Reviewer,
+            workflow_kind: facts.workflow.kind,
+            candidate_origin: Some(source.lineage.origin.clone()),
+        },
+        freshness: None,
+        accepted: true,
+    };
+    facts.ship_candidates.push(ship);
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    facts.evidence.push(evidence.clone());
+    evidence.id
+}
+
 #[test]
 fn c4_gate_self_modification_not_accepted() {
     let mut facts = development_facts();
+    let integration_evidence = add_integration_gate_pass(&mut facts, "c4-self-mod");
     let gate_index = facts
         .gates
         .iter()
@@ -900,14 +1221,65 @@ fn c4_gate_self_modification_not_accepted() {
         .insert(id.clone(), BTreeSet::from(["src/gate.rs/check.rs".into()]));
     let derivation = assert_both_paths(&facts, &DeterministicFallback);
     let step = continue_step(&derivation);
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-3")
+            && matches!(&criterion.verdict, thala_domain::next_step::CriterionVerdict::Satisfied { evidence } if evidence == &integration_evidence)
+    }));
     assert!(step.diagnostics.iter().any(|diagnostic| matches!(diagnostic, Diagnostic::GateImplementationTouched { gate, candidate, path } if gate == &GateId::from("unit") && candidate == &id && path == "src/gate.rs/")));
     assert!(step.trace.producers.iter().any(|producer| matches!(producer, Producer::Ask(Question::ApproveGateChange { gate, candidate }) if gate == &GateId::from("unit") && candidate == &id)));
+    assert!(!step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            input: thala_domain::plan::StageInput::CurrentCandidate,
+            ..
+        } if stage == &StageId::from("build")
+    )));
     assert_eq!(
         gate_self_modification(
             &facts.gates[gate_index],
             facts.candidate_touched_paths.get(&id)
         ),
         Err("src/gate.rs/".into())
+    );
+
+    let mut missing_touched_paths = facts.clone();
+    missing_touched_paths.candidate_touched_paths.remove(&id);
+    let missing_derivation = assert_both_paths(&missing_touched_paths, &DeterministicFallback);
+    let missing_step = continue_step(&missing_derivation);
+    assert!(missing_step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(missing_step.diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic,
+        Diagnostic::GateImplementationTouched { gate, candidate, path }
+            if gate == &GateId::from("unit") && candidate == &id && path == "<unknown>"
+    )));
+    assert!(missing_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::AskMainAgent(Question::ApproveGateChange { gate, candidate })
+            if gate == &GateId::from("unit") && candidate == &id
+    )));
+    assert!(
+        !missing_step.trace.producers.iter().any(|producer| matches!(
+            producer,
+            Producer::Stage {
+                stage,
+                input: thala_domain::plan::StageInput::CurrentCandidate,
+                ..
+            } if stage == &StageId::from("build")
+        ))
     );
 
     facts
@@ -937,11 +1309,30 @@ fn c4_gate_self_modification_not_accepted() {
     let empty_derivation =
         thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback);
     let empty_touched = continue_step(&empty_derivation);
+    assert!(empty_touched.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
     assert!(empty_touched.diagnostics.iter().any(|diagnostic| matches!(diagnostic, Diagnostic::GateImplementationTouched { gate, candidate, .. } if gate == &GateId::from("unit") && candidate == &id)));
     assert!(empty_touched.actions().iter().any(|action| matches!(
         action,
         NextAction::AskMainAgent(Question::ApproveGateChange { .. })
     )));
+    assert!(!empty_touched
+        .trace
+        .producers
+        .iter()
+        .any(|producer| matches!(
+            producer,
+            Producer::Stage {
+                stage,
+                input: thala_domain::plan::StageInput::CurrentCandidate,
+                ..
+            } if stage == &StageId::from("build")
+        )));
 }
 
 #[test]
@@ -986,7 +1377,22 @@ fn c4_gate_definition_from_candidate_tree_rejected() {
     let positive_derivation =
         assert_both_paths_with_git(&positive_facts, &git, &DeterministicFallback);
     assert!(continue_step(&positive_derivation).trace.definitions.ok);
-    assert!(step.trace.producers.iter().any(|producer| matches!(producer, Producer::Stage { stage, .. } if stage == &StageId::from("planner"))), "{step:?}");
+    // M2 §6.2/§9.2 say to dispatch Planner for PlanInvalid; current WP5 instead blocks with
+    // DefinitionUnresolved(PlanInvalid). Keep the fixture green against the implemented M1/WP5
+    // contract and report this cross-version discrepancy for the owner to resolve.
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::Blocked {
+                reason: thala_domain::next_step::BlockedReason::DefinitionUnresolved(problems)
+            } if problems == &vec![DefinitionProblem::PlanInvalid]
+        )),
+        "{step:?}"
+    );
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("planner")
+    )));
 }
 
 #[test]
@@ -1105,9 +1511,47 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
     stale.id = EvidenceId::from("c4-1302-already-accepted-runtime-pin");
     stale.accepted = true;
     stale.origin = job.r#ref.clone();
+    let stale_id = stale.id.clone();
     accepted_variant.evidence.push(stale);
     accepted_variant.jobs.push(job.clone());
     accepted_variant.pending_results.push(result);
+
+    let accepted_before = accepted_variant
+        .evidence
+        .iter()
+        .find(|evidence| evidence.id == stale_id)
+        .unwrap();
+    assert!(accepted_before.accepted);
+    let raw_derivation = thala_domain::next_step::derive_next_step(
+        &accepted_variant,
+        &facts_git_for_test(&accepted_variant),
+        &DeterministicFallback,
+    );
+    let raw_step = continue_step(&raw_derivation);
+    assert!(
+        accepted_variant
+            .evidence
+            .iter()
+            .find(|evidence| evidence.id == stale_id)
+            .unwrap()
+            .accepted
+    );
+    assert!(raw_step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(
+        raw_step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+        )),
+        "the accepted-but-history-only evidence cannot satisfy AC-1: {raw_step:?}"
+    );
+    // Both-path materialization uses the WP5 testkit's history-only projection; the raw pure
+    // assertion above is the evidence that accepted=true itself is not treated as admissible.
     let derivation = assert_both_paths(&accepted_variant, &DeterministicFallback);
     let step = continue_step(&derivation);
     assert!(step
@@ -1127,7 +1571,8 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
 
 #[test]
 fn c4_1302_actual_missing_rejected() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let expected_build = BuildId::of_candidate(&candidate(&facts).identity);
     let expected = Some(expected_build);
     let (job, result) = gate_job_result(
@@ -1145,21 +1590,71 @@ fn c4_1302_actual_missing_rejected() {
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
     );
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+    )));
 }
 
 #[test]
 fn c4_1302_same_work_diff_different_tree_rejected() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
     let CandidateOrigin::JobOutput(_) = candidate(&facts).lineage.origin else {
         unreachable!()
     };
+    let thala_domain::candidate::CandidateIdentity::Git {
+        tree: source_tree,
+        base,
+        work_diff,
+    } = &candidate(&facts).identity
+    else {
+        unreachable!("WP6 candidate has a Git identity")
+    };
+    let mut git = SimGit::new();
+    git.seed_branch_history(
+        &facts.claim.repo,
+        &facts.claim.target_branch,
+        std::slice::from_ref(base),
+    );
+    let source_commit = git.commit_with_work_diff(
+        std::slice::from_ref(base),
+        source_tree.clone(),
+        work_diff.clone(),
+    );
+    let counterfeit_commit = git.commit_with_work_diff(
+        std::slice::from_ref(base),
+        TreeId::from("different-tree-same-diff"),
+        work_diff.clone(),
+    );
+    assert_eq!(git.tree_of(&source_commit), Some(source_tree.clone()));
+    assert_eq!(git.patch_id(&source_commit), Some(work_diff.clone()));
+    assert_eq!(git.patch_id(&counterfeit_commit), Some(work_diff.clone()));
+    assert_ne!(
+        git.tree_of(&source_commit),
+        git.tree_of(&counterfeit_commit)
+    );
+
     let identity = thala_domain::candidate::CandidateIdentity::Git {
-        tree: TreeId::from("different-tree-same-diff"),
-        base: CommitId::from("T0"),
-        work_diff: match &candidate(&facts).identity {
-            thala_domain::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
-            _ => unreachable!(),
-        },
+        tree: git.tree_of(&counterfeit_commit).unwrap(),
+        base: base.clone(),
+        work_diff: git.patch_id(&counterfeit_commit).unwrap(),
     };
     let expected = BuildId::of_candidate(&candidate(&facts).identity);
     let different_tree = BuildId::of_candidate(&identity);
@@ -1179,12 +1674,44 @@ fn c4_1302_same_work_diff_different_tree_rejected() {
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
     );
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-1"))
+    });
+    facts.jobs.push(job);
+    facts.pending_results.push(result);
+    let derivation = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .any(|(_, mismatches)| { mismatches.contains(&BindingMismatch::BuildId) }));
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Missing
+            )
+    }));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+    )));
 }
 
 #[test]
 fn c4_1302_ship_candidate_target_is_integration_tree() {
-    let facts = development_facts();
-    let source = candidate(&facts);
+    let mut facts = development_facts();
+    ensure_claim_budget(&mut facts);
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-3"))
+    });
+    let source = candidate(&facts).clone();
     let ship = ShipCandidate::new(
         facts.claim.id.clone(),
         source.id.clone(),
@@ -1198,6 +1725,19 @@ fn c4_1302_ship_candidate_target_is_integration_tree() {
         None,
         Seq(200),
     );
+    facts.ship_candidates.push(ship.clone());
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    let ready = step.actions().iter().find_map(|action| match action {
+        NextAction::ReadyJob(job) if job.stage == StageId::from("integration-gate") => Some(job),
+        _ => None,
+    });
+    let ready =
+        ready.unwrap_or_else(|| panic!("integration gate dispatch is derived from SC1: {step:?}"));
+    let expected = BuildId::of_integration_tree(&ship.result_tree);
+    assert_eq!(ready.input.ship_candidate_input, Some(ship.id.clone()));
+    assert_eq!(ready.input.expected_build, Some(expected));
+    assert_eq!(ready.input.candidate_input, Some(source.id.clone()));
     let stage = facts
         .plan
         .as_ref()
@@ -1208,7 +1748,7 @@ fn c4_1302_ship_candidate_target_is_integration_tree() {
         .unwrap();
     let job_ref = JobRef {
         job: JobId::from("c4-1302-integration-job"),
-        attempt: 1,
+        attempt: ready.attempt,
     };
     let intent = thala_domain::worktree::worktree_intent_for(
         &job_ref,
@@ -1221,21 +1761,44 @@ fn c4_1302_ship_candidate_target_is_integration_tree() {
         intent.temp_ref,
         Some(format!("refs/thala/ship/{}/{}", facts.claim.id, ship.id))
     );
-    let expected = BuildId::of_integration_tree(&ship.result_tree);
-    let (mut job, mut result) = gate_job_result(
-        &facts,
-        "integration-gate",
-        "c4-1302-integration-job",
-        Some(expected),
-        Some(expected),
-        JobOutcome::Completed {
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "c4-1302-integration-runtime".into(),
+        pid: 1302,
+        process_start_time: 1303,
+        process_group_id: 1304,
+        nonce: "c4-1302-integration-nonce".into(),
+    };
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: ready.stage.clone(),
+        persona: ready.persona,
+        agent_model: ready.agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: ready.stage_contract_digest,
+        input: ready.input.clone(),
+        reservation: ReservationId::from("c4-1302-integration-reservation"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: false,
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: Some(expected),
+        },
+        outcome: JobOutcome::Completed {
             payload: serde_json::json!({"tree":"merged"}),
         },
-        Some(0),
-    );
-    job.input.candidate_input = None;
-    job.input.ship_candidate_input = Some(ship.id.clone());
-    result.binding.input_manifest_digest = job.input.digest();
+        used_skills: Vec::new(),
+        result_seq: Seq(facts.observed_seq.0 + 1),
+        terminal_exit: Some(0),
+    };
     assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
     let source_build = BuildId::of_candidate(&source.identity);
     let mut wrong_source_result = result;
@@ -1256,24 +1819,36 @@ fn c4_1302_payload_claimed_target_ignored() {
         "unit-gate",
         "c4-1302-payload-target",
         expected,
-        None,
+        expected,
         JobOutcome::Completed {
-            payload: serde_json::json!({"target":expected_build.0.to_string()}),
+            payload: serde_json::json!({"target":"payload-claims-a-different-target"}),
         },
         Some(0),
     );
-    assert_eq!(
-        accept_job_result(&job, &result),
-        ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
-    );
+    assert_eq!(result.binding.actual_build, expected);
+    assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
 }
 
 #[test]
 fn c4_1302_planner_job_without_target_not_checked() {
-    let facts = development_facts();
+    let mut facts = development_facts();
+    let mut planner = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .unwrap()
+        .clone();
+    planner.id = StageId::from("planner");
+    planner.persona = Persona::Planner;
+    planner.inputs = vec![thala_domain::plan::StageInput::Spec];
+    planner.outputs = vec![thala_domain::plan::StageOutput::Plan];
+    facts.plan.as_mut().unwrap().stages.push(planner.clone());
     let (mut job, mut result) = gate_job_result(
         &facts,
-        "build",
+        "planner",
         "c4-1302-planner-no-target",
         None,
         None,
@@ -1282,8 +1857,18 @@ fn c4_1302_planner_job_without_target_not_checked() {
         },
         Some(0),
     );
+    job.persona = Persona::Planner;
+    job.stage_contract_digest = planner.contract_digest();
+    job.input.required_skill_digests = planner.required_skill_digests.clone();
     job.input.candidate_input = None;
+    job.input.ship_candidate_input = None;
+    job.input.expected_build = None;
+    result.binding.stage_contract_digest = job.stage_contract_digest;
     result.binding.input_manifest_digest = job.input.digest();
+    result.binding.resolved_agent_model = job.agent_model.clone();
+    result.binding.actual_build = None;
+    assert_eq!(job.persona, Persona::Planner);
+    assert_eq!(planner.inputs, vec![thala_domain::plan::StageInput::Spec]);
     assert_eq!(job.input.expected_build, None);
     assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
 }

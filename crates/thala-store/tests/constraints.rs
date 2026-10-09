@@ -4,6 +4,9 @@ mod common;
 
 use common::{assert_constraint, seeded};
 use rusqlite::ffi::ErrorCode;
+use thala_store::connection::open_in_memory;
+use thala_store::facts::load_claim_facts;
+use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
 const DIGEST64: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -919,38 +922,67 @@ fn jobs_binding_columns_reject_update_after_evidence_accept() {
 
 #[test]
 fn c2_501_contract_columns_immutable_store() {
-    let conn = seeded();
-    insert_accepted_review_evidence(&conn, "c2-501-evidence-identity");
+    let conn = open_in_memory().unwrap();
+    let input = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("c2-501-contract-tree", "T0")
+        .build();
+    let expected_evidence = input
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence
+                .criteria
+                .contains(&thala_domain::ids::AcceptanceCriterionId::from("AC-1"))
+        })
+        .expect("#501 fixture includes the original accepted E1")
+        .id
+        .clone();
+    let persisted = write_claim_facts_fixture(&conn, &input).unwrap();
+    let loaded = load_claim_facts(&conn, &persisted.claim.id).unwrap();
+    let evidence = loaded
+        .evidence
+        .iter()
+        .find(|evidence| evidence.id == expected_evidence)
+        .expect("E1 is written and read back through the fixture writer");
+    assert!(evidence.accepted);
+    let origin = loaded
+        .jobs
+        .iter()
+        .find(|job| job.r#ref == evidence.origin)
+        .expect("E1 points to its persisted origin job");
+    let expected_contract = origin.stage_contract_digest.to_string();
+    let expected_input = origin.input.digest().to_string();
+    let expected_skills = origin.input.skill_list_digest.to_string();
+    let origin_job = evidence.origin.job.to_string();
+    let origin_attempt = evidence.origin.attempt;
     let before: (String, String, String) = conn
         .query_row(
             "SELECT stage_contract_digest, input_manifest_digest, skill_list_digest
-             FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
-            [],
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![origin_job, origin_attempt],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(
-        before,
-        ("d-stage".into(), "d-manifest".into(), "d-skills".into())
-    );
+    assert_eq!(before, (expected_contract, expected_input, expected_skills));
 
     for (column, evidence_id) in [
-        ("stage_contract_digest", "c2-501-evidence-identity"),
-        ("input_manifest_digest", "c2-501-evidence-identity"),
+        ("stage_contract_digest", evidence.id.to_string()),
+        ("input_manifest_digest", evidence.id.to_string()),
     ] {
-        let sql = format!(
-            "UPDATE jobs SET {column} = '{evidence_id}' WHERE job_id = 'job-1' AND attempt = 1"
-        );
+        let sql = format!("UPDATE jobs SET {column} = ?1 WHERE job_id = ?2 AND attempt = ?3");
         let err = conn
-            .execute(&sql, [])
+            .execute(
+                &sql,
+                rusqlite::params![evidence_id, origin_job, origin_attempt],
+            )
             .expect_err("evidence identity cannot overwrite a job contract");
         assert_constraint(&err, "V4: job 綁定欄位不可改寫");
     }
     let after: (String, String, String) = conn
         .query_row(
             "SELECT stage_contract_digest, input_manifest_digest, skill_list_digest
-             FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
-            [],
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![origin_job, origin_attempt],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();

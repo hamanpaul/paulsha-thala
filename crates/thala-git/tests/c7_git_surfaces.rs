@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::process::Command;
 
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -111,18 +112,35 @@ fn execute_ship(
 }
 
 fn reset_fixture_to(fixture: &RepoFixture, commit: &CommitId) {
-    let output = Command::new(&fixture.cli.git_bin)
-        .arg("-C")
-        .arg(&fixture.cli.repo_dir)
-        .args(["reset", "--hard"])
-        .arg(commit.as_ref())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            fixture.cli.repo_dir.join(".git/config"),
-        )
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
+    reset_fixture_to_with_inherited_env(fixture, commit, &[]);
+}
+
+fn reset_fixture_to_with_inherited_env(
+    fixture: &RepoFixture,
+    commit: &CommitId,
+    inherited_env: &[(&str, &OsStr)],
+) {
+    let (mut command, _empty_global_config) = isolated_fixture_git_command(fixture);
+    command.args(["reset", "--hard"]).arg(commit.as_ref());
+    for (key, value) in inherited_env {
+        command.env(key, value);
+    }
+    // The test injects these values to prove this destructive operation
+    // discards inherited Git routing state before it is spawned.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+    let output = command
         .output()
         .expect("reset the isolated RepoFixture worktree");
     assert!(
@@ -130,6 +148,101 @@ fn reset_fixture_to(fixture: &RepoFixture, commit: &CommitId) {
         "git reset failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn isolated_fixture_git_command(fixture: &RepoFixture) -> (Command, tempfile::NamedTempFile) {
+    let empty_global_config =
+        tempfile::NamedTempFile::new().expect("create an isolated empty git global config");
+    let mut command = Command::new(&fixture.cli.git_bin);
+    command
+        .current_dir(&fixture.cli.repo_dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", empty_global_config.path())
+        .env("HOME", &fixture.cli.repo_dir)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+    (command, empty_global_config)
+}
+
+fn set_core_eol(fixture: &RepoFixture, value: &str) {
+    let (mut command, _empty_global_config) = isolated_fixture_git_command(fixture);
+    let output = command
+        .args(["config", "--local", "core.eol", value])
+        .output()
+        .expect("set isolated fixture core.eol");
+    assert!(
+        output.status.success(),
+        "git config core.eol failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_blob_at(fixture: &RepoFixture, commit: &CommitId, path: &str) -> Vec<u8> {
+    let (mut command, _empty_global_config) = isolated_fixture_git_command(fixture);
+    let object = format!("{}:{path}", commit.as_ref());
+    let output = command
+        .args(["cat-file", "blob", object.as_str()])
+        .output()
+        .expect("read fixture blob object");
+    assert!(
+        output.status.success(),
+        "git cat-file failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn normalize_checkout_text(bytes: &[u8]) -> Vec<u8> {
+    String::from_utf8(bytes.to_vec())
+        .expect("fixture text checkout is UTF-8")
+        .replace("\r\n", "\n")
+        .into_bytes()
+}
+
+#[test]
+fn c7_reset_ignores_inherited_worktree_and_index() {
+    let fixture = RepoFixture::init(false);
+    set_core_eol(&fixture, "crlf");
+    let base = fixture.commit_file("tracked.txt", b"base\n", "reset base");
+    fixture.commit_file("tracked.txt", b"later\n", "later commit");
+    let outside = tempfile::tempdir().expect("create an external worktree directory");
+    let outside_marker = outside.path().join("keep.txt");
+    std::fs::write(&outside_marker, b"outside state\n").unwrap();
+    let outside_index = outside.path().join("external.index");
+
+    reset_fixture_to_with_inherited_env(
+        &fixture,
+        &base,
+        &[
+            ("GIT_WORK_TREE", outside.path().as_os_str()),
+            ("GIT_INDEX_FILE", outside_index.as_os_str()),
+        ],
+    );
+
+    assert_eq!(std::fs::read(&outside_marker).unwrap(), b"outside state\n");
+    assert!(!outside.path().join("tracked.txt").exists());
+    assert!(
+        !outside_index.exists(),
+        "the injected index path stays untouched"
+    );
+    assert_eq!(
+        normalize_checkout_text(&std::fs::read(fixture.cli.repo_dir.join("tracked.txt")).unwrap()),
+        b"base\n"
+    );
+    assert_eq!(git_blob_at(&fixture, &base, "tracked.txt"), b"base\n");
 }
 
 fn set_source_stage_variant(
@@ -221,8 +334,14 @@ fn evidence(
     }
 }
 
-fn source_history(autocrlf: bool) -> (RepoFixture, CommitId, CommitId, CommitId, ShipCandidate) {
+fn source_history(
+    autocrlf: bool,
+    crlf_checkout: bool,
+) -> (RepoFixture, CommitId, CommitId, CommitId, ShipCandidate) {
     let mut fixture = RepoFixture::init(autocrlf);
+    if crlf_checkout {
+        set_core_eol(&fixture, "crlf");
+    }
     let base = fixture.commit_file(
         "src.txt",
         b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n",
@@ -283,8 +402,8 @@ fn replace_placeholder_candidate(facts: &mut ClaimFacts, identity: CandidateIden
     candidate
 }
 
-fn run_target_advance(autocrlf: bool) -> (String, String, String, String) {
-    let (mut fixture, t0, source, t1, d0) = source_history(autocrlf);
+fn run_target_advance(autocrlf: bool, crlf_checkout: bool) -> (String, String, String, String) {
+    let (mut fixture, t0, source, t1, d0) = source_history(autocrlf, crlf_checkout);
     let claim = ClaimId::from("c7-git-surfaces");
     let s0_identity = fixture
         .cli
@@ -338,10 +457,11 @@ fn run_target_advance(autocrlf: bool) -> (String, String, String, String) {
         requested_seq: Seq(110),
         result: None,
     };
+    let resync_result = fixture.cli.execute(&resync).unwrap();
     let GitOperationResult::Succeeded {
         resync: Some(receipt),
         ..
-    } = fixture.cli.execute(&resync).unwrap()
+    } = &resync_result
     else {
         panic!("non-conflicting target advance must create a resync receipt")
     };
@@ -367,6 +487,24 @@ fn run_target_advance(autocrlf: bool) -> (String, String, String, String) {
         },
     );
     let d1 = execute_ship(&mut fixture, &claim, &receipt.commit, &t1, "D1", 4);
+    reset_fixture_to(&fixture, &receipt.commit);
+    assert_eq!(
+        normalize_checkout_text(&std::fs::read(fixture.cli.repo_dir.join("src.txt")).unwrap()),
+        git_blob_at(&fixture, &receipt.commit, "src.txt"),
+        "checkout text normalizes to the canonical Git blob contents"
+    );
+    assert_eq!(
+        git_blob_at(&fixture, &receipt.commit, "src.txt"),
+        b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nTEN\n",
+        "Git stores canonical LF bytes even when the checkout uses CRLF"
+    );
+    assert_eq!(
+        fixture.cli.tree_of(&receipt.commit),
+        Some(receipt.tree.clone())
+    );
+    // Reset checks out S1 for the byte comparison. Restore the target ref so the
+    // following live-history derivation still observes T1 as the target tip.
+    fixture.branch("main", &t1);
     let spec = Digest::of("c7 spec v1");
     let s0_surfaces = s0.surfaces(spec);
     let s1_surfaces = s1.surfaces(spec);
@@ -431,13 +569,15 @@ fn run_target_advance(autocrlf: bool) -> (String, String, String, String) {
         &t0,
         &t1,
         &source,
-        &receipt,
+        receipt,
         &s0,
         &s1,
         &d0,
         &d1,
         &candidate_ref_operation,
         &candidate_ref_result,
+        &resync,
+        &resync_result,
     );
     (
         s0_work_diff.to_string(),
@@ -460,6 +600,8 @@ fn assert_only_required_gates_rerun(
     d1: &ShipCandidate,
     candidate_ref_operation: &GitOperation,
     candidate_ref_result: &GitOperationResult,
+    resync_operation: &GitOperation,
+    resync_result: &GitOperationResult,
 ) {
     let mut facts = ClaimFactsBuilder::new("c7-git-surfaces")
         .accepted_candidate("temporary-placeholder", "T0")
@@ -477,14 +619,18 @@ fn assert_only_required_gates_rerun(
     );
     let s0 = replace_placeholder_candidate(&mut facts, s0.identity.clone());
     assert_eq!(s0.id, d0.source);
-    let mut s1 = s1.clone();
+    // The two-path fixture keeps its historical builder acceptance. The testkit
+    // bulk writer cannot persist a Resync result alongside an explicit child
+    // candidate because it accepts supplied candidates before writing operations.
+    // Exercise the real by_operation result through a separate pure derivation below.
     let s1_job = JobRef {
         job: JobId::from("job-resynced-candidate"),
         attempt: 1,
     };
+    let mut s1 = s1.clone();
     s1.accepted = Some(
         AcceptanceRecord::new(
-            Some(s1_job),
+            Some(s1_job.clone()),
             None,
             Seq(112),
             facts.candidates[0]
@@ -497,7 +643,7 @@ fn assert_only_required_gates_rerun(
         .unwrap(),
     );
     let mut resynced_job = facts.jobs[0].clone();
-    resynced_job.r#ref = s1.accepted.as_ref().unwrap().by_job.clone().unwrap();
+    resynced_job.r#ref = s1_job;
     resynced_job.reservation = ReservationId::from("reservation-resynced-candidate");
     resynced_job.generation = 2;
     resynced_job.current = true;
@@ -648,16 +794,79 @@ fn assert_only_required_gates_rerun(
         !ready_stages.contains("review"),
         "review evidence remains reusable across the unchanged WorkDiff"
     );
+
+    // The pure derivation also consumes the real Resync receipt with by_operation
+    // acceptance and no synthetic builder job. WP4's named store transition test
+    // covers persistence; its bulk writer cannot combine this child with the
+    // two-path fixture until it writes the operation result before candidate acceptance.
+    let mut operation_facts = facts.clone();
+    operation_facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::Resync);
+    let operation_acceptance = AcceptanceRecord::new(
+        None,
+        Some(resync_operation.id.clone()),
+        Seq(112),
+        facts.candidates[0]
+            .accepted
+            .as_ref()
+            .unwrap()
+            .checks
+            .clone(),
+    )
+    .unwrap();
+    operation_facts
+        .candidates
+        .iter_mut()
+        .find(|candidate| candidate.id == s1.id)
+        .expect("two-path fixture has the expected S1 identity")
+        .accepted = Some(operation_acceptance.clone());
+    operation_facts
+        .jobs
+        .retain(|job| job.r#ref.job.as_ref() != "job-resynced-candidate");
+    operation_facts.git_operations.push(GitOperation {
+        result: Some(resync_result.clone()),
+        ..resync_operation.clone()
+    });
+    let operation_derivation = thala_domain::next_step::derive_next_step(
+        &operation_facts,
+        &fixture.cli,
+        &DeterministicFallback,
+    );
+    let Derivation::Continue(operation_step) = operation_derivation else {
+        panic!("operation-accepted S1 remains open for the required gate reruns")
+    };
+    assert_eq!(
+        operation_step.trace.reconciled.current_source,
+        Some(s1.id.clone())
+    );
+    let operation_ready_stages = operation_step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(job) => Some(job.stage.as_ref().to_owned()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(operation_ready_stages, ready_stages);
+    assert!(!operation_ready_stages.contains("review"));
+    assert!(matches!(
+        (operation_acceptance.by_job.as_ref(), operation_acceptance.by_operation.as_ref()),
+        (None, Some(operation)) if operation == &resync_operation.id
+    ));
     assert_ne!(source_commit, &receipt.commit);
 }
 
 #[test]
 fn c7_git_identity_target_advance_reruns_integration_only() {
-    let linux_or_windows_false = run_target_advance(false);
-    let linux_or_windows_true = run_target_advance(true);
-    assert_eq!(linux_or_windows_false, linux_or_windows_true);
+    let autocrlf_false = run_target_advance(false, false);
+    let autocrlf_true = run_target_advance(true, false);
+    let core_eol_crlf = run_target_advance(false, true);
+    assert_eq!(autocrlf_false, autocrlf_true);
+    assert_eq!(autocrlf_false, core_eol_crlf);
     assert_eq!(
-        linux_or_windows_false,
+        autocrlf_false,
         (
             "bf4f77d2f1e3ddcf87c8e2f32bfc0f0409acc458".to_owned(),
             "4f0bb2fb0720e0dbe22b940cc0506e862d645a3e".to_owned(),
@@ -669,7 +878,7 @@ fn c7_git_identity_target_advance_reruns_integration_only() {
 
 #[test]
 fn c7_git_identity_target_advance_extra_change_renews_review() {
-    let (mut fixture, t0, source, t1, _d0) = source_history(false);
+    let (mut fixture, t0, source, t1, _d0) = source_history(false, false);
     let claim = ClaimId::from("c7-git-surfaces");
     let s0_identity = fixture
         .cli
@@ -768,7 +977,7 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
     // to S1 before making the extra commit, so that it preserves S1's contents.
     reset_fixture_to(&fixture, &receipt.commit);
     assert_eq!(
-        std::fs::read(fixture.cli.repo_dir.join("src.txt")).unwrap(),
+        normalize_checkout_text(&std::fs::read(fixture.cli.repo_dir.join("src.txt")).unwrap()),
         b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nTEN\n",
         "S1 retains both the target advance and S0's source change"
     );
@@ -1002,6 +1211,10 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         ),
         Applicability::NotApplicable(NotApplicableReason::SurfaceChanged(Surface::WorkDiff))
     );
+    // §9.4 says the retained-lineage review case as SubjectMismatch, but this
+    // fixture observes SurfaceChanged(WorkDiff) after the descendant's patch changes.
+    // The unrelated candidate below covers SubjectMismatch independently; WP9 should
+    // align the spec wording to distinguish these two invalidation paths.
     let unrelated = candidate(
         &claim,
         CandidateIdentity::Git {
@@ -1034,6 +1247,13 @@ fn identity_work_diff(identity: &CandidateIdentity) -> &thala_domain::ids::WorkD
 
 #[test]
 fn c1_1259_archive_surface_rerun_is_mechanical() {
+    // §11 names c1_authority_evolution.rs, while WP8's §12 file allowlist names
+    // only c7_git_surfaces.rs; WP9 must reconcile that placement. GitCli does not
+    // implement Archive, so this fixture derives the receipt surfaces from a real
+    // RepoFixture commit. The separate WP4 store test covers ArchiveReceipt
+    // materialization and by_operation acceptance. This domain fixture uses the
+    // source builder projection because the WP4 bulk writer cannot yet order an
+    // Archive result after the source candidate-ref row.
     let fixture = RepoFixture::init(false);
     let base = fixture.commit_file("src/archive.rs", b"base\n", "archive target base");
     fixture.branch("archive-target", &base);
@@ -1149,6 +1369,8 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
                 from: source.id.clone(),
             },
         },
+        // This candidate is a domain-only lineage fixture. ArchiveReceipt storage
+        // and by_operation acceptance are covered by the WP4 store transition test.
         Some(
             AcceptanceRecord::new(
                 Some(source_builder.clone()),
@@ -1164,8 +1386,8 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         .insert(archive_candidate.id.clone(), receipt.touched_paths.clone());
     facts.candidates.push(archive_candidate.clone());
 
-    // WP4's archive_result_with_tree_change_creates_archive_candidate pins receipt-to-store creation;
-    // this fixture feeds that real receipt identity into both derivation paths to exercise lineage reuse.
+    // `assert_both_paths_with_git` exercises lineage applicability for this surface fixture;
+    // it does not stand in for WP4's ArchiveReceipt store transition test.
     let derivation = assert_both_paths_with_git(&facts, &fixture.cli, &DeterministicFallback);
     let Derivation::Continue(step) = &derivation else {
         panic!("Archive child with changed WorkDiff remains open for review")

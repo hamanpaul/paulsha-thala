@@ -7,7 +7,7 @@ use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{
     evidence_applicability, Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict,
-    Provenance,
+    NotApplicableReason, Provenance,
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::ids::{
@@ -15,7 +15,9 @@ use thala_domain::ids::{
     EvidenceId, JobId, RepoId, Seq, StageId,
 };
 use thala_domain::job::{JobRef, JobState};
-use thala_domain::next_step::{CriterionVerdict, GitOperationIntent, NextAction, Question};
+use thala_domain::next_step::{
+    CriterionVerdict, Diagnostic, GitOperationIntent, NextAction, Question,
+};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, GatePin, Stage, StageInput, StageOutput};
 use thala_domain::projection::{independent_review_count, workflow_progress, WorkflowProgress};
@@ -381,6 +383,46 @@ fn s5_4_selection_decision_sets_progress_selected() {
 #[test]
 fn s5_4_selection_does_not_change_evidence_validity() {
     let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let initial_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let original_source = continue_step(&initial_derivation)
+        .trace
+        .reconciled
+        .current_source
+        .clone()
+        .expect("one accepted candidate is the current source before selection");
+    let selected = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id != original_source)
+        .expect("selection fixture has a candidate distinct from the current source")
+        .id
+        .clone();
+    assert_ne!(
+        selected, original_source,
+        "this case must exercise an actual source switch"
+    );
+    let current_candidate = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == original_source)
+        .expect("the pre-selection source is an accepted candidate")
+        .clone();
+    let mut stale_evidence = selection_evidence(&facts, &current_candidate);
+    stale_evidence.id = EvidenceId::from("selection-stale-review");
+    stale_evidence.origin = JobRef {
+        job: JobId::from("job-selection-stale-review"),
+        attempt: 1,
+    };
+    stale_evidence.provenance.agent_model = AgentModel {
+        harness: "reviewer-harness".into(),
+        model: "stale-reviewer-model".into(),
+    };
+    stale_evidence
+        .required_surfaces
+        .insert(Surface::WorkDiff, Digest::of("stale-work-diff"));
+    let stale_evidence_id = stale_evidence.id.clone();
+    add_selector_job(&mut facts, &stale_evidence);
+    facts.evidence.push(stale_evidence);
     let pins = facts
         .plan
         .as_ref()
@@ -405,23 +447,90 @@ fn s5_4_selection_does_not_change_evidence_validity() {
                     candidate.surfaces(facts.spec.content_digest()).surfaces,
                     facts.observed_seq,
                 );
-                evidence_applicability(evidence, &evidence.subject, &surfaces, &pins)
+                (
+                    evidence.id.clone(),
+                    evidence_applicability(evidence, &evidence.subject, &surfaces, &pins),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = applicability(&facts);
+    let evidence_ids_by_candidate = facts
+        .candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.id.clone(),
+                facts
+                    .evidence
+                    .iter()
+                    .filter(|evidence| {
+                        evidence.subject == EvidenceSubject::Candidate(candidate.id.clone())
+                    })
+                    .map(|evidence| evidence.id.clone())
+                    .collect::<BTreeSet<_>>(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(evidence_ids_by_candidate.len(), 3);
+    assert!(evidence_ids_by_candidate
+        .values()
+        .all(|ids| !ids.is_empty()));
+    let before_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let stale_diagnostics = |derivation: &thala_domain::next_step::Derivation| {
+        continue_step(derivation)
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| match diagnostic {
+                Diagnostic::NonApplicableEvidence { evidence, .. }
+                    if evidence == &stale_evidence_id =>
+                {
+                    Some(diagnostic.clone())
+                }
+                _ => None,
             })
             .collect::<Vec<_>>()
     };
-    let before = applicability(&facts);
-    let before_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let expected_stale_diagnostic = vec![Diagnostic::NonApplicableEvidence {
+        evidence: stale_evidence_id.clone(),
+        reason: NotApplicableReason::SurfaceChanged(Surface::WorkDiff),
+    }];
+    assert_eq!(
+        stale_diagnostics(&before_derivation),
+        expected_stale_diagnostic
+    );
     assert!(matches!(
         criterion_verdict(&before_derivation, "AC-2"),
         CriterionVerdict::Satisfied { .. }
     ));
-    let selected = facts.candidates[1].id.clone();
     facts.decisions.push(selection_decision(&facts, &selected));
     let after_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
     assert!(matches!(
         criterion_verdict(&after_derivation, "AC-2"),
         CriterionVerdict::Satisfied { .. }
     ));
+    assert_eq!(
+        continue_step(&after_derivation)
+            .trace
+            .reconciled
+            .current_source,
+        Some(selected.clone()),
+        "the decision changes the current source"
+    );
+    assert_ne!(
+        continue_step(&after_derivation)
+            .trace
+            .reconciled
+            .current_source,
+        Some(original_source),
+        "the post-selection source differs from the original source"
+    );
+    assert!(
+        evidence_ids_by_candidate[&selected]
+            .iter()
+            .any(|id| before.contains_key(id)),
+        "the newly selected candidate has its own evidence in the applicability comparison"
+    );
     assert_eq!(
         matches!(
             criterion_verdict(&after_derivation, "AC-2"),
@@ -433,7 +542,11 @@ fn s5_4_selection_does_not_change_evidence_validity() {
         ),
         "selection preserves AC-2's criterion status across both derivations"
     );
-    assert_eq!(applicability(&facts), before);
+    assert_eq!(
+        applicability(&facts),
+        before,
+        "selection leaves every evidence item's applicability to its own candidate unchanged"
+    );
 }
 
 #[test]
@@ -533,9 +646,9 @@ fn s5_5_preferred_on_non_pair_subject_rejected() {
     non_pair.subject = EvidenceSubject::Candidate(left.id.clone());
     let wire = serde_json::to_value(&non_pair).unwrap();
     assert!(serde_json::from_value::<Evidence>(wire).is_err());
-    // The spec also requires Evidence::new to reject this shape, but its M1
-    // implementation only rejects Builder origins. WP8 cannot change that source;
-    // keep this fixture from treating the current gap as the expected contract.
+    // §9.6 says wire/constructor rejection while §4.3 and §11 A require wire
+    // validation. M1 Evidence::new only rejects Builder origins; WP8 records this
+    // source/spec mismatch for WP9 rather than changing a frozen M1 source file.
 }
 
 #[test]

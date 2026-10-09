@@ -881,3 +881,78 @@ fn gates_ship_required_requires_implementation_paths() {
         .expect_err("ship-required gate must name implementation paths");
     assert_constraint(&err, "CHECK constraint failed");
 }
+
+fn insert_accepted_review_evidence(conn: &rusqlite::Connection, evidence_id: &str) {
+    conn.execute(
+        "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+                             review_round, origin_job_id, origin_attempt, criteria_json,
+                             required_surfaces_json, verdict, provenance_json, accepted,
+                             created_seq, accepted_seq)
+         VALUES (?1, 'claim-1', 'candidate', 'cand-1', 'reviewer', 1, 'job-1', 1, '[]',
+                 '{}', 'pass', '{}', 1, 60, 61)",
+        [evidence_id],
+    )
+    .expect("accepted review evidence setup");
+}
+
+#[test]
+fn jobs_binding_columns_reject_update_after_evidence_accept() {
+    let conn = seeded();
+    insert_accepted_review_evidence(&conn, "accepted-review-contract-lock");
+
+    let err = conn
+        .execute(
+            "UPDATE jobs SET stage_contract_digest = 'accepted-review-contract-lock' WHERE job_id = 'job-1' AND attempt = 1",
+            [],
+        )
+        .expect_err("accepted evidence does not permit contract replacement");
+    assert_constraint(&err, "V4: job 綁定欄位不可改寫");
+
+    let err = conn
+        .execute(
+            "UPDATE jobs SET input_manifest_digest = 'accepted-review-contract-lock' WHERE job_id = 'job-1' AND attempt = 1",
+            [],
+        )
+        .expect_err("accepted evidence does not permit input replacement");
+    assert_constraint(&err, "V4: job 綁定欄位不可改寫");
+}
+
+#[test]
+fn c2_501_contract_columns_immutable_store() {
+    let conn = seeded();
+    insert_accepted_review_evidence(&conn, "c2-501-evidence-identity");
+    let before: (String, String, String) = conn
+        .query_row(
+            "SELECT stage_contract_digest, input_manifest_digest, skill_list_digest
+             FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        before,
+        ("d-stage".into(), "d-manifest".into(), "d-skills".into())
+    );
+
+    for (column, evidence_id) in [
+        ("stage_contract_digest", "c2-501-evidence-identity"),
+        ("input_manifest_digest", "c2-501-evidence-identity"),
+    ] {
+        let sql = format!(
+            "UPDATE jobs SET {column} = '{evidence_id}' WHERE job_id = 'job-1' AND attempt = 1"
+        );
+        let err = conn
+            .execute(&sql, [])
+            .expect_err("evidence identity cannot overwrite a job contract");
+        assert_constraint(&err, "V4: job 綁定欄位不可改寫");
+    }
+    let after: (String, String, String) = conn
+        .query_row(
+            "SELECT stage_contract_digest, input_manifest_digest, skill_list_digest
+             FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before);
+}

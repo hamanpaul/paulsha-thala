@@ -135,6 +135,24 @@ pub fn write_claim_facts_fixture_with_gate_records(
     }
     for candidate in &materialized.candidates {
         if let Some(acceptance) = &candidate.accepted {
+            // A successful Resync operation result creates and accepts its child candidate
+            // below. Do not try to accept the projected child before the operation has
+            // materialized it in the store.
+            if acceptance.by_operation.as_ref().is_some_and(|operation| {
+                materialized.git_operations.iter().any(|value| {
+                    &value.id == operation
+                        && value.kind == GitOperationKind::Resync
+                        && matches!(
+                            value.result.as_ref(),
+                            Some(GitOperationResult::Succeeded {
+                                resync: Some(_),
+                                ..
+                            })
+                        )
+                })
+            }) {
+                continue;
+            }
             thala_store::write::accept_candidate(connection, &candidate.id, acceptance)?;
         }
     }

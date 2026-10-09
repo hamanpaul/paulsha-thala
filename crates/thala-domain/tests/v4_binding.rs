@@ -261,3 +261,41 @@ fn v4_binding() {
         Diagnostic::NonApplicableEvidence { evidence, .. } if evidence == &mismatch_evidence
     )));
 }
+
+#[test]
+fn v4_seventh_field_build_id_mismatch_history_only() {
+    let mut fixture = common::fixture();
+    let candidate = fixture.facts.candidates[0].clone();
+    let expected = thala_domain::ids::BuildId::of_candidate(&candidate.identity);
+    let job = &mut fixture.facts.jobs[0];
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "runtime-v4-build-id".into(),
+        pid: 41,
+        process_start_time: 42,
+        process_group_id: 43,
+        nonce: "nonce-v4-build-id".into(),
+    };
+    job.input.expected_build = Some(expected);
+    job.last_runtime_envelope = Some(runtime.clone());
+    job.state = JobState::Launched(runtime);
+    let job = fixture.facts.jobs[0].clone();
+    let mut matching = matched_result(&job);
+    matching.binding.actual_build = Some(expected);
+    assert_eq!(
+        accept_job_result(&job, &matching),
+        ResultAcceptance::Applied
+    );
+
+    let mut mismatch = matching;
+    mismatch.binding.actual_build = Some(thala_domain::ids::BuildId::of_candidate(
+        &thala_domain::candidate::CandidateIdentity::Git {
+            tree: thala_domain::ids::TreeId::from("runtime-pin-tree"),
+            base: thala_domain::ids::CommitId::from("T0"),
+            work_diff: thala_domain::ids::WorkDiffId::from("runtime-pin-diff"),
+        },
+    ));
+    assert_eq!(
+        accept_job_result(&job, &mismatch),
+        ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
+    );
+}

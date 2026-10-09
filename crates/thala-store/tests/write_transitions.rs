@@ -1780,3 +1780,44 @@ fn admit_rolls_back_queue_event_when_p4_rejects_derived_approval() {
         .unwrap();
     assert_eq!(derived_count, 0);
 }
+
+#[test]
+fn c2_501_zero_churn_store_rows_stable() {
+    let (connection, facts) = seeded_facts();
+    let evidence_count: i64 = connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    let contracts = || {
+        let mut statement = connection
+            .prepare(
+                "SELECT job_id, attempt, stage_contract_digest, input_manifest_digest,
+                        skill_list_digest
+                 FROM jobs ORDER BY job_id, attempt",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let contract_columns = contracts();
+    for _ in 0..5 {
+        let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let git = facts_git_for_test(&loaded);
+        let _ = thala_domain::next_step::derive_next_step(&loaded, &git, &DeterministicFallback);
+    }
+    let evidence_count_after: i64 = connection
+        .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(evidence_count_after, evidence_count);
+    assert_eq!(contracts(), contract_columns);
+}

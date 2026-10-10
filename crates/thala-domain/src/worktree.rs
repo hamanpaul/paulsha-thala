@@ -154,29 +154,35 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
         .candidates
         .iter()
         .filter(|candidate| {
-            matches!(&candidate.lineage.origin, CandidateOrigin::JobOutput(origin) if origin == &record.intent.job)
+            if let Some(accepted) = &candidate.accepted {
+                accepted.by_job.as_ref() == Some(&record.intent.job)
+            } else {
+                matches!(&candidate.lineage.origin, CandidateOrigin::JobOutput(origin) if origin == &record.intent.job)
+            }
         })
         .collect::<Vec<_>>();
-    let output_preserved =
-        if job.map_or(true, |job| job.persona != Persona::Builder) || outputs.is_empty() {
-            true
-        } else {
-            outputs.iter().all(|candidate| {
-                if candidate.accepted.is_some() {
-                    facts.candidate_refs.iter().any(|reference| {
-                        reference.candidate == candidate.id && reference.recycled_by.is_none()
-                    })
-                } else {
-                    facts.decisions.iter().any(|decision| {
-                        matches!(
-                            &decision.kind,
-                            DecisionKind::CandidateNotRetained { job, .. }
-                                if job == &record.intent.job
-                        )
-                    })
-                }
-            })
-        };
+    let has_not_retained_decision = facts.decisions.iter().any(|decision| {
+        matches!(
+            &decision.kind,
+            DecisionKind::CandidateNotRetained { job, .. }
+                if job == &record.intent.job
+        )
+    });
+    let output_preserved = if job.map_or(true, |job| job.persona != Persona::Builder) {
+        true
+    } else if outputs.is_empty() {
+        has_not_retained_decision
+    } else {
+        outputs.iter().all(|candidate| {
+            if candidate.accepted.is_some() {
+                facts.candidate_refs.iter().any(|reference| {
+                    reference.candidate == candidate.id && reference.recycled_by.is_none()
+                })
+            } else {
+                has_not_retained_decision
+            }
+        })
+    };
     let output_ids = outputs
         .iter()
         .map(|candidate| candidate.id.clone())

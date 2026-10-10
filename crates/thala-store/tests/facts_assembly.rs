@@ -1,13 +1,13 @@
 use thala_domain::authorization::{AgentModel, IndependenceRequirement};
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
-use thala_domain::candidate::{CandidateIdentity, CandidateRefRecord};
+use thala_domain::candidate::{CandidateIdentity, CandidateOrigin, CandidateRefRecord};
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
 };
 use thala_domain::ids::{
-    BranchName, BudgetId, CandidateId, ChildName, CommitId, DecisionId, GateRevision, JobId,
-    LedgerEntryId, NonEmptyString, OperationId, RepoId, ReservationId, Seq, StageId, TreeId,
+    BranchName, BudgetId, BuildId, CandidateId, ChildName, CommitId, DecisionId, GateRevision,
+    JobId, LedgerEntryId, NonEmptyString, OperationId, RepoId, ReservationId, Seq, StageId, TreeId,
     WorktreeId,
 };
 use thala_domain::job::{JobRef, JobState, RuntimeEnvelope};
@@ -220,6 +220,39 @@ fn worktree_for_candidate(
     }
 }
 
+fn worktree_for_job_ref(
+    facts: &mut thala_domain::facts::ClaimFacts,
+    job_ref: &JobRef,
+    key: &str,
+) -> WorktreeRecord {
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .last_runtime_envelope = Some(RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 10,
+        process_start_time: 20,
+        process_group_id: 30,
+        nonce: format!("nonce-{key}"),
+    });
+    WorktreeRecord {
+        intent: WorktreeIntent {
+            id: WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt)),
+            job: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            path: format!("tmp/adv29-{key}"),
+            branch: None,
+            temp_ref: None,
+        },
+        events: vec![
+            (Seq(facts.observed_seq.0 + 10), WorktreeEvent::Intended),
+            (Seq(facts.observed_seq.0 + 11), WorktreeEvent::Created),
+        ],
+    }
+}
+
 fn add_live_candidate_ref(
     facts: &mut thala_domain::facts::ClaimFacts,
     candidate: &thala_domain::candidate::Candidate,
@@ -339,6 +372,163 @@ fn m2_adv_16_sqlite_candidate_not_retained_allows_unaccepted_output_cleanup() {
     assert!(loaded.decisions.iter().any(|decision| matches!(
         decision.kind,
         DecisionKind::CandidateNotRetained { job: ref decision_job, .. } if decision_job == job
+    )));
+}
+
+#[test]
+fn m2_adv_29_sqlite_conflict_resolution_output_tracks_accepted_job_and_reference() {
+    fn prepared() -> (
+        thala_domain::facts::ClaimFacts,
+        thala_domain::candidate::Candidate,
+        JobRef,
+        WorktreeRecord,
+    ) {
+        let mut facts = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("adv29-conflict-tree", "T0")
+            .build();
+        let candidate = facts.candidates.last().unwrap().clone();
+        let producer = candidate
+            .accepted
+            .as_ref()
+            .and_then(|accepted| accepted.by_job.clone())
+            .expect("accepted candidate records producer job");
+        facts
+            .candidates
+            .iter_mut()
+            .find(|candidate_row| candidate_row.id == candidate.id)
+            .unwrap()
+            .lineage
+            .origin = CandidateOrigin::ConflictResolution {
+            from: candidate.id.clone(),
+            ship_candidate: thala_domain::ids::ShipCandidateId::from("adv29-ship"),
+        };
+        let worktree = worktree_for_job_ref(&mut facts, &producer, "conflict");
+        facts.worktrees.push(worktree.clone());
+        (facts, candidate, producer, worktree)
+    }
+
+    let (facts, candidate, _, worktree) = prepared();
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let loaded = check_loaded_worktree_outcome(
+        &connection,
+        &facts.claim.id,
+        &worktree.intent.id,
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved],
+        },
+    );
+    assert!(loaded.candidate_refs.is_empty());
+    assert_eq!(loaded.candidates[0].id, candidate.id);
+
+    let (mut facts, candidate, producer, worktree) = prepared();
+    add_live_candidate_ref(&mut facts, &candidate, "conflict-live");
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let mut current = facts.jobs[0].clone();
+    current.r#ref = JobRef {
+        job: JobId::from("adv29-current-reviewer"),
+        attempt: 1,
+    };
+    current.stage = review_stage.id.clone();
+    current.persona = thala_domain::persona::Persona::Reviewer;
+    current.stage_contract_digest = review_stage.contract_digest();
+    current.reservation = ReservationId::from("adv29-current-reviewer-reservation");
+    current.input.candidate_input = Some(candidate.id.clone());
+    current.input.ship_candidate_input = None;
+    current.input.expected_build = Some(BuildId::of_candidate(&candidate.identity));
+    current.current = true;
+    let current_runtime = RuntimeEnvelope {
+        runtime_instance_id: "adv29-current-runtime".into(),
+        pid: 31,
+        process_start_time: 32,
+        process_group_id: 33,
+        nonce: "adv29-current-nonce".into(),
+    };
+    current.state = JobState::Launched(current_runtime.clone());
+    current.last_runtime_envelope = Some(current_runtime);
+    facts.jobs.push(current);
+    assert_eq!(worktree.intent.job, producer);
+
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let loaded = check_loaded_worktree_outcome(
+        &connection,
+        &facts.claim.id,
+        &worktree.intent.id,
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::StillReferenced],
+        },
+    );
+    assert_eq!(loaded.candidate_refs.len(), 1);
+    assert_eq!(loaded.candidate_refs[0].candidate, candidate.id);
+}
+
+#[test]
+fn m2_adv_30_sqlite_builder_without_candidate_or_decision_keeps_worktree() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("adv30-empty-output-tree", "T0")
+        .build();
+    let candidate = facts.candidates.last().unwrap().clone();
+    let producer = match &candidate.lineage.origin {
+        CandidateOrigin::JobOutput(job) => job.clone(),
+        _ => panic!("fixture candidate comes from a builder job"),
+    };
+    facts.candidates.clear();
+    facts.evidence.clear();
+    let builder = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == producer)
+        .expect("builder job remains in facts");
+    assert_eq!(builder.persona, thala_domain::persona::Persona::Builder);
+    builder.state = JobState::Terminal { collected: true };
+    let worktree = worktree_for_job_ref(&mut facts, &producer, "empty-output");
+    facts.worktrees.push(worktree.clone());
+
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
+    let loaded = check_loaded_worktree_outcome(
+        &connection,
+        &facts.claim.id,
+        &worktree.intent.id,
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved],
+        },
+    );
+    assert!(loaded.candidates.is_empty());
+    assert!(!loaded.decisions.iter().any(|decision| matches!(
+        &decision.kind,
+        DecisionKind::CandidateNotRetained { job, .. } if job == &producer
+    )));
+
+    let not_retained = Decision {
+        id: DecisionId::from("adv30-empty-output-not-retained"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("adv30-empty-output-commit"),
+            job: producer.clone(),
+            reason: NonEmptyString::new("builder produced no candidate row").unwrap(),
+        },
+        seq: Seq(facts.observed_seq.0 + 1),
+    };
+    thala_store::write::insert_decision(&connection, &not_retained).unwrap();
+    let loaded = check_loaded_worktree_outcome(
+        &connection,
+        &facts.claim.id,
+        &worktree.intent.id,
+        WorktreeOutcome::Delete,
+    );
+    assert!(loaded.decisions.iter().any(|decision| matches!(
+        &decision.kind,
+        DecisionKind::CandidateNotRetained { job, .. } if job == &producer
     )));
 }
 

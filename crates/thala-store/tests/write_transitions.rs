@@ -887,6 +887,114 @@ fn m2_adv_01_selector_ready_job_result_and_evidence_admission_reach_selection() 
 }
 
 #[test]
+fn m2_adv_26_selector_seed_gate_evidence_is_rejected_by_both_store_paths() {
+    let connection = open_in_memory().unwrap();
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("m2-adv-26-selector-tree", "T0")
+        .build();
+    let candidate = facts.candidates[0].clone();
+    let stage = facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id.as_ref() == "review")
+        .expect("selector review stage");
+    stage.inputs = vec![thala_domain::plan::StageInput::Spec];
+    let stage = stage.clone();
+    facts = write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = JobRef {
+        job: JobId::from("m2-adv-26-store-selector"),
+        attempt: 1,
+    };
+    origin.stage = stage.id.clone();
+    origin.persona = thala_domain::persona::Persona::Reviewer;
+    origin.stage_contract_digest = stage.contract_digest();
+    origin.input.candidate_input = None;
+    origin.input.ship_candidate_input = None;
+    origin.input.expected_build = None;
+    origin.input.seed_inputs.clear();
+    origin.input.seed_inputs = std::collections::BTreeMap::from([(
+        candidate.id.to_string(),
+        BuildId::of_candidate(&candidate.identity).0,
+    )]);
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "m2-adv-26-store-runtime".into(),
+        pid: 911,
+        process_start_time: 912,
+        process_group_id: 913,
+        nonce: "m2-adv-26-store-nonce".into(),
+    };
+    origin.state = JobState::Launched(runtime.clone());
+    origin.last_runtime_envelope = Some(runtime.clone());
+    origin.reservation = ReservationId::from("m2-adv-26-store-reservation");
+    thala_store::write::insert_job(&connection, &origin).unwrap();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: origin.r#ref.clone(),
+            stage_contract_digest: origin.stage_contract_digest,
+            input_manifest_digest: origin.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: origin.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(910),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        thala_store::write::accept_job_result(&connection, &origin, &result).unwrap(),
+        thala_domain::job::ResultAcceptance::Applied
+    );
+
+    let mut reviewer = facts.evidence[0].clone();
+    reviewer.id = EvidenceId::from("m2-adv-26-store-reviewer-positive");
+    reviewer.subject = EvidenceSubject::Candidate(candidate.id.clone());
+    reviewer.producer = EvidenceProducer::Reviewer { round: 1 };
+    reviewer.required_surfaces = candidate.surfaces(facts.spec.content_digest()).surfaces;
+    reviewer.origin = origin.r#ref.clone();
+    reviewer.provenance.agent_model = origin.agent_model.clone();
+    reviewer.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    reviewer.accepted = true;
+    thala_store::write::insert_evidence(&connection, &reviewer)
+        .expect("selector Reviewer evidence remains admissible");
+
+    let gate = facts.gates.first().expect("fixture has a gate");
+    let mut forged = reviewer;
+    forged.id = EvidenceId::from("m2-adv-26-store-forged-gate-pass");
+    forged.producer = EvidenceProducer::Gate {
+        identity: gate.identity(),
+    };
+    forged.criteria.clear();
+    forged.required_surfaces = gate
+        .evidence_surfaces
+        .iter()
+        .map(|surface| (*surface, Digest::of("m2-adv-26-gate-surface")))
+        .collect();
+    assert!(matches!(
+        thala_store::write::insert_evidence(&connection, &forged),
+        Err(StoreError::InvalidData(message))
+            if message == "evidence 的 subject 不是來源 job 的輸入"
+    ));
+
+    let staged = EvidenceId::from("m2-adv-26-store-forged-gate-staged");
+    forged.id = staged.clone();
+    thala_store::write::insert_evidence_pending(&connection, &forged)
+        .expect("pending Gate evidence can be staged before admission");
+    assert!(matches!(
+        thala_store::write::accept_evidence(&connection, &staged),
+        Err(StoreError::InvalidData(message))
+            if message == "evidence 的 subject 不是來源 job 的輸入"
+    ));
+}
+
+#[test]
 fn plan_adopted_with_review_writes_reviewer_evidence_id() {
     let (connection, facts) = seeded_facts();
     let plan = facts.plan.as_ref().unwrap();

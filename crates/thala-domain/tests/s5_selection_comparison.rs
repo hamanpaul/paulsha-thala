@@ -478,6 +478,108 @@ fn m2_adv_01_generate_select_ready_job_admits_only_seeded_candidates() {
 }
 
 #[test]
+fn m2_adv_26_selector_seed_admits_reviewer_but_not_gate_evidence() {
+    let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
+    let candidate = facts.candidates[0].clone();
+    let review_stage = facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap();
+    review_stage.inputs = vec![StageInput::Spec];
+    let stage = review_stage.clone();
+
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = JobRef {
+        job: JobId::from("m2-adv-26-selector"),
+        attempt: 1,
+    };
+    origin.stage = stage.id.clone();
+    origin.persona = Persona::Reviewer;
+    origin.stage_contract_digest = stage.contract_digest();
+    origin.input.candidate_input = None;
+    origin.input.ship_candidate_input = None;
+    origin.input.seed_inputs = BTreeMap::from([(
+        candidate.id.to_string(),
+        BuildId::of_candidate(&candidate.identity).0,
+    )]);
+    origin.state = JobState::Terminal { collected: true };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: origin.r#ref.clone(),
+            stage_contract_digest: origin.stage_contract_digest,
+            input_manifest_digest: origin.input.digest(),
+            runtime_instance_id: "m2-adv-26-runtime".into(),
+            resolved_agent_model: origin.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: thala_domain::job::JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(700),
+        terminal_exit: Some(0),
+    };
+    let admission = [(result, ResultAcceptance::Applied)];
+    let reviewer = Evidence {
+        id: EvidenceId::from("m2-adv-26-selector-reviewer-pass"),
+        claim: facts.claim.id.clone(),
+        subject: EvidenceSubject::Candidate(candidate.id.clone()),
+        producer: EvidenceProducer::Reviewer { round: 1 },
+        criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
+        required_surfaces: candidate.surfaces(facts.spec.content_digest()).surfaces,
+        verdict: EvidenceVerdict::Pass,
+        origin: origin.r#ref.clone(),
+        provenance: Provenance {
+            agent_model: origin.agent_model.clone(),
+            persona: Persona::Reviewer,
+            workflow_kind: facts.workflow.kind,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: true,
+    };
+    assert_eq!(
+        evidence_admissible(
+            &reviewer,
+            &origin,
+            &admission,
+            &facts.gates,
+            &facts.candidates
+        ),
+        Ok(()),
+        "selector Reviewer evidence keeps the candidate seed route"
+    );
+
+    let gate = facts.gates.first().expect("fixture has a gate");
+    let mut forged_gate = reviewer;
+    forged_gate.id = EvidenceId::from("m2-adv-26-selector-forged-gate-pass");
+    forged_gate.producer = EvidenceProducer::Gate {
+        identity: gate.identity(),
+    };
+    forged_gate.criteria.clear();
+    forged_gate.required_surfaces = gate
+        .evidence_surfaces
+        .iter()
+        .map(|surface| (*surface, Digest::of("m2-adv-26-gate-surface")))
+        .collect();
+    assert_eq!(
+        evidence_admissible(
+            &forged_gate,
+            &origin,
+            &admission,
+            &facts.gates,
+            &facts.candidates,
+        ),
+        Err(DomainError::EvidenceSubjectNotJobInput),
+        "Gate evidence must bind candidate_input directly"
+    );
+}
+
+#[test]
 fn s5_4_selection_decision_sets_progress_selected() {
     let mut facts = facts_with_candidates(WorkflowKind::GenerateSelect, 3);
     let selected = facts.candidates[1].id.clone();

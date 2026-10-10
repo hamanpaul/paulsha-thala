@@ -7,8 +7,8 @@ use proptest::prelude::*;
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::candidate::{
-    AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
-    Surface,
+    AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
+    CandidateRefRecord, Lineage, Surface,
 };
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
@@ -25,7 +25,9 @@ use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, BudgetId, ClaimId, CommitId, DecisionId, EvidenceId, JobId,
     OperationId, RepoId, ReservationId, Seq, StageId, TreeId, WorkDiffId,
 };
-use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+use thala_domain::job::{
+    InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, Shell,
+};
 use thala_domain::merge_queue::{
     merge_queue_apply as merge_queue_reduce, MergeQueue, MergeQueueEvent, MergeQueueKey,
 };
@@ -38,8 +40,8 @@ use thala_domain::ports::{
     DeterministicFallback, GitHistoryPort, GitOperationPort, MergePreview, Relation,
 };
 use thala_domain::ship_candidate::{
-    approval_applicability, ship_eligibility, ApprovalApplicability, MergeStrategy, ResolutionDiff,
-    ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
+    approval_applicability, ship_eligibility, ApprovalApplicability, ApprovalRenewalReason,
+    MergeStrategy, ResolutionDiff, ShipBlocker, ShipCandidate, ShipEligibility, TargetTip,
 };
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{
@@ -264,6 +266,334 @@ fn add_integration_evidence(
         .expect("reviewer-origin integration evidence is valid"),
     );
     evidence_id
+}
+
+#[test]
+fn m2_adv_27_ship_eligibility_excludes_pending_rejected_evidence() {
+    let (mut facts, git, target, source_commit) = ready_facts_with_sim_git("claim-m2-adv-27");
+    add_ready_ship(&mut facts, &git, &target, &source_commit);
+    let ship = facts.ship_candidates.last().unwrap().clone();
+    let integration_evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| evidence.subject == EvidenceSubject::ShipCandidate(ship.id.clone()))
+        .expect("ready ship has integration evidence")
+        .clone();
+    let invalid_input_ship = thala_domain::ids::ShipCandidateId::from("different-ship");
+    let stage_id = match facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .acceptance_mapping
+        .get(&AcceptanceCriterionId::from("AC-3"))
+    {
+        Some(thala_domain::plan::AcceptanceProducer::Stage(stage)) => stage.clone(),
+        other => panic!("AC-3 is an integration stage criterion: {other:?}"),
+    };
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == stage_id)
+        .expect("integration stage");
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = integration_evidence.origin.clone();
+    origin.stage = stage_id;
+    origin.persona = Persona::Reviewer;
+    origin.agent_model = reviewer_model();
+    origin.stage_contract_digest = stage.contract_digest();
+    origin.input.candidate_input = None;
+    origin.input.ship_candidate_input = Some(invalid_input_ship);
+    origin.input.expected_build = None;
+    origin.input.seed_inputs.clear();
+    let runtime = thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "m2-adv-27-runtime".into(),
+        pid: 27,
+        process_start_time: 27,
+        process_group_id: 27,
+        nonce: "m2-adv-27-nonce".into(),
+    };
+    origin.state = JobState::Launched(runtime.clone());
+    origin.last_runtime_envelope = Some(runtime.clone());
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: origin.r#ref.clone(),
+            stage_contract_digest: origin.stage_contract_digest,
+            input_manifest_digest: origin.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: origin.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(640),
+        terminal_exit: Some(0),
+    };
+    facts.jobs.push(origin);
+    facts.pending_results.push(result);
+
+    let rejected = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let Derivation::Continue(rejected_step) = rejected else {
+        panic!("pending admission denial keeps the claim open: {rejected:?}");
+    };
+    assert!(
+        matches!(
+            rejected_step
+                .trace
+                .criteria
+                .iter()
+                .find(|evaluation| evaluation.id == AcceptanceCriterionId::from("AC-3"))
+                .map(|evaluation| &evaluation.verdict),
+            Some(thala_domain::next_step::CriterionVerdict::Missing)
+        ),
+        "criteria: {:#?}",
+        rejected_step.trace.criteria
+    );
+    let rejected_eligibility = ship_eligibility(
+        &facts,
+        &ship,
+        source_commit.clone(),
+        &rejected_step.trace.criteria,
+    );
+    assert!(matches!(
+        rejected_eligibility,
+        ShipEligibility::NotEligible(blockers)
+            if blockers.contains(&ShipBlocker::IntegrationEvidenceMissing(
+                facts.gates.iter().find(|gate| gate.id.as_ref() == "integration").unwrap().identity()
+            )) && blockers.contains(&ShipBlocker::ApprovalNeedsRenewal(
+                ApprovalRenewalReason::GateNotPassed(
+                    facts.gates.iter().find(|gate| gate.id.as_ref() == "integration").unwrap().identity()
+                )
+            ))
+    ));
+    assert!(!rejected_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::Merge(_))
+    )));
+
+    let mut accepted = facts.clone();
+    let origin = accepted
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == integration_evidence.origin)
+        .unwrap();
+    origin.input.ship_candidate_input = Some(ship.id.clone());
+    let result = accepted
+        .pending_results
+        .iter_mut()
+        .find(|result| result.binding.job == integration_evidence.origin)
+        .unwrap();
+    result.binding.input_manifest_digest = origin.input.digest();
+    let accepted_derivation = assert_both_paths_with_git(&accepted, &git, &DeterministicFallback);
+    let Derivation::Continue(accepted_step) = accepted_derivation else {
+        panic!("admissible positive control remains open: {accepted_derivation:?}");
+    };
+    assert!(matches!(
+        accepted_step
+            .trace
+            .criteria
+            .iter()
+            .find(|evaluation| evaluation.id == AcceptanceCriterionId::from("AC-3"))
+            .map(|evaluation| &evaluation.verdict),
+        Some(thala_domain::next_step::CriterionVerdict::Satisfied { .. })
+    ));
+    assert!(!matches!(
+        ship_eligibility(&accepted, &ship, source_commit, &accepted_step.trace.criteria),
+        ShipEligibility::NotEligible(ref blockers)
+            if blockers.contains(&ShipBlocker::IntegrationEvidenceMissing(
+                accepted.gates.iter().find(|gate| gate.id.as_ref() == "integration").unwrap().identity()
+            ))
+    ));
+}
+
+#[test]
+fn m2_adv_31_close_waits_for_other_accepted_candidate_ref() {
+    let (mut facts, mut git, target, source_commit) = ready_facts_with_sim_git("claim-m2-adv-31");
+    let source = facts.candidates[0].clone();
+    let build_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .expect("builder stage")
+        .clone();
+    let mut builder = facts
+        .jobs
+        .iter()
+        .find(|job| job.persona == Persona::Builder)
+        .expect("ready fixture builder")
+        .clone();
+    let other_job = JobRef {
+        job: JobId::from("m2-adv-31-other-builder"),
+        attempt: 1,
+    };
+    builder.r#ref = other_job.clone();
+    builder.stage = build_stage.id.clone();
+    builder.stage_contract_digest = build_stage.contract_digest();
+    builder.reservation = ReservationId::from("m2-adv-31-other-reservation");
+    builder.input.candidate_input = None;
+    builder.input.ship_candidate_input = None;
+    builder.input.expected_build = None;
+    builder.input.seed_inputs.clear();
+    builder.current = false;
+    builder.state = JobState::Terminal { collected: true };
+    facts.jobs.push(builder);
+
+    let other_tree = TreeId::from("m2-adv-31-other-tree");
+    let other_commit = git.commit(std::slice::from_ref(&target), other_tree.clone());
+    let other_work_diff = git
+        .patch_id(&other_commit)
+        .expect("second accepted candidate has a Git patch id");
+    let mut other_acceptance = source.accepted.clone().expect("accepted source");
+    other_acceptance.by_job = Some(other_job.clone());
+    other_acceptance.by_operation = None;
+    other_acceptance.seq = Seq(source.accepted.as_ref().unwrap().seq.0.saturating_sub(1));
+    let other = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: other_tree.clone(),
+            base: target.clone(),
+            work_diff: other_work_diff,
+        },
+        facts.spec.version,
+        thala_domain::candidate::Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(other_job),
+        },
+        Some(other_acceptance),
+    );
+    facts.candidates.push(other.clone());
+
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    let CandidateIdentity::Git {
+        tree: source_tree, ..
+    } = &source.identity
+    else {
+        unreachable!("ready source is Git")
+    };
+    let source_ref_operation = OperationId::from("m2-adv-31-source-ref");
+    facts.git_operations.push(GitOperation {
+        id: source_ref_operation.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
+        ship_candidate: None,
+        candidate: Some(source.id.clone()),
+        requested_seq: Seq(facts.observed_seq.0 + 2),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(facts.observed_seq.0 + 3),
+        }),
+    });
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: source.id.clone(),
+        ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, source.id),
+        created_by: source_ref_operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+
+    add_ready_ship(&mut facts, &git, &target, &source_commit);
+    run_merge(
+        &mut facts,
+        &mut git,
+        &target,
+        &source_commit,
+        "m2-adv-31-merge",
+    );
+    let before = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let Derivation::Continue(step) = before else {
+        panic!("remaining accepted candidate ref must run before close: {before:?}");
+    };
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::CreateCandidateRef { candidate, .. })
+            if candidate == &other.id
+    )));
+
+    let other_ref_operation = OperationId::from("m2-adv-31-other-ref");
+    facts.git_operations.push(GitOperation {
+        id: other_ref_operation.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(other_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(other_tree.clone())),
+        ship_candidate: None,
+        candidate: Some(other.id.clone()),
+        requested_seq: Seq(facts.observed_seq.0 + 30),
+        result: None,
+    });
+    let pending = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let Derivation::Continue(pending_step) = pending else {
+        panic!("pending candidate ref must keep the claim open: {pending:?}");
+    };
+    assert!(pending_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::Waiting(WaitingCondition::GitOperationPending(operation))
+            if operation == &other_ref_operation
+    )));
+    assert!(
+        !pending_step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::CreateCandidateRef { candidate, .. })
+                if candidate == &other.id
+        )),
+        "a pending operation must not be submitted twice"
+    );
+
+    facts
+        .git_operations
+        .iter_mut()
+        .find(|operation| operation.id == other_ref_operation)
+        .unwrap()
+        .result = Some(GitOperationResult::Succeeded {
+        receipt: None,
+        ship_candidate: None,
+        pr_number: None,
+        resync: None,
+        archive: None,
+        completed_seq: Seq(facts.observed_seq.0 + 31),
+    });
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: other.id.clone(),
+        ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, other.id),
+        created_by: other_ref_operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+    facts
+        .candidate_refs
+        .sort_by(|left, right| left.candidate.cmp(&right.candidate));
+    assert!(matches!(
+        assert_both_paths_with_git(&facts, &git, &DeterministicFallback),
+        Derivation::Close(Closure::Done(_))
+    ));
 }
 
 fn add_claim_budget(facts: &mut ClaimFacts) {

@@ -242,11 +242,17 @@ fn git_history_resolution_diff_reports_changed_line_ranges() {
 
 fn resolution_base_tree(fixture: &RepoFixture) -> TreeId {
     fixture.commit_file(
+        ".gitattributes",
+        b"unrelated.txt diff=constant\n",
+        "configure deterministic textconv attribute",
+    );
+    fixture.commit_file(
         "conflict.txt",
         b"before\noriginal\nafter\n",
         "base conflict",
     );
     fixture.commit_file("unrelated.bin", &[0, 1, 255], "base binary");
+    fixture.commit_file("unrelated.txt", b"before textconv\n", "base textconv file");
     fixture.commit_file("tool.sh", b"#!/bin/sh\nexit 0\n", "base script");
     let head = fixture.commit_file("rename.txt", b"unchanged\n", "base rename target");
     fixture.cli.tree_of(&head).expect("base tree exists")
@@ -329,6 +335,59 @@ fn m2_adv_04_resolution_rejects_rename_outside_conflict_hunk() {
         .tip(&RepoId::from("repo"), &BranchName::from("main"));
 
     assert_resolution_not_reused(&fixture, &auto_tree, &commit);
+}
+
+#[test]
+fn m2_adv_28_resolution_rejects_textconv_hidden_change_outside_conflict_hunk() {
+    let fixture = RepoFixture::init(false);
+    let config = git(
+        &fixture,
+        &["config", "diff.constant.textconv", "printf same-output"],
+    );
+    assert!(
+        config.status.success(),
+        "configure local textconv: {config:?}"
+    );
+    let auto_tree = resolution_base_tree(&fixture);
+    resolution_commit(&fixture);
+    let commit = fixture.commit_file(
+        "unrelated.txt",
+        b"different textconv input\n",
+        "change textconv file outside conflict",
+    );
+
+    assert_resolution_not_reused(&fixture, &auto_tree, &commit);
+}
+
+#[test]
+fn m2_adv_28_resolution_diff_keeps_non_ascii_paths_unquoted() {
+    let fixture = RepoFixture::init(false);
+    let path = "閘門.txt";
+    let base = fixture.commit_file(path, b"before\nold\nafter\n", "base non-ascii path");
+    let auto_tree = fixture.cli.tree_of(&base).expect("base tree exists");
+    let resolved = fixture.commit_file(path, b"before\nnew\nafter\n", "resolve non-ascii path");
+    let resolved_tree = fixture
+        .cli
+        .tree_of(&resolved)
+        .expect("resolved tree exists");
+
+    let diff = fixture
+        .cli
+        .resolution_diff_checked(&auto_tree, &resolved_tree)
+        .expect("resolution diff parses non-ASCII file paths");
+    assert_eq!(diff.regions.len(), 1);
+    assert_eq!(diff.regions[0].file, path);
+    assert_eq!(
+        resolution_within_hunks(
+            &diff,
+            &[ConflictHunk {
+                file: path.into(),
+                start: 2,
+                end: 2,
+            }]
+        ),
+        ResolutionSurface::WithinHunks
+    );
 }
 
 #[test]

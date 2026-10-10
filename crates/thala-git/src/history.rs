@@ -394,19 +394,18 @@ impl GitHistoryPort for GitCli {
         auto_merge: &TreeId,
         resolved: &TreeId,
     ) -> Result<ResolutionDiff, String> {
-        let output = self
-            .run([
-                OsString::from("-c"),
-                OsString::from("core.quotePath=false"),
-                OsString::from("diff"),
-                OsString::from("--no-ext-diff"),
-                OsString::from("--no-color"),
-                OsString::from("--no-renames"),
-                OsString::from("--unified=0"),
-                auto_merge.as_ref().into(),
-                resolved.as_ref().into(),
-            ])
-            .map_err(|error| error.to_string())?;
+        let mut args = resolution_diff_config();
+        args.extend([
+            OsString::from("diff"),
+            OsString::from("--no-ext-diff"),
+            OsString::from("--no-textconv"),
+            OsString::from("--no-color"),
+            OsString::from("--no-renames"),
+            OsString::from("--unified=0"),
+            auto_merge.as_ref().into(),
+            resolved.as_ref().into(),
+        ]);
+        let output = self.run(args).map_err(|error| error.to_string())?;
         Ok(ResolutionDiff {
             regions: parse_resolution_regions(&output.stdout)?,
         })
@@ -445,6 +444,21 @@ impl GitHistoryPort for GitCli {
         }
         Some(!output.stdout.is_empty())
     }
+}
+
+fn resolution_diff_config() -> Vec<OsString> {
+    [
+        "core.quotePath=false",
+        "diff.algorithm=myers",
+        "diff.indentHeuristic=true",
+        "diff.interHunkContext=0",
+        "diff.noprefix=false",
+        "diff.mnemonicPrefix=false",
+        "diff.relative=false",
+    ]
+    .into_iter()
+    .flat_map(|setting| [OsString::from("-c"), OsString::from(setting)])
+    .collect()
 }
 
 fn parse_conflict_hunks(output: &[u8]) -> Vec<ConflictHunk> {

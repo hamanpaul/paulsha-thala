@@ -4,14 +4,20 @@ use crate::evidence::{EvidenceVerdict, Finding};
 use crate::facts::ClaimFacts;
 use crate::ids::{BuildId, Seq, TreeId};
 use crate::job::{
-    accept_job_result, CancelIntent, CancelReason, FailureClass, Job, JobOutcome, JobRef,
-    JobResult, JobResultBinding, JobState, LaunchKind, LaunchRecheck, LaunchRecord, RuntimeRecord,
-    TerminalRecord, WorkspaceCheckFacts,
+    accept_job_result, CancelIntent, CancelReason, FailureClass, Job, JobIsolation, JobOutcome,
+    JobRef, JobResult, JobResultBinding, JobState, LaunchKind, LaunchRecheck, LaunchRecord,
+    RuntimeRecord, TerminalRecord, WorkspaceCheckFacts,
 };
 use crate::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
 use crate::skill::{SkillListSnapshot, SkillValidation};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+pub use crate::job::{
+    capacity_neutral_facts, dispatch_capacity_ok, launch_capacity_ok, ready_binding_eq,
+    reconcile_pending_ready, stage_dispatch_holds, DispatchHoldReason, PendingReadyOutcome,
+    SlotUsage,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,7 +326,11 @@ pub struct BuildLocationFacts {
 }
 
 pub fn actual_build_from_location(f: &BuildLocationFacts) -> Option<BuildId> {
-    if !f.measured_with_isolated_git || !f.cwd_in_worktree || !f.worktree_fresh_at_launch {
+    if !f.measured_with_isolated_git
+        || !f.cwd_in_worktree
+        || !f.worktree_fresh_at_launch
+        || (f.gate_job && f.mutating_job)
+    {
         return None;
     }
     let tree = f.launch_tree.as_ref()?;
@@ -368,7 +378,7 @@ pub fn actual_build_from_location(f: &BuildLocationFacts) -> Option<BuildId> {
         return None;
     }
     match f.input {
-        BuildInputKind::CurrentCandidate => Some(BuildId(Digest::of(&("git-tree", tree)))),
+        BuildInputKind::CurrentCandidate => Some(BuildId::of_integration_tree(tree)),
         BuildInputKind::ShipCandidate => Some(BuildId::of_integration_tree(tree)),
         BuildInputKind::NoCandidate => None,
     }
@@ -432,25 +442,43 @@ pub fn workspace_violation(
     check: Option<&WorkspaceCheckFacts>,
     registered_worktrees: &BTreeSet<String>,
 ) -> Option<FailureClass> {
+    if matches!(launch.kind, LaunchKind::Gate { .. }) {
+        return None;
+    }
     let Some(check) = check else {
         return (launch.persona == crate::persona::Persona::Builder)
             .then_some(FailureClass::BranchMutation);
     };
-    if launch.persona == crate::persona::Persona::Builder {
-        if check.head_branch != check.registered_branch
+    if launch.persona == crate::persona::Persona::Builder
+        && (check.head_branch != check.registered_branch
             || check.head_commit.is_none()
-            || !check.head_descends_from_launch
-            || check.worktrees_after.iter().any(|path| {
-                !launch.worktrees_before.contains(path) && !registered_worktrees.contains(path)
-            })
-        {
-            return Some(FailureClass::BranchMutation);
-        }
-        if check.seed_digests_after != launch.seed_digests {
-            return Some(FailureClass::InputMutation);
-        }
+            || !check.head_descends_from_launch)
+    {
+        return Some(FailureClass::BranchMutation);
+    }
+    if check
+        .worktrees_after
+        .iter()
+        .any(|path| !launch.worktrees_before.contains(path) && !registered_worktrees.contains(path))
+    {
+        return Some(FailureClass::BranchMutation);
+    }
+    if check.seed_digests_after != launch.seed_digests {
+        return Some(FailureClass::InputMutation);
     }
     None
+}
+
+fn build_facts_match_launch(launch: &LaunchRecord, facts: &BuildLocationFacts) -> bool {
+    let is_gate = matches!(launch.kind, LaunchKind::Gate { .. });
+    let mutating = !is_gate && launch.persona == crate::persona::Persona::Builder;
+    if facts.gate_job != is_gate || facts.mutating_job != mutating {
+        return false;
+    }
+    match &launch.kind {
+        LaunchKind::Gate { runner, .. } => facts.runner == *runner,
+        LaunchKind::Harness => facts.runner.is_none(),
+    }
 }
 
 fn normalized_observed_model(
@@ -512,16 +540,23 @@ pub fn job_result_from_terminal(
         }
         Some(t) => {
             terminal_exit = t.exit_code;
-            actual_build = t
+            let build_facts_mismatch = t
                 .build_location
                 .as_ref()
-                .and_then(actual_build_from_location);
-            used_skills = t.used_skills.clone();
-            if matches!(launch.kind, LaunchKind::Gate { .. })
-                && t.build_location
+                .is_some_and(|facts| !build_facts_match_launch(launch, facts));
+            if !build_facts_mismatch {
+                actual_build = t
+                    .build_location
                     .as_ref()
-                    .is_some_and(|f| f.gate_build_succeeded == Some(false))
-                && t.exit_code == Some(0)
+                    .and_then(actual_build_from_location);
+            }
+            used_skills = t.used_skills.clone();
+            if build_facts_mismatch
+                || (matches!(launch.kind, LaunchKind::Gate { .. })
+                    && t.build_location
+                        .as_ref()
+                        .is_some_and(|f| f.gate_build_succeeded == Some(false))
+                    && t.exit_code == Some(0))
             {
                 invalid()
             } else if t.timed_out {
@@ -611,26 +646,67 @@ pub fn launch_recheck_for(
     reservation_open: bool,
     materialization_verified: bool,
     skill_support: SkillSupport,
+    isolation: JobIsolation,
 ) -> LaunchRecheck {
     let gate = job.agent_model == AgentModel::local_gate();
     let latest_auth = facts
         .latest_authorization
         .as_ref()
         .unwrap_or(&facts.authorization);
+    let has_other_unconfirmed_job = facts.jobs.iter().any(|candidate| {
+        if candidate.stage != job.stage || candidate.r#ref == job.r#ref {
+            return false;
+        }
+        match &candidate.state {
+            JobState::Launched(envelope) => {
+                !facts.exited_process_trees.contains(&candidate.r#ref)
+                    && !matches!(
+                        crate::job::liveness(envelope, &facts.current_runtime_instance_id),
+                        crate::job::Liveness::Impossible(_)
+                    )
+            }
+            JobState::Ready => facts.launch_pending_jobs.contains(&candidate.r#ref),
+            JobState::Terminal { .. } => false,
+        }
+    });
+    let launch_not_pending = !facts.launch_pending_jobs.contains(&job.r#ref)
+        || facts.exited_process_trees.contains(&job.r#ref);
     let job_current = job.current
         && job.state == JobState::Ready
+        && launch_not_pending
+        && !has_other_unconfirmed_job
         && !facts.jobs.iter().any(|candidate| {
             candidate.stage == job.stage && candidate.r#ref.attempt > job.r#ref.attempt
         });
     let authorization_applies = facts.claim.closure.is_none()
-        && (gate || latest_auth.allowed_agent_models.contains(&job.agent_model));
+        && (gate || latest_auth.allowed_agent_models.contains(&job.agent_model))
+        && (isolation == JobIsolation::UidSeparated || latest_auth.same_uid_opt_in);
     let skill_required = !job.input.required_skill_digests.is_empty();
-    let availability = facts
+    let stored_availability = facts
         .resources
         .subscriptions
         .iter()
         .find(|value| value.agent_model == job.agent_model)
         .cloned();
+    let availability = stored_availability.or_else(|| {
+        facts
+            .snapshots
+            .get(&crate::snapshot::SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness.as_str() == job.agent_model.harness)
+                    .map(|record| {
+                        availability_inputs(
+                            record,
+                            record.harness.as_str(),
+                            &job.agent_model.model,
+                            None,
+                        )
+                    }),
+                _ => None,
+            })
+    });
     let quota_eligible = match availability.as_ref() {
         Some(value) => matches!(
             decide_availability(value),
@@ -664,6 +740,9 @@ pub fn quota_after_job(
     observed_unix: u64,
 ) -> Option<SubscriptionAvailability> {
     let mut updated = prev.clone();
+    updated.weekly_remaining_pct = None;
+    updated.five_hour_exhausted = false;
+    updated.rate_limited_retry_after_secs = None;
     match outcome {
         JobOutcome::Completed { .. } => return None,
         JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted) => {
@@ -675,8 +754,7 @@ pub fn quota_after_job(
         JobOutcome::Failed(FailureClass::RateLimited)
             if markers.contains(&FailureMarker::RateLimited) =>
         {
-            updated.rate_limited_retry_after_secs =
-                Some(updated.rate_limited_retry_after_secs.unwrap_or(3600));
+            updated.rate_limited_retry_after_secs = Some(3600);
         }
         JobOutcome::Failed(FailureClass::ModelUnavailable)
             if markers.contains(&FailureMarker::FiveHourExhausted) =>
@@ -686,16 +764,18 @@ pub fn quota_after_job(
         _ => return None,
     }
     updated.observed_unix = Some(observed_unix);
+    updated.weekly_reset_unix = updated
+        .weekly_reset_unix
+        .filter(|reset| *reset > observed_unix);
+    updated.five_hour_reset_unix = updated
+        .five_hour_reset_unix
+        .filter(|reset| *reset > observed_unix);
     let quota = QuotaReading {
         weekly_remaining_pct: updated.weekly_remaining_pct,
         five_hour_exhausted: updated.five_hour_exhausted,
         rate_limited_retry_after_secs: updated.rate_limited_retry_after_secs,
-        weekly_reset_unix: updated
-            .weekly_reset_unix
-            .filter(|reset| *reset > observed_unix),
-        five_hour_reset_unix: updated
-            .five_hour_reset_unix
-            .filter(|reset| *reset > observed_unix),
+        weekly_reset_unix: updated.weekly_reset_unix,
+        five_hour_reset_unix: updated.five_hour_reset_unix,
     };
     updated.valid_until_unix = Some(observation_valid_until(observed_unix, &quota));
     if updated == *prev {
@@ -707,7 +787,11 @@ pub fn quota_after_job(
 
 /// `Timeout` has no targets here because this pure selector has no clock or `launched_unix` input;
 /// the caller must select expired jobs before invoking timeout cancellation.
-pub fn cancel_targets(facts: &ClaimFacts, reason: CancelReason) -> Vec<JobRef> {
+pub fn cancel_targets(
+    facts: &ClaimFacts,
+    reason: CancelReason,
+    isolation: JobIsolation,
+) -> Vec<JobRef> {
     if reason == CancelReason::Timeout {
         // The domain facts carry neither a clock nor launched_unix. The daemon must select jobs
         // whose deadline elapsed before it asks the domain to filter other cancellation reasons.
@@ -728,9 +812,11 @@ pub fn cancel_targets(facts: &ClaimFacts, reason: CancelReason) -> Vec<JobRef> {
             ),
             CancelReason::Timeout => false,
             CancelReason::AuthorizationTightened => {
-                job.agent_model != AgentModel::local_gate()
-                    && latest_auth.cancel_running_on_tighten
-                    && !latest_auth.allowed_agent_models.contains(&job.agent_model)
+                latest_auth.cancel_running_on_tighten
+                    && ((job.agent_model != AgentModel::local_gate()
+                        && !latest_auth.allowed_agent_models.contains(&job.agent_model))
+                        || (isolation == JobIsolation::SameUidOptIn
+                            && !latest_auth.same_uid_opt_in))
             }
             CancelReason::StaleAttempt => !job.current,
         })

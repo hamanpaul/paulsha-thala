@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::agent::{
     actual_build_from_location, availability_inputs, cancel_targets, effective_availability,
-    gate_verdict_from_exit, job_result_from_terminal, merge_discovery, merge_quota_observation,
-    observation_valid_until, path_within, quota_after_job, workspace_violation, BuildInputKind,
-    BuildLocationFacts, DiscoveryRecord, DiscoverySignalKind, ExecutedArtifact, FailureMarker,
-    GateRunnerKind, LoginState, QuotaReading, SkillSupport,
+    gate_verdict_from_exit, harvest_acceptance, job_result_from_terminal, merge_discovery,
+    merge_quota_observation, observation_valid_until, path_within, quota_after_job,
+    workspace_violation, BuildInputKind, BuildLocationFacts, DiscoveryRecord, DiscoverySignalKind,
+    ExecutedArtifact, FailureMarker, GateRunnerKind, LoginState, QuotaReading, SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -19,9 +19,9 @@ use thala_domain::ids::{
     BudgetId, BuildId, ClaimId, CommitId, DecisionId, JobId, NonEmptyString, Seq, StageId, TreeId,
 };
 use thala_domain::job::{
-    CancelIntent, CancelReason, FailureClass, JobIsolation, JobOutcome, JobRef, LaunchKind,
-    LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord, Shell, TerminalRecord,
-    WorkspaceCheckFacts,
+    CancelIntent, CancelReason, FailureClass, JobIsolation, JobOutcome, JobRef, JobState,
+    LaunchKind, LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord, Shell,
+    TerminalRecord, WorkspaceCheckFacts,
 };
 use thala_domain::next_step::{derive_next_step, Derivation};
 use thala_domain::persona::Persona;
@@ -249,6 +249,13 @@ fn s17_2_merge_discovery_and_expiry_table() {
     assert_eq!(unknown.login, LoginState::LoggedOut);
     let expired = merge_discovery(Some(&old), discovery(LoginState::Unknown, 50), 100);
     assert_eq!(expired.login, LoginState::Unknown);
+    let recovered = availability_inputs(&expired, "codex-primary", "model", None);
+    assert!(recovered.credential_ok);
+    assert_eq!(
+        decide_availability(&recovered),
+        AvailabilityDecision::AvailableQuotaUnknown,
+        "login state recovers at its deadline without waiting for another job result"
+    );
 
     let mut previous = availability();
     previous.rate_limited_retry_after_secs = Some(30);
@@ -503,7 +510,31 @@ fn quota_after_job_failure_observations_always_expire() {
     )
     .unwrap();
     assert_eq!(rate_limited_with_retry.observed_unix, Some(observed_unix));
-    assert_eq!(rate_limited_with_retry.valid_until_unix, Some(130));
+    assert_eq!(
+        rate_limited_with_retry.rate_limited_retry_after_secs,
+        Some(3600)
+    );
+    assert_eq!(rate_limited_with_retry.valid_until_unix, Some(3700));
+
+    let unchanged = quota_after_job(
+        &rate_limited_with_retry,
+        &JobOutcome::Failed(FailureClass::RateLimited),
+        &BTreeSet::from([FailureMarker::RateLimited]),
+        observed_unix,
+    );
+    assert_eq!(unchanged, None);
+
+    previous.rate_limited_retry_after_secs = Some(30);
+    previous.weekly_reset_unix = None;
+    let weekly_after_short_retry = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
+        &BTreeSet::new(),
+        observed_unix,
+    )
+    .unwrap();
+    assert_eq!(weekly_after_short_retry.rate_limited_retry_after_secs, None);
+    assert_eq!(weekly_after_short_retry.valid_until_unix, Some(3700));
 }
 
 #[test]
@@ -529,19 +560,27 @@ fn cancel_targets_table_selects_only_matching_launched_jobs() {
     facts.jobs = vec![current.clone(), stale.clone(), gate.clone()];
 
     assert_eq!(
-        cancel_targets(&facts, CancelReason::Timeout),
+        cancel_targets(&facts, CancelReason::Timeout, JobIsolation::UidSeparated,),
         Vec::<JobRef>::new(),
         "without a clock or launched timestamp the pure selector cannot prove timeout"
     );
     assert_eq!(
-        cancel_targets(&facts, CancelReason::StaleAttempt),
+        cancel_targets(
+            &facts,
+            CancelReason::StaleAttempt,
+            JobIsolation::UidSeparated,
+        ),
         vec![stale.r#ref.clone()]
     );
 
     facts.authorization.cancel_running_on_tighten = true;
     facts.authorization.allowed_agent_models.clear();
     assert_eq!(
-        cancel_targets(&facts, CancelReason::AuthorizationTightened),
+        cancel_targets(
+            &facts,
+            CancelReason::AuthorizationTightened,
+            JobIsolation::UidSeparated,
+        ),
         vec![current.r#ref.clone(), stale.r#ref.clone()]
     );
 
@@ -552,8 +591,54 @@ fn cancel_targets_table_selects_only_matching_launched_jobs() {
     let mut rejected_expected = vec![current.r#ref, stale.r#ref, gate.r#ref];
     rejected_expected.sort();
     assert_eq!(
-        cancel_targets(&facts, CancelReason::ClaimRejected),
+        cancel_targets(
+            &facts,
+            CancelReason::ClaimRejected,
+            JobIsolation::UidSeparated,
+        ),
         rejected_expected
+    );
+}
+
+#[test]
+fn cancel_targets_includes_revoked_same_uid_opt_in() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let mut launch_job = facts.jobs[0].clone();
+    launch_job.r#ref.job = JobId::from("same-uid-running");
+    launch_job.agent_model = model();
+    launch_job.state = thala_domain::job::JobState::Launched(RuntimeEnvelope {
+        runtime_instance_id: "runtime".into(),
+        pid: 11,
+        process_start_time: 12,
+        process_group_id: 11,
+        nonce: "same-uid-nonce".into(),
+    });
+    launch_job.last_runtime_envelope = match &launch_job.state {
+        thala_domain::job::JobState::Launched(envelope) => Some(envelope.clone()),
+        _ => unreachable!(),
+    };
+    launch_job.current = true;
+    facts.jobs = vec![launch_job.clone()];
+    facts.authorization.allowed_agent_models = vec![model()];
+    facts.authorization.cancel_running_on_tighten = true;
+    facts.authorization.same_uid_opt_in = true;
+    facts.latest_authorization = Some(facts.authorization.clone());
+
+    assert!(cancel_targets(
+        &facts,
+        CancelReason::AuthorizationTightened,
+        JobIsolation::SameUidOptIn,
+    )
+    .is_empty());
+
+    facts.latest_authorization.as_mut().unwrap().same_uid_opt_in = false;
+    assert_eq!(
+        cancel_targets(
+            &facts,
+            CancelReason::AuthorizationTightened,
+            JobIsolation::SameUidOptIn,
+        ),
+        vec![launch_job.r#ref]
     );
 }
 
@@ -658,11 +743,27 @@ fn c4_1302_gate_runner_artifact_rules_table() {
         assert_eq!(actual_build_from_location(&rejected), None);
     }
 
+    let mut mutating_gate = good.clone();
+    mutating_gate.mutating_job = true;
+    mutating_gate.tracked_matches_baseline = false;
+    mutating_gate.head_tree = Some(TreeId::from("changed-by-reviewer"));
+    assert_eq!(actual_build_from_location(&mutating_gate), None);
+
     let mut mutating = good.clone();
+    mutating.gate_job = false;
     mutating.mutating_job = true;
     mutating.tracked_matches_baseline = false;
     mutating.head_tree = Some(TreeId::from("changed-by-builder"));
-    assert!(actual_build_from_location(&mutating).is_some());
+    mutating.runner = None;
+    mutating.executed_artifacts = None;
+    mutating.gate_build_succeeded = None;
+    mutating.artifacts_verified = None;
+    assert_eq!(
+        actual_build_from_location(&mutating),
+        Some(BuildId::of_integration_tree(&TreeId::from(
+            "candidate-tree"
+        )))
+    );
 
     let mut runner_missing = good.clone();
     runner_missing.runner = None;
@@ -744,6 +845,61 @@ fn c4_1302_gate_runner_artifact_rules_table() {
             unchanged_after_run: true,
         });
     assert_eq!(actual_build_from_location(&multiple_entries), None);
+}
+
+#[test]
+fn c4_gate_mutating_measurement_cannot_become_accepted_pass() {
+    let mut gate = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([6; 32])),
+        command: "cargo test".into(),
+        required_environment: "".into(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    let runtime = make_runtime_record(&gate);
+    let mut result_job = ClaimFactsBuilder::t0().jobs.remove(0);
+    result_job.r#ref = gate.job.clone();
+    result_job.stage = gate.stage.clone();
+    result_job.stage_contract_digest = gate.stage_contract_digest;
+    result_job.agent_model = gate.agent_model.clone();
+    result_job.input.expected_build = Some(BuildId::of_integration_tree(&TreeId::from(
+        "candidate-tree",
+    )));
+    gate.input_manifest_digest = result_job.input.digest();
+    result_job.state = JobState::Launched(runtime.envelope.clone());
+    result_job.last_runtime_envelope = Some(runtime.envelope.clone());
+
+    let mut terminal = terminal(&gate);
+    let mut contradictory = build_location();
+    contradictory.mutating_job = true;
+    contradictory.tracked_matches_baseline = false;
+    contradictory.head_tree = Some(TreeId::from("changed-by-reviewer"));
+    terminal.build_location = Some(contradictory);
+
+    let result = result_for(
+        &gate,
+        &runtime,
+        Some(&terminal),
+        None,
+        &BTreeSet::new(),
+        false,
+        &[],
+    );
+    assert_eq!(
+        result.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+    assert_eq!(result.binding.actual_build, None);
+    assert_eq!(
+        harvest_acceptance(&result_job, &result),
+        thala_domain::job::ResultAcceptance::HistoryOnly(vec![
+            thala_domain::job::BindingMismatch::BuildId
+        ])
+    );
+    assert_eq!(
+        gate_verdict_from_exit(result.terminal_exit, Vec::new()),
+        EvidenceVerdict::Pass,
+        "the exit-only verdict cannot be accepted when the result binding is rejected"
+    );
 }
 
 proptest! {
@@ -1212,6 +1368,37 @@ fn workspace_violation_fails_closed_for_missing_builder_check() {
     );
     builder.persona = Persona::Reviewer;
     assert_eq!(workspace_violation(&builder, None, &BTreeSet::new()), None);
+
+    let reviewer_check = terminal(&builder).workspace_check.unwrap();
+    let mut reviewer_worktree = reviewer_check.clone();
+    reviewer_worktree
+        .worktrees_after
+        .insert("unregistered".into());
+    assert_eq!(
+        workspace_violation(&builder, Some(&reviewer_worktree), &BTreeSet::new()),
+        Some(FailureClass::BranchMutation)
+    );
+    let mut reviewer_seed = reviewer_check;
+    reviewer_seed
+        .seed_digests_after
+        .insert("config".into(), Digest([4; 32]));
+    assert_eq!(
+        workspace_violation(&builder, Some(&reviewer_seed), &BTreeSet::new()),
+        Some(FailureClass::InputMutation)
+    );
+
+    let mut builder_gate = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([7; 32])),
+        command: "cargo test".into(),
+        required_environment: "".into(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    builder_gate.persona = Persona::Builder;
+    assert_eq!(
+        workspace_violation(&builder_gate, None, &BTreeSet::new()),
+        None,
+        "a gate is not an E7 builder workspace mutation"
+    );
 }
 
 #[test]

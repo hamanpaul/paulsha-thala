@@ -279,6 +279,7 @@ pub(crate) fn authorization(require_plan_review_on_risk: bool) -> Authorization 
         cancel_running_on_tighten: false,
         require_plan_review_on_risk,
         blocked_ask_after_secs: None,
+        same_uid_opt_in: false,
     }
 }
 

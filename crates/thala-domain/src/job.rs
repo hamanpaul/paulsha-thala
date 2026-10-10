@@ -147,7 +147,6 @@ pub(crate) fn input_manifest_covers_stage_with_adopted(
     list: &SkillListSnapshot,
     adopted: Option<&SkillListSnapshot>,
 ) -> Result<(), DomainError> {
-    crate::plan::resolve_required_skills(&stage.required_skill_names, list)?;
     for digest in &stage_required_skill_digests_with_adopted(stage, list, adopted)? {
         if !manifest.required_skill_digests.contains(digest) {
             let name = list
@@ -640,7 +639,6 @@ pub struct RediscoverFacts {
     pub nonce_process_found: Option<bool>,
     pub current_runtime_instance_id: String,
     pub cancel_requested: bool,
-    pub manual_absent_confirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,19 +702,7 @@ pub fn rediscover_decision(f: &RediscoverFacts) -> RediscoverOutcome {
             }
             O::Reattach
         }
-        I::Unreadable => {
-            if f.manual_absent_confirmed && state == S::Launched {
-                if !same_instance {
-                    O::ConfirmedAbsent
-                } else if f.terminal_present && f.terminal_parseable {
-                    O::Harvestable
-                } else {
-                    O::ExitedWithoutTerminal
-                }
-            } else {
-                O::KeepForDoctor
-            }
-        }
+        I::Unreadable => O::KeepForDoctor,
         I::Exited | I::ForeignProcess => {
             if !same_instance {
                 return if state == S::Launched {
@@ -883,6 +869,7 @@ pub struct PendingReadyOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// A durable same-stage launch hold released only by mechanical process-exit evidence.
 pub enum DispatchHoldReason {
     ExitUnconfirmed(JobRef),
 }
@@ -892,15 +879,21 @@ pub fn stage_dispatch_holds(
 ) -> BTreeMap<StageId, DispatchHoldReason> {
     let mut holds = BTreeMap::new();
     for job in &facts.jobs {
-        let JobState::Launched(envelope) = &job.state else {
-            continue;
+        let unconfirmed = match &job.state {
+            JobState::Launched(envelope) => {
+                !facts.exited_process_trees.contains(&job.r#ref)
+                    && !matches!(
+                        liveness(envelope, &facts.current_runtime_instance_id),
+                        Liveness::Impossible(_)
+                    )
+            }
+            JobState::Ready => {
+                facts.launch_pending_jobs.contains(&job.r#ref)
+                    && !facts.exited_process_trees.contains(&job.r#ref)
+            }
+            JobState::Terminal { .. } => false,
         };
-        if facts.exited_process_trees.contains(&job.r#ref)
-            || matches!(
-                liveness(envelope, &facts.current_runtime_instance_id),
-                Liveness::Impossible(_)
-            )
-        {
+        if !unconfirmed {
             continue;
         }
         holds
@@ -982,10 +975,27 @@ pub fn reconcile_pending_ready(
             .iter()
             .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
         {
-            for effective in &mut effective_actions {
-                if let A::ReadyJob(r) = effective {
-                    if r.stage == ready.stage {
-                        r.attempt = job.r#ref.attempt;
+            if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
+                if !held.iter().any(|(held_stage, _)| held_stage == stage) {
+                    held.push((stage.clone(), reason.clone()));
+                }
+                for effective in &mut effective_actions {
+                    if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
+                        *effective = A::Waiting(W::RunningJob(match reason {
+                            DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
+                        }));
+                    }
+                }
+            } else if let Some(binding) = binding_actions.iter().find_map(|action| match action {
+                A::ReadyJob(binding) if binding.stage == job.stage => Some(binding),
+                _ => None,
+            }) {
+                for effective in &mut effective_actions {
+                    if let A::ReadyJob(current) = effective {
+                        if current.stage == ready.stage {
+                            *current = binding.clone();
+                            current.attempt = job.r#ref.attempt;
+                        }
                     }
                 }
             }
@@ -1081,7 +1091,7 @@ fn deduplicate_ready_actions(
             .then(|| NextAction::Blocked {
                 reason: BlockedReason::NoLegalPath {
                     diagnostics: vec![Diagnostic::ResourcePolicy(format!(
-                        "conflicting ReadyJob bindings for stage {}",
+                        "同一階段的候選綁定互相衝突：{}",
                         ready.stage
                     ))],
                 },

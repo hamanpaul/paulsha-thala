@@ -551,6 +551,7 @@ fn authorization() -> Authorization {
         cancel_running_on_tighten: false,
         require_plan_review_on_risk: false,
         blocked_ask_after_secs: None,
+        same_uid_opt_in: false,
     }
 }
 
@@ -657,7 +658,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         candidate_refs: Vec::new(),
         cleanup_candidate_references: BTreeSet::new(),
         exited_process_trees: BTreeSet::new(),
-        manual_recovery_exits: BTreeMap::new(),
+        launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
     }
 }
@@ -805,6 +806,7 @@ impl ClaimFactsBuilder {
     /// M3 development scenario with review evidence surfaces `{WorkDiff, Spec}`.
     pub fn development_m3() -> Self {
         let mut builder = Self::development_m2();
+        builder.facts.authorization.same_uid_opt_in = true;
         builder.review_evidence_exclude_base = true;
         for evidence in &mut builder.facts.evidence {
             if matches!(&evidence.producer, EvidenceProducer::Reviewer { .. }) {
@@ -830,9 +832,8 @@ impl ClaimFactsBuilder {
         self
     }
 
-    pub fn with_manual_recovery_exit(mut self, job: JobRef, seq: Seq) -> Self {
-        self.facts.exited_process_trees.insert(job.clone());
-        self.facts.manual_recovery_exits.insert(job, seq);
+    pub fn with_launch_pending_job(mut self, job: JobRef) -> Self {
+        self.facts.launch_pending_jobs.insert(job);
         self
     }
 

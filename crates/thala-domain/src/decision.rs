@@ -80,6 +80,8 @@ pub enum DecisionKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Identifies the source of a decision. `ManualRecovery` is decision telemetry only;
+/// process-exit evidence uses the daemon-owned origin contract and cannot be manually asserted.
 pub enum DecisionOrigin {
     Core,
     MainAgentCli,

@@ -57,6 +57,7 @@ pub struct JobSkillUsage {
 pub struct SkillDirectoryFacts {
     pub dir_name: String,
     pub symlink_dangling: bool,
+    /// An entry inside the resolved skill directory tree escapes that directory after symlink resolution.
     pub symlink_outside_root: bool,
     pub has_skill_md: bool,
     pub frontmatter_name: Option<String>,
@@ -92,7 +93,7 @@ pub fn skill_invalid_text(reason: SkillInvalidReason) -> &'static str {
         SkillInvalidReason::MissingDescription => "缺少說明",
         SkillInvalidReason::NameMismatch => "名稱與目錄不一致",
         SkillInvalidReason::DanglingSymlink => "symlink 目標不存在",
-        SkillInvalidReason::TargetOutsideRoot => "symlink 指向 skills 目錄外",
+        SkillInvalidReason::TargetOutsideRoot => "symlink 指向 skill 目錄外",
         SkillInvalidReason::Unreadable => "無法讀取",
     }
 }

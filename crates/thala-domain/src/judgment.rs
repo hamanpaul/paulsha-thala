@@ -170,6 +170,7 @@ mod tests {
             cancel_running_on_tighten: false,
             require_plan_review_on_risk: false,
             blocked_ask_after_secs: None,
+            same_uid_opt_in: false,
         }
     }
 

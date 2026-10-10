@@ -1199,7 +1199,7 @@ pub(crate) fn load_claim_facts_in_transaction(
         candidate_refs,
         cleanup_candidate_references,
         exited_process_trees: BTreeSet::new(),
-        manual_recovery_exits: BTreeMap::new(),
+        launch_pending_jobs: BTreeSet::new(),
         adopted_skill_list: None,
     })
 }

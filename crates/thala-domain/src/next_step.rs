@@ -126,12 +126,8 @@ mod m3_wp1_selection_tests {
             reason: ProduceReason::Initial,
         };
 
-        let authorized = apply_authorization_with_local_gate(
-            &facts,
-            &reconciled,
-            vec![producer],
-            &DeterministicFallback,
-        );
+        let authorized =
+            apply_authorization(&facts, &reconciled, vec![producer], &DeterministicFallback);
         assert!(
             authorized.removed.is_empty(),
             "removed: {:?}",
@@ -185,12 +181,8 @@ mod m3_wp1_selection_tests {
             input: input.clone(),
             reason: ProduceReason::Initial,
         };
-        let production = apply_authorization_with_local_gate(
-            &facts,
-            &reconciled,
-            vec![producer],
-            &DeterministicFallback,
-        );
+        let production =
+            apply_authorization(&facts, &reconciled, vec![producer], &DeterministicFallback);
         assert!(
             production.removed.is_empty(),
             "removed: {:?}",
@@ -269,7 +261,7 @@ mod m3_wp1_selection_tests {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            let production = apply_authorization_with_local_gate(
+            let production = apply_authorization(
                 &facts,
                 &reconciled,
                 vec![Producer::Stage {
@@ -756,12 +748,8 @@ pub fn derive_next_step(
         );
     producers.extend(candidate_ref_producers(&effective_facts, git, &producers));
     diagnostics.extend(producer_diagnostics);
-    let authorized = apply_authorization_with_local_gate(
-        &effective_facts,
-        &reconciled,
-        producers.clone(),
-        judgment,
-    );
+    let authorized =
+        apply_authorization(&effective_facts, &reconciled, producers.clone(), judgment);
     diagnostics.extend(authorized.diagnostics.clone());
     let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
     diagnostics.extend(scheduled.diagnostics.clone());
@@ -3206,7 +3194,7 @@ fn find_producers_inner(
     )
 }
 
-fn apply_authorization_with_local_gate(
+fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     producers: Vec<Producer>,
@@ -4739,7 +4727,6 @@ fn input_manifest(
         None
     };
     // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
-    crate::plan::resolve_required_skills(&stage.required_skill_names, &list)?;
     let required_skill_digests =
         stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref())?;
     let expected_build = match stage_input {
@@ -6021,7 +6008,7 @@ mod wp5_domain_rule_tests {
         ));
 
         let reconciled = reconcile_from_facts(&facts);
-        let authorized = apply_authorization_with_local_gate(
+        let authorized = apply_authorization(
             &facts,
             &reconciled,
             vec![Producer::Stage {
@@ -6168,7 +6155,7 @@ mod wp5_domain_rule_tests {
             .iter()
             .find(|stage| stage.id == StageId::from("review"))
             .unwrap();
-        let authorized = apply_authorization_with_local_gate(
+        let authorized = apply_authorization(
             &facts,
             &reconciled,
             vec![Producer::Stage {

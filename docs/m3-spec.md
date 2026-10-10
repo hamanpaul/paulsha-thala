@@ -3532,6 +3532,7 @@ WP0 前：Q-20（crate 切法）、Q-21（不引入 Tokio）、Q-25（unsafe 策
 | m3-wp0-dev-01（2026-10-10） | §13.1 一處把 changelog 列給 WP0，另一處與 §13.3 WP15 列為最後一包；repo CLAUDE.md 另要求每個 PR 一個 fragment | 裁定：changelog 只由 WP15 更新 `changelog.d/m3-core.md`（R-09 以 PR 分支 slug 命名，M3 整體一個 PR）與 CHANGELOG.md [Unreleased]；其他工作包不得新增 fragment。WP0 已新增的 `changelog.d/m3-skeleton.md` 與 Unreleased 條目移除。 |
 | m3-wp0-dev-02（2026-10-10） | harness 表的 `subscription: String` 在 §8.2／§14.5 沒有指定值 | 接受 WP0 採用的穩定鍵：`codex`、`claude`、`agy`（與 harness 名稱相同）。 |
 | m3-wp0-dev-03（2026-10-10） | astra：散文 lint 的「已宣告」保證偏弱——M2 §3 第 3 點允許後綴白名單與 `code.contains`，M3 §2.4 沿用，因此完全未宣告但符合後綴規則的名稱仍會通過 | 沿用 M2 語意，不另加嚴格宣告檢查（M3 不改 naming lint 的判定模型）；新型別仍須依 §13.1 在 §4 code block 宣告，由審查把關。 |
+| m3-wp0-dev-04（2026-10-10） | WP0 第 2 輪驗證：daemon 的 env 讀取 lint 對少數寫法仍漏報——鏈式別名（`use std::env as e; use e::var;`）、`use std::*;` 後呼叫 `env::var`、把 `std::env::var` 當函式指標、加括號呼叫、`pub use` 再匯出 | 列為已知限制（非一般寫法，非阻擋）；lint 是輔助防線，環境注入邊界仍由審查與 `daemon_reads_env_only_in_bin_main` 的既有反例把關。 |
 
 ---
 

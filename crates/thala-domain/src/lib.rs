@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod agent;
 pub mod authorization;
 pub mod budget;
 pub mod candidate;

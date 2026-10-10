@@ -7,19 +7,37 @@ cd "$WT" || exit 2
 run() { local name="$1"; shift; echo "=== GATE $name ==="; "$@" 2>&1 | tail -40; local rc=${PIPESTATUS[0]}; echo "GATE $name rc=$rc"; return $rc; }
 check_domain_deps() {
   local tree
-  tree=$(cargo tree -p thala-domain -e normal) || return $?
-  if grep -E "rusqlite|tokio|rand|chrono|thala-git" <<<"$tree"; then
+  tree=$(cargo tree -p thala-domain -e normal --target all) || return $?
+  if grep -E "rusqlite|tokio|rand|chrono|thala-git|thala-store|thala-daemon" <<<"$tree"; then
     echo "thala-domain 出現禁用依賴"
     return 1
   fi
-  echo "thala-domain 禁字依賴檢查通過"
+
+  local direct_tree
+  direct_tree=$(cargo tree -p thala-domain -e normal --depth 1 --prefix none --target all) || return $?
+  if grep -E '^(libc|windows-sys|getrandom) v' <<<"$direct_tree"; then
+    echo "thala-domain 出現禁用的平台直接依賴"
+    return 1
+  fi
+
+  local daemon_tree
+  daemon_tree=$(cargo tree -p thala-daemon -e normal,features --target all) || return $?
+  if grep -F 'thala-store feature "fixtures"' <<<"$daemon_tree"; then
+    echo "thala-daemon production dependency tree 啟用了 fixtures"
+    return 1
+  fi
+
+  echo "thala-domain 禁字與直接依賴檢查、daemon fixtures feature 檢查通過"
 }
 fail=0
 case "$WHICH" in
   fmt|all)     run fmt cargo fmt --all -- --check || fail=1 ;;&
   clippy|all)  run clippy cargo clippy --workspace --all-targets -- -D warnings || fail=1 ;;&
   test|all)    run test cargo test --workspace || fail=1 ;;&
-  windows|all) run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || fail=1 ;;&
+  windows|all)
+    run windows cargo check --workspace --all-targets --target x86_64-pc-windows-gnu || fail=1
+    run windows-clippy cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings || fail=1
+    ;;&
   domain-deps|all) run domain-deps check_domain_deps || fail=1 ;;
 esac
 if [ "$fail" -eq 0 ]; then echo ALL_GATES_OK; exit 0; else echo GATES_FAILED; exit 1; fi

@@ -1,0 +1,17 @@
+{
+  "harness": "agy",
+  "subscription": "agy",
+  "executable_env": "THALA_AGY_BIN",
+  "commands": {
+    "version": ["--version"]
+  },
+  "markers": [],
+  "models": [],
+  "model_aliases": [],
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "json"],
+  "identity_pointer": null,
+  "skill_support": "unknown",
+  "skill_usage_reporting": false,
+  "credential_files": [],
+  "dispatch_enabled": false
+}

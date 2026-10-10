@@ -3,7 +3,7 @@
 //! - Rust：掃 `crates/*/src/**/*.rs`（排除 `thala-domain/src/naming.rs`）的 `pub struct|pub enum|pub trait` 名稱（thala-testkit 只查黑名單），
 //!   名稱必須在 `UNIFIED_NAMES` 的 Rust 識別字欄、`EXACT_WHITELIST`，或以 `SUFFIX_WHITELIST` 結尾；
 //!   黑名單名稱（整名比對）一律失敗。
-//! - Markdown：掃 `docs/m1-spec.md`、`README.md` 的非 code-fence 行（`CLAUDE.md` 由 paulsha-conventions 管理、不掃），跳過表格列、
+//! - Markdown：掃 `docs/m1-spec.md`、`docs/m2-spec.md`、`docs/m3-spec.md`、`README.md` 的非 code-fence 行（`CLAUDE.md` 由 paulsha-conventions 管理、不掃），跳過表格列、
 //!   含「黑名單／禁止／禁用／不得」的行，以及前一行為 `<!-- naming-lint: allow -->` 的行。
 //!   讀檔先把 `\r\n` 正規化為 `\n`。
 
@@ -16,7 +16,12 @@ use walkdir::WalkDir;
 
 const SKIP_KEYWORDS: &[&str] = &["黑名單", "禁止", "禁用", "不得"];
 const ALLOW_MARKER: &str = "<!-- naming-lint: allow -->";
-const MARKDOWN_FILES: &[&str] = &["docs/m1-spec.md", "docs/m2-spec.md", "README.md"];
+const MARKDOWN_FILES: &[&str] = &[
+    "docs/m1-spec.md",
+    "docs/m2-spec.md",
+    "docs/m3-spec.md",
+    "README.md",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -479,7 +484,7 @@ fn markdown_docs_pass_naming_lint() {
 fn spec_type_names() -> Vec<String> {
     let re = pub_type_regex();
     let mut names = Vec::new();
-    for spec in ["m1-spec.md", "m2-spec.md"] {
+    for spec in ["m1-spec.md", "m2-spec.md", "m3-spec.md"] {
         let text =
             normalize(&fs::read_to_string(repo_root().join("docs").join(spec)).expect("read spec"));
         let mut in_fence = false;
@@ -641,6 +646,50 @@ fn m2_spec_prose_types_are_declared() {
 }
 
 #[test]
+fn m3_spec_prose_types_are_declared() {
+    const COMMON_TYPES: &[&str] = &[
+        "BTreeMap",
+        "BTreeSet",
+        "Option",
+        "Vec",
+        "String",
+        "PathBuf",
+        "TempDir",
+        "Result",
+        "Box",
+        "Some",
+        "None",
+        "Ok",
+        "Err",
+        "Command",
+        "Connection",
+        "RelativePaths",
+    ];
+    let docs_dir = repo_root().join("docs");
+    let specs = ["m1-spec.md", "m2-spec.md", "m3-spec.md"]
+        .map(|name| fs::read_to_string(docs_dir.join(name)).expect("read spec"));
+    let code = specs
+        .iter()
+        .flat_map(|spec| markdown_code_blocks(spec))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source_names = declared_source_type_names();
+    let violations: Vec<_> = m2_spec_prose_type_tokens(&specs[2])
+        .into_iter()
+        .filter(|name| !COMMON_TYPES.contains(&name.as_str()))
+        .filter(|name| {
+            !code.contains(name.as_str())
+                && check_rust_name(name).is_some()
+                && !source_names.contains(name)
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "M3 規格散文引用未宣告型別名稱: {violations:#?}"
+    );
+}
+
+#[test]
 fn no_pub_type_alias_for_new_types() {
     const ALLOWED_M1_ALIASES: &[&str] = &[
         "ArtifactType",
@@ -652,9 +701,14 @@ fn no_pub_type_alias_for_new_types() {
     let violations: Vec<_> = crate_sources()
         .into_iter()
         .filter(|(label, _)| {
-            ["thala-domain/src/", "thala-store/src/", "thala-git/src/"]
-                .iter()
-                .any(|prefix| label.starts_with(prefix))
+            [
+                "thala-domain/src/",
+                "thala-store/src/",
+                "thala-git/src/",
+                "thala-daemon/src/",
+            ]
+            .iter()
+            .any(|prefix| label.starts_with(prefix))
         })
         .flat_map(|(label, source)| {
             public_type_aliases(&source)
@@ -666,5 +720,24 @@ fn no_pub_type_alias_for_new_types() {
     assert!(
         violations.is_empty(),
         "新增 pub type alias 不在允許清單: {violations:#?}"
+    );
+}
+
+#[test]
+fn domain_sources_do_not_use_platform_apis() {
+    let violations: Vec<_> = crate_sources()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with("thala-domain/src/"))
+        .flat_map(|(label, source)| {
+            let code = mask_comments_and_literals(&source);
+            ["libc::", "windows_sys::"]
+                .into_iter()
+                .filter(move |needle| code.contains(needle))
+                .map(move |needle| format!("{label}: {needle}"))
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "純領域原始碼不得呼叫平台 API: {violations:#?}"
     );
 }

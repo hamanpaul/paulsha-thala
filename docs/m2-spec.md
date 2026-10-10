@@ -79,7 +79,7 @@
 | G12 | B §8.4 | 列 14 反例 property `s12_2_row_14_counter_no_phase_or_stage_special_case`（同一 archive 事件以不同 persona／stage id／`CandidateOrigin` 產出新 candidate，三欄結果逐 byte 相同） | §8.3 | — |
 | G13 | C §4.5 | `EvidenceSubject::Plan{plan, revision}` 作為高風險 plan 獨立 review 的 subject（evidence 重建時一併加 `'plan'`） | §4.3、§7.1 | — |
 | G14 | C §7.2（部分） | `bootstrap_gate_pins` 純函式（由 gate 定義列與 spec 形成 `GatePin` 集合、解析 required skill）；不生成完整 `Plan` | §7.3 | 不移植 `bootstrap_plan_skeleton`、`ReadyJob` 新欄、`job_skill_usage` 表、`Persona::required_skill_names()`（硬編 skill 名）；`SnapshotKind::GateList` 以 `gates.source_commit` 取代（避免第五張表重建，§0.4 B7） |
-| G15 | C §4.9（改寫） | daemon 建 worktree 的契約以純函式 `worktree_intent_for(job, stage, claim, root)` 表達（branch 命名 `thala/<claim>/<stage>/<attempt>`），不改 `ReadyJob` 欄位 | §4.6、§10.1 | c3 fixture 以 `serde_json::to_value(step)` 比對（`crates/thala-domain/tests/c3_next_step_truth.rs` L212），改 `ReadyJob` 會動到 M1 fixture |
+| G15 | C §4.9（改寫） | daemon 建 worktree 的契約以純函式 `worktree_intent_for(job, stage, claim, ship_candidate, root)` 表達（branch 命名 `thala/<claim>/<stage>/<attempt>`），不改 `ReadyJob` 欄位 | §4.6、§10.1 | c3 fixture 以 `serde_json::to_value(step)` 比對（`crates/thala-domain/tests/c3_next_step_truth.rs` L212），改 `ReadyJob` 會動到 M1 fixture |
 | G16 | B §12 | WP 結構：型別層先成一包；store schema 包只依賴 SQL 可與型別包平行；thala-git 只依賴 port trait；fixtures 三包平行 | §12 | 不採 B 的 `#[allow(dead_code)]` 空殼——`spec_types_are_whitelisted` 只比對 markdown 抽取集與常數，不需要 Rust 型別存在（`crates/thala-domain/tests/naming_lint.rs` L479–L515） |
 
 ### 0.4 合成紀錄：blockers 處置
@@ -148,7 +148,7 @@
 - 不改 `evidence_applicability` 四參數簽名（m1-spec §13.4 L1910 已裁決）；不在其內加 surface 優先序（L1942 已裁決 SubjectMismatch 優先）。
 - 不建人工介入表（m1-spec L78 歸 M2／M5，§18 M2 列未提及；§13.1 第 8 項）。
 - 不改 `ReadyJob` 欄位（c3 fixture 以 JSON 值比對）；daemon 的 worktree 需求以純函式表達（§10.1）。
-- 不以 `Merge`／`CreatePullRequest`／`CloseIssue`／`Archive` 的 live 實作為 M2 範圍：thala-git 對它們回 `Failed{ProviderRejected{code:"m2-not-implemented"}}`（M3 live GitHub）。
+- 不以 `Merge`／`CreatePullRequest`／`CloseIssue`／`Archive` 的 live 實作為 M2 範圍：thala-git 對它們回 `Failed{ProviderRejected{code:"m2-not-implemented"}}`（live forge 操作屬 M4，計畫 §18 L2154；M3 不接 forge）。
 - 不新增 `SnapshotKind` 變體（避免 `snapshots` 表第五次重建）；gate 定義來源以 `gates.source_commit` 表達。
 
 ---
@@ -1484,7 +1484,7 @@ M2 只做 schema、純狀態機、四條件判定、Cleanup Zero、candidate ref
 
 ### 10.1 兩階段登記（§17F.2）
 - 狀態機（`WorktreeRecord::apply`）：`Intended → Created → Deleted`；`CleanupFailed` 可在 Created 後重複出現。
-- daemon 契約（G15）：`worktree_intent_for(job, stage, claim, root)` 給出 path／branch／temp_ref；Builder stage 有 branch `thala/<claim>/<stage>/<attempt>`，其餘 ReadOnly。store 寫 intent 列與 `intended` 事件後 daemon 才建目錄；`created` 事件由 daemon 回報。
+- daemon 契約（G15）：`worktree_intent_for(job, stage, claim, ship_candidate, root)` 給出 path／branch／temp_ref；Builder stage 有 branch `thala/<claim>/<stage>/<attempt>`，其餘 ReadOnly。store 寫 intent 列與 `intended` 事件後 daemon 才建目錄；`created` 事件由 daemon 回報。
 - 中斷恢復決策（`classify_directory`，M2 只測決策）：`Intended` 無 `Created` → 目錄存在→補 `Created`、不存在→直接回收意圖（寫 `Deleted`）；目錄存在而無任何 intent 列 → `Keep{[NotRegistered]}`（不刪、`notifications` hint；B17）。測試 `s17f_2_intent_without_created_is_completed_or_recycled`、`s17f_2_directory_without_intent_is_kept_not_deleted`。
 - builder contract violation（L1681）：daemon 偵測屬 M3；domain 表達為 `FailureClass::BranchMutation`（M1 既有）→ `Recovery` 不重試同 attempt；測試 `s17f_2_unregistered_worktree_is_contract_violation`。
 - 同路徑／同 branch 同時只能有一個 live 登記（`worktrees_path_live`／`worktrees_branch_live` partial unique index；L2826）；刪除後可重用。測試 `constraints.rs::worktree_path_reusable_after_deleted`。

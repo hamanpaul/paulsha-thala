@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
@@ -97,15 +98,20 @@ fn write_fake_git(directory: &Path, script_body: &str) -> PathBuf {
     #[cfg(windows)]
     let path = directory.join(format!("fake-git-{sequence}.cmd"));
     #[cfg(unix)]
+    let script = format!("#!/bin/sh\n{script_body}\n");
+    #[cfg(windows)]
+    let script = format!("@echo off\r\n{script_body}\r\n");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(script.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::write(&path, format!("#!/bin/sh\n{script_body}\n")).unwrap();
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).unwrap();
     }
-    #[cfg(windows)]
-    fs::write(&path, format!("@echo off\r\n{script_body}\r\n")).unwrap();
     path
 }
 

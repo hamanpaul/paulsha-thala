@@ -1,9 +1,14 @@
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use thiserror::Error;
+
+const ETXTBSY_RAW_OS_ERROR: i32 = 26;
+const SPAWN_ATTEMPTS: usize = 5;
 
 #[path = "git_env.rs"]
 mod git_env;
@@ -92,15 +97,17 @@ impl GitCli {
     {
         let args = collect_args(args);
         let (mut command, _global_config) = self.command(&args, extra_env)?;
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| GitCliError::Command {
-                command: self.command_label(&args),
-                stderr: error.to_string(),
-            })?;
+        let mut child = with_etxtbsy_retry(|| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .map_err(|error| GitCliError::Command {
+            command: self.command_label(&args),
+            stderr: error.to_string(),
+        })?;
         child
             .stdin
             .take()
@@ -129,7 +136,7 @@ impl GitCli {
     {
         let args = collect_args(args);
         let (mut command, _global_config) = self.command(&args, extra_env)?;
-        command.output().map_err(|error| GitCliError::Command {
+        with_etxtbsy_retry(|| command.output()).map_err(|error| GitCliError::Command {
             command: self.command_label(&args),
             stderr: error.to_string(),
         })
@@ -171,6 +178,23 @@ impl GitCli {
     }
 }
 
+fn with_etxtbsy_retry<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 1..=SPAWN_ATTEMPTS {
+        match spawn() {
+            Err(error)
+                if error.raw_os_error() == Some(ETXTBSY_RAW_OS_ERROR)
+                    && attempt < SPAWN_ATTEMPTS =>
+            {
+                // A concurrent fork can briefly retain a script's write fd before exec,
+                // making Linux reject this spawn with ETXTBSY. Retry only that race.
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the final spawn attempt returns its result")
+}
+
 fn collect_args<I, S>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = S>,
@@ -202,7 +226,31 @@ fn version_is_supported(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::version_is_supported;
+    use std::cell::Cell;
+    use std::io;
+
+    use super::{version_is_supported, with_etxtbsy_retry, SPAWN_ATTEMPTS};
+
+    #[test]
+    fn spawn_retry_only_retries_etxtbsy_and_is_bounded() {
+        let attempts = Cell::new(0);
+        let error = with_etxtbsy_retry(|| {
+            attempts.set(attempts.get() + 1);
+            Err::<(), _>(io::Error::from_raw_os_error(26))
+        })
+        .expect_err("repeated ETXTBSY should eventually be returned");
+        assert_eq!(error.raw_os_error(), Some(26));
+        assert_eq!(attempts.get(), SPAWN_ATTEMPTS);
+
+        let attempts = Cell::new(0);
+        let error = with_etxtbsy_retry(|| {
+            attempts.set(attempts.get() + 1);
+            Err::<(), _>(io::Error::from_raw_os_error(2))
+        })
+        .expect_err("non-ETXTBSY errors should be returned immediately");
+        assert_eq!(error.raw_os_error(), Some(2));
+        assert_eq!(attempts.get(), 1);
+    }
 
     #[test]
     fn git_version_gate_accepts_238_and_newer() {

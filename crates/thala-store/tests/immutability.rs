@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::seeded;
+use common::{assert_constraint, seeded};
 use rusqlite::ffi::ErrorCode;
 use thala_store::immutability::{IMMUTABLE_TRIGGERS, INSERT_GUARD_TRIGGERS};
 use thala_store::schema::TRIGGERS;
@@ -512,6 +512,38 @@ const CASES: &[Case] = &[
     },
 ];
 
+const NEW_INSERT_CASES: &[Case] = &[
+    Case {
+        trigger: "process_tree_exits_requires_launched",
+        setup: "",
+        action: "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                VALUES ('job-1', 1, 'runtime-unlaunched', 'daemon', 'tree_exited', 20);",
+        needle: "C8: 未 launch 的 job 不能有退出紀錄",
+    },
+    Case {
+        trigger: "worktree_cleanup_failures_requires_deleted",
+        setup: "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+                VALUES ('wt-cleanup-pending', 'job-1', 1, 'claim-1', '/tmp/wt-cleanup-pending', 20);",
+        action: "INSERT INTO worktree_cleanup_failures(worktree_id, attempt_no, reason, observed_seq)
+                VALUES ('wt-cleanup-pending', 1, 'remove failed', 21);",
+        needle: "S8: 只有已記 deleted 的 worktree 才有實體刪除失敗紀錄",
+    },
+    Case {
+        trigger: "decisions_origin_known",
+        setup: "",
+        action: "INSERT INTO decisions(decision_id, claim_id, kind, content_json, origin, created_seq)
+                VALUES ('decision-origin-bad', 'claim-1', 'final_approval', '{}', 'unknown', 20);",
+        needle: "Q-23: decision origin 不在清單",
+    },
+    Case {
+        trigger: "git_operations_child_candidate_only_for_resync",
+        setup: "",
+        action: "INSERT INTO git_operations(operation_id, claim_id, kind, child_candidate_id, requested_seq)
+                VALUES ('operation-child-bad', 'claim-1', 'archive', 'cand-child', 20);",
+        needle: "m2-adv-08: 只有 resync 可預先指派子代 candidate",
+    },
+];
+
 #[test]
 fn every_update_or_delete_guard_aborts_with_its_own_message() {
     for case in CASES {
@@ -534,6 +566,55 @@ fn every_update_or_delete_guard_aborts_with_its_own_message() {
         assert!(
             msg.contains(case.needle),
             "[{}] expected message containing {:?}, got: {msg}",
+            case.trigger,
+            case.needle
+        );
+    }
+}
+
+#[test]
+fn every_new_insert_guard_aborts_with_its_own_message() {
+    let expected = [
+        "process_tree_exits_requires_launched",
+        "worktree_cleanup_failures_requires_deleted",
+        "decisions_origin_known",
+        "git_operations_child_candidate_only_for_resync",
+    ];
+    let actual = NEW_INSERT_CASES
+        .iter()
+        .map(|case| case.trigger)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        actual.len(),
+        NEW_INSERT_CASES.len(),
+        "duplicate insert guard case"
+    );
+    assert_eq!(actual, expected.into_iter().collect());
+
+    for case in NEW_INSERT_CASES {
+        assert!(
+            INSERT_GUARD_TRIGGERS.contains(&case.trigger),
+            "{} is not registered as an insert guard",
+            case.trigger
+        );
+        let conn = seeded();
+        if !case.setup.is_empty() {
+            conn.execute_batch(case.setup)
+                .unwrap_or_else(|error| panic!("[{}] setup failed: {error}", case.trigger));
+        }
+        let err = match conn.execute_batch(case.action) {
+            Ok(()) => panic!("[{}] insert was not blocked", case.trigger),
+            Err(error) => error,
+        };
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::ConstraintViolation),
+            "[{}] expected ConstraintViolation, got: {err}",
+            case.trigger
+        );
+        assert!(
+            err.to_string().contains(case.needle),
+            "[{}] expected message containing {:?}, got: {err}",
             case.trigger,
             case.needle
         );
@@ -586,11 +667,6 @@ fn replace_cannot_rewrite_historical_rows_by_primary_or_unique_conflict() {
             "INSERT OR REPLACE INTO candidates SELECT 'astra-candidate', claim_id, kind, tree_id, base_commit, work_diff_id, content_hash, artifact_type, spec_version, lineage_json, created_seq, accepted_seq, accepted_job_id, accepted_attempt, acceptance_json FROM candidates WHERE candidate_id = 'cand-1'",
             "SELECT count(*) FROM candidates WHERE candidate_id = 'cand-1'",
         ),
-        (
-            "job primary key",
-            "INSERT OR REPLACE INTO jobs SELECT job_id, attempt, claim_id, stage_id || '-replaced', persona, agent_harness, agent_model, shell, stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest, reservation_id, generation, state, is_current, terminal_collected, runtime_instance_id, pid, process_start_time, process_group_id, nonce, created_seq FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
-            "SELECT count(*) FROM jobs WHERE job_id = 'job-1' AND attempt = 1 AND stage_id = 'stage-1'",
-        ),
     ] {
         let conn = seeded();
         let result = conn.execute_batch(sql);
@@ -598,6 +674,144 @@ fn replace_cannot_rewrite_historical_rows_by_primary_or_unique_conflict() {
         let intact: i64 = conn.query_row(predicate, [], |row| row.get(0)).unwrap();
         assert_eq!(intact, 1, "REPLACE changed the {table} row");
     }
+
+    let conn = seeded();
+    let replace = conn.execute_batch(
+        "INSERT OR REPLACE INTO jobs (
+             job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+             stage_contract_digest, input_manifest_digest, input_manifest_json, skill_list_digest,
+             reservation_id, generation, state, is_current, terminal_collected,
+             runtime_instance_id, pid, process_start_time, process_group_id, nonce, created_seq
+         )
+         SELECT job_id, attempt, claim_id, stage_id || '-replaced', persona, agent_harness,
+                agent_model, shell, stage_contract_digest, input_manifest_digest,
+                input_manifest_json, skill_list_digest, reservation_id, generation, state,
+                is_current, terminal_collected, runtime_instance_id, pid, process_start_time,
+                process_group_id, nonce, created_seq
+         FROM jobs WHERE job_id = 'job-1' AND attempt = 1",
+    );
+    let err = replace.expect_err("REPLACE must not replace a historical job");
+    assert_constraint(&err, "V1: jobs append-only");
+    let intact: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE job_id = 'job-1' AND attempt = 1 AND stage_id = 'stage-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(intact, 1, "REPLACE changed the job row");
+}
+
+#[test]
+fn jobs_state_forward_only_allows_progress_and_same_state_updates() {
+    let conn = seeded();
+    conn.execute_batch(
+        "UPDATE jobs SET state = 'launched' WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .expect("ready to launched is allowed");
+    conn.execute_batch(
+        "UPDATE jobs SET state = 'launched' WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .expect("same-state launched update is allowed");
+    conn.execute_batch(
+        "UPDATE jobs SET state = 'terminal' WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .expect("launched to terminal is allowed");
+    conn.execute_batch(
+        "UPDATE jobs SET state = 'terminal' WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .expect("same-state terminal update is allowed");
+}
+
+#[test]
+fn jobs_runtime_columns_allow_first_write_and_reject_each_overwrite() {
+    let initial_write = seeded();
+    initial_write
+        .execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-first', pid = 101,
+                             process_start_time = 202, process_group_id = 303,
+                             nonce = 'nonce-first', launched_unix = 404
+             WHERE job_id = 'job-1' AND attempt = 1;",
+        )
+        .expect("initial runtime envelope write is allowed");
+
+    for assignment in [
+        "runtime_instance_id = 'runtime-second'",
+        "pid = 102",
+        "process_start_time = 203",
+        "process_group_id = 304",
+        "nonce = 'nonce-second'",
+        "launched_unix = 405",
+    ] {
+        let conn = seeded();
+        conn.execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-first', pid = 101,
+                             process_start_time = 202, process_group_id = 303,
+                             nonce = 'nonce-first', launched_unix = 404
+             WHERE job_id = 'job-1' AND attempt = 1;",
+        )
+        .expect("initial runtime envelope write is allowed");
+        let sql = format!("UPDATE jobs SET {assignment} WHERE job_id = 'job-1' AND attempt = 1;");
+        let err = conn
+            .execute_batch(&sql)
+            .expect_err("runtime envelope fields are immutable after first write");
+        assert_constraint(&err, "C8: runtime envelope 只能寫一次");
+    }
+}
+
+#[test]
+fn jobs_terminal_collected_requires_result_and_cannot_be_reversed() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance, terminal_exit)
+         VALUES ('job-1', 1, 20, '{}', 'completed', 'applied', 0);",
+    )
+    .expect("result setup");
+    conn.execute_batch(
+        "UPDATE jobs SET terminal_collected = 1 WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .expect("0 to 1 is allowed when a result exists");
+    conn.execute_batch(
+        "UPDATE jobs SET terminal_collected = 1 WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .expect("same-value update is allowed");
+    let err = conn
+        .execute_batch(
+            "UPDATE jobs SET terminal_collected = 0 WHERE job_id = 'job-1' AND attempt = 1;",
+        )
+        .expect_err("terminal collection cannot be reversed");
+    assert_constraint(&err, "C8: terminal 收取需先有結果且不可撤回");
+}
+
+#[test]
+fn answer_requests_outcome_requires_one_complete_immutable_update() {
+    for action in [
+        "UPDATE answer_requests SET outcome = NULL, processed_seq = 21 WHERE request_id = 'answer-once'",
+        "UPDATE answer_requests SET outcome = 'applied', processed_seq = NULL WHERE request_id = 'answer-once'",
+        "UPDATE answer_requests SET outcome = 'applied', processed_seq = 21, claim_id = 'claim-2' WHERE request_id = 'answer-once'",
+        "UPDATE answer_requests SET outcome = 'applied', processed_seq = 21, question_json = '{\"changed\":true}' WHERE request_id = 'answer-once'",
+    ] {
+        let conn = seeded();
+        conn.execute_batch(
+            "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq)
+             VALUES ('answer-once', 'claim-1', '{}', '{}', 'main_agent_cli', 20);",
+        )
+        .expect("pending answer request setup");
+        let sql = format!("{action};");
+        let err = conn
+            .execute_batch(&sql)
+            .expect_err("incomplete or identity-changing answer update must be rejected");
+        assert_constraint(&err, "S7: 回答要求只能由未處理寫為已處理一次");
+    }
+
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq)
+         VALUES ('answer-once', 'claim-1', '{}', '{}', 'main_agent_cli', 20);
+         UPDATE answer_requests SET outcome = 'applied', processed_seq = 21
+         WHERE request_id = 'answer-once';",
+    )
+    .expect("one complete outcome write is allowed");
 }
 
 #[test]

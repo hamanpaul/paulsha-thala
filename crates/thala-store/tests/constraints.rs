@@ -140,33 +140,125 @@ fn job_result_isolation_check_accepts_only_declared_values() {
 }
 
 #[test]
-fn process_tree_exits_reason_check_rejects_unknown_daemon_reason() {
-    let conn = seeded();
-    conn.execute_batch(
-        "UPDATE jobs SET runtime_instance_id = 'runtime-check' WHERE job_id = 'job-1';",
-    )
-    .expect("runtime identity setup");
-    let manual_reason_error = conn
+fn process_tree_exits_reason_check_rejects_null_empty_unknown_and_accepts_daemon_reasons() {
+    for reason in ["NULL", "''", "'unknown_reason'"] {
+        let conn = seeded();
+        conn.execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-check' WHERE job_id = 'job-1';",
+        )
+        .expect("runtime identity setup");
+        let sql = format!(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-check', 'daemon', {reason}, 20);"
+        );
+        let err = conn
+            .execute_batch(&sql)
+            .expect_err("daemon reason must be non-empty and from the declared set");
+        assert_constraint(&err, "CHECK constraint failed");
+    }
+
+    let manual = seeded();
+    manual
+        .execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-manual' WHERE job_id = 'job-1';",
+        )
+        .expect("manual runtime identity setup");
+    let manual_reason_error = manual
         .execute(
             "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
-             VALUES ('job-1', 1, 'runtime-check', 'manual_recovery', '', 20)",
+             VALUES ('job-1', 1, 'runtime-manual', 'manual_recovery', '', 20)",
             [],
         )
         .expect_err("manual recovery reason cannot be empty");
     assert_constraint(&manual_reason_error, "CHECK constraint failed");
+
+    for reason in ["tree_exited", "runtime_instance_changed"] {
+        let conn = seeded();
+        conn.execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-valid' WHERE job_id = 'job-1';",
+        )
+        .expect("runtime identity setup");
+        conn.execute(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-valid', 'daemon', ?1, 20)",
+            [reason],
+        )
+        .unwrap_or_else(|error| panic!("declared daemon reason {reason} must be accepted: {error}"));
+    }
+}
+
+#[test]
+fn runtime_instances_source_check_accepts_only_declared_values() {
+    let conn = seeded();
     let err = conn
         .execute(
-            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
-             VALUES ('job-1', 1, 'runtime-check', 'daemon', 'unknown_reason', 20)",
+            "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+             VALUES ('runtime-invalid', 'unknown', 'epoch-a', 10, 20)",
             [],
         )
-        .expect_err("daemon reason must be from the declared set");
+        .expect_err("unknown runtime instance source must be rejected");
     assert_constraint(&err, "CHECK constraint failed");
-    conn.execute_batch(
-        "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
-         VALUES ('job-1', 1, 'runtime-check', 'daemon', 'tree_exited', 20);",
+
+    for source in ["injected", "boot_epoch"] {
+        conn.execute(
+            "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+             VALUES (?1, ?2, 'epoch-a', 10, 20)",
+            [format!("runtime-{source}"), source.to_string()],
+        )
+        .unwrap_or_else(|error| panic!("declared runtime source {source} must be accepted: {error}"));
+    }
+}
+
+#[test]
+fn job_cancel_requests_reason_kind_and_origin_checks_reject_unknown_values() {
+    for (reason_kind, origin) in [("unknown", "core"), ("timeout", "unknown")] {
+        let conn = seeded();
+        let err = conn
+            .execute(
+                "INSERT INTO job_cancel_requests(job_id, attempt, reason_kind, detail, origin, requested_seq)
+                 VALUES ('job-1', 1, ?1, 'cancel requested', ?2, 20)",
+                [reason_kind, origin],
+            )
+            .expect_err("unknown cancel reason kind or origin must be rejected");
+        assert_constraint(&err, "CHECK constraint failed");
+    }
+
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO job_cancel_requests(job_id, attempt, reason_kind, detail, origin, requested_seq)
+         VALUES ('job-1', 1, 'timeout', 'cancel requested', 'manual_recovery', 20)",
+        [],
     )
-    .expect("declared daemon reason is accepted");
+    .expect("declared cancel reason kind and origin are accepted");
+}
+
+#[test]
+fn answer_requests_outcome_check_rejects_unknown_value_and_accepts_null_or_known_values() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+             VALUES ('answer-invalid', 'claim-1', '{}', '{}', 'main_agent_cli', 20, 'unknown')",
+            [],
+        )
+        .expect_err("unknown answer outcome must be rejected");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-null', 'claim-1', '{}', '{}', 'main_agent_cli', 20, NULL);
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-applied', 'claim-1', '{}', '{}', 'main_agent_cli', 21, 'applied');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-question-not-open', 'claim-1', '{}', '{}', 'manual_recovery', 22, 'question_not_open');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-not-applicable', 'claim-1', '{}', '{}', 'manual_recovery', 23, 'answer_not_applicable');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-unsupported', 'claim-1', '{}', '{}', 'main_agent_cli', 24, 'unsupported');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-claim-closed', 'claim-1', '{}', '{}', 'main_agent_cli', 25, 'claim_closed');",
+    )
+    .expect("NULL and declared answer outcomes are accepted");
 }
 
 #[test]

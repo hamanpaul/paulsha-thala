@@ -37,7 +37,7 @@ CREATE TABLE process_tree_exits (
   PRIMARY KEY (job_id, attempt),
   FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt),
   CHECK (origin <> 'manual_recovery' OR (reason IS NOT NULL AND length(reason) > 0)),
-  CHECK (origin <> 'daemon' OR reason IN ('tree_exited','runtime_instance_changed'))
+  CHECK (origin <> 'daemon' OR (reason IS NOT NULL AND reason IN ('tree_exited','runtime_instance_changed')))
 );
 CREATE TABLE job_cancel_requests (
   job_id TEXT NOT NULL,
@@ -150,4 +150,3 @@ BEGIN SELECT RAISE(ABORT, 'Q-23: decision origin 不在清單'); END;
 CREATE TRIGGER git_operations_child_candidate_only_for_resync BEFORE INSERT ON git_operations
 WHEN NEW.child_candidate_id IS NOT NULL AND NEW.kind <> 'resync'
 BEGIN SELECT RAISE(ABORT, 'm2-adv-08: 只有 resync 可預先指派子代 candidate'); END;
-

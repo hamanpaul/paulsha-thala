@@ -978,11 +978,11 @@ fn pending_result_evidence_admissibility(
         if !evidence.accepted {
             continue;
         }
-        if reconciled.history_only.iter().any(|(job, mismatches)| {
-            job == &evidence.origin
-                && (mismatches.contains(&BindingMismatch::AgentModel)
-                    || mismatches.contains(&BindingMismatch::BuildId))
-        }) {
+        if reconciled
+            .history_only
+            .iter()
+            .any(|(job, _)| job == &evidence.origin)
+        {
             inadmissible.insert(evidence.id.clone());
             continue;
         }
@@ -996,14 +996,6 @@ fn pending_result_evidence_admissibility(
             continue;
         }
         let Some(origin) = facts.jobs.iter().find(|job| job.r#ref == evidence.origin) else {
-            if reconciled.history_only.iter().any(|(job, mismatches)| {
-                job == &evidence.origin && mismatches.contains(&BindingMismatch::JobId)
-            }) {
-                // An orphan result cannot be paired with an origin Job to re-adjudicate an
-                // already accepted evidence row. Reconciliation reports the orphan as
-                // HistoryOnlyResult; keep the accepted historical evidence intact.
-                continue;
-            }
             inadmissible.insert(evidence.id.clone());
             diagnostics.push(Diagnostic::NonApplicableEvidence {
                 evidence: evidence.id.clone(),
@@ -1035,6 +1027,59 @@ fn pending_result_evidence_admissibility(
         }
     }
     (inadmissible, diagnostics)
+}
+
+fn criterion_subject(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    criterion: &crate::spec::AcceptanceCriterion,
+) -> Option<EvidenceSubject> {
+    let mapping = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.acceptance_mapping.get(&criterion.id));
+    if is_integration_criterion(facts, mapping, &criterion.id) {
+        reconciled
+            .active_ship
+            .as_ref()
+            .or_else(|| completed_ship(facts, reconciled))
+            .map(|ship| EvidenceSubject::ShipCandidate(ship.id.clone()))
+    } else {
+        reconciled
+            .current_source
+            .as_ref()
+            .map(|candidate| EvidenceSubject::Candidate(candidate.clone()))
+    }
+}
+
+fn reviewer_evidence_for_current_criterion<'a>(
+    facts: &'a ClaimFacts,
+    reconciled: &Reconciled,
+    criterion: &crate::spec::AcceptanceCriterion,
+    inadmissible: &BTreeSet<EvidenceId>,
+) -> Vec<&'a Evidence> {
+    let Some(subject) = criterion_subject(facts, reconciled, criterion) else {
+        return Vec::new();
+    };
+    let current_surfaces = subject_surfaces(facts, reconciled, &subject);
+    let pins = facts
+        .plan
+        .as_ref()
+        .map(|plan| {
+            plan.gate_pins
+                .iter()
+                .map(GatePin::identity)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    reviewer_evidence_for_criterion(
+        facts,
+        criterion,
+        &subject,
+        &current_surfaces,
+        &pins,
+        inadmissible,
+    )
 }
 
 fn evaluate_criteria_with_diagnostics(
@@ -1080,13 +1125,8 @@ fn evaluate_criteria_with_diagnostics(
             diagnostics,
         );
     }
-    let ship = reconciled
-        .active_ship
-        .as_ref()
-        .or_else(|| completed_ship(facts, reconciled));
     let mut evaluations = Vec::new();
     for criterion in &facts.spec.acceptance_criteria {
-        let mapping = plan.acceptance_mapping.get(&criterion.id);
         match &criterion.verification {
             VerificationKind::GitSnapshot { kind } => {
                 if let Some(snapshot) = facts.snapshots.get(kind) {
@@ -1110,16 +1150,9 @@ fn evaluate_criteria_with_diagnostics(
             VerificationKind::MachineGate { .. } | VerificationKind::Review { .. } => {}
         }
 
+        let mapping = plan.acceptance_mapping.get(&criterion.id);
         let integration = is_integration_criterion(facts, mapping, &criterion.id);
-        let subject = if integration {
-            ship.map(|ship| EvidenceSubject::ShipCandidate(ship.id.clone()))
-        } else {
-            reconciled
-                .current_source
-                .as_ref()
-                .map(|candidate| EvidenceSubject::Candidate(candidate.clone()))
-        };
-        let Some(subject) = subject else {
+        let Some(subject) = criterion_subject(facts, reconciled, criterion) else {
             evaluations.push(AcceptanceCriterionEvaluation {
                 id: criterion.id.clone(),
                 verdict: CriterionVerdict::Missing,
@@ -1132,7 +1165,19 @@ fn evaluate_criteria_with_diagnostics(
             .iter()
             .map(|pin| pin.identity())
             .collect::<Vec<_>>();
-        let mut applicable = Vec::new();
+        // c2-lint: contract-match
+        let mut applicable = if matches!(criterion.verification, VerificationKind::Review { .. }) {
+            reviewer_evidence_for_criterion(
+                facts,
+                criterion,
+                &subject,
+                &current_surfaces,
+                &pins,
+                &inadmissible_pending_evidence,
+            )
+        } else {
+            Vec::new()
+        };
         let mut seen_evidence = facts
             .evidence
             .iter()
@@ -1159,6 +1204,37 @@ fn evaluate_criteria_with_diagnostics(
         let use_evidence_seq = evidence_order_sequence_complete(facts, &seen_evidence);
         seen_evidence.sort_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
         for evidence in seen_evidence {
+            // c2-lint: contract-match
+            if matches!(criterion.verification, VerificationKind::Review { .. }) {
+                if !applicable
+                    .iter()
+                    .any(|applicable| applicable.id == evidence.id)
+                {
+                    let applicability_subject = if LINEAGE_REUSE
+                        && !integration
+                        && evidence.subject != subject
+                        && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
+                    {
+                        &evidence.subject
+                    } else {
+                        &subject
+                    };
+                    let reason = match evidence_applicability(
+                        evidence,
+                        applicability_subject,
+                        &current_surfaces,
+                        &pins,
+                    ) {
+                        Applicability::NotApplicable(reason) => reason,
+                        Applicability::Applicable => NotApplicableReason::SubjectMismatch,
+                    };
+                    diagnostics.push(Diagnostic::NonApplicableEvidence {
+                        evidence: evidence.id.clone(),
+                        reason,
+                    });
+                }
+                continue;
+            }
             let applicability_subject = if LINEAGE_REUSE
                 && !integration
                 && evidence.subject != subject
@@ -1207,6 +1283,7 @@ fn evaluate_criteria_with_diagnostics(
             }
             usable.push(evidence);
         }
+        let use_evidence_seq = evidence_order_sequence_complete(facts, &usable);
         let latest =
             latest_evidence_by_identity(facts, &usable, |evidence| match evidence.producer {
                 EvidenceProducer::Gate { identity } => format!("gate:{identity:?}"),
@@ -1237,20 +1314,27 @@ fn evaluate_criteria_with_diagnostics(
             .collect::<Vec<_>>();
         let failed = latest
             .iter()
-            .find(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
-        let verdict = if required_reviews > 0 && passing_reviews.len() >= required_reviews {
-            CriterionVerdict::Satisfied {
-                evidence: passing_reviews.last().expect("review count met").id.clone(),
-            }
-        } else if let Some(evidence) = failed {
+            .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }))
+            .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq));
+        let verdict = if let Some(evidence) = failed {
             CriterionVerdict::Failed {
                 evidence: evidence.id.clone(),
                 dispositions: evidence_dispositions(facts, evidence),
             }
+        } else if required_reviews > 0 && passing_reviews.len() >= required_reviews {
+            CriterionVerdict::Satisfied {
+                evidence: passing_reviews
+                    .iter()
+                    .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
+                    .expect("review count met")
+                    .id
+                    .clone(),
+            }
         } else if required_reviews == 0 {
             if let Some(evidence) = latest
                 .iter()
-                .rfind(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
+                .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
+                .max_by_key(|evidence| evidence_order(facts, evidence, use_evidence_seq))
             {
                 CriterionVerdict::Satisfied {
                     evidence: evidence.id.clone(),
@@ -1307,6 +1391,53 @@ fn latest_reviewer_evidence_by_identity<'a>(
     latest_evidence_by_identity(facts, evidence, |item| {
         reviewer_evidence_identity(facts, item, criterion)
     })
+}
+
+fn reviewer_evidence_for_criterion<'a>(
+    facts: &'a ClaimFacts,
+    criterion: &crate::spec::AcceptanceCriterion,
+    subject: &EvidenceSubject,
+    current_surfaces: &SubjectSurfaces,
+    pins: &[GateIdentity],
+    inadmissible: &BTreeSet<EvidenceId>,
+) -> Vec<&'a Evidence> {
+    let VerificationKind::Review { independence } = &criterion.verification else {
+        return Vec::new();
+    };
+    facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            if !evidence.accepted
+                || inadmissible.contains(&evidence.id)
+                || !evidence.criteria.contains(&criterion.id)
+                || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                || matches!(
+                    (&evidence.subject, &evidence.verdict),
+                    (
+                        EvidenceSubject::CandidatePair { .. },
+                        EvidenceVerdict::Preferred { .. }
+                    ) | (EvidenceSubject::Plan { .. }, _)
+                        | (EvidenceSubject::CandidatePair { .. }, _)
+                        | (_, EvidenceVerdict::Preferred { .. })
+                )
+            {
+                return false;
+            }
+            let applicability_subject = if LINEAGE_REUSE
+                && !matches!(subject, EvidenceSubject::ShipCandidate(_))
+                && evidence.subject != *subject
+                && evidence_subject_is_lineage_ancestor(facts, subject, &evidence.subject)
+            {
+                &evidence.subject
+            } else {
+                subject
+            };
+            evidence_applicability(evidence, applicability_subject, current_surfaces, pins)
+                == Applicability::Applicable
+                && review_is_independent(facts, applicability_subject, evidence, *independence)
+        })
+        .collect()
 }
 
 fn gate_implementation_diagnostic(
@@ -3391,19 +3522,23 @@ where
     Identity: Ord,
     Identify: Fn(&Evidence) -> Identity,
 {
+    let use_evidence_seq = evidence_order_sequence_complete(facts, evidence);
     let mut groups = BTreeMap::<Identity, Vec<&Evidence>>::new();
     for item in evidence {
         groups.entry(identify(item)).or_default().push(item);
     }
-    groups
+    let mut latest = groups
         .into_values()
         .filter_map(|group| {
-            let use_evidence_seq = evidence_order_sequence_complete(facts, &group);
             group
                 .into_iter()
                 .max_by_key(|item| evidence_order(facts, item, use_evidence_seq))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // `BTreeMap` groups by reviewer/gate identity. Restore the common chronology before callers
+    // select a representative across identities (for example Failed or Satisfied evidence).
+    latest.sort_by_key(|item| evidence_order(facts, item, use_evidence_seq));
+    latest
 }
 
 fn completed_ship<'a>(facts: &'a ClaimFacts, reconciled: &Reconciled) -> Option<&'a ShipCandidate> {
@@ -3747,71 +3882,47 @@ fn candidate_builder_job<'a>(
     }
 }
 
-pub(crate) fn reviewer_pass_count(
+fn reviewer_pass_count_for_criterion(
     facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    criterion: &crate::spec::AcceptanceCriterion,
     independence: IndependenceRequirement,
+    inadmissible: &BTreeSet<EvidenceId>,
 ) -> usize {
-    let Some(source) = current_source_from_facts(facts) else {
-        return 0;
-    };
-    let Some(candidate) = facts
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == source)
-    else {
-        return 0;
-    };
-    let current = SubjectSurfaces::new(
-        candidate
-            .surfaces(
-                facts
-                    .latest_spec
-                    .as_ref()
-                    .unwrap_or(&facts.spec)
-                    .content_digest(),
-            )
-            .surfaces,
-        facts.observed_seq,
-    );
-    let pins = facts
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.gate_pins
-                .iter()
-                .map(|pin| pin.identity())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let mut reviews = Vec::new();
-    for evidence in &facts.evidence {
-        let subject = EvidenceSubject::Candidate(source.clone());
-        let applicability_subject = if LINEAGE_REUSE
-            && evidence.subject != subject
-            && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-        {
-            &evidence.subject
-        } else {
-            &subject
-        };
-        if !evidence.accepted
-            || (evidence.subject != subject && applicability_subject == &subject)
-            || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-            || evidence_applicability(evidence, applicability_subject, &current, &pins)
-                != Applicability::Applicable
-            || !review_is_independent(facts, applicability_subject, evidence, independence)
-        {
-            continue;
-        }
-        reviews.push(evidence);
-    }
-    let latest_reviews = latest_reviewer_evidence_by_identity(facts, &reviews, None);
-    let passing_reviews = latest_reviews
+    let reviews =
+        reviewer_evidence_for_current_criterion(facts, reconciled, criterion, inadmissible);
+    let latest = latest_reviewer_evidence_by_identity(facts, &reviews, Some(criterion));
+    let passing = latest
         .into_iter()
         .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
         .cloned()
         .collect::<Vec<_>>();
-    crate::projection::independent_review_count(&passing_reviews, independence)
+    crate::projection::independent_review_count(&passing, independence)
+}
+
+pub(crate) fn reviewer_pass_count(
+    facts: &ClaimFacts,
+    independence: IndependenceRequirement,
+) -> usize {
+    let reconciled = reconcile_from_facts(facts);
+    let (inadmissible, _) = pending_result_evidence_admissibility(facts, &reconciled);
+    let counts = facts
+        .spec
+        .acceptance_criteria
+        .iter()
+        .filter(|criterion| matches!(criterion.verification, VerificationKind::Review { .. }))
+        .map(|criterion| {
+            reviewer_pass_count_for_criterion(
+                facts,
+                &reconciled,
+                criterion,
+                independence,
+                &inadmissible,
+            )
+        })
+        .collect::<Vec<_>>();
+    // §13.8 m2-adv-17 defines Reviews.satisfied as the lowest per-criterion Pass count.
+    counts.into_iter().min().unwrap_or_default()
 }
 
 fn evidence_dispositions(facts: &ClaimFacts, evidence: &Evidence) -> Vec<FindingDisposition> {
@@ -4329,68 +4440,74 @@ fn model_independent_for_stage(
     let Some(source) = source else {
         return true;
     };
-    let subject = EvidenceSubject::Candidate(source.clone());
-    let Some(candidate) = facts
-        .candidates
-        .iter()
-        .find(|candidate| &candidate.id == source)
-    else {
-        return true;
+    let reconciled = reconcile_from_facts(facts);
+    if reconciled.current_source.as_ref() != Some(source) {
+        return false;
+    }
+    let (inadmissible, _) = pending_result_evidence_admissibility(facts, &reconciled);
+    let required = match facts.workflow.params {
+        KindParams::CrossValidation {
+            required_independent_reviews,
+            ..
+        } => usize::from(required_independent_reviews),
+        _ => 1,
     };
-    let current_surfaces = SubjectSurfaces::new(
-        candidate
-            .surfaces(
-                facts
-                    .latest_spec
-                    .as_ref()
-                    .unwrap_or(&facts.spec)
-                    .content_digest(),
-            )
-            .surfaces,
-        facts.observed_seq,
-    );
-    let pins = facts
-        .plan
-        .as_ref()
-        .map(|plan| {
-            plan.gate_pins
-                .iter()
-                .map(GatePin::identity)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let applicable_reviews = facts
-        .evidence
+    let active_criteria = facts
+        .spec
+        .acceptance_criteria
         .iter()
-        .filter(|evidence| {
-            if !evidence.accepted || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-            {
-                return false;
-            }
-            let applicability_subject = if LINEAGE_REUSE
-                && evidence.subject != subject
-                && evidence_subject_is_lineage_ancestor(facts, &subject, &evidence.subject)
-            {
-                &evidence.subject
-            } else {
-                &subject
-            };
-            evidence_applicability(evidence, applicability_subject, &current_surfaces, &pins)
-                == Applicability::Applicable
+        .filter(|criterion| matches!(criterion.verification, VerificationKind::Review { .. }))
+        .filter(|criterion| {
+            matches!(
+                facts
+                    .plan
+                    .as_ref()
+                    .and_then(|plan| plan.acceptance_mapping.get(&criterion.id)),
+                Some(AcceptanceProducer::Stage(mapped_stage)) if mapped_stage == &stage.id
+            )
+        })
+        .filter(|criterion| {
+            let reviews = reviewer_evidence_for_current_criterion(
+                facts,
+                &reconciled,
+                criterion,
+                &inadmissible,
+            );
+            let latest = latest_reviewer_evidence_by_identity(facts, &reviews, Some(criterion));
+            let has_latest_failure = latest
+                .iter()
+                .any(|evidence| matches!(evidence.verdict, EvidenceVerdict::Fail { .. }));
+            let passing = latest
+                .iter()
+                .filter(|evidence| matches!(evidence.verdict, EvidenceVerdict::Pass))
+                .map(|evidence| (**evidence).clone())
+                .collect::<Vec<_>>();
+            let passing_count = crate::projection::independent_review_count(&passing, independence);
+            has_latest_failure || passing_count < required
         })
         .collect::<Vec<_>>();
-    let latest_reviews = latest_reviewer_evidence_by_identity(facts, &applicable_reviews, None);
-    !latest_reviews.iter().any(|evidence| {
-        matches!(evidence.verdict, EvidenceVerdict::Pass)
-            && match independence {
-                IndependenceRequirement::None => false,
-                IndependenceRequirement::DifferentAgentModel => {
-                    &evidence.provenance.agent_model == model
+    if active_criteria.is_empty() {
+        return false;
+    }
+    // A Review stage may serve multiple mapped criteria. Keep a model available when at least
+    // one still-short criterion lacks that model's latest Pass; a Pass on another criterion
+    // cannot suppress re-review.
+    active_criteria.iter().any(|criterion| {
+        let reviews =
+            reviewer_evidence_for_current_criterion(facts, &reconciled, criterion, &inadmissible);
+        let latest = latest_reviewer_evidence_by_identity(facts, &reviews, Some(criterion));
+        !latest.iter().any(|evidence| {
+            matches!(evidence.verdict, EvidenceVerdict::Pass)
+                && match independence {
+                    IndependenceRequirement::None => false,
+                    IndependenceRequirement::DifferentAgentModel => {
+                        &evidence.provenance.agent_model == model
+                    }
+                    IndependenceRequirement::DifferentHarness => {
+                        evidence.provenance.agent_model.harness == model.harness
+                    }
                 }
-                IndependenceRequirement::DifferentHarness => {
-                    evidence.provenance.agent_model.harness == model.harness
-                }
-            }
+        })
     })
 }
 
@@ -6226,10 +6343,13 @@ mod wp5_domain_rule_tests {
                 .into_iter()
                 .find(|item| item.id == AcceptanceCriterionId::from("AC-2"))
                 .expect("AC-2 evaluation exists");
-        assert!(matches!(
+        assert_eq!(
             evaluation.verdict,
-            CriterionVerdict::Satisfied { .. }
-        ));
+            CriterionVerdict::Failed {
+                evidence: reviewer_a_fail.id.clone(),
+                dispositions: Vec::new(),
+            }
+        );
 
         let source = current_source_from_facts(&facts).expect("current source exists");
         let review_stage = facts
@@ -6245,6 +6365,613 @@ mod wp5_domain_rule_tests {
             Some(&source),
             review_stage,
             &reviewer_a_fail.provenance.agent_model,
+        ));
+    }
+
+    #[test]
+    fn astra_m2_adv_12_cross_reviewer_verdict_selection_uses_sequence_order() {
+        let mut facts = workflow_facts(
+            WorkflowKind::CrossValidation,
+            KindParams::CrossValidation {
+                required_independent_reviews: 2,
+                independence: IndependenceRequirement::DifferentAgentModel,
+            },
+            1,
+        );
+        let criterion = AcceptanceCriterionId::from("AC-2");
+        let template = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence.criteria.contains(&criterion)
+                    && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+            })
+            .expect("fixture has reviewer evidence")
+            .clone();
+        facts.evidence.retain(|evidence| {
+            !(evidence.criteria.contains(&criterion)
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. }))
+        });
+
+        let mut earlier_a = template.clone();
+        earlier_a.id = EvidenceId::from("a-reviewer-earlier-fail");
+        earlier_a.origin.job = JobId::from("reviewer-a");
+        earlier_a.provenance.agent_model.model = "a-reviewer-model".into();
+        earlier_a.verdict = EvidenceVerdict::Fail {
+            findings: vec![crate::evidence::Finding {
+                id: "repair".into(),
+                disposition: FindingDisposition::Repair,
+            }],
+        };
+
+        let mut later_b = template.clone();
+        later_b.id = EvidenceId::from("z-reviewer-later-fail");
+        later_b.origin.job = JobId::from("reviewer-b");
+        later_b.provenance.agent_model.model = "z-reviewer-model".into();
+        later_b.verdict = EvidenceVerdict::Fail {
+            findings: vec![crate::evidence::Finding {
+                id: "spec".into(),
+                disposition: FindingDisposition::SpecIssue,
+            }],
+        };
+        facts.evidence.extend([earlier_a.clone(), later_b.clone()]);
+        facts.evidence_seq = BTreeMap::from([
+            (earlier_a.id.clone(), Seq(10)),
+            (later_b.id.clone(), Seq(20)),
+        ]);
+
+        let evaluate_and_derive = |facts: &ClaimFacts| {
+            let evaluation =
+                evaluate_criteria(facts, &reconcile_from_facts(facts), &definitions_ok())
+                    .into_iter()
+                    .find(|item| item.id == criterion)
+                    .expect("review criterion exists");
+            let (mut git, _, t0, _) = target_history();
+            git.tip = Some(t0.clone());
+            git.history.insert(t0);
+            let derivation = derive_next_step(facts, &git, &DeterministicFallback);
+            (evaluation, derivation)
+        };
+
+        let (evaluation, derivation) = evaluate_and_derive(&facts);
+        assert_eq!(
+            evaluation.verdict,
+            CriterionVerdict::Failed {
+                evidence: later_b.id.clone(),
+                dispositions: vec![FindingDisposition::SpecIssue],
+            }
+        );
+        let Derivation::Continue(step) = derivation else {
+            panic!("failed review keeps the claim open");
+        };
+        assert!(step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::AskMainAgent(Question::ApproveSpecChange { evidence })
+                if evidence == &later_b.id
+        )));
+
+        let mut pass_a = earlier_a.clone();
+        pass_a.id = EvidenceId::from("a-reviewer-seq-10-pass");
+        pass_a.verdict = EvidenceVerdict::Pass;
+        let mut pass_b = later_b.clone();
+        pass_b.id = EvidenceId::from("z-reviewer-seq-20-pass");
+        pass_b.verdict = EvidenceVerdict::Pass;
+        let mut passing_facts = facts.clone();
+        passing_facts.evidence.retain(|evidence| {
+            !(evidence.criteria.contains(&criterion)
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. }))
+        });
+        passing_facts
+            .evidence
+            .extend([pass_a.clone(), pass_b.clone()]);
+        passing_facts.evidence_seq =
+            BTreeMap::from([(pass_a.id.clone(), Seq(10)), (pass_b.id.clone(), Seq(20))]);
+        let latest_pass = evaluate_criteria(
+            &passing_facts,
+            &reconcile_from_facts(&passing_facts),
+            &definitions_ok(),
+        )
+        .into_iter()
+        .find(|item| item.id == criterion)
+        .expect("review criterion exists");
+        assert_eq!(
+            latest_pass.verdict,
+            CriterionVerdict::Satisfied {
+                evidence: pass_b.id.clone(),
+            }
+        );
+        passing_facts.evidence.reverse();
+        assert_eq!(
+            evaluate_criteria(
+                &passing_facts,
+                &reconcile_from_facts(&passing_facts),
+                &definitions_ok(),
+            )
+            .into_iter()
+            .find(|item| item.id == criterion)
+            .expect("review criterion exists"),
+            latest_pass
+        );
+
+        let mut permuted = facts.clone();
+        permuted.evidence.reverse();
+        assert_eq!(
+            evaluate_and_derive(&permuted),
+            (evaluation, Derivation::Continue(step))
+        );
+    }
+
+    #[test]
+    fn astra_m2_adv_12_review_admission_and_criterion_scope_match_projection_and_dispatch() {
+        #[derive(Clone, Copy)]
+        enum InvalidAdmission {
+            Subject,
+            Provenance,
+            BuildId,
+        }
+
+        for invalid in [
+            InvalidAdmission::Subject,
+            InvalidAdmission::Provenance,
+            InvalidAdmission::BuildId,
+        ] {
+            let mut facts = workflow_facts(
+                WorkflowKind::CrossValidation,
+                KindParams::CrossValidation {
+                    required_independent_reviews: 2,
+                    independence: IndependenceRequirement::DifferentAgentModel,
+                },
+                2,
+            );
+            let source = current_source_from_facts(&facts).expect("accepted source exists");
+            let source_candidate = facts
+                .candidates
+                .iter()
+                .find(|candidate| candidate.id == source)
+                .expect("source candidate exists")
+                .clone();
+            let other_candidate = facts
+                .candidates
+                .iter()
+                .find(|candidate| candidate.id != source)
+                .expect("second candidate exists")
+                .clone();
+            let criterion = AcceptanceCriterionId::from("AC-2");
+            let mut evidence = facts
+                .evidence
+                .iter()
+                .find(|evidence| {
+                    evidence.criteria.contains(&criterion)
+                        && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                })
+                .expect("fixture has reviewer evidence")
+                .clone();
+            facts
+                .evidence
+                .retain(|evidence| !matches!(evidence.producer, EvidenceProducer::Reviewer { .. }));
+
+            let reviewer_model = AgentModel {
+                harness: "review-harness".into(),
+                model: "origin-reviewer-model".into(),
+            };
+            let review_stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.id == StageId::from("review"))
+                .expect("review stage exists")
+                .clone();
+            let mut job = facts.jobs[0].clone();
+            job.r#ref = JobRef {
+                job: JobId::from("admission-reviewer-origin"),
+                attempt: 1,
+            };
+            job.stage = review_stage.id.clone();
+            job.persona = Persona::Reviewer;
+            job.agent_model = reviewer_model.clone();
+            job.stage_contract_digest = review_stage.contract_digest();
+            let input_candidate = if matches!(invalid, InvalidAdmission::Subject) {
+                &other_candidate
+            } else {
+                &source_candidate
+            };
+            job.input.candidate_input = Some(input_candidate.id.clone());
+            job.input.ship_candidate_input = None;
+            job.input.expected_build = Some(BuildId::of_candidate(&input_candidate.identity));
+            let runtime = crate::job::RuntimeEnvelope {
+                runtime_instance_id: "admission-reviewer-runtime".into(),
+                pid: 31,
+                process_start_time: 32,
+                process_group_id: 33,
+                nonce: "admission-reviewer-nonce".into(),
+            };
+            job.last_runtime_envelope = Some(runtime.clone());
+            job.state = JobState::Terminal { collected: true };
+
+            evidence.id = EvidenceId::from("admission-rejected-review-pass");
+            evidence.subject = EvidenceSubject::Candidate(source.clone());
+            evidence.origin = job.r#ref.clone();
+            evidence.provenance.agent_model = match invalid {
+                InvalidAdmission::Provenance => AgentModel {
+                    harness: "claimed-other-harness".into(),
+                    model: "claimed-other-model".into(),
+                },
+                _ => reviewer_model.clone(),
+            };
+            evidence.provenance.persona = Persona::Reviewer;
+            evidence.required_surfaces = source_candidate
+                .surfaces(
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest(),
+                )
+                .surfaces;
+
+            let actual_build = if matches!(invalid, InvalidAdmission::BuildId) {
+                Some(BuildId(Digest::of("wrong-build-id")))
+            } else {
+                Some(BuildId::of_candidate(&input_candidate.identity))
+            };
+            let result = JobResult {
+                binding: crate::job::JobResultBinding {
+                    job: job.r#ref.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    runtime_instance_id: runtime.runtime_instance_id,
+                    resolved_agent_model: reviewer_model.clone(),
+                    actual_build,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(500),
+                terminal_exit: Some(0),
+            };
+            facts.jobs.push(job);
+            facts.pending_results.push(result);
+            facts.evidence.push(evidence);
+            facts.authorization.allowed_agent_models = vec![reviewer_model.clone()];
+            facts.budgets.push(
+                crate::budget::Budget::new(
+                    crate::ids::BudgetId::from("admission-review-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                )
+                .unwrap(),
+            );
+
+            let reconciled = reconcile_from_facts(&facts);
+            let criterion_evaluation = evaluate_criteria(&facts, &reconciled, &definitions_ok())
+                .into_iter()
+                .find(|item| item.id == criterion)
+                .expect("review criterion exists");
+            assert_eq!(criterion_evaluation.verdict, CriterionVerdict::Missing);
+            assert_eq!(
+                reviewer_pass_count(&facts, IndependenceRequirement::DifferentAgentModel),
+                0
+            );
+            assert_eq!(
+                crate::projection::workflow_progress(&facts.workflow, &facts),
+                crate::projection::WorkflowProgress::Reviews {
+                    satisfied: 0,
+                    required: 2,
+                }
+            );
+            let review_stage = facts
+                .plan
+                .as_ref()
+                .unwrap()
+                .stages
+                .iter()
+                .find(|stage| stage.id == StageId::from("review"))
+                .unwrap();
+            assert!(model_independent_for_stage(
+                &facts,
+                Some(&source),
+                review_stage,
+                &reviewer_model,
+            ));
+
+            let (mut git, _, t0, _) = target_history();
+            git.tip = Some(t0.clone());
+            git.history.insert(t0);
+            let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("rejected review evidence leaves the claim open");
+            };
+            assert!(
+                step.actions().iter().any(|action| matches!(
+                    action,
+                    NextAction::ReadyJob(job)
+                        if job.stage == StageId::from("review") && job.agent_model == reviewer_model
+                )),
+                "actions: {:?}; producers: {:?}; scheduled: {:?}",
+                step.actions(),
+                step.trace.producers,
+                step.trace.scheduled
+            );
+        }
+    }
+
+    #[test]
+    fn astra_m2_adv_12_other_criterion_pass_does_not_block_current_review_dispatch() {
+        let mut facts = workflow_facts(
+            WorkflowKind::CrossValidation,
+            KindParams::CrossValidation {
+                required_independent_reviews: 2,
+                independence: IndependenceRequirement::DifferentAgentModel,
+            },
+            1,
+        );
+        let criterion_x = AcceptanceCriterionId::from("AC-2");
+        let criterion_y = AcceptanceCriterionId::from("AC-REVIEW-Y");
+        let review_criterion = facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|criterion| criterion.id == criterion_x)
+            .expect("review criterion exists")
+            .clone();
+        let mut second_criterion = review_criterion.clone();
+        second_criterion.id = criterion_y.clone();
+        facts.spec.acceptance_criteria.push(second_criterion);
+        let mapped_stage = facts.plan.as_ref().unwrap().acceptance_mapping[&criterion_x].clone();
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .acceptance_mapping
+            .insert(criterion_y.clone(), mapped_stage);
+
+        let template = facts
+            .evidence
+            .iter()
+            .find(|evidence| evidence.criteria.contains(&criterion_x))
+            .expect("fixture has AC-X evidence")
+            .clone();
+        let source = current_source_from_facts(&facts).expect("current source exists");
+        let current_surfaces = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == source)
+            .unwrap()
+            .surfaces(facts.spec.content_digest())
+            .surfaces;
+        facts
+            .evidence
+            .retain(|evidence| !matches!(evidence.producer, EvidenceProducer::Reviewer { .. }));
+        let mut a_pass_x = template.clone();
+        a_pass_x.id = EvidenceId::from("reviewer-a-pass-x");
+        a_pass_x.origin.job = JobId::from("reviewer-a-x-first");
+        a_pass_x.provenance.agent_model.model = "reviewer-a-model".into();
+        a_pass_x.criteria = BTreeSet::from([criterion_x.clone()]);
+        a_pass_x.subject = EvidenceSubject::Candidate(source.clone());
+        a_pass_x.required_surfaces = current_surfaces.clone();
+        a_pass_x.verdict = EvidenceVerdict::Pass;
+
+        let mut b_pass_x = a_pass_x.clone();
+        b_pass_x.id = EvidenceId::from("reviewer-b-pass-x");
+        b_pass_x.origin.job = JobId::from("reviewer-b-x");
+        b_pass_x.provenance.agent_model.model = "reviewer-b-model".into();
+
+        let mut a_fail_x = a_pass_x.clone();
+        a_fail_x.id = EvidenceId::from("reviewer-a-fail-x");
+        a_fail_x.origin.job = JobId::from("reviewer-a-x-retry");
+        a_fail_x.verdict = EvidenceVerdict::Fail {
+            findings: vec![crate::evidence::Finding {
+                id: "re-review-x".into(),
+                disposition: FindingDisposition::ReReview,
+            }],
+        };
+
+        let mut a_pass_y = a_pass_x.clone();
+        a_pass_y.id = EvidenceId::from("reviewer-a-pass-y");
+        a_pass_y.origin.job = JobId::from("reviewer-a-y");
+        a_pass_y.criteria = BTreeSet::from([criterion_y.clone()]);
+
+        let mut b_pass_y = b_pass_x.clone();
+        b_pass_y.id = EvidenceId::from("reviewer-b-pass-y");
+        b_pass_y.origin.job = JobId::from("reviewer-b-y");
+        b_pass_y.criteria = BTreeSet::from([criterion_y.clone()]);
+
+        facts.evidence.extend([
+            a_pass_x.clone(),
+            b_pass_x.clone(),
+            a_fail_x.clone(),
+            a_pass_y.clone(),
+            b_pass_y.clone(),
+        ]);
+        facts.evidence_seq = BTreeMap::from([
+            (a_pass_x.id.clone(), Seq(10)),
+            (b_pass_x.id.clone(), Seq(15)),
+            (a_fail_x.id.clone(), Seq(20)),
+            (a_pass_y.id.clone(), Seq(30)),
+            (b_pass_y.id.clone(), Seq(31)),
+        ]);
+        facts.authorization.allowed_agent_models = vec![
+            a_pass_x.provenance.agent_model.clone(),
+            b_pass_x.provenance.agent_model.clone(),
+        ];
+        facts.budgets.push(
+            crate::budget::Budget::new(
+                crate::ids::BudgetId::from("multi-review-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+        );
+
+        let reconciled = reconcile_from_facts(&facts);
+        let evaluations = evaluate_criteria(&facts, &reconciled, &definitions_ok());
+        assert!(
+            matches!(
+                evaluations
+                    .iter()
+                    .find(|item| item.id == criterion_x)
+                    .unwrap()
+                    .verdict,
+                CriterionVerdict::Failed { .. }
+            ),
+            "AC-X: {:?}; all: {:?}; source: {:?}",
+            evaluations
+                .iter()
+                .find(|item| item.id == criterion_x)
+                .unwrap(),
+            evaluations,
+            source
+        );
+        assert!(matches!(
+            evaluations
+                .iter()
+                .find(|item| item.id == criterion_y)
+                .unwrap()
+                .verdict,
+            CriterionVerdict::Satisfied { .. }
+        ));
+        assert_eq!(
+            crate::projection::workflow_progress(&facts.workflow, &facts),
+            crate::projection::WorkflowProgress::Reviews {
+                satisfied: 1,
+                required: 2,
+            }
+        );
+        let review_stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap();
+        assert!(model_independent_for_stage(
+            &facts,
+            Some(&source),
+            review_stage,
+            &a_pass_x.provenance.agent_model,
+        ));
+        let (mut git, _, t0, _) = target_history();
+        git.tip = Some(t0.clone());
+        git.history.insert(t0);
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("the claim still needs a reviewer for AC-X");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(job)
+                    if job.stage == StageId::from("review")
+                        && job.agent_model == a_pass_x.provenance.agent_model
+            )),
+            "actions: {:?}; producers: {:?}; scheduled: {:?}",
+            step.actions(),
+            step.trace.producers,
+            step.trace.scheduled
+        );
+    }
+
+    #[test]
+    fn astra_m2_adv_12_reviewer_eligibility_uses_only_stage_responsible_criteria() {
+        let mut facts = workflow_facts(
+            WorkflowKind::CrossValidation,
+            KindParams::CrossValidation {
+                required_independent_reviews: 2,
+                independence: IndependenceRequirement::DifferentAgentModel,
+            },
+            1,
+        );
+        let criterion_x = AcceptanceCriterionId::from("AC-2");
+        let criterion_y = AcceptanceCriterionId::from("AC-REVIEW-Y");
+        let mut criterion_y_value = facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .find(|criterion| criterion.id == criterion_x)
+            .expect("review criterion exists")
+            .clone();
+        criterion_y_value.id = criterion_y.clone();
+        facts.spec.acceptance_criteria.push(criterion_y_value);
+
+        let plan = facts.plan.as_mut().unwrap();
+        let review_stage = plan
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .expect("review stage exists")
+            .clone();
+        let mut other_review_stage = review_stage.clone();
+        other_review_stage.id = StageId::from("review-y");
+        plan.stages.push(other_review_stage);
+        plan.acceptance_mapping.insert(
+            criterion_y.clone(),
+            AcceptanceProducer::Stage(StageId::from("review-y")),
+        );
+
+        let template = facts
+            .evidence
+            .iter()
+            .find(|evidence| evidence.criteria.contains(&criterion_x))
+            .expect("fixture has review evidence")
+            .clone();
+        let source = current_source_from_facts(&facts).expect("current source exists");
+        let current_surfaces = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == source)
+            .unwrap()
+            .surfaces(facts.spec.content_digest())
+            .surfaces;
+        facts
+            .evidence
+            .retain(|evidence| !matches!(evidence.producer, EvidenceProducer::Reviewer { .. }));
+        let model_a = crate::authorization::AgentModel {
+            harness: "review-harness-a".into(),
+            model: "reviewer-a".into(),
+        };
+        let model_b = crate::authorization::AgentModel {
+            harness: "review-harness-b".into(),
+            model: "reviewer-b".into(),
+        };
+        let mut a_pass_x = template.clone();
+        a_pass_x.id = EvidenceId::from("stage-x-a-pass");
+        a_pass_x.origin.job = JobId::from("stage-x-a");
+        a_pass_x.provenance.agent_model = model_a.clone();
+        a_pass_x.provenance.workflow_kind = WorkflowKind::CrossValidation;
+        a_pass_x.criteria = BTreeSet::from([criterion_x]);
+        a_pass_x.subject = EvidenceSubject::Candidate(source.clone());
+        a_pass_x.required_surfaces = current_surfaces.clone();
+        let mut b_pass_y = a_pass_x.clone();
+        b_pass_y.id = EvidenceId::from("stage-y-b-pass");
+        b_pass_y.origin.job = JobId::from("stage-y-b");
+        b_pass_y.provenance.agent_model = model_b.clone();
+        b_pass_y.criteria = BTreeSet::from([criterion_y]);
+        facts.evidence.extend([a_pass_x, b_pass_y]);
+        facts.evidence_seq = BTreeMap::from([
+            (EvidenceId::from("stage-x-a-pass"), Seq(10)),
+            (EvidenceId::from("stage-y-b-pass"), Seq(20)),
+        ]);
+        facts.authorization.allowed_agent_models = vec![model_a.clone(), model_b];
+
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap();
+        assert!(!model_independent_for_stage(
+            &facts,
+            Some(&source),
+            stage,
+            &model_a,
         ));
     }
 
@@ -6500,7 +7227,7 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
-    fn m2_cross_validation_failure_does_not_erase_another_reviewers_latest_pass() {
+    fn later_independent_review_failure_overrides_earlier_cross_validation_passes() {
         let mut facts = workflow_facts(
             WorkflowKind::CrossValidation,
             KindParams::CrossValidation {
@@ -6540,7 +7267,10 @@ mod wp5_domain_rule_tests {
                 .unwrap();
         assert_eq!(
             evaluation.verdict,
-            CriterionVerdict::Satisfied { evidence: pass_id }
+            CriterionVerdict::Failed {
+                evidence: failed.id,
+                dispositions: Vec::new(),
+            }
         );
     }
 

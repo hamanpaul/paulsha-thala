@@ -12,12 +12,29 @@ use thala_daemon::platform::{windows_job, windows_pipe};
 const HELPER_MODE: &str = "THALA_WINDOWS_SPIKE_HELPER_MODE";
 const HELPER_JOB_NAME: &str = "THALA_WINDOWS_SPIKE_JOB_NAME";
 const HELPER_MARKER: &str = "THALA_WINDOWS_SPIKE_MARKER";
+const HELPER_WRAPPER_MARKER: &str = "THALA_WINDOWS_SPIKE_WRAPPER_MARKER";
 
-struct JobGuard(std::os::windows::io::OwnedHandle);
+struct JobGuard(Option<std::os::windows::io::OwnedHandle>);
+
+impl JobGuard {
+    fn new(handle: std::os::windows::io::OwnedHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn handle(&self) -> &std::os::windows::io::OwnedHandle {
+        self.0.as_ref().expect("Job Object handle is open")
+    }
+
+    fn close(mut self) {
+        drop(self.0.take());
+    }
+}
 
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        let _ = windows_job::terminate_job_object(&self.0, 1);
+        if let Some(job) = &self.0 {
+            let _ = windows_job::terminate_job_object(job, 1);
+        }
     }
 }
 
@@ -30,6 +47,7 @@ fn unique_name(prefix: &str) -> String {
 }
 
 fn helper_command(mode: &str, job_name: &str, marker: &std::path::Path) -> Command {
+    let wrapper_marker = marker.with_file_name("wrapper.pid");
     let mut command = Command::new(std::env::current_exe().expect("test executable path"));
     command
         .args([
@@ -40,7 +58,8 @@ fn helper_command(mode: &str, job_name: &str, marker: &std::path::Path) -> Comma
         ])
         .env(HELPER_MODE, mode)
         .env(HELPER_JOB_NAME, job_name)
-        .env(HELPER_MARKER, marker);
+        .env(HELPER_MARKER, marker)
+        .env(HELPER_WRAPPER_MARKER, wrapper_marker);
     command
 }
 
@@ -69,6 +88,42 @@ fn wait_for_child(child: &mut Child, timeout: Duration) -> std::process::ExitSta
     }
 }
 
+fn wait_for_empty_job(job: &std::os::windows::io::OwnedHandle, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if windows_job::active_processes(job).expect("query active process count") == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Job Object did not become empty");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn assert_named_job_is_gone(job_name: &str) {
+    // The kernel removes the name when the last handle closes; terminated processes release
+    // their inherited handles during process rundown, which can trail the job's active-process
+    // count reaching zero. Poll (as the daemon's exit detection does) instead of a single probe.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        match windows_job::open_named_job_object(job_name) {
+            Ok(handle) => {
+                drop(handle);
+                assert!(
+                    Instant::now() < deadline,
+                    "Job Object name remained 10s after every process and handle exited"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(
+        error.raw_os_error(),
+        Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32),
+        "the exited Job Object must reopen as ERROR_FILE_NOT_FOUND"
+    );
+}
+
 fn run_pwsh(script: &str) -> Output {
     Command::new("pwsh")
         .args([
@@ -93,9 +148,9 @@ fn windows_spike_windows_job_object_reopen_by_name_after_creator_exit() {
     let status = wait_for_child(&mut creator, Duration::from_secs(10));
     assert!(status.success(), "creator helper failed with {status}");
 
-    // The creator and self-assigning wrapper have exited. A surviving worker
-    // must keep the named Job Object openable without KILL_ON_JOB_CLOSE.
-    let job = JobGuard(
+    // The creator and self-assigning wrapper have exited. The surviving worker
+    // must hold an inherited Job Object handle so the name remains openable.
+    let job = JobGuard::new(
         windows_job::open_named_job_object(&job_name)
             .expect("reopen named Job Object after creator and wrapper exit"),
     );
@@ -104,14 +159,82 @@ fn windows_spike_windows_job_object_reopen_by_name_after_creator_exit() {
         .parse()
         .expect("worker PID marker is a u32");
     assert!(
-        windows_job::active_processes(&job.0).expect("query active process count") > 0,
+        windows_job::active_processes(job.handle()).expect("query active process count") > 0,
         "surviving worker must keep the Job Object populated"
     );
     assert!(
-        windows_job::process_id_is_in_job(worker_pid, &job.0)
+        windows_job::process_id_is_in_job(worker_pid, job.handle())
             .expect("query worker Job Object membership"),
         "worker must remain in the named Job Object"
     );
+    windows_job::terminate_job_object(job.handle(), 1).expect("terminate worker Job Object");
+    wait_for_empty_job(job.handle(), Duration::from_secs(10));
+    job.close();
+    assert_named_job_is_gone(&job_name);
+}
+
+#[test]
+fn windows_spike_windows_job_object_reopen_after_wrapper_killed_first() {
+    let temp = tempdir().expect("temporary directory");
+    let job_name = unique_name("wrapper-killed-first");
+    let marker = temp.path().join("worker.pid");
+    let wrapper_marker = temp.path().join("wrapper.pid");
+    let mut creator = helper_command("creator-waiting", &job_name, &marker)
+        .spawn()
+        .expect("spawn Job Object creator helper");
+
+    let worker_pid: u32 = wait_for_file(&marker, Duration::from_secs(10))
+        .trim()
+        .parse()
+        .expect("worker PID marker is a u32");
+    let wrapper_pid: u32 = wait_for_file(&wrapper_marker, Duration::from_secs(10))
+        .trim()
+        .parse()
+        .expect("wrapper PID marker is a u32");
+
+    // Verify both processes entered the Job Object, then close the test's probe
+    // handle so it cannot keep the object name alive during the kill sequence.
+    let probe = windows_job::open_named_job_object(&job_name)
+        .expect("open Job Object while creator and wrapper are alive");
+    assert!(
+        windows_job::process_id_is_in_job(wrapper_pid, &probe)
+            .expect("query wrapper Job Object membership"),
+        "wrapper must self-assign before spawning the worker"
+    );
+    assert!(
+        windows_job::process_id_is_in_job(worker_pid, &probe)
+            .expect("query worker Job Object membership"),
+        "worker must be in the same Job Object as its wrapper"
+    );
+    drop(probe);
+
+    // First remove the creator's handle, then terminate the wrapper. Only the
+    // worker's inherited handle can keep this Job Object name available.
+    creator.kill().expect("terminate Job Object creator");
+    let creator_status = wait_for_child(&mut creator, Duration::from_secs(10));
+    assert!(
+        !creator_status.success(),
+        "creator should have been terminated before the wrapper"
+    );
+    windows_job::terminate_process_id(wrapper_pid, 1).expect("terminate wrapper process");
+
+    let job = JobGuard::new(
+        windows_job::open_named_job_object(&job_name)
+            .expect("worker's inherited handle keeps the Job Object named after wrapper death"),
+    );
+    assert!(
+        windows_job::active_processes(job.handle()).expect("query active process count") > 0,
+        "worker must still be alive after its wrapper is terminated"
+    );
+    assert!(
+        windows_job::process_id_is_in_job(worker_pid, job.handle())
+            .expect("query worker Job Object membership"),
+        "worker must remain in the named Job Object after wrapper death"
+    );
+    windows_job::terminate_job_object(job.handle(), 1).expect("terminate remaining Job Object");
+    wait_for_empty_job(job.handle(), Duration::from_secs(10));
+    job.close();
+    assert_named_job_is_gone(&job_name);
 }
 
 #[test]
@@ -184,8 +307,9 @@ fn windows_spike_windows_wrapper_self_assign_before_spawn() {
     let temp = tempdir().expect("temporary directory");
     let job_name = unique_name("self-assign");
     let marker = temp.path().join("worker.pid");
-    let job =
-        JobGuard(windows_job::create_named_job_object(&job_name).expect("create named Job Object"));
+    let job = JobGuard::new(
+        windows_job::create_named_job_object(&job_name).expect("create named Job Object"),
+    );
     let mut wrapper = helper_command("self-assign", &job_name, &marker)
         .spawn()
         .expect("spawn wrapper helper");
@@ -195,21 +319,21 @@ fn windows_spike_windows_wrapper_self_assign_before_spawn() {
         .expect("worker PID marker is a u32");
 
     assert!(
-        windows_job::process_id_is_in_job(wrapper.id(), &job.0)
+        windows_job::process_id_is_in_job(wrapper.id(), job.handle())
             .expect("query wrapper Job Object membership"),
         "wrapper must assign itself before spawning its child"
     );
     assert!(
-        windows_job::process_id_is_in_job(worker_pid, &job.0)
+        windows_job::process_id_is_in_job(worker_pid, job.handle())
             .expect("query child Job Object membership"),
         "a child spawned after self-assignment must inherit Job Object membership"
     );
     assert!(
-        windows_job::active_processes(&job.0).expect("query active process count") >= 2,
+        windows_job::active_processes(job.handle()).expect("query active process count") >= 2,
         "wrapper and child must both be in the Job Object"
     );
 
-    windows_job::terminate_job_object(&job.0, 1).expect("terminate Job Object tree");
+    windows_job::terminate_job_object(job.handle(), 1).expect("terminate Job Object tree");
     let status = wait_for_child(&mut wrapper, Duration::from_secs(10));
     assert!(
         !status.success(),
@@ -233,6 +357,9 @@ fn windows_spike_job_helper() {
     let marker = std::path::PathBuf::from(
         std::env::var_os(HELPER_MARKER).expect("helper marker path is required"),
     );
+    let wrapper_marker = std::path::PathBuf::from(
+        std::env::var_os(HELPER_WRAPPER_MARKER).expect("wrapper marker path is required"),
+    );
 
     match mode.as_str() {
         "creator" => {
@@ -241,7 +368,19 @@ fn windows_spike_job_helper() {
             let mut wrapper = helper_command("worker", &job_name, &marker)
                 .spawn()
                 .expect("spawn wrapper helper");
+            fs::write(&wrapper_marker, wrapper.id().to_string()).expect("write wrapper PID marker");
             let status = wait_for_child(&mut wrapper, Duration::from_secs(10));
+            assert!(status.success(), "wrapper helper failed with {status}");
+            drop(job);
+        }
+        "creator-waiting" => {
+            let job = windows_job::create_named_job_object(&job_name)
+                .expect("create Job Object in creator helper");
+            let mut wrapper = helper_command("worker-waiting", &job_name, &marker)
+                .spawn()
+                .expect("spawn long-running wrapper helper");
+            fs::write(&wrapper_marker, wrapper.id().to_string()).expect("write wrapper PID marker");
+            let status = wait_for_child(&mut wrapper, Duration::from_secs(60));
             assert!(status.success(), "wrapper helper failed with {status}");
             drop(job);
         }
@@ -249,11 +388,26 @@ fn windows_spike_job_helper() {
             let job = windows_job::open_named_job_object(&job_name)
                 .expect("open Job Object in wrapper helper");
             windows_job::assign_current_process(&job).expect("wrapper self-assignment");
+            windows_job::make_job_object_handle_inheritable(&job)
+                .expect("make wrapper Job Object handle inheritable by the shell");
             let worker = Command::new("cmd.exe")
-                .args(["/d", "/c", "ping -n 12 127.0.0.1 >nul"])
+                .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
                 .spawn()
                 .expect("spawn surviving worker");
             fs::write(marker, worker.id().to_string()).expect("write worker PID marker");
+        }
+        "worker-waiting" => {
+            let job = windows_job::open_named_job_object(&job_name)
+                .expect("open Job Object in wrapper helper");
+            windows_job::assign_current_process(&job).expect("wrapper self-assignment");
+            windows_job::make_job_object_handle_inheritable(&job)
+                .expect("make wrapper Job Object handle inheritable by the shell");
+            let worker = Command::new("cmd.exe")
+                .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn surviving worker");
+            fs::write(&marker, worker.id().to_string()).expect("write worker PID marker");
+            thread::sleep(Duration::from_secs(60));
         }
         "self-assign" => {
             let job = windows_job::open_named_job_object(&job_name)

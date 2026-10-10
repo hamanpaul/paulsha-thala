@@ -52,27 +52,21 @@ fn raw_git(fixture: &RepoFixture, args: &[&str]) -> Output {
 
 fn control_script(directory: &Path, name: &str, marker: &Path, output: &str) -> PathBuf {
     let path = directory.join(name);
+    let marker = marker
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', "'\\''");
+    fs::write(
+        &path,
+        format!("#!/bin/sh\nprintf '%s\\n' '{name}' >> '{marker}'\n{output}\n"),
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        fs::write(
-            &path,
-            format!("#!/bin/sh\nprintf '%s\\n' '{name}' >> '{marker}'\n{output}\n"),
-        )
-        .unwrap();
         let mut permissions = fs::metadata(&path).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).unwrap();
-    }
-    #[cfg(windows)]
-    {
-        let marker = marker.to_string_lossy();
-        fs::write(
-            &path,
-            format!("@echo off\r\necho {name}>>\"{marker}\"\r\n{output}\r\n"),
-        )
-        .unwrap();
     }
     path
 }
@@ -649,7 +643,6 @@ fn git_tracked_file_baseline_reads_worktree_bytes_without_filters() {
     let textconv_marker = probes.path().join("textconv.txt");
     let hook_marker = probes.path().join("hook.txt");
     let fsmonitor_marker = probes.path().join("fsmonitor.txt");
-    #[cfg(unix)]
     let (clean_body, smudge_body, process_body, textconv_body, diff_body, fsmonitor_body) = (
         "cat",
         "cat",
@@ -658,9 +651,6 @@ fn git_tracked_file_baseline_reads_worktree_bytes_without_filters() {
         "exit 0",
         "printf '2\\n'",
     );
-    #[cfg(windows)]
-    let (clean_body, smudge_body, process_body, textconv_body, diff_body, fsmonitor_body) =
-        ("", "", "exit /b 1", "", "exit /b 0", "echo 2");
     let clean = control_script(probes.path(), "clean-probe", &clean_marker, clean_body);
     let smudge = control_script(probes.path(), "smudge-probe", &smudge_marker, smudge_body);
     let process = control_script(

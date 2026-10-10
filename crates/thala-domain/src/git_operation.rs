@@ -1,4 +1,4 @@
-use crate::ids::{ClaimId, OperationId, Seq, ShipCandidateId, WorkDiffId};
+use crate::ids::{CandidateId, ClaimId, OperationId, Seq, ShipCandidateId, WorkDiffId};
 use crate::ids::{CommitId, TreeId};
 use crate::ports::{GitHistoryPort, Relation};
 use crate::ship_candidate::{MergeStrategy, ShipBinding, ShipCandidate, TargetTip};
@@ -65,6 +65,8 @@ pub struct GitOperation {
     pub strategy: Option<MergeStrategy>,
     pub expected_result: Option<ExpectedResult>,
     pub ship_candidate: Option<ShipCandidateId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateId>,
     pub requested_seq: Seq,
     pub result: Option<GitOperationResult>,
 }
@@ -80,6 +82,7 @@ impl GitOperation {
             strategy: Some(binding.strategy()),
             expected_result: Some(binding.expected_result().clone()),
             ship_candidate: Some(binding.ship_candidate().clone()),
+            candidate: None,
             requested_seq: seq,
             result: None,
         }
@@ -458,9 +461,28 @@ mod tests {
             strategy: Some(MergeStrategy::Squash),
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tested-tree"))),
             ship_candidate: Some(ShipCandidateId::from("ship")),
+            candidate: None,
             requested_seq: Seq(2),
             result,
         }
+    }
+
+    #[test]
+    fn git_operation_candidate_field_is_additive_and_omitted_when_absent() {
+        let mut value = serde_json::to_value(operation(None)).unwrap();
+        assert!(value.get("candidate").is_none());
+        value.as_object_mut().unwrap().remove("candidate");
+        let decoded: GitOperation = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.candidate, None);
+
+        let mut operation = operation(None);
+        operation.candidate = Some(CandidateId::from("candidate-a"));
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded["candidate"], serde_json::json!("candidate-a"));
+        assert_eq!(
+            serde_json::from_value::<GitOperation>(encoded).unwrap(),
+            operation
+        );
     }
 
     #[test]

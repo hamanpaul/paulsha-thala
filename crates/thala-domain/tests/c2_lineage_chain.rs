@@ -18,7 +18,7 @@ use thala_domain::evidence::{
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::{Gate, GateIdentity};
 use thala_domain::git_operation::{
-    GitOperation, GitOperationKind, GitOperationResult, ResyncReceipt,
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult, ResyncReceipt,
 };
 use thala_domain::ids::{
     AcceptanceCriterionId, CandidateId, CommitId, DecisionId, EvidenceId, GateId, GateRevision,
@@ -34,7 +34,7 @@ use thala_domain::next_step::{
 };
 use thala_domain::persona::Persona;
 use thala_domain::plan::{AcceptanceProducer, GatePin, StageInput, StageOutput};
-use thala_domain::ports::DeterministicFallback;
+use thala_domain::ports::{DeterministicFallback, GitHistoryPort};
 use thala_domain::ship_candidate::{
     approval_applicability, ApprovalApplicability, MergeStrategy, ShipCandidate, TargetTip,
 };
@@ -147,7 +147,11 @@ fn assert_resync_both_paths(
 }
 
 fn add_source_candidate_ref(facts: &mut ClaimFacts, source_commit: &CommitId) {
-    let candidate = facts.candidates[0].id.clone();
+    let source = &facts.candidates[0];
+    let candidate = source.id.clone();
+    let CandidateIdentity::Git { tree, .. } = &source.identity else {
+        panic!("source candidate is Git")
+    };
     let operation_id = OperationId::from("c2-source-candidate-ref");
     facts.git_operations.push(GitOperation {
         id: operation_id.clone(),
@@ -156,8 +160,9 @@ fn add_source_candidate_ref(facts: &mut ClaimFacts, source_commit: &CommitId) {
         expected_source: Some(source_commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
+        candidate: Some(candidate.clone()),
         requested_seq: Seq(facts.observed_seq.0 + 1),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -218,6 +223,7 @@ fn add_resync_result(
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 9),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -568,6 +574,39 @@ fn c2_1336_verify_on_resync_candidate_is_dispatchable() {
                 GitOperationKind::Resync
             )
         }
+    )));
+}
+
+#[test]
+fn m2_adv_08_resync_child_candidate_ref_uses_simgit_commit() {
+    let (mut facts, git, child_id) = c2_resynced_fixture(false, false, "adv08-ref");
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    let child = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == child_id)
+        .unwrap();
+    let expected_commit = git
+        .commit_of_candidate(&child.identity)
+        .expect("SimGit records the accepted Resync child commit");
+
+    let derivation = assert_resync_both_paths(&facts, &git);
+    let step = continue_step(&derivation);
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::GitOperation(GitOperationIntent::CreateCandidateRef {
+            candidate,
+            source_commit,
+        }) if candidate == &child_id && source_commit == &expected_commit
     )));
 }
 

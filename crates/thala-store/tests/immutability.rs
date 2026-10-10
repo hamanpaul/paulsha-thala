@@ -358,10 +358,13 @@ const CASES: &[Case] = &[
     },
     Case {
         trigger: "candidate_refs_recycle_once",
-        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
-                VALUES ('op-ref-create', 'claim-1', 'create_candidate_ref', 20);
-                INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
-                VALUES ('op-ref-recycle', 'claim-1', 'recycle_candidate_ref', 21);
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                            expected_source_commit, expected_result_kind,
+                                            expected_result_id, requested_seq)
+                VALUES ('op-ref-create', 'claim-1', 'create_candidate_ref', 'cand-1',
+                        'base-1', 'result_tree', 'tree-1', 20);
+                INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id, requested_seq)
+                VALUES ('op-ref-recycle', 'claim-1', 'recycle_candidate_ref', 'cand-1', 21);
                 INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by, recycled_by)
                 VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref-create', 'op-ref-recycle');",
         action: "UPDATE candidate_refs SET recycled_by = 'op-ref-create' WHERE candidate_id = 'cand-1';",
@@ -369,8 +372,11 @@ const CASES: &[Case] = &[
     },
     Case {
         trigger: "candidate_refs_identity_immutable",
-        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
-                VALUES ('op-ref-identity', 'claim-1', 'create_candidate_ref', 20);
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                            expected_source_commit, expected_result_kind,
+                                            expected_result_id, requested_seq)
+                VALUES ('op-ref-identity', 'claim-1', 'create_candidate_ref', 'cand-1',
+                        'base-1', 'result_tree', 'tree-1', 20);
                 INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by)
                 VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref-identity');",
         action: "UPDATE candidate_refs SET ref_name = 'refs/thala/candidates/claim-1/changed' WHERE candidate_id = 'cand-1';",
@@ -378,8 +384,11 @@ const CASES: &[Case] = &[
     },
     Case {
         trigger: "candidate_refs_no_delete",
-        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
-                VALUES ('op-ref-delete', 'claim-1', 'create_candidate_ref', 20);
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                            expected_source_commit, expected_result_kind,
+                                            expected_result_id, requested_seq)
+                VALUES ('op-ref-delete', 'claim-1', 'create_candidate_ref', 'cand-1',
+                        'base-1', 'result_tree', 'tree-1', 20);
                 INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by)
                 VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref-delete');",
         action: "DELETE FROM candidate_refs WHERE candidate_id = 'cand-1';",

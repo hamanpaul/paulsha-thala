@@ -494,27 +494,47 @@ pub(crate) fn compare_fixture_round_trip(
     expected_results: &[JobResult],
     loaded_results: &[JobResult],
 ) -> Result<(), String> {
-    let expected_candidate_ids = expected_candidates
-        .iter()
-        .map(|candidate| candidate.id.clone())
-        .collect::<BTreeSet<_>>();
-    let candidates_with_receipt_children = loaded_candidates
-        .iter()
-        .filter(|candidate| {
-            expected_candidate_ids.contains(&candidate.id)
-                || !candidate_materialized_by_success_receipt(
-                    candidate,
-                    expected_candidates,
-                    expected_operations,
-                    expected_candidate_refs,
-                )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
     let mut differences = Vec::new();
+    let mut expected_candidates_with_receipt_children = expected_candidates.to_vec();
+    for operation in expected_operations.iter().filter(|operation| {
+        matches!(
+            operation.kind,
+            GitOperationKind::Archive | GitOperationKind::Resync
+        )
+    }) {
+        let Some(child) = candidate_from_success_receipt(
+            operation,
+            expected_candidates,
+            expected_operations,
+            expected_candidate_refs,
+        ) else {
+            continue;
+        };
+        if let Some(declared_child) = expected_candidates_with_receipt_children
+            .iter()
+            .find(|candidate| candidate.id == child.id)
+        {
+            let mut declared_child = declared_child.clone();
+            let mut derived_child = child;
+            if let Some(accepted) = declared_child.accepted.as_mut() {
+                accepted.seq = Seq(0);
+            }
+            if let Some(accepted) = derived_child.accepted.as_mut() {
+                accepted.seq = Seq(0);
+            }
+            if declared_child != derived_child {
+                differences.push(format!(
+                    "candidates: declared receipt child {} differs from successful receipt",
+                    declared_child.id
+                ));
+            }
+        } else {
+            expected_candidates_with_receipt_children.push(child);
+        }
+    }
     if let Some(diff) = duplicate_record_keys(
         "candidates",
-        expected_candidates,
+        &expected_candidates_with_receipt_children,
         loaded_candidates,
         |candidate| candidate.id.to_string(),
     ) {
@@ -522,8 +542,8 @@ pub(crate) fn compare_fixture_round_trip(
     }
     if let Some(diff) = compare_records(
         "candidates",
-        expected_candidates,
-        &candidates_with_receipt_children,
+        &expected_candidates_with_receipt_children,
+        loaded_candidates,
         |candidate| candidate.id.to_string(),
         |candidate| {
             if let Some(accepted) = candidate.accepted.as_mut() {
@@ -672,31 +692,22 @@ where
     (!duplicates.is_empty()).then(|| format!("{name}: duplicate keys={duplicates:?}"))
 }
 
-fn candidate_materialized_by_success_receipt(
-    candidate: &Candidate,
+fn candidate_from_success_receipt(
+    operation: &GitOperation,
     expected_candidates: &[Candidate],
     operations: &[GitOperation],
     candidate_refs: &[CandidateRefRecord],
-) -> bool {
-    let Some(accepted) = candidate.accepted.as_ref() else {
-        return false;
-    };
-    let Some(operation_id) = accepted.by_operation.as_ref() else {
-        return false;
-    };
-    let Some(operation) = operations
-        .iter()
-        .find(|operation| operation.id == *operation_id && operation.claim == candidate.claim)
+) -> Option<Candidate> {
+    let GitOperationResult::Succeeded {
+        completed_seq,
+        resync,
+        archive,
+        ..
+    } = operation.result.as_ref()?
     else {
-        return false;
+        return None;
     };
-    let Some(GitOperationResult::Succeeded { completed_seq, .. }) = operation.result.as_ref()
-    else {
-        return false;
-    };
-    let Some(expected_source) = operation.expected_source.as_ref() else {
-        return false;
-    };
+    let expected_source = operation.expected_source.as_ref()?;
     let parents = candidate_refs
         .iter()
         .filter(|candidate_ref| candidate_ref.claim == operation.claim)
@@ -705,6 +716,7 @@ fn candidate_materialized_by_success_receipt(
                 create_ref.id == candidate_ref.created_by
                     && create_ref.claim == candidate_ref.claim
                     && create_ref.kind == GitOperationKind::CreateCandidateRef
+                    && create_ref.candidate.as_ref() == Some(&candidate_ref.candidate)
                     && create_ref.expected_source.as_ref() == Some(expected_source)
                     && matches!(
                         create_ref.result.as_ref(),
@@ -722,41 +734,22 @@ fn candidate_materialized_by_success_receipt(
         .map(|parent| (parent.id.clone(), parent))
         .collect::<BTreeMap<_, _>>();
     if parents.len() != 1 {
-        return false;
+        return None;
     }
     let parent = *parents
         .values()
         .next()
         .expect("one resolved source candidate");
-    let Some(parent_acceptance) = parent.accepted.as_ref() else {
-        return false;
-    };
+    let parent_acceptance = parent.accepted.as_ref()?;
     let from = &parent.id;
-    let (identity, expected_origin) = match (
-        &candidate.lineage.origin,
-        operation.kind,
-        operation.result.as_ref(),
-    ) {
-        (
-            CandidateOrigin::Resync { new_base, .. },
-            GitOperationKind::Resync,
-            Some(GitOperationResult::Succeeded {
-                resync: Some(receipt),
-                archive: None,
-                ..
-            }),
-        ) => {
-            let Some(target) = operation.expected_target.as_ref() else {
-                return false;
-            };
-            if new_base != &target.commit {
-                return false;
-            }
+    let (identity, expected_origin) = match (operation.kind, resync, archive) {
+        (GitOperationKind::Resync, Some(receipt), None) => {
+            let target = operation.expected_target.as_ref()?;
             let CandidateIdentity::Git { work_diff, .. } = &parent.identity else {
-                return false;
+                return None;
             };
             if work_diff != &receipt.work_diff {
-                return false;
+                return None;
             }
             (
                 CandidateIdentity::Git {
@@ -770,17 +763,9 @@ fn candidate_materialized_by_success_receipt(
                 },
             )
         }
-        (
-            CandidateOrigin::Archive { .. },
-            GitOperationKind::Archive,
-            Some(GitOperationResult::Succeeded {
-                archive: Some(receipt),
-                resync: None,
-                ..
-            }),
-        ) => {
+        (GitOperationKind::Archive, None, Some(receipt)) => {
             let CandidateIdentity::Git { base, .. } = &parent.identity else {
-                return false;
+                return None;
             };
             (
                 CandidateIdentity::Git {
@@ -791,17 +776,16 @@ fn candidate_materialized_by_success_receipt(
                 CandidateOrigin::Archive { from: from.clone() },
             )
         }
-        _ => return false,
+        _ => return None,
     };
-    let Ok(acceptance) = AcceptanceRecord::new(
+    let acceptance = AcceptanceRecord::new(
         None,
         Some(operation.id.clone()),
         *completed_seq,
         parent_acceptance.checks.clone(),
-    ) else {
-        return false;
-    };
-    let expected = Candidate::new(
+    )
+    .ok()?;
+    Some(Candidate::new(
         parent.claim.clone(),
         identity,
         parent.spec_version,
@@ -810,16 +794,7 @@ fn candidate_materialized_by_success_receipt(
             origin: expected_origin,
         },
         Some(acceptance),
-    );
-    let mut expected = expected;
-    let mut loaded = candidate.clone();
-    if let Some(acceptance) = expected.accepted.as_mut() {
-        acceptance.seq = Seq(0);
-    }
-    if let Some(acceptance) = loaded.accepted.as_mut() {
-        acceptance.seq = Seq(0);
-    }
-    loaded == expected
+    ))
 }
 
 fn persisted_sequence(connection: &Connection) -> Result<Seq, StoreError> {
@@ -1126,11 +1101,14 @@ mod tests {
     use thala_domain::digest::Digest;
     use thala_domain::git_operation::{
         ArchiveReceipt, ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+        ResyncReceipt,
     };
     use thala_domain::ids::{
-        CandidateId, ClaimId, CommitId, JobId, OperationId, Seq, TreeId, WorkDiffId,
+        BranchName, CandidateId, ClaimId, CommitId, JobId, OperationId, RepoId, Seq, TreeId,
+        WorkDiffId,
     };
     use thala_domain::job::{JobOutcome, JobRef, JobResult, JobResultBinding};
+    use thala_domain::ship_candidate::TargetTip;
 
     fn candidate(tree: &str) -> Candidate {
         Candidate::new(
@@ -1272,6 +1250,7 @@ mod tests {
 
     fn successful_create_ref(
         id: &str,
+        candidate: &CandidateId,
         source: &str,
         tree: &str,
         completed_seq: u64,
@@ -1285,6 +1264,7 @@ mod tests {
             strategy: None,
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from(tree))),
             ship_candidate: None,
+            candidate: Some(candidate.clone()),
             requested_seq: Seq(completed_seq - 1),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1325,6 +1305,7 @@ mod tests {
             strategy: None,
             expected_result: Some(ExpectedResult::ResultTree(receipt.tree.clone())),
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(29),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1365,12 +1346,133 @@ mod tests {
         (operation, child)
     }
 
+    fn resync_receipt_fixture(from: &CandidateId) -> (GitOperation, Candidate) {
+        let receipt = ResyncReceipt {
+            commit: CommitId::from("resync-commit"),
+            tree: TreeId::from("resync-child-tree"),
+            work_diff: WorkDiffId::from("diff"),
+            touched_paths: BTreeSet::from(["src/resync.rs".into()]),
+        };
+        let new_base = CommitId::from("resync-new-base");
+        let operation = GitOperation {
+            id: OperationId::from("resync-operation"),
+            claim: ClaimId::from("claim"),
+            kind: GitOperationKind::Resync,
+            expected_source: Some(CommitId::from("source-commit-a")),
+            expected_target: Some(TargetTip {
+                repo: RepoId::from("repo"),
+                branch: BranchName::from("main"),
+                commit: new_base.clone(),
+            }),
+            strategy: None,
+            expected_result: None,
+            ship_candidate: None,
+            candidate: None,
+            requested_seq: Seq(39),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: Some(receipt.clone()),
+                archive: None,
+                completed_seq: Seq(40),
+            }),
+        };
+        let acceptance = AcceptanceRecord::new(
+            None,
+            Some(operation.id.clone()),
+            Seq(40),
+            CandidateChecks {
+                commit_exists: true,
+                lineage_ok: true,
+                within_allowed_scope: true,
+                branch_rules_ok: true,
+                terminal_collected: true,
+            },
+        )
+        .unwrap();
+        let child = Candidate::new(
+            ClaimId::from("claim"),
+            CandidateIdentity::Git {
+                tree: receipt.tree,
+                base: new_base.clone(),
+                work_diff: receipt.work_diff,
+            },
+            1,
+            Lineage {
+                parent: Some(from.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: from.clone(),
+                    new_base,
+                },
+            },
+            Some(acceptance),
+        );
+        (operation, child)
+    }
+
+    #[test]
+    fn m2_adv_32_fixture_round_trip_requires_archive_and_resync_receipt_children() {
+        let source = accepted_candidate("source-tree");
+        let create = successful_create_ref(
+            "create-source-ref",
+            &source.id,
+            "source-commit-a",
+            "source-tree",
+            20,
+        );
+        let source_ref = candidate_ref(&source, &create);
+
+        for (operation, child) in [
+            archive_receipt_fixture(&source.id),
+            resync_receipt_fixture(&source.id),
+        ] {
+            let operations = vec![create.clone(), operation.clone()];
+            let expected = std::slice::from_ref(&source);
+            let loaded = vec![source.clone(), child];
+            assert!(compare_fixture_round_trip(
+                expected,
+                &loaded,
+                &operations,
+                &operations,
+                std::slice::from_ref(&source_ref),
+                &[],
+                &[],
+            )
+            .is_ok());
+
+            let missing_child = compare_fixture_round_trip(
+                expected,
+                expected,
+                &operations,
+                &operations,
+                std::slice::from_ref(&source_ref),
+                &[],
+                &[],
+            )
+            .expect_err("dropping a receipt-derived child from loaded facts must fail");
+            assert!(missing_child.contains("candidates"));
+        }
+    }
+
     #[test]
     fn m2_adv_15_receipt_child_lineage_is_resolved_from_successful_source_ref() {
         let source_a = accepted_candidate("tree-a");
         let source_b = accepted_candidate("tree-b");
-        let create_a = successful_create_ref("create-ref-a", "source-commit-a", "tree-a", 20);
-        let create_b = successful_create_ref("create-ref-b", "source-commit-b", "tree-b", 21);
+        let create_a = successful_create_ref(
+            "create-ref-a",
+            &source_a.id,
+            "source-commit-a",
+            "tree-a",
+            20,
+        );
+        let create_b = successful_create_ref(
+            "create-ref-b",
+            &source_b.id,
+            "source-commit-b",
+            "tree-b",
+            21,
+        );
         let refs = vec![
             candidate_ref(&source_a, &create_a),
             candidate_ref(&source_b, &create_b),
@@ -1443,7 +1545,13 @@ mod tests {
         .expect_err("duplicate candidate identity keys must be reported");
         assert!(candidate_error.contains("candidates: duplicate keys"));
 
-        let operation = successful_create_ref("duplicate-create-ref", "source", "tree", 2);
+        let operation = successful_create_ref(
+            "duplicate-create-ref",
+            &CandidateId::from("candidate"),
+            "source",
+            "tree",
+            2,
+        );
         let operation_error = compare_fixture_round_trip(
             &[],
             &[],

@@ -3,12 +3,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use proptest::prelude::*;
 use thala_domain::candidate::{
-    candidate_ref_recyclable, candidate_ref_required, CandidateRefRecord, CandidateRefRetainReason,
+    candidate_ref_recyclable, candidate_ref_required, CandidateOrigin, CandidateRefRecord,
+    CandidateRefRetainReason,
 };
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::facts::{ChildClaimFact, ClaimFacts};
-use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+use thala_domain::git_operation::{
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+};
 use thala_domain::ids::{
     BranchName, ChildName, ClaimId, CommitId, DecisionId, NonEmptyString, OperationId, RepoId, Seq,
     StageId, TreeId, WorktreeId,
@@ -17,9 +20,11 @@ use thala_domain::job::{FailureClass, JobRef, Recovery};
 use thala_domain::persona::Persona;
 use thala_domain::plan::{Stage, StageInput, StageOutput};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
+use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::worktree::{
-    classify_directory, cleanup_zero, worktree_cleanup, worktree_intent_for, WorktreeCondition,
-    WorktreeEvent, WorktreeFacts, WorktreeIntent, WorktreeOutcome, WorktreeReason, WorktreeRecord,
+    classify_directory, cleanup_zero, worktree_cleanup, worktree_condition, worktree_intent_for,
+    WorktreeCondition, WorktreeEvent, WorktreeFacts, WorktreeIntent, WorktreeOutcome,
+    WorktreeReason, WorktreeRecord,
 };
 use thala_testkit::builders::{assert_both_paths, ClaimFactsBuilder};
 use thala_testkit::git_sim::SimGit;
@@ -91,8 +96,9 @@ fn add_candidate_ref(facts: &mut ClaimFacts) -> CandidateRefRecord {
         expected_source: Some(CommitId::from("candidate-commit")),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-candidate"))),
         ship_candidate: None,
+        candidate: Some(reference.candidate.clone()),
         requested_seq: Seq(490),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -228,6 +234,361 @@ fn s17f_4_each_condition_alone_keeps() {
 }
 
 #[test]
+fn m2_adv_16_worktree_condition_derives_process_collection_and_candidate_retention() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin
+    else {
+        panic!("fixture candidate comes from a builder job")
+    };
+    let job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| &job.r#ref == job_ref)
+        .expect("candidate origin job exists");
+    job.state = thala_domain::job::JobState::Terminal { collected: true };
+    job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "nonce".into(),
+    });
+    facts.current_runtime_instance_id = "current-runtime".into();
+    let mut record = created_record();
+    record.intent.job = job_ref.clone();
+    record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
+
+    let condition = worktree_condition(&facts, &record);
+    assert!(condition.process_exited);
+    assert!(condition.terminal_collected);
+    assert!(!condition.output_preserved);
+    assert!(condition.not_referenced);
+    assert_eq!(
+        worktree_cleanup(&record, &condition),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+
+    let reference = candidate_ref(&facts);
+    facts.candidate_refs.push(reference);
+    assert!(worktree_condition(&facts, &record).output_preserved);
+
+    facts.candidate_refs[0].recycled_by = Some(OperationId::from("recycle-ref"));
+    assert!(!worktree_condition(&facts, &record).output_preserved);
+    facts.candidate_refs[0].recycled_by = None;
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|row| row.r#ref == *job_ref)
+        .unwrap()
+        .state = thala_domain::job::JobState::Terminal { collected: false };
+    assert!(!worktree_condition(&facts, &record).terminal_collected);
+
+    facts.current_runtime_instance_id.clear();
+    assert!(!worktree_condition(&facts, &record).process_exited);
+    facts.current_runtime_instance_id = "old-runtime".into();
+    assert!(!worktree_condition(&facts, &record).process_exited);
+}
+
+#[test]
+fn m2_adv_16_unaccepted_output_needs_candidate_not_retained_decision() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin
+    else {
+        panic!("fixture candidate comes from a builder job")
+    };
+    let mut record = created_record();
+    record.intent.job = job_ref.clone();
+    record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
+    facts.decisions.push(Decision {
+        id: DecisionId::from("not-retained-cannot-preserve-accepted-output"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("candidate-commit"),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("accepted output still needs a live ref").unwrap(),
+        },
+        seq: Seq(498),
+    });
+    assert!(!worktree_condition(&facts, &record).output_preserved);
+    facts.decisions.retain(|decision| {
+        decision.id != DecisionId::from("not-retained-cannot-preserve-accepted-output")
+    });
+
+    facts
+        .candidates
+        .iter_mut()
+        .find(|row| row.id == candidate.id)
+        .unwrap()
+        .accepted = None;
+    facts.evidence.clear();
+    let output = worktree_condition(&facts, &record);
+    assert!(!output.output_preserved);
+
+    facts.decisions.push(Decision {
+        id: DecisionId::from("not-retained-for-unaccepted-output"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("candidate-commit"),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("output was rejected").unwrap(),
+        },
+        seq: Seq(499),
+    });
+    assert!(worktree_condition(&facts, &record).output_preserved);
+
+    facts.candidates.clear();
+    assert!(worktree_condition(&facts, &record).output_preserved);
+}
+
+#[test]
+fn m2_adv_16_non_builder_and_no_output_need_no_candidate_retention() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin
+    else {
+        panic!("fixture candidate comes from a builder job")
+    };
+    let mut record = created_record();
+    record.intent.job = job_ref.clone();
+    record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .persona = Persona::Reviewer;
+    assert!(worktree_condition(&facts, &record).output_preserved);
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .persona = Persona::Builder;
+    facts.candidates.clear();
+    facts.decisions.push(Decision {
+        id: DecisionId::from("not-retained-for-empty-builder-output"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("candidate-commit"),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("builder produced no retained candidate").unwrap(),
+        },
+        seq: Seq(500),
+    });
+    assert!(worktree_condition(&facts, &record).output_preserved);
+}
+
+#[test]
+fn m2_adv_29_conflict_resolution_output_uses_accepted_by_job_identity() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let producer = candidate
+        .accepted
+        .as_ref()
+        .and_then(|accepted| accepted.by_job.clone())
+        .expect("accepted fixture output records its producer job");
+    facts.candidates[0].lineage.origin = CandidateOrigin::ConflictResolution {
+        from: candidate.id.clone(),
+        ship_candidate: thala_domain::ids::ShipCandidateId::from("conflict-ship"),
+    };
+    let producer_job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == producer)
+        .unwrap();
+    producer_job.state = thala_domain::job::JobState::Terminal { collected: true };
+    producer_job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 10,
+        process_start_time: 20,
+        process_group_id: 30,
+        nonce: "m2-adv-29-nonce".into(),
+    });
+    facts.current_runtime_instance_id = "current-runtime".into();
+    let mut worktree = created_record();
+    worktree.intent.job = producer.clone();
+    worktree.intent.id = WorktreeId(format!("{}@{}", producer.job, producer.attempt));
+
+    let observed = worktree_condition(&facts, &worktree);
+    assert!(!observed.output_preserved);
+    assert_eq!(
+        worktree_cleanup(
+            &worktree,
+            &WorktreeCondition {
+                output_preserved: observed.output_preserved,
+                ..condition(None)
+            }
+        ),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+
+    add_candidate_ref(&mut facts);
+    let mut current = facts.jobs[0].clone();
+    current.r#ref = JobRef {
+        job: "m2-adv-29-current-reviewer".into(),
+        attempt: 1,
+    };
+    current.persona = Persona::Reviewer;
+    current.current = true;
+    current.input.candidate_input = Some(candidate.id.clone());
+    current.input.ship_candidate_input = None;
+    facts.jobs.push(current);
+
+    let condition = worktree_condition(&facts, &worktree);
+    assert!(condition.output_preserved);
+    assert_eq!(
+        worktree_cleanup(&worktree, &condition),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::StillReferenced]
+        }
+    );
+}
+
+#[test]
+fn m2_adv_30_builder_without_candidate_or_decision_keeps_worktree() {
+    let mut facts = closed_facts();
+    let producer = match &facts.candidates[0].lineage.origin {
+        CandidateOrigin::JobOutput(job) => job.clone(),
+        _ => panic!("fixture candidate comes from a builder job"),
+    };
+    let producer_job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == producer)
+        .expect("builder output producer exists");
+    producer_job.state = thala_domain::job::JobState::Terminal { collected: true };
+    producer_job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "m2-adv-30-nonce".into(),
+    });
+    facts.current_runtime_instance_id = "current-runtime".into();
+    facts.candidates.clear();
+    facts.evidence.clear();
+    let mut worktree = created_record();
+    worktree.intent.job = producer.clone();
+    worktree.intent.id = WorktreeId(format!("{}@{}", producer.job, producer.attempt));
+
+    let observed = worktree_condition(&facts, &worktree);
+    assert!(!observed.output_preserved);
+    assert_eq!(
+        worktree_cleanup(&worktree, &observed),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+
+    facts.decisions.push(Decision {
+        id: DecisionId::from("m2-adv-30-no-output-not-retained"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("m2-adv-30-no-output-commit"),
+            job: producer,
+            reason: NonEmptyString::new("builder worktree has no candidate output").unwrap(),
+        },
+        seq: Seq(500),
+    });
+    let preserved = worktree_condition(&facts, &worktree);
+    assert!(preserved.output_preserved);
+    assert_eq!(
+        worktree_cleanup(&worktree, &preserved),
+        WorktreeOutcome::Delete,
+        "CandidateNotRetained permits cleanup when no candidate row exists"
+    );
+}
+
+#[test]
+fn m2_adv_16_current_candidate_ship_and_child_inputs_keep_worktree() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin
+    else {
+        panic!("fixture candidate comes from a builder job")
+    };
+    let mut record = created_record();
+    record.intent.job = job_ref.clone();
+    record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .input
+        .candidate_input = Some(candidate.id.clone());
+    assert!(!worktree_condition(&facts, &record).not_referenced);
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .current = false;
+    assert!(worktree_condition(&facts, &record).not_referenced);
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .current = true;
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .input
+        .candidate_input = None;
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        candidate.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: CommitId::from("ship-input-tip"),
+        },
+        MergeStrategy::Squash,
+        TreeId::from("ship-input-tree"),
+        None,
+        Seq(1),
+    );
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .input
+        .ship_candidate_input = Some(ship.id.clone());
+    facts.ship_candidates.push(ship);
+    assert!(!worktree_condition(&facts, &record).not_referenced);
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .input
+        .ship_candidate_input = None;
+    facts.children.push(ChildClaimFact {
+        id: ClaimId::from("child-output-reference"),
+        name: ChildName::from("child-output-reference"),
+        closure: None,
+        terminal_candidate: Some(candidate.id),
+    });
+    assert!(!worktree_condition(&facts, &record).not_referenced);
+}
+
+#[test]
 fn s17f_4_four_conditions_table() {
     let created = created_record();
     for mask in 0_u8..16 {
@@ -314,7 +675,6 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
         },
         seq: Seq(499),
     });
-    assert_both_paths(&accepted_with_not_retained, &JudgmentStub::unavailable());
     assert!(candidate_ref_required(
         &candidate_without_retention,
         &accepted_with_not_retained.evidence,
@@ -332,9 +692,7 @@ fn s17f_4_commit_preserved_by_candidate_ref_or_not_retained_decision() {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
     );
-    // §10.3 requires an accepted candidate to have a candidate ref; the production
-    // trigger currently lets CandidateNotRetained bypass that requirement. Keep
-    // this malformed combination out of the successful Deleted fixture.
+    // SQLite rejects this malformed combination at CandidateNotRetained insertion.
 
     let reference = add_candidate_ref(&mut facts);
     assert_eq!(reference.candidate, candidate_without_retention.id);
@@ -478,8 +836,9 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         expected_source: Some(CommitId::from("candidate-commit")),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-candidate"))),
         ship_candidate: None,
+        candidate: Some(candidate.id.clone()),
         requested_seq: Seq(490),
         result: None,
     };
@@ -784,8 +1143,9 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_source: Some(candidate.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("candidate-tree"))),
         ship_candidate: None,
+        candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
         requested_seq: Seq(1),
         result: None,
     };
@@ -795,6 +1155,27 @@ fn s17f_7_simgit_gc_matches_rules() {
         GitOperationResult::Succeeded { .. }
     ));
 
+    let create_other_root = GitOperation {
+        id: OperationId::from("create-other-root-ref"),
+        claim: ClaimId::from("claim"),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(other_root.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("other-root-tree"))),
+        ship_candidate: None,
+        candidate: Some(thala_domain::ids::CandidateId::from("other-root")),
+        requested_seq: Seq(2),
+        result: None,
+    };
+    git.bind_operation_ref(
+        &create_other_root.id,
+        "refs/thala/candidates/claim/other-root",
+    );
+    assert!(matches!(
+        git.execute(&create_other_root).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
     let remove_other_root = GitOperation {
         id: OperationId::from("remove-other-root"),
         claim: ClaimId::from("claim"),
@@ -804,10 +1185,14 @@ fn s17f_7_simgit_gc_matches_rules() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: Some(thala_domain::ids::CandidateId::from("other-root")),
         requested_seq: Seq(3),
         result: None,
     };
-    git.bind_operation_ref(&remove_other_root.id, "refs/fixture/other-root");
+    git.bind_operation_ref(
+        &remove_other_root.id,
+        "refs/thala/candidates/claim/other-root",
+    );
     assert!(matches!(
         git.execute(&remove_other_root).unwrap(),
         GitOperationResult::Succeeded { .. }
@@ -824,6 +1209,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
         requested_seq: Seq(5),
         result: None,
     };

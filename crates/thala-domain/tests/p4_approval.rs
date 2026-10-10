@@ -1056,3 +1056,113 @@ fn merge_binding(
         })
         .expect("applicable final approval produces a merge binding")
 }
+
+#[test]
+fn m2_adv_33_derivation_requires_admissible_reviewer_evidence_for_derived_approval() {
+    // §13.8 m2-adv-33：推導挑選衝突修正的 reviewer evidence 時，與驗收標準評估共用可採過濾——
+    // 未接受、或被本輪 pending result 的接受檢查否決者，都不得形成 DerivedApproval。
+    let resolution = ResolutionDiff {
+        regions: vec![DiffRegion {
+            file: "src/lib.rs".into(),
+            start: 2,
+            end: 5,
+        }],
+    };
+    let key = qualification_key();
+    let stub = || {
+        JudgmentStub::answer(
+            JudgmentPoint::ConflictResolutionScope,
+            serde_json::json!({"scope_unchanged": true}),
+            key.clone(),
+        )
+    };
+    let mut base = conflict_fixture(resolution, EvidenceVerdict::Pass);
+    add_scope_authorization(&mut base.facts, key.clone());
+
+    // 正例：既有 fixture（已接受、無 pending result）→ 形成 DerivedApproval（兩路）。
+    let derivation = assert_paths(&base.facts, &base.git, &stub());
+    assert!(continue_step(&derivation).trace.derived_approval.is_some());
+
+    // 反例一：reviewer evidence 未接受 → 不形成（兩路）。
+    let mut unaccepted = base.facts.clone();
+    unaccepted
+        .evidence
+        .iter_mut()
+        .find(|evidence| evidence.id == EvidenceId::from("conflict-review-evidence"))
+        .unwrap()
+        .accepted = false;
+    let derivation = assert_paths(&unaccepted, &base.git, &stub());
+    assert!(continue_step(&derivation).trace.derived_approval.is_none());
+
+    // 反例二：reviewer job 的結果可套用（無 HistoryOnly），但它測的是另一個 candidate（subject 不是輸入）
+    // → 本輪接受檢查否決 → 不形成；同一設定改測 resolution candidate → 形成（確認 fixture 有效）。
+    let resolution_candidate = base
+        .facts
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                candidate.lineage.origin,
+                CandidateOrigin::ConflictResolution { .. }
+            )
+        })
+        .unwrap()
+        .clone();
+    let parent = resolution_candidate.lineage.parent.clone().unwrap();
+    let with_reviewer_job = |candidate_input: CandidateId| {
+        let mut facts = base.facts.clone();
+        let origin_ref = JobRef {
+            job: JobId::from("conflict-reviewer"),
+            attempt: 1,
+        };
+        let mut origin = facts.jobs[0].clone();
+        origin.r#ref = origin_ref.clone();
+        origin.persona = Persona::Reviewer;
+        origin.agent_model = reviewer_model();
+        origin.input.candidate_input = Some(candidate_input);
+        origin.input.ship_candidate_input = None;
+        origin.input.expected_build = None;
+        origin.input.seed_inputs.clear();
+        let runtime = thala_domain::job::RuntimeEnvelope {
+            runtime_instance_id: "m2-adv-33-conflict-runtime".into(),
+            pid: 33,
+            process_start_time: 33,
+            process_group_id: 33,
+            nonce: "m2-adv-33-conflict-nonce".into(),
+        };
+        origin.state = thala_domain::job::JobState::Launched(runtime.clone());
+        origin.last_runtime_envelope = Some(runtime.clone());
+        let result = thala_domain::job::JobResult {
+            binding: thala_domain::job::JobResultBinding {
+                job: origin_ref,
+                stage_contract_digest: origin.stage_contract_digest,
+                input_manifest_digest: origin.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id,
+                resolved_agent_model: origin.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: thala_domain::job::JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(facts.observed_seq.0 + 1),
+            terminal_exit: Some(0),
+        };
+        facts.jobs.push(origin);
+        facts.pending_results.push(result);
+        facts
+    };
+    let admissible = with_reviewer_job(resolution_candidate.id.clone());
+    let derivation = thala_domain::next_step::derive_next_step(&admissible, &base.git, &stub());
+    assert!(
+        continue_step(&derivation).trace.derived_approval.is_some(),
+        "a reviewer job that tested the resolution candidate keeps the derived approval"
+    );
+    let subject_mismatch = with_reviewer_job(parent);
+    let derivation =
+        thala_domain::next_step::derive_next_step(&subject_mismatch, &base.git, &stub());
+    assert!(
+        continue_step(&derivation).trace.derived_approval.is_none(),
+        "evidence denied by this round's admission must not form a derived approval"
+    );
+}

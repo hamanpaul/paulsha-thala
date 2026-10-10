@@ -2,6 +2,9 @@
 #[path = "m2_test_support.rs"]
 pub(crate) mod m2_test_support;
 
+use crate::candidate::CandidateOrigin;
+use crate::decision::DecisionKind;
+use crate::facts::ClaimFacts;
 use crate::ids::{BranchName, ClaimId, DomainError, Seq, ShipCandidateId, WorktreeId};
 use crate::job::JobRef;
 use crate::persona::Persona;
@@ -127,6 +130,99 @@ pub struct WorktreeCondition {
     pub terminal_collected: bool,
     pub output_preserved: bool,
     pub not_referenced: bool,
+}
+
+/// Derive whether a registered worktree can be removed from the current claim facts.
+pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> WorktreeCondition {
+    let job = facts.jobs.iter().find(|job| job.r#ref == record.intent.job);
+    let process_exited = job
+        .and_then(|job| job.last_runtime_envelope.as_ref())
+        .is_some_and(|envelope| {
+            matches!(
+                crate::job::liveness(envelope, &facts.current_runtime_instance_id),
+                crate::job::Liveness::Impossible(_)
+            )
+        });
+    let terminal_collected = job.is_some_and(|job| {
+        matches!(
+            &job.state,
+            crate::job::JobState::Terminal { collected: true }
+        )
+    });
+
+    let outputs = facts
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            if let Some(accepted) = &candidate.accepted {
+                accepted.by_job.as_ref() == Some(&record.intent.job)
+            } else {
+                matches!(&candidate.lineage.origin, CandidateOrigin::JobOutput(origin) if origin == &record.intent.job)
+            }
+        })
+        .collect::<Vec<_>>();
+    let has_not_retained_decision = facts.decisions.iter().any(|decision| {
+        matches!(
+            &decision.kind,
+            DecisionKind::CandidateNotRetained { job, .. }
+                if job == &record.intent.job
+        )
+    });
+    let output_preserved = if job.map_or(true, |job| job.persona != Persona::Builder) {
+        true
+    } else if outputs.is_empty() {
+        has_not_retained_decision
+    } else {
+        outputs.iter().all(|candidate| {
+            if candidate.accepted.is_some() {
+                facts.candidate_refs.iter().any(|reference| {
+                    reference.candidate == candidate.id && reference.recycled_by.is_none()
+                })
+            } else {
+                has_not_retained_decision
+            }
+        })
+    };
+    let output_ids = outputs
+        .iter()
+        .map(|candidate| candidate.id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let referenced_by_another_claim = output_ids
+        .iter()
+        .any(|candidate| facts.cleanup_candidate_references.contains(candidate));
+    let not_referenced = !referenced_by_another_claim
+        && !facts.jobs.iter().any(|current| {
+            current.current
+                && (current
+                    .input
+                    .candidate_input
+                    .as_ref()
+                    .is_some_and(|candidate| output_ids.contains(candidate))
+                    || current
+                        .input
+                        .ship_candidate_input
+                        .as_ref()
+                        .is_some_and(|ship_id| {
+                            facts
+                                .ship_candidates
+                                .iter()
+                                .find(|ship| &ship.id == ship_id)
+                                .is_some_and(|ship| output_ids.contains(&ship.source))
+                        }))
+        })
+        && !facts.children.iter().any(|child| {
+            child
+                .terminal_candidate
+                .as_ref()
+                .is_some_and(|id| output_ids.contains(id))
+        });
+
+    WorktreeCondition {
+        process_exited,
+        terminal_collected,
+        output_preserved,
+        not_referenced,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

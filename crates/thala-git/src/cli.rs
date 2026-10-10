@@ -7,6 +7,7 @@ use thiserror::Error;
 
 #[path = "git_env.rs"]
 mod git_env;
+pub(crate) use git_env::git_path;
 pub(crate) use git_env::isolated_git_command;
 
 #[derive(Debug, Error)]
@@ -15,6 +16,8 @@ pub enum GitCliError {
     Command { command: String, stderr: String },
     #[error("git 輸出無法解析：{0}")]
     Parse(String),
+    #[error("git merge-tree 發生合併衝突：{0}")]
+    Conflict(String),
     #[error("commit 不存在或 history 被截斷：{0}")]
     Unavailable(String),
     #[error("git 版本不足：需要 ≥ 2.38，實際 {0}")]
@@ -143,7 +146,7 @@ impl GitCli {
             args.iter().cloned(),
             extra_env,
         )
-        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的空 git global config：{error}")))
+        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的 git 環境：{error}")))
     }
 
     pub(crate) fn command_error<I, S>(&self, args: I, stderr: &[u8]) -> GitCliError

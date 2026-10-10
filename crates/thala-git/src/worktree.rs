@@ -7,8 +7,14 @@ use thala_domain::digest::Digest;
 use thala_domain::ids::{BranchName, CommitId, TreeId};
 use thala_domain::job::TrackedFileBaseline;
 
+use crate::cli::git_path;
 use crate::cli::{GitCli, GitCliError};
-use crate::identity::output_text;
+use crate::identity::{encode_hex, output_text, sha256};
+
+/// Digest raw file bytes using the shared artifact and baseline contract.
+pub fn raw_bytes_digest(bytes: &[u8]) -> Digest {
+    Digest::of(&("raw", encode_hex(&sha256(bytes))))
+}
 
 /// `git worktree list --porcelain -z` 的一筆。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +40,7 @@ impl GitCli {
         } else {
             args.push(OsString::from("--detach"));
         }
-        args.extend([path.as_os_str().to_os_string(), checkout.as_ref().into()]);
+        args.extend([git_path(path).into(), checkout.as_ref().into()]);
         self.run(args).map(|_| ())
     }
 
@@ -43,7 +49,7 @@ impl GitCli {
             OsString::from("worktree"),
             OsString::from("remove"),
             OsString::from("--force"),
-            path.as_os_str().to_os_string(),
+            git_path(path).into(),
         ])
         .map(|_| ())
     }
@@ -68,23 +74,25 @@ impl GitCli {
     }
 
     pub fn head_branch(&self, worktree: &Path) -> Result<Option<String>, GitCliError> {
-        let output = self.run_in_worktree(
+        let output = self.run_in_worktree_allow_exit_one(
             worktree,
             [
                 OsString::from("symbolic-ref"),
-                OsString::from("--quiet"),
-                OsString::from("--short"),
+                OsString::from("-q"),
                 OsString::from("HEAD"),
             ],
         )?;
         if output.status.success() {
             let value = output_text(output.stdout, "symbolic-ref HEAD")?;
-            let branch = value.trim();
-            if branch.is_empty() {
+            let reference = value.trim();
+            if reference.is_empty() {
                 return Err(GitCliError::Parse(
-                    "symbolic-ref returned an empty branch name".into(),
+                    "symbolic-ref returned an empty ref name".into(),
                 ));
             }
+            let branch = reference.strip_prefix("refs/heads/").ok_or_else(|| {
+                GitCliError::Parse(format!("HEAD does not name a local branch: {reference}"))
+            })?;
             Ok(Some(branch.to_owned()))
         } else if output.status.code() == Some(1) {
             Ok(None)
@@ -94,8 +102,7 @@ impl GitCli {
                     OsString::from("-C"),
                     worktree.as_os_str().to_os_string(),
                     OsString::from("symbolic-ref"),
-                    OsString::from("--quiet"),
-                    OsString::from("--short"),
+                    OsString::from("-q"),
                     OsString::from("HEAD"),
                 ],
                 &output.stderr,
@@ -104,11 +111,12 @@ impl GitCli {
     }
 
     pub fn head_tree(&self, worktree: &Path) -> Result<Option<TreeId>, GitCliError> {
-        let output = self.run_in_worktree(
+        let output = self.run_in_worktree_allow_exit_one(
             worktree,
             [
                 OsString::from("rev-parse"),
                 OsString::from("--verify"),
+                OsString::from("--quiet"),
                 OsString::from("HEAD^{tree}"),
             ],
         )?;
@@ -116,11 +124,12 @@ impl GitCli {
     }
 
     pub fn head_commit(&self, worktree: &Path) -> Result<Option<CommitId>, GitCliError> {
-        let output = self.run_in_worktree(
+        let output = self.run_in_worktree_allow_exit_one(
             worktree,
             [
                 OsString::from("rev-parse"),
                 OsString::from("--verify"),
+                OsString::from("--quiet"),
                 OsString::from("HEAD^{commit}"),
             ],
         )?;
@@ -213,6 +222,11 @@ impl GitCli {
                     "cannot baseline unmerged tracked path at stage {stage}"
                 )));
             }
+            if mode == 0o160000 {
+                return Err(GitCliError::Parse(
+                    "tracked gitlink is unsupported for worktree baselines".into(),
+                ));
+            }
             let path = std::str::from_utf8(&record[tab + 1..]).map_err(|error| {
                 GitCliError::Parse(format!("tracked path is not UTF-8: {error}"))
             })?;
@@ -224,7 +238,7 @@ impl GitCli {
             baseline.push(TrackedFileBaseline {
                 path: path.to_owned(),
                 mode: actual_mode,
-                digest: Digest::of(&bytes),
+                digest: raw_bytes_digest(&bytes),
             });
         }
         baseline.sort_by(|left, right| left.path.cmp(&right.path));
@@ -240,21 +254,52 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        self.run_in_worktree_with_exit_one(worktree, args, false)
+    }
+
+    fn run_in_worktree_allow_exit_one<I, S>(
+        &self,
+        worktree: &Path,
+        args: I,
+    ) -> Result<std::process::Output, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.run_in_worktree_with_exit_one(worktree, args, true)
+    }
+
+    fn run_in_worktree_with_exit_one<I, S>(
+        &self,
+        worktree: &Path,
+        args: I,
+        allow_exit_one: bool,
+    ) -> Result<std::process::Output, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         let worktree = worktree.canonicalize().map_err(|error| {
             GitCliError::Parse(format!(
                 "cannot resolve worktree {}: {error}",
                 worktree.display()
             ))
         })?;
-        let safe_directory = format!("safe.directory={}", worktree.display());
+        let worktree_path = git_path(&worktree);
+        let safe_directory = format!("safe.directory={worktree_path}");
         let mut command_args = vec![
             OsString::from("-c"),
             safe_directory.into(),
             OsString::from("-C"),
-            worktree.as_os_str().to_os_string(),
+            worktree_path.into(),
         ];
         command_args.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
-        self.run_raw(command_args.iter())
+        let output = self.run_raw(command_args.iter())?;
+        if output.status.success() || (allow_exit_one && output.status.code() == Some(1)) {
+            Ok(output)
+        } else {
+            Err(self.command_error(command_args.iter(), &output.stderr))
+        }
     }
 }
 
@@ -332,7 +377,7 @@ fn parse_resolved_id(
             )));
         }
         Ok(Some(value.to_owned()))
-    } else if output.status.code() == Some(128) {
+    } else if output.status.code() == Some(1) {
         Ok(None)
     } else {
         Err(GitCliError::Command {
@@ -398,6 +443,18 @@ fn worktree_file_mode(metadata: &fs::Metadata, _index_mode: u32) -> u32 {
 #[cfg(windows)]
 fn worktree_file_mode(_metadata: &fs::Metadata, index_mode: u32) -> u32 {
     index_mode
+}
+
+#[cfg(test)]
+mod tests {
+    use thala_domain::digest::Digest;
+
+    #[test]
+    fn raw_bytes_digest_matches_the_shared_raw_sha256_formula() {
+        let bytes = b"tracked worktree bytes\r\n";
+        let expected = Digest::of(&("raw", super::encode_hex(&super::sha256(bytes))));
+        assert_eq!(super::raw_bytes_digest(bytes), expected);
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

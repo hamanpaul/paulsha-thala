@@ -80,6 +80,11 @@ impl GitCli {
         expected_old: Option<&CommitId>,
     ) -> Result<bool, GitCliError> {
         validate_full_ref(reference)?;
+        if self.ref_is_symbolic(reference)? {
+            return Err(GitCliError::Parse(format!(
+                "cannot update symbolic ref with compare-and-swap: {reference}"
+            )));
+        }
         if self.ref_target(reference)?.as_ref() != expected_old {
             return Ok(false);
         }
@@ -88,6 +93,7 @@ impl GitCli {
             .unwrap_or_else(|| "0".repeat(new.as_ref().len()));
         let args = [
             OsString::from("update-ref"),
+            OsString::from("--no-deref"),
             OsString::from(reference),
             new.as_ref().into(),
             expected.into(),
@@ -100,6 +106,22 @@ impl GitCli {
             return Ok(false);
         }
         Err(self.command_error(args.iter(), &output.stderr))
+    }
+
+    fn ref_is_symbolic(&self, reference: &str) -> Result<bool, GitCliError> {
+        let args = [
+            OsString::from("symbolic-ref"),
+            OsString::from("--quiet"),
+            OsString::from(reference),
+        ];
+        let output = self.run_raw(args.iter())?;
+        if output.status.success() {
+            Ok(true)
+        } else if output.status.code() == Some(1) {
+            Ok(false)
+        } else {
+            Err(self.command_error(args.iter(), &output.stderr))
+        }
     }
 
     /// Read a blob from a commit without consulting the working tree.

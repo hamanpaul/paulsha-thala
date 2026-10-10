@@ -368,7 +368,8 @@ fn c4_379_failed_result_cannot_yield_pass_evidence() {
             &pass,
             &job,
             &[(failed.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
     );
@@ -416,7 +417,8 @@ fn c4_379_failed_result_cannot_yield_pass_evidence() {
         &accepted,
         &positive_job,
         &[(completed.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
     let mut positive_facts = facts.clone();
@@ -466,7 +468,8 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
                 &pass,
                 &job,
                 &[(result, ResultAcceptance::Applied)],
-                &facts.gates
+                &facts.gates,
+                &facts.candidates
             ),
             Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
         );
@@ -496,7 +499,8 @@ fn c4_379_completed_with_nonzero_exit_cannot_yield_pass_evidence() {
         &fail,
         &job,
         &[(result.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
 
@@ -576,7 +580,8 @@ fn c4_379_payload_verdict_is_not_evidence_verdict() {
             &evidence,
             &job,
             &[(result.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
     );
@@ -587,7 +592,8 @@ fn c4_379_payload_verdict_is_not_evidence_verdict() {
         &evidence,
         &job,
         &[(successful_result.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
 
@@ -772,7 +778,8 @@ fn c4_gate_evidence_unknown_identity_not_admissible() {
             &unknown,
             &job,
             &[(result.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceGateUnknown(
             match unknown.producer {
@@ -826,7 +833,8 @@ fn c4_gate_evidence_unknown_identity_not_admissible() {
         &known,
         &job,
         &[(result, ResultAcceptance::Applied)],
-        &known_gates
+        &known_gates,
+        &facts.candidates
     )
     .is_ok());
     assert_eq!(
@@ -890,7 +898,8 @@ fn c4_1289_gate_evidence_surfaces_must_be_covered() {
         &complete_evidence,
         complete_job,
         &[(complete_result.clone(), acceptance)],
-        &complete_facts.gates
+        &complete_facts.gates,
+        &complete_facts.candidates
     )
     .is_ok());
 
@@ -931,7 +940,8 @@ fn c4_1289_gate_evidence_surfaces_must_be_covered() {
                 incomplete,
                 origin,
                 &[(result.clone(), result_acceptance)],
-                &incomplete_facts.gates
+                &incomplete_facts.gates,
+                &incomplete_facts.candidates
             ),
             Err(thala_domain::ids::DomainError::EvidenceSurfacesIncomplete(
                 missing
@@ -985,7 +995,8 @@ fn c4_gate_evidence_without_surfaces_not_admissible() {
             &empty,
             &job,
             &[(result.clone(), ResultAcceptance::Applied)],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceSurfacesIncomplete(
             _
@@ -1689,7 +1700,8 @@ fn c4_1302_actual_equals_expected_applied() {
         &evidence,
         &job,
         &[(result.clone(), ResultAcceptance::Applied)],
-        &facts.gates
+        &facts.gates,
+        &facts.candidates
     )
     .is_ok());
     facts.jobs.push(job);
@@ -1705,6 +1717,126 @@ fn c4_1302_actual_equals_expected_applied() {
                     if actual == &evidence.id
             )
     }));
+}
+
+#[test]
+fn m2_adv_12_latest_reviewer_verdict_matches_facts_and_sqlite_paths() {
+    let mut facts = ClaimFactsBuilder::t0();
+    facts.workflow = serde_json::from_str(include_str!("fixtures/workflow/cross_validation.json"))
+        .expect("cross-validation workflow fixture is valid");
+    facts.workflow.params = thala_domain::workflow::KindParams::CrossValidation {
+        required_independent_reviews: 2,
+        independence: thala_domain::authorization::IndependenceRequirement::DifferentAgentModel,
+    };
+    let workflow_identity = facts.workflow.identity();
+    facts.claim.workflow = workflow_identity.clone();
+    let plan = facts.plan.as_mut().expect("builder fixture has a plan");
+    plan.workflow = workflow_identity;
+    plan.acceptance_mapping.clear();
+    plan.acceptance_mapping.insert(
+        AcceptanceCriterionId::from("AC-1"),
+        thala_domain::plan::AcceptanceProducer::Stage(StageId::from("review")),
+    );
+    facts
+        .spec
+        .acceptance_criteria
+        .retain(|criterion| criterion.id == AcceptanceCriterionId::from("AC-1"));
+    facts.spec.acceptance_criteria[0].verification = thala_domain::spec::VerificationKind::Review {
+        independence: thala_domain::authorization::IndependenceRequirement::DifferentAgentModel,
+    };
+
+    let source = candidate(&facts).clone();
+    let current_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+    let mut template = facts
+        .evidence
+        .iter()
+        .find(|evidence| matches!(evidence.producer, EvidenceProducer::Reviewer { .. }))
+        .expect("builder fixture has reviewer evidence")
+        .clone();
+    facts.evidence.clear();
+    facts.evidence_seq.clear();
+
+    let reviewer_a = thala_domain::authorization::AgentModel {
+        harness: "review-harness-a".into(),
+        model: "reviewer-a".into(),
+    };
+    let reviewer_b = thala_domain::authorization::AgentModel {
+        harness: "review-harness-b".into(),
+        model: "reviewer-b".into(),
+    };
+    template.subject = EvidenceSubject::Candidate(source.id.clone());
+    template.criteria = BTreeSet::from([AcceptanceCriterionId::from("AC-1")]);
+    template.required_surfaces = current_surfaces;
+    template.provenance.workflow_kind = WorkflowKind::CrossValidation;
+    template.provenance.candidate_origin = Some(source.lineage.origin.clone());
+    template.provenance.agent_model = reviewer_a.clone();
+    template.id = EvidenceId::from("review-a-pass");
+    template.origin.job = JobId::from("review-a-pass-job");
+    template.verdict = EvidenceVerdict::Pass;
+    let a_pass = template.clone();
+
+    let mut b_pass = a_pass.clone();
+    b_pass.id = EvidenceId::from("review-b-pass");
+    b_pass.origin.job = JobId::from("review-b-pass-job");
+    b_pass.provenance.agent_model = reviewer_b;
+
+    let mut a_fail = a_pass.clone();
+    a_fail.id = EvidenceId::from("review-a-fail");
+    a_fail.origin.job = JobId::from("review-a-fail-job");
+    a_fail.verdict = EvidenceVerdict::Fail {
+        findings: vec![thala_domain::evidence::Finding {
+            id: "review-failed".into(),
+            disposition: thala_domain::evidence::FindingDisposition::ReReview,
+        }],
+    };
+    facts
+        .evidence
+        .extend([a_pass.clone(), b_pass.clone(), a_fail.clone()]);
+    facts.evidence_seq = BTreeMap::from([
+        (a_pass.id.clone(), Seq(10)),
+        (b_pass.id.clone(), Seq(15)),
+        (a_fail.id.clone(), Seq(20)),
+    ]);
+    facts.authorization.allowed_agent_models =
+        vec![reviewer_a.clone(), b_pass.provenance.agent_model.clone()];
+    facts.budgets.push(
+        thala_domain::budget::Budget::new(
+            thala_domain::ids::BudgetId::from("m2-adv-12-review-budget"),
+            thala_domain::budget::BudgetScope::Claim,
+            thala_domain::budget::BudgetOwner::Claim(facts.claim.id.clone()),
+            thala_domain::budget::Units(100),
+        )
+        .expect("review budget is valid"),
+    );
+
+    let derivation = assert_both_paths(&facts, &DeterministicFallback);
+    let step = continue_step(&derivation);
+    assert!(step.trace.criteria.iter().any(|criterion| {
+        criterion.id == AcceptanceCriterionId::from("AC-1")
+            && matches!(
+                criterion.verdict,
+                thala_domain::next_step::CriterionVerdict::Failed { ref evidence, .. }
+                    if evidence == &a_fail.id
+            )
+    }));
+    assert_eq!(
+        thala_domain::projection::workflow_progress(&facts.workflow, &facts),
+        thala_domain::projection::WorkflowProgress::Reviews {
+            satisfied: 1,
+            required: 2,
+        }
+    );
+    assert!(
+        step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(job)
+                if job.stage == StageId::from("review") && job.agent_model == reviewer_a
+        )),
+        "actions: {:?}; producers: {:?}; scheduled: {:?}",
+        step.actions(),
+        step.trace.producers,
+        step.trace.scheduled
+    );
 }
 
 #[test]
@@ -1746,7 +1878,8 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
             &pending,
             &job,
             &[(result.clone(), accept_job_result(&job, &result))],
-            &facts.gates
+            &facts.gates,
+            &facts.candidates
         ),
         Err(thala_domain::ids::DomainError::EvidenceOriginNotCompleted)
     );

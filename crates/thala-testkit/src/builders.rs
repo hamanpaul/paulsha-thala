@@ -4293,6 +4293,17 @@ mod tests {
             job.current = false;
             job.persona = Persona::Reviewer;
             job.agent_model = reviewer_model();
+            if let EvidenceSubject::Candidate(candidate_id) = &template.subject {
+                let candidate = facts
+                    .candidates
+                    .iter()
+                    .find(|candidate| &candidate.id == candidate_id)
+                    .expect("template evidence candidate exists");
+                job.input.candidate_input = Some(candidate_id.clone());
+                job.input.expected_build = Some(thala_domain::ids::BuildId::of_candidate(
+                    &candidate.identity,
+                ));
+            }
             let envelope = RuntimeEnvelope {
                 runtime_instance_id: facts.current_runtime_instance_id.clone(),
                 pid: seq,
@@ -4312,7 +4323,7 @@ mod tests {
                     runtime_instance_id: envelope.runtime_instance_id,
                     resolved_agent_model: job.agent_model.clone(),
 
-                    actual_build: None,
+                    actual_build: job.input.expected_build,
                 },
                 outcome: JobOutcome::Completed {
                     payload: serde_json::json!({}),

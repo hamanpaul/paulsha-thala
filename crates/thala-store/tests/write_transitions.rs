@@ -14,7 +14,7 @@ use thala_domain::git_operation::{
     GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, ResyncReceipt,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
+    AcceptanceCriterionId, BudgetId, BuildId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
     LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
@@ -186,6 +186,41 @@ fn insert_origin_result(
         attempt: 1,
     };
     job.persona = thala_domain::persona::Persona::Reviewer;
+    job.agent_model = evidence.provenance.agent_model.clone();
+    match &evidence.subject {
+        EvidenceSubject::Candidate(candidate) => {
+            job.input.candidate_input = Some(candidate.clone());
+            job.input.ship_candidate_input = None;
+        }
+        EvidenceSubject::ShipCandidate(ship_candidate) => {
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = Some(ship_candidate.clone());
+        }
+        EvidenceSubject::CandidatePair { left, right } => {
+            let left_build = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == left)
+                .map(|candidate| BuildId::of_candidate(&candidate.identity).0);
+            let right_build = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == right)
+                .map(|candidate| BuildId::of_candidate(&candidate.identity).0);
+            if let (Some(left_build), Some(right_build)) = (left_build, right_build) {
+                job.input.seed_inputs = std::collections::BTreeMap::from([
+                    ("left".into(), left_build),
+                    ("right".into(), right_build),
+                ]);
+            }
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = None;
+        }
+        EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => {
+            job.input.candidate_input = None;
+            job.input.ship_candidate_input = None;
+        }
+    }
     job.reservation = ReservationId::from(format!("evidence-reservation-{suffix}"));
     let runtime = RuntimeEnvelope {
         runtime_instance_id: format!("evidence-runtime-{suffix}"),
@@ -432,6 +467,316 @@ fn adopt_plan_rejects_missing_plan_review_on_high_risk() {
 }
 
 #[test]
+fn m2_adv_03_uncompleted_builder_cannot_supply_plan_review() {
+    let mut input = ClaimFactsBuilder::scenario_a();
+    input.authorization.require_plan_review_on_risk = true;
+    input
+        .plan
+        .as_mut()
+        .unwrap()
+        .planning_risk
+        .privileged_git_operation = true;
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &input).unwrap();
+    let plan = facts.plan.as_ref().unwrap();
+
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = JobRef {
+        job: JobId::from("uncompleted-builder-plan-review"),
+        attempt: 1,
+    };
+    origin.persona = thala_domain::persona::Persona::Builder;
+    origin.input.candidate_input = None;
+    origin.input.ship_candidate_input = None;
+    thala_store::write::insert_job(&connection, &origin).unwrap();
+    let result_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![origin.r#ref.job.as_ref(), origin.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result_count, 0);
+
+    let mut fake_review = facts.evidence[0].clone();
+    fake_review.id = EvidenceId::from("uncompleted-builder-plan-review-evidence");
+    fake_review.subject = EvidenceSubject::Plan {
+        plan: plan.id.clone(),
+        revision: plan.revision,
+    };
+    fake_review.producer = EvidenceProducer::Reviewer { round: 1 };
+    fake_review.origin = origin.r#ref.clone();
+    fake_review.provenance.agent_model = origin.agent_model.clone();
+    fake_review.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    fake_review.accepted = true;
+    assert!(matches!(
+        thala_store::write::insert_evidence(&connection, &fake_review),
+        Err(StoreError::InvalidData(message)) if message == "builder 不可自行產生 evidence"
+    ));
+
+    fake_review.accepted = false;
+    thala_store::write::insert_evidence(&connection, &fake_review).unwrap();
+    assert!(thala_store::write::accept_evidence(&connection, &fake_review.id).is_err());
+    let decision = plan_adoption_decision(
+        &facts.claim.id,
+        plan,
+        "decision-uncompleted-builder-plan-review",
+        Some(fake_review.id),
+        1_000,
+    );
+    thala_store::write::insert_decision(&connection, &decision).unwrap();
+    let error =
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision.id, &|_| {
+            true
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("PlanReviewMissing"))
+    );
+    assert_plan_revision_remains_unadopted(&connection, plan);
+}
+
+#[test]
+fn m2_adv_03_insert_accepted_reviewer_evidence_admits_completed_origin() {
+    let (connection, facts) = seeded_facts();
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("accepted-insert-admission-positive");
+    evidence.producer = EvidenceProducer::Reviewer { round: 1 };
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut evidence,
+        "accepted-insert-positive",
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        None,
+    );
+    evidence.accepted = true;
+
+    thala_store::write::insert_evidence(&connection, &evidence)
+        .expect("accepted=true insertion must run and pass complete admission");
+
+    let accepted: i64 = connection
+        .query_row(
+            "SELECT accepted FROM evidence WHERE evidence_id = ?1",
+            [evidence.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(accepted, 1);
+}
+
+#[test]
+fn m2_adv_03_insert_accepted_non_builder_without_applied_result_is_rejected() {
+    let (connection, facts) = seeded_facts();
+    let mut origin = facts.jobs[0].clone();
+    origin.r#ref = JobRef {
+        job: JobId::from("accepted-insert-no-result-reviewer"),
+        attempt: 1,
+    };
+    origin.persona = thala_domain::persona::Persona::Reviewer;
+    origin.input.candidate_input = Some(facts.candidates[0].id.clone());
+    origin.input.ship_candidate_input = None;
+    thala_store::write::insert_job(&connection, &origin).unwrap();
+
+    let mut evidence = facts.evidence[0].clone();
+    evidence.id = EvidenceId::from("accepted-insert-no-result-evidence");
+    evidence.producer = EvidenceProducer::Reviewer { round: 1 };
+    evidence.origin = origin.r#ref.clone();
+    evidence.provenance.agent_model = origin.agent_model.clone();
+    evidence.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    evidence.accepted = true;
+
+    assert!(matches!(
+        thala_store::write::insert_evidence(&connection, &evidence),
+        Err(StoreError::InvalidData(message))
+            if message.contains("來源 job 沒有已套用且成功")
+    ));
+    let count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM evidence WHERE evidence_id = ?1",
+            [evidence.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0, "failed admission must roll back the insert");
+}
+
+#[test]
+fn m2_adv_01_selector_ready_job_result_and_evidence_admission_reach_selection() {
+    let mut builder = ClaimFactsBuilder::development_m2();
+    for index in 0..3 {
+        builder = builder.accepted_candidate(&format!("selector-tree-{index}"), "T0");
+    }
+    let mut facts = builder.build();
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("m2-adv-01-selector-claim-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .unwrap(),
+    );
+    facts.workflow.kind = thala_domain::workflow::WorkflowKind::GenerateSelect;
+    facts.workflow.params = thala_domain::workflow::KindParams::GenerateSelect {
+        generators: 3,
+        selection: thala_domain::workflow::SelectionContract {
+            selector: "review".into(),
+            criteria: vec![AcceptanceCriterionId::from("AC-2")],
+        },
+    };
+    facts.workflow.fan_in = thala_domain::workflow::FanIn::AllOf {
+        of: BTreeSet::from([thala_domain::workflow::FanInSet::Producers]),
+    };
+    facts
+        .workflow
+        .producers
+        .iter_mut()
+        .find(|producer| producer.name == "review")
+        .unwrap()
+        .input = thala_domain::workflow::ProducerInput::AllProducers;
+    facts.claim.workflow = facts.workflow.identity();
+    facts.evidence.retain(|evidence| {
+        !evidence
+            .criteria
+            .contains(&AcceptanceCriterionId::from("AC-2"))
+    });
+    let plan = facts.plan.as_mut().unwrap();
+    plan.workflow = facts.workflow.identity();
+    plan.stages
+        .iter_mut()
+        .find(|stage| stage.id.as_ref() == "review")
+        .unwrap()
+        .inputs = vec![thala_domain::plan::StageInput::Spec];
+
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
+    let git = facts_git_for_test(&facts);
+    let thala_domain::next_step::Derivation::Continue(before) =
+        thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+    else {
+        panic!("open GenerateSelect claim must derive a next step")
+    };
+    let ready = before
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            thala_domain::next_step::NextAction::ReadyJob(job)
+                if job.stage.as_ref() == "review" =>
+            {
+                Some(job.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "selector stage dispatches a ReadyJob: {:?}",
+                before.actions()
+            )
+        });
+    assert_eq!(ready.input.candidate_input, None);
+    assert_eq!(ready.input.ship_candidate_input, None);
+    assert_eq!(ready.input.seed_inputs.len(), facts.candidates.len());
+
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "m2-adv-01-store-selector-runtime".into(),
+        pid: 901,
+        process_start_time: 902,
+        process_group_id: 903,
+        nonce: "m2-adv-01-store-selector-nonce".into(),
+    };
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from("m2-adv-01-store-selector-job"),
+            attempt: ready.attempt,
+        },
+        claim: facts.claim.id.clone(),
+        stage: ready.stage.clone(),
+        persona: ready.persona,
+        agent_model: ready.agent_model.clone(),
+        shell: facts.jobs[0].shell,
+        stage_contract_digest: ready.stage_contract_digest,
+        input: ready.input.clone(),
+        reservation: ReservationId::from("m2-adv-01-store-selector-reservation"),
+        generation: 1,
+        state: JobState::Launched(runtime.clone()),
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    thala_store::write::insert_job(&connection, &job).unwrap();
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: job.input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"recommended": facts.candidates[0].id}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(900),
+        terminal_exit: Some(0),
+    };
+    assert_eq!(
+        thala_store::write::accept_job_result(&connection, &job, &result).unwrap(),
+        thala_domain::job::ResultAcceptance::Applied
+    );
+
+    let recommended = &facts.candidates[0];
+    let evidence = Evidence {
+        id: EvidenceId::from("m2-adv-01-store-selector-recommendation"),
+        claim: facts.claim.id.clone(),
+        subject: EvidenceSubject::Candidate(recommended.id.clone()),
+        producer: EvidenceProducer::Reviewer { round: 1 },
+        criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
+        required_surfaces: recommended.surfaces(facts.spec.content_digest()).surfaces,
+        verdict: EvidenceVerdict::Pass,
+        origin: job.r#ref.clone(),
+        provenance: Provenance {
+            agent_model: job.agent_model.clone(),
+            persona: thala_domain::persona::Persona::Reviewer,
+            workflow_kind: thala_domain::workflow::WorkflowKind::GenerateSelect,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: false,
+    };
+    thala_store::write::insert_evidence(&connection, &evidence).unwrap();
+    thala_store::write::accept_evidence(&connection, &evidence.id).unwrap();
+
+    let mut outside = evidence.clone();
+    outside.id = EvidenceId::from("m2-adv-01-store-selector-outside-candidate-set");
+    outside.subject = EvidenceSubject::Candidate(thala_domain::ids::CandidateId::from(
+        "outside-selector-seed-inputs",
+    ));
+    thala_store::write::insert_evidence(&connection, &outside).unwrap();
+    let outside_error = thala_store::write::accept_evidence(&connection, &outside.id).unwrap_err();
+    assert!(
+        matches!(outside_error, StoreError::InvalidData(ref message) if message == "evidence 的 subject 不是來源 job 的輸入"),
+        "unexpected outside candidate admission error: {outside_error:?}"
+    );
+
+    let after = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let git = facts_git_for_test(&after);
+    let thala_domain::next_step::Derivation::Continue(after) =
+        thala_domain::next_step::derive_next_step(&after, &git, &DeterministicFallback)
+    else {
+        panic!("selector evidence must keep claim open")
+    };
+    assert!(after.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::AskMainAgent(
+            thala_domain::next_step::Question::SelectCandidate { .. }
+        )
+    )));
+}
+
+#[test]
 fn plan_adopted_with_review_writes_reviewer_evidence_id() {
     let (connection, facts) = seeded_facts();
     let plan = facts.plan.as_ref().unwrap();
@@ -444,7 +789,18 @@ fn plan_adopted_with_review_writes_reviewer_evidence_id() {
     review.producer = EvidenceProducer::Reviewer { round: 1 };
     review.accepted = true;
     review.provenance.persona = thala_domain::persona::Persona::Reviewer;
+    insert_origin_result(
+        &connection,
+        &facts,
+        &mut review,
+        "plan-review-binding",
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        None,
+    );
     thala_store::write::insert_evidence(&connection, &review).unwrap();
+    thala_store::write::accept_evidence(&connection, &review.id).unwrap();
     let decision = plan_adoption_decision(
         &facts.claim.id,
         plan,

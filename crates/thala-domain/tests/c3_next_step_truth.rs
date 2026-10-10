@@ -169,14 +169,56 @@ fn c3_rereview_then_new_pass_satisfies_the_same_subject() {
     .expect("reviewer evidence is valid");
     let pass_origin = accepted.origin.clone();
     fixture.facts.evidence.push(accepted);
-    let source_job = &fixture.facts.jobs[0];
+    let review_stage = fixture
+        .facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("review"))
+        .unwrap()
+        .clone();
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "review-runtime-after-rereview".into(),
+        pid: 101,
+        process_start_time: 102,
+        process_group_id: 103,
+        nonce: "review-nonce-after-rereview".into(),
+    };
+    let input = InputManifest {
+        skill_list_digest: fixture.facts.plan.as_ref().unwrap().skill_list_digest,
+        required_skill_digests: review_stage.required_skill_digests.clone(),
+        seed_inputs: Default::default(),
+        candidate_input: Some(source.id.clone()),
+        ship_candidate_input: None,
+        memory_bundle: None,
+
+        expected_build: None,
+    };
+    let origin_job = Job {
+        r#ref: pass_origin.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        stage: review_stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest: review_stage.contract_digest(),
+        input: input.clone(),
+        reservation: ReservationId::from("review-reservation-after-rereview"),
+        generation: 1,
+        state: JobState::Terminal { collected: true },
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    fixture.facts.jobs.push(origin_job.clone());
     fixture.facts.pending_results.push(JobResult {
         binding: JobResultBinding {
             job: pass_origin,
-            stage_contract_digest: source_job.stage_contract_digest,
-            input_manifest_digest: source_job.input.digest(),
-            runtime_instance_id: "review-runtime-after-rereview".into(),
-            resolved_agent_model: reviewer_model(),
+            stage_contract_digest: origin_job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: origin_job.agent_model.clone(),
 
             actual_build: None,
         },

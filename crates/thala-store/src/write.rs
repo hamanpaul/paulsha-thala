@@ -1164,7 +1164,12 @@ pub fn insert_evidence(
     connection: &rusqlite::Connection,
     evidence: &Evidence,
 ) -> Result<(), StoreError> {
-    immediate(connection, |tx| insert_evidence_tx(tx, evidence))
+    immediate(connection, |tx| {
+        if evidence.accepted {
+            validate_evidence_admission_tx(tx, evidence)?;
+        }
+        insert_evidence_tx(tx, evidence)
+    })
 }
 
 /// Insert evidence as unaccepted while reserving its accepted sequence for the testkit fixture writer.
@@ -1187,6 +1192,22 @@ pub fn insert_evidence_pending(
             .map(Seq)
             .map_err(|_| StoreError::InvalidData(format!("SQLite 序號為負值：{seq}")))
     })
+}
+
+/// Insert accepted evidence directly for legacy fixture facts that intentionally predate
+/// admission checks. Production code must use `insert_evidence` or `accept_evidence`.
+/// This wp4-dev-03 fixture escape hatch is scheduled for `cfg(feature = "fixtures")` in M3.
+#[doc(hidden)]
+pub fn insert_evidence_fixture_accepted(
+    connection: &rusqlite::Connection,
+    evidence: &Evidence,
+) -> Result<(), StoreError> {
+    if !evidence.accepted {
+        return Err(StoreError::InvalidData(
+            "insert_evidence_fixture_accepted 需要 accepted evidence".into(),
+        ));
+    }
+    immediate(connection, |tx| insert_evidence_tx(tx, evidence))
 }
 
 pub(crate) fn insert_evidence_tx(
@@ -1300,12 +1321,30 @@ fn accept_evidence_tx(tx: &Transaction<'_>, evidence: &EvidenceId) -> Result<(),
         .into_iter()
         .find(|row| row.id == *evidence)
         .ok_or_else(|| StoreError::InvalidData(format!("evidence 不存在：{evidence}")))?;
-    let jobs = crate::facts::load_jobs(tx, &value.claim)?;
+    validate_evidence_admission_tx(tx, &value)?;
+    let accepted_seq = allocate_seq(tx)?;
+    let changed = tx.execute(
+            "UPDATE evidence SET accepted = 1, accepted_seq = ?1 WHERE evidence_id = ?2 AND accepted = 0",
+            params![accepted_seq, evidence.as_ref()],
+        )?;
+    if changed != 1 {
+        return Err(StoreError::InvalidData(format!(
+            "evidence 不存在或已接受：{evidence}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_evidence_admission_tx(
+    tx: &Transaction<'_>,
+    evidence: &Evidence,
+) -> Result<(), StoreError> {
+    let jobs = crate::facts::load_jobs(tx, &evidence.claim)?;
     let origin = jobs
         .iter()
-        .find(|job| job.r#ref == value.origin)
+        .find(|job| job.r#ref == evidence.origin)
         .ok_or_else(|| StoreError::InvalidData("evidence origin job 不存在".into()))?;
-    let results = crate::facts::load_job_results(tx, &value.claim)?;
+    let results = crate::facts::load_job_results(tx, &evidence.claim)?;
     let mut paired_results = Vec::with_capacity(results.len());
     for result in results {
         let (acceptance, mismatch): (String, Option<String>) = tx.query_row(
@@ -1334,18 +1373,9 @@ fn accept_evidence_tx(tx: &Transaction<'_>, evidence: &EvidenceId) -> Result<(),
         .into_iter()
         .map(|record| record.gate)
         .collect::<Vec<_>>();
-    evidence_admissible(&value, origin, &paired_results, &gates)
+    let candidates = crate::facts::load_candidates(tx, &evidence.claim)?;
+    evidence_admissible(evidence, origin, &paired_results, &gates, &candidates)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-    let accepted_seq = allocate_seq(tx)?;
-    let changed = tx.execute(
-            "UPDATE evidence SET accepted = 1, accepted_seq = ?1 WHERE evidence_id = ?2 AND accepted = 0",
-            params![accepted_seq, evidence.as_ref()],
-        )?;
-    if changed != 1 {
-        return Err(StoreError::InvalidData(format!(
-            "evidence 不存在或已接受：{evidence}"
-        )));
-    }
     Ok(())
 }
 

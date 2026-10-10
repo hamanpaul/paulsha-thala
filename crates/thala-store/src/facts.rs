@@ -749,7 +749,7 @@ pub fn load_git_operations(
     claim: &ClaimId,
 ) -> Result<Vec<GitOperation>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id), candidate_id FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
+        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id), candidate_id, child_candidate_id FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
@@ -777,6 +777,7 @@ pub fn load_git_operations(
             row.get::<_, Option<String>>(21)?,
             row.get::<_, Option<String>>(22)?,
             row.get::<_, Option<String>>(23)?,
+            row.get::<_, Option<String>>(24)?,
         ))
     })?;
     rows.map(|row| {
@@ -937,7 +938,7 @@ pub fn load_git_operations(
             ship_candidate: row.9.map(ShipCandidateId::from),
             candidate: row.23.map(CandidateId::from),
 
-            child_candidate: None,
+            child_candidate: row.24.map(CandidateId::from),
 
             requested_seq: seq(row.10)?,
             result,
@@ -1116,7 +1117,9 @@ pub fn load_claim_facts_with_runtime(
     let transaction = connection.unchecked_transaction()?;
     let mut facts = load_claim_facts_in_transaction(&transaction, id)?;
     facts.current_runtime_instance_id = instance.to_owned();
-    facts.exited_process_trees = load_process_tree_exits(&transaction, id)?;
+    facts.exited_process_trees = load_process_tree_exits(&transaction, id)?
+        .into_keys()
+        .collect();
     facts.launch_pending_jobs = load_launch_pending_jobs(&transaction, id)?;
     facts.adopted_skill_list = facts
         .plan
@@ -1342,7 +1345,7 @@ fn load_launch_pending_jobs(
 pub fn load_process_tree_exits(
     connection: &Connection,
     claim: &ClaimId,
-) -> Result<BTreeSet<JobRef>, StoreError> {
+) -> Result<BTreeMap<JobRef, String>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT e.job_id, e.attempt, e.runtime_instance_id, e.origin, e.reason,
                 j.state, j.runtime_instance_id
@@ -1361,7 +1364,7 @@ pub fn load_process_tree_exits(
             row.get::<_, Option<String>>(6)?,
         ))
     })?;
-    let mut exits = BTreeSet::new();
+    let mut exits = BTreeMap::new();
     for row in rows {
         let (job, attempt, instance, origin, reason, state, job_instance) = row?;
         if origin != "daemon"
@@ -1373,10 +1376,13 @@ pub fn load_process_tree_exits(
                 "process tree exit 與已 launch job 不一致：{job}@{attempt}"
             )));
         }
-        exits.insert(JobRef {
-            job: JobId::from(job),
-            attempt,
-        });
+        exits.insert(
+            JobRef {
+                job: JobId::from(job),
+                attempt,
+            },
+            reason,
+        );
     }
     Ok(exits)
 }
@@ -1483,6 +1489,26 @@ pub fn events_after(
         if after.0 < oldest.saturating_sub(1) {
             return Err(MonitorError::CursorExpired {
                 oldest: MonitorCursor(oldest),
+            });
+        }
+    } else {
+        let high_water: i64 = connection
+            .query_row(
+                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'notifications'), 0)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| MonitorError::Malformed)?;
+        let newer_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM notifications WHERE notification_seq > ?1)",
+                [after.0],
+                |row| row.get(0),
+            )
+            .map_err(|_| MonitorError::Malformed)?;
+        if after.0 < high_water && !newer_exists {
+            return Err(MonitorError::CursorExpired {
+                oldest: MonitorCursor(high_water.saturating_add(1)),
             });
         }
     }
@@ -1652,7 +1678,19 @@ pub fn load_runtime_status(
         })
         .collect::<Result<Vec<_>, StoreError>>()?;
 
-    let skills = latest_skill_list(connection)?.map(|(snapshot, list)| SkillStatusView {
+    let scanned_unix = connection
+        .query_row(
+            "SELECT observed_unix FROM scan_freshness WHERE kind = 'skill_list'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|value| {
+            u64::try_from(value)
+                .map_err(|_| StoreError::InvalidData("skill scan 時間為負值".into()))
+        })
+        .transpose()?;
+    let skills = latest_skill_list(connection)?.map(|(_, list)| SkillStatusView {
         list_digest: list.list_digest(),
         valid: list
             .entries
@@ -1668,7 +1706,7 @@ pub fn load_runtime_status(
                 SkillValidation::Invalid { reason } => Some((entry.name, reason)),
             })
             .collect(),
-        scanned_unix: snapshot,
+        scanned_unix,
     });
     Ok(RuntimeStatusView {
         runtime_instance_id: load_runtime_instance(connection)?

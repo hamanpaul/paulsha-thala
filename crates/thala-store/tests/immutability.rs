@@ -842,6 +842,38 @@ fn cases_cover_every_update_or_delete_trigger_exactly_once() {
 }
 
 #[test]
+fn launch_pending_trigger_requires_current_for_set_and_ready_for_clear() {
+    let conn = seeded();
+    conn.execute_batch("UPDATE jobs SET is_current = 0 WHERE job_id = 'job-1' AND attempt = 1;")
+        .unwrap();
+    let err = conn
+        .execute_batch(
+            "UPDATE jobs SET launch_pending_seq = 20 WHERE job_id = 'job-1' AND attempt = 1;",
+        )
+        .expect_err("non-current jobs cannot enter launch-pending");
+    assert_constraint(
+        &err,
+        "C8: launch 中登記只能在 ready 時改且只能登記 current 列",
+    );
+
+    let conn = seeded();
+    conn.execute_batch(
+        "UPDATE jobs SET launch_pending_seq = 20 WHERE job_id = 'job-1' AND attempt = 1;
+         UPDATE jobs SET state = 'launched' WHERE job_id = 'job-1' AND attempt = 1;",
+    )
+    .unwrap();
+    let err = conn
+        .execute_batch(
+            "UPDATE jobs SET launch_pending_seq = NULL WHERE job_id = 'job-1' AND attempt = 1;",
+        )
+        .expect_err("launch-pending can only be cleared while the job is ready");
+    assert_constraint(
+        &err,
+        "C8: launch 中登記只能在 ready 時改且只能登記 current 列",
+    );
+}
+
+#[test]
 fn immutable_and_insert_guard_triggers_partition_schema_triggers() {
     let mut union: BTreeSet<&str> = IMMUTABLE_TRIGGERS.iter().copied().collect();
     let before = union.len() + INSERT_GUARD_TRIGGERS.len();

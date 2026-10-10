@@ -15,9 +15,9 @@ use thala_domain::git_operation::{
     ResyncReceipt,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, BuildId, ClaimId, CommitId, DecisionId, EvidenceId, JobId,
-    JudgmentId, LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId,
-    WorkDiffId,
+    AcceptanceCriterionId, BudgetId, BuildId, CandidateId, ClaimId, CommitId, DecisionId,
+    EvidenceId, JobId, JudgmentId, LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId,
+    TreeId, WorkDiffId,
 };
 use thala_domain::job::{
     FailureClass, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
@@ -244,6 +244,14 @@ fn insert_plan_adoption(
         seq: Seq(seq),
     };
     thala_store::write::insert_decision(connection, &decision).unwrap();
+    let origin: String = connection
+        .query_row(
+            "SELECT origin FROM decisions WHERE decision_id = ?1",
+            [decision.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(origin, "core");
     thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &decision.id, &|_| true)
         .unwrap();
 }
@@ -987,8 +995,9 @@ fn m2_adv_26_selector_seed_gate_evidence_is_rejected_by_both_store_paths() {
 
     let staged = EvidenceId::from("m2-adv-26-store-forged-gate-staged");
     forged.id = staged.clone();
-    thala_store::write::insert_evidence_pending(&connection, &forged)
-        .expect("pending Gate evidence can be staged before admission");
+    forged.accepted = false;
+    thala_store::write::insert_evidence(&connection, &forged)
+        .expect("unaccepted Gate evidence can be staged before admission");
     assert!(matches!(
         thala_store::write::accept_evidence(&connection, &staged),
         Err(StoreError::InvalidData(message))
@@ -1474,6 +1483,17 @@ fn seeded_resync_operation() -> (
     OperationId,
     thala_domain::ids::CommitId,
 ) {
+    seeded_resync_operation_with_child(None)
+}
+
+fn seeded_resync_operation_with_child(
+    child_candidate: Option<CandidateId>,
+) -> (
+    thala_store::connection::Connection,
+    thala_domain::facts::ClaimFacts,
+    OperationId,
+    thala_domain::ids::CommitId,
+) {
     let (connection, facts) = seeded_facts();
     let source_commit = thala_domain::ids::CommitId::from("source-candidate-commit");
     let source_candidate = &facts.candidates[0];
@@ -1533,12 +1553,39 @@ fn seeded_resync_operation() -> (
         expected_result: None,
         ship_candidate: None,
         candidate: None,
-        child_candidate: None,
+        child_candidate,
         requested_seq: Seq(700),
         result: None,
     };
     thala_store::write::insert_git_operation(&connection, &resync).unwrap();
     (connection, facts, resync_id, source_commit)
+}
+
+fn expected_resync_child_id() -> CandidateId {
+    let (_, facts) = seeded_facts();
+    let source = &facts.candidates[0];
+    let work_diff = match &source.identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    Candidate::new(
+        facts.claim.id,
+        CandidateIdentity::Git {
+            tree: TreeId::from("resynced-tree"),
+            base: CommitId::from("resync-target-T1"),
+            work_diff,
+        },
+        source.spec_version,
+        Lineage {
+            parent: Some(source.id.clone()),
+            origin: CandidateOrigin::Resync {
+                from: source.id.clone(),
+                new_base: CommitId::from("resync-target-T1"),
+            },
+        },
+        None,
+    )
+    .id
 }
 
 #[test]
@@ -1614,6 +1661,95 @@ fn resync_result_creates_resync_candidate_accepted_by_operation() {
             completed_seq: Seq(10_000),
         })
     );
+}
+
+#[test]
+fn resync_child_candidate_round_trips_and_writes_candidate_ref_atomically() {
+    let child = expected_resync_child_id();
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    assert_eq!(
+        load_git_operations(&connection, &facts.claim.id)
+            .unwrap()
+            .into_iter()
+            .find(|value| value.id == operation)
+            .unwrap()
+            .child_candidate,
+        Some(child.clone())
+    );
+    let source = &facts.candidates[0];
+    let work_diff = match &source.identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &operation,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: Some(ResyncReceipt {
+                commit: CommitId::from("resynced-source-commit"),
+                tree: TreeId::from("resynced-tree"),
+                work_diff,
+                touched_paths: BTreeSet::from(["src/resynced.rs".to_owned()]),
+            }),
+            archive: None,
+            completed_seq: Seq(10_000),
+        },
+    )
+    .unwrap();
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert!(loaded
+        .candidates
+        .iter()
+        .any(|candidate| candidate.id == child));
+    assert!(loaded.candidate_refs.iter().any(|reference| {
+        reference.candidate == child
+            && reference.ref_name == format!("refs/thala/candidates/{}/{child}", facts.claim.id)
+            && reference.created_by == operation
+    }));
+}
+
+#[test]
+fn resync_child_id_mismatch_rolls_back_candidate_and_operation_result() {
+    let (connection, facts, operation, _) =
+        seeded_resync_operation_with_child(Some(CandidateId::from("wrong-child-id")));
+    let source = &facts.candidates[0];
+    let work_diff = match &source.identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    let error = thala_store::write::record_git_operation_result(
+        &connection,
+        &operation,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: Some(ResyncReceipt {
+                commit: CommitId::from("resynced-source-commit"),
+                tree: TreeId::from("resynced-tree"),
+                work_diff,
+                touched_paths: BTreeSet::new(),
+            }),
+            archive: None,
+            completed_seq: Seq(10_000),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, StoreError::InvalidData(message) if message.contains("child_candidate"))
+    );
+    let state: (Option<String>, i64) = connection
+        .query_row(
+            "SELECT result_kind, (SELECT count(*) FROM candidates WHERE lineage_json LIKE '%resync%')
+             FROM git_operations WHERE operation_id = ?1",
+            [operation.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (None, 0));
 }
 
 #[test]
@@ -1936,6 +2072,133 @@ fn spec_revision_invalidates_only_launched_spec_input_jobs() {
         .unwrap();
     assert!(!affected.current, "Spec-input stage job is invalidated");
     assert!(unaffected.current, "non-Spec stage job remains current");
+}
+
+#[test]
+fn spec_and_authorization_revision_writers_emit_hints_in_their_transactions() {
+    let (connection, facts) = seeded_facts();
+    let before: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut revised_spec = facts.spec.clone();
+    revised_spec.version += 1;
+    revised_spec.scope.push_str(" hint test");
+    thala_store::write::insert_spec(&connection, &revised_spec).unwrap();
+
+    let mut revised_authorization = facts.authorization.clone();
+    revised_authorization.version += 1;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        revised_authorization.version,
+        &revised_authorization,
+    )
+    .unwrap();
+    let after: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, before + 2);
+}
+
+#[test]
+fn s15_4_every_writer_entry_emits_hint_in_same_transaction() {
+    let (connection, facts) = seeded_facts();
+    let mut revised_spec = facts.spec.clone();
+    revised_spec.version += 1;
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_revision_hint BEFORE INSERT ON notifications
+             WHEN NEW.kind = 'next_step_changed'
+             BEGIN SELECT RAISE(ABORT, 'forced revision hint failure'); END;",
+        )
+        .unwrap();
+    assert!(thala_store::write::insert_spec(&connection, &revised_spec).is_err());
+    let spec_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM specs WHERE spec_id = ?1 AND version = ?2",
+            rusqlite::params![revised_spec.id.as_ref(), revised_spec.version],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(spec_rows, 0);
+    let before_authorization: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut revised_authorization = facts.authorization.clone();
+    revised_authorization.version += 1;
+    assert!(thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        revised_authorization.version,
+        &revised_authorization,
+    )
+    .is_err());
+    let auth_rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM authorization WHERE claim_id = ?1 AND version = ?2",
+            rusqlite::params![facts.claim.id.as_ref(), revised_authorization.version],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(auth_rows, 0);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        before_authorization
+    );
+
+    connection
+        .execute_batch("DROP TRIGGER fail_revision_hint;")
+        .unwrap();
+    let before_success: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    thala_store::write::insert_spec(&connection, &revised_spec).unwrap();
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        revised_authorization.version,
+        &revised_authorization,
+    )
+    .unwrap();
+    let written: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM specs WHERE spec_id = ?1 AND version = ?2),
+                    (SELECT count(*) FROM authorization WHERE claim_id = ?3 AND version = ?4),
+                    (SELECT count(*) FROM notifications WHERE kind = 'next_step_changed')",
+            rusqlite::params![
+                revised_spec.id.as_ref(),
+                revised_spec.version,
+                facts.claim.id.as_ref(),
+                revised_authorization.version
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(written.0, 1);
+    assert_eq!(written.1, 1);
+    assert_eq!(written.2, before_success + 2);
 }
 
 #[test]

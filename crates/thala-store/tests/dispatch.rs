@@ -1,7 +1,8 @@
 mod common;
 
-use common::m3::{dispatch_record, seeded_m3};
+use common::m3::{dispatch_record, seeded_m3, seeded_m3_with_planner};
 use thala_domain::job::{JobIsolation, RuntimeEnvelope};
+use thala_domain::persona::Persona;
 use thala_store::facts::{load_ledger, load_slot_usage};
 use thala_store::write::{
     begin_launch, clear_launch_pending, dispatch_job, launch_job, supersede_ready_job,
@@ -14,11 +15,11 @@ fn dispatch_job_writes_job_and_reserve_atomically() {
     let record = dispatch_record(&facts, &budget, "dispatch-once", 1);
 
     assert_eq!(
-        dispatch_job(&connection, &record, 10).unwrap(),
+        dispatch_job(&connection, &record, 8, 10).unwrap(),
         DispatchOutcome::Dispatched
     );
     assert_eq!(
-        dispatch_job(&connection, &record, 11).unwrap(),
+        dispatch_job(&connection, &record, 8, 11).unwrap(),
         DispatchOutcome::AlreadyDispatched
     );
     let counts: (i64, i64, i64) = connection
@@ -34,10 +35,77 @@ fn dispatch_job_writes_job_and_reserve_atomically() {
 }
 
 #[test]
+fn dispatch_idempotence_ignores_lifecycle_fields_but_rejects_binding_changes() {
+    let (connection, facts, budget) = seeded_m3(3);
+    let record = dispatch_record(&facts, &budget, "dispatch-after-launch", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    launch_job(
+        &connection,
+        &record.job.r#ref,
+        &RuntimeEnvelope {
+            runtime_instance_id: "runtime-idempotent".into(),
+            pid: 701,
+            process_start_time: 702,
+            process_group_id: 703,
+            nonce: "nonce-idempotent".into(),
+        },
+        11,
+    )
+    .unwrap();
+    let before: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM budget_ledger),
+                    (SELECT count(*) FROM notifications WHERE kind = 'job_dispatched'),
+                    (SELECT count(*) FROM jobs)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 12).unwrap(),
+        DispatchOutcome::AlreadyDispatched
+    );
+    let after: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM budget_ledger),
+                    (SELECT count(*) FROM notifications WHERE kind = 'job_dispatched'),
+                    (SELECT count(*) FROM jobs)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(before, after);
+
+    let mut mismatch = record;
+    mismatch.job.shell = thala_domain::job::Shell::PowerShell;
+    assert!(dispatch_job(&connection, &mismatch, 8, 13).is_err());
+}
+
+#[test]
+fn dispatch_idempotence_survives_supersede_without_new_accounting() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let record = dispatch_record(&facts, &budget, "dispatch-after-supersede", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    supersede_ready_job(&connection, &record.job.r#ref, 11).unwrap();
+    let before: i64 = connection
+        .query_row("SELECT count(*) FROM budget_ledger", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 12).unwrap(),
+        DispatchOutcome::AlreadyDispatched
+    );
+    let after: i64 = connection
+        .query_row("SELECT count(*) FROM budget_ledger", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
 fn dispatch_job_ledger_sequence_passes_ledger_apply() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "ledger-sequence", 1);
-    dispatch_job(&connection, &record, 10).unwrap();
+    dispatch_job(&connection, &record, 8, 10).unwrap();
     let ledger = load_ledger(&connection, &facts.claim.id).unwrap();
     let loaded_budget = thala_store::facts::load_budgets(&connection, &facts.claim.id).unwrap();
     let budget = loaded_budget
@@ -57,11 +125,11 @@ fn dispatch_job_refuses_when_slots_full() {
     let first = dispatch_record(&facts, &budget, "first", 1);
     let second = dispatch_record(&facts, &budget, "second", 1);
     assert_eq!(
-        dispatch_job(&connection, &first, 10).unwrap(),
+        dispatch_job(&connection, &first, 8, 10).unwrap(),
         DispatchOutcome::Dispatched
     );
     assert_eq!(
-        dispatch_job(&connection, &second, 11).unwrap(),
+        dispatch_job(&connection, &second, 8, 11).unwrap(),
         DispatchOutcome::CapacityFull
     );
     let jobs: i64 = connection
@@ -71,17 +139,173 @@ fn dispatch_job_refuses_when_slots_full() {
 }
 
 #[test]
+fn dispatch_job_uses_configured_worktree_capacity_and_exempts_planner() {
+    let (connection, facts, budget) = seeded_m3(3);
+    let blocked = dispatch_record(&facts, &budget, "capacity-zero", 1);
+    assert_eq!(
+        dispatch_job(&connection, &blocked, 0, 10).unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+    let empty: (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM budget_ledger),
+                    (SELECT count(*) FROM notifications WHERE kind = 'job_dispatched')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(empty, (0, 0, 0));
+
+    let (connection, facts, budget) = seeded_m3_with_planner(3);
+    let mut planner = dispatch_record(&facts, &budget, "planner-zero-capacity", 1);
+    let planner_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.persona == Persona::Planner)
+        .unwrap();
+    planner.job.stage = planner_stage.id.clone();
+    planner.job.persona = Persona::Planner;
+    planner.job.stage_contract_digest = planner_stage.contract_digest();
+    assert_eq!(
+        dispatch_job(&connection, &planner, 0, 11).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    assert_eq!(load_slot_usage(&connection).unwrap().reserved_worktrees, 0);
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let first = dispatch_record(&facts, &budget, "capacity-one-first", 1);
+    assert_eq!(
+        dispatch_job(&connection, &first, 1, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let mut reviewer = dispatch_record(&facts, &budget, "capacity-one-reviewer", 1);
+    let reviewer_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.persona == Persona::Reviewer)
+        .unwrap();
+    reviewer.job.stage = reviewer_stage.id.clone();
+    reviewer.job.persona = Persona::Reviewer;
+    reviewer.job.stage_contract_digest = reviewer_stage.contract_digest();
+    assert_eq!(
+        dispatch_job(&connection, &reviewer, 1, 11).unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+
+    let (connection, facts, budget) = seeded_m3(2);
+    let above_default = dispatch_record(&facts, &budget, "capacity-nine", 1);
+    assert_eq!(
+        dispatch_job(&connection, &above_default, 9, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+}
+
+#[test]
+fn dispatch_job_capacity_counts_live_worktrees_and_pending_reservations() {
+    let (connection, facts, budget) = seeded_m3(3);
+    let pending = dispatch_record(&facts, &budget, "capacity-pending", 1);
+    assert_eq!(
+        dispatch_job(&connection, &pending, 2, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let live = dispatch_record(&facts, &budget, "capacity-live", 1);
+    assert_eq!(
+        dispatch_job(&connection, &live, 2, 11).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    connection
+        .execute(
+            "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, temp_ref, created_seq)
+             VALUES ('capacity-live-wt', 'capacity-live', 1, ?1, 'fake-path', NULL, NULL, 100)",
+            [facts.claim.id.as_ref()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO worktree_events(worktree_id, seq, kind, detail_json)
+             VALUES ('capacity-live-wt', 101, 'intended', '{}'), ('capacity-live-wt', 102, 'created', '{}')",
+            [],
+        )
+        .unwrap();
+    let blocked = dispatch_record(&facts, &budget, "capacity-over-live-and-reserved", 1);
+    assert_eq!(
+        dispatch_job(&connection, &blocked, 2, 12).unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+    let usage = load_slot_usage(&connection).unwrap();
+    assert_eq!(usage.live_worktrees, 1);
+    assert_eq!(usage.reserved_worktrees, 1);
+}
+
+#[test]
+fn dispatch_capacity_is_per_subscription_and_gate_is_exempt() {
+    let (connection, facts, budget) = seeded_m3(3);
+    let mut authorization = facts.authorization.clone();
+    authorization.version = 2;
+    authorization.max_concurrent_jobs_per_subscription = 1;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        2,
+        &authorization,
+    )
+    .unwrap();
+
+    let first = dispatch_record(&facts, &budget, "sub-builder", 1);
+    assert_eq!(
+        dispatch_job(&connection, &first, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let mut second = dispatch_record(&facts, &budget, "sub-builder-second", 1);
+    second.job.stage = thala_domain::ids::StageId::from("review");
+    second.job.stage_contract_digest = thala_domain::digest::Digest::of("review-stage-contract");
+    assert_eq!(
+        dispatch_job(&connection, &second, 8, 11).unwrap(),
+        DispatchOutcome::CapacityFull
+    );
+
+    let mut gate = dispatch_record(&facts, &budget, "sub-gate", 1);
+    let gate_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| {
+            stage
+                .outputs
+                .iter()
+                .any(|output| matches!(output, thala_domain::plan::StageOutput::Evidence { .. }))
+        })
+        .unwrap();
+    gate.job.stage = gate_stage.id.clone();
+    gate.job.persona = gate_stage.persona;
+    gate.job.agent_model = thala_domain::authorization::AgentModel::local_gate();
+    gate.job.stage_contract_digest = gate_stage.contract_digest();
+    assert_eq!(
+        dispatch_job(&connection, &gate, 8, 12).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+}
+
+#[test]
 fn dispatch_job_refuses_while_same_stage_process_unconfirmed() {
     let (connection, facts, budget) = seeded_m3(2);
     let first = dispatch_record(&facts, &budget, "stage-owner", 1);
     let second = dispatch_record(&facts, &budget, "stage-contender", 1);
     assert_eq!(
-        dispatch_job(&connection, &first, 10).unwrap(),
+        dispatch_job(&connection, &first, 8, 10).unwrap(),
         DispatchOutcome::Dispatched
     );
     assert!(begin_launch(&connection, &first.job.r#ref, JobIsolation::UidSeparated).unwrap());
     assert_eq!(
-        dispatch_job(&connection, &second, 11).unwrap(),
+        dispatch_job(&connection, &second, 8, 11).unwrap(),
         DispatchOutcome::StageOccupied
     );
     assert_eq!(
@@ -93,21 +317,202 @@ fn dispatch_job_refuses_while_same_stage_process_unconfirmed() {
 }
 
 #[test]
+fn dispatch_stage_occupancy_rechecks_pending_currentity_and_exit_evidence() {
+    for (suffix, make_noncurrent) in [("current", false), ("noncurrent", true)] {
+        let (connection, facts, budget) = seeded_m3(3);
+        let first = dispatch_record(&facts, &budget, &format!("pending-{suffix}"), 1);
+        dispatch_job(&connection, &first, 8, 10).unwrap();
+        assert!(begin_launch(&connection, &first.job.r#ref, JobIsolation::UidSeparated).unwrap());
+        if make_noncurrent {
+            connection
+                .execute(
+                    "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = 1",
+                    [first.job.r#ref.job.as_ref()],
+                )
+                .unwrap();
+        }
+        let loaded = thala_store::facts::load_claim_facts_with_runtime(
+            &connection,
+            &facts.claim.id,
+            "runtime-stage-occupancy",
+            10,
+        )
+        .unwrap();
+        assert!(loaded.launch_pending_jobs.contains(&first.job.r#ref));
+        let second = dispatch_record(&facts, &budget, &format!("contender-{suffix}"), 1);
+        let before = write_counts(&connection);
+        assert_eq!(
+            dispatch_job(&connection, &second, 8, 11).unwrap(),
+            DispatchOutcome::StageOccupied
+        );
+        assert_eq!(write_counts(&connection), before);
+        clear_launch_pending(&connection, &first.job.r#ref).unwrap();
+        assert_eq!(
+            dispatch_job(&connection, &second, 8, 12).unwrap(),
+            DispatchOutcome::Dispatched
+        );
+    }
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let first = dispatch_record(&facts, &budget, "launched-stage-owner", 1);
+    dispatch_job(&connection, &first, 8, 10).unwrap();
+    assert!(begin_launch(&connection, &first.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "runtime-stage-owner".into(),
+        pid: 801,
+        process_start_time: 802,
+        process_group_id: 803,
+        nonce: "nonce-stage-owner".into(),
+    };
+    launch_job(&connection, &first.job.r#ref, &envelope, 11).unwrap();
+    let second = dispatch_record(&facts, &budget, "launched-stage-contender", 1);
+    let before = write_counts(&connection);
+    assert_eq!(
+        dispatch_job(&connection, &second, 8, 12).unwrap(),
+        DispatchOutcome::StageOccupied
+    );
+    assert_eq!(write_counts(&connection), before);
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &first.job.r#ref,
+        &envelope.runtime_instance_id,
+        "tree_exited",
+    )
+    .unwrap();
+    assert_eq!(
+        dispatch_job(&connection, &second, 8, 13).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+}
+
+fn write_counts(connection: &thala_store::connection::Connection) -> (i64, i64, i64, i64) {
+    connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM budget_ledger),
+                    (SELECT next FROM sequence WHERE name = 'facts'),
+                    (SELECT count(*) FROM notifications)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+}
+
+#[test]
 fn begin_launch_rechecks_current_authorization_and_clear_is_idempotent() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "launch-pending", 1);
-    dispatch_job(&connection, &record, 10).unwrap();
+    dispatch_job(&connection, &record, 8, 10).unwrap();
     assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::SameUidOptIn).unwrap());
     assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::SameUidOptIn).unwrap());
     clear_launch_pending(&connection, &record.job.r#ref).unwrap();
     clear_launch_pending(&connection, &record.job.r#ref).unwrap();
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, None);
+}
+
+#[test]
+fn begin_launch_refuses_nonready_noncurrent_closed_and_unapproved_same_uid_jobs() {
+    // A non-current Ready row cannot enter the launch-pending state.
+    let (connection, facts, budget) = seeded_m3(2);
+    let noncurrent = dispatch_record(&facts, &budget, "launch-noncurrent", 1);
+    dispatch_job(&connection, &noncurrent, 8, 10).unwrap();
+    connection
+        .execute(
+            "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                noncurrent.job.r#ref.job.as_ref(),
+                noncurrent.job.r#ref.attempt
+            ],
+        )
+        .unwrap();
+    assert_begin_launch_refused(&connection, &noncurrent.job.r#ref);
+
+    // A launched row is no longer eligible for a new pre-spawn reservation.
+    let (connection, facts, budget) = seeded_m3(2);
+    let nonready = dispatch_record(&facts, &budget, "launch-nonready", 1);
+    dispatch_job(&connection, &nonready, 8, 10).unwrap();
+    assert!(begin_launch(&connection, &nonready.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    launch_job(
+        &connection,
+        &nonready.job.r#ref,
+        &RuntimeEnvelope {
+            runtime_instance_id: "launch-nonready-runtime".into(),
+            pid: 901,
+            process_start_time: 902,
+            process_group_id: 903,
+            nonce: "launch-nonready-nonce".into(),
+        },
+        11,
+    )
+    .unwrap();
+    assert_begin_launch_refused(&connection, &nonready.job.r#ref);
+
+    // Closing the claim supersedes the Ready row, so no spawn reservation is allowed.
+    let (connection, facts, budget) = seeded_m3(2);
+    let closed = dispatch_record(&facts, &budget, "launch-closed-claim", 1);
+    dispatch_job(&connection, &closed, 8, 10).unwrap();
+    thala_store::write::cancel_claim(&connection, &facts.claim.id, "closed", 11, 60).unwrap();
+    assert_begin_launch_refused(&connection, &closed.job.r#ref);
+
+    // SameUidOptIn must use the latest authorization version.
+    let (connection, facts, budget) = seeded_m3(2);
+    let mut authorization = facts.authorization.clone();
+    authorization.version = 2;
+    authorization.same_uid_opt_in = false;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        2,
+        &authorization,
+    )
+    .unwrap();
+    let same_uid = dispatch_record(&facts, &budget, "launch-same-uid-refused", 1);
+    dispatch_job(&connection, &same_uid, 8, 10).unwrap();
+    assert_begin_launch_refused(&connection, &same_uid.job.r#ref);
+}
+
+fn assert_begin_launch_refused(
+    connection: &thala_store::connection::Connection,
+    job: &thala_domain::job::JobRef,
+) {
+    let before = write_counts(connection);
+    let pending_before: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!begin_launch(connection, job, JobIsolation::SameUidOptIn).unwrap());
+    assert_eq!(write_counts(connection), before);
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.job.as_ref(), job.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, pending_before);
 }
 
 #[test]
 fn supersede_ready_job_releases_once() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "superseded", 1);
-    dispatch_job(&connection, &record, 10).unwrap();
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    let before_hints: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     supersede_ready_job(&connection, &record.job.r#ref, 12).unwrap();
     supersede_ready_job(&connection, &record.job.r#ref, 13).unwrap();
     let ledger = load_ledger(&connection, &facts.claim.id).unwrap();
@@ -116,6 +521,29 @@ fn supersede_ready_job_releases_once() {
     assert_eq!(ledger[3].amount, thala_domain::budget::Units(0));
     assert_eq!(ledger[4].kind, thala_domain::budget::LedgerKind::Release);
     assert_eq!(ledger[4].amount, thala_domain::budget::Units(10));
+    assert_eq!(
+        ledger[3].settlement_key.as_ref().map(|key| key.as_str()),
+        Some("superseded:1:superseded")
+    );
+    let current: i64 = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current, 0);
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            - before_hints,
+        1
+    );
 }
 
 #[test]
@@ -125,7 +553,7 @@ fn load_slot_usage_counts_ready_and_uncollected_launched() {
     let mut pending = dispatch_record(&facts, &budget, "slot-pending", 1);
     pending.job.stage = thala_domain::ids::StageId::from("different-stage");
     pending.job.stage_contract_digest = thala_domain::digest::Digest::of("different-stage");
-    dispatch_job(&connection, &launched, 10).unwrap();
+    dispatch_job(&connection, &launched, 8, 10).unwrap();
     assert!(begin_launch(&connection, &launched.job.r#ref, JobIsolation::UidSeparated).unwrap());
     launch_job(
         &connection,
@@ -141,7 +569,7 @@ fn load_slot_usage_counts_ready_and_uncollected_launched() {
     )
     .unwrap();
     assert_eq!(
-        dispatch_job(&connection, &pending, 13).unwrap(),
+        dispatch_job(&connection, &pending, 8, 13).unwrap(),
         DispatchOutcome::Dispatched
     );
     let usage = load_slot_usage(&connection).unwrap();
@@ -155,7 +583,7 @@ fn load_slot_usage_counts_ready_and_uncollected_launched() {
 fn load_slot_usage_counts_live_worktrees_separately_from_reservations() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "live-worktree", 1);
-    dispatch_job(&connection, &record, 10).unwrap();
+    dispatch_job(&connection, &record, 8, 10).unwrap();
     connection
         .execute(
             "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, temp_ref, created_seq)
@@ -180,7 +608,7 @@ fn load_slot_usage_counts_live_worktrees_separately_from_reservations() {
 fn launch_job_writes_runtime_envelope_columns_once() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "launch-write-once", 1);
-    dispatch_job(&connection, &record, 10).unwrap();
+    dispatch_job(&connection, &record, 8, 10).unwrap();
     assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
     let envelope = RuntimeEnvelope {
         runtime_instance_id: "runtime-write-once".into(),
@@ -191,16 +619,16 @@ fn launch_job_writes_runtime_envelope_columns_once() {
     };
     launch_job(&connection, &record.job.r#ref, &envelope, 20).unwrap();
     launch_job(&connection, &record.job.r#ref, &envelope, 21).unwrap();
-    let row: (String, i64, i64, i64, String, i64) = connection
+    let row: (String, i64, i64, i64, String, i64, Option<i64>) = connection
         .query_row(
-            "SELECT runtime_instance_id, pid, process_start_time, process_group_id, nonce, launched_unix
+            "SELECT runtime_instance_id, pid, process_start_time, process_group_id, nonce, launched_unix, launch_pending_seq
              FROM jobs WHERE job_id = 'launch-write-once' AND attempt = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
         )
         .unwrap();
     assert_eq!(
-        row,
+        (row.0, row.1, row.2, row.3, row.4, row.5),
         (
             "runtime-write-once".into(),
             401,
@@ -209,6 +637,10 @@ fn launch_job_writes_runtime_envelope_columns_once() {
             "nonce-write-once".into(),
             20
         )
+    );
+    assert!(
+        row.6.is_some(),
+        "launch_pending_seq stays set after Launched"
     );
     let bind_count: i64 = connection
         .query_row(

@@ -25,6 +25,37 @@ pub fn seeded_m3(max_jobs: u32) -> (Connection, thala_domain::facts::ClaimFacts,
     (connection, facts, budget)
 }
 
+pub fn seeded_m3_with_planner(
+    max_jobs: u32,
+) -> (Connection, thala_domain::facts::ClaimFacts, Budget) {
+    let connection = open_in_memory().unwrap();
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.authorization.max_concurrent_jobs_global = max_jobs;
+    facts.authorization.max_concurrent_jobs_per_subscription = max_jobs;
+    let mut planner_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("build"))
+        .unwrap()
+        .clone();
+    planner_stage.id = StageId::from("planner");
+    planner_stage.persona = Persona::Planner;
+    facts.plan.as_mut().unwrap().stages.push(planner_stage);
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let budget = Budget::new(
+        BudgetId::from("wp4-budget"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(100),
+    )
+    .unwrap();
+    thala_store::write::insert_budget(&connection, &budget).unwrap();
+    (connection, facts, budget)
+}
+
 pub fn dispatch_record(
     facts: &thala_domain::facts::ClaimFacts,
     budget: &Budget,

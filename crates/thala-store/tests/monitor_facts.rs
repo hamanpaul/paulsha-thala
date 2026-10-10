@@ -1,5 +1,6 @@
 mod common;
 
+use common::m3::{dispatch_record, seeded_m3};
 use common::seeded;
 use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::ids::{ClaimId, JobId, Seq, ShipCandidateId};
@@ -12,7 +13,8 @@ use thala_store::facts::{
     load_pending_answer_requests, load_runtime_status,
 };
 use thala_store::write::{
-    insert_notification, persist_derived_view, record_launch_refusals, request_answer,
+    apply_answer_request, close_claim, insert_notification, persist_derived_view,
+    record_launch_refusals, request_answer,
 };
 
 fn derived_view(
@@ -103,10 +105,53 @@ fn events_after_assigns_stable_identity_to_pre_m3_notification_rows() {
 }
 
 #[test]
-fn answer_requests_outcome_written_once() {
+fn f_e3_events_after_replays_every_notification_kind_across_pages() {
     let connection = seeded();
+    let expected = [
+        NotificationKind::WorktreeNotRegistered,
+        NotificationKind::WorktreeCleanupFailed,
+        NotificationKind::ClaimSubmitted,
+        NotificationKind::NextStepChanged,
+        NotificationKind::JobDispatched,
+        NotificationKind::LaunchRefused,
+        NotificationKind::JobLaunched,
+        NotificationKind::JobTerminalCollected,
+        NotificationKind::JobCancelRequested,
+        NotificationKind::DecisionRecorded,
+        NotificationKind::ClaimClosed,
+        NotificationKind::SnapshotChanged,
+        NotificationKind::RuntimeInstanceChanged,
+        NotificationKind::AnswerRequested,
+    ];
+    for kind in expected {
+        insert_notification(
+            &connection,
+            None,
+            serde_json::to_value(kind).unwrap().as_str().unwrap(),
+        )
+        .unwrap();
+    }
+    let mut cursor = MonitorCursor(0);
+    let mut replayed = Vec::new();
+    while replayed.len() < expected.len() {
+        let (page, next) = events_after(&connection, cursor, 3).unwrap();
+        assert_eq!(page.len(), 3.min(expected.len() - replayed.len()));
+        assert_eq!(next, page.last().unwrap().cursor);
+        assert_eq!(
+            page.iter().map(|event| event.cursor.0).collect::<Vec<_>>(),
+            (cursor.0 + 1..=next.0).collect::<Vec<_>>()
+        );
+        replayed.extend(page.into_iter().map(|event| event.kind));
+        cursor = next;
+    }
+    assert_eq!(replayed, expected);
+}
+
+#[test]
+fn answer_requests_outcome_written_once() {
+    let (connection, facts, _) = common::m3::seeded_m3(2);
     let request = AnswerRequest {
-        claim: ClaimId::from("claim-1"),
+        claim: facts.claim.id.clone(),
         question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from("ship")),
         answer: AnswerRecord::Reject {
             reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
@@ -114,9 +159,156 @@ fn answer_requests_outcome_written_once() {
         origin: DecisionOrigin::MainAgentCli,
     };
     let id = request_answer(&connection, &request).unwrap();
+    assert!(id.starts_with("ar-"));
     assert_eq!(request_answer(&connection, &request).unwrap(), id);
+    apply_answer_request(&connection, &id, "question_not_open", None).unwrap();
+    apply_answer_request(&connection, &id, "unsupported", None).unwrap();
+    let outcome: (String, i64) = connection
+        .query_row(
+            "SELECT outcome, processed_seq FROM answer_requests WHERE request_id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(outcome.0, "question_not_open");
+    assert!(outcome.1 > 0);
+
+    let not_applicable = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from(
+            "missing-ship",
+        )),
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let not_applicable_id = request_answer(&connection, &not_applicable).unwrap();
+    apply_answer_request(
+        &connection,
+        &not_applicable_id,
+        "answer_not_applicable",
+        None,
+    )
+    .unwrap();
+    let not_applicable_outcome: String = connection
+        .query_row(
+            "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+            [&not_applicable_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(not_applicable_outcome, "answer_not_applicable");
+
+    let new_id = request_answer(&connection, &request).unwrap();
+    assert_ne!(new_id, id);
+    let different = AnswerRequest {
+        answer: AnswerRecord::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("different answer").unwrap(),
+        },
+        ..request.clone()
+    };
+    let different_id = request_answer(&connection, &different).unwrap();
+    assert_ne!(different_id, new_id);
     let pending = load_pending_answer_requests(&connection, &request.claim).unwrap();
-    assert_eq!(pending, vec![(id, request)]);
+    assert_eq!(pending, vec![(new_id, request), (different_id, different)]);
+}
+
+#[test]
+fn apply_answer_request_applied_records_origin_and_hint() {
+    let (connection, facts, _) = common::m3::seeded_m3(2);
+    let request = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from("ship")),
+        answer: AnswerRecord::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+        },
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let id = request_answer(&connection, &request).unwrap();
+    let decision = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from("answer-applied"),
+        claim: Some(request.claim.clone()),
+        kind: thala_domain::decision::DecisionKind::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+        },
+        seq: Seq(0),
+    };
+    apply_answer_request(&connection, &id, "applied", Some(&decision)).unwrap();
+
+    let stored: (String, String, i64) = connection
+        .query_row(
+            "SELECT a.outcome, d.origin,
+                    (SELECT count(*) FROM notifications WHERE claim_id = a.claim_id AND kind = 'decision_recorded')
+             FROM answer_requests a JOIN decisions d ON d.claim_id = a.claim_id
+             WHERE a.request_id = ?1 AND d.decision_id = 'answer-applied'",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("applied".into(), "main_agent_cli".into(), 1));
+}
+
+#[test]
+fn events_after_reports_expired_cursor_when_all_notifications_were_deleted() {
+    let connection = seeded();
+    for _ in 0..3 {
+        insert_notification(&connection, None, "next_step_changed").unwrap();
+    }
+    connection.execute("DELETE FROM notifications", []).unwrap();
+    assert_eq!(
+        events_after(&connection, MonitorCursor(0), 10).unwrap_err(),
+        thala_domain::projection::MonitorError::CursorExpired {
+            oldest: MonitorCursor(4)
+        }
+    );
+    assert_eq!(
+        events_after(&connection, MonitorCursor(3), 10).unwrap(),
+        (Vec::new(), MonitorCursor(3))
+    );
+}
+
+#[test]
+fn done_close_supersedes_ready_and_closes_pending_answers() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let dispatch = dispatch_record(&facts, &budget, "done-close-ready", 1);
+    thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+    let request = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from("ship")),
+        answer: AnswerRecord::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+        },
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let request_id = request_answer(&connection, &request).unwrap();
+    close_claim(
+        &connection,
+        &facts.claim.id,
+        &thala_domain::closure::Closure::Done(thala_domain::closure::DoneRecord {
+            ship_candidate: ShipCandidateId::from("done-ship"),
+            merge_operation: thala_domain::ids::OperationId::from("done-merge"),
+            merge_commit: thala_domain::ids::CommitId::from("done-commit"),
+            closing_operations: Vec::new(),
+        }),
+        100,
+        60,
+    )
+    .unwrap();
+
+    let state: (i64, String) = connection
+        .query_row(
+            "SELECT j.is_current, a.outcome FROM jobs j CROSS JOIN answer_requests a
+             WHERE j.job_id = 'done-close-ready' AND a.request_id = ?1",
+            [&request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (0, "claim_closed".into()));
+    assert_eq!(
+        thala_store::facts::load_ledger(&connection, &facts.claim.id)
+            .unwrap()
+            .len(),
+        5
+    );
 }
 
 #[test]
@@ -126,11 +318,25 @@ fn record_launch_refusals_upserts_without_hint_when_unchanged() {
         job: JobId::from("job-1"),
         attempt: 1,
     };
-    let refusals = vec![LaunchRefusal::AuthorizationDoesNotApply];
-    record_launch_refusals(&connection, &job, &refusals).unwrap();
+    let refusal_kinds = [
+        LaunchRefusal::JobNotCurrent,
+        LaunchRefusal::AuthorizationDoesNotApply,
+        LaunchRefusal::AgentModelIneligible,
+        LaunchRefusal::ReservationInvalid,
+        LaunchRefusal::PinnedSnapshotMissing,
+    ];
+    let before: i64 = connection
+        .query_row("SELECT count(*) FROM notifications", [], |row| row.get(0))
+        .unwrap();
+    let mut refusals = Vec::new();
+    for refusal in refusal_kinds {
+        refusals.push(refusal);
+        record_launch_refusals(&connection, &job, &refusals).unwrap();
+    }
     let count: i64 = connection
         .query_row("SELECT count(*) FROM notifications", [], |row| row.get(0))
         .unwrap();
+    assert_eq!(count, before + 5);
     record_launch_refusals(&connection, &job, &refusals).unwrap();
     let repeated_count: i64 = connection
         .query_row("SELECT count(*) FROM notifications", [], |row| row.get(0))

@@ -86,6 +86,12 @@ CREATE TABLE worktree_cleanup_failures (
   PRIMARY KEY (worktree_id, attempt_no)
 );
 
+-- Latest successful scan time is observational metadata, independent of snapshot identity.
+CREATE TABLE scan_freshness (
+  kind TEXT PRIMARY KEY CHECK (kind IN ('skill_list')),
+  observed_unix INTEGER NOT NULL
+);
+
 CREATE TRIGGER runtime_instances_immutable BEFORE UPDATE ON runtime_instances
 BEGIN SELECT RAISE(ABORT, 'C8: runtime instance 不可改寫'); END;
 CREATE TRIGGER runtime_instances_no_delete BEFORE DELETE ON runtime_instances
@@ -98,6 +104,7 @@ CREATE TRIGGER process_tree_exits_requires_launched BEFORE INSERT ON process_tre
 WHEN NOT EXISTS (
   SELECT 1 FROM jobs
   WHERE job_id = NEW.job_id AND attempt = NEW.attempt
+    AND runtime_instance_id IS NOT NULL
     AND runtime_instance_id = NEW.runtime_instance_id
 )
 BEGIN SELECT RAISE(ABORT, 'C8: 未 launch 或 runtime instance 不符的 job 不能有退出紀錄'); END;

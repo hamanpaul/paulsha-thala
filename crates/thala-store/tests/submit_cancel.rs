@@ -1,10 +1,12 @@
 mod common;
 
+use common::m3::{dispatch_record, seeded_m3};
 use common::seeded;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::ids::{BudgetId, ClaimId};
+use thala_domain::job::{CancelIntent, CancelReason};
 use thala_domain::projection::SubmitRecord;
-use thala_store::write::{cancel_claim, submit_claim};
+use thala_store::write::{cancel_claim, request_job_cancel, submit_claim};
 use thala_testkit::builders::ClaimFactsBuilder;
 
 #[test]
@@ -84,4 +86,96 @@ fn cancel_claim_marks_reject_origin_and_closes_claim_in_one_transaction() {
             1
         )
     );
+}
+
+#[test]
+fn cancel_claim_marks_jobs_not_current_and_supersedes_ready() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let record = dispatch_record(&facts, &budget, "cancel-ready", 1);
+    thala_store::write::dispatch_job(&connection, &record, 8, 10).unwrap();
+    cancel_claim(&connection, &facts.claim.id, "operator cancelled", 100, 60).unwrap();
+
+    let current: i64 = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = 'cancel-ready' AND attempt = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current, 0);
+    let ledger = thala_store::facts::load_ledger(&connection, &facts.claim.id).unwrap();
+    assert_eq!(ledger.len(), 5);
+    assert_eq!(ledger[2].kind, thala_domain::budget::LedgerKind::Bind);
+    assert_eq!(ledger[3].kind, thala_domain::budget::LedgerKind::Settle);
+    assert_eq!(ledger[4].kind, thala_domain::budget::LedgerKind::Release);
+}
+
+#[test]
+fn request_job_cancel_timeout_preserves_current_and_noncurrent_cancel_is_idempotent() {
+    let (connection, facts, budget) = seeded_m3(3);
+    let timeout = dispatch_record(&facts, &budget, "cancel-timeout", 1);
+    thala_store::write::dispatch_job(&connection, &timeout, 8, 10).unwrap();
+    let timeout_intent = CancelIntent {
+        job: timeout.job.r#ref.clone(),
+        reason: CancelReason::Timeout,
+        detail: thala_domain::ids::NonEmptyString::new("timed out").unwrap(),
+        origin: thala_domain::decision::DecisionOrigin::Core,
+    };
+    request_job_cancel(&connection, &timeout_intent).unwrap();
+    let timeout_current: i64 = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![timeout.job.r#ref.job.as_ref(), timeout.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(timeout_current, 1);
+
+    let noncurrent = dispatch_record(&facts, &budget, "cancel-noncurrent", 1);
+    thala_store::write::dispatch_job(&connection, &noncurrent, 8, 11).unwrap();
+    connection
+        .execute(
+            "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                noncurrent.job.r#ref.job.as_ref(),
+                noncurrent.job.r#ref.attempt
+            ],
+        )
+        .unwrap();
+    let stale = CancelIntent {
+        job: noncurrent.job.r#ref.clone(),
+        reason: CancelReason::StaleAttempt,
+        detail: thala_domain::ids::NonEmptyString::new("stale attempt").unwrap(),
+        origin: thala_domain::decision::DecisionOrigin::Core,
+    };
+    request_job_cancel(&connection, &stale).unwrap();
+    let before: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_cancel_requests),
+                    (SELECT count(*) FROM notifications WHERE kind = 'job_cancel_requested')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    request_job_cancel(&connection, &stale).unwrap();
+    let after: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_cancel_requests),
+                    (SELECT count(*) FROM notifications WHERE kind = 'job_cancel_requested')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(before, after);
+    let current: i64 = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                noncurrent.job.r#ref.job.as_ref(),
+                noncurrent.job.r#ref.attempt
+            ],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current, 0);
 }

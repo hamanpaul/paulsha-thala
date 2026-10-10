@@ -210,7 +210,7 @@ fn empty_database_migrates_to_user_version_4() {
 fn table_names_equal_schema_tables_constant() {
     let conn = open_in_memory().expect("open_in_memory");
     assert_eq!(names_of(&conn, "table"), set_of(TABLES));
-    assert_eq!(TABLES.len(), 33, "§5：21 張 M1 表＋4 張 M2 表＋8 張 M3 表");
+    assert_eq!(TABLES.len(), 34, "§5：21 張 M1 表＋4 張 M2 表＋9 張 M3 表");
 }
 
 #[test]
@@ -395,12 +395,18 @@ fn v3_database_migrates_to_v4_preserving_rows() {
         )
         .expect("v4 notifications sequence");
     assert_eq!(notification_sequence_after, notification_sequence);
+    assert_eq!(names_of(&conn, "table"), set_of(TABLES));
+    let scan_freshness_rows: i64 = conn
+        .query_row("SELECT count(*) FROM scan_freshness", [], |row| row.get(0))
+        .expect("new scan_freshness table");
+    assert_eq!(scan_freshness_rows, 0);
     for (table, column) in [
         ("notifications", "event_id"),
         ("notifications", "created_at_core"),
         ("decisions", "origin"),
         ("job_results", "isolation"),
         ("jobs", "launched_unix"),
+        ("jobs", "launch_pending_seq"),
         ("git_operations", "child_candidate_id"),
     ] {
         let non_null: i64 = conn

@@ -1,7 +1,7 @@
 mod common;
 
 use common::m3::{dispatch_record, seeded_m3};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::agent::{
     DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState, SkillSupport,
 };
@@ -9,6 +9,7 @@ use thala_domain::authorization::AgentModel;
 use thala_domain::ids::Seq;
 use thala_domain::job::{JobIsolation, RuntimeEnvelope, RuntimeInstanceSource};
 use thala_domain::resource::{AvailabilityDecision, SubscriptionAvailability};
+use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::facts::{
     load_claim_facts_with_runtime, load_process_tree_exits, load_runtime_status,
@@ -23,7 +24,7 @@ fn load_claim_facts_with_runtime_sets_instance_pending_and_exits() {
     let (connection, facts, budget) = seeded_m3(2);
     let dispatch = dispatch_record(&facts, &budget, "runtime-facts", 1);
     assert_eq!(
-        dispatch_job(&connection, &dispatch, 10).unwrap(),
+        dispatch_job(&connection, &dispatch, 8, 10).unwrap(),
         DispatchOutcome::Dispatched
     );
     assert!(begin_launch(&connection, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap());
@@ -42,16 +43,109 @@ fn load_claim_facts_with_runtime_sets_instance_pending_and_exits() {
         "tree_exited",
     )
     .unwrap();
+
+    let mut changed_instance = dispatch_record(&facts, &budget, "runtime-facts-changed", 1);
+    let review_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id.as_ref() == "review")
+        .unwrap();
+    changed_instance.job.stage = review_stage.id.clone();
+    changed_instance.job.stage_contract_digest = review_stage.contract_digest();
+    assert_eq!(
+        dispatch_job(&connection, &changed_instance, 8, 13).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    assert!(begin_launch(
+        &connection,
+        &changed_instance.job.r#ref,
+        JobIsolation::UidSeparated
+    )
+    .unwrap());
+    let changed_envelope = RuntimeEnvelope {
+        runtime_instance_id: "runtime-facts-changed-instance".into(),
+        pid: 504,
+        process_start_time: 505,
+        process_group_id: 506,
+        nonce: "nonce-runtime-facts-changed".into(),
+    };
+    launch_job(
+        &connection,
+        &changed_instance.job.r#ref,
+        &changed_envelope,
+        14,
+    )
+    .unwrap();
+    record_process_tree_exit(
+        &connection,
+        &changed_instance.job.r#ref,
+        &changed_envelope.runtime_instance_id,
+        "runtime_instance_changed",
+    )
+    .unwrap();
     assert_eq!(
         load_process_tree_exits(&connection, &facts.claim.id).unwrap(),
-        BTreeSet::from([dispatch.job.r#ref.clone()])
+        BTreeMap::from([
+            (dispatch.job.r#ref.clone(), "tree_exited".to_owned()),
+            (
+                changed_instance.job.r#ref.clone(),
+                "runtime_instance_changed".to_owned()
+            ),
+        ])
     );
     let loaded =
         load_claim_facts_with_runtime(&connection, &facts.claim.id, "current-instance", 100)
             .unwrap();
     assert_eq!(loaded.current_runtime_instance_id, "current-instance");
     assert!(loaded.exited_process_trees.contains(&dispatch.job.r#ref));
-    assert!(loaded.adopted_skill_list.is_some());
+    assert!(loaded
+        .exited_process_trees
+        .contains(&changed_instance.job.r#ref));
+    let adopted = loaded.adopted_skill_list.as_ref().unwrap();
+    let skill_digest = facts.plan.as_ref().unwrap().skill_list_digest;
+    assert_eq!(adopted.list_digest(), skill_digest);
+    let skill_snapshot_id: String = connection
+        .query_row(
+            "SELECT snapshot_id FROM snapshots
+             WHERE kind = 'skill_list' AND body_digest = ?1",
+            [skill_digest.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_snapshot = thala_store::facts::load_snapshot(
+        &connection,
+        &thala_domain::ids::SnapshotId::from(skill_snapshot_id),
+    )
+    .unwrap();
+    let thala_domain::snapshot::SnapshotBody::SkillList(expected_list) = expected_snapshot.body
+    else {
+        panic!("plan digest must resolve to a skill_list snapshot");
+    };
+    assert_eq!(adopted, &expected_list);
+}
+
+#[test]
+fn load_runtime_facts_excludes_own_current_ready_job_from_running_usage() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let record = dispatch_record(&facts, &budget, "own-pending-ready", 1);
+    assert_eq!(
+        dispatch_job(&connection, &record, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    let loaded =
+        load_claim_facts_with_runtime(&connection, &facts.claim.id, "runtime", 11).unwrap();
+    assert_eq!(loaded.resources.running_jobs_global, 0);
+    assert_eq!(
+        loaded.resources.running_jobs_per_subscription.get("codex"),
+        Some(&0)
+    );
+    assert!(
+        loaded.launch_pending_jobs.is_empty(),
+        "Ready jobs without begin_launch are not launch-pending"
+    );
 }
 
 #[test]
@@ -87,7 +181,7 @@ fn record_runtime_instance_is_idempotent() {
 fn record_runtime_instance_refuses_while_previous_instance_jobs_unconfirmed() {
     let (connection, facts, budget) = seeded_m3(2);
     let dispatch = dispatch_record(&facts, &budget, "unconfirmed-runtime", 1);
-    dispatch_job(&connection, &dispatch, 10).unwrap();
+    dispatch_job(&connection, &dispatch, 8, 10).unwrap();
     assert!(begin_launch(&connection, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap());
     launch_job(
         &connection,
@@ -192,6 +286,104 @@ fn insert_snapshot_if_changed_dedups_by_body_digest() {
 }
 
 #[test]
+fn skill_list_rescan_refreshes_freshness_without_new_snapshot_or_hint() {
+    let (connection, _facts, _budget) = seeded_m3(2);
+    let make_list = |scanned_seq| SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "scan-freshness-test".into(),
+            description: "fixture entry".into(),
+            digest: thala_domain::digest::Digest::of("scan-freshness-test"),
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(scanned_seq),
+    };
+    let digest = make_list(0).list_digest().to_string();
+    assert!(insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::SkillList,
+        SnapshotBody::SkillList(make_list(1)),
+        100,
+    )
+    .unwrap());
+    let first_counts: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM snapshots WHERE kind = 'skill_list' AND body_digest = ?1),
+                    (SELECT count(*) FROM notifications WHERE kind = 'snapshot_changed')",
+            [&digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(!insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::SkillList,
+        SnapshotBody::SkillList(make_list(2)),
+        200,
+    )
+    .unwrap());
+    let second_counts: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM snapshots WHERE kind = 'skill_list' AND body_digest = ?1),
+                    (SELECT count(*) FROM notifications WHERE kind = 'snapshot_changed')",
+            [&digest],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(first_counts, (1, 1));
+    assert_eq!(second_counts, first_counts);
+    let scanned: i64 = connection
+        .query_row(
+            "SELECT observed_unix FROM scan_freshness WHERE kind = 'skill_list'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(scanned, 200);
+    assert_eq!(
+        load_runtime_status(&connection, 200)
+            .unwrap()
+            .skills
+            .unwrap()
+            .scanned_unix,
+        Some(200)
+    );
+}
+
+#[test]
+fn expired_login_failure_is_normalized_while_loading_runtime_facts() {
+    let (connection, _facts, _budget) = seeded_m3(2);
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: None,
+        available_models: vec!["gpt-6-luna".into()],
+        login: LoginState::LoggedOut,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::from([DiscoverySignalKind::LoginStatus]),
+        observed_unix: 100,
+        login_failure_valid_until_unix: Some(200),
+    };
+    let snapshot = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(900),
+        SnapshotBody::AgentCapability {
+            available: vec![AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            }],
+            discovered: vec![discovery],
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &snapshot).unwrap();
+    let status = load_runtime_status(&connection, 201).unwrap();
+    assert_eq!(
+        status.agents[0].discovery.as_ref().unwrap().login,
+        LoginState::Unknown
+    );
+}
+
+#[test]
 fn isolated_snapshot_skipped_by_loader() {
     let (connection, _facts, _budget) = seeded_m3(2);
     let discovery = DiscoveryRecord {
@@ -286,10 +478,80 @@ fn newer_discovery_login_state_overrides_old_quota_credentials() {
 }
 
 #[test]
+fn s17_2_valid_rate_limit_survives_unreadable_quota_through_persisted_snapshot() {
+    let (connection, facts, _) = seeded_m3(2);
+    let model = AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-luna".into(),
+    };
+    let previous = SubscriptionAvailability {
+        subscription: "codex".into(),
+        agent_model: model.clone(),
+        weekly_remaining_pct: None,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: Some(300),
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: Some(100),
+        valid_until_unix: Some(400),
+    };
+    insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::Quota,
+        SnapshotBody::Quota(previous),
+        100,
+    )
+    .unwrap();
+    let unreadable_discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fixture".into()),
+        available_models: vec![model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::from([DiscoverySignalKind::FreeQuota]),
+        observed_unix: 110,
+        login_failure_valid_until_unix: None,
+    };
+    insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available: vec![model.clone()],
+            discovered: vec![unreadable_discovery],
+        },
+        110,
+    )
+    .unwrap();
+
+    let loaded =
+        load_claim_facts_with_runtime(&connection, &facts.claim.id, "runtime", 200).unwrap();
+    let quota = loaded
+        .resources
+        .subscriptions
+        .iter()
+        .find(|quota| quota.agent_model == model)
+        .unwrap();
+    assert_eq!(quota.rate_limited_retry_after_secs, Some(300));
+    assert_eq!(quota.valid_until_unix, Some(400));
+    assert_eq!(
+        thala_domain::agent::effective_availability(quota, 200),
+        *quota
+    );
+    assert_eq!(
+        thala_domain::agent::effective_availability(quota, 401).rate_limited_retry_after_secs,
+        None
+    );
+}
+
+#[test]
 fn load_process_tree_exits_rejects_inconsistent_rows() {
     let (connection, facts, budget) = seeded_m3(2);
     let dispatch = dispatch_record(&facts, &budget, "inconsistent-exit", 1);
-    dispatch_job(&connection, &dispatch, 10).unwrap();
+    dispatch_job(&connection, &dispatch, 8, 10).unwrap();
     assert!(begin_launch(&connection, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap());
     launch_job(
         &connection,

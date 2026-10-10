@@ -88,9 +88,9 @@ pub enum SkillInvalidReason {
 
 pub fn skill_invalid_text(reason: SkillInvalidReason) -> &'static str {
     match reason {
-        SkillInvalidReason::MissingSkillMd => "缺少 SKILL.md",
-        SkillInvalidReason::MissingName => "缺少名稱",
-        SkillInvalidReason::MissingDescription => "缺少說明",
+        SkillInvalidReason::MissingSkillMd => "缺 SKILL.md",
+        SkillInvalidReason::MissingName => "缺名稱",
+        SkillInvalidReason::MissingDescription => "缺說明",
         SkillInvalidReason::NameMismatch => "名稱與目錄不一致",
         SkillInvalidReason::DanglingSymlink => "symlink 目標不存在",
         SkillInvalidReason::TargetOutsideRoot => "symlink 指向 skill 目錄外",

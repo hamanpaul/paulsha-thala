@@ -902,8 +902,8 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     cli_present: true,
                     weekly_reset_unix: None,
                     five_hour_reset_unix: None,
-                    observed_unix: Some(100),
-                    valid_until_unix: Some(130),
+                    observed_unix: None,
+                    valid_until_unix: None,
                 }];
                 let rate_limited_derivation =
                     assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());

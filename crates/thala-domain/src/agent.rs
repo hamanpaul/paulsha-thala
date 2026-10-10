@@ -8,6 +8,7 @@ use crate::job::{
     JobRef, JobResult, JobResultBinding, JobState, LaunchKind, LaunchRecheck, LaunchRecord,
     RuntimeRecord, TerminalRecord, WorkspaceCheckFacts,
 };
+use crate::plan::Stage;
 use crate::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
 use crate::skill::{SkillListSnapshot, SkillValidation};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,15 @@ pub enum SkillSupport {
     Unknown,
 }
 
+/// A gate stage has one or more outputs and every output is gate evidence.
+pub fn is_gate_stage(stage: &Stage) -> bool {
+    !stage.outputs.is_empty()
+        && stage
+            .outputs
+            .iter()
+            .all(|output| matches!(output, crate::plan::StageOutput::Evidence { .. }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryRecord {
@@ -125,6 +135,14 @@ pub fn merge_discovery(
     mut fresh: DiscoveryRecord,
     now_unix: u64,
 ) -> DiscoveryRecord {
+    if fresh.login == LoginState::LoggedOut
+        && fresh
+            .login_failure_valid_until_unix
+            .is_some_and(|until| until <= now_unix)
+    {
+        fresh.login = LoginState::Unknown;
+        fresh.login_failure_valid_until_unix = None;
+    }
     if fresh.login == LoginState::Unknown {
         if let Some(previous) = prev.filter(|p| {
             p.login == LoginState::LoggedOut
@@ -498,6 +516,15 @@ fn normalized_observed_model(
     }
 }
 
+/// Whether the terminal's observed model is the selected model or its exact same-harness alias.
+pub fn c5_model_matches(
+    selected: &AgentModel,
+    observed: &AgentModel,
+    aliases: &[(String, String)],
+) -> bool {
+    normalized_observed_model(selected, observed, aliases) == *selected
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn job_result_from_terminal(
     launch: &LaunchRecord,
@@ -640,6 +667,7 @@ pub fn harvest_acceptance(job: &Job, result: &JobResult) -> crate::job::ResultAc
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn launch_recheck_for(
     job: &Job,
     facts: &ClaimFacts,
@@ -647,6 +675,9 @@ pub fn launch_recheck_for(
     materialization_verified: bool,
     skill_support: SkillSupport,
     isolation: JobIsolation,
+    dispatch_enabled: bool,
+    skill_usage_reporting: bool,
+    now_unix: u64,
 ) -> LaunchRecheck {
     let gate = job.agent_model == AgentModel::local_gate();
     let latest_auth = facts
@@ -688,25 +719,44 @@ pub fn launch_recheck_for(
         .iter()
         .find(|value| value.agent_model == job.agent_model)
         .cloned();
-    let availability = stored_availability.or_else(|| {
-        facts
-            .snapshots
-            .get(&crate::snapshot::SnapshotKind::AgentCapability)
-            .and_then(|snapshot| match &snapshot.body {
-                crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
-                    .iter()
-                    .find(|record| record.harness.as_str() == job.agent_model.harness)
-                    .map(|record| {
-                        availability_inputs(
-                            record,
-                            record.harness.as_str(),
-                            &job.agent_model.model,
-                            None,
-                        )
-                    }),
-                _ => None,
-            })
+    let discovery_snapshot = facts
+        .snapshots
+        .get(&crate::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness.as_str() == job.agent_model.harness)
+                .cloned(),
+            _ => None,
+        });
+    let login_failure_expired = discovery_snapshot.as_ref().is_some_and(|record| {
+        record.login == LoginState::LoggedOut
+            && record
+                .login_failure_valid_until_unix
+                .is_some_and(|until| until <= now_unix)
     });
+    let discovery = discovery_snapshot.map(|record| merge_discovery(None, record, now_unix));
+    let availability = stored_availability
+        .or_else(|| {
+            discovery.as_ref().map(|record| {
+                availability_inputs(
+                    record,
+                    record.harness.as_str(),
+                    &job.agent_model.model,
+                    None,
+                )
+            })
+        })
+        .map(|mut value| {
+            if login_failure_expired {
+                if let Some(record) = &discovery {
+                    value.cli_present = record.cli_present;
+                    value.credential_ok =
+                        record.cli_present && record.login != LoginState::LoggedOut;
+                }
+            }
+            effective_availability(&value, now_unix)
+        });
     let quota_eligible = match availability.as_ref() {
         Some(value) => matches!(
             decide_availability(value),
@@ -714,10 +764,12 @@ pub fn launch_recheck_for(
         ),
         None => true,
     };
+    let skill_eligible = !skill_required
+        || (skill_support == SkillSupport::MaterializedDirectory && skill_usage_reporting);
     let eligible = if gate {
         true
     } else {
-        (!skill_required || skill_support == SkillSupport::MaterializedDirectory) && quota_eligible
+        dispatch_enabled && skill_eligible && quota_eligible
     };
     LaunchRecheck {
         job_current,

@@ -1,4 +1,5 @@
 use proptest::prelude::*;
+use std::collections::BTreeSet;
 use thala_domain::authorization::AgentModel;
 use thala_domain::ids::JobId;
 use thala_domain::job::JobIsolation;
@@ -216,183 +217,126 @@ fn c8_pure_inspect_outcome_table() {
 
 #[test]
 fn c8_rediscover_decision_exhaustive_table() {
-    let mut cases = vec![(facts(), RediscoverOutcome::ExitedWithoutTerminal)];
-    let mut f = facts();
-    f.terminal_present = true;
-    f.terminal_parseable = true;
-    cases.push((f, RediscoverOutcome::Harvestable));
-    let mut f = facts();
-    f.inspect = Some(InspectOutcome::Alive);
-    cases.push((f, RediscoverOutcome::Reattach));
-    let mut f = facts();
-    f.inspect = Some(InspectOutcome::Unreadable);
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    let mut f = facts();
-    f.current_runtime_instance_id = "new".into();
-    cases.push((f, RediscoverOutcome::ConfirmedAbsent));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Terminal);
-    cases.push((f, RediscoverOutcome::NoAction));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.current_runtime_instance_id = "new".into();
-    cases.push((f, RediscoverOutcome::AbandonUnlaunched));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    cases.push((f, RediscoverOutcome::Adopt(envelope("current"))));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.runtime = None;
-    f.sqlite_envelope = None;
-    f.runtime_dir_present = false;
-    f.launch_present = false;
-    f.inspect = None;
-    cases.push((f, RediscoverOutcome::NoAction));
-    let mut f = facts();
-    f.sqlite_state = None;
-    f.inspect = Some(InspectOutcome::Alive);
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.runtime = None;
-    f.sqlite_envelope = None;
-    f.runtime_dir_present = false;
-    f.launch_present = false;
-    f.inspect = None;
-    cases.push((f, RediscoverOutcome::NoAction));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.runtime = None;
-    f.sqlite_envelope = None;
-    f.runtime_dir_present = true;
-    f.launch_present = false;
-    f.inspect = None;
-    cases.push((f, RediscoverOutcome::AbandonUnlaunched));
-    let mut f = facts();
-    f.sqlite_state = None;
-    f.inspect = Some(InspectOutcome::Exited);
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.current_runtime_instance_id = "old".into();
-    f.inspect = Some(InspectOutcome::Alive);
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Launched);
-    f.current_runtime_instance_id = "old".into();
-    f.inspect = Some(InspectOutcome::Exited);
-    cases.push((f, RediscoverOutcome::ConfirmedAbsent));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Launched);
-    f.current_runtime_instance_id = "old".into();
-    f.inspect = Some(InspectOutcome::Alive);
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Launched);
-    f.inspect = Some(InspectOutcome::ForeignProcess);
-    f.terminal_present = true;
-    f.terminal_parseable = true;
-    cases.push((f, RediscoverOutcome::Harvestable));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Launched);
-    f.runtime = None;
-    f.sqlite_envelope = None;
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.current_runtime_instance_id = "old".into();
-    f.inspect = Some(InspectOutcome::Exited);
-    cases.push((f, RediscoverOutcome::AbandonUnlaunched));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.inspect = Some(InspectOutcome::ForeignProcess);
-    cases.push((f, RediscoverOutcome::Adopt(envelope("current"))));
-    let mut f = facts();
-    f.sqlite_state = Some(JobStateKind::Ready);
-    f.runtime = None;
-    f.sqlite_envelope = None;
-    f.launch_present = true;
-    f.nonce_process_found = Some(true);
-    f.inspect = None;
-    cases.push((f, RediscoverOutcome::KeepForDoctor));
-    for (input, expected) in cases {
-        assert_eq!(rediscover_decision(&input), expected);
+    fn table_expected(input: &RediscoverFacts, same_instance: bool) -> RediscoverOutcome {
+        use InspectOutcome as I;
+        use JobStateKind as S;
+        use RediscoverOutcome as O;
+
+        // Independent oracle copied from the row precedence in spec table 6-2.
+        match input.sqlite_state {
+            Some(S::Terminal) => return O::NoAction,
+            None => return O::KeepForDoctor,
+            Some(S::Ready) | Some(S::Launched) => {}
+        }
+        let state = input.sqlite_state.expect("nonterminal row state");
+        let envelope = input
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.envelope.clone())
+            .or_else(|| input.sqlite_envelope.clone());
+
+        if state == S::Ready && envelope.is_none() {
+            if !input.launch_present {
+                return if input.runtime_dir_present {
+                    O::AbandonUnlaunched
+                } else {
+                    O::NoAction
+                };
+            }
+            return match input.nonce_process_found {
+                Some(false) => O::AbandonUnlaunched,
+                Some(true) | None => O::KeepForDoctor,
+            };
+        }
+        if state == S::Launched && envelope.is_none() {
+            return O::KeepForDoctor;
+        }
+
+        match input.inspect.unwrap_or(I::Unreadable) {
+            I::Alive if !same_instance => O::KeepForDoctor,
+            I::Alive if state == S::Ready => O::Adopt(envelope.expect("table row has envelope")),
+            I::Alive => O::Reattach,
+            I::Unreadable => O::KeepForDoctor,
+            I::Exited | I::ForeignProcess if !same_instance && state == S::Launched => {
+                O::ConfirmedAbsent
+            }
+            I::Exited | I::ForeignProcess if !same_instance => O::AbandonUnlaunched,
+            I::Exited | I::ForeignProcess if state == S::Ready => {
+                O::Adopt(envelope.expect("table row has envelope"))
+            }
+            I::Exited | I::ForeignProcess if input.terminal_present && input.terminal_parseable => {
+                O::Harvestable
+            }
+            I::Exited | I::ForeignProcess => O::ExitedWithoutTerminal,
+        }
     }
 
-    // Table 6-2 rows 2-3: orphaned runtime facts never authorize reclaiming a process.
-    let mut orphan = facts();
-    orphan.sqlite_state = None;
-    orphan.inspect = Some(InspectOutcome::Alive);
-    assert_eq!(
-        rediscover_decision(&orphan),
-        RediscoverOutcome::KeepForDoctor
-    );
-    orphan.inspect = Some(InspectOutcome::Unreadable);
-    assert_eq!(
-        rediscover_decision(&orphan),
-        RediscoverOutcome::KeepForDoctor
-    );
-    orphan.inspect = Some(InspectOutcome::ForeignProcess);
-    assert_eq!(
-        rediscover_decision(&orphan),
-        RediscoverOutcome::KeepForDoctor
-    );
+    let states = [
+        None,
+        Some(JobStateKind::Ready),
+        Some(JobStateKind::Launched),
+        Some(JobStateKind::Terminal),
+    ];
+    let inspect_values = [
+        None,
+        Some(InspectOutcome::Alive),
+        Some(InspectOutcome::Exited),
+        Some(InspectOutcome::ForeignProcess),
+        Some(InspectOutcome::Unreadable),
+    ];
+    let terminal_values = [(false, false), (true, false), (true, true)];
+    let nonce_values = [Some(true), Some(false), None];
+    let mut unique_inputs = BTreeSet::new();
+    let mut combinations = 0usize;
 
-    // Table 6-2 row 5: a same-instance Ready job with a live envelope is adopted.
-    let mut ready_alive = facts();
-    ready_alive.sqlite_state = Some(JobStateKind::Ready);
-    ready_alive.inspect = Some(InspectOutcome::Alive);
-    assert_eq!(
-        rediscover_decision(&ready_alive),
-        RediscoverOutcome::Adopt(envelope("current"))
-    );
+    for state in states {
+        for runtime_dir_present in [false, true] {
+            for launch_present in [false, true] {
+                for envelope_source in ["runtime", "sqlite", "none"] {
+                    for (terminal_present, terminal_parseable) in terminal_values {
+                        for same_instance in [false, true] {
+                            for inspect in inspect_values {
+                                for nonce_process_found in nonce_values {
+                                    let mut input = facts();
+                                    input.sqlite_state = state;
+                                    input.runtime_dir_present = runtime_dir_present;
+                                    input.launch_present = launch_present;
+                                    input.runtime =
+                                        (envelope_source == "runtime").then(|| runtime("current"));
+                                    input.sqlite_envelope =
+                                        (envelope_source == "sqlite").then(|| envelope("current"));
+                                    input.terminal_present = terminal_present;
+                                    input.terminal_parseable = terminal_parseable;
+                                    input.current_runtime_instance_id = if same_instance {
+                                        "current".into()
+                                    } else {
+                                        "other-runtime".into()
+                                    };
+                                    input.inspect = inspect;
+                                    input.nonce_process_found = nonce_process_found;
+                                    let key = serde_json::to_string(&input).unwrap();
+                                    assert!(
+                                        unique_inputs.insert(key),
+                                        "duplicate rediscover table input"
+                                    );
+                                    let expected = table_expected(&input, same_instance);
+                                    assert_eq!(
+                                        rediscover_decision(&input),
+                                        expected,
+                                        "input={input:?}"
+                                    );
+                                    combinations += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    // An unreadable process tree remains held even if a terminal file is present.
-    let mut unreadable = facts();
-    unreadable.inspect = Some(InspectOutcome::Unreadable);
-    unreadable.terminal_present = true;
-    unreadable.terminal_parseable = true;
-    assert_eq!(
-        rediscover_decision(&unreadable),
-        RediscoverOutcome::KeepForDoctor
-    );
-    unreadable.terminal_present = false;
-    assert_eq!(
-        rediscover_decision(&unreadable),
-        RediscoverOutcome::KeepForDoctor
-    );
-
-    // Table 6-2 row 10: a present but malformed terminal is treated as unavailable.
-    let mut malformed_terminal = facts();
-    malformed_terminal.terminal_present = true;
-    malformed_terminal.terminal_parseable = false;
-    assert_eq!(
-        rediscover_decision(&malformed_terminal),
-        RediscoverOutcome::ExitedWithoutTerminal
-    );
-
-    // Table 6-2 rows 13-15: the launch.json nonce scan distinguishes found, absent, unreadable.
-    let mut launch_without_envelope = facts();
-    launch_without_envelope.sqlite_state = Some(JobStateKind::Ready);
-    launch_without_envelope.runtime = None;
-    launch_without_envelope.sqlite_envelope = None;
-    launch_without_envelope.inspect = None;
-    launch_without_envelope.launch_present = true;
-    launch_without_envelope.nonce_process_found = Some(true);
-    assert_eq!(
-        rediscover_decision(&launch_without_envelope),
-        RediscoverOutcome::KeepForDoctor
-    );
-    launch_without_envelope.nonce_process_found = Some(false);
-    assert_eq!(
-        rediscover_decision(&launch_without_envelope),
-        RediscoverOutcome::AbandonUnlaunched
-    );
-    launch_without_envelope.nonce_process_found = None;
-    assert_eq!(
-        rediscover_decision(&launch_without_envelope),
-        RediscoverOutcome::KeepForDoctor
-    );
+    assert_eq!(combinations, 4_320);
+    assert_eq!(unique_inputs.len(), combinations);
 }
 
 #[test]

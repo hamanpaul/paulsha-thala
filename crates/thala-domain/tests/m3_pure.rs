@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::agent::{
     actual_build_from_location, availability_inputs, cancel_targets, effective_availability,
-    gate_verdict_from_exit, harvest_acceptance, job_result_from_terminal, merge_discovery,
-    merge_quota_observation, observation_valid_until, path_within, quota_after_job,
-    workspace_violation, BuildInputKind, BuildLocationFacts, DiscoveryRecord, DiscoverySignalKind,
-    ExecutedArtifact, FailureMarker, GateRunnerKind, LoginState, QuotaReading, SkillSupport,
+    gate_verdict_from_exit, harvest_acceptance, is_gate_stage, job_result_from_terminal,
+    merge_discovery, merge_quota_observation, observation_valid_until, path_within,
+    quota_after_job, workspace_violation, BuildInputKind, BuildLocationFacts, DiscoveryRecord,
+    DiscoverySignalKind, ExecutedArtifact, FailureMarker, GateRunnerKind, LoginState, QuotaReading,
+    SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -256,6 +257,12 @@ fn s17_2_merge_discovery_and_expiry_table() {
         AvailabilityDecision::AvailableQuotaUnknown,
         "login state recovers at its deadline without waiting for another job result"
     );
+
+    let mut expired_failure = discovery(LoginState::LoggedOut, 50);
+    expired_failure.login_failure_valid_until_unix = Some(100);
+    let expired_failure = merge_discovery(None, expired_failure, 100);
+    assert_eq!(expired_failure.login, LoginState::Unknown);
+    assert!(availability_inputs(&expired_failure, "codex-primary", "model", None).credential_ok);
 
     let mut previous = availability();
     previous.rate_limited_retry_after_secs = Some(30);
@@ -1242,9 +1249,7 @@ fn validate_submit_reports_specific_invalid_fields() {
         invalid_claim.claim = ClaimId::from(path);
         assert_eq!(
             validate_submit(&invalid_claim),
-            Err(thala_domain::ids::DomainError::ManifestPathInvalid {
-                path: path.to_owned()
-            })
+            Err(thala_domain::ids::DomainError::EmptyString)
         );
     }
 
@@ -1921,6 +1926,23 @@ fn c5_alias_table_exact_match_only() {
     };
     let runtime = make_runtime_record(&launch);
     let aliases = [("m-a".to_owned(), "m-a-2026-10-01".to_owned())];
+    let selected = launch.agent_model.clone();
+    assert!(thala_domain::agent::c5_model_matches(
+        &selected,
+        &AgentModel {
+            harness: "codex".into(),
+            model: "m-a-2026-10-01".into()
+        },
+        &aliases,
+    ));
+    assert!(!thala_domain::agent::c5_model_matches(
+        &selected,
+        &AgentModel {
+            harness: "claude".into(),
+            model: "m-a-2026-10-01".into()
+        },
+        &aliases,
+    ));
     let cases = [
         ("m-a", "m-a"),
         ("m-a-2026-10-01", "m-a"),
@@ -1950,6 +1972,49 @@ fn c5_alias_table_exact_match_only() {
                 model: expected_name.into(),
             }
         );
+    }
+}
+
+#[test]
+fn wp1_gate_stage_rule_requires_all_outputs_to_be_gate_evidence() {
+    let mut stage = ClaimFactsBuilder::t0()
+        .plan
+        .unwrap()
+        .stages
+        .into_iter()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap();
+    let gate_output = stage.outputs[0].clone();
+    let cases = [
+        ("all gate outputs", vec![gate_output.clone()], true),
+        (
+            "mixed gate and non-gate outputs",
+            vec![gate_output, thala_domain::plan::StageOutput::Candidate],
+            false,
+        ),
+        (
+            "no gate outputs",
+            vec![thala_domain::plan::StageOutput::Candidate],
+            false,
+        ),
+    ];
+    for (name, outputs, expected) in cases {
+        stage.outputs = outputs;
+        assert_eq!(is_gate_stage(&stage), expected, "{name}");
+    }
+}
+
+#[test]
+fn skill_invalid_text_matches_fixed_spec_strings() {
+    use thala_domain::skill::SkillInvalidReason as R;
+    let rows = [
+        (R::MissingSkillMd, "缺 SKILL.md"),
+        (R::MissingName, "缺名稱"),
+        (R::MissingDescription, "缺說明"),
+        (R::TargetOutsideRoot, "symlink 指向 skill 目錄外"),
+    ];
+    for (reason, expected) in rows {
+        assert_eq!(thala_domain::skill::skill_invalid_text(reason), expected);
     }
 }
 

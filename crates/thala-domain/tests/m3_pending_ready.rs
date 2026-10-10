@@ -5,7 +5,7 @@ use thala_domain::agent::{launch_recheck_for, SkillSupport};
 use thala_domain::authorization::{
     AgentModel, ApiFallback, Authorization, IndependenceRequirement,
 };
-use thala_domain::budget::Units;
+use thala_domain::budget::{LedgerKind, Units};
 use thala_domain::digest::Digest;
 use thala_domain::ids::{JobId, ReservationId, StageId};
 use thala_domain::job::{
@@ -147,6 +147,9 @@ fn s7_5_gate_launch_recheck_skips_model_discovery_and_quota() {
         true,
         SkillSupport::Unknown,
         JobIsolation::UidSeparated,
+        true,
+        true,
+        100,
     );
     assert!(recheck.job_current);
     assert!(recheck.authorization_applies);
@@ -162,6 +165,9 @@ fn s7_5_gate_launch_recheck_skips_model_discovery_and_quota() {
         false,
         SkillSupport::Unknown,
         JobIsolation::UidSeparated,
+        true,
+        true,
+        100,
     );
     assert_eq!(
         missing_materialization.may_launch(),
@@ -186,6 +192,9 @@ fn s7_5_missing_quota_recheck_is_available_quota_unknown() {
         true,
         SkillSupport::Unknown,
         JobIsolation::UidSeparated,
+        true,
+        true,
+        100,
     );
     assert!(recheck.agent_model_eligible);
     assert_eq!(recheck.may_launch(), Ok(()));
@@ -291,11 +300,10 @@ fn s7_2_ready_launch_pending_holds_stage_until_exit_evidence() {
     assert_eq!(outcome.keep_pending, vec![pending_ref.clone()]);
     assert!(outcome.supersede.is_empty());
     assert!(outcome.dispatch.is_empty());
+    assert!(outcome.held.is_empty());
     assert_eq!(
         outcome.effective_actions,
-        vec![NextAction::Waiting(WaitingCondition::RunningJob(
-            pending_ref.clone()
-        ))]
+        vec![NextAction::ReadyJob(ready(1))]
     );
     assert!(launch_recheck_for(
         &pending,
@@ -304,6 +312,9 @@ fn s7_2_ready_launch_pending_holds_stage_until_exit_evidence() {
         true,
         SkillSupport::Unknown,
         JobIsolation::UidSeparated,
+        true,
+        true,
+        100,
     )
     .may_launch()
     .is_err());
@@ -318,6 +329,9 @@ fn s7_2_ready_launch_pending_holds_stage_until_exit_evidence() {
             true,
             SkillSupport::Unknown,
             JobIsolation::UidSeparated,
+            true,
+            true,
+            100,
         )
         .may_launch(),
         Ok(())
@@ -485,18 +499,10 @@ fn s7_2_kept_ready_reservation_waits_while_stage_has_unconfirmed_process() {
     assert_eq!(outcome.keep_pending, vec![pending.r#ref]);
     assert!(outcome.supersede.is_empty());
     assert!(outcome.dispatch.is_empty());
-    assert_eq!(
-        outcome.held,
-        vec![(
-            StageId::from("build"),
-            DispatchHoldReason::ExitUnconfirmed(facts.jobs[0].r#ref.clone())
-        )]
-    );
+    assert!(outcome.held.is_empty());
     assert_eq!(
         outcome.effective_actions,
-        vec![NextAction::Waiting(WaitingCondition::RunningJob(
-            facts.jobs[0].r#ref.clone()
-        ))]
+        vec![NextAction::ReadyJob(ready(2))]
     );
 }
 
@@ -523,18 +529,10 @@ fn s7_2_pending_ready_waits_for_unconfirmed_older_attempt_before_launch() {
         "the reservation remains current"
     );
     assert!(outcome.dispatch.is_empty());
-    assert_eq!(
-        outcome.held,
-        vec![(
-            StageId::from("build"),
-            DispatchHoldReason::ExitUnconfirmed(old_ref.clone())
-        )]
-    );
+    assert!(outcome.held.is_empty());
     assert_eq!(
         outcome.effective_actions,
-        vec![NextAction::Waiting(WaitingCondition::RunningJob(
-            old_ref.clone()
-        ))]
+        vec![NextAction::ReadyJob(ready(2))]
     );
 
     let usage = SlotUsage {
@@ -551,6 +549,7 @@ fn s7_2_pending_ready_waits_for_unconfirmed_older_attempt_before_launch() {
         &usage,
         &pending,
         true,
+        true,
         &available_capacity,
         2
     ));
@@ -561,6 +560,9 @@ fn s7_2_pending_ready_waits_for_unconfirmed_older_attempt_before_launch() {
         true,
         SkillSupport::Unknown,
         JobIsolation::UidSeparated,
+        true,
+        true,
+        100,
     )
     .may_launch()
     .is_err());
@@ -584,6 +586,9 @@ fn s7_2_pending_ready_waits_for_unconfirmed_older_attempt_before_launch() {
             true,
             SkillSupport::Unknown,
             JobIsolation::UidSeparated,
+            true,
+            true,
+            100,
         )
         .may_launch(),
         Ok(())
@@ -637,10 +642,10 @@ fn s7_2_dispatch_and_launch_capacity_tables() {
     assert!(dispatch_capacity_ok(&usage, None, true, &auth(), 2));
 
     let job = ready_job(1);
-    assert!(launch_capacity_ok(&usage, &job, false, &auth(), 2));
+    assert!(launch_capacity_ok(&usage, &job, true, false, &auth(), 2));
     let mut full = usage.clone();
     full.launched_global = 2;
-    assert!(!launch_capacity_ok(&full, &job, false, &auth(), 2));
+    assert!(!launch_capacity_ok(&full, &job, true, false, &auth(), 2));
 }
 
 #[test]
@@ -680,7 +685,14 @@ fn s7_2_launch_capacity_ok_table() {
         live_worktrees: 0,
         reserved_worktrees: 0,
     };
-    assert!(launch_capacity_ok(&usage, &ready_job(1), false, &auth(), 2));
+    assert!(launch_capacity_ok(
+        &usage,
+        &ready_job(1),
+        true,
+        false,
+        &auth(),
+        2
+    ));
     let mut subscription_full = usage.clone();
     subscription_full
         .launched_per_subscription
@@ -688,6 +700,7 @@ fn s7_2_launch_capacity_ok_table() {
     assert!(!launch_capacity_ok(
         &subscription_full,
         &ready_job(1),
+        true,
         false,
         &auth(),
         2
@@ -698,17 +711,33 @@ fn s7_2_launch_capacity_ok_table() {
     assert!(!launch_capacity_ok(
         &worktree_full,
         &ready_job(1),
+        true,
         false,
         &auth(),
         1
     ));
+    assert!(launch_capacity_ok(
+        &worktree_full,
+        &ready_job(1),
+        false,
+        false,
+        &auth(),
+        1,
+    ));
 
     let mut gate = ready_job(1);
     gate.agent_model = AgentModel::local_gate();
-    assert!(launch_capacity_ok(&usage, &gate, false, &auth(), 2));
+    assert!(launch_capacity_ok(&usage, &gate, false, false, &auth(), 2));
     let mut full_global = usage;
     full_global.launched_global = 2;
-    assert!(!launch_capacity_ok(&full_global, &gate, true, &auth(), 2));
+    assert!(!launch_capacity_ok(
+        &full_global,
+        &gate,
+        false,
+        true,
+        &auth(),
+        2
+    ));
 }
 
 #[test]
@@ -806,23 +835,19 @@ fn pending_ready_facts() -> (thala_domain::facts::ClaimFacts, ReadyJob) {
         last_runtime_envelope: None,
         current: true,
     });
-    for (offset, kind, job) in [
-        (1, LedgerKind::Estimate, None),
-        (2, LedgerKind::Reserve, None),
-        (3, LedgerKind::Bind, Some(job_ref)),
-    ] {
+    for (offset, kind) in [(1, LedgerKind::Estimate), (2, LedgerKind::Reserve)] {
         let entry = LedgerEntry {
             id: LedgerEntryId::from(format!("pending-ready-ledger-{offset}")),
             budget: budget_id.clone(),
             reservation: reservation.clone(),
             kind,
             amount: initial_ready.estimated_units,
-            job,
+            job: None,
             settlement_key: None,
             seq: Seq(facts.observed_seq.0 + offset),
         };
         ledger_apply(&budget, &facts.ledger, &entry)
-            .expect("Estimate -> Reserve -> Bind must be a valid reservation chain");
+            .expect("Estimate -> Reserve must be a valid pending reservation chain");
         facts.ledger.push(entry);
     }
     (facts, initial_ready)
@@ -833,17 +858,24 @@ fn s7_2_pending_ready_reservation_survives_budget_and_quota_races() {
     let (base_facts, expected_ready) = pending_ready_facts();
     for resource_race in ["budget", "rate_limited", "five_hour"] {
         let mut facts = base_facts.clone();
+        if resource_race != "budget" {
+            facts.budgets[0].limit = Units(10);
+            assert!(
+                derived_actions(&facts).iter().any(|action| matches!(
+                    action,
+                    NextAction::ReadyJob(ready) if ready.stage == expected_ready.stage
+                )),
+                "{resource_race}: budget must permit a Ready before the quota failure is injected"
+            );
+        }
         match resource_race {
             "budget" => {}
             "rate_limited" => {
                 facts.resources.subscriptions[0].rate_limited_retry_after_secs = Some(30);
-                facts.resources.subscriptions[0].observed_unix = Some(100);
-                facts.resources.subscriptions[0].valid_until_unix = Some(130);
             }
             "five_hour" => {
                 facts.resources.subscriptions[0].five_hour_exhausted = true;
                 facts.resources.subscriptions[0].five_hour_reset_unix = Some(500);
-                facts.resources.subscriptions[0].valid_until_unix = Some(500);
             }
             _ => unreachable!(),
         }
@@ -869,9 +901,33 @@ fn s7_2_pending_ready_reservation_survives_budget_and_quota_races() {
             "{resource_race}"
         );
         assert!(outcome.supersede.is_empty(), "{resource_race}");
-        assert!(outcome.dispatch.is_empty(), "{resource_race}");
+        assert!(
+            outcome
+                .dispatch
+                .iter()
+                .all(|ready| ready.stage != expected_ready.stage),
+            "{resource_race}"
+        );
 
         if resource_race != "budget" {
+            assert!(
+                actions.iter().any(|action| matches!(
+                    (resource_race, action),
+                    (
+                        "rate_limited",
+                        NextAction::Waiting(WaitingCondition::RateLimitRetryAfter {
+                            retry_after_secs: Some(30),
+                            ..
+                        }),
+                    ) | (
+                        "five_hour",
+                        NextAction::Blocked {
+                            reason: thala_domain::next_step::BlockedReason::NoEligibleAgentModel,
+                        },
+                    )
+                )),
+                "{resource_race}: quota refusal must be the concrete wait reason: {actions:?}"
+            );
             assert!(
                 !launch_recheck_for(
                     &facts.jobs[0],
@@ -880,9 +936,40 @@ fn s7_2_pending_ready_reservation_survives_budget_and_quota_races() {
                     true,
                     SkillSupport::Unknown,
                     JobIsolation::UidSeparated,
+                    true,
+                    true,
+                    100,
                 )
                 .agent_model_eligible,
                 "{resource_race}: launch recheck must reject the still-unavailable subscription"
+            );
+
+            facts.resources.subscriptions[0].rate_limited_retry_after_secs = None;
+            facts.resources.subscriptions[0].five_hour_exhausted = false;
+            facts.resources.subscriptions[0].five_hour_reset_unix = None;
+            facts.resources.subscriptions[0].valid_until_unix = None;
+            let recovered_actions = derived_actions(&facts);
+            let recovered_binding = derived_actions(&capacity_neutral_facts(&facts));
+            let recovered = reconcile_pending_ready(&facts, &recovered_actions, &recovered_binding);
+            assert_eq!(recovered.keep_pending, vec![facts.jobs[0].r#ref.clone()]);
+            assert!(recovered.supersede.is_empty());
+            assert!(recovered
+                .dispatch
+                .iter()
+                .all(|ready| ready.stage != expected_ready.stage));
+            assert!(recovered.effective_actions.iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready)
+                    if ready.stage == expected_ready.stage && ready.attempt == expected_ready.attempt
+            )), "{resource_race}: recovery must retain the original pending Ready binding");
+            assert_eq!(
+                facts
+                    .ledger
+                    .iter()
+                    .filter(|entry| entry.kind == LedgerKind::Reserve)
+                    .count(),
+                1,
+                "{resource_race}: recovery keeps the original reservation"
             );
         }
     }
@@ -1001,6 +1088,14 @@ proptest! {
             *resulting_ready_by_stage.entry(dispatch.stage.clone()).or_default() += 1;
         }
         prop_assert!(resulting_ready_by_stage.values().all(|count| *count <= 1));
+        let dispatch_stages = outcome.dispatch.iter().map(|ready| ready.stage.clone()).collect::<BTreeSet<_>>();
+        let pending_stages = outcome.keep_pending.iter().filter_map(|job_ref| {
+            facts.jobs.iter().find(|job| &job.r#ref == job_ref).map(|job| job.stage.clone())
+        }).collect::<BTreeSet<_>>();
+        let held_stages = outcome.held.iter().map(|(stage, _)| stage.clone()).collect::<BTreeSet<_>>();
+        prop_assert!(dispatch_stages.is_disjoint(&pending_stages));
+        prop_assert!(dispatch_stages.is_disjoint(&held_stages));
+        prop_assert!(pending_stages.is_disjoint(&held_stages));
         prop_assert!(outcome.dispatch.iter().all(|dispatch| !outcome.held.iter().any(|(stage, _)| stage == &dispatch.stage)));
         for stage in &stages {
             let dispatched = outcome.dispatch.iter().any(|ready| &ready.stage == stage);
@@ -1129,6 +1224,7 @@ proptest! {
         live_worktrees in 0u32..4,
         reserved_worktrees in 0u32..4,
         local_gate in any::<bool>(),
+        needs_worktree in any::<bool>(),
         own_worktree_created in any::<bool>(),
         max_global in 0u32..8,
         max_subscription in 0u32..8,
@@ -1151,9 +1247,11 @@ proptest! {
         }
         let expected = launched_global.saturating_add(1) <= max_global
             && (local_gate || launched_subscription.saturating_add(1) <= max_subscription)
-            && (own_worktree_created || live_worktrees.saturating_add(1) <= worktree_capacity);
+            && (!needs_worktree
+                || own_worktree_created
+                || live_worktrees.saturating_add(1) <= worktree_capacity);
         prop_assert_eq!(
-            launch_capacity_ok(&usage, &job, own_worktree_created, &authorization, worktree_capacity),
+            launch_capacity_ok(&usage, &job, needs_worktree, own_worktree_created, &authorization, worktree_capacity),
             expected
         );
     }
@@ -1378,9 +1476,9 @@ mod launch_recheck_tests {
         facts: &ClaimFacts,
         materialized: bool,
         skill_support: SkillSupport,
-        _dispatch_enabled: bool,
-        _usage_reporting: bool,
-        _now_unix: u64,
+        dispatch_enabled: bool,
+        usage_reporting: bool,
+        now_unix: u64,
     ) -> thala_domain::job::LaunchRecheck {
         launch_recheck_for(
             job,
@@ -1389,6 +1487,9 @@ mod launch_recheck_tests {
             materialized,
             skill_support,
             JobIsolation::UidSeparated,
+            dispatch_enabled,
+            usage_reporting,
+            now_unix,
         )
     }
 
@@ -1399,6 +1500,10 @@ mod launch_recheck_tests {
         let job = ready_job(&facts, selected.clone(), BTreeSet::new());
         let success = check(&job, &facts, true, SkillSupport::Unknown, true, false, 50);
         assert_eq!(success.may_launch(), Ok(()));
+        assert!(
+            !check(&job, &facts, true, SkillSupport::Unknown, false, false, 50)
+                .agent_model_eligible
+        );
 
         facts.authorization.allowed_agent_models.clear();
         assert!(
@@ -1433,6 +1538,19 @@ mod launch_recheck_tests {
                 50
             )
             .agent_model_eligible
+        );
+        assert!(
+            !check(
+                &with_skill,
+                &facts,
+                true,
+                SkillSupport::MaterializedDirectory,
+                true,
+                false,
+                50
+            )
+            .agent_model_eligible,
+            "required skill use evidence is fail-closed"
         );
         assert_eq!(
             check(
@@ -1477,6 +1595,9 @@ mod launch_recheck_tests {
                 true,
                 SkillSupport::Unknown,
                 JobIsolation::UidSeparated,
+                true,
+                true,
+                50,
             )
             .reservation_valid
         );
@@ -1491,6 +1612,9 @@ mod launch_recheck_tests {
                 true,
                 SkillSupport::Unknown,
                 JobIsolation::SameUidOptIn,
+                true,
+                true,
+                50,
             )
             .authorization_applies
         );
@@ -1503,6 +1627,9 @@ mod launch_recheck_tests {
                 true,
                 SkillSupport::Unknown,
                 JobIsolation::SameUidOptIn,
+                true,
+                true,
+                50,
             )
             .authorization_applies
         );
@@ -1540,9 +1667,64 @@ mod launch_recheck_tests {
                 true,
                 SkillSupport::Unknown,
                 JobIsolation::UidSeparated,
+                true,
+                true,
+                50,
             );
             assert_eq!(recheck.agent_model_eligible, expected_eligible);
         }
+    }
+
+    #[test]
+    fn s7_5_launch_recheck_applies_quota_expiry_at_the_deadline() {
+        let selected = agent("codex", "model-a");
+        let mut facts = facts_for(std::slice::from_ref(&selected));
+        let availability = &mut facts.resources.subscriptions[0];
+        availability.rate_limited_retry_after_secs = Some(30);
+        availability.observed_unix = Some(100);
+        availability.valid_until_unix = Some(130);
+        let job = ready_job(&facts, selected, BTreeSet::new());
+
+        for (now_unix, expected) in [(129, false), (130, true), (131, true)] {
+            assert_eq!(
+                check(
+                    &job,
+                    &facts,
+                    true,
+                    SkillSupport::Unknown,
+                    true,
+                    false,
+                    now_unix
+                )
+                .agent_model_eligible,
+                expected,
+                "quota validity boundary at now={now_unix}"
+            );
+        }
+    }
+
+    #[test]
+    fn s7_5_launch_recheck_recovers_expired_login_failure() {
+        let selected = agent("codex", "model-a");
+        let mut facts = facts_for(std::slice::from_ref(&selected));
+        let snapshot = facts
+            .snapshots
+            .get_mut(&SnapshotKind::AgentCapability)
+            .unwrap();
+        let SnapshotBody::AgentCapability { discovered, .. } = &mut snapshot.body else {
+            unreachable!();
+        };
+        discovered[0].login = LoginState::LoggedOut;
+        discovered[0].login_failure_valid_until_unix = Some(50);
+        facts.resources.subscriptions[0].credential_ok = false;
+        let job = ready_job(&facts, selected, BTreeSet::new());
+
+        assert!(
+            !check(&job, &facts, true, SkillSupport::Unknown, true, false, 49).agent_model_eligible
+        );
+        assert!(
+            check(&job, &facts, true, SkillSupport::Unknown, true, false, 50).agent_model_eligible
+        );
     }
 
     #[test]

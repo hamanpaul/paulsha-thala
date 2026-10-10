@@ -479,8 +479,11 @@ pub enum LaunchKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Process isolation boundary for local gate and harness launches.
 pub enum JobIsolation {
+    /// The job runs under a UID separated from Core and the user's session.
     UidSeparated,
+    /// The job shares Core's UID and is permitted only by explicit authorization opt-in.
     SameUidOptIn,
 }
 
@@ -832,6 +835,7 @@ pub fn dispatch_capacity_ok(
 pub fn launch_capacity_ok(
     usage: &SlotUsage,
     job: &Job,
+    needs_worktree: bool,
     own_worktree_created: bool,
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
@@ -852,9 +856,9 @@ pub fn launch_capacity_ok(
             return false;
         }
     }
-    // The caller sets `own_worktree_created` for jobs that do not need a worktree; this selector
-    // has no separate `needs_worktree` input by design.
-    own_worktree_created || usage.live_worktrees.saturating_add(1) <= worktree_capacity
+    !needs_worktree
+        || own_worktree_created
+        || usage.live_worktrees.saturating_add(1) <= worktree_capacity
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -975,18 +979,7 @@ pub fn reconcile_pending_ready(
             .iter()
             .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
         {
-            if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
-                if !held.iter().any(|(held_stage, _)| held_stage == stage) {
-                    held.push((stage.clone(), reason.clone()));
-                }
-                for effective in &mut effective_actions {
-                    if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
-                        *effective = A::Waiting(W::RunningJob(match reason {
-                            DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
-                        }));
-                    }
-                }
-            } else if let Some(binding) = binding_actions.iter().find_map(|action| match action {
+            if let Some(binding) = binding_actions.iter().find_map(|action| match action {
                 A::ReadyJob(binding) if binding.stage == job.stage => Some(binding),
                 _ => None,
             }) {

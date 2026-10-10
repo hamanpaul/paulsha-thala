@@ -169,6 +169,11 @@ mod tests {
             blocked_ask_after_secs: auth.blocked_ask_after_secs,
         };
         assert!(!auth.same_uid_opt_in);
+        assert_eq!(
+            serde_json::to_vec(&auth).unwrap(),
+            serde_json::to_vec(&legacy).unwrap(),
+            "false opt-in preserves the previous canonical JSON bytes"
+        );
         assert_eq!(auth.content_digest(), Digest::of(&legacy));
         let json = serde_json::to_value(&auth).unwrap();
         assert!(json.get("same_uid_opt_in").is_none());

@@ -1,3 +1,4 @@
+use crate::agent::is_gate_stage;
 use crate::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
 use crate::budget::{balance, BudgetOwner, BudgetScope, Units};
 use crate::candidate::{
@@ -3194,7 +3195,7 @@ fn find_producers_inner(
     )
 }
 
-fn apply_authorization(
+pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     producers: Vec<Producer>,
@@ -3241,11 +3242,7 @@ fn apply_authorization(
                     .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
                     .cloned()
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
-                let local_gate_stage = !stage_definition.outputs.is_empty()
-                    && stage_definition
-                        .outputs
-                        .iter()
-                        .all(|output| matches!(output, StageOutput::Evidence { .. }));
+                let local_gate_stage = is_gate_stage(&stage_definition);
                 let attempt = facts
                     .jobs
                     .iter()

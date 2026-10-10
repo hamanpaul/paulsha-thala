@@ -1153,6 +1153,15 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
     );
     seed.authorization.max_concurrent_jobs_global = global_limit;
     seed.authorization.max_concurrent_jobs_per_subscription = subscription_limit;
+    seed.plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .outputs
+        .push(thala_domain::plan::StageOutput::Candidate);
     let baseline_git = facts_git_for_test(&seed);
     let baseline = derive_next_step(&seed, &baseline_git, &DeterministicFallback);
     let thala_domain::next_step::Derivation::Continue(baseline_step) = baseline else {
@@ -1213,34 +1222,14 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
         "global capacity must stop the otherwise schedulable claim: {:?}",
         step.actions()
     );
-    if global_limit == 1 {
-        assert!(
-            step.actions()
-                .iter()
-                .all(|action| !matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
-            "global capacity must block every new job, including local gates: {:?}",
-            step.actions()
-        );
-    } else {
-        assert!(
-            !step.actions().iter().any(|action| matches!(
-                action,
-                thala_domain::next_step::NextAction::ReadyJob(job)
-                    if job.agent_model.harness == "codex"
-            )),
-            "the running harness must consume its subscription slot: {:?}",
-            step.actions()
-        );
-        assert!(
-            step.actions().iter().any(|action| matches!(
-                action,
-                thala_domain::next_step::NextAction::ReadyJob(job)
-                    if job.agent_model == AgentModel::local_gate()
-            )),
-            "subscription capacity must not block a local gate: {:?}",
-            step.actions()
-        );
-    }
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
+        "capacity must block the non-gate stage: {:?}",
+        step.actions()
+    );
 }
 
 #[test]

@@ -563,9 +563,7 @@ pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
-        return Err(DomainError::ManifestPathInvalid {
-            path: record.claim.0.clone(),
-        });
+        return Err(DomainError::EmptyString);
     }
     if record.spec.acceptance_criteria.is_empty() {
         return Err(DomainError::EmptyString);

@@ -694,6 +694,10 @@ pub struct TerminalRecord {
     pub payload: Option<serde_json::Value>,
     /// adapter 由 stderr／結構化錯誤抽出的失敗標記（§4.4）。
     pub failure_markers: BTreeSet<FailureMarker>,
+    /// adapter 由 harness 結構化錯誤解析出的 retry-after 秒數（RPM／TPM 限流，L1551）；未提供 → None（`quota_after_job`
+    /// 依 L1547 以 3600 計）。wrapper 只轉交 adapter 的值（§14.6 m3-wp1-r8-rulings）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_retry_after_secs: Option<u64>,
     pub used_skills: Vec<(String, Digest)>,
     /// harness 能否回報 skill 使用；false 時 used_skills 必為空（區分「沒用」與「無法回報」）。
     pub skill_usage_reported: bool,
@@ -702,7 +706,9 @@ pub struct TerminalRecord {
     /// #1302 載入位置事實：凡 `job.input.expected_build.is_some()` 的 job（gate、reviewer、repair builder）都量測；
     /// 其他 job 為 None。由 wrapper（gate runner）與其 fork 的 Core UID 量測子程序量測（§7.4.2、§6.9.4）。
     pub build_location: Option<BuildLocationFacts>,
-    /// harvest 前的 E7 觀測（builder job；其他為 None）。
+    /// harvest 前的 E7 觀測：`launch.worktree_path` 為 Some 的 job（builder、reviewer、gate）一律量測；無 worktree 的 job 為 None。
+    /// 有 worktree 而缺此欄 → §7.4.1 第 3 列 `Failed(OutputInvalid)`；HEAD 規則只對 builder，未登記 worktree 與 seed 規則對全部
+    /// （§10.4；§14.6 m3-wp1-r8-rulings）。
     pub workspace_check: Option<WorkspaceCheckFacts>,
 }
 
@@ -1060,6 +1066,9 @@ pub fn quota_after_job(
     markers: &BTreeSet<FailureMarker>,
     /// 觀測時間；有效期由 `observation_valid_until` 算出（§8.4；§14.6 m3-wp1-r7-sync）。
     observed_unix: u64,
+    /// `TerminalRecord.rate_limit_retry_after_secs`；RateLimited 時寫 `rate_limited_retry_after_secs = Some(值或 3600)`，
+    /// 有效期＝observed＋該值（L1551、L1547；F-A11；§14.6 m3-wp1-r8-rulings）。
+    retry_after_secs: Option<u64>,
 ) -> Option<SubscriptionAvailability>;
 
 /// 依 claim 狀態與授權列出應取消的 launched job（§6.10 表）。`AuthorizationTightened` 包含同 UID 模式下最新授權撤回
@@ -2705,7 +2714,7 @@ Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度�
 |---|---|---|---|---|---|
 | 1 | 全部 | terminal 缺且 cancel 為 `Timeout` | `Failed(Timeout)` | `runtime.resolved_agent_model` | §6.10 |
 | 2 | 全部 | terminal 缺 | `Failed(ProcessCrash)`（兩種 daemon 退出列皆同，astra r2-9） | 同上 | non-current 時 `harvest_acceptance` 回 HistoryOnly；收取前提是退出已確認（§7.1 第 8 步），同 stage 的新 attempt 另受 `stage_dispatch_holds` 約束（§6.7.2） |
-| 3 | 全部 | terminal 不可解析、未知 `format_version`、job／nonce／instance 與 runtime.json 不符；或 gate 的 `gate_build_succeeded == Some(false)` 而 `exit_code == Some(0)`（runner 矛盾，astra r2-5） | `Failed(OutputInvalid)` | 同上 | F-H2、F-T6；不 panic |
+| 3 | 全部 | terminal 不可解析、未知 `format_version`、job／nonce／instance 與 runtime.json 不符；或 gate 的 `gate_build_succeeded == Some(false)` 而 `exit_code == Some(0)`（runner 矛盾，astra r2-5）；或 `launch.worktree_path` 為 Some 而 `workspace_check` 為 None（必要量測缺漏，§14.6 m3-wp1-r8-rulings） | `Failed(OutputInvalid)` | 同上 | F-H2、F-T6；不 panic |
 | 4 | 全部 | `terminal.timed_out` | `Failed(Timeout)` | 同上 | 解析通過後才讀 |
 | 5 | 全部 | `skills_after` 與 `launch.materialized_skills` 不等 | `Failed(InputMutation)` | 同上 | F-S9（B-S） |
 | 6 | 全部 | `workspace_violation(...)` 為 Some(c) | `Failed(c)`（BranchMutation／InputMutation） | 同上 | E7（§10.4）；gate、reviewer、builder 一律適用（未登記 worktree 與 seed 改動沒有 gate 豁免；builder 專屬的只有 HEAD 規則） |
@@ -2717,7 +2726,7 @@ Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度�
 | 11 | Harness | `used_skills` 含不在 `materialized_skills` 的 (name, digest)，或 `skill_usage_reported=false` 但 used_skills 非空，或 `skill_usage_declared=false` 但 `skill_usage_reported=true` | `Failed(OutputInvalid)` | observed | adapter 缺陷 fail-closed（§9.6） |
 | 12 | Harness | 其餘 | `Completed{payload: payload.unwrap_or(Null)}` | observed（≠ 選定且未命中別名 → `accept_job_result` 得 `HistoryOnly([AgentModel])` → M1 合成 ContractViolation，`next_step.rs:3977–3996`） | — |
 
-`terminal_exit = terminal.exit_code`；`used_skills = terminal.used_skills`；`actual_build = terminal.build_location.and_then(actual_build_from_location)`；`JobResult` 的 `isolation` 由 `HarvestRecord.isolation` 帶入 store。純函式簽名對應增加兩個輸入：`required_skills: &BTreeSet<Digest>`（第 10 列，取自 `job.input`）與 `skill_usage_declared: bool`（第 10、11 列，取自命令表），見 §4.4（astra r1 的 `manual_exit` 參數隨 r2-9 刪除；manual_recovery 退出列本身亦隨 astra threat-A 刪除）。
+`terminal_exit = terminal.exit_code`；`used_skills = terminal.used_skills`；`actual_build = terminal.build_location.and_then(actual_build_from_location)`——身分驗證通過後即計算，第 4～12 列皆同（逾時、InputMutation 等帶有效量測的結果不得遺失 actual_build，否則 current reviewer 的逾時會被 `harvest_acceptance` 判 `HistoryOnly([BuildId])`），只有第 6b 列為 None（§14.6 m3-wp1-r8-rulings）；`JobResult` 的 `isolation` 由 `HarvestRecord.isolation` 帶入 store。純函式簽名對應增加兩個輸入：`required_skills: &BTreeSet<Digest>`（第 10 列，取自 `job.input`）與 `skill_usage_declared: bool`（第 10、11 列，取自命令表），見 §4.4（astra r1 的 `manual_exit` 參數隨 r2-9 刪除；manual_recovery 退出列本身亦隨 astra threat-A 刪除）。
 
 **無量測的合成失敗與 #1302 的交集**（審查回應第 18 條，擇一定案）：凡 `expected_build` 為 Some 的 job（reviewer、repair builder、gate），第 1、2 列的合成結果沒有 `build_location` → `actual_build=None` → M2 `accept_job_result` 得 `HistoryOnly([BuildId])` → M2 推導合成 `ContractViolation` → `SemanticRepair`（`next_step.rs:4133–4139`）。**M3 不改 M2 規則**（不翻案）：退出經機械確認（daemon `tree_exited`／`runtime_instance_changed` 退出列）時，此路徑產出同 stage 的新 attempt 是安全的（process 已不存在），且 `retry_counts` 對 Retry 與 Semantic 同樣計數（`next_step.rs:727–736`），差別只在類別標示。退出**未**經確認時不會有合成結果：收取（§7.1 第 8 步）只在 terminal、daemon 退出列或 `liveness` Impossible 存在時發生，且 `stage_dispatch_holds` 的 `ExitUnconfirmed` 在此之前擋下同 stage 的任何新 attempt，任何回答與 CLI 操作都不解除（§6.7.2、§7.2.2；astra r1-1／r2-1／threat-A，編排者暫定；人工確認路徑已刪，Q-41）。為縮小合成路徑，timeout／cancel 時 `kill_tree` 先殺 wrapper 以外成員，讓 wrapper 寫出含量測的 terminal（§4.9），只有 wrapper 本身死亡才走合成。是否把 M2 的 BuildId 判定限定為 `outcome='completed'`（需改 `accept_job_result` 與 0002 trigger）仍列 Q-43（條件式，§13.2 第 12 列）。測試 `c4_1302_synthesized_failure_for_candidate_input_is_history_only_and_repaired`、`c4_1302_reviewer_timeout_with_wrapper_alive_is_applied_timeout`。
 
@@ -3678,6 +3687,7 @@ WP0 前：Q-20（crate 切法）、Q-21（不引入 Tokio）、Q-25（unsafe 策
 | m3-wp1-budget-self（2026-10-10） | WP1 builder（spec_gap 1）與 astra 第 6 輪：dispatch 已為 pending Ready 寫 Reserve（§5.4），推導以整本 ledger 算 claim 預算（M2 `next_step.rs` `balance(...).remaining < 1`），budget＝1 時既有 Ready r 自己的預留使同 stage 推不出 ReadyJob → `binding_actions` 無 x' → supersede(r) → 釋放後下一輪重派、再被自己的預留擋住，形成每 tick 撤銷重派的活鎖；builder 以 `capacity_neutral_facts` 清除 ledger 與 quota 迴避，越權 | 編排者裁決：(1) `capacity_neutral_facts` 不得清除 ledger；預算的重複扣由 (2) 處理（額度觀測的處置以 m3-wp1-r7-final 為準，取代本列原先「不中性化 quota」的寫法）。(2) 推導的預算判定自我排除：判定 stage s 時排除 s 自己 current Ready 列所持 `job.reservation` 的整條帳目（計畫 L2192 不可重複扣），其他 stage 的 pending Ready 與 Launched 照計（L1223）；`actions` 與 `binding_actions` 兩次推導都適用（同一推導函式）。列 §13.2 第 14 列、§1.4 第三個例外，由 WP1 實作。 |
 | m3-wp1-r7-sync（2026-10-10） | WP1 第 7 輪 builder spec_gaps 2～4 與 astra 第 6 輪「規格矛盾」2、3：公開簽名缺輸入、Timeout 取消、`PendingReadyOutcome` 無法 Deserialize、nonce 四值與 `Option<bool>` 三值 | 編排者裁決：規格原型依實作同步——`launch_recheck_for` 增 `dispatch_enabled`、`skill_usage_reporting`、`now_unix`（參數順序同實作：`isolation` 之後）；`launch_capacity_ok` 增 `needs_worktree`（`job` 之後）；`quota_after_job` 增 `observed_unix`；`stage_required_skill_digests_with_adopted` 回傳 `Result`（同 M2）。`cancel_targets(_, Timeout, _)` 恆回空集合（逾時由 §7.2.2 第 7 步判定）。`PendingReadyOutcome` 只 derive Serialize。表 6-2 的 nonce 欄以 `nonce_process_found` 三值表達，`sqlite_envelope` 只用於 Launched。 |
 | m3-wp1-r7-final（2026-10-10） | WP1 第 7 輪 Sonnet 審查（含 162 個變異測試）與 astra 第 6 輪：(a) F-L8（5h 耗盡被拒時保留同一 Ready 列）與 F-A4（額度低時跳下一個訂閱）在 §7.2.2 舊規則下互相矛盾——只中性化容量則 F-L8 必 supersede，連額度一起中性化則 F-A4 卡在舊訂閱；(b) builder 實作的規格外行為：`job_result_from_terminal` 的 build_location 一致性檢查與 pinned 清單比對、`launch_recheck_for` 的 job_current 多兩條件、`reconcile_pending_ready` 的同 stage 重複 ReadyJob 去重；(c) `effective_availability` 無法表達登入到期；(d) `validate_submit` 錯誤變體不精確 | 編排者裁決：(a) `reconcile_pending_ready` 先看實際推導：有同 stage 的 x 則綁定相同才 keep、不同即 supersede（F-A4、F-L7）；沒有 x 才用 `capacity_neutral_facts`（容量＋r 自身 model 的額度類欄中性化，登入／CLI／授權／skill／預算不動）推導的 x' 判定 keep（F-L6、F-L8）；effective 只改 attempt。(b) build_location 一致性檢查成立，列為 §7.4.1 第 6b 列；pinned 清單比對與第 11 列的 materialized 比對重複且互相遮蔽 → 刪除，並刪除簽名中無規則使用的 `pinned_skills`；job_current 的兩個附加條件成立（重查在 `begin_launch` 前；L1032），WP7 依此呼叫順序；同 stage 重複 ReadyJob 去重成立（防禦性），但對外字串須用 P1 統一名稱（例：「同一 stage 推導出兩個綁定不同的 job」）。(c) `effective_availability` 只處理額度；登入到期由 `merge_discovery` 與 `launch_recheck_for` 處理，WP4 載入 facts 時以 `merge_discovery` 正規化。(d) `validate_submit` 維持既有 `DomainError` 變體（`ids.rs` 不在 WP1 範圍）；對外訊息的精確度由 WP13 的 CLI 固定文字負責。(e) 第 6 列（workspace_violation）gate 也適用，不得對 gate 提前返回。 |
+| m3-wp1-r8-rulings（2026-10-10） | astra 對 WP1 第 8 輪的「規格矛盾」與 high：(a) `TerminalRecord.workspace_check` 註明只有 builder 量測，與 §7.4.1 第 6 列、§10.4、m3-wp1-r7-final (e)（gate／reviewer 同樣檢查未登記 worktree 與 seed）衝突；(b) 真實 RateLimited 的 retry-after 秒數沒有傳遞管道（F-A11 第二案要求 30 秒），實作只能固定 3600；(c) 第 4～6 列的結果遺失 actual_build | 編排者裁決：(a) `launch.worktree_path` 為 Some 的 job 一律量測 workspace_check，缺漏 → 第 3 列 OutputInvalid；HEAD 規則只對 builder，未登記 worktree 與 seed 規則對全部；WP6 的 wrapper 量測半邊照此。(b) `TerminalRecord` 增 additive 欄 `rate_limit_retry_after_secs: Option<u64>`（serde default＋skip_serializing_if，舊 terminal 照讀），由 WP8 adapter 解析、WP6 wrapper 轉交；`quota_after_job` 增 `retry_after_secs: Option<u64>`，無值時 3600。(c) actual_build 在身分驗證通過後即計算，第 4～12 列皆同，只有第 6b 列為 None。WP1 實作 (a) 的判定、(b) 的型別與函式、(c)。 |
 
 ---
 

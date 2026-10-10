@@ -7,8 +7,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::FALSE;
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    SetHandleInformation, FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
     JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
@@ -18,7 +19,8 @@ use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 const BOOT_ID_KEY: &str =
@@ -76,6 +78,28 @@ pub fn assign_current_process(job: &OwnedHandle) -> io::Result<()> {
     }
 }
 
+/// Mark the open Job Object handle inheritable by processes spawned from this process.
+///
+/// On Windows, `std::process::Command` creates child processes with handle inheritance
+/// enabled. Marking this handle before spawning the shell keeps the named Job Object
+/// alive even if the wrapper exits before its descendants.
+pub fn make_job_object_handle_inheritable(job: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: job is an open Job Object handle; the mask and flags set only its
+    // HANDLE_FLAG_INHERIT bit.
+    let updated = unsafe {
+        SetHandleInformation(
+            job.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    };
+    if updated == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Return the number of processes currently associated with a Job Object.
 pub fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
     let mut information = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
@@ -109,6 +133,27 @@ pub fn process_id_is_in_job(process_id: u32, job: &OwnedHandle) -> io::Result<bo
         Err(io::Error::last_os_error())
     } else {
         Ok(is_member != 0)
+    }
+}
+
+/// Terminate a process by ID and wait until Windows has completed its exit.
+pub fn terminate_process_id(process_id: u32, exit_code: u32) -> io::Result<()> {
+    // SAFETY: OpenProcess receives a process ID and requests only termination and wait access.
+    let process = own_handle(unsafe {
+        OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, FALSE, process_id)
+    })?;
+    // SAFETY: process is an open process handle with PROCESS_TERMINATE access.
+    let terminated = unsafe { TerminateProcess(process.as_raw_handle(), exit_code) };
+    if terminated == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: process is a valid waitable process handle; INFINITE waits until exit.
+    let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
+    if waited != WAIT_OBJECT_0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

@@ -1,9 +1,9 @@
 //! §5 SQLite schema 常數（規格 §5「§5 常數」）。
 //!
-//! `TABLES`／`TRIGGERS` 與 migrations 0001～0003 對應；migration 測試以名稱集合斷言兩者一致。
+//! `TABLES`／`TRIGGERS` 與 migrations 0001～0004 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// §12.1 表名（16 張）、§12.6 允許的小表（5 張）與 M2 四表，共 25 張。`sqlite_sequence` 不在此列。
+/// §12.1 表名（16 張）、§12.6 允許的小表（5 張）、M2 四表與 M3 八表，共 33 張。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -30,9 +30,17 @@ pub const TABLES: &[&str] = &[
     "worktrees",
     "worktree_events",
     "candidate_refs",
+    "runtime_instances",
+    "process_tree_exits",
+    "job_cancel_requests",
+    "derived_views",
+    "answer_requests",
+    "launch_refusals",
+    "isolated_snapshots",
+    "worktree_cleanup_failures",
 ];
 
-/// migrations 0001＋0002 所有 `CREATE TRIGGER` 名稱（V1／V4／V5／V8／P4 守護 trigger）。
+/// migrations 0001～0004 所有 `CREATE TRIGGER` 名稱（V1／V4／V5／V8／P4 守護 trigger）。
 pub const TRIGGERS: &[&str] = &[
     "specs_immutable",
     "specs_no_delete",
@@ -98,4 +106,22 @@ pub const TRIGGERS: &[&str] = &[
     "decisions_candidate_not_retained_requires_unaccepted",
     "evidence_requires_applied_gate_result",
     "evidence_insert_requires_applied_gate_result",
+    "runtime_instances_immutable",
+    "runtime_instances_no_delete",
+    "process_tree_exits_immutable",
+    "process_tree_exits_no_delete",
+    "process_tree_exits_requires_launched",
+    "job_cancel_requests_immutable",
+    "job_cancel_requests_no_delete",
+    "answer_requests_outcome_once",
+    "answer_requests_no_delete",
+    "isolated_snapshots_immutable",
+    "isolated_snapshots_no_delete",
+    "worktree_cleanup_failures_requires_deleted",
+    "jobs_state_forward_only",
+    "jobs_runtime_written_once",
+    "jobs_generation_immutable",
+    "jobs_terminal_collected_requires_result",
+    "decisions_origin_known",
+    "git_operations_child_candidate_only_for_resync",
 ];

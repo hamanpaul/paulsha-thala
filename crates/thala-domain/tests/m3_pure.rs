@@ -32,7 +32,7 @@ use thala_domain::projection::{
     MonitorCursor, NotificationKind, NotificationRecord, SubmitRecord,
 };
 use thala_domain::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
-use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
+use thala_domain::skill::SkillFileFacts;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
 
@@ -204,10 +204,6 @@ fn result_for(
         runtime,
         terminal,
         cancel,
-        &SkillListSnapshot {
-            entries: Vec::new(),
-            scanned_seq: Seq(1),
-        },
         required_skills,
         skill_usage_declared,
         aliases,
@@ -393,6 +389,11 @@ fn effective_availability_expires_only_stored_quota_observations() {
     let expired = effective_availability(&rate_limited, 130);
     assert_eq!(expired.rate_limited_retry_after_secs, None);
     assert_eq!(expired.weekly_remaining_pct, None);
+
+    let mut available = availability();
+    available.weekly_remaining_pct = Some(50);
+    available.valid_until_unix = Some(10);
+    assert_eq!(effective_availability(&available, 10), available);
 }
 
 #[test]
@@ -564,12 +565,33 @@ fn cancel_targets_table_selects_only_matching_launched_jobs() {
     let current = make_launched(source.clone(), "cancel-current", model(), true);
     let stale = make_launched(source.clone(), "cancel-stale", model(), false);
     let gate = make_launched(source, "cancel-gate", AgentModel::local_gate(), true);
-    facts.jobs = vec![current.clone(), stale.clone(), gate.clone()];
+    let mut ready = current.clone();
+    ready.r#ref.job = JobId::from("cancel-ready");
+    ready.state = JobState::Ready;
+    let mut terminal = stale.clone();
+    terminal.r#ref.job = JobId::from("cancel-terminal");
+    terminal.state = JobState::Terminal { collected: false };
+    facts.jobs = vec![
+        current.clone(),
+        stale.clone(),
+        gate.clone(),
+        ready,
+        terminal,
+    ];
 
     assert_eq!(
         cancel_targets(&facts, CancelReason::Timeout, JobIsolation::UidSeparated,),
         Vec::<JobRef>::new(),
         "without a clock or launched timestamp the pure selector cannot prove timeout"
+    );
+    assert!(
+        cancel_targets(
+            &facts,
+            CancelReason::ClaimRejected,
+            JobIsolation::UidSeparated
+        )
+        .is_empty(),
+        "ClaimRejected has no targets while the claim remains open"
     );
     assert_eq!(
         cancel_targets(
@@ -740,6 +762,19 @@ fn c4_1302_gate_runner_artifact_rules_table() {
     outside.executed_artifacts.as_mut().unwrap()[0].path = "../outside/test".into();
     assert_eq!(actual_build_from_location(&outside), None);
 
+    for path in ["src/gate-test", "targetx/bin/test", "."] {
+        let mut outside_target = good.clone();
+        outside_target.executed_artifacts.as_mut().unwrap()[0].path = path.into();
+        assert_eq!(
+            actual_build_from_location(&outside_target),
+            None,
+            "CargoTest artifacts must be under the target directory: {path}"
+        );
+    }
+    let mut target_root = good.clone();
+    target_root.executed_artifacts.as_mut().unwrap()[0].path = "target".into();
+    assert!(actual_build_from_location(&target_root).is_some());
+
     for mutate in [
         |facts: &mut BuildLocationFacts| facts.cwd_in_worktree = false,
         |facts: &mut BuildLocationFacts| facts.worktree_fresh_at_launch = false,
@@ -841,6 +876,9 @@ fn c4_1302_gate_runner_artifact_rules_table() {
     let mut outside_entry = worktree_exec.clone();
     outside_entry.executed_artifacts.as_mut().unwrap()[0].path = "../outside.py".into();
     assert_eq!(actual_build_from_location(&outside_entry), None);
+    let mut modified_entry = worktree_exec.clone();
+    modified_entry.executed_artifacts.as_mut().unwrap()[0].unchanged_after_run = false;
+    assert_eq!(actual_build_from_location(&modified_entry), None);
     let mut multiple_entries = worktree_exec;
     multiple_entries
         .executed_artifacts
@@ -893,7 +931,7 @@ fn c4_gate_mutating_measurement_cannot_become_accepted_pass() {
     );
     assert_eq!(
         result.outcome,
-        JobOutcome::Failed(FailureClass::OutputInvalid)
+        JobOutcome::Failed(FailureClass::ContractViolation)
     );
     assert_eq!(result.binding.actual_build, None);
     assert_eq!(
@@ -962,6 +1000,65 @@ proptest! {
             "HEAD is not a substitute for a measured launch tree"
         );
     }
+}
+
+#[test]
+fn s17f_4_condition_with_exit_preserves_m2_impossible_liveness_case() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("worktree-impossible-liveness-tree", "T0")
+        .build();
+    let candidate = facts.candidates.first().expect("fixture candidate exists");
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin
+    else {
+        panic!("fixture candidate must come from a builder job");
+    };
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "previous-runtime".into(),
+        pid: 41,
+        process_start_time: 100,
+        process_group_id: 41,
+        nonce: "old-runtime-nonce".into(),
+    };
+    facts.current_runtime_instance_id = "current-runtime".into();
+    let job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .expect("builder job exists");
+    job.state = JobState::Launched(envelope.clone());
+    job.last_runtime_envelope = Some(envelope);
+
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .first()
+        .expect("development fixture has a stage");
+    let intent = thala_domain::worktree::worktree_intent_for(
+        job_ref,
+        stage,
+        &facts.claim.id,
+        None,
+        "/tmp/m3-worktree-impossible-liveness",
+    );
+    let record = thala_domain::worktree::WorktreeRecord {
+        intent,
+        events: vec![
+            (Seq(1), thala_domain::worktree::WorktreeEvent::Intended),
+            (Seq(2), thala_domain::worktree::WorktreeEvent::Created),
+        ],
+    };
+
+    let m2 = thala_domain::worktree::worktree_condition(&facts, &record);
+    assert!(
+        m2.process_exited,
+        "M2 derives exit from Impossible liveness"
+    );
+    assert_eq!(
+        thala_domain::worktree::worktree_condition_with_exit(&facts, &record),
+        m2
+    );
 }
 
 #[test]
@@ -1035,10 +1132,6 @@ fn job_result_unparseable_terminal_checked_before_timed_out() {
         &runtime,
         Some(&terminal_record),
         None,
-        &SkillListSnapshot {
-            entries: Vec::new(),
-            scanned_seq: Seq(1),
-        },
         &BTreeSet::new(),
         false,
         &[],
@@ -1172,6 +1265,11 @@ fn s15_notification_event_id_stable() {
             MonitorCursor(91),
         )
     );
+    assert_eq!(
+        id.len(),
+        32,
+        "event id is the first 32 digest hex characters"
+    );
 }
 
 #[test]
@@ -1213,10 +1311,28 @@ fn derived_view_for_uses_effective_step_and_claim_facts() {
     assert_eq!(view.derived_unix, 1234);
     assert_eq!(view.closed, facts.claim.closure.is_some());
     assert_eq!(view.rendered.actions.len(), step.actions().len());
+
+    let question = thala_domain::next_step::Question::JudgmentFallback(
+        thala_domain::judgment::JudgmentPoint::AgentModelSelection,
+    );
+    let ask = thala_domain::next_step::NextStep::new(
+        thala_domain::next_step::NextAction::AskMainAgent(question.clone()),
+        Vec::new(),
+        Vec::new(),
+        step.trace.clone(),
+    );
+    let mut closed_facts = facts.clone();
+    closed_facts.claim.closure = Some(Closure::Reject {
+        reason: NonEmptyString::new("rejected").unwrap(),
+        decided_by: DecisionId::from("closed-claim"),
+    });
+    let closed_view = derived_view_for(&ask, &closed_facts, &closed_facts.workflow, 1235);
+    assert!(closed_view.closed);
+    assert_eq!(closed_view.questions, vec![question]);
 }
 
 #[test]
-fn validate_submit_reports_specific_invalid_fields() {
+fn validate_submit_keeps_existing_domain_error_variant_for_invalid_values() {
     let facts = ClaimFactsBuilder::t0();
     let budget = Budget::new(
         BudgetId::from("submit-budget"),
@@ -1278,10 +1394,6 @@ fn c4_379_gate_nonzero_exit_is_completed_with_fail_verdict() {
         &runtime,
         Some(&terminal),
         None,
-        &SkillListSnapshot {
-            entries: Vec::new(),
-            scanned_seq: Seq(1),
-        },
         &BTreeSet::new(),
         false,
         &[],
@@ -1363,6 +1475,17 @@ fn workspace_violation_fails_closed_for_missing_builder_check() {
         ),
         None
     );
+    let mut preexisting_worktree = valid.clone();
+    preexisting_worktree
+        .worktrees_after
+        .insert("already-present".into());
+    builder.worktrees_before.insert("already-present".into());
+    assert_eq!(
+        workspace_violation(&builder, Some(&preexisting_worktree), &BTreeSet::new()),
+        None,
+        "worktrees present before launch are not a new E7 violation"
+    );
+    builder.worktrees_before.clear();
     let mut seed_changed = valid;
     seed_changed
         .seed_digests_after
@@ -1401,8 +1524,27 @@ fn workspace_violation_fails_closed_for_missing_builder_check() {
     builder_gate.persona = Persona::Builder;
     assert_eq!(
         workspace_violation(&builder_gate, None, &BTreeSet::new()),
-        None,
-        "a gate is not an E7 builder workspace mutation"
+        Some(FailureClass::BranchMutation),
+        "a builder gate without its workspace check fails closed"
+    );
+
+    let mut gate_check = terminal(&builder_gate).workspace_check.unwrap();
+    gate_check
+        .worktrees_after
+        .insert("unregistered-gate-tree".into());
+    assert_eq!(
+        workspace_violation(&builder_gate, Some(&gate_check), &BTreeSet::new()),
+        Some(FailureClass::BranchMutation),
+        "gate jobs are subject to the shared unregistered-worktree rule"
+    );
+    gate_check.worktrees_after.clear();
+    gate_check
+        .seed_digests_after
+        .insert("seed".into(), Digest([8; 32]));
+    assert_eq!(
+        workspace_violation(&builder_gate, Some(&gate_check), &BTreeSet::new()),
+        Some(FailureClass::InputMutation),
+        "gate jobs are subject to the shared seed-integrity rule"
     );
 }
 
@@ -1465,6 +1607,37 @@ fn snapshot_m1_agent_capability_and_quota_json_round_trip_id_unchanged() {
 }
 
 #[test]
+fn snapshot_matches_feature_m3_core_m2_identity_golden() {
+    // Captured by archiving feature/m3-core at c320feb and serializing Snapshot::new
+    // before WP1. Keep the legacy JSON, canonical bytes, and identity fixed here.
+    const CAPABILITY_JSON: &str = r#"{"id":"6bf6d557d2111f7ac3ae2a19ff4396bb1b93c83b8a2b98174999f1c612d7f1d5","kind":"agent_capability","observed_seq":17,"body":{"agent_capability":{"available":[{"harness":"codex","model":"model"}]}}}"#;
+    const CAPABILITY_CANONICAL: &[u8] = br#"["agent_capability",17,{"agent_capability":{"available":[{"harness":"codex","model":"model"}]}}]"#;
+    const QUOTA_JSON: &str = r#"{"id":"625f4d195d84d2a3d0ed290eeb985402dc95730d4510987a3e243f633a63d26e","kind":"quota","observed_seq":18,"body":{"quota":{"subscription":"s1","agent_model":{"harness":"cli","model":"m"},"weekly_remaining_pct":40,"five_hour_exhausted":false,"rate_limited_retry_after_secs":null,"credential_ok":true,"cli_present":true}}}"#;
+    const QUOTA_CANONICAL: &[u8] = br#"["quota",18,{"quota":{"subscription":"s1","agent_model":{"harness":"cli","model":"m"},"weekly_remaining_pct":40,"five_hour_exhausted":false,"rate_limited_retry_after_secs":null,"credential_ok":true,"cli_present":true}}]"#;
+
+    for (json, expected_id, expected_canonical) in [
+        (
+            CAPABILITY_JSON,
+            "6bf6d557d2111f7ac3ae2a19ff4396bb1b93c83b8a2b98174999f1c612d7f1d5",
+            CAPABILITY_CANONICAL,
+        ),
+        (
+            QUOTA_JSON,
+            "625f4d195d84d2a3d0ed290eeb985402dc95730d4510987a3e243f633a63d26e",
+            QUOTA_CANONICAL,
+        ),
+    ] {
+        let snapshot: Snapshot = serde_json::from_str(json).unwrap();
+        assert_eq!(snapshot.id.0.to_string(), expected_id);
+        assert_eq!(
+            serde_json::to_vec(&(&snapshot.kind, snapshot.observed_seq, &snapshot.body)).unwrap(),
+            expected_canonical
+        );
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), json);
+    }
+}
+
+#[test]
 fn job_result_from_terminal_7_4_1_priority_table() {
     let mut harness = launch(LaunchKind::Harness);
     let runtime = make_runtime_record(&harness);
@@ -1520,16 +1693,82 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         JobOutcome::Failed(FailureClass::OutputInvalid)
     );
 
+    let mut gate_timeout = terminal(&gate);
+    gate_timeout.timed_out = true;
+    assert_eq!(
+        result_for(
+            &gate,
+            &gate_runtime,
+            Some(&gate_timeout),
+            None,
+            &empty,
+            false,
+            &[]
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::Timeout)
+    );
+
+    let mut gate_unregistered_worktree = terminal(&gate);
+    gate_unregistered_worktree
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .worktrees_after
+        .insert("new-unregistered-gate-worktree".into());
+    assert_eq!(
+        result_for(
+            &gate,
+            &gate_runtime,
+            Some(&gate_unregistered_worktree),
+            None,
+            &empty,
+            false,
+            &[]
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::BranchMutation)
+    );
+
+    let mut gate_seed_changed = terminal(&gate);
+    gate_seed_changed
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .seed_digests_after
+        .insert("seed".into(), Digest([8; 32]));
+    assert_eq!(
+        result_for(
+            &gate,
+            &gate_runtime,
+            Some(&gate_seed_changed),
+            None,
+            &empty,
+            false,
+            &[]
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::InputMutation)
+    );
+
+    let mut mismatched_build = terminal(&harness);
+    mismatched_build.build_location = Some(build_location());
+    let mismatch = result_for(
+        &harness,
+        &runtime,
+        Some(&mismatched_build),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        mismatch.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(mismatch.binding.actual_build, None);
+
     let skill_digest = Digest([5; 32]);
-    let skill = SkillListSnapshot {
-        entries: vec![SkillListEntry {
-            name: "required-skill".into(),
-            description: "required fixture".into(),
-            digest: skill_digest,
-            validation: SkillValidation::Valid,
-        }],
-        scanned_seq: Seq(1),
-    };
     let mut skilled = launch(LaunchKind::Harness);
     skilled.materialized_skills = vec![("required-skill".into(), skill_digest)];
     let skilled_runtime = make_runtime_record(&skilled);
@@ -1541,7 +1780,6 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         &skilled_runtime,
         Some(&skilled_terminal),
         None,
-        &skill,
         &BTreeSet::from([skill_digest]),
         true,
         &[],
@@ -2011,11 +2249,47 @@ fn skill_invalid_text_matches_fixed_spec_strings() {
         (R::MissingSkillMd, "缺 SKILL.md"),
         (R::MissingName, "缺名稱"),
         (R::MissingDescription, "缺說明"),
+        (R::NameMismatch, "名稱與目錄不一致"),
+        (R::DanglingSymlink, "symlink 目標不存在"),
         (R::TargetOutsideRoot, "symlink 指向 skill 目錄外"),
+        (R::Unreadable, "無法讀取"),
     ];
     for (reason, expected) in rows {
         assert_eq!(thala_domain::skill::skill_invalid_text(reason), expected);
     }
+}
+
+#[test]
+fn skill_content_digest_rejects_excluded_paths_and_includes_executable() {
+    for path in [
+        ".git/config",
+        "pkg/__pycache__/module.py",
+        "pkg/module.pyc",
+        "pkg/.DS_Store",
+    ] {
+        let file = SkillFileFacts {
+            path: path.into(),
+            digest: Digest([1; 32]),
+            executable: false,
+        };
+        assert!(
+            std::panic::catch_unwind(|| thala_domain::skill::skill_content_digest(&[file]))
+                .is_err(),
+            "excluded path must be rejected: {path}"
+        );
+    }
+
+    let file = SkillFileFacts {
+        path: "bin/run.py".into(),
+        digest: Digest([2; 32]),
+        executable: false,
+    };
+    let mut executable = file.clone();
+    executable.executable = true;
+    assert_ne!(
+        thala_domain::skill::skill_content_digest(&[file]),
+        thala_domain::skill::skill_content_digest(&[executable])
+    );
 }
 
 proptest! {

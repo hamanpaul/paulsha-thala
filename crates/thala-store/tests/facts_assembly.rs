@@ -1259,6 +1259,16 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         )
         .unwrap(),
     );
+    astra_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .outputs
+        .push(thala_domain::plan::StageOutput::Candidate);
     let astra_quota = SubscriptionAvailability {
         subscription: "codex-primary".into(),
         agent_model: astra.clone(),
@@ -1363,11 +1373,12 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
             }
         ) if subscription == "codex-primary"
     )));
-    assert!(!step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == astra)),
-        "the rate-limited model must not be launched: {:?}",
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
+        "the only eligible model is rate limited and must not be launched: {:?}",
         step.actions()
     );
 }

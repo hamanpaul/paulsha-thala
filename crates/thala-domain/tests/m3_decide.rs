@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use thala_domain::decision::{
     decision_for_answer, AnswerError, AnswerRecord, DecisionKind, FinalApproval,
 };
-use thala_domain::evidence::FindingDisposition;
+use thala_domain::evidence::{EvidenceSubject, EvidenceVerdict, FindingDisposition};
 use thala_domain::git_operation::GitOperationKind;
 use thala_domain::ids::{
     CandidateId, ChildName, EvidenceId, GateId, NonEmptyString, Seq, ShipCandidateId, TreeId,
@@ -104,6 +104,109 @@ fn s7_decide_supported_mapping_rows() {
             finding: "finding".into(),
             disposition: FindingDisposition::Repair,
         })
+    );
+}
+
+#[test]
+fn s7_decide_candidate_selection_checks_scope_acceptance_and_evidence_source() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let selected = facts.candidates[0].id.clone();
+    let other = CandidateId::from("candidate-other");
+    let outside = CandidateId::from("candidate-outside");
+    let considered = BTreeSet::from([selected.clone(), other.clone()]);
+    let question = Question::SelectCandidate {
+        considered: considered.clone(),
+    };
+
+    assert_eq!(
+        decision_for_answer(
+            &Question::SelectCandidate {
+                considered: BTreeSet::from([other.clone()]),
+            },
+            &AnswerRecord::Select {
+                candidate: selected.clone(),
+            },
+            &facts,
+        ),
+        Err(AnswerError::AnswerNotApplicable),
+        "a selected candidate must be in the question's considered set"
+    );
+
+    let mut unaccepted = facts.clone();
+    unaccepted.candidates[0].accepted = None;
+    assert_eq!(
+        decision_for_answer(
+            &question,
+            &AnswerRecord::Select {
+                candidate: selected.clone(),
+            },
+            &unaccepted,
+        ),
+        Err(AnswerError::AnswerNotApplicable),
+        "a candidate without accepted evidence cannot be selected"
+    );
+
+    let mut in_scope = facts.evidence[0].clone();
+    in_scope.id = EvidenceId::from("selection-in-scope");
+    in_scope.subject = EvidenceSubject::candidate_pair(selected.clone(), other.clone()).unwrap();
+    in_scope.verdict = EvidenceVerdict::Preferred {
+        winner: selected.clone(),
+    };
+    let mut out_of_scope = in_scope.clone();
+    out_of_scope.id = EvidenceId::from("selection-out-of-scope");
+    out_of_scope.subject = EvidenceSubject::candidate_pair(selected.clone(), outside).unwrap();
+    let mut unaccepted_evidence = in_scope.clone();
+    unaccepted_evidence.id = EvidenceId::from("selection-unaccepted");
+    unaccepted_evidence.accepted = false;
+    facts
+        .evidence
+        .extend([in_scope, out_of_scope, unaccepted_evidence]);
+
+    assert_eq!(
+        decision_for_answer(
+            &question,
+            &AnswerRecord::Select {
+                candidate: selected.clone(),
+            },
+            &facts,
+        ),
+        Ok(DecisionKind::CandidateSelected {
+            selected,
+            considered,
+            selection_evidence: BTreeSet::from([EvidenceId::from("selection-in-scope")]),
+            spec_version: facts.spec.version,
+        })
+    );
+}
+
+#[test]
+fn s7_decide_final_approval_requires_source_candidate_lookup() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let source = facts.candidates[0].id.clone();
+    let mut ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source,
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("approval-source-lookup-tree"),
+        None,
+        Seq(120),
+    );
+    ship.source = CandidateId::from("missing-source-candidate");
+    let ship_id = ship.id.clone();
+    facts.ship_candidates.push(ship);
+
+    assert_eq!(
+        decision_for_answer(
+            &Question::FinalApproval(ship_id),
+            &AnswerRecord::Approve,
+            &facts,
+        ),
+        Err(AnswerError::AnswerNotApplicable)
     );
 }
 

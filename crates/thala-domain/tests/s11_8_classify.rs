@@ -31,6 +31,16 @@ fn s11_8_classify_failure_priority_table() {
             Some(FailureClass::ExecutorConfig),
         ),
         (
+            facts(
+                Some(1),
+                &[
+                    FailureMarker::SandboxDenied,
+                    FailureMarker::ModelUnavailable,
+                ],
+            ),
+            Some(FailureClass::Sandbox),
+        ),
+        (
             facts(Some(1), &[FailureMarker::SandboxDenied]),
             Some(FailureClass::Sandbox),
         ),
@@ -61,11 +71,38 @@ fn s11_8_classify_failure_priority_table() {
             Some(FailureClass::ModelUnavailable),
         ),
         (
+            facts(
+                Some(1),
+                &[FailureMarker::FiveHourExhausted, FailureMarker::RateLimited],
+            ),
+            Some(FailureClass::ModelUnavailable),
+        ),
+        (
             facts(Some(1), &[FailureMarker::RateLimited]),
             Some(FailureClass::RateLimited),
         ),
         (
+            facts(
+                Some(1),
+                &[
+                    FailureMarker::RateLimited,
+                    FailureMarker::CapacityUnavailable,
+                ],
+            ),
+            Some(FailureClass::RateLimited),
+        ),
+        (
             facts(Some(1), &[FailureMarker::CapacityUnavailable]),
+            Some(FailureClass::Capacity),
+        ),
+        (
+            facts(
+                Some(1),
+                &[
+                    FailureMarker::CapacityUnavailable,
+                    FailureMarker::OutputUnparseable,
+                ],
+            ),
             Some(FailureClass::Capacity),
         ),
         (

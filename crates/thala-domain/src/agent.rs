@@ -10,7 +10,6 @@ use crate::job::{
 };
 use crate::plan::Stage;
 use crate::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
-use crate::skill::{SkillListSnapshot, SkillValidation};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -460,9 +459,6 @@ pub fn workspace_violation(
     check: Option<&WorkspaceCheckFacts>,
     registered_worktrees: &BTreeSet<String>,
 ) -> Option<FailureClass> {
-    if matches!(launch.kind, LaunchKind::Gate { .. }) {
-        return None;
-    }
     let Some(check) = check else {
         return (launch.persona == crate::persona::Persona::Builder)
             .then_some(FailureClass::BranchMutation);
@@ -531,7 +527,6 @@ pub fn job_result_from_terminal(
     runtime: &RuntimeRecord,
     terminal: Option<&TerminalRecord>,
     cancel: Option<&CancelIntent>,
-    pinned_skills: &SkillListSnapshot,
     required_skills: &BTreeSet<Digest>,
     skill_usage_declared: bool,
     model_aliases: &[(String, String)],
@@ -571,19 +566,12 @@ pub fn job_result_from_terminal(
                 .build_location
                 .as_ref()
                 .is_some_and(|facts| !build_facts_match_launch(launch, facts));
-            if !build_facts_mismatch {
-                actual_build = t
-                    .build_location
-                    .as_ref()
-                    .and_then(actual_build_from_location);
-            }
             used_skills = t.used_skills.clone();
-            if build_facts_mismatch
-                || (matches!(launch.kind, LaunchKind::Gate { .. })
-                    && t.build_location
-                        .as_ref()
-                        .is_some_and(|f| f.gate_build_succeeded == Some(false))
-                    && t.exit_code == Some(0))
+            if matches!(launch.kind, LaunchKind::Gate { .. })
+                && t.build_location
+                    .as_ref()
+                    .is_some_and(|facts| facts.gate_build_succeeded == Some(false))
+                && t.exit_code == Some(0)
             {
                 invalid()
             } else if t.timed_out {
@@ -594,11 +582,21 @@ pub fn job_result_from_terminal(
                 workspace_violation(launch, t.workspace_check.as_ref(), registered_worktrees)
             {
                 JobOutcome::Failed(violation)
+            } else if build_facts_mismatch {
+                JobOutcome::Failed(FailureClass::ContractViolation)
             } else if matches!(launch.kind, LaunchKind::Gate { .. }) {
+                actual_build = t
+                    .build_location
+                    .as_ref()
+                    .and_then(actual_build_from_location);
                 JobOutcome::Completed {
                     payload: serde_json::Value::Null,
                 }
             } else {
+                actual_build = t
+                    .build_location
+                    .as_ref()
+                    .and_then(actual_build_from_location);
                 let failure = classify_failure(&HarnessFailureFacts {
                     exit_code: t.exit_code,
                     timed_out: t.timed_out,
@@ -624,11 +622,6 @@ pub fn job_result_from_terminal(
                     !launch
                         .materialized_skills
                         .contains(&(name.clone(), *digest))
-                        || !pinned_skills.entries.iter().any(|entry| {
-                            entry.name == *name
-                                && entry.digest == *digest
-                                && entry.validation == SkillValidation::Valid
-                        })
                 }) || (!t.skill_usage_reported && !t.used_skills.is_empty())
                     || (!skill_usage_declared && t.skill_usage_reported)
                 {
@@ -700,8 +693,7 @@ pub fn launch_recheck_for(
             JobState::Terminal { .. } => false,
         }
     });
-    let launch_not_pending = !facts.launch_pending_jobs.contains(&job.r#ref)
-        || facts.exited_process_trees.contains(&job.r#ref);
+    let launch_not_pending = !facts.launch_pending_jobs.contains(&job.r#ref);
     let job_current = job.current
         && job.state == JobState::Ready
         && launch_not_pending

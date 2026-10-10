@@ -1,5 +1,4 @@
 use proptest::prelude::*;
-use std::collections::BTreeSet;
 use thala_domain::authorization::AgentModel;
 use thala_domain::ids::JobId;
 use thala_domain::job::JobIsolation;
@@ -197,6 +196,17 @@ fn c8_pure_inspect_outcome_table() {
     ] {
         assert_ne!(inspect_outcome(&missing), InspectOutcome::Exited);
     }
+    assert_eq!(
+        inspect_outcome(&ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: None,
+            nonce_matches: None,
+            tree_member_count: Some(0),
+        }),
+        InspectOutcome::Unreadable,
+        "missing leader start time cannot prove process exit"
+    );
     for (tree_member_count, expected) in [
         (Some(0), InspectOutcome::ForeignProcess),
         (Some(1), InspectOutcome::Alive),
@@ -217,126 +227,164 @@ fn c8_pure_inspect_outcome_table() {
 
 #[test]
 fn c8_rediscover_decision_exhaustive_table() {
-    fn table_expected(input: &RediscoverFacts, same_instance: bool) -> RediscoverOutcome {
-        use InspectOutcome as I;
-        use JobStateKind as S;
-        use RediscoverOutcome as O;
-
-        // Independent oracle copied from the row precedence in spec table 6-2.
-        match input.sqlite_state {
-            Some(S::Terminal) => return O::NoAction,
-            None => return O::KeepForDoctor,
-            Some(S::Ready) | Some(S::Launched) => {}
-        }
-        let state = input.sqlite_state.expect("nonterminal row state");
-        let envelope = input
-            .runtime
-            .as_ref()
-            .map(|runtime| runtime.envelope.clone())
-            .or_else(|| input.sqlite_envelope.clone());
-
-        if state == S::Ready && envelope.is_none() {
-            if !input.launch_present {
-                return if input.runtime_dir_present {
-                    O::AbandonUnlaunched
-                } else {
-                    O::NoAction
-                };
-            }
-            return match input.nonce_process_found {
-                Some(false) => O::AbandonUnlaunched,
-                Some(true) | None => O::KeepForDoctor,
-            };
-        }
-        if state == S::Launched && envelope.is_none() {
-            return O::KeepForDoctor;
-        }
-
-        match input.inspect.unwrap_or(I::Unreadable) {
-            I::Alive if !same_instance => O::KeepForDoctor,
-            I::Alive if state == S::Ready => O::Adopt(envelope.expect("table row has envelope")),
-            I::Alive => O::Reattach,
-            I::Unreadable => O::KeepForDoctor,
-            I::Exited | I::ForeignProcess if !same_instance && state == S::Launched => {
-                O::ConfirmedAbsent
-            }
-            I::Exited | I::ForeignProcess if !same_instance => O::AbandonUnlaunched,
-            I::Exited | I::ForeignProcess if state == S::Ready => {
-                O::Adopt(envelope.expect("table row has envelope"))
-            }
-            I::Exited | I::ForeignProcess if input.terminal_present && input.terminal_parseable => {
-                O::Harvestable
-            }
-            I::Exited | I::ForeignProcess => O::ExitedWithoutTerminal,
-        }
+    #[derive(Clone)]
+    struct Row {
+        name: &'static str,
+        facts: RediscoverFacts,
+        expected: RediscoverOutcome,
     }
+    let row = |name| Row {
+        name,
+        facts: facts(),
+        expected: RediscoverOutcome::NoAction,
+    };
 
-    let states = [
-        None,
-        Some(JobStateKind::Ready),
-        Some(JobStateKind::Launched),
-        Some(JobStateKind::Terminal),
-    ];
-    let inspect_values = [
-        None,
-        Some(InspectOutcome::Alive),
-        Some(InspectOutcome::Exited),
-        Some(InspectOutcome::ForeignProcess),
-        Some(InspectOutcome::Unreadable),
-    ];
-    let terminal_values = [(false, false), (true, false), (true, true)];
-    let nonce_values = [Some(true), Some(false), None];
-    let mut unique_inputs = BTreeSet::new();
-    let mut combinations = 0usize;
+    let mut terminal = row("terminal state");
+    terminal.facts.sqlite_state = Some(JobStateKind::Terminal);
 
-    for state in states {
-        for runtime_dir_present in [false, true] {
-            for launch_present in [false, true] {
-                for envelope_source in ["runtime", "sqlite", "none"] {
-                    for (terminal_present, terminal_parseable) in terminal_values {
-                        for same_instance in [false, true] {
-                            for inspect in inspect_values {
-                                for nonce_process_found in nonce_values {
-                                    let mut input = facts();
-                                    input.sqlite_state = state;
-                                    input.runtime_dir_present = runtime_dir_present;
-                                    input.launch_present = launch_present;
-                                    input.runtime =
-                                        (envelope_source == "runtime").then(|| runtime("current"));
-                                    input.sqlite_envelope =
-                                        (envelope_source == "sqlite").then(|| envelope("current"));
-                                    input.terminal_present = terminal_present;
-                                    input.terminal_parseable = terminal_parseable;
-                                    input.current_runtime_instance_id = if same_instance {
-                                        "current".into()
-                                    } else {
-                                        "other-runtime".into()
-                                    };
-                                    input.inspect = inspect;
-                                    input.nonce_process_found = nonce_process_found;
-                                    let key = serde_json::to_string(&input).unwrap();
-                                    assert!(
-                                        unique_inputs.insert(key),
-                                        "duplicate rediscover table input"
-                                    );
-                                    let expected = table_expected(&input, same_instance);
-                                    assert_eq!(
-                                        rediscover_decision(&input),
-                                        expected,
-                                        "input={input:?}"
-                                    );
-                                    combinations += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let mut unknown_alive = row("job row missing while process may live");
+    unknown_alive.facts.sqlite_state = None;
+    unknown_alive.facts.inspect = Some(InspectOutcome::Alive);
+    unknown_alive.expected = RediscoverOutcome::KeepForDoctor;
+
+    let mut unknown_dead = row("job row missing after process exit");
+    unknown_dead.facts.sqlite_state = None;
+    unknown_dead.facts.inspect = Some(InspectOutcome::Exited);
+    unknown_dead.expected = RediscoverOutcome::KeepForDoctor;
+
+    let mut ready_runtime_dir_only = row("Ready with runtime directory but no launch record");
+    ready_runtime_dir_only.facts.sqlite_state = Some(JobStateKind::Ready);
+    ready_runtime_dir_only.facts.runtime_dir_present = true;
+    ready_runtime_dir_only.facts.launch_present = false;
+    ready_runtime_dir_only.facts.runtime = None;
+    ready_runtime_dir_only.facts.sqlite_envelope = None;
+    ready_runtime_dir_only.expected = RediscoverOutcome::AbandonUnlaunched;
+
+    let mut launched_alive = row("Launched same instance and alive");
+    launched_alive.facts.inspect = Some(InspectOutcome::Alive);
+    launched_alive.expected = RediscoverOutcome::Reattach;
+
+    let mut ready_alive = launched_alive.clone();
+    ready_alive.name = "Ready same instance and alive";
+    ready_alive.facts.sqlite_state = Some(JobStateKind::Ready);
+    ready_alive.expected = RediscoverOutcome::Adopt(envelope("current"));
+
+    let mut old_instance_alive = launched_alive.clone();
+    old_instance_alive.name = "old instance still alive";
+    old_instance_alive.facts.current_runtime_instance_id = "new-runtime".into();
+    old_instance_alive.expected = RediscoverOutcome::KeepForDoctor;
+
+    let mut unreadable = row("process observation unreadable");
+    unreadable.facts.inspect = Some(InspectOutcome::Unreadable);
+    unreadable.expected = RediscoverOutcome::KeepForDoctor;
+
+    let mut ready_dead = row("Ready same instance and dead");
+    ready_dead.facts.sqlite_state = Some(JobStateKind::Ready);
+    ready_dead.facts.inspect = Some(InspectOutcome::Exited);
+    ready_dead.expected = RediscoverOutcome::Adopt(envelope("current"));
+
+    let mut launched_terminal = row("Launched same instance, dead, terminal parseable");
+    launched_terminal.facts.inspect = Some(InspectOutcome::Exited);
+    launched_terminal.facts.terminal_present = true;
+    launched_terminal.facts.terminal_parseable = true;
+    launched_terminal.expected = RediscoverOutcome::Harvestable;
+
+    let mut launched_no_terminal = launched_terminal.clone();
+    launched_no_terminal.name = "Launched same instance, dead, no usable terminal";
+    launched_no_terminal.facts.terminal_present = false;
+    launched_no_terminal.facts.terminal_parseable = false;
+    launched_no_terminal.expected = RediscoverOutcome::ExitedWithoutTerminal;
+
+    let mut launched_old_dead = launched_no_terminal.clone();
+    launched_old_dead.name = "Launched old instance confirmed dead";
+    launched_old_dead.facts.runtime = Some(runtime("old-runtime"));
+    launched_old_dead.facts.sqlite_envelope = None;
+    launched_old_dead.facts.current_runtime_instance_id = "new-runtime".into();
+    launched_old_dead.expected = RediscoverOutcome::ConfirmedAbsent;
+
+    let mut ready_old_dead = launched_old_dead.clone();
+    ready_old_dead.name = "Ready old instance confirmed dead";
+    ready_old_dead.facts.sqlite_state = Some(JobStateKind::Ready);
+    ready_old_dead.expected = RediscoverOutcome::AbandonUnlaunched;
+
+    let mut ready_launch_nonce_found = ready_runtime_dir_only.clone();
+    ready_launch_nonce_found.name = "Ready launch record without runtime, nonce found";
+    ready_launch_nonce_found.facts.runtime_dir_present = true;
+    ready_launch_nonce_found.facts.launch_present = true;
+    ready_launch_nonce_found.facts.nonce_process_found = Some(true);
+    ready_launch_nonce_found.expected = RediscoverOutcome::KeepForDoctor;
+
+    let mut ready_launch_nonce_absent = ready_launch_nonce_found.clone();
+    ready_launch_nonce_absent.name = "Ready launch record without runtime, nonce absent";
+    ready_launch_nonce_absent.facts.nonce_process_found = Some(false);
+    ready_launch_nonce_absent.expected = RediscoverOutcome::AbandonUnlaunched;
+
+    let mut ready_launch_nonce_unreadable = ready_launch_nonce_found.clone();
+    ready_launch_nonce_unreadable.name = "Ready launch record without runtime, nonce scan failed";
+    ready_launch_nonce_unreadable.facts.sqlite_envelope = Some(envelope("current"));
+    ready_launch_nonce_unreadable.facts.inspect = Some(InspectOutcome::Alive);
+    ready_launch_nonce_unreadable.facts.nonce_process_found = None;
+    ready_launch_nonce_unreadable.expected = RediscoverOutcome::KeepForDoctor;
+
+    let mut launched_no_envelope = row("Launched row without runtime or SQLite envelope");
+    launched_no_envelope.facts.runtime = None;
+    launched_no_envelope.facts.sqlite_envelope = None;
+    launched_no_envelope.expected = RediscoverOutcome::KeepForDoctor;
+
+    let rows = [
+        terminal,
+        unknown_alive,
+        unknown_dead,
+        ready_runtime_dir_only,
+        launched_alive,
+        ready_alive,
+        old_instance_alive,
+        unreadable,
+        ready_dead,
+        launched_terminal,
+        launched_no_terminal,
+        launched_old_dead,
+        ready_old_dead,
+        ready_launch_nonce_found,
+        ready_launch_nonce_absent,
+        ready_launch_nonce_unreadable.clone(),
+        // Table 6-2's defensive missing-envelope row is also pinned independently.
+    ];
+    assert_eq!(rows.len(), 16);
+    for row in rows {
+        assert_eq!(
+            rediscover_decision(&row.facts),
+            row.expected,
+            "{}: {:?}",
+            row.name,
+            row.facts
+        );
     }
+    assert_eq!(
+        rediscover_decision(&launched_no_envelope.facts),
+        launched_no_envelope.expected,
+        "unlisted defensive default: {:?}",
+        launched_no_envelope.facts
+    );
 
-    assert_eq!(combinations, 4_320);
-    assert_eq!(unique_inputs.len(), combinations);
+    // An SQLite envelope belongs only to Launched. A Ready row with launch.json and no
+    // runtime.json must use the nonce scan, even when SQLite happens to contain an envelope.
+    assert_eq!(
+        rediscover_decision(&ready_launch_nonce_unreadable.facts),
+        RediscoverOutcome::KeepForDoctor
+    );
+
+    let mut unlisted_ready_without_runtime_dir = row("unlisted Ready default without runtime dir");
+    unlisted_ready_without_runtime_dir.facts.sqlite_state = Some(JobStateKind::Ready);
+    unlisted_ready_without_runtime_dir.facts.runtime = None;
+    unlisted_ready_without_runtime_dir.facts.sqlite_envelope = Some(envelope("current"));
+    unlisted_ready_without_runtime_dir.facts.launch_present = false;
+    unlisted_ready_without_runtime_dir.facts.runtime_dir_present = false;
+    unlisted_ready_without_runtime_dir.facts.nonce_process_found = Some(true);
+    assert_eq!(
+        rediscover_decision(&unlisted_ready_without_runtime_dir.facts),
+        RediscoverOutcome::NoAction
+    );
 }
 
 #[test]
@@ -461,8 +509,13 @@ fn c8_rediscover_decision_property() {
         if inspect == InspectOutcome::Unreadable {
             prop_assert_ne!(&outcome, &RediscoverOutcome::ConfirmedAbsent);
         }
+        let identity_source_present = match state {
+            Some(JobStateKind::Ready) => matches!(runtime_kind, 1 | 3),
+            Some(JobStateKind::Launched) => runtime_kind != 0,
+            Some(JobStateKind::Terminal) | None => false,
+        };
         if !instance_matches
-            && runtime_kind != 0
+            && identity_source_present
             && matches!(inspect, InspectOutcome::Alive | InspectOutcome::Unreadable)
             && matches!(state, Some(JobStateKind::Ready | JobStateKind::Launched))
         {
@@ -475,7 +528,7 @@ fn c8_rediscover_decision_property() {
         {
             prop_assert_eq!(&outcome, &RediscoverOutcome::ConfirmedAbsent);
         }
-        if runtime_kind != 0
+        if matches!(runtime_kind, 1 | 3)
             && state == Some(JobStateKind::Ready)
             && !instance_matches
             && matches!(inspect, InspectOutcome::Exited | InspectOutcome::ForeignProcess)

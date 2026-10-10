@@ -667,7 +667,7 @@ pub fn rediscover_decision(f: &RediscoverFacts) -> RediscoverOutcome {
     let Some(state) = f.sqlite_state else {
         return O::KeepForDoctor;
     };
-    if state == S::Ready && f.runtime.is_none() && f.sqlite_envelope.is_none() {
+    if state == S::Ready && f.runtime.is_none() {
         if !f.launch_present {
             return if f.runtime_dir_present {
                 O::AbandonUnlaunched
@@ -683,11 +683,13 @@ pub fn rediscover_decision(f: &RediscoverFacts) -> RediscoverOutcome {
     if state == S::Launched && f.runtime.is_none() && f.sqlite_envelope.is_none() {
         return O::KeepForDoctor;
     }
-    let envelope = f
-        .runtime
-        .as_ref()
-        .map(|r| &r.envelope)
-        .or(f.sqlite_envelope.as_ref());
+    // Ready rows are reconciled from runtime.json only. The SQLite envelope is
+    // a recovery fallback for a Launched row whose runtime file is missing.
+    let envelope = f.runtime.as_ref().map(|r| &r.envelope).or_else(|| {
+        (state == S::Launched)
+            .then_some(f.sqlite_envelope.as_ref())
+            .flatten()
+    });
     let instance = f
         .runtime
         .as_ref()
@@ -873,7 +875,7 @@ pub struct PendingReadyOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-/// A durable same-stage launch hold released only by mechanical process-exit evidence.
+/// An unresolved launch record holds dispatch for its stage until it is cleared or exit evidence arrives.
 pub enum DispatchHoldReason {
     ExitUnconfirmed(JobRef),
 }
@@ -891,10 +893,7 @@ pub fn stage_dispatch_holds(
                         Liveness::Impossible(_)
                     )
             }
-            JobState::Ready => {
-                facts.launch_pending_jobs.contains(&job.r#ref)
-                    && !facts.exited_process_trees.contains(&job.r#ref)
-            }
+            JobState::Ready => facts.launch_pending_jobs.contains(&job.r#ref),
             JobState::Terminal { .. } => false,
         };
         if !unconfirmed {
@@ -931,9 +930,7 @@ pub fn reconcile_pending_ready(
     let holds = stage_dispatch_holds(facts);
     let action_conflicts = duplicate_ready_stage_conflicts(actions);
     let binding_conflicts = duplicate_ready_stage_conflicts(binding_actions);
-    let mut conflicts = action_conflicts.clone();
-    conflicts.extend(binding_conflicts.iter().cloned());
-    let normalized_actions = deduplicate_ready_actions(actions, &conflicts);
+    let normalized_actions = deduplicate_ready_actions(actions, &action_conflicts);
     let mut dispatch = Vec::new();
     let mut keep_pending = Vec::new();
     let mut supersede = Vec::new();
@@ -951,19 +948,29 @@ pub fn reconcile_pending_ready(
     });
     let mut kept_stages = BTreeSet::new();
     for job in &ready_jobs {
-        let binding = (!binding_conflicts.contains(&job.stage)
-            && !action_conflicts.contains(&job.stage))
-        .then(|| {
-            binding_actions.iter().find_map(|a| {
-                if let A::ReadyJob(r) = a {
-                    (r.stage == job.stage).then_some(r)
-                } else {
-                    None
-                }
+        let has_actual_ready = actions
+            .iter()
+            .any(|action| matches!(action, A::ReadyJob(ready) if ready.stage == job.stage));
+        let actual_ready = actions.iter().find_map(|action| match action {
+            A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
+            _ => None,
+        });
+        let neutral_ready = (!binding_conflicts.contains(&job.stage))
+            .then(|| {
+                binding_actions.iter().find_map(|action| match action {
+                    A::ReadyJob(ready) if ready.stage == job.stage => Some(ready),
+                    _ => None,
+                })
             })
-        })
-        .flatten();
-        if binding.is_some_and(|r| ready_binding_eq(job, r))
+            .flatten();
+        let candidate = if has_actual_ready {
+            (!action_conflicts.contains(&job.stage))
+                .then_some(actual_ready)
+                .flatten()
+        } else {
+            neutral_ready
+        };
+        if candidate.is_some_and(|ready| ready_binding_eq(job, ready))
             && kept_stages.insert(job.stage.clone())
         {
             keep_pending.push(job.r#ref.clone());
@@ -979,14 +986,14 @@ pub fn reconcile_pending_ready(
             .iter()
             .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
         {
-            if let Some(binding) = binding_actions.iter().find_map(|action| match action {
-                A::ReadyJob(binding) if binding.stage == job.stage => Some(binding),
+            if let Some(actual) = actions.iter().find_map(|action| match action {
+                A::ReadyJob(actual) if actual.stage == job.stage => Some(actual),
                 _ => None,
             }) {
                 for effective in &mut effective_actions {
                     if let A::ReadyJob(current) = effective {
                         if current.stage == ready.stage {
-                            *current = binding.clone();
+                            *current = actual.clone();
                             current.attempt = job.r#ref.attempt;
                         }
                     }
@@ -1084,7 +1091,7 @@ fn deduplicate_ready_actions(
             .then(|| NextAction::Blocked {
                 reason: BlockedReason::NoLegalPath {
                     diagnostics: vec![Diagnostic::ResourcePolicy(format!(
-                        "同一階段的候選綁定互相衝突：{}",
+                        "同一 stage 推導出兩個綁定不同的 job：{}",
                         ready.stage
                     ))],
                 },
@@ -1104,28 +1111,20 @@ pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts:
     neutral.resources.running_jobs_per_subscription.clear();
     neutral.resources.workspace_capacity = neutral.resources.workspace_capacity.max(1);
 
-    // A current Ready row already owns its reservation. Hide that reservation only in the
-    // binding-validation copy so a budget exhausted by the row itself cannot invalidate it.
-    // Quota failures are temporary admission facts; launch_recheck_for evaluates current
-    // availability before the daemon starts the process. Credential and CLI failures remain.
-    let pending_reservations = neutral
-        .jobs
-        .iter()
-        .filter(|job| job.current && job.state == JobState::Ready)
-        .map(|job| job.reservation.clone())
-        .collect::<BTreeSet<_>>();
+    // Neutralize only transient capacity and quota observations while binding
+    // a current Ready job. Its ledger reservation and all hard availability facts
+    // remain part of the derived decision.
     let pending_models = neutral
         .jobs
         .iter()
         .filter(|job| job.current && job.state == JobState::Ready)
         .map(|job| job.agent_model.clone())
         .collect::<BTreeSet<_>>();
-    neutral
-        .ledger
-        .retain(|entry| !pending_reservations.contains(&entry.reservation));
     for availability in &mut neutral.resources.subscriptions {
         if pending_models.contains(&availability.agent_model) {
-            availability.weekly_remaining_pct = None;
+            if matches!(availability.weekly_remaining_pct, Some(pct) if pct < 10) {
+                availability.weekly_remaining_pct = None;
+            }
             availability.five_hour_exhausted = false;
             availability.rate_limited_retry_after_secs = None;
             availability.weekly_reset_unix = None;

@@ -806,7 +806,7 @@ impl ClaimFactsBuilder {
     /// M3 development scenario with review evidence surfaces `{WorkDiff, Spec}`.
     pub fn development_m3() -> Self {
         let mut builder = Self::development_m2();
-        builder.facts.authorization.same_uid_opt_in = true;
+        builder = builder.with_same_uid_opt_in(true);
         builder.review_evidence_exclude_base = true;
         for evidence in &mut builder.facts.evidence {
             if matches!(&evidence.producer, EvidenceProducer::Reviewer { .. }) {
@@ -834,6 +834,11 @@ impl ClaimFactsBuilder {
 
     pub fn with_launch_pending_job(mut self, job: JobRef) -> Self {
         self.facts.launch_pending_jobs.insert(job);
+        self
+    }
+
+    pub fn with_same_uid_opt_in(mut self, enabled: bool) -> Self {
+        self.facts.authorization.same_uid_opt_in = enabled;
         self
     }
 
@@ -1776,6 +1781,25 @@ mod tests {
     }
 
     #[test]
+    fn development_m3_same_uid_opt_in_is_explicit_and_builder_configurable() {
+        let default = ClaimFactsBuilder::development_m2().build();
+        assert!(!default.authorization.same_uid_opt_in);
+
+        let opted_in = ClaimFactsBuilder::development_m2()
+            .with_same_uid_opt_in(true)
+            .build();
+        assert!(opted_in.authorization.same_uid_opt_in);
+
+        let development = ClaimFactsBuilder::development_m3().build();
+        assert!(development.authorization.same_uid_opt_in);
+
+        let opted_out = ClaimFactsBuilder::development_m3()
+            .with_same_uid_opt_in(false)
+            .build();
+        assert!(!opted_out.authorization.same_uid_opt_in);
+    }
+
+    #[test]
     fn development_m2_builder_additive_fact_setters_are_applied() {
         let seed = ClaimFactsBuilder::t0();
         let gate = seed.gates[0].clone();
@@ -2239,6 +2263,7 @@ mod tests {
         let stage_id = if matches!(
             failure.recovery(),
             thala_domain::job::Recovery::Reassign
+                | thala_domain::job::Recovery::Semantic
                 | thala_domain::job::Recovery::Wait(thala_domain::job::WaitKind::RateLimit)
         ) {
             "review"
@@ -3547,7 +3572,7 @@ mod tests {
                         stage,
                         agent_model,
                         ..
-                    } if stage == &StageId::from("unit-gate") => Some(agent_model),
+                    } if stage == &StageId::from("review") => Some(agent_model),
                     _ => None,
                 });
             assert_eq!(authorized, Some(&previous_model), "failure={failure:?}");

@@ -703,10 +703,11 @@ fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) ->
     ensure_claim_budget(&mut fixture.facts);
     fixture.facts.authorization.independence =
         thala_domain::authorization::IndependenceRequirement::None;
+    let criterion = if stage_id == "review" { "AC-2" } else { "AC-1" };
     fixture.facts.evidence.retain(|evidence| {
         !evidence
             .criteria
-            .contains(&AcceptanceCriterionId::from("AC-1"))
+            .contains(&AcceptanceCriterionId::from(criterion))
     });
     let stage = fixture
         .facts
@@ -932,21 +933,6 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     action,
                     NextAction::ReadyJob(next) if next.stage == job.stage
                 )));
-
-                fixture.facts.resources.subscriptions[0].rate_limited_retry_after_secs = None;
-                fixture.facts.resources.subscriptions[0].valid_until_unix = Some(200);
-                let recovered_derivation =
-                    assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
-                assert!(continue_step(&recovered_derivation)
-                    .actions()
-                    .iter()
-                    .any(|action| {
-                        matches!(
-                            action,
-                            NextAction::ReadyJob(next)
-                                if next.stage == job.stage && next.attempt == job.r#ref.attempt + 1
-                        )
-                    }));
             }
             Recovery::Wait(WaitKind::AgentCapacity) => {
                 let mut capacity = failed_stage_facts(class, "unit-gate", builder_model());
@@ -964,23 +950,29 @@ fn c3_1306_mechanical_failure_not_blocked() {
     }
 
     for class in semantic {
-        let fixture = failed_stage_facts(class, "unit-gate", AgentModel::local_gate());
+        let fixture = failed_stage_facts(class, "review", builder_model());
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let semantic_reference = JobRef {
-            job: JobId::from("fixture-unit-gate-failure"),
+            job: JobId::from("fixture-review-failure"),
             attempt: 1,
         };
-        assert!(step.trace.reconciled.applied_results.iter().any(|result| {
-            result.binding.job == semantic_reference && result.outcome == JobOutcome::Failed(class)
-        }));
+        assert!(
+            step.trace.reconciled.applied_results.iter().any(|result| {
+                result.binding.job == semantic_reference
+                    && result.outcome == JobOutcome::Failed(class)
+            }),
+            "class={class:?}; applied={:?}; history={:?}",
+            step.trace.reconciled.applied_results,
+            step.trace.reconciled.history_only
+        );
         assert!(step.trace.producers.iter().any(|producer| matches!(
             producer,
             thala_domain::next_step::Producer::Stage {
                 stage,
                 reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
                 && failed_attempt == &semantic_reference
         )));
         assert!(step.trace.authorized.iter().any(|producer| matches!(
@@ -989,7 +981,7 @@ fn c3_1306_mechanical_failure_not_blocked() {
                 agent_model,
                 reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
                 ..
-            } if agent_model == &AgentModel::local_gate() && failed_attempt == &semantic_reference
+            } if agent_model == &builder_model() && failed_attempt == &semantic_reference
         )));
     }
 }

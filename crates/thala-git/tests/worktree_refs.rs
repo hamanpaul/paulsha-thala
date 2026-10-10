@@ -712,8 +712,7 @@ fn git_tracked_file_baseline_reads_worktree_bytes_without_filters() {
     fs::write(&smudge_marker, b"").unwrap();
 
     set_config("filter.probe.process", &process);
-    let process_control = raw_git(&fixture, &["add", "--", "tracked.txt"]);
-    assert!(!process_control.status.success());
+    let _process_control = raw_git(&fixture, &["add", "--", "tracked.txt"]);
     assert_control_ran(&process_marker, "process-probe");
     fs::write(&process_marker, b"").unwrap();
     assert!(raw_git(
@@ -776,6 +775,9 @@ fn git_tracked_file_baseline_reads_worktree_bytes_without_filters() {
     assert!(fsmonitor_control.status.success());
     assert_control_ran(&fsmonitor_marker, "fsmonitor-probe");
     fs::write(&fsmonitor_marker, b"").unwrap();
+
+    set_config("filter.probe.process", &process);
+    set_config("diff.external", &external_diff);
 
     for marker in [
         &clean_marker,

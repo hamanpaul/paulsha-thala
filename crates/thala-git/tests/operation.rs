@@ -596,15 +596,17 @@ fn git_unimplemented_operations_are_rejected_not_unknown() {
 fn m2_adv_08_resync_child_ref_written_in_same_operation() {
     let mut fixture = RepoFixture::init(false);
     let base = fixture.commit_file("base.txt", b"base\n", "base");
-    let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
+    let first_source_commit = candidate_branch(&fixture, &base, "candidate", b"source\n");
+    let source = fixture.commit_file("second-source.txt", b"second source\n", "second source");
     successful_git(&fixture, &["switch", "main"]);
     let target = fixture.commit_file("target.txt", b"target\n", "target");
     let mut operation = resync_operation(&source, &target);
     operation.child_candidate = Some(CandidateId::from("child"));
     let preview = fixture
         .cli
-        .resync_preview(&source, &base, &target)
+        .resync_preview(&source, &target)
         .expect("preview resync");
+    assert_eq!(preview.2, base);
     operation.expected_result = Some(ExpectedResult::ResultTree(preview.0.clone()));
     let reference = "refs/thala/candidates/claim/child";
 
@@ -629,6 +631,9 @@ fn m2_adv_08_resync_child_ref_written_in_same_operation() {
     };
     assert_eq!(receipt.tree, preview.0);
     assert_eq!(receipt.work_diff, preview.1);
+    assert!(fixture
+        .cli
+        .commit_is_ancestor(&first_source_commit, &source));
     let read_ref = git(&fixture, &["show-ref", "--hash", "--verify", reference]);
     assert!(read_ref.status.success());
     assert_eq!(
@@ -709,9 +714,114 @@ fn git_resync_preview_reports_conflict() {
     let target = fixture.commit_file("src.txt", b"target\n", "target");
 
     assert!(matches!(
-        fixture.cli.resync_preview(&source, &base, &target),
+        fixture.cli.resync_preview(&source, &target),
         Err(thala_git::cli::GitCliError::Conflict(_))
     ));
+}
+
+#[test]
+fn git_resync_preview_rejects_ambiguous_merge_bases() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    successful_git(&fixture, &["checkout", "-b", "left", base.as_ref()]);
+    let left = fixture.commit_file("left.txt", b"left\n", "left side");
+    successful_git(&fixture, &["checkout", "-b", "right", base.as_ref()]);
+    let right = fixture.commit_file("right.txt", b"right\n", "right side");
+    let left_tree = fixture.cli.tree_of(&left).unwrap();
+    let right_tree = fixture.cli.tree_of(&right).unwrap();
+
+    let source_output = git(
+        &fixture,
+        &[
+            "commit-tree",
+            left_tree.as_ref(),
+            "-p",
+            left.as_ref(),
+            "-p",
+            right.as_ref(),
+            "-m",
+            "first criss-cross merge",
+        ],
+    );
+    assert!(source_output.status.success());
+    let source = CommitId::from(String::from_utf8(source_output.stdout).unwrap().trim());
+    let target_output = git(
+        &fixture,
+        &[
+            "commit-tree",
+            right_tree.as_ref(),
+            "-p",
+            right.as_ref(),
+            "-p",
+            left.as_ref(),
+            "-m",
+            "second criss-cross merge",
+        ],
+    );
+    assert!(target_output.status.success());
+    let target = CommitId::from(String::from_utf8(target_output.stdout).unwrap().trim());
+
+    let merge_bases = git(
+        &fixture,
+        &["merge-base", "--all", source.as_ref(), target.as_ref()],
+    );
+    assert!(merge_bases.status.success());
+    assert_eq!(
+        String::from_utf8(merge_bases.stdout)
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "fixture must have two best merge bases"
+    );
+
+    assert!(fixture.cli.resync_preview(&source, &target).is_err());
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("ambiguous"));
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { ref code, .. },
+            ..
+        } if code == "resync-merge-base-unavailable"
+    ));
+    assert!(fixture
+        .cli
+        .for_each_ref("refs/thala/candidates/claim/ambiguous")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn git_resync_preview_reports_the_unique_merge_base_after_target_rewrite() {
+    let fixture = RepoFixture::init(false);
+    let root = fixture.commit_file("root.txt", b"root\n", "root");
+    let candidate_base = fixture.commit_file("base.txt", b"base\n", "candidate base");
+    let source = candidate_branch(&fixture, &candidate_base, "candidate", b"source\n");
+    successful_git(
+        &fixture,
+        &["checkout", "-b", "rewritten-target", root.as_ref()],
+    );
+    let target = fixture.commit_file("target.txt", b"target\n", "rewritten target");
+
+    let (tree, work_diff, merge_base) = fixture
+        .cli
+        .resync_preview(&source, &target)
+        .expect("preview against rewritten target");
+    assert_ne!(tree, fixture.cli.tree_of(&source).unwrap());
+    assert_eq!(merge_base, root);
+    assert_ne!(merge_base, candidate_base);
+    let thala_domain::candidate::CandidateIdentity::Git {
+        work_diff: expected_work_diff,
+        ..
+    } = fixture
+        .cli
+        .candidate_identity_of(&ClaimId::from("claim"), &source, &merge_base)
+        .expect("candidate identity from actual merge base")
+    else {
+        panic!("Git source must have Git identity");
+    };
+    assert_eq!(work_diff, expected_work_diff);
 }
 
 #[test]
@@ -721,7 +831,7 @@ fn git_resync_ref_directory_file_conflict_fails_without_child_ref() {
     let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
     successful_git(&fixture, &["switch", "main"]);
     let target = fixture.commit_file("target.txt", b"target\n", "target");
-    let preview = fixture.cli.resync_preview(&source, &base, &target).unwrap();
+    let preview = fixture.cli.resync_preview(&source, &target).unwrap();
     let mut op = resync_operation(&source, &target);
     op.child_candidate = Some(CandidateId::from("child"));
     op.expected_result = Some(ExpectedResult::ResultTree(preview.0));
@@ -750,9 +860,9 @@ fn git_resync_existing_child_ref_with_wrong_parent_or_tree_is_unchanged() {
         let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
         successful_git(&fixture, &["switch", "main"]);
         let target = fixture.commit_file("target.txt", b"target\n", "target");
-        let (tree, _) = fixture
+        let (tree, _, _) = fixture
             .cli
-            .resync_preview(&source, &base, &target)
+            .resync_preview(&source, &target)
             .expect("preview expected resync result");
         let wrong_tree = fixture.cli.tree_of(&source).unwrap();
         assert_ne!(tree, wrong_tree);
@@ -799,9 +909,9 @@ fn git_resync_existing_child_ref_with_wrong_work_diff_is_unchanged() {
     let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
     successful_git(&fixture, &["switch", "main"]);
     let target = fixture.commit_file("target.txt", b"target\n", "target");
-    let (tree, _) = fixture
+    let (tree, _, _) = fixture
         .cli
-        .resync_preview(&source, &base, &target)
+        .resync_preview(&source, &target)
         .expect("preview expected resync result");
     let mut op = resync_operation(&source, &target);
     op.child_candidate = Some(CandidateId::from("child"));

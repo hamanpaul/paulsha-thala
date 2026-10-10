@@ -39,10 +39,32 @@ impl GitCli {
     pub fn resync_preview(
         &self,
         source_commit: &CommitId,
-        old_base: &CommitId,
         new_base: &CommitId,
-    ) -> Result<(TreeId, thala_domain::ids::WorkDiffId), GitCliError> {
-        let merged = self.merge_tree_with_base(old_base, new_base, source_commit)?;
+    ) -> Result<(TreeId, thala_domain::ids::WorkDiffId, CommitId), GitCliError> {
+        let merge_base = self.unique_merge_base(source_commit, new_base)?;
+        let output = self.run_raw([
+            OsString::from("merge-tree"),
+            OsString::from("--write-tree"),
+            new_base.as_ref().into(),
+            source_commit.as_ref().into(),
+        ])?;
+        let merged = if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let Some(tree) = stdout.lines().next() else {
+                return Err(GitCliError::Parse("merge-tree returned no tree".into()));
+            };
+            let tree = tree.trim();
+            if tree.is_empty() {
+                return Err(GitCliError::Parse(
+                    "merge-tree returned an empty tree id".into(),
+                ));
+            }
+            MergeTreeOutcome::Tree(TreeId::from(tree))
+        } else if output.status.code() == Some(1) {
+            MergeTreeOutcome::Conflict
+        } else {
+            MergeTreeOutcome::Error(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        };
         let tree = match merged {
             MergeTreeOutcome::Tree(tree) => tree,
             MergeTreeOutcome::Conflict => {
@@ -52,8 +74,52 @@ impl GitCli {
             }
             MergeTreeOutcome::Error(error) => return Err(GitCliError::Parse(error)),
         };
-        let work_diff = self.work_diff_id_of(old_base, source_commit)?;
-        Ok((tree, work_diff))
+        let work_diff = self.work_diff_id_of(&merge_base, source_commit)?;
+        Ok((tree, work_diff, merge_base))
+    }
+
+    fn unique_merge_base(
+        &self,
+        source_commit: &CommitId,
+        new_base: &CommitId,
+    ) -> Result<CommitId, GitCliError> {
+        let args = [
+            OsString::from("merge-base"),
+            OsString::from("--all"),
+            source_commit.as_ref().into(),
+            new_base.as_ref().into(),
+        ];
+        let output = self.run_raw(args.iter())?;
+        if !output.status.success() {
+            if output.status.code() == Some(1) {
+                return Err(GitCliError::Unavailable(
+                    "Resync source 與 new base 沒有共同 merge base".into(),
+                ));
+            }
+            return Err(self.command_error(args.iter(), &output.stderr));
+        }
+        let merge_bases = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                std::str::from_utf8(line)
+                    .map(CommitId::from)
+                    .map_err(|error| {
+                        GitCliError::Parse(format!("merge-base output is not UTF-8: {error}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        match merge_bases.as_slice() {
+            [merge_base] => Ok(merge_base.clone()),
+            [] => Err(GitCliError::Unavailable(
+                "Resync requires exactly one merge base; git returned none".into(),
+            )),
+            _ => Err(GitCliError::Unavailable(format!(
+                "Resync requires exactly one merge base; git returned {}",
+                merge_bases.len()
+            ))),
+        }
     }
 
     fn update_candidate_ref(
@@ -232,29 +298,21 @@ impl GitCli {
                 "Resync 缺少 source commit 或 new base",
             ));
         };
-        let Some(parents) = self.parents(source) else {
-            return Ok(failed(
-                operation,
-                "m2-invalid-operation",
-                "Resync 無法取得 source commit 的完整 parents",
-            ));
-        };
-        if parents.len() != 1 {
-            return Ok(failed(
-                operation,
-                "m2-invalid-operation",
-                "M2 Resync 只接受有一個 direct parent 的 source commit",
-            ));
-        }
-        let original_base = &parents[0];
-        let (expected_tree, source_work_diff) =
-            match self.resync_preview(source, original_base, &target.commit) {
+        let (expected_tree, source_work_diff, _merge_base) =
+            match self.resync_preview(source, &target.commit) {
                 Ok(preview) => preview,
                 Err(GitCliError::Conflict(_)) => {
                     return Ok(GitOperationResult::Failed {
                         failure: GitOperationFailure::Conflict,
                         completed_seq: operation.requested_seq,
                     })
+                }
+                Err(error @ GitCliError::Unavailable(_)) => {
+                    return Ok(failed(
+                        operation,
+                        "resync-merge-base-unavailable",
+                        &error.to_string(),
+                    ))
                 }
                 Err(error) => {
                     return Ok(failed(
@@ -545,43 +603,6 @@ impl GitCli {
             return Ok(Err("commit-tree returned an empty commit id".into()));
         }
         Ok(Ok(CommitId::from(commit)))
-    }
-
-    fn merge_tree_with_base(
-        &self,
-        old_base: &CommitId,
-        new_base: &CommitId,
-        source: &CommitId,
-    ) -> Result<MergeTreeOutcome, GitCliError> {
-        let output = self.run_raw([
-            OsString::from("merge-tree"),
-            OsString::from("--write-tree"),
-            OsString::from("--merge-base"),
-            old_base.as_ref().into(),
-            new_base.as_ref().into(),
-            source.as_ref().into(),
-        ])?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let Some(tree) = stdout.lines().next() else {
-                return Ok(MergeTreeOutcome::Error(
-                    "merge-tree returned no tree".into(),
-                ));
-            };
-            let tree = tree.trim();
-            if tree.is_empty() {
-                return Ok(MergeTreeOutcome::Error(
-                    "merge-tree returned an empty tree id".into(),
-                ));
-            }
-            Ok(MergeTreeOutcome::Tree(TreeId::from(tree)))
-        } else if output.status.code() == Some(1) {
-            Ok(MergeTreeOutcome::Conflict)
-        } else {
-            Ok(MergeTreeOutcome::Error(
-                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            ))
-        }
     }
 }
 

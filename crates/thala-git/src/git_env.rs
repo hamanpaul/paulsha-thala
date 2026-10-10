@@ -301,7 +301,7 @@ mod tests {
         assert!(configs.contains(
             &format!(
                 "safe.directory={}",
-                temp.path().canonicalize().unwrap().display()
+                super::git_path(&temp.path().canonicalize().unwrap())
             )
             .as_str()
         ));

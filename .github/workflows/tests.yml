@@ -52,10 +52,22 @@ jobs:
         run: cargo test --workspace
       - name: windows cross-check
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
-      - name: thala-domain 禁字依賴檢查（純領域不得依賴 rusqlite／tokio／rand／chrono／thala-git）
+      - name: windows-target clippy
+        run: cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      - name: thala-domain 禁字依賴檢查
         run: |
-          if cargo tree -p thala-domain -e normal | grep -E "rusqlite|tokio|rand|chrono|thala-git"; then
+          if cargo tree -p thala-domain -e normal | grep -E "rusqlite|tokio|rand|chrono|thala-git|thala-store|thala-daemon"; then
             echo "thala-domain 出現禁用依賴"
+            exit 1
+          fi
+          if cargo tree -p thala-domain -e normal --depth 1 --prefix none | grep -E '^(libc|windows-sys|getrandom) v'; then
+            echo "thala-domain 出現禁用的平台直接依賴"
+            exit 1
+          fi
+      - name: thala-daemon production tree 不啟用 fixtures
+        run: |
+          if cargo tree -p thala-daemon -e normal,features | grep -F 'thala-store feature "fixtures"'; then
+            echo "thala-daemon production dependency tree 啟用了 fixtures"
             exit 1
           fi
 
@@ -83,5 +95,21 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: PowerShell 版本 (>= 7.4)
+        shell: pwsh
+        run: |
+          $version = $PSVersionTable.PSVersion
+          Write-Host "PowerShell $version"
+          if ($version -lt [Version]"7.4") {
+            throw "需要 PowerShell >= 7.4，實際為 $version"
+          }
+      - name: thala-daemon production tree 不啟用 fixtures
+        shell: pwsh
+        run: |
+          $tree = cargo tree -p thala-daemon -e normal,features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($tree -match 'thala-store feature "fixtures"') {
+            throw "thala-daemon production dependency tree 啟用了 fixtures"
+          }
       - name: test
         run: cargo test --workspace

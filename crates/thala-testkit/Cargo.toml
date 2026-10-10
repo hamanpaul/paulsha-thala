@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 thala-domain.workspace = true
-thala-store.workspace = true
+thala-store = { workspace = true, features = ["fixtures"] }
 proptest.workspace = true
 serde_json.workspace = true
 

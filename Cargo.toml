@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/thala-domain", "crates/thala-git", "crates/thala-store", "crates/thala-testkit"]
+members = [
+    "crates/thala-domain",
+    "crates/thala-git",
+    "crates/thala-store",
+    "crates/thala-testkit",
+    "crates/thala-daemon",
+]
 resolver = "2"
 
 [workspace.package]
@@ -19,8 +25,24 @@ tempfile = "3"
 regex = "1"
 walkdir = "2"
 unicode-normalization = "0.1"   # §8.1 路徑 NFC 正規化（純函式，domain 亦可用）
+libc = "0.2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_IO",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+] }
+getrandom = "0.3"
+clap = { version = "4.5", features = ["derive"] }
 thala-domain = { path = "crates/thala-domain" }
 thala-store = { path = "crates/thala-store" }
+thala-git = { path = "crates/thala-git" }
 thala-testkit = { path = "crates/thala-testkit" }
 
 [workspace.lints.rust]

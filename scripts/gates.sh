@@ -8,11 +8,26 @@ run() { local name="$1"; shift; echo "=== GATE $name ==="; "$@" 2>&1 | tail -40;
 check_domain_deps() {
   local tree
   tree=$(cargo tree -p thala-domain -e normal) || return $?
-  if grep -E "rusqlite|tokio|rand|chrono|thala-git" <<<"$tree"; then
+  if grep -E "rusqlite|tokio|rand|chrono|thala-git|thala-store|thala-daemon" <<<"$tree"; then
     echo "thala-domain 出現禁用依賴"
     return 1
   fi
-  echo "thala-domain 禁字依賴檢查通過"
+
+  local direct_tree
+  direct_tree=$(cargo tree -p thala-domain -e normal --depth 1 --prefix none) || return $?
+  if grep -E '^(libc|windows-sys|getrandom) v' <<<"$direct_tree"; then
+    echo "thala-domain 出現禁用的平台直接依賴"
+    return 1
+  fi
+
+  local daemon_tree
+  daemon_tree=$(cargo tree -p thala-daemon -e normal,features) || return $?
+  if grep -F 'thala-store feature "fixtures"' <<<"$daemon_tree"; then
+    echo "thala-daemon production dependency tree 啟用了 fixtures"
+    return 1
+  fi
+
+  echo "thala-domain 禁字與直接依賴檢查、daemon fixtures feature 檢查通過"
 }
 fail=0
 case "$WHICH" in

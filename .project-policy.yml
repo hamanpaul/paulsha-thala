@@ -34,3 +34,11 @@ preflight:
       kind: validation
       argv: ["cargo", "check", "--workspace", "--all-targets", "--target", "x86_64-pc-windows-gnu"]
       timeout_seconds: 1800
+    - name: windows-target-clippy
+      kind: validation
+      argv: ["cargo", "clippy", "-p", "thala-daemon", "--target", "x86_64-pc-windows-gnu", "--all-targets", "--", "-D", "warnings"]
+      timeout_seconds: 1800
+    - name: domain-deps
+      kind: validation
+      argv: ["bash", "scripts/gates.sh", ".", "domain-deps"]
+      timeout_seconds: 300

@@ -408,6 +408,108 @@ const CASES: &[Case] = &[
         action: "DELETE FROM budget_ledger WHERE entry_id = 'l-2';",
         needle: "V1: ledger append-only",
     },
+    Case {
+        trigger: "runtime_instances_immutable",
+        setup: "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+                VALUES ('runtime-immut', 'injected', 'epoch-a', 10, 20);",
+        action: "UPDATE runtime_instances SET epoch = 'epoch-b' WHERE runtime_instance_id = 'runtime-immut';",
+        needle: "C8: runtime instance 不可改寫",
+    },
+    Case {
+        trigger: "runtime_instances_no_delete",
+        setup: "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+                VALUES ('runtime-delete', 'injected', 'epoch-a', 10, 20);",
+        action: "DELETE FROM runtime_instances WHERE runtime_instance_id = 'runtime-delete';",
+        needle: "C8: runtime instance 不可刪除",
+    },
+    Case {
+        trigger: "process_tree_exits_immutable",
+        setup: "UPDATE jobs SET runtime_instance_id = 'runtime-exit' WHERE job_id = 'job-1';
+                INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                VALUES ('job-1', 1, 'runtime-exit', 'daemon', 'tree_exited', 20);",
+        action: "UPDATE process_tree_exits SET observed_seq = 21 WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: process tree 退出紀錄不可改寫",
+    },
+    Case {
+        trigger: "process_tree_exits_no_delete",
+        setup: "UPDATE jobs SET runtime_instance_id = 'runtime-exit' WHERE job_id = 'job-1';
+                INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+                VALUES ('job-1', 1, 'runtime-exit', 'daemon', 'tree_exited', 20);",
+        action: "DELETE FROM process_tree_exits WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: process tree 退出紀錄不可刪除",
+    },
+    Case {
+        trigger: "job_cancel_requests_immutable",
+        setup: "INSERT INTO job_cancel_requests(job_id, attempt, reason_kind, detail, origin, requested_seq)
+                VALUES ('job-1', 1, 'timeout', 'timed out', 'core', 20);",
+        action: "UPDATE job_cancel_requests SET detail = 'changed' WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "wp9-gap-05: 取消要求不可改寫",
+    },
+    Case {
+        trigger: "job_cancel_requests_no_delete",
+        setup: "INSERT INTO job_cancel_requests(job_id, attempt, reason_kind, detail, origin, requested_seq)
+                VALUES ('job-1', 1, 'timeout', 'timed out', 'core', 20);",
+        action: "DELETE FROM job_cancel_requests WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "wp9-gap-05: 取消要求不可刪除",
+    },
+    Case {
+        trigger: "answer_requests_outcome_once",
+        setup: "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq)
+                VALUES ('answer-once', 'claim-1', '{}', '{}', 'main_agent_cli', 20);
+                UPDATE answer_requests SET outcome = 'applied', processed_seq = 21
+                WHERE request_id = 'answer-once';",
+        action: "UPDATE answer_requests SET outcome = 'unsupported' WHERE request_id = 'answer-once';",
+        needle: "S7: 回答要求只能由未處理寫為已處理一次",
+    },
+    Case {
+        trigger: "answer_requests_no_delete",
+        setup: "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq)
+                VALUES ('answer-delete', 'claim-1', '{}', '{}', 'main_agent_cli', 20);",
+        action: "DELETE FROM answer_requests WHERE request_id = 'answer-delete';",
+        needle: "S7: 回答要求不可刪除",
+    },
+    Case {
+        trigger: "isolated_snapshots_immutable",
+        setup: "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+                VALUES ('snapshot-isolated', 'git_target_tip', 20, 'correctness', '{}', 'digest');
+                INSERT INTO isolated_snapshots(snapshot_id, reason, isolated_seq)
+                VALUES ('snapshot-isolated', 'invalid json', 21);",
+        action: "UPDATE isolated_snapshots SET reason = 'changed' WHERE snapshot_id = 'snapshot-isolated';",
+        needle: "C6: snapshot 隔離紀錄不可改寫",
+    },
+    Case {
+        trigger: "isolated_snapshots_no_delete",
+        setup: "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+                VALUES ('snapshot-isolated-delete', 'git_target_tip', 20, 'correctness', '{}', 'digest');
+                INSERT INTO isolated_snapshots(snapshot_id, reason, isolated_seq)
+                VALUES ('snapshot-isolated-delete', 'invalid json', 21);",
+        action: "DELETE FROM isolated_snapshots WHERE snapshot_id = 'snapshot-isolated-delete';",
+        needle: "C6: snapshot 隔離紀錄不可刪除",
+    },
+    Case {
+        trigger: "jobs_state_forward_only",
+        setup: "",
+        action: "UPDATE jobs SET state = 'terminal' WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: job state 只能 ready→launched→terminal",
+    },
+    Case {
+        trigger: "jobs_runtime_written_once",
+        setup: "UPDATE jobs SET runtime_instance_id = 'runtime-first' WHERE job_id = 'job-1' AND attempt = 1;",
+        action: "UPDATE jobs SET runtime_instance_id = 'runtime-second' WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: runtime envelope 只能寫一次",
+    },
+    Case {
+        trigger: "jobs_generation_immutable",
+        setup: "",
+        action: "UPDATE jobs SET generation = 1 WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: generation 於建立時決定、不可修改",
+    },
+    Case {
+        trigger: "jobs_terminal_collected_requires_result",
+        setup: "",
+        action: "UPDATE jobs SET terminal_collected = 1 WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: terminal 收取需先有結果且不可撤回",
+    },
 ];
 
 #[test]

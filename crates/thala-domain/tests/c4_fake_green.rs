@@ -4,6 +4,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{continue_step, ensure_claim_budget};
+use thala_domain::authorization::AgentModel;
 use thala_domain::candidate::{CandidateOrigin, Surface};
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
@@ -1045,7 +1046,7 @@ fn c4_skill_is_not_gate_conventions_requires_evidence() {
         })
         .unwrap()
         .clone();
-    let (job, result) = gate_job_result(
+    let (mut job, mut result) = gate_job_result(
         &facts,
         "conventions-gate",
         "c4-skill-only-job",
@@ -1860,6 +1861,8 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
         },
         Some(0),
     );
+    job.agent_model = AgentModel::local_gate();
+    result.binding.resolved_agent_model = job.agent_model.clone();
     assert_eq!(
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
@@ -1996,7 +1999,7 @@ fn c4_1302_actual_missing_rejected() {
     ensure_claim_budget(&mut facts);
     let expected_build = BuildId::of_candidate(&candidate(&facts).identity);
     let expected = Some(expected_build);
-    let (job, result) = gate_job_result(
+    let (mut job, mut result) = gate_job_result(
         &facts,
         "unit-gate",
         "c4-1302-missing-build",
@@ -2007,6 +2010,8 @@ fn c4_1302_actual_missing_rejected() {
         },
         Some(0),
     );
+    job.agent_model = AgentModel::local_gate();
+    result.binding.resolved_agent_model = job.agent_model.clone();
     assert_eq!(
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])

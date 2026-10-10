@@ -849,14 +849,28 @@ fn c3_1306_mechanical_failure_not_blocked() {
     assert!(!semantic.is_empty(), "fixture enumerates Semantic classes");
 
     for class in mechanical {
-        let fixture = failed_stage_facts(class, "unit-gate", builder_model());
+        let stage_id = if matches!(class.recovery(), Recovery::Reassign)
+            || matches!(class, FailureClass::RateLimited)
+        {
+            "review"
+        } else {
+            "unit-gate"
+        };
+        let mut fixture = failed_stage_facts(class, stage_id, builder_model());
+        if stage_id == "review" {
+            fixture.facts.evidence.retain(|evidence| {
+                !evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            });
+        }
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let job = fixture
             .facts
             .jobs
             .iter()
-            .find(|job| job.stage == StageId::from("unit-gate"))
+            .find(|job| job.stage == StageId::from(stage_id))
             .expect("the failed unit-gate attempt is present");
         assert!(step.trace.reconciled.applied_results.iter().any(|result| {
             result.binding.job == job.r#ref && result.outcome == JobOutcome::Failed(class)
@@ -878,10 +892,9 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     if next.stage == job.stage && next.agent_model != job.agent_model
             ))),
             Recovery::Wait(WaitKind::RateLimit) => {
-                let mut rate_limited = failed_stage_facts(class, "unit-gate", builder_model());
-                rate_limited.facts.resources.subscriptions = vec![SubscriptionAvailability {
+                fixture.facts.resources.subscriptions = vec![SubscriptionAvailability {
                     subscription: "fixture-rate-limited".into(),
-                    agent_model: builder_model(),
+                    agent_model: job.agent_model.clone(),
                     weekly_remaining_pct: Some(80),
                     five_hour_exhausted: false,
                     rate_limited_retry_after_secs: Some(30),
@@ -892,21 +905,48 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     observed_unix: Some(100),
                     valid_until_unix: Some(130),
                 }];
-                let rate_limited_derivation = assert_paths(
-                    &rate_limited.facts,
-                    &rate_limited.git,
-                    &JudgmentStub::unavailable(),
-                );
-                assert!(continue_step(&rate_limited_derivation)
-                    .actions()
+                let rate_limited_derivation =
+                    assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+                let rate_limited_step = continue_step(&rate_limited_derivation);
+                assert!(rate_limited_step
+                    .trace
+                    .reconciled
+                    .applied_results
                     .iter()
-                    .any(|action| matches!(
+                    .any(|result| result.binding.job == job.r#ref
+                        && result.outcome == JobOutcome::Failed(FailureClass::RateLimited)));
+                assert!(
+                    rate_limited_step.actions().iter().any(|action| matches!(
                         action,
                         NextAction::Waiting(WaitingCondition::RateLimitRetryAfter {
                             subscription,
                             retry_after_secs: Some(30),
                         }) if subscription == "fixture-rate-limited"
-                    )));
+                    )),
+                    "actions={:?}; authorized={:?}; applied={:?}",
+                    rate_limited_step.actions(),
+                    rate_limited_step.trace.authorized,
+                    rate_limited_step.trace.reconciled.applied_results
+                );
+                assert!(!rate_limited_step.actions().iter().any(|action| matches!(
+                    action,
+                    NextAction::ReadyJob(next) if next.stage == job.stage
+                )));
+
+                fixture.facts.resources.subscriptions[0].rate_limited_retry_after_secs = None;
+                fixture.facts.resources.subscriptions[0].valid_until_unix = Some(200);
+                let recovered_derivation =
+                    assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+                assert!(continue_step(&recovered_derivation)
+                    .actions()
+                    .iter()
+                    .any(|action| {
+                        matches!(
+                            action,
+                            NextAction::ReadyJob(next)
+                                if next.stage == job.stage && next.attempt == job.r#ref.attempt + 1
+                        )
+                    }));
             }
             Recovery::Wait(WaitKind::AgentCapacity) => {
                 let mut capacity = failed_stage_facts(class, "unit-gate", builder_model());
@@ -924,7 +964,7 @@ fn c3_1306_mechanical_failure_not_blocked() {
     }
 
     for class in semantic {
-        let fixture = failed_stage_facts(class, "unit-gate", builder_model());
+        let fixture = failed_stage_facts(class, "unit-gate", AgentModel::local_gate());
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let semantic_reference = JobRef {
@@ -949,7 +989,7 @@ fn c3_1306_mechanical_failure_not_blocked() {
                 agent_model,
                 reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
                 ..
-            } if agent_model == &builder_model() && failed_attempt == &semantic_reference
+            } if agent_model == &AgentModel::local_gate() && failed_attempt == &semantic_reference
         )));
     }
 }

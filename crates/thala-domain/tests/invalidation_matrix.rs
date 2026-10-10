@@ -971,7 +971,7 @@ fn s12_2_row_11_reviewer_model_changed() {
     launch_facts.evidence.retain(|evidence| {
         !evidence
             .criteria
-            .contains(&AcceptanceCriterionId::from("AC-1"))
+            .contains(&AcceptanceCriterionId::from("AC-2"))
     });
     launch_facts.budgets.push(
         Budget::new(

@@ -376,7 +376,7 @@ fn effective_availability_expires_only_stored_quota_observations() {
     logged_out.credential_ok = false;
     logged_out.valid_until_unix = Some(130);
     assert!(!effective_availability(&logged_out, 129).credential_ok);
-    assert!(effective_availability(&logged_out, 130).credential_ok);
+    assert!(!effective_availability(&logged_out, 130).credential_ok);
 
     let mut rate_limited = availability();
     rate_limited.rate_limited_retry_after_secs = Some(30);
@@ -386,18 +386,6 @@ fn effective_availability_expires_only_stored_quota_observations() {
     let expired = effective_availability(&rate_limited, 130);
     assert_eq!(expired.rate_limited_retry_after_secs, None);
     assert_eq!(expired.weekly_remaining_pct, None);
-}
-
-#[test]
-fn skill_invalid_text_uses_specified_fixed_strings() {
-    use thala_domain::skill::SkillInvalidReason as R;
-    for (reason, expected) in [
-        (R::MissingSkillMd, "缺 SKILL.md"),
-        (R::MissingName, "缺名稱"),
-        (R::MissingDescription, "缺說明"),
-    ] {
-        assert_eq!(thala_domain::skill::skill_invalid_text(reason), expected);
-    }
 }
 
 #[test]
@@ -1254,7 +1242,9 @@ fn validate_submit_reports_specific_invalid_fields() {
         invalid_claim.claim = ClaimId::from(path);
         assert_eq!(
             validate_submit(&invalid_claim),
-            Err(thala_domain::ids::DomainError::EmptyString)
+            Err(thala_domain::ids::DomainError::ManifestPathInvalid {
+                path: path.to_owned()
+            })
         );
     }
 
@@ -1932,26 +1922,12 @@ fn c5_alias_table_exact_match_only() {
     let runtime = make_runtime_record(&launch);
     let aliases = [("m-a".to_owned(), "m-a-2026-10-01".to_owned())];
     let cases = [
-        ("m-a", "m-a", true),
-        ("m-a-2026-10-01", "m-a", true),
-        ("m-a-preview", "m-a-preview", true),
-        ("m-ab", "m-ab", true),
-        ("m-a-preview", "m-a", false),
-        ("m-ab", "m-a", false),
+        ("m-a", "m-a"),
+        ("m-a-2026-10-01", "m-a"),
+        ("m-a-preview", "m-a-preview"),
+        ("m-ab", "m-ab"),
     ];
-    for (observed_name, expected_name, expected_match) in cases {
-        let selected = AgentModel {
-            harness: "codex".into(),
-            model: "m-a".into(),
-        };
-        let observed = AgentModel {
-            harness: "codex".into(),
-            model: observed_name.into(),
-        };
-        assert_eq!(
-            thala_domain::agent::c5_model_matches(&selected, &observed, &aliases),
-            expected_match
-        );
+    for (observed_name, expected_name) in cases {
         let mut terminal = terminal(&launch);
         terminal.observed_agent_model = Some(AgentModel {
             harness: "codex".into(),

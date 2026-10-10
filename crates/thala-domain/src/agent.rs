@@ -116,9 +116,7 @@ pub fn availability_inputs(
         weekly_reset_unix: quota.and_then(|q| q.weekly_reset_unix),
         five_hour_reset_unix: quota.and_then(|q| q.five_hour_reset_unix),
         observed_unix: Some(record.observed_unix),
-        valid_until_unix: quota
-            .map(|q| observation_valid_until(record.observed_unix, q))
-            .or(record.login_failure_valid_until_unix),
+        valid_until_unix: quota.map(|q| observation_valid_until(record.observed_unix, q)),
     }
 }
 
@@ -184,19 +182,13 @@ pub fn effective_availability(
     if effective
         .valid_until_unix
         .is_some_and(|until| until <= now_unix)
+        && quota_is_failure(stored)
     {
-        if quota_is_failure(stored) {
-            effective.weekly_remaining_pct = None;
-            effective.five_hour_exhausted = false;
-            effective.rate_limited_retry_after_secs = None;
-            effective.weekly_reset_unix = None;
-            effective.five_hour_reset_unix = None;
-        }
-        if !stored.credential_ok && stored.cli_present {
-            // An expired login failure is unknown, which the shared availability table treats as
-            // usable until a fresh login observation says otherwise.
-            effective.credential_ok = true;
-        }
+        effective.weekly_remaining_pct = None;
+        effective.five_hour_exhausted = false;
+        effective.rate_limited_retry_after_secs = None;
+        effective.weekly_reset_unix = None;
+        effective.five_hour_reset_unix = None;
         effective.valid_until_unix = None;
     }
     effective
@@ -489,24 +481,17 @@ fn build_facts_match_launch(launch: &LaunchRecord, facts: &BuildLocationFacts) -
     }
 }
 
-pub fn c5_model_matches(
-    selected: &AgentModel,
-    observed: &AgentModel,
-    aliases: &[(String, String)],
-) -> bool {
-    selected == observed
-        || (selected.harness == observed.harness
-            && aliases
-                .iter()
-                .any(|(chosen, alias)| chosen == &selected.model && alias == &observed.model))
-}
-
 fn normalized_observed_model(
     selected: &AgentModel,
     observed: &AgentModel,
     aliases: &[(String, String)],
 ) -> AgentModel {
-    if c5_model_matches(selected, observed, aliases) {
+    if selected == observed
+        || (selected.harness == observed.harness
+            && aliases
+                .iter()
+                .any(|(chosen, alias)| chosen == &selected.model && alias == &observed.model))
+    {
         selected.clone()
     } else {
         observed.clone()
@@ -662,9 +647,6 @@ pub fn launch_recheck_for(
     materialization_verified: bool,
     skill_support: SkillSupport,
     isolation: JobIsolation,
-    now_unix: u64,
-    dispatch_enabled: bool,
-    skill_usage_reporting: bool,
 ) -> LaunchRecheck {
     let gate = job.agent_model == AgentModel::local_gate();
     let latest_auth = facts
@@ -706,53 +688,36 @@ pub fn launch_recheck_for(
         .iter()
         .find(|value| value.agent_model == job.agent_model)
         .cloned();
-    let discovery = facts
-        .snapshots
-        .get(&crate::snapshot::SnapshotKind::AgentCapability)
-        .and_then(|snapshot| match &snapshot.body {
-            crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
-                .iter()
-                .find(|record| record.harness.as_str() == job.agent_model.harness),
-            _ => None,
-        });
-    let availability = stored_availability
-        .or_else(|| {
-            discovery.map(|record| {
-                availability_inputs(
-                    record,
-                    record.harness.as_str(),
-                    &job.agent_model.model,
-                    None,
-                )
+    let availability = stored_availability.or_else(|| {
+        facts
+            .snapshots
+            .get(&crate::snapshot::SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                crate::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness.as_str() == job.agent_model.harness)
+                    .map(|record| {
+                        availability_inputs(
+                            record,
+                            record.harness.as_str(),
+                            &job.agent_model.model,
+                            None,
+                        )
+                    }),
+                _ => None,
             })
-        })
-        .map(|mut value| {
-            if let Some(record) = discovery {
-                value.cli_present = record.cli_present;
-                value.credential_ok = record.cli_present && record.login != LoginState::LoggedOut;
-                if record.login == LoginState::LoggedOut && !quota_is_failure(&value) {
-                    value.valid_until_unix = record.login_failure_valid_until_unix;
-                }
-            }
-            value
-        });
+    });
     let quota_eligible = match availability.as_ref() {
         Some(value) => matches!(
-            decide_availability(&effective_availability(value, now_unix)),
+            decide_availability(value),
             AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
         ),
-        // No stored availability is the same unknown-quota case used by the M1 selector. The
-        // caller still supplies the command-table eligibility flags above.
         None => true,
     };
     let eligible = if gate {
         true
     } else {
-        dispatch_enabled
-            && (!skill_required
-                || (skill_support == SkillSupport::MaterializedDirectory
-                    && skill_usage_reporting))
-            && quota_eligible
+        (!skill_required || skill_support == SkillSupport::MaterializedDirectory) && quota_eligible
     };
     LaunchRecheck {
         job_current,

@@ -49,86 +49,8 @@ fn facts() -> RediscoverFacts {
         terminal_parseable: false,
         inspect: Some(InspectOutcome::Exited),
         nonce_process_found: None,
-        nonce_scan_failed: false,
         current_runtime_instance_id: "current".into(),
         cancel_requested: false,
-        manual_absent_confirmed: false,
-    }
-}
-
-fn rediscover_table_expected(facts: &RediscoverFacts) -> RediscoverOutcome {
-    use InspectOutcome as I;
-    use JobStateKind as S;
-    use RediscoverOutcome as O;
-
-    if facts.sqlite_state == Some(S::Terminal) {
-        return O::NoAction;
-    }
-    let Some(state) = facts.sqlite_state else {
-        return O::KeepForDoctor;
-    };
-    let envelope = facts
-        .runtime
-        .as_ref()
-        .map(|record| &record.envelope)
-        .or(facts.sqlite_envelope.as_ref());
-    if state == S::Ready && envelope.is_none() {
-        if !facts.launch_present {
-            return if facts.runtime_dir_present {
-                O::AbandonUnlaunched
-            } else {
-                O::NoAction
-            };
-        }
-        return if !facts.nonce_scan_failed && facts.nonce_process_found == Some(false) {
-            O::AbandonUnlaunched
-        } else {
-            O::KeepForDoctor
-        };
-    }
-    if state == S::Launched && envelope.is_none() {
-        return O::KeepForDoctor;
-    }
-    let Some(envelope) = envelope else {
-        return O::KeepForDoctor;
-    };
-    let same_instance = envelope.runtime_instance_id == facts.current_runtime_instance_id;
-    match facts.inspect.unwrap_or(I::Unreadable) {
-        I::Alive => {
-            if !same_instance {
-                O::KeepForDoctor
-            } else if state == S::Ready {
-                O::Adopt(envelope.clone())
-            } else {
-                O::Reattach
-            }
-        }
-        I::Unreadable => {
-            if state == S::Launched && facts.manual_absent_confirmed {
-                if facts.terminal_present && facts.terminal_parseable {
-                    O::Harvestable
-                } else {
-                    O::ExitedWithoutTerminal
-                }
-            } else {
-                O::KeepForDoctor
-            }
-        }
-        I::Exited | I::ForeignProcess => {
-            if !same_instance {
-                if state == S::Launched {
-                    O::ConfirmedAbsent
-                } else {
-                    O::AbandonUnlaunched
-                }
-            } else if state == S::Ready {
-                O::Adopt(envelope.clone())
-            } else if facts.terminal_present && facts.terminal_parseable {
-                O::Harvestable
-            } else {
-                O::ExitedWithoutTerminal
-            }
-        }
     }
 }
 
@@ -396,67 +318,6 @@ fn c8_rediscover_decision_exhaustive_table() {
     for (input, expected) in cases {
         assert_eq!(rediscover_decision(&input), expected);
     }
-
-    let sqlite_states = [None, Some(JobStateKind::Ready), Some(JobStateKind::Launched), Some(JobStateKind::Terminal)];
-    let env_kinds = ["runtime", "sqlite", "none"];
-    let terminal_kinds = [(false, false), (true, false), (true, true)];
-    let inspect_kinds = [None, Some(InspectOutcome::Alive), Some(InspectOutcome::Exited), Some(InspectOutcome::ForeignProcess), Some(InspectOutcome::Unreadable)];
-    let nonce_kinds = [(None, false), (Some(true), false), (Some(false), false), (None, true)];
-    let mut cases_seen = std::collections::BTreeSet::new();
-    let mut case_count = 0usize;
-    for (state_index, sqlite_state) in sqlite_states.into_iter().enumerate() {
-        for runtime_dir_present in [false, true] {
-            for launch_present in [false, true] {
-                for (env_index, env_kind) in env_kinds.iter().enumerate() {
-                    for (terminal_index, (terminal_present, terminal_parseable)) in terminal_kinds.into_iter().enumerate() {
-                        for same_instance in [false, true] {
-                            for (inspect_index, inspect) in inspect_kinds.into_iter().enumerate() {
-                                for (nonce_index, (nonce_process_found, nonce_scan_failed)) in nonce_kinds.into_iter().enumerate() {
-                                    for manual_absent_confirmed in [false, true] {
-                                        let instance = if same_instance { "current" } else { "old" };
-                                        let mut input = facts();
-                                        input.sqlite_state = sqlite_state;
-                                        input.runtime_dir_present = runtime_dir_present;
-                                        input.launch_present = launch_present;
-                                        input.runtime = (*env_kind == "runtime").then(|| runtime(instance));
-                                        input.sqlite_envelope = (*env_kind == "sqlite").then(|| envelope(instance));
-                                        input.terminal_present = terminal_present;
-                                        input.terminal_parseable = terminal_parseable;
-                                        input.inspect = inspect;
-                                        input.nonce_process_found = nonce_process_found;
-                                        input.nonce_scan_failed = nonce_scan_failed;
-                                        input.current_runtime_instance_id = "current".into();
-                                        input.manual_absent_confirmed = manual_absent_confirmed;
-
-                                        let dimensions = (
-                                            state_index,
-                                            usize::from(runtime_dir_present),
-                                            usize::from(launch_present),
-                                            env_index,
-                                            terminal_index,
-                                            usize::from(same_instance),
-                                            inspect_index,
-                                            nonce_index,
-                                            usize::from(manual_absent_confirmed),
-                                        );
-                                        assert!(cases_seen.insert(dimensions));
-                                        assert_eq!(
-                                            rediscover_decision(&input),
-                                            rediscover_table_expected(&input),
-                                            "table input {dimensions:?}: {input:?}"
-                                        );
-                                        case_count += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert_eq!(case_count, 11_520);
-    assert_eq!(cases_seen.len(), 11_520);
 
     // Table 6-2 rows 2-3: orphaned runtime facts never authorize reclaiming a process.
     let mut orphan = facts();

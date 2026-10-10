@@ -114,6 +114,7 @@ fn store_assembles_claim_facts_for_scenarios_a_b_and_c() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(99),
         result: None,
     });
@@ -275,6 +276,7 @@ fn add_live_candidate_ref(
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 20),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -895,6 +897,7 @@ fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(904),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1213,7 +1216,10 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
     assert!(!step
         .actions()
         .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))));
+        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model.harness == "codex")),
+        "the running harness must consume its subscription slot: {:?}",
+        step.actions()
+    );
 }
 
 #[test]
@@ -1251,6 +1257,11 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         rate_limited_retry_after_secs: Some(30),
         credential_ok: true,
         cli_present: true,
+
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
     };
     astra_facts.snapshots.insert(
         SnapshotKind::Quota,
@@ -1301,6 +1312,11 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         rate_limited_retry_after_secs: None,
         credential_ok: true,
         cli_present: true,
+
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
     };
     luna_facts.snapshots.insert(
         SnapshotKind::Quota,
@@ -1340,5 +1356,8 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
     assert!(!step
         .actions()
         .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))));
+        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == astra)),
+        "the rate-limited model must not be launched: {:?}",
+        step.actions()
+    );
 }

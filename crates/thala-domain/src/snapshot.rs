@@ -49,6 +49,8 @@ pub enum SnapshotBody {
     Quota(SubscriptionAvailability),
     AgentCapability {
         available: Vec<AgentModel>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        discovered: Vec<crate::agent::DiscoveryRecord>,
     },
     ProviderStatus {
         provider: String,
@@ -153,7 +155,10 @@ mod tests {
             Snapshot::new(
                 SnapshotKind::ProviderStatus,
                 Seq(1),
-                SnapshotBody::AgentCapability { available: vec![] },
+                SnapshotBody::AgentCapability {
+                    available: vec![],
+                    discovered: Vec::new(),
+                },
             ),
             Err(DomainError::SnapshotKindBodyMismatch)
         );

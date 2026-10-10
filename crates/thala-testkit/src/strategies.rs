@@ -537,6 +537,7 @@ fn git_operation(facts: &mut ClaimFacts, kind: GitOperationKind, result: GitOper
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: seq,
         result: Some(result),
     });

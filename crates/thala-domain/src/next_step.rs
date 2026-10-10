@@ -21,8 +21,8 @@ use crate::ids::{
     JudgmentId, OperationId, Seq, ShipCandidateId, StageId, WorkDiffId,
 };
 use crate::job::{
-    accept_job_result, input_manifest_covers_stage, stage_required_skill_digests, BindingMismatch,
-    FailureClass, InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
+    accept_job_result, stage_required_skill_digests_with_adopted, BindingMismatch, FailureClass,
+    InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
 };
 use crate::judgment::{
     promote, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
@@ -70,6 +70,118 @@ pub enum WaitingCondition {
     ExternalSnapshot(SnapshotKind),
     AgentCapacity,
     WorkspaceCapacity,
+}
+
+#[cfg(test)]
+mod m3_wp1_selection_tests {
+    use super::*;
+    use crate::ports::DeterministicFallback;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn development_facts(tree: &str) -> ClaimFacts {
+        let external = ClaimFactsBuilder::development_m2()
+            .accepted_candidate(tree, "T0")
+            .build();
+        let facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(external).expect("testkit facts serialize"),
+        )
+        .expect("testkit facts deserialize into the crate test type");
+        facts
+    }
+
+    fn stage(facts: &ClaimFacts, id: &str) -> Stage {
+        facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn q29_local_gate_does_not_select_or_check_subscription_models() {
+        let mut facts = development_facts("m3-local-gate-tree");
+        facts.authorization.allowed_agent_models.clear();
+        facts.resources.subscriptions.clear();
+        facts.resources.running_jobs_global = 0;
+        facts.resources.workspace_capacity = 2;
+        facts.budgets.push(
+            crate::budget::Budget::new(
+                crate::ids::BudgetId::from("m3-local-gate-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+        );
+        let reconciled = reconcile_from_facts(&facts);
+        let gate = stage(&facts, "unit-gate");
+        let producer = Producer::Stage {
+            stage: gate.id.clone(),
+            input: StageInput::CurrentCandidate,
+            reason: ProduceReason::Initial,
+        };
+
+        let authorized = apply_authorization_with_local_gate(
+            &facts,
+            &reconciled,
+            vec![producer],
+            &DeterministicFallback,
+            true,
+        );
+        assert!(
+            authorized.removed.is_empty(),
+            "removed: {:?}",
+            authorized.removed
+        );
+        assert!(matches!(
+            authorized.kept.as_slice(),
+            [AuthorizedProducer::Stage { agent_model, .. }]
+                if agent_model == &AgentModel::local_gate()
+        ));
+        let scheduled = schedule_resources(&facts, authorized.kept);
+        assert!(scheduled.waits.is_empty());
+        assert!(matches!(
+            scheduled.scheduled.as_slice(),
+            [ScheduledProducer::ReadyJob(job)]
+                if job.agent_model == AgentModel::local_gate()
+        ));
+    }
+
+    #[test]
+    fn s7_5_non_gate_stage_selection_unchanged() {
+        let mut facts = development_facts("m3-non-gate-tree");
+        facts.authorization.allowed_agent_models = vec![AgentModel {
+            harness: "claude".into(),
+            model: "reviewer".into(),
+        }];
+        let reconciled = reconcile_from_facts(&facts);
+        let review = stage(&facts, "review");
+        let producer = Producer::Stage {
+            stage: review.id.clone(),
+            input: StageInput::CurrentCandidate,
+            reason: ProduceReason::Initial,
+        };
+        let legacy = apply_authorization_with_local_gate(
+            &facts,
+            &reconciled,
+            vec![producer.clone()],
+            &DeterministicFallback,
+            false,
+        );
+        let m3 = apply_authorization_with_local_gate(
+            &facts,
+            &reconciled,
+            vec![producer],
+            &DeterministicFallback,
+            true,
+        );
+        assert_eq!(legacy.kept, m3.kept);
+        assert_eq!(legacy.removed, m3.removed);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -532,8 +644,13 @@ pub fn derive_next_step(
         );
     producers.extend(candidate_ref_producers(&effective_facts, git, &producers));
     diagnostics.extend(producer_diagnostics);
-    let authorized =
-        apply_authorization(&effective_facts, &reconciled, producers.clone(), judgment);
+    let authorized = apply_authorization_with_local_gate(
+        &effective_facts,
+        &reconciled,
+        producers.clone(),
+        judgment,
+        true,
+    );
     diagnostics.extend(authorized.diagnostics.clone());
     let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
     diagnostics.extend(scheduled.diagnostics.clone());
@@ -2978,11 +3095,22 @@ fn find_producers_inner(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     producers: Vec<Producer>,
     judgment: &dyn JudgmentPort,
+) -> Authorized {
+    apply_authorization_with_local_gate(facts, reconciled, producers, judgment, false)
+}
+
+fn apply_authorization_with_local_gate(
+    facts: &ClaimFacts,
+    reconciled: &Reconciled,
+    producers: Vec<Producer>,
+    judgment: &dyn JudgmentPort,
+    local_gate_stages: bool,
 ) -> Authorized {
     let mut kept = Vec::new();
     let mut removed = Vec::new();
@@ -3025,6 +3153,12 @@ pub(crate) fn apply_authorization(
                     .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
                     .cloned()
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+                let local_gate_stage = local_gate_stages
+                    && !stage_definition.outputs.is_empty()
+                    && stage_definition
+                        .outputs
+                        .iter()
+                        .all(|output| matches!(output, StageOutput::Evidence { .. }));
                 let attempt = facts
                     .jobs
                     .iter()
@@ -3075,24 +3209,30 @@ pub(crate) fn apply_authorization(
                 } else {
                     None
                 };
-                let mut eligible = facts
-                    .authorization
-                    .allowed_agent_models
-                    .iter()
-                    .filter(|model| {
-                        reassign_from.as_ref() != Some(*model)
-                            && semantic_model
-                                .as_ref()
-                                .map_or(true, |previous| *model == previous)
-                            && model_independent(facts, reconciled, &stage_definition, model)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let mut eligible = if local_gate_stage {
+                    vec![AgentModel::local_gate()]
+                } else {
+                    facts
+                        .authorization
+                        .allowed_agent_models
+                        .iter()
+                        .filter(|model| {
+                            reassign_from.as_ref() != Some(*model)
+                                && semantic_model
+                                    .as_ref()
+                                    .map_or(true, |previous| *model == previous)
+                                && model_independent(facts, reconciled, &stage_definition, model)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;
                 }
-                let agent_model = if eligible.len() == 1 {
+                let agent_model = if local_gate_stage {
+                    AgentModel::local_gate()
+                } else if eligible.len() == 1 {
                     eligible.remove(0)
                 } else {
                     let request = JudgmentRequest {
@@ -3275,6 +3415,7 @@ pub(crate) fn schedule_resources(
                         continue;
                     }
                 }
+                let gate_stage = agent_model == AgentModel::local_gate();
                 let matched = facts
                     .resources
                     .subscriptions
@@ -3284,7 +3425,9 @@ pub(crate) fn schedule_resources(
                     .collect::<Vec<_>>();
                 let mut subscription_name = None;
                 let mut availability = AvailabilityDecision::Available;
-                if let Some((_, subscription)) = matched.first() {
+                if gate_stage {
+                    // Local gates do not depend on harness discovery or quota.
+                } else if let Some((_, subscription)) = matched.first() {
                     subscription_name = Some(subscription.subscription.clone());
                     availability = decide_availability(subscription);
                 } else {
@@ -3292,7 +3435,11 @@ pub(crate) fn schedule_resources(
                         "resource snapshot unavailable; treating agent as available".into(),
                     ));
                 }
-                match availability {
+                match if gate_stage {
+                    AvailabilityDecision::Available
+                } else {
+                    availability
+                } {
                     AvailabilityDecision::WaitingOnly { retry_after_secs } => {
                         if let Some(subscription) = subscription_name {
                             waits.push(WaitingCondition::RateLimitRetryAfter {
@@ -3383,7 +3530,18 @@ pub(crate) fn schedule_resources(
                     }
                     AvailabilityDecision::Available => {}
                 }
-                if let Some(waiting) = resource_capacity_wait(facts, &agent_model) {
+                let capacity_wait = if gate_stage {
+                    (facts.resources.running_jobs_global
+                        >= facts.authorization.max_concurrent_jobs_global)
+                        .then_some(WaitingCondition::AgentCapacity)
+                        .or_else(|| {
+                            (facts.resources.workspace_capacity == 0)
+                                .then_some(WaitingCondition::WorkspaceCapacity)
+                        })
+                } else {
+                    resource_capacity_wait(facts, &agent_model)
+                };
+                if let Some(waiting) = capacity_wait {
                     waits.push(waiting);
                     continue;
                 }
@@ -4482,7 +4640,9 @@ fn input_manifest(
         None
     };
     // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
-    let required_skill_digests = stage_required_skill_digests(stage, &list)?;
+    crate::plan::resolve_required_skills(&stage.required_skill_names, &list)?;
+    let required_skill_digests =
+        stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref());
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input
@@ -4510,7 +4670,12 @@ fn input_manifest(
         expected_build,
     };
     let manifest = InputManifest::new(manifest, &list)?;
-    input_manifest_covers_stage(&manifest, stage, &list)?;
+    crate::job::input_manifest_covers_stage_with_adopted(
+        &manifest,
+        stage,
+        &list,
+        facts.adopted_skill_list.as_ref(),
+    )?;
     Ok(manifest)
 }
 
@@ -5175,6 +5340,11 @@ mod wp15_resource_tests {
             rate_limited_retry_after_secs: None,
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }];
         facts.resources.running_jobs_per_subscription = BTreeMap::from([("codex".into(), 1)]);
         facts.resources.workspace_capacity = 10;
@@ -5275,6 +5445,7 @@ mod wp5_domain_rule_tests {
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree"))),
             ship_candidate: None,
             candidate: Some(candidate),
+            child_candidate: None,
             requested_seq: Seq(10),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -5926,7 +6097,7 @@ mod wp5_domain_rule_tests {
             SnapshotBody::SkillList(skills) => skills,
             _ => unreachable!("fixture carries skill-list snapshot"),
         };
-        assert!(input_manifest_covers_stage(manifest, review_stage, skills).is_ok());
+        assert!(crate::job::input_manifest_covers_stage(manifest, review_stage, skills).is_ok());
     }
 
     #[test]
@@ -8153,6 +8324,7 @@ mod wp5_domain_rule_tests {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(220),
             result: Some(GitOperationResult::Failed {
                 failure,
@@ -8610,6 +8782,7 @@ mod wp5_domain_rule_tests {
                 expected_result: None,
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(220),
                 result: Some(GitOperationResult::Failed {
                     failure,
@@ -8680,6 +8853,7 @@ mod wp5_domain_rule_tests {
                 expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(310),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,

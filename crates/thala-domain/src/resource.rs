@@ -13,6 +13,14 @@ pub struct SubscriptionAvailability {
     pub rate_limited_retry_after_secs: Option<u64>,
     pub credential_ok: bool,
     pub cli_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_reset_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_reset_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +78,11 @@ mod tests {
             rate_limited_retry_after_secs: None,
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }
     }
 

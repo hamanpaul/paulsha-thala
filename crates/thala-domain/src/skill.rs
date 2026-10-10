@@ -52,6 +52,117 @@ pub struct JobSkillUsage {
     pub used: Vec<(String, Digest)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillDirectoryFacts {
+    pub dir_name: String,
+    pub symlink_dangling: bool,
+    pub symlink_outside_root: bool,
+    pub has_skill_md: bool,
+    pub frontmatter_name: Option<String>,
+    pub frontmatter_description: Option<String>,
+    pub files: Vec<SkillFileFacts>,
+    pub unreadable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillFileFacts {
+    pub path: String,
+    pub digest: Digest,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillInvalidReason {
+    MissingSkillMd,
+    MissingName,
+    MissingDescription,
+    NameMismatch,
+    DanglingSymlink,
+    TargetOutsideRoot,
+    Unreadable,
+}
+
+pub fn skill_invalid_text(reason: SkillInvalidReason) -> &'static str {
+    match reason {
+        SkillInvalidReason::MissingSkillMd => "缺少 SKILL.md",
+        SkillInvalidReason::MissingName => "缺少名稱",
+        SkillInvalidReason::MissingDescription => "缺少說明",
+        SkillInvalidReason::NameMismatch => "名稱與目錄不一致",
+        SkillInvalidReason::DanglingSymlink => "symlink 目標不存在",
+        SkillInvalidReason::TargetOutsideRoot => "symlink 指向 skills 目錄外",
+        SkillInvalidReason::Unreadable => "無法讀取",
+    }
+}
+
+fn excluded_skill_path(path: &str) -> bool {
+    path.split('/')
+        .any(|part| part == ".git" || part == "__pycache__")
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.ends_with(".pyc") || name == ".DS_Store")
+}
+
+pub fn skill_content_digest(files: &[SkillFileFacts]) -> Digest {
+    assert!(
+        files.iter().all(|file| !excluded_skill_path(&file.path)),
+        "excluded skill files must not be part of a content digest"
+    );
+    let mut sorted = files.to_vec();
+    sorted.sort_by(|left, right| left.path.cmp(&right.path));
+    Digest::of(&sorted)
+}
+
+pub fn validate_skill_directory(facts: &SkillDirectoryFacts) -> SkillListEntry {
+    let invalid = if facts.unreadable {
+        Some(SkillInvalidReason::Unreadable)
+    } else if facts.symlink_dangling {
+        Some(SkillInvalidReason::DanglingSymlink)
+    } else if facts.symlink_outside_root {
+        Some(SkillInvalidReason::TargetOutsideRoot)
+    } else if !facts.has_skill_md {
+        Some(SkillInvalidReason::MissingSkillMd)
+    } else if facts
+        .frontmatter_name
+        .as_deref()
+        .map_or(true, str::is_empty)
+    {
+        Some(SkillInvalidReason::MissingName)
+    } else if facts
+        .frontmatter_description
+        .as_deref()
+        .map_or(true, str::is_empty)
+    {
+        Some(SkillInvalidReason::MissingDescription)
+    } else if facts.frontmatter_name.as_deref() != Some(facts.dir_name.as_str()) {
+        Some(SkillInvalidReason::NameMismatch)
+    } else {
+        None
+    };
+    let description = facts.frontmatter_description.clone().unwrap_or_default();
+    let digest = skill_content_digest(&facts.files);
+    let validation = invalid.map_or(SkillValidation::Valid, |reason| SkillValidation::Invalid {
+        reason: skill_invalid_text(reason).to_owned(),
+    });
+    SkillListEntry {
+        name: facts.dir_name.clone(),
+        description,
+        digest,
+        validation,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterializationReceipt {
+    pub job: JobRef,
+    pub skills: Vec<(String, Digest)>,
+    pub all_match: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +221,97 @@ mod tests {
         let mut sorted = snapshot.clone();
         sorted.entries.reverse();
         assert_eq!(snapshot.list_digest(), sorted.list_digest());
+    }
+
+    #[test]
+    fn validate_skill_directory_covers_each_invalid_reason() {
+        let valid = SkillDirectoryFacts {
+            dir_name: "skill-a".into(),
+            symlink_dangling: false,
+            symlink_outside_root: false,
+            has_skill_md: true,
+            frontmatter_name: Some("skill-a".into()),
+            frontmatter_description: Some("example".into()),
+            files: Vec::new(),
+            unreadable: false,
+        };
+        type InvalidCase = (SkillInvalidReason, fn(&mut SkillDirectoryFacts));
+        let cases: [InvalidCase; 7] = [
+            (
+                SkillInvalidReason::Unreadable,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.unreadable = true;
+                },
+            ),
+            (
+                SkillInvalidReason::DanglingSymlink,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.symlink_dangling = true;
+                },
+            ),
+            (
+                SkillInvalidReason::TargetOutsideRoot,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.symlink_outside_root = true;
+                },
+            ),
+            (
+                SkillInvalidReason::MissingSkillMd,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.has_skill_md = false;
+                },
+            ),
+            (
+                SkillInvalidReason::MissingName,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.frontmatter_name = None;
+                },
+            ),
+            (
+                SkillInvalidReason::MissingDescription,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.frontmatter_description = None;
+                },
+            ),
+            (
+                SkillInvalidReason::NameMismatch,
+                |facts: &mut SkillDirectoryFacts| {
+                    facts.frontmatter_name = Some("Skill-A".into());
+                },
+            ),
+        ];
+        for (reason, invalidate) in cases {
+            let mut facts = valid.clone();
+            invalidate(&mut facts);
+            assert_eq!(
+                validate_skill_directory(&facts).validation,
+                SkillValidation::Invalid {
+                    reason: skill_invalid_text(reason).into(),
+                },
+                "reason {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s9_4_tree_digest_order_independent() {
+        let files = vec![
+            SkillFileFacts {
+                path: "skills/z/tool.py".into(),
+                digest: Digest([9; 32]),
+                executable: true,
+            },
+            SkillFileFacts {
+                path: "SKILL.md".into(),
+                digest: Digest([1; 32]),
+                executable: false,
+            },
+        ];
+        let mut reversed = files.clone();
+        reversed.reverse();
+        assert_eq!(
+            skill_content_digest(&files),
+            skill_content_digest(&reversed)
+        );
     }
 }

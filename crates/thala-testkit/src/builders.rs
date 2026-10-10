@@ -656,6 +656,9 @@ fn scaffold(claim: &str) -> ClaimFacts {
         worktrees: Vec::new(),
         candidate_refs: Vec::new(),
         cleanup_candidate_references: BTreeSet::new(),
+        exited_process_trees: BTreeSet::new(),
+        manual_recovery_exits: BTreeMap::new(),
+        adopted_skill_list: None,
     }
 }
 
@@ -795,6 +798,41 @@ impl ClaimFactsBuilder {
             });
         }
         builder
+    }
+
+    /// M3 development scenario with review and gate surfaces that do not include the base.
+    pub fn development_m3() -> Self {
+        let mut builder = Self::development_m2();
+        for gate in &mut builder.facts.gates {
+            gate.evidence_surfaces.remove(&Surface::Base);
+        }
+        for record in builder.gate_records.values_mut() {
+            record.gate.evidence_surfaces.remove(&Surface::Base);
+            record.content_digest = Digest::of(&record.gate);
+        }
+        builder
+    }
+
+    pub fn with_exited_process_tree(mut self, job: JobRef) -> Self {
+        self.facts.exited_process_trees.insert(job);
+        self
+    }
+
+    pub fn with_adopted_skill_list(mut self, list: SkillListSnapshot) -> Self {
+        self.facts.adopted_skill_list = Some(list);
+        self
+    }
+
+    pub fn with_pending_ready_job(mut self, job: Job) -> Self {
+        debug_assert!(matches!(job.state, JobState::Ready));
+        self.facts.jobs.push(job);
+        self
+    }
+
+    pub fn with_manual_recovery_exit(mut self, job: JobRef, seq: Seq) -> Self {
+        self.facts.exited_process_trees.insert(job.clone());
+        self.facts.manual_recovery_exits.insert(job, seq);
+        self
     }
 
     pub fn with_gate_record(mut self, record: GateRecord) -> Self {
@@ -1711,6 +1749,18 @@ mod tests {
     }
 
     #[test]
+    fn wp6_dev_03_m3_review_surfaces_exclude_base() {
+        let (facts, gate_records) = ClaimFactsBuilder::development_m3().build_with_gate_records();
+        assert!(facts
+            .gates
+            .iter()
+            .all(|gate| !gate.evidence_surfaces.contains(&Surface::Base)));
+        assert!(gate_records
+            .iter()
+            .all(|record| !record.gate.evidence_surfaces.contains(&Surface::Base)));
+    }
+
+    #[test]
     fn development_m2_builder_additive_fact_setters_are_applied() {
         let seed = ClaimFactsBuilder::t0();
         let gate = seed.gates[0].clone();
@@ -1906,6 +1956,7 @@ mod tests {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0 + 1),
             result: None,
         });
@@ -2170,6 +2221,15 @@ mod tests {
 
     fn stage_failure_facts(failure: FailureClass) -> ClaimFacts {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        let stage_id = if matches!(
+            failure.recovery(),
+            thala_domain::job::Recovery::Reassign
+                | thala_domain::job::Recovery::Wait(thala_domain::job::WaitKind::RateLimit)
+        ) {
+            "review"
+        } else {
+            "unit-gate"
+        };
         if failure == FailureClass::RateLimited {
             facts
                 .resources
@@ -2182,12 +2242,21 @@ mod tests {
                     rate_limited_retry_after_secs: Some(30),
                     credential_ok: true,
                     cli_present: true,
+
+                    weekly_reset_unix: None,
+                    five_hour_reset_unix: None,
+                    observed_unix: None,
+                    valid_until_unix: None,
                 });
         }
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from(if stage_id == "review" {
+                    "AC-2"
+                } else {
+                    "AC-1"
+                }))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.allowed_agent_models.push(AgentModel {
@@ -2200,7 +2269,7 @@ mod tests {
             .unwrap()
             .stages
             .iter()
-            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .find(|stage| stage.id == StageId::from(stage_id))
             .unwrap()
             .clone();
         let input = InputManifest {
@@ -2224,12 +2293,17 @@ mod tests {
             process_group_id: 100,
             nonce: "failed-attempt".into(),
         };
+        let agent_model = if stage_id == "unit-gate" {
+            AgentModel::local_gate()
+        } else {
+            reviewer_model()
+        };
         facts.jobs.push(Job {
             r#ref: job_ref.clone(),
             claim: facts.claim.id.clone(),
             stage: stage.id.clone(),
             persona: stage.persona,
-            agent_model: reviewer_model(),
+            agent_model: agent_model.clone(),
             shell: Shell::Bash,
             stage_contract_digest: stage.contract_digest(),
             input: input.clone(),
@@ -2245,7 +2319,7 @@ mod tests {
                 stage_contract_digest: stage.contract_digest(),
                 input_manifest_digest: input.digest(),
                 runtime_instance_id: envelope.runtime_instance_id,
-                resolved_agent_model: reviewer_model(),
+                resolved_agent_model: agent_model,
 
                 actual_build: None,
             },
@@ -2499,6 +2573,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
             ship_candidate: Some(ship_id.clone()),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0 + 2),
             result: Some(GitOperationResult::Succeeded {
                 receipt: Some(MergeReceipt {
@@ -2525,6 +2600,7 @@ mod tests {
                 expected_result: None,
                 ship_candidate: Some(ship_id.clone()),
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(facts.observed_seq.0 + 4),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,
@@ -2623,6 +2699,7 @@ mod tests {
                     expected_result: Some(ExpectedResult::ResultTree(TreeId::from("result-c7-b"))),
                     ship_candidate: Some(ship_id),
                     candidate: None,
+                    child_candidate: None,
                     requested_seq: Seq(facts.observed_seq.0),
                     result: Some(GitOperationResult::Failed {
                         failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2655,6 +2732,7 @@ mod tests {
                     expected_result: Some(ExpectedResult::ResultTree(TreeId::from("result-v8-r2"))),
                     ship_candidate: Some(ship_id),
                     candidate: None,
+                    child_candidate: None,
                     requested_seq: Seq(facts.observed_seq.0),
                     result: None,
                 });
@@ -2823,6 +2901,7 @@ mod tests {
             ))),
             ship_candidate: Some(ship_id),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2873,6 +2952,7 @@ mod tests {
             ))),
             ship_candidate: Some(ship_id),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2919,6 +2999,7 @@ mod tests {
             ))),
             ship_candidate: Some(ship_id),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: None,
         });
@@ -3050,6 +3131,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
             ship_candidate: Some(ship.id.clone()),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(failed_at.0 + 1),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -3099,7 +3181,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         facts.authorization.allowed_agent_models.clear();
         facts.blocked_deadline_passed = false;
@@ -3137,7 +3219,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         let initial = continue_step("identify selected model", &facts);
@@ -3158,6 +3240,11 @@ mod tests {
             rate_limited_retry_after_secs: None,
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }];
 
         facts.blocked_deadline_passed = false;
@@ -3195,7 +3282,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         facts.resources.subscriptions = vec![SubscriptionAvailability {
@@ -3206,6 +3293,11 @@ mod tests {
             rate_limited_retry_after_secs: Some(30),
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }];
         let waiting = continue_step("rate limit snapshot", &facts);
         assert!(waiting.actions().iter().any(|action| matches!(
@@ -3256,12 +3348,12 @@ mod tests {
                 stage,
                 reason: ProduceReason::Reassign,
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
         )));
         assert!(reassign.actions().iter().any(|action| matches!(
             action,
             NextAction::ReadyJob(job)
-                if job.stage == StageId::from("unit-gate")
+                if job.stage == StageId::from("review")
                     && job.agent_model.model == "sonnet"
         )));
 
@@ -3349,7 +3441,7 @@ mod tests {
         let step = continue_step("cleared rate limit", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -3454,7 +3546,7 @@ mod tests {
         let step = continue_step("rate-limited job without subscription mapping", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -3521,6 +3613,7 @@ mod tests {
                 expected_result: None,
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(completed.observed_seq.0 + 10),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,
@@ -4399,7 +4492,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         let before = continue_step("before authorization tighten", &facts);
@@ -4433,7 +4526,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.independence = IndependenceRequirement::None;
@@ -4681,6 +4774,7 @@ mod tests {
                 expected_result: None,
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(facts.observed_seq.0 + seq),
                 result: None,
             });
@@ -4734,6 +4828,7 @@ mod tests {
                 seq: Seq(facts.observed_seq.0 + 40 + index as u64),
             });
         }
+
         let mut newer_gate = facts.gates[0].clone();
         newer_gate.revision = thala_domain::ids::GateRevision(newer_gate.revision.0 + 1);
         newer_gate.how_to_execute.push_str(" --revision-2");

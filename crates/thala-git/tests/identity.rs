@@ -52,6 +52,7 @@ fn resync_operation(source: CommitId, target: CommitId) -> GitOperation {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(3),
         result: None,
     }

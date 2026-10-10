@@ -13,7 +13,8 @@ use thala_domain::ids::{
     StageId, TreeId,
 };
 use thala_domain::job::{
-    input_manifest_covers_stage, stage_required_skill_digests, InputManifest, JobRef,
+    input_manifest_covers_stage, stage_required_skill_digests,
+    stage_required_skill_digests_with_adopted, InputManifest, JobRef,
 };
 use thala_domain::next_step::{BlockedReason, GitOperationIntent, NextAction};
 use thala_domain::persona::Persona;
@@ -1246,4 +1247,114 @@ fn development_ship_gate_evidence(
         accepted: true,
     };
     Evidence::new(evidence, Persona::Reviewer).expect("gate pass fixture evidence is valid")
+}
+
+#[test]
+fn s9_m3_without_adopted_list_matches_m2_behavior() {
+    let digest = Digest::of("skill-x-v1");
+    let list = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "skill x".into(),
+            digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_digests: BTreeSet::from([digest]),
+        required_skill_names: BTreeSet::from(["x".into()]),
+    };
+    assert_eq!(
+        stage_required_skill_digests_with_adopted(&stage, &list, None),
+        stage_required_skill_digests(&stage, &list).unwrap()
+    );
+}
+
+#[test]
+fn s9_m3_adopted_name_refresh_retires_the_old_digest() {
+    let old_digest = Digest::of("skill-x-v1");
+    let new_digest = Digest::of("skill-x-v2");
+    let old = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "old".into(),
+            digest: old_digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    };
+    let latest = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "new".into(),
+            digest: new_digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(2),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_digests: BTreeSet::from([old_digest]),
+        required_skill_names: BTreeSet::from(["x".into()]),
+    };
+    assert_eq!(
+        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&old)),
+        BTreeSet::from([new_digest])
+    );
+}
+
+#[test]
+fn s9_m3_explicit_removed_pin_stays_fail_closed() {
+    let old_named = Digest::of("skill-x-v1");
+    let new_named = Digest::of("skill-x-v2");
+    let explicit = Digest::of("explicit-pin-not-in-list");
+    let adopted = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "old".into(),
+            digest: old_named,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    };
+    let latest = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "x".into(),
+            description: "new".into(),
+            digest: new_named,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(2),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_digests: BTreeSet::from([old_named, explicit]),
+        required_skill_names: BTreeSet::from(["x".into()]),
+    };
+    let required = stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted));
+    assert_eq!(required, BTreeSet::from([new_named, explicit]));
+    let manifest = InputManifest {
+        skill_list_digest: latest.list_digest(),
+        required_skill_digests: required,
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    assert!(matches!(
+        InputManifest::new(manifest, &latest),
+        Err(DomainError::RequiredSkillMissing { .. })
+    ));
 }

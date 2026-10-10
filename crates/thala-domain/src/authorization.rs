@@ -11,6 +11,16 @@ pub struct AgentModel {
     pub model: String,
 }
 
+impl AgentModel {
+    /// Reserved identity for local gate stages, which do not invoke a harness.
+    pub fn local_gate() -> Self {
+        Self {
+            harness: "local".into(),
+            model: "gate".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Authorization {

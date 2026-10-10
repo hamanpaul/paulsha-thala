@@ -103,6 +103,144 @@ mod m3_wp1_selection_tests {
             .clone()
     }
 
+    fn budget_test_job(
+        facts: &ClaimFacts,
+        stage_id: &str,
+        id: &str,
+        reservation: &str,
+        state: JobState,
+        current: bool,
+    ) -> crate::job::Job {
+        let definition = stage(facts, stage_id);
+        let input = InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: facts
+                .candidates
+                .first()
+                .map(|candidate| candidate.id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        };
+        crate::job::Job {
+            r#ref: JobRef {
+                job: crate::ids::JobId::from(id),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: definition.id.clone(),
+            persona: definition.persona,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "budget-test".into(),
+            },
+            shell: crate::job::Shell::Bash,
+            stage_contract_digest: definition.contract_digest(),
+            input,
+            reservation: crate::ids::ReservationId::from(reservation),
+            generation: 0,
+            state,
+            last_runtime_envelope: None,
+            current,
+        }
+    }
+
+    fn append_budget_account(
+        ledger: &mut Vec<crate::budget::LedgerEntry>,
+        budget: &crate::ids::BudgetId,
+        reservation: &crate::ids::ReservationId,
+        job: &JobRef,
+        amount: u64,
+        settled: bool,
+    ) {
+        use crate::budget::{LedgerEntry, LedgerKind, SettlementKey};
+        use crate::ids::{LedgerEntryId, Seq};
+
+        fn push(
+            ledger: &mut Vec<LedgerEntry>,
+            budget: &crate::ids::BudgetId,
+            reservation: &crate::ids::ReservationId,
+            kind: LedgerKind,
+            amount: u64,
+            job: Option<JobRef>,
+            settlement_key: Option<SettlementKey>,
+        ) {
+            ledger.push(LedgerEntry {
+                id: LedgerEntryId::from(format!("budget-entry-{}", ledger.len() + 1)),
+                budget: budget.clone(),
+                reservation: reservation.clone(),
+                kind,
+                amount: Units(amount),
+                job,
+                settlement_key,
+                seq: Seq(ledger.len() as u64 + 1),
+            });
+        }
+
+        push(
+            ledger,
+            budget,
+            reservation,
+            LedgerKind::Estimate,
+            amount,
+            None,
+            None,
+        );
+        push(
+            ledger,
+            budget,
+            reservation,
+            LedgerKind::Reserve,
+            amount,
+            None,
+            None,
+        );
+        push(
+            ledger,
+            budget,
+            reservation,
+            LedgerKind::Bind,
+            amount,
+            Some(job.clone()),
+            None,
+        );
+        if settled {
+            push(
+                ledger,
+                budget,
+                reservation,
+                LedgerKind::Settle,
+                amount,
+                Some(job.clone()),
+                Some(SettlementKey::new(format!(
+                    "settle-{}",
+                    reservation.as_ref()
+                ))),
+            );
+        }
+    }
+
+    fn independent_budget_commitment(
+        ledger: &[crate::budget::LedgerEntry],
+        budget: &crate::ids::BudgetId,
+    ) -> u64 {
+        let reserved = ledger
+            .iter()
+            .filter(|entry| {
+                entry.budget == *budget && entry.kind == crate::budget::LedgerKind::Reserve
+            })
+            .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0));
+        let released = ledger
+            .iter()
+            .filter(|entry| {
+                entry.budget == *budget && entry.kind == crate::budget::LedgerKind::Release
+            })
+            .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0));
+        reserved.saturating_sub(released)
+    }
+
     #[test]
     fn q29_local_gate_does_not_select_or_check_subscription_models() {
         let mut facts = development_facts("m3-local-gate-tree");
@@ -232,6 +370,313 @@ mod m3_wp1_selection_tests {
             matches!(producer, Producer::Stage { stage, .. } if stage == &build.id)
                 && *reason == BlockedReason::BudgetExhausted(BudgetScope::Claim)
         }));
+    }
+
+    #[test]
+    fn s7_2_budget_noncurrent_ready_and_launched_reservations_are_counted() {
+        use crate::budget::{ledger_apply, Budget, BudgetOwner, BudgetScope};
+        use crate::ids::{BudgetId, JobId, ReservationId};
+        use crate::job::{JobRef, JobState, RuntimeEnvelope};
+
+        let mut facts = development_facts("m3-budget-reservation-counterexamples");
+        let budget_id = BudgetId::from("m3-budget-reservation-counterexamples");
+        let budget = Budget::new(
+            budget_id.clone(),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(10),
+        )
+        .unwrap();
+        facts
+            .budgets
+            .retain(|existing| existing.scope != BudgetScope::Claim);
+        facts.budgets.push(budget.clone());
+        facts.ledger.clear();
+
+        let self_ref = JobRef {
+            job: JobId::from("self-ready"),
+            attempt: 1,
+        };
+        let self_job = budget_test_job(
+            &facts,
+            "review",
+            "self-ready",
+            "self-reservation",
+            JobState::Ready,
+            true,
+        );
+        let noncurrent_ref = JobRef {
+            job: JobId::from("same-stage-noncurrent-ready"),
+            attempt: 1,
+        };
+        let noncurrent_job = budget_test_job(
+            &facts,
+            "review",
+            "same-stage-noncurrent-ready",
+            "same-stage-noncurrent-reservation",
+            JobState::Ready,
+            false,
+        );
+        let launched_ref = JobRef {
+            job: JobId::from("same-stage-launched"),
+            attempt: 1,
+        };
+        let mut launched_job = budget_test_job(
+            &facts,
+            "review",
+            "same-stage-launched",
+            "same-stage-launched-reservation",
+            JobState::Launched(RuntimeEnvelope {
+                runtime_instance_id: "runtime".into(),
+                pid: 11,
+                process_start_time: 12,
+                process_group_id: 11,
+                nonce: "same-stage-launched".into(),
+            }),
+            false,
+        );
+        launched_job.last_runtime_envelope = match &launched_job.state {
+            JobState::Launched(envelope) => Some(envelope.clone()),
+            _ => unreachable!(),
+        };
+        let other_stage_ref = JobRef {
+            job: JobId::from("other-stage-ready"),
+            attempt: 1,
+        };
+        let other_stage_job = budget_test_job(
+            &facts,
+            "build",
+            "other-stage-ready",
+            "other-stage-reservation",
+            JobState::Ready,
+            false,
+        );
+        facts
+            .jobs
+            .extend([self_job, noncurrent_job, launched_job, other_stage_job]);
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("self-reservation"),
+            &self_ref,
+            1,
+            false,
+        );
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("same-stage-noncurrent-reservation"),
+            &noncurrent_ref,
+            2,
+            false,
+        );
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("same-stage-launched-reservation"),
+            &launched_ref,
+            3,
+            false,
+        );
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("other-stage-reservation"),
+            &other_stage_ref,
+            4,
+            false,
+        );
+        let mut validated = Vec::new();
+        for entry in &facts.ledger {
+            ledger_apply(&budget, &validated, entry).unwrap();
+            validated.push(entry.clone());
+        }
+
+        let counted = budget_ledger_for_stage_dispatch(&facts, &StageId::from("review"));
+        assert!(counted
+            .iter()
+            .all(|entry| entry.reservation != ReservationId::from("self-reservation")));
+        for reservation in [
+            "same-stage-noncurrent-reservation",
+            "same-stage-launched-reservation",
+            "other-stage-reservation",
+        ] {
+            assert!(counted
+                .iter()
+                .any(|entry| entry.reservation == ReservationId::from(reservation)));
+        }
+        assert_eq!(
+            budget
+                .limit
+                .0
+                .saturating_sub(independent_budget_commitment(&counted, &budget_id)),
+            1,
+            "only the current Ready job's full reservation account is excluded"
+        );
+
+        facts
+            .jobs
+            .iter_mut()
+            .find(|job| job.r#ref == self_ref)
+            .unwrap()
+            .current = false;
+        let noncurrent_counted = budget_ledger_for_stage_dispatch(&facts, &StageId::from("review"));
+        assert!(noncurrent_counted
+            .iter()
+            .any(|entry| entry.reservation == ReservationId::from("self-reservation")));
+        assert_eq!(
+            budget.limit.0.saturating_sub(independent_budget_commitment(
+                &noncurrent_counted,
+                &budget_id
+            )),
+            0,
+            "same-stage non-current Ready still consumes its Reserve"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn s7_2_budget_self_exclusion_property(
+            state_kind in 0u8..3,
+            current in any::<bool>(),
+            same_stage in any::<bool>(),
+            target_amount in 1u64..8,
+            other_ready_amount in 1u64..8,
+            launched_amount in 1u64..8,
+            other_stage_amount in 1u64..8,
+            reservation_suffix in 0u8..32,
+        ) {
+            use crate::budget::{ledger_apply, Budget, BudgetOwner, BudgetScope};
+            use crate::ids::{BudgetId, JobId, ReservationId};
+            use crate::job::{JobRef, JobState, RuntimeEnvelope};
+
+            let mut facts = development_facts("m3-budget-self-exclusion-property");
+            let budget_id = BudgetId::from(format!("m3-budget-property-{reservation_suffix}"));
+            let total = target_amount + other_ready_amount + launched_amount + other_stage_amount;
+            let budget = Budget::new(
+                budget_id.clone(),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(total),
+            ).unwrap();
+            facts.budgets.retain(|existing| existing.scope != BudgetScope::Claim);
+            facts.budgets.push(budget.clone());
+            facts.ledger.clear();
+
+            let target_state = match state_kind {
+                0 => JobState::Ready,
+                1 => JobState::Launched(RuntimeEnvelope {
+                    runtime_instance_id: "runtime".into(),
+                    pid: 31,
+                    process_start_time: 32,
+                    process_group_id: 31,
+                    nonce: "target-launched".into(),
+                }),
+                2 => JobState::Terminal { collected: true },
+                _ => unreachable!(),
+            };
+            let target_stage = if same_stage { "review" } else { "build" };
+            let target_id = format!("target-job-{reservation_suffix}");
+            let target_reservation = ReservationId::from(format!("target-reservation-{reservation_suffix}"));
+            let target_ref = JobRef { job: JobId::from(target_id.clone()), attempt: 1 };
+            let mut target = budget_test_job(
+                &facts,
+                target_stage,
+                &target_id,
+                target_reservation.as_ref(),
+                target_state,
+                current,
+            );
+            if let JobState::Launched(envelope) = &target.state {
+                target.last_runtime_envelope = Some(envelope.clone());
+            }
+
+            let noncurrent_ready_ref = JobRef { job: JobId::from("property-noncurrent-ready"), attempt: 1 };
+            let noncurrent_ready = budget_test_job(
+                &facts,
+                "review",
+                "property-noncurrent-ready",
+                "property-noncurrent-ready-reservation",
+                JobState::Ready,
+                false,
+            );
+            let launched_ref = JobRef { job: JobId::from("property-launched"), attempt: 1 };
+            let mut launched = budget_test_job(
+                &facts,
+                "review",
+                "property-launched",
+                "property-launched-reservation",
+                JobState::Launched(RuntimeEnvelope {
+                    runtime_instance_id: "runtime".into(),
+                    pid: 41,
+                    process_start_time: 42,
+                    process_group_id: 41,
+                    nonce: "property-launched".into(),
+                }),
+                false,
+            );
+            if let JobState::Launched(envelope) = &launched.state {
+                launched.last_runtime_envelope = Some(envelope.clone());
+            }
+            let other_stage_ref = JobRef { job: JobId::from("property-other-stage"), attempt: 1 };
+            let other_stage = budget_test_job(
+                &facts,
+                "build",
+                "property-other-stage",
+                "property-other-stage-reservation",
+                JobState::Ready,
+                false,
+            );
+            facts.jobs.extend([target, noncurrent_ready, launched, other_stage]);
+
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &target_reservation,
+                &target_ref,
+                target_amount,
+                state_kind == 2,
+            );
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &ReservationId::from("property-noncurrent-ready-reservation"),
+                &noncurrent_ready_ref,
+                other_ready_amount,
+                false,
+            );
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &ReservationId::from("property-launched-reservation"),
+                &launched_ref,
+                launched_amount,
+                false,
+            );
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &ReservationId::from("property-other-stage-reservation"),
+                &other_stage_ref,
+                other_stage_amount,
+                false,
+            );
+            let mut validated = Vec::new();
+            for entry in &facts.ledger {
+                ledger_apply(&budget, &validated, entry).unwrap();
+                validated.push(entry.clone());
+            }
+
+            let excluded = state_kind == 0 && current && same_stage;
+            let expected = facts.ledger.iter()
+                .filter(|entry| !(excluded && entry.reservation == target_reservation))
+                .cloned()
+                .collect::<Vec<_>>();
+            let actual = budget_ledger_for_stage_dispatch(&facts, &StageId::from("review"));
+            prop_assert_eq!(&actual, &expected);
+            let remaining = budget.limit.0.saturating_sub(independent_budget_commitment(&actual, &budget_id));
+            prop_assert_eq!(remaining, if excluded { target_amount } else { 0 });
+        }
     }
 
     #[test]
@@ -3281,6 +3726,24 @@ fn find_producers_inner(
     )
 }
 
+fn budget_ledger_for_stage_dispatch(
+    facts: &ClaimFacts,
+    stage: &StageId,
+) -> Vec<crate::budget::LedgerEntry> {
+    let current_stage_reservations = facts
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready && &job.stage == stage)
+        .map(|job| job.reservation.clone())
+        .collect::<BTreeSet<_>>();
+    facts
+        .ledger
+        .iter()
+        .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -3462,18 +3925,7 @@ pub(crate) fn apply_authorization(
                     budget.scope == BudgetScope::Claim
                         && budget.owner == BudgetOwner::Claim(facts.claim.id.clone())
                 });
-                let current_stage_reservations = facts
-                    .jobs
-                    .iter()
-                    .filter(|job| job.current && job.state == JobState::Ready && job.stage == stage)
-                    .map(|job| job.reservation.clone())
-                    .collect::<BTreeSet<_>>();
-                let budget_ledger = facts
-                    .ledger
-                    .iter()
-                    .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let budget_ledger = budget_ledger_for_stage_dispatch(facts, &stage);
                 if budget.map_or(true, |budget| {
                     balance(budget, &budget_ledger).remaining.0 < 1
                 }) {

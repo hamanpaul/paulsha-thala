@@ -2262,10 +2262,12 @@ mod tests {
         let mut facts = ClaimFactsBuilder::scenario_a();
         let stage_id = if matches!(
             failure.recovery(),
-            thala_domain::job::Recovery::Reassign
+            thala_domain::job::Recovery::Retry
+                | thala_domain::job::Recovery::Reassign
                 | thala_domain::job::Recovery::Semantic
-                | thala_domain::job::Recovery::Wait(thala_domain::job::WaitKind::RateLimit)
-        ) {
+                | thala_domain::job::Recovery::Wait(_)
+        ) || failure == FailureClass::Auth
+        {
             "review"
         } else {
             "unit-gate"
@@ -3370,12 +3372,12 @@ mod tests {
                 stage,
                 reason: ProduceReason::Retry,
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
         )));
         assert!(retry.actions().iter().any(|action| matches!(
             action,
             NextAction::ReadyJob(job)
-                if job.stage == StageId::from("unit-gate") && job.attempt == 2
+                if job.stage == StageId::from("review") && job.attempt == 2
         )));
 
         let reassign = continue_step(
@@ -3411,13 +3413,13 @@ mod tests {
         let capacity_facts = {
             let mut facts = stage_failure_facts(FailureClass::Capacity);
             facts.resources.running_jobs_global = facts.authorization.max_concurrent_jobs_global;
-            let review_stage = facts
+            let build_stage = facts
                 .plan
                 .as_ref()
                 .unwrap()
                 .stages
                 .iter()
-                .find(|stage| stage.id == StageId::from("review"))
+                .find(|stage| stage.id == StageId::from("build"))
                 .unwrap()
                 .clone();
             for index in 0..facts.authorization.max_concurrent_jobs_global {
@@ -3433,9 +3435,9 @@ mod tests {
                     job: JobId::from(format!("capacity-running-{index}")),
                     attempt: 1,
                 };
-                job.stage = review_stage.id.clone();
-                job.persona = review_stage.persona;
-                job.stage_contract_digest = review_stage.contract_digest();
+                job.stage = build_stage.id.clone();
+                job.persona = build_stage.persona;
+                job.stage_contract_digest = build_stage.contract_digest();
                 job.reservation = ReservationId::from(format!("capacity-reservation-{index}"));
                 job.state = JobState::Launched(envelope.clone());
                 job.last_runtime_envelope = Some(envelope);

@@ -54,6 +54,117 @@ fn facts() -> RediscoverFacts {
     }
 }
 
+fn table_6_2_expected(facts: &RediscoverFacts) -> Vec<RediscoverOutcome> {
+    use InspectOutcome as I;
+    use JobStateKind as S;
+    use RediscoverOutcome as O;
+
+    let mut matches = Vec::new();
+    let state = facts.sqlite_state;
+    let inspect = facts.inspect.unwrap_or(I::Unreadable);
+    let dead = matches!(inspect, I::Exited | I::ForeignProcess);
+    let envelope = facts
+        .runtime
+        .as_ref()
+        .map(|runtime| &runtime.envelope)
+        .or_else(|| {
+            (state == Some(S::Launched))
+                .then_some(facts.sqlite_envelope.as_ref())
+                .flatten()
+        });
+    let same_instance = envelope
+        .is_some_and(|envelope| envelope.runtime_instance_id == facts.current_runtime_instance_id);
+    let envelope_available = envelope.is_some();
+
+    // Table 6-2 rows in priority order. Rows 2 and 3 have the same outcome but
+    // remain separate predicates so the no-jobs alive/unreadable and dead cases
+    // are both exercised by the exhaustive product.
+    if state == Some(S::Terminal) {
+        matches.push(O::NoAction); // #1
+    }
+    if state.is_none() && matches!(inspect, I::Alive | I::Unreadable) {
+        matches.push(O::KeepForDoctor); // #2
+    }
+    if state.is_none() && dead {
+        matches.push(O::KeepForDoctor); // #3
+    }
+    if state == Some(S::Ready) && facts.runtime.is_none() && !facts.launch_present {
+        matches.push(if facts.runtime_dir_present {
+            O::AbandonUnlaunched
+        } else {
+            O::NoAction
+        }); // #4
+    }
+    if matches!(state, Some(S::Ready | S::Launched)) && envelope_available && inspect == I::Alive {
+        matches.push(if same_instance {
+            if state == Some(S::Ready) {
+                O::Adopt(envelope.unwrap().clone())
+            } else {
+                O::Reattach
+            }
+        } else {
+            O::KeepForDoctor
+        }); // #5
+    }
+    if matches!(state, Some(S::Ready | S::Launched))
+        && envelope_available
+        && inspect == I::Unreadable
+    {
+        matches.push(O::KeepForDoctor); // #7
+    }
+    if state == Some(S::Ready) && envelope_available && dead && same_instance {
+        matches.push(O::Adopt(envelope.unwrap().clone())); // #8
+    }
+    if state == Some(S::Launched)
+        && envelope_available
+        && dead
+        && same_instance
+        && facts.terminal_present
+        && facts.terminal_parseable
+    {
+        matches.push(O::Harvestable); // #9
+    }
+    if state == Some(S::Launched)
+        && envelope_available
+        && dead
+        && same_instance
+        && !(facts.terminal_present && facts.terminal_parseable)
+    {
+        matches.push(O::ExitedWithoutTerminal); // #10
+    }
+    if state == Some(S::Launched) && envelope_available && dead && !same_instance {
+        matches.push(O::ConfirmedAbsent); // #11
+    }
+    if state == Some(S::Ready) && envelope_available && dead && !same_instance {
+        matches.push(O::AbandonUnlaunched); // #12
+    }
+    if state == Some(S::Ready)
+        && facts.runtime.is_none()
+        && facts.launch_present
+        && facts.nonce_process_found == Some(true)
+    {
+        matches.push(O::KeepForDoctor); // #13
+    }
+    if state == Some(S::Ready)
+        && facts.runtime.is_none()
+        && facts.launch_present
+        && facts.nonce_process_found == Some(false)
+    {
+        matches.push(O::AbandonUnlaunched); // #14
+    }
+    if state == Some(S::Ready)
+        && facts.runtime.is_none()
+        && facts.launch_present
+        && facts.nonce_process_found.is_none()
+    {
+        matches.push(O::KeepForDoctor); // #15
+    }
+    if state == Some(S::Launched) && facts.runtime.is_none() && facts.sqlite_envelope.is_none() {
+        matches.push(O::KeepForDoctor); // #16
+    }
+    matches
+}
+
 #[test]
 fn c8_pure_inspect_outcome_table() {
     let rows = [
@@ -385,6 +496,79 @@ fn c8_rediscover_decision_exhaustive_table() {
         rediscover_decision(&unlisted_ready_without_runtime_dir.facts),
         RediscoverOutcome::NoAction
     );
+
+    let states = [
+        None,
+        Some(JobStateKind::Ready),
+        Some(JobStateKind::Launched),
+        Some(JobStateKind::Terminal),
+    ];
+    let inspect_values = [
+        None,
+        Some(InspectOutcome::Alive),
+        Some(InspectOutcome::Unreadable),
+        Some(InspectOutcome::Exited),
+        Some(InspectOutcome::ForeignProcess),
+    ];
+    let terminal_values = [(false, false), (true, false), (true, true)];
+    let nonce_values = [None, Some(false), Some(true)];
+    let mut matrix_cases = 0usize;
+    for state in states {
+        for runtime_dir_present in [false, true] {
+            for launch_present in [false, true] {
+                for runtime_kind in 0..3 {
+                    for (terminal_present, terminal_parseable) in terminal_values {
+                        for instance_matches in [false, true] {
+                            for inspect in inspect_values {
+                                for nonce_process_found in nonce_values {
+                                    let mut cell = facts();
+                                    cell.sqlite_state = state;
+                                    cell.runtime_dir_present = runtime_dir_present;
+                                    cell.launch_present = launch_present;
+                                    cell.terminal_present = terminal_present;
+                                    cell.terminal_parseable = terminal_parseable;
+                                    cell.current_runtime_instance_id = "current".into();
+                                    cell.inspect = inspect;
+                                    cell.nonce_process_found = nonce_process_found;
+                                    let instance = if instance_matches { "current" } else { "old" };
+                                    match runtime_kind {
+                                        0 => {
+                                            cell.runtime = None;
+                                            cell.sqlite_envelope = None;
+                                        }
+                                        1 => {
+                                            cell.runtime = Some(runtime(instance));
+                                            cell.sqlite_envelope = None;
+                                        }
+                                        2 => {
+                                            cell.runtime = None;
+                                            cell.sqlite_envelope = Some(envelope(instance));
+                                        }
+                                        _ => unreachable!(),
+                                    }
+
+                                    let expected_rows = table_6_2_expected(&cell);
+                                    assert_eq!(
+                                        expected_rows.len(),
+                                        1,
+                                        "each input must hit exactly one priority row: {cell:?}"
+                                    );
+                                    let expected = expected_rows
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or(RediscoverOutcome::KeepForDoctor);
+                                    let actual = rediscover_decision(&cell);
+                                    assert_eq!(actual, expected, "table cell {cell:?}");
+                                    matrix_cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(matrix_cases, 4_320, "complete Table 6-2 product");
 }
 
 #[test]
@@ -584,6 +768,16 @@ fn s17c_8_pure_runtime_instance_for_table() {
     assert!(new.runtime_instance_id[3..]
         .bytes()
         .all(|byte| byte.is_ascii_hexdigit()));
+
+    let (source_changed, created) =
+        runtime_instance_for(Some(&prev), RuntimeInstanceSource::Injected, "boot-1", 101);
+    assert!(
+        created,
+        "the source is part of the runtime-instance identity"
+    );
+    assert_eq!(source_changed.source, RuntimeInstanceSource::Injected);
+    assert_eq!(source_changed.epoch, "boot-1");
+    assert_ne!(source_changed.runtime_instance_id, prev.runtime_instance_id);
 
     let (same_key_later, created) =
         runtime_instance_for(None, RuntimeInstanceSource::BootEpoch, "boot-2", 999);

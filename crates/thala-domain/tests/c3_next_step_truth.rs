@@ -850,8 +850,10 @@ fn c3_1306_mechanical_failure_not_blocked() {
     assert!(!semantic.is_empty(), "fixture enumerates Semantic classes");
 
     for class in mechanical {
-        let stage_id = if matches!(class.recovery(), Recovery::Reassign)
-            || matches!(class, FailureClass::RateLimited)
+        let stage_id = if matches!(
+            class.recovery(),
+            Recovery::Retry | Recovery::Reassign | Recovery::Semantic
+        ) || matches!(class, FailureClass::RateLimited | FailureClass::Capacity)
         {
             "review"
         } else {
@@ -872,7 +874,7 @@ fn c3_1306_mechanical_failure_not_blocked() {
             .jobs
             .iter()
             .find(|job| job.stage == StageId::from(stage_id))
-            .expect("the failed unit-gate attempt is present");
+            .expect("the failed attempt is present on its non-gate recovery stage");
         assert!(step.trace.reconciled.applied_results.iter().any(|result| {
             result.binding.job == job.r#ref && result.outcome == JobOutcome::Failed(class)
         }));

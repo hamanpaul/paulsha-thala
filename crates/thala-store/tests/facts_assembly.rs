@@ -1131,15 +1131,19 @@ fn authorization_watermark_above_content_is_invalid_data() {
 
 #[test]
 fn running_jobs_from_other_claims_consume_global_capacity_independently() {
-    assert_other_claim_job_blocks_with_limits(1, 8);
+    assert_other_claim_job_blocks_with_limits(1, 8, false);
 }
 
 #[test]
 fn running_jobs_from_other_claims_consume_harness_subscription_capacity() {
-    assert_other_claim_job_blocks_with_limits(8, 1);
+    assert_other_claim_job_blocks_with_limits(8, 1, true);
 }
 
-fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_limit: u32) {
+fn assert_other_claim_job_blocks_with_limits(
+    global_limit: u32,
+    subscription_limit: u32,
+    mixed_gate_outputs: bool,
+) {
     let connection = open_in_memory().unwrap();
     let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
     seed.budgets.push(
@@ -1153,15 +1157,17 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
     );
     seed.authorization.max_concurrent_jobs_global = global_limit;
     seed.authorization.max_concurrent_jobs_per_subscription = subscription_limit;
-    seed.plan
-        .as_mut()
-        .unwrap()
-        .stages
-        .iter_mut()
-        .find(|stage| stage.id == StageId::from("unit-gate"))
-        .unwrap()
-        .outputs
-        .push(thala_domain::plan::StageOutput::Candidate);
+    if mixed_gate_outputs {
+        seed.plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .unwrap()
+            .outputs
+            .push(thala_domain::plan::StageOutput::Candidate);
+    }
     let baseline_git = facts_git_for_test(&seed);
     let baseline = derive_next_step(&seed, &baseline_git, &DeterministicFallback);
     let thala_domain::next_step::Derivation::Continue(baseline_step) = baseline else {

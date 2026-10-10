@@ -541,6 +541,8 @@ pub struct TerminalRecord {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub stragglers_killed: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_retry_after_secs: Option<u64>,
     pub observed_agent_model: Option<AgentModel>,
     pub payload: Option<serde_json::Value>,
     pub failure_markers: BTreeSet<crate::agent::FailureMarker>,

@@ -476,6 +476,38 @@ fn s7_5_missing_quota_recheck_is_available_quota_unknown() {
 }
 
 #[test]
+fn s7_5_launch_recheck_blocks_other_launch_pending_ready_on_same_stage() {
+    let mut facts = ClaimFactsBuilder::new("claim-launch-recheck-pending").build();
+    let job = ready_job(1);
+    facts.authorization.allowed_agent_models = vec![job.agent_model.clone()];
+
+    let mut other = ready_job(1);
+    other.r#ref.job = JobId::from("other-pending-job");
+    other.current = false;
+    let other_ref = other.r#ref.clone();
+    facts.jobs.push(other);
+    facts.launch_pending_jobs.insert(other_ref);
+
+    let recheck = launch_recheck_for(
+        &job,
+        &facts,
+        true,
+        true,
+        SkillSupport::Unknown,
+        JobIsolation::UidSeparated,
+        true,
+        true,
+        100,
+    );
+    assert!(!recheck.job_current);
+    assert_eq!(
+        recheck.may_launch(),
+        Err(vec![thala_domain::job::LaunchRefusal::JobNotCurrent]),
+        "same-stage launch_pending Ready is a hold even when it is non-current and has no higher attempt"
+    );
+}
+
+#[test]
 fn s7_2_stage_dispatch_holds_is_order_independent_and_ignores_decisions() {
     let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
     facts.current_runtime_instance_id = "runtime".into();
@@ -506,26 +538,64 @@ fn s7_2_stage_dispatch_holds_is_order_independent_and_ignores_decisions() {
 proptest! {
     #[test]
     fn s7_2_stage_dispatch_holds_ignores_any_decision_sequence_property(
-        reasons in prop::collection::vec("[a-zA-Z0-9 ]{0,32}", 0..32),
+        permutation_keys in prop::collection::vec(any::<u8>(), 11),
+        decision_tail in prop::collection::vec(0usize..11, 0..32),
     ) {
-        let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
-        facts.current_runtime_instance_id = "runtime".into();
-        let launched = launched_job(1);
-        facts.jobs.push(launched);
-        let expected = stage_dispatch_holds(&facts);
+        use thala_domain::decision::{Decision, DecisionKind};
 
-        facts.decisions = reasons.into_iter().enumerate().map(|(index, reason)| {
-            thala_domain::decision::Decision {
-                id: format!("decision-{index}").into(),
-                claim: Some(facts.claim.id.clone()),
-                kind: thala_domain::decision::DecisionKind::BlockedResolved {
-                    reason_resolved: reason,
-                },
-                seq: thala_domain::ids::Seq(index as u64 + 1),
-            }
-        }).collect();
+        let decision_kinds: Vec<DecisionKind> = [
+            serde_json::json!({"final_approval":{"work_diff":"diff","spec_version":1,"source_candidate":"candidate"}}),
+            serde_json::json!({"derived_approval":{"original":"old-decision","new_source":"candidate","resolution_diff":"d1d0f4c1d55f5a09188c68e883bf74e337ef2557414c9579f3862071a6a73dab","reviewer_evidence":"evidence","judgment":"judgment","authorization_version":1}}),
+            serde_json::json!({"reject":{"reason":"rejected"}}),
+            serde_json::json!({"spec_adopted":{"spec":{"spec_id":"spec","version":1},"derived_from":null}}),
+            serde_json::json!({"plan_adopted":{"plan":"plan","revision":1,"plan_review":null}}),
+            serde_json::json!({"authorization_changed":{"version":1}}),
+            serde_json::json!({"child_claim_authorized":{"child":"child","name":"child-name"}}),
+            serde_json::json!({"candidate_selected":{"selected":"candidate","considered":["candidate"],"selection_evidence":["evidence"],"spec_version":1}}),
+            serde_json::json!({"candidate_not_retained":{"commit":"commit","job":{"job":"candidate-job","attempt":1},"reason":"not retained"}}),
+            serde_json::json!({"blocked_resolved":{"reason_resolved":"resolved"}}),
+            serde_json::json!({"finding_disposition_override":{"evidence":"evidence","finding":"finding","disposition":"repair"}}),
+        ]
+        .into_iter()
+        .map(|wire| serde_json::from_value(wire).unwrap())
+        .collect();
+        prop_assert_eq!(decision_kinds.len(), 11);
 
-        prop_assert_eq!(stage_dispatch_holds(&facts), expected);
+        let mut bases = Vec::new();
+        let mut launched_facts = ClaimFactsBuilder::new("claim-capacity-launched").build();
+        launched_facts.current_runtime_instance_id = "runtime".into();
+        launched_facts.jobs.push(launched_job(1));
+        bases.push(launched_facts);
+
+        for current in [true, false] {
+            let mut pending_facts = ClaimFactsBuilder::new("claim-capacity-pending").build();
+            let mut pending = ready_job(1);
+            pending.current = current;
+            let pending_ref = pending.r#ref.clone();
+            pending_facts.jobs.push(pending);
+            pending_facts.launch_pending_jobs.insert(pending_ref);
+            bases.push(pending_facts);
+        }
+
+        let mut ordered_indices = (0..decision_kinds.len())
+            .map(|index| (permutation_keys[index], index))
+            .collect::<Vec<_>>();
+        ordered_indices.sort();
+        let ordered_indices = ordered_indices.into_iter().map(|(_, index)| index).collect::<Vec<_>>();
+
+        for mut facts in bases {
+            let expected = stage_dispatch_holds(&facts);
+            let all_indices = ordered_indices.iter().copied().chain(decision_tail.iter().copied());
+            facts.decisions = all_indices.enumerate().map(|(seq, kind_index)| {
+                Decision {
+                    id: format!("decision-{seq}").into(),
+                    claim: Some(facts.claim.id.clone()),
+                    kind: decision_kinds[kind_index].clone(),
+                    seq: thala_domain::ids::Seq(seq as u64 + 1),
+                }
+            }).collect();
+            prop_assert_eq!(stage_dispatch_holds(&facts), expected);
+        }
     }
 }
 
@@ -1101,6 +1171,26 @@ fn s7_2_reconcile_prefers_actual_binding_and_rewrites_only_attempt() {
         conflict.effective_actions.as_slice(),
         [NextAction::Blocked { .. }]
     ));
+
+    let mut neutral_first = ready(7);
+    neutral_first.agent_model.model = "neutral-first-binding".into();
+    let mut neutral_second = neutral_first.clone();
+    neutral_second.agent_model.model = "neutral-second-binding".into();
+    let conflicting_neutral = reconcile_pending_ready(
+        &facts,
+        &waiting,
+        &[
+            NextAction::ReadyJob(neutral_first),
+            NextAction::ReadyJob(neutral_second),
+        ],
+    );
+    assert!(conflicting_neutral.keep_pending.is_empty());
+    assert_eq!(conflicting_neutral.supersede, vec![pending.r#ref]);
+    assert!(conflicting_neutral.dispatch.is_empty());
+    assert_eq!(
+        conflicting_neutral.effective_actions, waiting,
+        "two binding-different neutral ReadyJobs leave no safe candidate"
+    );
 }
 
 fn derived_actions(facts: &thala_domain::facts::ClaimFacts) -> Vec<NextAction> {
@@ -1769,7 +1859,7 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
     facts.resources.subscriptions[0].cli_present = false;
     let unrelated = thala_domain::resource::SubscriptionAvailability {
         subscription: "codex-backup".into(),
-        agent_model: backup,
+        agent_model: backup.clone(),
         weekly_remaining_pct: Some(5),
         five_hour_exhausted: true,
         rate_limited_retry_after_secs: Some(60),
@@ -1781,6 +1871,46 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
         valid_until_unix: Some(150),
     };
     facts.resources.subscriptions.push(unrelated.clone());
+    let weekly_at_threshold = thala_domain::resource::SubscriptionAvailability {
+        subscription: "codex-weekly-threshold".into(),
+        agent_model: pending_model.clone(),
+        weekly_remaining_pct: Some(10),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(900),
+        five_hour_reset_unix: None,
+        observed_unix: Some(800),
+        valid_until_unix: Some(1_000),
+    };
+    facts
+        .resources
+        .subscriptions
+        .push(weekly_at_threshold.clone());
+
+    for (id, state) in [
+        ("other-ready", JobState::Ready),
+        (
+            "other-launched",
+            JobState::Launched(RuntimeEnvelope {
+                runtime_instance_id: "runtime".into(),
+                pid: 21,
+                process_start_time: 22,
+                process_group_id: 21,
+                nonce: "other-launched".into(),
+            }),
+        ),
+        ("other-terminal", JobState::Terminal { collected: true }),
+    ] {
+        let mut job = ready_job(1);
+        job.r#ref.job = JobId::from(id);
+        job.stage = StageId::from(id);
+        job.agent_model = backup.clone();
+        job.current = false;
+        job.state = state;
+        facts.jobs.push(job);
+    }
     let original_ledger = facts.ledger.clone();
     let neutral = capacity_neutral_facts(&facts);
 
@@ -1802,7 +1932,23 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
     assert_eq!(neutral_pending.valid_until_unix, None);
     assert!(!neutral_pending.credential_ok);
     assert!(!neutral_pending.cli_present);
-    assert_eq!(neutral.resources.subscriptions[1], unrelated);
+    let neutral_threshold = neutral
+        .resources
+        .subscriptions
+        .iter()
+        .find(|value| value.subscription == weekly_at_threshold.subscription)
+        .unwrap();
+    assert_eq!(neutral_threshold.weekly_remaining_pct, Some(10));
+    let neutral_unrelated = neutral
+        .resources
+        .subscriptions
+        .iter()
+        .find(|value| value.subscription == unrelated.subscription)
+        .unwrap();
+    assert_eq!(
+        neutral_unrelated, &unrelated,
+        "non-current Ready, Launched, and Terminal jobs do not make their model quota-neutral"
+    );
 }
 
 #[test]

@@ -17,11 +17,12 @@ use thala_domain::digest::Digest;
 use thala_domain::evidence::{EvidenceVerdict, Finding, FindingDisposition};
 use thala_domain::gate::GateIdentity;
 use thala_domain::ids::{
-    BudgetId, BuildId, ClaimId, CommitId, DecisionId, JobId, NonEmptyString, Seq, StageId, TreeId,
+    BudgetId, BuildId, ClaimId, CommitId, DecisionId, JobId, NonEmptyString, ReservationId, Seq,
+    StageId, TreeId,
 };
 use thala_domain::job::{
-    CancelIntent, CancelReason, FailureClass, JobIsolation, JobOutcome, JobRef, JobState,
-    LaunchKind, LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord, Shell,
+    CancelIntent, CancelReason, FailureClass, InputManifest, Job, JobIsolation, JobOutcome, JobRef,
+    JobState, LaunchKind, LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord, Shell,
     TerminalRecord, WorkspaceCheckFacts,
 };
 use thala_domain::next_step::{derive_next_step, Derivation};
@@ -99,6 +100,17 @@ fn build_location() -> BuildLocationFacts {
     }
 }
 
+fn harness_build_location(launch: &LaunchRecord) -> BuildLocationFacts {
+    let mut facts = build_location();
+    facts.gate_job = false;
+    facts.mutating_job = launch.persona == Persona::Builder;
+    facts.runner = None;
+    facts.executed_artifacts = None;
+    facts.gate_build_succeeded = None;
+    facts.artifacts_verified = None;
+    facts
+}
+
 fn launch(kind: LaunchKind) -> LaunchRecord {
     let job = JobRef {
         job: JobId::from("m3-job"),
@@ -171,6 +183,7 @@ fn terminal(launch: &LaunchRecord) -> thala_domain::job::TerminalRecord {
         exit_code: Some(0),
         timed_out: false,
         stragglers_killed: 0,
+        rate_limit_retry_after_secs: None,
         observed_agent_model: matches!(launch.kind, LaunchKind::Harness)
             .then(|| launch.agent_model.clone()),
         payload: None,
@@ -407,6 +420,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
         &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
         &BTreeSet::new(),
         100,
+        None,
     )
     .unwrap();
     assert_eq!(weekly.weekly_remaining_pct, Some(0));
@@ -426,6 +440,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
         &JobOutcome::Failed(FailureClass::ModelUnavailable),
         &BTreeSet::from([FailureMarker::FiveHourExhausted]),
         100,
+        None,
     )
     .unwrap();
     assert!(five_hour.five_hour_exhausted);
@@ -437,6 +452,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
         &JobOutcome::Failed(FailureClass::Auth),
         &BTreeSet::new(),
         100,
+        None,
     );
     assert_eq!(
         auth, None,
@@ -450,6 +466,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
             },
             &BTreeSet::new(),
             100,
+            None,
         ),
         None
     );
@@ -465,6 +482,7 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
         &BTreeSet::new(),
         observed_unix,
+        None,
     )
     .unwrap();
     assert_eq!(weekly_exhausted.weekly_remaining_pct, Some(0));
@@ -477,6 +495,7 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::WeeklyQuotaLow),
         &BTreeSet::from([FailureMarker::WeeklyQuotaLow]),
         observed_unix,
+        None,
     )
     .unwrap();
     assert_eq!(weekly_low.weekly_remaining_pct, Some(9));
@@ -489,6 +508,7 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::ModelUnavailable),
         &BTreeSet::from([FailureMarker::FiveHourExhausted]),
         observed_unix,
+        None,
     )
     .unwrap();
     assert!(five_hour.five_hour_exhausted);
@@ -501,6 +521,7 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::RateLimited),
         &BTreeSet::from([FailureMarker::RateLimited]),
         observed_unix,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -515,20 +536,28 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::RateLimited),
         &BTreeSet::from([FailureMarker::RateLimited]),
         observed_unix,
+        Some(30),
     )
     .unwrap();
     assert_eq!(rate_limited_with_retry.observed_unix, Some(observed_unix));
     assert_eq!(
         rate_limited_with_retry.rate_limited_retry_after_secs,
-        Some(3600)
+        Some(30)
     );
-    assert_eq!(rate_limited_with_retry.valid_until_unix, Some(3700));
+    assert_eq!(rate_limited_with_retry.valid_until_unix, Some(130));
+    assert_eq!(
+        effective_availability(&rate_limited_with_retry, observed_unix + 31)
+            .rate_limited_retry_after_secs,
+        None,
+        "31 seconds after retry-after, the expired observation is unknown"
+    );
 
     let unchanged = quota_after_job(
         &rate_limited_with_retry,
         &JobOutcome::Failed(FailureClass::RateLimited),
         &BTreeSet::from([FailureMarker::RateLimited]),
         observed_unix,
+        Some(30),
     );
     assert_eq!(unchanged, None);
 
@@ -539,6 +568,7 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
         &BTreeSet::new(),
         observed_unix,
+        None,
     )
     .unwrap();
     assert_eq!(weekly_after_short_retry.rate_limited_retry_after_secs, None);
@@ -1219,6 +1249,7 @@ fn s11_3_m3_runtime_records_round_trip_and_deny_unknown_fields() {
     assert_record_round_trip_and_reject_unknown(&runtime);
 
     let mut terminal = terminal(&harness_launch);
+    terminal.rate_limit_retry_after_secs = Some(30);
     terminal.build_location = Some(build_location());
     terminal.workspace_check = Some(WorkspaceCheckFacts {
         head_branch: None,
@@ -1229,6 +1260,14 @@ fn s11_3_m3_runtime_records_round_trip_and_deny_unknown_fields() {
         seed_digests_after: BTreeMap::new(),
     });
     assert_record_round_trip_and_reject_unknown(&terminal);
+
+    let mut legacy_terminal = serde_json::to_value(&terminal).unwrap();
+    legacy_terminal
+        .as_object_mut()
+        .unwrap()
+        .remove("rate_limit_retry_after_secs");
+    let decoded_legacy: TerminalRecord = serde_json::from_value(legacy_terminal).unwrap();
+    assert_eq!(decoded_legacy.rate_limit_retry_after_secs, None);
 
     assert_eq!(
         serde_json::to_value(thala_domain::projection::DoctorKind::CredentialNotCopied).unwrap(),
@@ -1864,18 +1903,146 @@ fn job_result_from_terminal_7_4_1_priority_table() {
 
     let mut missing_workspace_check = terminal(&harness);
     missing_workspace_check.workspace_check = None;
+    let missing_workspace_result = result_for(
+        &harness,
+        &runtime,
+        Some(&missing_workspace_check),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        missing_workspace_result.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+
+    let mut reviewer = launch(LaunchKind::Harness);
+    reviewer.persona = Persona::Reviewer;
+    let mut reviewer_missing_head_commit = terminal(&reviewer).workspace_check.unwrap();
+    reviewer_missing_head_commit.head_commit = None;
+    assert_eq!(
+        workspace_violation(
+            &reviewer,
+            Some(&reviewer_missing_head_commit),
+            &BTreeSet::new()
+        ),
+        None,
+        "reviewers do not apply the builder-only missing HEAD check"
+    );
+    let mut reviewer_non_descendant = terminal(&reviewer).workspace_check.unwrap();
+    reviewer_non_descendant.head_descends_from_launch = false;
+    assert_eq!(
+        workspace_violation(&reviewer, Some(&reviewer_non_descendant), &BTreeSet::new()),
+        None,
+        "HEAD ancestry is only checked for builders"
+    );
+    let reviewer_runtime = make_runtime_record(&reviewer);
+    let mut missing_reviewer_check = terminal(&reviewer);
+    missing_reviewer_check.workspace_check = None;
     assert_eq!(
         result_for(
-            &harness,
-            &runtime,
-            Some(&missing_workspace_check),
+            &reviewer,
+            &reviewer_runtime,
+            Some(&missing_reviewer_check),
             None,
-            &empty,
+            &BTreeSet::new(),
             true,
-            &[]
+            &[],
         )
         .outcome,
-        JobOutcome::Failed(FailureClass::BranchMutation)
+        JobOutcome::Failed(FailureClass::OutputInvalid),
+        "a reviewer with a worktree also requires workspace measurement"
+    );
+    let mut reviewer_unregistered_worktree = terminal(&reviewer);
+    reviewer_unregistered_worktree
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .worktrees_after
+        .insert("new-unregistered-reviewer-worktree".into());
+    assert_eq!(
+        result_for(
+            &reviewer,
+            &reviewer_runtime,
+            Some(&reviewer_unregistered_worktree),
+            None,
+            &BTreeSet::new(),
+            true,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::BranchMutation),
+        "unregistered worktrees are forbidden for reviewers too"
+    );
+    let mut reviewer_seed_changed = terminal(&reviewer);
+    reviewer_seed_changed
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .seed_digests_after
+        .insert("seed".into(), Digest([8; 32]));
+    assert_eq!(
+        result_for(
+            &reviewer,
+            &reviewer_runtime,
+            Some(&reviewer_seed_changed),
+            None,
+            &BTreeSet::new(),
+            true,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::InputMutation),
+        "seed changes are forbidden for reviewers too"
+    );
+    let mut gate_missing_head_commit = terminal(&launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([6; 32])),
+        command: "cargo test".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    }))
+    .workspace_check
+    .unwrap();
+    gate_missing_head_commit.head_commit = None;
+    let gate = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([6; 32])),
+        command: "cargo test".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    assert_eq!(
+        workspace_violation(&gate, Some(&gate_missing_head_commit), &BTreeSet::new()),
+        None,
+        "gates do not apply the builder-only missing HEAD check"
+    );
+    let mut gate_non_descendant = terminal(&gate).workspace_check.unwrap();
+    gate_non_descendant.head_descends_from_launch = false;
+    assert_eq!(
+        workspace_violation(&gate, Some(&gate_non_descendant), &BTreeSet::new()),
+        None,
+        "gate HEAD ancestry is not a builder invariant"
+    );
+
+    let mut planner = launch(LaunchKind::Harness);
+    planner.worktree_path = None;
+    let mut planner_terminal = terminal(&planner);
+    planner_terminal.workspace_check = None;
+    assert_eq!(
+        result_for(
+            &planner,
+            &make_runtime_record(&planner),
+            Some(&planner_terminal),
+            None,
+            &empty,
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null
+        },
+        "jobs without worktrees do not require workspace measurements"
     );
 
     let mut failure_without_identity = terminal(&harness);
@@ -2036,6 +2203,419 @@ fn job_result_from_terminal_7_4_1_priority_table() {
             expected
         );
     }
+}
+
+#[test]
+fn job_result_from_terminal_priority_rows_preserve_only_matching_actual_build() {
+    let empty = BTreeSet::new();
+    let mut builder = launch(LaunchKind::Harness);
+    let runtime = make_runtime_record(&builder);
+    let measured = harness_build_location(&builder);
+    let expected_build = actual_build_from_location(&measured).unwrap();
+
+    let no_terminal_timeout = result_for(
+        &builder,
+        &runtime,
+        None,
+        Some(&CancelIntent {
+            job: builder.job.clone(),
+            reason: CancelReason::Timeout,
+            detail: NonEmptyString::new("timeout").unwrap(),
+            origin: thala_domain::decision::DecisionOrigin::Core,
+        }),
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(no_terminal_timeout.binding.actual_build, None, "row 1");
+    assert_eq!(
+        result_for(&builder, &runtime, None, None, &empty, true, &[])
+            .binding
+            .actual_build,
+        None,
+        "row 2"
+    );
+
+    let mut missing_workspace = terminal(&builder);
+    missing_workspace.build_location = Some(measured.clone());
+    missing_workspace.workspace_check = None;
+    let row_3 = result_for(
+        &builder,
+        &runtime,
+        Some(&missing_workspace),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        row_3.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+    assert_eq!(row_3.binding.actual_build, Some(expected_build));
+
+    let mut timeout = terminal(&builder);
+    timeout.build_location = Some(measured.clone());
+    timeout.timed_out = true;
+    let row_4 = result_for(&builder, &runtime, Some(&timeout), None, &empty, true, &[]);
+    assert_eq!(row_4.outcome, JobOutcome::Failed(FailureClass::Timeout));
+    assert_eq!(row_4.binding.actual_build, Some(expected_build));
+
+    let mut skills_changed = terminal(&builder);
+    skills_changed.build_location = Some(measured.clone());
+    skills_changed
+        .skills_after
+        .push(("changed".into(), Digest([9; 32])));
+    let row_5 = result_for(
+        &builder,
+        &runtime,
+        Some(&skills_changed),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        row_5.outcome,
+        JobOutcome::Failed(FailureClass::InputMutation)
+    );
+    assert_eq!(row_5.binding.actual_build, Some(expected_build));
+
+    let mut workspace_changed = terminal(&builder);
+    workspace_changed.build_location = Some(measured.clone());
+    workspace_changed
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .head_descends_from_launch = false;
+    let row_6 = result_for(
+        &builder,
+        &runtime,
+        Some(&workspace_changed),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        row_6.outcome,
+        JobOutcome::Failed(FailureClass::BranchMutation)
+    );
+    assert_eq!(row_6.binding.actual_build, Some(expected_build));
+
+    let gate = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([6; 32])),
+        command: "cargo test --tests".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    let gate_runtime = make_runtime_record(&gate);
+    let mut gate_missing_workspace = terminal(&gate);
+    gate_missing_workspace.workspace_check = None;
+    assert_eq!(
+        result_for(
+            &gate,
+            &gate_runtime,
+            Some(&gate_missing_workspace),
+            None,
+            &empty,
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid),
+        "a gate with a worktree also requires workspace measurement"
+    );
+    let mut gate_terminal = terminal(&gate);
+    gate_terminal.build_location = Some(build_location());
+    let row_7 = result_for(
+        &gate,
+        &gate_runtime,
+        Some(&gate_terminal),
+        None,
+        &empty,
+        false,
+        &[],
+    );
+    assert_eq!(
+        row_7.outcome,
+        JobOutcome::Completed {
+            payload: serde_json::Value::Null
+        }
+    );
+    assert_eq!(
+        row_7.binding.actual_build,
+        actual_build_from_location(&build_location())
+    );
+
+    let mut auth_failure = terminal(&builder);
+    auth_failure.build_location = Some(harness_build_location(&builder));
+    auth_failure.exit_code = Some(1);
+    auth_failure.failure_markers = BTreeSet::from([FailureMarker::AuthRequired]);
+    let row_8 = result_for(
+        &builder,
+        &runtime,
+        Some(&auth_failure),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(row_8.outcome, JobOutcome::Failed(FailureClass::Auth));
+    assert_eq!(row_8.binding.actual_build, Some(expected_build));
+
+    let mut missing_identity = terminal(&builder);
+    missing_identity.build_location = Some(harness_build_location(&builder));
+    missing_identity.observed_agent_model = None;
+    let row_9 = result_for(
+        &builder,
+        &runtime,
+        Some(&missing_identity),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        row_9.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(row_9.binding.actual_build, Some(expected_build));
+
+    let mut missing_required = terminal(&builder);
+    missing_required.build_location = Some(harness_build_location(&builder));
+    missing_required.skill_usage_reported = true;
+    let row_10 = result_for(
+        &builder,
+        &runtime,
+        Some(&missing_required),
+        None,
+        &BTreeSet::from([Digest([4; 32])]),
+        true,
+        &[],
+    );
+    assert_eq!(
+        row_10.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(row_10.binding.actual_build, Some(expected_build));
+
+    let mut invalid_skill = terminal(&builder);
+    invalid_skill.build_location = Some(harness_build_location(&builder));
+    invalid_skill.used_skills = vec![("not-materialized".into(), Digest([8; 32]))];
+    invalid_skill.skill_usage_reported = true;
+    let row_11 = result_for(
+        &builder,
+        &runtime,
+        Some(&invalid_skill),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        row_11.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+    assert_eq!(row_11.binding.actual_build, Some(expected_build));
+
+    let mut successful_payload = terminal(&builder);
+    successful_payload.build_location = Some(harness_build_location(&builder));
+    successful_payload.payload = Some(serde_json::json!({"ok": true}));
+    let row_12 = result_for(
+        &builder,
+        &runtime,
+        Some(&successful_payload),
+        None,
+        &empty,
+        false,
+        &[],
+    );
+    assert_eq!(
+        row_12.outcome,
+        JobOutcome::Completed {
+            payload: serde_json::json!({"ok": true})
+        }
+    );
+    assert_eq!(row_12.binding.actual_build, Some(expected_build));
+
+    let mut mismatched_measurement = measured;
+    mismatched_measurement.mutating_job = false;
+    let mut mismatch_timed_out = terminal(&builder);
+    mismatch_timed_out.build_location = Some(mismatched_measurement.clone());
+    mismatch_timed_out.timed_out = true;
+    let mismatch_timeout = result_for(
+        &builder,
+        &runtime,
+        Some(&mismatch_timed_out),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        mismatch_timeout.outcome,
+        JobOutcome::Failed(FailureClass::Timeout)
+    );
+    assert_eq!(mismatch_timeout.binding.actual_build, None);
+
+    let mut mismatch_skills = terminal(&builder);
+    mismatch_skills.build_location = Some(mismatched_measurement.clone());
+    mismatch_skills
+        .skills_after
+        .push(("changed".into(), Digest([9; 32])));
+    let mismatch_input = result_for(
+        &builder,
+        &runtime,
+        Some(&mismatch_skills),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        mismatch_input.outcome,
+        JobOutcome::Failed(FailureClass::InputMutation)
+    );
+    assert_eq!(mismatch_input.binding.actual_build, None);
+
+    let mut mismatch_workspace = terminal(&builder);
+    mismatch_workspace.build_location = Some(mismatched_measurement);
+    mismatch_workspace
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .head_descends_from_launch = false;
+    let mismatch_branch = result_for(
+        &builder,
+        &runtime,
+        Some(&mismatch_workspace),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        mismatch_branch.outcome,
+        JobOutcome::Failed(FailureClass::BranchMutation)
+    );
+    assert_eq!(mismatch_branch.binding.actual_build, None);
+
+    let mut runner_mismatch = terminal(&gate);
+    let mut changed_runner = build_location();
+    changed_runner.runner = Some(GateRunnerKind::WorktreeExec);
+    changed_runner.executed_artifacts = Some(vec![ExecutedArtifact {
+        path: "tests/gate.py".into(),
+        digest: Digest([7; 32]),
+        unchanged_after_run: true,
+    }]);
+    changed_runner.gate_build_succeeded = None;
+    runner_mismatch.build_location = Some(changed_runner);
+    let runner_mismatch_result = result_for(
+        &gate,
+        &gate_runtime,
+        Some(&runner_mismatch),
+        None,
+        &empty,
+        false,
+        &[],
+    );
+    assert_eq!(
+        runner_mismatch_result.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(runner_mismatch_result.binding.actual_build, None);
+
+    let mut gate_flag_mismatch = terminal(&gate);
+    let mut changed_gate_kind = build_location();
+    changed_gate_kind.gate_job = false;
+    gate_flag_mismatch.build_location = Some(changed_gate_kind);
+    let gate_flag_result = result_for(
+        &gate,
+        &gate_runtime,
+        Some(&gate_flag_mismatch),
+        None,
+        &empty,
+        false,
+        &[],
+    );
+    assert_eq!(
+        gate_flag_result.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(gate_flag_result.binding.actual_build, None);
+
+    let mut harness_gate_flag_mismatch = terminal(&builder);
+    let mut changed_harness_flag = harness_build_location(&builder);
+    changed_harness_flag.gate_job = true;
+    harness_gate_flag_mismatch.build_location = Some(changed_harness_flag);
+    let harness_gate_flag_result = result_for(
+        &builder,
+        &runtime,
+        Some(&harness_gate_flag_mismatch),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        harness_gate_flag_result.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(harness_gate_flag_result.binding.actual_build, None);
+
+    builder.persona = Persona::Reviewer;
+    let mut reviewer_input = InputManifest {
+        skill_list_digest: Digest([3; 32]),
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    let reviewer_location = harness_build_location(&builder);
+    let reviewer_build = actual_build_from_location(&reviewer_location).unwrap();
+    reviewer_input.expected_build = Some(reviewer_build);
+    builder.input_manifest_digest = reviewer_input.digest();
+    let reviewer_runtime = make_runtime_record(&builder);
+    let mut reviewer_terminal = terminal(&builder);
+    reviewer_terminal.build_location = Some(reviewer_location);
+    reviewer_terminal.timed_out = true;
+    let reviewer_timeout = result_for(
+        &builder,
+        &reviewer_runtime,
+        Some(&reviewer_terminal),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        reviewer_timeout.outcome,
+        JobOutcome::Failed(FailureClass::Timeout)
+    );
+    assert_eq!(reviewer_timeout.binding.actual_build, Some(reviewer_build));
+    let reviewer_job = Job {
+        r#ref: builder.job.clone(),
+        claim: builder.claim.clone(),
+        stage: builder.stage.clone(),
+        persona: builder.persona,
+        agent_model: builder.agent_model.clone(),
+        shell: builder.shell,
+        stage_contract_digest: builder.stage_contract_digest,
+        input: reviewer_input,
+        reservation: ReservationId::from("reviewer-timeout-reservation"),
+        generation: 0,
+        state: JobState::Launched(reviewer_runtime.envelope.clone()),
+        last_runtime_envelope: Some(reviewer_runtime.envelope.clone()),
+        current: true,
+    };
+    assert_eq!(
+        harvest_acceptance(&reviewer_job, &reviewer_timeout),
+        thala_domain::job::ResultAcceptance::Applied,
+        "a measured current reviewer timeout remains applicable for its expected build"
+    );
 }
 
 #[test]

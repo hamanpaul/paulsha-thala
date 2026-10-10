@@ -460,8 +460,9 @@ pub fn workspace_violation(
     registered_worktrees: &BTreeSet<String>,
 ) -> Option<FailureClass> {
     let Some(check) = check else {
-        return (launch.persona == crate::persona::Persona::Builder)
-            .then_some(FailureClass::BranchMutation);
+        return (launch.persona == crate::persona::Persona::Builder
+            && launch.worktree_path.is_some())
+        .then_some(FailureClass::BranchMutation);
     };
     if launch.persona == crate::persona::Persona::Builder
         && (check.head_branch != check.registered_branch
@@ -567,11 +568,19 @@ pub fn job_result_from_terminal(
                 .as_ref()
                 .is_some_and(|facts| !build_facts_match_launch(launch, facts));
             used_skills = t.used_skills.clone();
-            if matches!(launch.kind, LaunchKind::Gate { .. })
-                && t.build_location
+            actual_build = if build_facts_mismatch {
+                None
+            } else {
+                t.build_location
                     .as_ref()
-                    .is_some_and(|facts| facts.gate_build_succeeded == Some(false))
-                && t.exit_code == Some(0)
+                    .and_then(actual_build_from_location)
+            };
+            if (launch.worktree_path.is_some() && t.workspace_check.is_none())
+                || (matches!(launch.kind, LaunchKind::Gate { .. })
+                    && t.build_location
+                        .as_ref()
+                        .is_some_and(|facts| facts.gate_build_succeeded == Some(false))
+                    && t.exit_code == Some(0))
             {
                 invalid()
             } else if t.timed_out {
@@ -585,18 +594,10 @@ pub fn job_result_from_terminal(
             } else if build_facts_mismatch {
                 JobOutcome::Failed(FailureClass::ContractViolation)
             } else if matches!(launch.kind, LaunchKind::Gate { .. }) {
-                actual_build = t
-                    .build_location
-                    .as_ref()
-                    .and_then(actual_build_from_location);
                 JobOutcome::Completed {
                     payload: serde_json::Value::Null,
                 }
             } else {
-                actual_build = t
-                    .build_location
-                    .as_ref()
-                    .and_then(actual_build_from_location);
                 let failure = classify_failure(&HarnessFailureFacts {
                     exit_code: t.exit_code,
                     timed_out: t.timed_out,
@@ -782,6 +783,7 @@ pub fn quota_after_job(
     outcome: &JobOutcome,
     markers: &BTreeSet<FailureMarker>,
     observed_unix: u64,
+    retry_after_secs: Option<u64>,
 ) -> Option<SubscriptionAvailability> {
     let mut updated = prev.clone();
     updated.weekly_remaining_pct = None;
@@ -798,7 +800,7 @@ pub fn quota_after_job(
         JobOutcome::Failed(FailureClass::RateLimited)
             if markers.contains(&FailureMarker::RateLimited) =>
         {
-            updated.rate_limited_retry_after_secs = Some(3600);
+            updated.rate_limited_retry_after_secs = Some(retry_after_secs.unwrap_or(3600));
         }
         JobOutcome::Failed(FailureClass::ModelUnavailable)
             if markers.contains(&FailureMarker::FiveHourExhausted) =>

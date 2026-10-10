@@ -8,7 +8,7 @@
   "markers": [],
   "models": [],
   "model_aliases": [],
-  "launch_argv": ["-p", "{prompt}", "--model", "{model}", "--output-format", "json"],
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "json"],
   "identity_pointer": null,
   "skill_support": "unknown",
   "skill_usage_reporting": false,

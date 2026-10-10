@@ -9,7 +9,7 @@
   "markers": [],
   "models": ["gpt-6-luna", "gpt-6-astra"],
   "model_aliases": [],
-  "launch_argv": ["exec", "-m", "{model}", "--json", "{prompt}"],
+  "launch_argv": ["exec", "-m", "{model}", "--json"],
   "identity_pointer": null,
   "skill_support": "unknown",
   "skill_usage_reporting": false,

@@ -11,4 +11,3 @@
 - 建立 `paulsha-thala` repo 骨架：conventions 1.0.17、Rust CI（Linux fmt/clippy/test＋Windows runner）、計畫 v0.3.10 與 M1 規格放在 `docs/`。
 - 完成 M1 核心交付：`thala-domain`、`thala-store`、`thala-testkit` 三個 crate；V1～V8、SQLite append-only store、typed workflow、下一步推導、C1／C3／C7／C9 fixtures、失效矩陣與 Linux／Windows 雙平台 gates。M1 目前是 library，尚未提供使用者 CLI 或 daemon。
 - M2 核心（候選 surface、gate 權威、C2＋#501、C4、#1302、worktree schema、`thala-git`）：規格 `docs/m2-spec.md` 定稿並與實作對齊（§13.8 偏差表）；`thala-git` 以系統 git CLI 實作，最低 git 2.38。
-- M3 WP0 骨架：新增 `thala-daemon` workspace crate、平台與功能模組掛點、四個 binary、harness 初版表、命名 lint、domain 依賴檢查與第一階段 CI。

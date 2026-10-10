@@ -663,7 +663,6 @@ fn m3_spec_prose_types_are_declared() {
         "Err",
         "Command",
         "Connection",
-        "Value",
         "RelativePaths",
     ];
     let docs_dir = repo_root().join("docs");

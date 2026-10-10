@@ -3194,7 +3194,7 @@ fn find_producers_inner(
     )
 }
 
-fn apply_authorization(
+pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
     producers: Vec<Producer>,
@@ -5921,7 +5921,7 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
-    fn cross_validation_review_deduplication_does_not_block_reviewer_stage_dispatch() {
+    fn cross_validation_review_deduplication_does_not_block_reviewer_gate_dispatch() {
         let mut facts = workflow_facts(
             WorkflowKind::CrossValidation,
             KindParams::CrossValidation {
@@ -5971,16 +5971,6 @@ mod wp5_domain_rule_tests {
                 .criteria
                 .contains(&AcceptanceCriterionId::from("AC-1"))
         });
-        facts
-            .plan
-            .as_mut()
-            .unwrap()
-            .stages
-            .iter_mut()
-            .find(|stage| stage.id == StageId::from("unit-gate"))
-            .unwrap()
-            .outputs
-            .push(StageOutput::Candidate);
         let plan = facts.plan.as_ref().unwrap();
         let gate_stage = plan
             .stages

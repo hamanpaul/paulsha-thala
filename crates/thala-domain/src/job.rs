@@ -637,6 +637,12 @@ pub struct RediscoverFacts {
     pub terminal_parseable: bool,
     pub inspect: Option<InspectOutcome>,
     pub nonce_process_found: Option<bool>,
+    /// Distinguishes a failed nonce scan from a scan that is not applicable.
+    #[serde(default)]
+    pub nonce_scan_failed: bool,
+    /// Durable owner confirmation for an unreadable launched process tree.
+    #[serde(default)]
+    pub manual_absent_confirmed: bool,
     pub current_runtime_instance_id: String,
     pub cancel_requested: bool,
 }
@@ -672,9 +678,13 @@ pub fn rediscover_decision(f: &RediscoverFacts) -> RediscoverOutcome {
                 O::NoAction
             };
         }
-        return match f.nonce_process_found {
-            Some(false) => O::AbandonUnlaunched,
-            Some(true) | None => O::KeepForDoctor,
+        return if f.nonce_scan_failed {
+            O::KeepForDoctor
+        } else {
+            match f.nonce_process_found {
+                Some(false) => O::AbandonUnlaunched,
+                Some(true) | None => O::KeepForDoctor,
+            }
         };
     }
     if state == S::Launched && f.runtime.is_none() && f.sqlite_envelope.is_none() {
@@ -702,7 +712,17 @@ pub fn rediscover_decision(f: &RediscoverFacts) -> RediscoverOutcome {
             }
             O::Reattach
         }
-        I::Unreadable => O::KeepForDoctor,
+        I::Unreadable => {
+            if state == S::Launched && f.manual_absent_confirmed {
+                if f.terminal_present && f.terminal_parseable {
+                    O::Harvestable
+                } else {
+                    O::ExitedWithoutTerminal
+                }
+            } else {
+                O::KeepForDoctor
+            }
+        }
         I::Exited | I::ForeignProcess => {
             if !same_instance {
                 return if state == S::Launched {
@@ -832,6 +852,7 @@ pub fn dispatch_capacity_ok(
 pub fn launch_capacity_ok(
     usage: &SlotUsage,
     job: &Job,
+    needs_worktree: bool,
     own_worktree_created: bool,
     auth: &crate::authorization::Authorization,
     worktree_capacity: u32,
@@ -852,12 +873,12 @@ pub fn launch_capacity_ok(
             return false;
         }
     }
-    // The caller sets `own_worktree_created` for jobs that do not need a worktree; this selector
-    // has no separate `needs_worktree` input by design.
-    own_worktree_created || usage.live_worktrees.saturating_add(1) <= worktree_capacity
+    !needs_worktree
+        || own_worktree_created
+        || usage.live_worktrees.saturating_add(1) <= worktree_capacity
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingReadyOutcome {
     pub dispatch: Vec<crate::next_step::ReadyJob>,
@@ -975,18 +996,7 @@ pub fn reconcile_pending_ready(
             .iter()
             .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
         {
-            if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
-                if !held.iter().any(|(held_stage, _)| held_stage == stage) {
-                    held.push((stage.clone(), reason.clone()));
-                }
-                for effective in &mut effective_actions {
-                    if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
-                        *effective = A::Waiting(W::RunningJob(match reason {
-                            DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
-                        }));
-                    }
-                }
-            } else if let Some(binding) = binding_actions.iter().find_map(|action| match action {
+            if let Some(binding) = binding_actions.iter().find_map(|action| match action {
                 A::ReadyJob(binding) if binding.stage == job.stage => Some(binding),
                 _ => None,
             }) {
@@ -1111,36 +1121,6 @@ pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts:
     neutral.resources.running_jobs_per_subscription.clear();
     neutral.resources.workspace_capacity = neutral.resources.workspace_capacity.max(1);
 
-    // A current Ready row already owns its reservation. Hide that reservation only in the
-    // binding-validation copy so a budget exhausted by the row itself cannot invalidate it.
-    // Quota failures are temporary admission facts; launch_recheck_for evaluates current
-    // availability before the daemon starts the process. Credential and CLI failures remain.
-    let pending_reservations = neutral
-        .jobs
-        .iter()
-        .filter(|job| job.current && job.state == JobState::Ready)
-        .map(|job| job.reservation.clone())
-        .collect::<BTreeSet<_>>();
-    let pending_models = neutral
-        .jobs
-        .iter()
-        .filter(|job| job.current && job.state == JobState::Ready)
-        .map(|job| job.agent_model.clone())
-        .collect::<BTreeSet<_>>();
-    neutral
-        .ledger
-        .retain(|entry| !pending_reservations.contains(&entry.reservation));
-    for availability in &mut neutral.resources.subscriptions {
-        if pending_models.contains(&availability.agent_model) {
-            availability.weekly_remaining_pct = None;
-            availability.five_hour_exhausted = false;
-            availability.rate_limited_retry_after_secs = None;
-            availability.weekly_reset_unix = None;
-            availability.five_hour_reset_unix = None;
-            availability.observed_unix = None;
-            availability.valid_until_unix = None;
-        }
-    }
     neutral
 }
 

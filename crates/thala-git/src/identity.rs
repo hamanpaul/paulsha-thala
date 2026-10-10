@@ -166,7 +166,7 @@ impl GitCli {
     }
 }
 
-fn fixed_diff_config() -> Vec<OsString> {
+pub(crate) fn fixed_diff_config() -> Vec<OsString> {
     [
         "core.quotePath=true",
         "diff.algorithm=myers",

@@ -3,7 +3,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use proptest::prelude::*;
 use thala_domain::candidate::{
-    candidate_ref_recyclable, candidate_ref_required, CandidateRefRecord, CandidateRefRetainReason,
+    candidate_ref_recyclable, candidate_ref_required, CandidateOrigin, CandidateRefRecord,
+    CandidateRefRetainReason,
 };
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind};
@@ -371,7 +372,131 @@ fn m2_adv_16_non_builder_and_no_output_need_no_candidate_retention() {
         .unwrap()
         .persona = Persona::Builder;
     facts.candidates.clear();
+    facts.decisions.push(Decision {
+        id: DecisionId::from("not-retained-for-empty-builder-output"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("candidate-commit"),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("builder produced no retained candidate").unwrap(),
+        },
+        seq: Seq(500),
+    });
     assert!(worktree_condition(&facts, &record).output_preserved);
+}
+
+#[test]
+fn m2_adv_29_conflict_resolution_output_uses_accepted_by_job_identity() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let producer = candidate
+        .accepted
+        .as_ref()
+        .and_then(|accepted| accepted.by_job.clone())
+        .expect("accepted fixture output records its producer job");
+    facts.candidates[0].lineage.origin = CandidateOrigin::ConflictResolution {
+        from: candidate.id.clone(),
+        ship_candidate: thala_domain::ids::ShipCandidateId::from("conflict-ship"),
+    };
+    let producer_job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == producer)
+        .unwrap();
+    producer_job.state = thala_domain::job::JobState::Terminal { collected: true };
+    producer_job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 10,
+        process_start_time: 20,
+        process_group_id: 30,
+        nonce: "m2-adv-29-nonce".into(),
+    });
+    facts.current_runtime_instance_id = "current-runtime".into();
+    let mut worktree = created_record();
+    worktree.intent.job = producer.clone();
+    worktree.intent.id = WorktreeId(format!("{}@{}", producer.job, producer.attempt));
+
+    let observed = worktree_condition(&facts, &worktree);
+    assert!(!observed.output_preserved);
+    assert_eq!(
+        worktree_cleanup(
+            &worktree,
+            &WorktreeCondition {
+                output_preserved: observed.output_preserved,
+                ..condition(None)
+            }
+        ),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+
+    add_candidate_ref(&mut facts);
+    let mut current = facts.jobs[0].clone();
+    current.r#ref = JobRef {
+        job: "m2-adv-29-current-reviewer".into(),
+        attempt: 1,
+    };
+    current.persona = Persona::Reviewer;
+    current.current = true;
+    current.input.candidate_input = Some(candidate.id.clone());
+    current.input.ship_candidate_input = None;
+    facts.jobs.push(current);
+
+    let condition = worktree_condition(&facts, &worktree);
+    assert!(condition.output_preserved);
+    assert_eq!(
+        worktree_cleanup(&worktree, &condition),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::StillReferenced]
+        }
+    );
+}
+
+#[test]
+fn m2_adv_30_builder_without_candidate_or_decision_keeps_worktree() {
+    let mut facts = closed_facts();
+    let producer = match &facts.candidates[0].lineage.origin {
+        CandidateOrigin::JobOutput(job) => job.clone(),
+        _ => panic!("fixture candidate comes from a builder job"),
+    };
+    facts.candidates.clear();
+    facts.evidence.clear();
+    let mut worktree = created_record();
+    worktree.intent.job = producer.clone();
+    worktree.intent.id = WorktreeId(format!("{}@{}", producer.job, producer.attempt));
+
+    let observed = worktree_condition(&facts, &worktree);
+    assert!(!observed.output_preserved);
+    assert_eq!(
+        worktree_cleanup(
+            &worktree,
+            &WorktreeCondition {
+                output_preserved: observed.output_preserved,
+                ..condition(None)
+            }
+        ),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+
+    facts.decisions.push(Decision {
+        id: DecisionId::from("m2-adv-30-no-output-not-retained"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("m2-adv-30-no-output-commit"),
+            job: producer,
+            reason: NonEmptyString::new("builder worktree has no candidate output").unwrap(),
+        },
+        seq: Seq(500),
+    });
+    assert!(worktree_condition(&facts, &worktree).output_preserved);
+    assert_eq!(
+        worktree_cleanup(&worktree, &condition(None)),
+        WorktreeOutcome::Delete,
+        "CandidateNotRetained permits cleanup when no candidate row exists"
+    );
 }
 
 #[test]

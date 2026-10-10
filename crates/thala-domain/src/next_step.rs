@@ -1057,6 +1057,13 @@ fn pending_result_evidence_admissibility(
     (inadmissible, diagnostics)
 }
 
+/// Evidence consumers outside criterion evaluation apply the same current-round admission
+/// denials and HistoryOnly exclusions before selecting the latest evidence.
+pub(crate) fn pending_evidence_admission_denials(facts: &ClaimFacts) -> BTreeSet<EvidenceId> {
+    let reconciled = reconcile_from_facts(facts);
+    pending_result_evidence_admissibility(facts, &reconciled).0
+}
+
 fn criterion_subject(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -3426,6 +3433,7 @@ pub(crate) fn produce(
 ) -> Derivation {
     let mut actions = Vec::new();
     let mut deferred_candidate_refs = Vec::new();
+    let mut close_after_candidate_refs = None;
     let mut missing_snapshots = evaluations
         .iter()
         .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Missing))
@@ -3470,7 +3478,12 @@ pub(crate) fn produce(
                     seq: facts.observed_seq,
                 });
             }
-            ScheduledProducer::Close(record) => return Derivation::Close(Closure::Done(record)),
+            ScheduledProducer::Close(record) => close_after_candidate_refs = Some(record),
+        }
+    }
+    if deferred_candidate_refs.is_empty() {
+        if let Some(record) = close_after_candidate_refs {
+            return Derivation::Close(Closure::Done(record));
         }
     }
     actions.extend(scheduled.waits.into_iter().map(NextAction::Waiting));
@@ -3711,7 +3724,7 @@ fn candidate_ref_producers(
         return Vec::new();
     }
 
-    facts
+    let mut candidates = facts
         .candidates
         .iter()
         .filter(|candidate| candidate.accepted.is_some())
@@ -3740,6 +3753,11 @@ fn candidate_ref_producers(
                 )
             })
         })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| left.id.cmp(&right.id));
+
+    candidates
+        .into_iter()
         .filter_map(|candidate| {
             let CandidateIdentity::Git { .. } = &candidate.identity else {
                 return None;

@@ -111,6 +111,66 @@ fn m2_adv_08_accepted_candidate_appends_candidate_ref_after_existing_actions() {
 }
 
 #[test]
+fn m2_adv_32_candidate_ref_actions_are_stable_when_candidates_are_reordered() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("adv32-tree-c", "T0")
+        .accepted_candidate("adv32-tree-a", "T0")
+        .accepted_candidate("adv32-tree-b", "T0")
+        .build();
+    facts.evidence.clear();
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    ensure_claim_budget(&mut facts);
+
+    let mut without_ref_requirement = facts.clone();
+    without_ref_requirement
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .remove(&GitOperationKind::CreateCandidateRef);
+    let baseline_derivation =
+        assert_both_paths(&without_ref_requirement, &JudgmentStub::unavailable());
+    let baseline = continue_step(&baseline_derivation);
+
+    let mut reversed = facts.clone();
+    reversed.candidates.reverse();
+    let forward_derivation = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let reverse_derivation = assert_both_paths(&reversed, &JudgmentStub::unavailable());
+    let forward = continue_step(&forward_derivation);
+    let reverse = continue_step(&reverse_derivation);
+    assert_eq!(
+        serde_json::to_vec(&forward).unwrap(),
+        serde_json::to_vec(&reverse).unwrap(),
+        "reordering accepted candidates must not change the serialized next step"
+    );
+    assert_eq!(forward.actions().first(), baseline.actions().first());
+
+    let candidate_ids = forward
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::GitOperation(GitOperationIntent::CreateCandidateRef {
+                candidate, ..
+            }) => Some(candidate.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut sorted_candidate_ids = candidate_ids.clone();
+    sorted_candidate_ids.sort();
+    assert_eq!(candidate_ids, sorted_candidate_ids);
+    assert_eq!(candidate_ids.len(), 3);
+}
+
+#[test]
 fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
     fn prepared_facts() -> thala_domain::facts::ClaimFacts {
         let mut facts = ClaimFactsBuilder::development_m2()

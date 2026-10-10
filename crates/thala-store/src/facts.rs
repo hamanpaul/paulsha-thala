@@ -3,6 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use thala_domain::agent::{
+    availability_inputs, effective_availability, merge_discovery, merge_quota_observation,
+    DiscoveryRecord, HarnessKind,
+};
 use thala_domain::authorization::{AgentModel, Authorization};
 use thala_domain::budget::{
     balance, Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units,
@@ -29,8 +33,8 @@ use thala_domain::ids::{
     ShipCandidateId, SnapshotId, SpecId, SpecVersionRef, StageId, TreeId, WorkDiffId, WorktreeId,
 };
 use thala_domain::job::{
-    InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
-    Shell,
+    InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, LaunchRefusal,
+    RuntimeEnvelope, RuntimeInstanceRecord, RuntimeInstanceSource, Shell, SlotUsage,
 };
 use thala_domain::judgment::{
     AskReason, Judgment, JudgmentOutcome, JudgmentReply, JudgmentRequest, QualificationKey,
@@ -38,9 +42,14 @@ use thala_domain::judgment::{
 use thala_domain::merge_queue::{MergeQueue, MergeQueueEntry};
 use thala_domain::persona::Persona;
 use thala_domain::plan::Plan;
+use thala_domain::projection::{
+    AgentStatusView, DerivedViewRecord, DoctorEntry, DoctorKind, DoctorView, MonitorCursor,
+    MonitorError, NotificationKind, NotificationRecord, RuntimeStatusView, SkillStatusView,
+};
+use thala_domain::resource::{decide_availability, AvailabilityDecision};
 use thala_domain::resource::{ResourceFacts, SubscriptionAvailability};
 use thala_domain::ship_candidate::{ConflictInfo, MergeStrategy, ShipCandidate, TargetTip};
-use thala_domain::skill::SkillListSnapshot;
+use thala_domain::skill::{SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::spec::Spec;
 use thala_domain::workflow::{Workflow, WorkflowIdentity};
@@ -98,8 +107,13 @@ impl_from_json!(
     Vec<(String, Digest)>,
     BTreeSet<Surface>,
     BTreeSet<String>,
+    Vec<LaunchRefusal>,
+    thala_domain::next_step::Question,
+    thala_domain::decision::AnswerRecord,
+    DerivedViewRecord,
     BudgetScope,
     thala_domain::budget::LedgerKind,
+    RuntimeInstanceSource,
 );
 
 fn decode<T: FromJson>(source: &str) -> Result<T, StoreError> {
@@ -163,6 +177,17 @@ fn load_claim_row(connection: &Connection, claim_id: &ClaimId) -> Result<Claim, 
             })
             .transpose()?,
     })
+}
+
+pub(crate) fn load_claim_row_is_open(
+    connection: &Connection,
+    claim_id: &ClaimId,
+) -> Result<bool, StoreError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL)",
+        [claim_id.as_ref()],
+        |row| row.get(0),
+    )?)
 }
 
 pub fn load_workflow(
@@ -1076,6 +1101,720 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
     Ok(facts)
 }
 
+/// Load claim facts with the daemon-owned runtime facts required by M3 reconciliation.
+pub fn load_claim_facts_with_runtime(
+    connection: &Connection,
+    id: &ClaimId,
+    instance: &str,
+    now_unix: u64,
+) -> Result<ClaimFacts, StoreError> {
+    if instance.is_empty() {
+        return Err(StoreError::InvalidData(
+            "current runtime instance 不可為空".into(),
+        ));
+    }
+    let transaction = connection.unchecked_transaction()?;
+    let mut facts = load_claim_facts_in_transaction(&transaction, id)?;
+    facts.current_runtime_instance_id = instance.to_owned();
+    facts.exited_process_trees = load_process_tree_exits(&transaction, id)?;
+    facts.launch_pending_jobs = load_launch_pending_jobs(&transaction, id)?;
+    facts.adopted_skill_list = facts
+        .plan
+        .as_ref()
+        .map(|plan| &plan.skill_list_digest)
+        .map(|digest| load_skill_list_by_digest(&transaction, digest))
+        .transpose()?
+        .flatten();
+
+    let usage = load_slot_usage(&transaction)?;
+    let own_pending = facts
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready)
+        .collect::<Vec<_>>();
+    let own_count = u32::try_from(own_pending.len())
+        .map_err(|_| StoreError::InvalidData("current Ready job count 超出 u32 範圍".into()))?;
+    facts.resources.running_jobs_global = usage
+        .pending_ready_global
+        .saturating_sub(own_count)
+        .saturating_add(usage.launched_global);
+    let mut per_subscription = usage.launched_per_subscription.clone();
+    for (harness, pending) in &usage.pending_ready_per_subscription {
+        let own_count = facts
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.current && job.state == JobState::Ready && job.agent_model.harness == *harness
+            })
+            .count() as u32;
+        let count = per_subscription.entry(harness.clone()).or_default();
+        *count = count.saturating_add(pending.saturating_sub(own_count));
+    }
+    facts.resources.running_jobs_per_subscription = per_subscription;
+    facts.resources.subscriptions = load_runtime_subscriptions(&transaction, now_unix)?;
+    transaction.commit()?;
+    Ok(facts)
+}
+
+/// Count pending dispatches, uncollected processes, and worktree use in one SQLite snapshot.
+pub fn load_slot_usage(connection: &Connection) -> Result<SlotUsage, StoreError> {
+    let (pending_ready_global, pending_ready_per_subscription) =
+        count_job_groups(connection, "state = 'ready' AND is_current = 1")?;
+    let (launched_global, launched_per_subscription) =
+        count_job_groups(connection, "state = 'launched' AND terminal_collected = 0")?;
+    let live_worktrees: i64 = connection.query_row(
+        "SELECT count(*) FROM worktrees w
+         WHERE w.deleted_seq IS NULL AND EXISTS (
+           SELECT 1 FROM worktree_events e
+           WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let reserved_worktrees: i64 = connection.query_row(
+        "SELECT count(*) FROM jobs j
+         WHERE j.state = 'ready' AND j.is_current = 1 AND j.persona IN ('builder','reviewer')
+           AND NOT EXISTS (
+             SELECT 1 FROM worktrees w JOIN worktree_events e ON e.worktree_id = w.worktree_id
+             WHERE w.job_id = j.job_id AND w.attempt = j.attempt AND e.kind = 'created'
+           )",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(SlotUsage {
+        pending_ready_global,
+        pending_ready_per_subscription,
+        launched_global,
+        launched_per_subscription,
+        live_worktrees: checked_count(live_worktrees, "live worktree")?,
+        reserved_worktrees: checked_count(reserved_worktrees, "reserved worktree")?,
+    })
+}
+
+fn count_job_groups(
+    connection: &Connection,
+    predicate: &str,
+) -> Result<(u32, BTreeMap<String, u32>), StoreError> {
+    let sql = format!(
+        "SELECT agent_harness, count(*) FROM jobs WHERE {predicate} GROUP BY agent_harness"
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut total = 0u32;
+    let mut by_subscription = BTreeMap::new();
+    for row in rows {
+        let (harness, count) = row?;
+        let count = checked_count(count, "job")?;
+        total = total.saturating_add(count);
+        if harness != "local" {
+            by_subscription.insert(harness, count);
+        }
+    }
+    Ok((total, by_subscription))
+}
+
+fn load_runtime_subscriptions(
+    connection: &Connection,
+    now_unix: u64,
+) -> Result<Vec<SubscriptionAvailability>, StoreError> {
+    let discoveries = load_runtime_discoveries(connection, now_unix)?;
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'quota' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut quotas = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::Quota(value) = snapshot.body {
+            quotas.insert(
+                (value.subscription.clone(), value.agent_model.clone()),
+                value,
+            );
+        }
+    }
+
+    let mut availability = quotas
+        .into_iter()
+        .map(|(key, stored)| {
+            let stored = effective_availability(&stored, now_unix);
+            let discovery = discoveries.values().find(|record| {
+                harness_name(record.harness) == key.0
+                    && record.available_models.contains(&key.1.model)
+            });
+            let value = discovery.map_or(stored.clone(), |record| {
+                merge_quota_observation(None, Some(stored.clone()), record, now_unix)
+                    .expect("a stored quota observation yields availability")
+            });
+            (key, value)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    for discovery in discoveries.values() {
+        for model in &discovery.available_models {
+            let key = (
+                harness_name(discovery.harness).to_owned(),
+                AgentModel {
+                    harness: harness_name(discovery.harness).to_owned(),
+                    model: model.clone(),
+                },
+            );
+            availability.entry(key).or_insert_with(|| {
+                availability_inputs(discovery, harness_name(discovery.harness), model, None)
+            });
+        }
+    }
+    Ok(availability.into_values().collect())
+}
+
+fn load_runtime_discoveries(
+    connection: &Connection,
+    now_unix: u64,
+) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'agent_capability' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut discoveries = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::AgentCapability { discovered, .. } = snapshot.body {
+            for fresh in discovered {
+                let normalized = merge_discovery(discoveries.get(&fresh.harness), fresh, now_unix);
+                discoveries.insert(normalized.harness, normalized);
+            }
+        }
+    }
+    Ok(discoveries)
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+    }
+}
+
+fn checked_count(value: i64, name: &str) -> Result<u32, StoreError> {
+    u32::try_from(value).map_err(|_| StoreError::InvalidData(format!("{name} 數量超出 u32 範圍")))
+}
+
+fn load_launch_pending_jobs(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<BTreeSet<JobRef>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT job_id, attempt FROM jobs
+         WHERE claim_id = ?1 AND state = 'ready' AND launch_pending_seq IS NOT NULL
+         ORDER BY job_id, attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok(JobRef {
+            job: JobId::from(row.get::<_, String>(0)?),
+            attempt: row.get(1)?,
+        })
+    })?;
+    rows.collect::<Result<BTreeSet<_>, _>>()
+        .map_err(StoreError::from)
+}
+
+/// Return validated daemon exit records for a claim.
+pub fn load_process_tree_exits(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<BTreeSet<JobRef>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT e.job_id, e.attempt, e.runtime_instance_id, e.origin, e.reason,
+                j.state, j.runtime_instance_id
+         FROM process_tree_exits e
+         LEFT JOIN jobs j ON j.job_id = e.job_id AND j.attempt = e.attempt
+         WHERE j.claim_id = ?1 ORDER BY e.job_id, e.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let mut exits = BTreeSet::new();
+    for row in rows {
+        let (job, attempt, instance, origin, reason, state, job_instance) = row?;
+        if origin != "daemon"
+            || !matches!(reason.as_str(), "tree_exited" | "runtime_instance_changed")
+            || !matches!(state.as_deref(), Some("launched" | "terminal"))
+            || job_instance.as_deref() != Some(instance.as_str())
+        {
+            return Err(StoreError::InvalidData(format!(
+                "process tree exit 與已 launch job 不一致：{job}@{attempt}"
+            )));
+        }
+        exits.insert(JobRef {
+            job: JobId::from(job),
+            attempt,
+        });
+    }
+    Ok(exits)
+}
+
+/// Current runtime instance, if daemon startup has recorded one.
+pub fn load_runtime_instance(
+    connection: &Connection,
+) -> Result<Option<RuntimeInstanceRecord>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT runtime_instance_id, source, epoch, created_unix
+             FROM runtime_instances ORDER BY created_seq DESC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(runtime_instance_id, source, epoch, created_unix)| {
+        Ok(RuntimeInstanceRecord {
+            runtime_instance_id,
+            source: decode(&format!("\"{source}\""))?,
+            epoch,
+            created_unix: u64::try_from(created_unix)
+                .map_err(|_| StoreError::InvalidData("runtime instance 時間為負值".into()))?,
+        })
+    })
+    .transpose()
+}
+
+/// Load Core's persisted monitor projection for one claim.
+pub fn load_derived_view(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Option<DerivedViewRecord>, StoreError> {
+    let row = connection
+        .query_row(
+            "SELECT facts_seq, view_json, derived_unix FROM derived_views WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(facts_seq, json, derived_unix)| {
+        let view: DerivedViewRecord = decode(&json)?;
+        if view.claim != *claim || view.facts_seq != seq(facts_seq)? {
+            return Err(StoreError::InvalidData(
+                "derived view 欄位與持久化索引不一致".into(),
+            ));
+        }
+        let derived_unix = u64::try_from(derived_unix)
+            .map_err(|_| StoreError::InvalidData("derived view 時間為負值".into()))?;
+        if view.derived_unix != derived_unix {
+            return Err(StoreError::InvalidData(
+                "derived view 時間與持久化索引不一致".into(),
+            ));
+        }
+        Ok(view)
+    })
+    .transpose()
+}
+
+/// Load all Core-persisted monitor projections in stable claim order.
+pub fn load_derived_views(connection: &Connection) -> Result<Vec<DerivedViewRecord>, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT claim_id FROM derived_views ORDER BY claim_id")?;
+    let claims = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    claims
+        .iter()
+        .map(|claim| {
+            load_derived_view(connection, &ClaimId::from(claim.clone()))?.ok_or_else(|| {
+                StoreError::InvalidData(format!("derived view 在讀取期間消失：{claim}"))
+            })
+        })
+        .collect()
+}
+
+/// Replay persisted notifications from a cursor, reporting retention gaps explicitly.
+pub fn events_after(
+    connection: &Connection,
+    after: MonitorCursor,
+    limit: u32,
+) -> Result<(Vec<NotificationRecord>, MonitorCursor), MonitorError> {
+    let oldest = connection
+        .query_row(
+            "SELECT min(notification_seq) FROM notifications",
+            [],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .map_err(|_| MonitorError::Malformed)?;
+    if let Some(oldest) = oldest {
+        if after.0 < oldest.saturating_sub(1) {
+            return Err(MonitorError::CursorExpired {
+                oldest: MonitorCursor(oldest),
+            });
+        }
+    }
+
+    let mut statement = connection
+        .prepare(
+            "SELECT notification_seq, event_id, claim_id, kind, cursor_seq, created_at_core
+             FROM notifications WHERE notification_seq > ?1
+             ORDER BY notification_seq LIMIT ?2",
+        )
+        .map_err(|_| MonitorError::Malformed)?;
+    let rows = statement
+        .query_map(params![after.0, i64::from(limit)], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })
+        .map_err(|_| MonitorError::Malformed)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let (cursor, event_id, claim, kind, facts_seq, created_at_core) =
+            row.map_err(|_| MonitorError::Malformed)?;
+        let kind: NotificationKind = serde_json::from_value(serde_json::Value::String(kind))
+            .map_err(|_| MonitorError::Malformed)?;
+        let cursor = MonitorCursor(cursor);
+        let claim = claim.map(ClaimId::from);
+        let facts_seq = seq(facts_seq).map_err(|_| MonitorError::Malformed)?;
+        let event_id = event_id.unwrap_or_else(|| {
+            thala_domain::projection::notification_event_id(
+                kind,
+                claim.clone(),
+                facts_seq,
+                0,
+                MonitorCursor(cursor.0.saturating_sub(1)),
+            )
+        });
+        let created_at_core = created_at_core
+            .map(|value| u64::try_from(value).map_err(|_| MonitorError::Malformed))
+            .transpose()?;
+        events.push(NotificationRecord {
+            cursor,
+            event_id,
+            claim,
+            kind,
+            facts_seq,
+            created_at_core,
+        });
+    }
+    let next = events.last().map_or(after, |event| event.cursor);
+    Ok((events, next))
+}
+
+/// Load durable launch refusal details for status; notifications are not consulted.
+pub fn load_launch_refusals(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<(JobRef, Vec<LaunchRefusal>)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT r.job_id, r.attempt, r.refusals_json
+         FROM launch_refusals r JOIN jobs j USING(job_id, attempt)
+         WHERE j.claim_id = ?1 ORDER BY r.observed_seq, r.job_id, r.attempt",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            JobRef {
+                job: JobId::from(row.get::<_, String>(0)?),
+                attempt: row.get(1)?,
+            },
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (job, refusals) = row?;
+        Ok((job, decode(&refusals)?))
+    })
+    .collect()
+}
+
+/// Load unprocessed answer requests in request order for Core's fresh-derivation pass.
+pub fn load_pending_answer_requests(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<(String, thala_domain::decision::AnswerRequest)>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT request_id, question_json, answer_json, origin FROM answer_requests
+         WHERE claim_id = ?1 AND outcome IS NULL ORDER BY requested_seq, request_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (id, question, answer, origin) = row?;
+        let request = thala_domain::decision::AnswerRequest {
+            claim: claim.clone(),
+            question: decode(&question)?,
+            answer: decode(&answer)?,
+            origin: serde_json::from_value(serde_json::Value::String(origin))?,
+        };
+        Ok((id, request))
+    })
+    .collect()
+}
+
+/// Load the latest persisted runtime observations without running discovery.
+pub fn load_runtime_status(
+    connection: &Connection,
+    now_unix: u64,
+) -> Result<RuntimeStatusView, StoreError> {
+    let discoveries = load_runtime_discoveries(connection, now_unix)?;
+    let agents = load_runtime_subscriptions(connection, now_unix)?
+        .into_iter()
+        .map(|availability| {
+            let discovery = discoveries.values().find(|record| {
+                harness_name(record.harness) == availability.subscription
+                    && record.available_models.contains(&availability.agent_model.model)
+            });
+            let decision = decide_availability(&availability);
+            let label = match &decision {
+                AvailabilityDecision::Available if discovery.is_some_and(|record| {
+                    record.login == thala_domain::agent::LoginState::Unknown
+                }) => "登入未知",
+                AvailabilityDecision::Available => "可用",
+                AvailabilityDecision::AvailableQuotaUnknown
+                    if discovery.is_some_and(|record| {
+                        record.login == thala_domain::agent::LoginState::Unknown
+                    }) => "登入未知",
+                AvailabilityDecision::AvailableQuotaUnknown => "額度未知",
+                AvailabilityDecision::SkipToNext => "跳下一個訂閱",
+                AvailabilityDecision::TemporarilyUnavailable => "暫時不可用",
+                AvailabilityDecision::WaitingOnly { .. } => "只等待",
+                AvailabilityDecision::UnavailableDoctor => "不可用",
+            };
+            let verified: bool = connection
+                .query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM jobs j JOIN job_results r
+                         ON r.job_id = j.job_id AND r.attempt = j.attempt
+                       WHERE j.agent_harness = ?1 AND j.agent_model = ?2
+                         AND r.acceptance = 'applied'
+                         AND json_extract(r.binding_json, '$.resolved_agent_model.harness') = j.agent_harness
+                         AND json_extract(r.binding_json, '$.resolved_agent_model.model') = j.agent_model
+                     )",
+                    params![availability.agent_model.harness, availability.agent_model.model],
+                    |row| row.get(0),
+                )?;
+            Ok(AgentStatusView {
+                agent_model: availability.agent_model,
+                subscription: availability.subscription,
+                decision,
+                label: label.to_owned(),
+                verified,
+                discovery: discovery.cloned(),
+                observed_unix: availability.observed_unix.or_else(|| {
+                    discovery.map(|record| record.observed_unix)
+                }),
+            })
+        })
+        .collect::<Result<Vec<_>, StoreError>>()?;
+
+    let skills = latest_skill_list(connection)?.map(|(snapshot, list)| SkillStatusView {
+        list_digest: list.list_digest(),
+        valid: list
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.validation, SkillValidation::Valid))
+            .map(|entry| (entry.name.clone(), entry.digest))
+            .collect(),
+        invalid: list
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.validation {
+                SkillValidation::Valid => None,
+                SkillValidation::Invalid { reason } => Some((entry.name, reason)),
+            })
+            .collect(),
+        scanned_unix: snapshot,
+    });
+    Ok(RuntimeStatusView {
+        runtime_instance_id: load_runtime_instance(connection)?
+            .map(|instance| instance.runtime_instance_id),
+        isolation: None,
+        agents,
+        skills,
+        tick: None,
+    })
+}
+
+fn latest_skill_list(
+    connection: &Connection,
+) -> Result<Option<(Option<u64>, SkillListSnapshot)>, StoreError> {
+    let id = connection
+        .query_row(
+            "SELECT snapshot_id FROM snapshots s WHERE kind = 'skill_list'
+             AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+             ORDER BY observed_seq DESC, snapshot_id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    id.map(|id| {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id))?;
+        match snapshot.body {
+            // The M1 snapshot table stores a sequence, not a wall-clock scan time.
+            SnapshotBody::SkillList(list) => Ok((None, list)),
+            _ => Err(StoreError::InvalidData(
+                "skill_list snapshot kind 與內容不一致".into(),
+            )),
+        }
+    })
+    .transpose()
+}
+
+/// Load database-backed doctor observations; live filesystem counters are supplied by daemon.
+pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreError> {
+    let candidate_refs = checked_count(
+        connection.query_row(
+            "SELECT count(*) FROM candidate_refs WHERE recycled_by IS NULL",
+            [],
+            |row| row.get(0),
+        )?,
+        "candidate reference",
+    )?;
+    let temporary_refs = checked_count(
+        connection.query_row(
+            "SELECT count(*) FROM worktrees WHERE deleted_seq IS NULL AND temp_ref IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?,
+        "temporary reference",
+    )?;
+    let cleanup_failures = {
+        let mut statement = connection.prepare(
+            "SELECT w.claim_id, w.job_id, w.attempt, f.reason FROM worktree_cleanup_failures f
+             JOIN worktrees w USING(worktree_id) ORDER BY f.observed_seq, f.worktree_id, f.attempt_no",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                ClaimId::from(row.get::<_, String>(0)?),
+                JobRef {
+                    job: JobId::from(row.get::<_, String>(1)?),
+                    attempt: row.get(2)?,
+                },
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let isolated = {
+        let mut statement = connection.prepare(
+            "SELECT snapshot_id, reason FROM isolated_snapshots ORDER BY isolated_seq, snapshot_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut entries = cleanup_failures
+        .into_iter()
+        .map(|(claim, job, detail)| DoctorEntry {
+            kind: DoctorKind::WorktreeCleanupFailed,
+            claim: Some(claim),
+            job: Some(job),
+            detail,
+        })
+        .collect::<Vec<_>>();
+    entries.extend(isolated.into_iter().map(|(snapshot, reason)| DoctorEntry {
+        kind: DoctorKind::SnapshotIsolated,
+        claim: None,
+        job: None,
+        detail: format!("{snapshot}: {reason}"),
+    }));
+    Ok(DoctorView {
+        orphan_worktrees: 0,
+        residual_local_branches: 0,
+        temporary_refs,
+        candidate_refs,
+        entries,
+    })
+}
+
+/// Open claims are returned in creation order for Core's per-claim reconciliation.
+pub fn load_open_claims(connection: &Connection) -> Result<Vec<Claim>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT claim_id FROM claims WHERE closure_kind IS NULL ORDER BY created_seq, claim_id",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.map(|row| load_claim_row(connection, &ClaimId::from(row?)))
+        .collect()
+}
+
+/// Launch candidates include only current Ready rows.
+pub fn load_launchable_jobs(connection: &Connection) -> Result<Vec<Job>, StoreError> {
+    load_jobs_by_state(connection, "state = 'ready' AND is_current = 1")
+}
+
+/// Every uncollected launched row remains eligible for reattach/harvest, including closed claims.
+pub fn load_uncollected_launched_jobs(connection: &Connection) -> Result<Vec<Job>, StoreError> {
+    load_jobs_by_state(connection, "state = 'launched' AND terminal_collected = 0")
+}
+
+fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Job>, StoreError> {
+    let sql = format!("SELECT DISTINCT claim_id FROM jobs WHERE {predicate} ORDER BY claim_id");
+    let mut statement = connection.prepare(&sql)?;
+    let claim_ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut jobs = Vec::new();
+    for claim_id in claim_ids {
+        jobs.extend(
+            load_jobs(connection, &ClaimId::from(claim_id))?
+                .into_iter()
+                .filter(|job| match predicate {
+                    "state = 'ready' AND is_current = 1" => {
+                        job.state == JobState::Ready && job.current
+                    }
+                    _ => matches!(job.state, JobState::Launched(_)),
+                }),
+        );
+    }
+    Ok(jobs)
+}
+
 pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
@@ -1257,7 +1996,11 @@ fn load_latest_snapshots(
     git_operations: &[GitOperation],
 ) -> Result<BTreeMap<SnapshotKind, Snapshot>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT snapshot_id, kind, body_json FROM snapshots ORDER BY observed_seq, snapshot_id",
+        "SELECT snapshot_id, kind, body_json FROM snapshots s
+         WHERE NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY observed_seq, snapshot_id",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -1269,12 +2012,17 @@ fn load_latest_snapshots(
     let mut snapshots = BTreeMap::new();
     for row in rows {
         let (id, kind, body_json) = row?;
-        let kind: SnapshotKind = decode(&format!("\"{kind}\""))?;
-        let body: SnapshotBody = decode(&body_json)?;
+        let kind: SnapshotKind = decode(&format!("\"{kind}\"")).map_err(|error| {
+            StoreError::InvalidData(format!("snapshot {id} kind 錯誤：{error}"))
+        })?;
+        let body: SnapshotBody = decode(&body_json).map_err(|error| {
+            StoreError::InvalidData(format!("snapshot {id} body 錯誤：{error}"))
+        })?;
         if !snapshot_belongs_to_claim(kind, &body, claim, git_operations) {
             continue;
         }
-        let snapshot = load_snapshot(connection, &SnapshotId::from(id))?;
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
         snapshots.insert(snapshot.kind, snapshot);
     }
     Ok(snapshots)
@@ -1642,7 +2390,9 @@ fn load_resources(
     ledger: &[LedgerEntry],
 ) -> Result<ResourceFacts, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT body_json FROM snapshots WHERE kind = 'quota' ORDER BY observed_seq DESC",
+        "SELECT body_json FROM snapshots s WHERE kind = 'quota'
+         AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+         ORDER BY observed_seq DESC",
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut subscriptions = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();

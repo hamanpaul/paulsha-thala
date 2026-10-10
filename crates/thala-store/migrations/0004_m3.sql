@@ -9,6 +9,7 @@ ALTER TABLE decisions ADD COLUMN origin TEXT;
 ALTER TABLE job_results ADD COLUMN isolation TEXT
   CHECK (isolation IS NULL OR isolation IN ('uid_separated','same_uid_opt_in'));
 ALTER TABLE jobs ADD COLUMN launched_unix INTEGER;
+ALTER TABLE jobs ADD COLUMN launch_pending_seq INTEGER;
 ALTER TABLE git_operations ADD COLUMN child_candidate_id TEXT;
 
 -- child_candidate_id is part of the immutable operation request.
@@ -31,13 +32,11 @@ CREATE TABLE process_tree_exits (
   job_id TEXT NOT NULL,
   attempt INTEGER NOT NULL,
   runtime_instance_id TEXT NOT NULL,
-  origin TEXT NOT NULL CHECK (origin IN ('daemon','manual_recovery')),
-  reason TEXT,
+  origin TEXT NOT NULL CHECK (origin = 'daemon'),
+  reason TEXT NOT NULL CHECK (reason IN ('tree_exited','runtime_instance_changed')),
   observed_seq INTEGER NOT NULL,
   PRIMARY KEY (job_id, attempt),
-  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt),
-  CHECK (origin <> 'manual_recovery' OR (reason IS NOT NULL AND length(reason) > 0)),
-  CHECK (origin <> 'daemon' OR (reason IS NOT NULL AND reason IN ('tree_exited','runtime_instance_changed')))
+  FOREIGN KEY (job_id, attempt) REFERENCES jobs(job_id, attempt)
 );
 CREATE TABLE job_cancel_requests (
   job_id TEXT NOT NULL,
@@ -98,9 +97,10 @@ BEGIN SELECT RAISE(ABORT, 'C8: process tree 退出紀錄不可刪除'); END;
 CREATE TRIGGER process_tree_exits_requires_launched BEFORE INSERT ON process_tree_exits
 WHEN NOT EXISTS (
   SELECT 1 FROM jobs
-  WHERE job_id = NEW.job_id AND attempt = NEW.attempt AND runtime_instance_id IS NOT NULL
+  WHERE job_id = NEW.job_id AND attempt = NEW.attempt
+    AND runtime_instance_id = NEW.runtime_instance_id
 )
-BEGIN SELECT RAISE(ABORT, 'C8: 未 launch 的 job 不能有退出紀錄'); END;
+BEGIN SELECT RAISE(ABORT, 'C8: 未 launch 或 runtime instance 不符的 job 不能有退出紀錄'); END;
 CREATE TRIGGER job_cancel_requests_immutable BEFORE UPDATE ON job_cancel_requests
 BEGIN SELECT RAISE(ABORT, 'wp9-gap-05: 取消要求不可改寫'); END;
 CREATE TRIGGER job_cancel_requests_no_delete BEFORE DELETE ON job_cancel_requests
@@ -136,6 +136,11 @@ WHEN OLD.runtime_instance_id IS NOT NULL AND (
   OR NEW.process_group_id IS NOT OLD.process_group_id OR NEW.nonce IS NOT OLD.nonce
   OR NEW.launched_unix IS NOT OLD.launched_unix)
 BEGIN SELECT RAISE(ABORT, 'C8: runtime envelope 只能寫一次'); END;
+CREATE TRIGGER jobs_launch_pending_only_while_ready BEFORE UPDATE OF launch_pending_seq ON jobs
+WHEN NEW.launch_pending_seq IS NOT OLD.launch_pending_seq AND (
+     OLD.state <> 'ready'
+  OR (OLD.launch_pending_seq IS NULL AND NEW.launch_pending_seq IS NOT NULL AND OLD.is_current <> 1))
+BEGIN SELECT RAISE(ABORT, 'C8: launch 中登記只能在 ready 時改且只能登記 current 列'); END;
 CREATE TRIGGER jobs_generation_immutable BEFORE UPDATE OF generation ON jobs
 WHEN NEW.generation IS NOT OLD.generation
 BEGIN SELECT RAISE(ABORT, 'C8: generation 於建立時決定、不可修改'); END;
@@ -150,3 +155,10 @@ BEGIN SELECT RAISE(ABORT, 'Q-23: decision origin 不在清單'); END;
 CREATE TRIGGER git_operations_child_candidate_only_for_resync BEFORE INSERT ON git_operations
 WHEN NEW.child_candidate_id IS NOT NULL AND NEW.kind <> 'resync'
 BEGIN SELECT RAISE(ABORT, 'm2-adv-08: 只有 resync 可預先指派子代 candidate'); END;
+CREATE TRIGGER notifications_kind_known BEFORE INSERT ON notifications
+WHEN NEW.kind NOT IN ('worktree_not_registered','worktree_cleanup_failed','claim_submitted','next_step_changed',
+                      'job_dispatched','launch_refused','job_launched','job_terminal_collected',
+                      'job_cancel_requested','decision_recorded','claim_closed','snapshot_changed',
+                      'runtime_instance_changed','answer_requested')
+  OR NEW.event_id IS NULL OR NEW.created_at_core IS NULL
+BEGIN SELECT RAISE(ABORT, 'V7: notification kind 不在清單或缺 event_id／created_at_core'); END;

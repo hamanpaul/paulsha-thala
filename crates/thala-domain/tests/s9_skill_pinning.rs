@@ -1435,3 +1435,57 @@ fn s9_m3_explicit_pin_removed_fails_closed() {
         Err(DomainError::RequiredSkillMissing { .. })
     ));
 }
+
+#[test]
+fn s9_wp1_r9_non_required_adopted_digest_is_preserved() {
+    let x_v1 = Digest::of("x-v1");
+    let x_v2 = Digest::of("x-v2");
+    let b_db = Digest::of("b-db");
+    let adopted = SkillListSnapshot {
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "adopted x".into(),
+                digest: x_v1,
+                validation: SkillValidation::Valid,
+            },
+            SkillListEntry {
+                name: "b".into(),
+                description: "adopted b".into(),
+                digest: b_db,
+                validation: SkillValidation::Valid,
+            },
+        ],
+        scanned_seq: Seq(1),
+    };
+    let latest = SkillListSnapshot {
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "latest x".into(),
+                digest: x_v2,
+                validation: SkillValidation::Valid,
+            },
+            SkillListEntry {
+                name: "b".into(),
+                description: "latest b".into(),
+                digest: b_db,
+                validation: SkillValidation::Valid,
+            },
+        ],
+        scanned_seq: Seq(2),
+    };
+    let stage = thala_domain::plan::Stage {
+        id: StageId::from("review"),
+        persona: Persona::Reviewer,
+        inputs: vec![thala_domain::plan::StageInput::Spec],
+        outputs: vec![thala_domain::plan::StageOutput::Review],
+        required_skill_names: BTreeSet::from(["x".into()]),
+        required_skill_digests: BTreeSet::from([x_v1, b_db]),
+    };
+
+    assert_eq!(
+        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted)).unwrap(),
+        BTreeSet::from([x_v2, b_db]),
+    );
+}

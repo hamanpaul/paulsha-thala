@@ -120,8 +120,10 @@ pub const TRIGGERS: &[&str] = &[
     "worktree_cleanup_failures_requires_deleted",
     "jobs_state_forward_only",
     "jobs_runtime_written_once",
+    "jobs_launch_pending_only_while_ready",
     "jobs_generation_immutable",
     "jobs_terminal_collected_requires_result",
     "decisions_origin_known",
     "git_operations_child_candidate_only_for_resync",
+    "notifications_kind_known",
 ];

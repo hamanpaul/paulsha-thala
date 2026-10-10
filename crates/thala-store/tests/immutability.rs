@@ -499,6 +499,12 @@ const CASES: &[Case] = &[
         needle: "C8: runtime envelope 只能寫一次",
     },
     Case {
+        trigger: "jobs_launch_pending_only_while_ready",
+        setup: "UPDATE jobs SET state = 'launched' WHERE job_id = 'job-1' AND attempt = 1;",
+        action: "UPDATE jobs SET launch_pending_seq = 20 WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "C8: launch 中登記只能在 ready 時改且只能登記 current 列",
+    },
+    Case {
         trigger: "jobs_generation_immutable",
         setup: "",
         action: "UPDATE jobs SET generation = 1 WHERE job_id = 'job-1' AND attempt = 1;",
@@ -518,7 +524,7 @@ const NEW_INSERT_CASES: &[Case] = &[
         setup: "",
         action: "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
                 VALUES ('job-1', 1, 'runtime-unlaunched', 'daemon', 'tree_exited', 20);",
-        needle: "C8: 未 launch 的 job 不能有退出紀錄",
+        needle: "C8: 未 launch 或 runtime instance 不符的 job 不能有退出紀錄",
     },
     Case {
         trigger: "worktree_cleanup_failures_requires_deleted",
@@ -541,6 +547,13 @@ const NEW_INSERT_CASES: &[Case] = &[
         action: "INSERT INTO git_operations(operation_id, claim_id, kind, child_candidate_id, requested_seq)
                 VALUES ('operation-child-bad', 'claim-1', 'archive', 'cand-child', 20);",
         needle: "m2-adv-08: 只有 resync 可預先指派子代 candidate",
+    },
+    Case {
+        trigger: "notifications_kind_known",
+        setup: "",
+        action: "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+                VALUES ('claim-1', 'unknown_kind', 20, 'event-bad', 20);",
+        needle: "V7: notification kind 不在清單或缺 event_id／created_at_core",
     },
 ];
 
@@ -579,6 +592,7 @@ fn every_new_insert_guard_aborts_with_its_own_message() {
         "worktree_cleanup_failures_requires_deleted",
         "decisions_origin_known",
         "git_operations_child_candidate_only_for_resync",
+        "notifications_kind_known",
     ];
     let actual = NEW_INSERT_CASES
         .iter()

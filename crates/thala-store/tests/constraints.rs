@@ -100,25 +100,29 @@ fn s15_notification_event_id_unique_across_transactions() {
         .expect("query event id index");
     assert_eq!(index_exists, 1, "named event id unique index is present");
     conn.execute_batch(
-        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
-         VALUES ('claim-1', 'legacy-kind', 20, 'event-unique');",
+        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+         VALUES ('claim-1', 'snapshot_changed', 20, 'event-unique', 20);",
     )
     .expect("first event id");
     let err = conn
         .execute_batch(
-            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
-             VALUES ('claim-1', 'legacy-kind', 21, 'event-unique');",
+            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+             VALUES ('claim-1', 'snapshot_changed', 21, 'event-unique', 21);",
         )
         .expect_err("duplicate non-null event id must be rejected");
     assert_constraint(&err, "UNIQUE constraint failed: notifications.event_id");
 
-    conn.execute_batch(
-        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
-         VALUES ('claim-1', 'legacy-kind', 22, NULL);
-         INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
-         VALUES ('claim-1', 'legacy-kind', 23, NULL);",
-    )
-    .expect("partial unique index permits legacy NULL event ids");
+    let missing_event_id = conn
+        .execute(
+            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+             VALUES ('claim-1', 'snapshot_changed', 22, NULL, 22)",
+            [],
+        )
+        .expect_err("new notifications require an event id");
+    assert_constraint(
+        &missing_event_id,
+        "V7: notification kind 不在清單或缺 event_id／created_at_core",
+    );
 }
 
 #[test]
@@ -140,7 +144,7 @@ fn job_result_isolation_check_accepts_only_declared_values() {
 }
 
 #[test]
-fn process_tree_exits_reason_check_rejects_null_empty_unknown_and_accepts_daemon_reasons() {
+fn process_tree_exits_rejects_null_reason_foreign_instance_and_manual_origin() {
     for reason in ["NULL", "''", "'unknown_reason'"] {
         let conn = seeded();
         conn.execute_batch(
@@ -154,8 +158,32 @@ fn process_tree_exits_reason_check_rejects_null_empty_unknown_and_accepts_daemon
         let err = conn
             .execute_batch(&sql)
             .expect_err("daemon reason must be non-empty and from the declared set");
-        assert_constraint(&err, "CHECK constraint failed");
+        assert_constraint(
+            &err,
+            if reason == "NULL" {
+                "NOT NULL constraint failed: process_tree_exits.reason"
+            } else {
+                "CHECK constraint failed"
+            },
+        );
     }
+
+    let conn = seeded();
+    conn.execute_batch(
+        "UPDATE jobs SET runtime_instance_id = 'runtime-expected' WHERE job_id = 'job-1';",
+    )
+    .expect("runtime identity setup");
+    let foreign = conn
+        .execute(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-foreign', 'daemon', 'tree_exited', 20)",
+            [],
+        )
+        .expect_err("exit must identify the job's runtime instance");
+    assert_constraint(
+        &foreign,
+        "C8: 未 launch 或 runtime instance 不符的 job 不能有退出紀錄",
+    );
 
     let manual = seeded();
     manual
@@ -163,14 +191,14 @@ fn process_tree_exits_reason_check_rejects_null_empty_unknown_and_accepts_daemon
             "UPDATE jobs SET runtime_instance_id = 'runtime-manual' WHERE job_id = 'job-1';",
         )
         .expect("manual runtime identity setup");
-    let manual_reason_error = manual
+    let manual_origin = manual
         .execute(
             "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
-             VALUES ('job-1', 1, 'runtime-manual', 'manual_recovery', '', 20)",
+             VALUES ('job-1', 1, 'runtime-manual', 'manual_recovery', 'tree_exited', 20)",
             [],
         )
-        .expect_err("manual recovery reason cannot be empty");
-    assert_constraint(&manual_reason_error, "CHECK constraint failed");
+        .expect_err("manual origin is no longer permitted");
+    assert_constraint(&manual_origin, "CHECK constraint failed");
 
     for reason in ["tree_exited", "runtime_instance_changed"] {
         let conn = seeded();
@@ -297,7 +325,38 @@ fn process_tree_exits_requires_launched_job() {
             [],
         )
         .expect_err("unlaunched job cannot have an exit record");
-    assert_constraint(&err, "C8: 未 launch 的 job 不能有退出紀錄");
+    assert_constraint(
+        &err,
+        "C8: 未 launch 或 runtime instance 不符的 job 不能有退出紀錄",
+    );
+}
+
+#[test]
+fn notifications_kind_known_requires_known_kind_and_event_metadata() {
+    let conn = seeded();
+    for (kind, event_id, created_at_core) in [
+        ("unknown_kind", "'event-1'", "20"),
+        ("snapshot_changed", "NULL", "20"),
+        ("snapshot_changed", "'event-3'", "NULL"),
+    ] {
+        let sql = format!(
+            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+             VALUES ('claim-1', '{kind}', 20, {event_id}, {created_at_core});"
+        );
+        let err = conn
+            .execute_batch(&sql)
+            .expect_err("notification kind and event metadata are required");
+        assert_constraint(
+            &err,
+            "V7: notification kind 不在清單或缺 event_id／created_at_core",
+        );
+    }
+    conn.execute(
+        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id, created_at_core)
+         VALUES ('claim-1', 'snapshot_changed', 20, 'valid-event', 20)",
+        [],
+    )
+    .expect("declared notification kind with metadata is accepted");
 }
 
 #[test]

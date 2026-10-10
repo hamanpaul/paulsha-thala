@@ -13,6 +13,7 @@
 //! 路徑只出現在 [`open_path`]；測試一律 in-memory 或 tempfile。
 
 use std::path::Path;
+use std::time::Duration;
 
 pub use rusqlite::Connection;
 
@@ -33,6 +34,9 @@ pub enum StoreError {
     /// 連線契約違反：開啟後 `PRAGMA recursive_triggers` 不是 1。
     #[error("連線契約違反：recursive_triggers 未啟用")]
     RecursiveTriggersDisabled,
+    /// Root mode refused a state database whose owner does not match the configured Core UID.
+    #[error("state database owner 與 Core UID 不符")]
+    StateOwnershipMismatch,
     /// 指定版本的 migration 執行失敗（整批已 rollback）。
     #[error("migration {version} 失敗：{source}")]
     Migration {
@@ -80,6 +84,27 @@ pub fn open_path(path: &Path) -> Result<Connection, StoreError> {
     configure(&conn, true)?;
     migrate(&mut conn)?;
     assert_foreign_keys_enabled(&conn)?;
+    Ok(conn)
+}
+
+/// Open an existing database without migration or write access for monitor reads.
+pub fn open_read_only(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(u64::from(BUSY_TIMEOUT_MS)))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "recursive_triggers", "ON")?;
+    let fk: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if fk != 1 {
+        return Err(StoreError::ForeignKeysDisabled);
+    }
+    let recursive: i64 = conn.pragma_query_value(None, "recursive_triggers", |row| row.get(0))?;
+    if recursive != 1 {
+        return Err(StoreError::RecursiveTriggersDisabled);
+    }
+    conn.pragma_update(None, "query_only", "ON")?;
     Ok(conn)
 }
 

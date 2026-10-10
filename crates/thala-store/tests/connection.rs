@@ -3,7 +3,7 @@
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::Connection;
-use thala_store::connection::{open_in_memory, open_path};
+use thala_store::connection::{open_in_memory, open_path, open_read_only};
 
 fn pragma_i64(conn: &Connection, name: &str) -> i64 {
     conn.pragma_query_value(None, name, |row| row.get(0))
@@ -117,4 +117,22 @@ fn reopening_an_existing_file_keeps_schema_version() {
     drop(open_path(&path).expect("first open"));
     let conn = open_path(&path).expect("reopen must succeed and be idempotent");
     assert_eq!(pragma_i64(&conn, "user_version"), 4);
+}
+
+#[test]
+fn read_only_connection_does_not_migrate_or_allow_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("thala.db");
+    drop(open_path(&path).expect("create and migrate state db"));
+
+    let conn = open_read_only(&path).expect("open existing database read-only");
+    assert_eq!(pragma_i64(&conn, "user_version"), 4);
+    assert_eq!(pragma_i64(&conn, "query_only"), 1);
+    let error = conn
+        .execute(
+            "INSERT INTO sequence(name, next) VALUES ('read-only', 1)",
+            [],
+        )
+        .expect_err("read-only connection cannot write");
+    assert_eq!(error.sqlite_error_code(), Some(ErrorCode::ReadOnly));
 }

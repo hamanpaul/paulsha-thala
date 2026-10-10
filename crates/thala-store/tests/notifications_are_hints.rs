@@ -9,7 +9,8 @@ fn deleting_notifications_does_not_change_derived_next_step() {
     let facts = ClaimFactsBuilder::scenario_b();
     let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
-    thala_store::write::insert_notification(&connection, Some(&facts.claim.id), "changed").unwrap();
+    thala_store::write::insert_notification(&connection, Some(&facts.claim.id), "snapshot_changed")
+        .unwrap();
 
     let before_facts = load_claim_facts(&connection, &facts.claim.id).unwrap();
     let before = derive_next_step(

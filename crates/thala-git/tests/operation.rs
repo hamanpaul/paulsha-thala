@@ -39,6 +39,7 @@ fn operation(kind: GitOperationKind, claim: &str) -> GitOperation {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(9),
         result: None,
     }

@@ -70,6 +70,12 @@ pub struct ClaimFacts {
     /// Candidate ids referenced by other claims, loaded for worktree cleanup only.
     #[serde(default)]
     pub cleanup_candidate_references: BTreeSet<CandidateId>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub exited_process_trees: BTreeSet<crate::job::JobRef>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub launch_pending_jobs: BTreeSet<crate::job::JobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_skill_list: Option<crate::skill::SkillListSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +238,7 @@ pub(crate) mod tests {
                 cancel_running_on_tighten: false,
                 require_plan_review_on_risk: false,
                 blocked_ask_after_secs: None,
+                same_uid_opt_in: false,
             },
             authorization_latest_version: 1,
             latest_authorization: None,
@@ -273,6 +280,10 @@ pub(crate) mod tests {
             worktrees: Vec::new(),
             candidate_refs: Vec::new(),
             cleanup_candidate_references: BTreeSet::new(),
+
+            exited_process_trees: BTreeSet::new(),
+            launch_pending_jobs: BTreeSet::new(),
+            adopted_skill_list: None,
         }
     }
 
@@ -436,6 +447,7 @@ pub(crate) mod tests {
             )),
             ship_candidate: Some(ship_candidate.id.clone()),
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(13),
             result: None,
         }];

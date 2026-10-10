@@ -225,6 +225,16 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
     }
 }
 
+/// Extends the original worktree condition with durable process-tree exit records.
+pub fn worktree_condition_with_exit(
+    facts: &ClaimFacts,
+    record: &WorktreeRecord,
+) -> WorktreeCondition {
+    let mut condition = worktree_condition(facts, record);
+    condition.process_exited |= facts.exited_process_trees.contains(&record.intent.job);
+    condition
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeReason {

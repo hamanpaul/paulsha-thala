@@ -114,6 +114,7 @@ fn store_assembles_claim_facts_for_scenarios_a_b_and_c() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(99),
         result: None,
     });
@@ -275,6 +276,7 @@ fn add_live_candidate_ref(
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 20),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -895,6 +897,7 @@ fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(904),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1128,15 +1131,19 @@ fn authorization_watermark_above_content_is_invalid_data() {
 
 #[test]
 fn running_jobs_from_other_claims_consume_global_capacity_independently() {
-    assert_other_claim_job_blocks_with_limits(1, 8);
+    assert_other_claim_job_blocks_with_limits(1, 8, false);
 }
 
 #[test]
 fn running_jobs_from_other_claims_consume_harness_subscription_capacity() {
-    assert_other_claim_job_blocks_with_limits(8, 1);
+    assert_other_claim_job_blocks_with_limits(8, 1, true);
 }
 
-fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_limit: u32) {
+fn assert_other_claim_job_blocks_with_limits(
+    global_limit: u32,
+    subscription_limit: u32,
+    mixed_gate_outputs: bool,
+) {
     let connection = open_in_memory().unwrap();
     let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
     seed.budgets.push(
@@ -1150,6 +1157,17 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
     );
     seed.authorization.max_concurrent_jobs_global = global_limit;
     seed.authorization.max_concurrent_jobs_per_subscription = subscription_limit;
+    if mixed_gate_outputs {
+        seed.plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .unwrap()
+            .outputs
+            .push(thala_domain::plan::StageOutput::Candidate);
+    }
     let baseline_git = facts_git_for_test(&seed);
     let baseline = derive_next_step(&seed, &baseline_git, &DeterministicFallback);
     let thala_domain::next_step::Derivation::Continue(baseline_step) = baseline else {
@@ -1210,10 +1228,14 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
         "global capacity must stop the otherwise schedulable claim: {:?}",
         step.actions()
     );
-    assert!(!step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))));
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
+        "capacity must block the non-gate stage: {:?}",
+        step.actions()
+    );
 }
 
 #[test]
@@ -1243,6 +1265,16 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         )
         .unwrap(),
     );
+    astra_facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .outputs
+        .push(thala_domain::plan::StageOutput::Candidate);
     let astra_quota = SubscriptionAvailability {
         subscription: "codex-primary".into(),
         agent_model: astra.clone(),
@@ -1251,6 +1283,11 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         rate_limited_retry_after_secs: Some(30),
         credential_ok: true,
         cli_present: true,
+
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
     };
     astra_facts.snapshots.insert(
         SnapshotKind::Quota,
@@ -1301,6 +1338,11 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         rate_limited_retry_after_secs: None,
         credential_ok: true,
         cli_present: true,
+
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
     };
     luna_facts.snapshots.insert(
         SnapshotKind::Quota,
@@ -1337,8 +1379,12 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
             }
         ) if subscription == "codex-primary"
     )));
-    assert!(!step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))));
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
+        "the only eligible model is rate limited and must not be launched: {:?}",
+        step.actions()
+    );
 }

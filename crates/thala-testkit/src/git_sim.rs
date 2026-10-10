@@ -955,6 +955,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from(result_tree))),
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(10),
             result: None,
         }
@@ -994,6 +995,7 @@ mod tests {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(50),
             result: None,
         }

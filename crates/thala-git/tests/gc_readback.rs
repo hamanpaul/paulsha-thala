@@ -57,6 +57,7 @@ fn make_operation(
         expected_result: None,
         ship_candidate: Some(ShipCandidateId::from("ship-candidate")),
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(5),
         result: None,
     }

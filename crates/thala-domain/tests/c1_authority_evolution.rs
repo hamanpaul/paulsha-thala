@@ -322,6 +322,7 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
         candidate: Some(source.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(fixture.facts.observed_seq.0 + 1),
         result: None,
     };
@@ -360,6 +361,7 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq,
         result: None,
     };

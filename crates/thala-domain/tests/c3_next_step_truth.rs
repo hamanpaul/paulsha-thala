@@ -253,6 +253,7 @@ fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(pending.observed_seq.0 + 10),
         result: None,
     });
@@ -278,6 +279,7 @@ fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(retained.observed_seq.0 + 10),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -701,10 +703,11 @@ fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) ->
     ensure_claim_budget(&mut fixture.facts);
     fixture.facts.authorization.independence =
         thala_domain::authorization::IndependenceRequirement::None;
+    let criterion = if stage_id == "review" { "AC-2" } else { "AC-1" };
     fixture.facts.evidence.retain(|evidence| {
         !evidence
             .criteria
-            .contains(&AcceptanceCriterionId::from("AC-1"))
+            .contains(&AcceptanceCriterionId::from(criterion))
     });
     let stage = fixture
         .facts
@@ -847,15 +850,31 @@ fn c3_1306_mechanical_failure_not_blocked() {
     assert!(!semantic.is_empty(), "fixture enumerates Semantic classes");
 
     for class in mechanical {
-        let fixture = failed_stage_facts(class, "unit-gate", builder_model());
+        let stage_id = if matches!(
+            class.recovery(),
+            Recovery::Retry | Recovery::Reassign | Recovery::Semantic
+        ) || matches!(class, FailureClass::RateLimited | FailureClass::Capacity)
+        {
+            "review"
+        } else {
+            "unit-gate"
+        };
+        let mut fixture = failed_stage_facts(class, stage_id, builder_model());
+        if stage_id == "review" {
+            fixture.facts.evidence.retain(|evidence| {
+                !evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            });
+        }
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let job = fixture
             .facts
             .jobs
             .iter()
-            .find(|job| job.stage == StageId::from("unit-gate"))
-            .expect("the failed unit-gate attempt is present");
+            .find(|job| job.stage == StageId::from(stage_id))
+            .expect("the failed attempt is present on its non-gate recovery stage");
         assert!(step.trace.reconciled.applied_results.iter().any(|result| {
             result.binding.job == job.r#ref && result.outcome == JobOutcome::Failed(class)
         }));
@@ -876,35 +895,70 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     if next.stage == job.stage && next.agent_model != job.agent_model
             ))),
             Recovery::Wait(WaitKind::RateLimit) => {
-                let mut rate_limited = failed_stage_facts(class, "unit-gate", builder_model());
-                rate_limited.facts.resources.subscriptions = vec![SubscriptionAvailability {
+                fixture.facts.resources.subscriptions = vec![SubscriptionAvailability {
                     subscription: "fixture-rate-limited".into(),
-                    agent_model: builder_model(),
+                    agent_model: job.agent_model.clone(),
                     weekly_remaining_pct: Some(80),
                     five_hour_exhausted: false,
                     rate_limited_retry_after_secs: Some(30),
                     credential_ok: true,
                     cli_present: true,
+                    weekly_reset_unix: None,
+                    five_hour_reset_unix: None,
+                    observed_unix: None,
+                    valid_until_unix: None,
                 }];
-                let rate_limited_derivation = assert_paths(
-                    &rate_limited.facts,
-                    &rate_limited.git,
-                    &JudgmentStub::unavailable(),
-                );
-                assert!(continue_step(&rate_limited_derivation)
-                    .actions()
+                let rate_limited_derivation =
+                    assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+                let rate_limited_step = continue_step(&rate_limited_derivation);
+                assert!(rate_limited_step
+                    .trace
+                    .reconciled
+                    .applied_results
                     .iter()
-                    .any(|action| matches!(
+                    .any(|result| result.binding.job == job.r#ref
+                        && result.outcome == JobOutcome::Failed(FailureClass::RateLimited)));
+                assert!(
+                    rate_limited_step.actions().iter().any(|action| matches!(
                         action,
                         NextAction::Waiting(WaitingCondition::RateLimitRetryAfter {
                             subscription,
                             retry_after_secs: Some(30),
                         }) if subscription == "fixture-rate-limited"
-                    )));
+                    )),
+                    "actions={:?}; authorized={:?}; applied={:?}",
+                    rate_limited_step.actions(),
+                    rate_limited_step.trace.authorized,
+                    rate_limited_step.trace.reconciled.applied_results
+                );
+                assert!(!rate_limited_step.actions().iter().any(|action| matches!(
+                    action,
+                    NextAction::ReadyJob(next) if next.stage == job.stage
+                )));
             }
             Recovery::Wait(WaitKind::AgentCapacity) => {
-                let mut capacity = failed_stage_facts(class, "unit-gate", builder_model());
+                let mut capacity = failed_stage_facts(class, "review", builder_model());
                 add_running_jobs_to_capacity(&mut capacity.facts, 2);
+                let build_stage_contract = capacity
+                    .facts
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == StageId::from("build"))
+                    .unwrap()
+                    .contract_digest();
+                for job in capacity
+                    .facts
+                    .jobs
+                    .iter_mut()
+                    .filter(|job| job.r#ref.job.0.starts_with("capacity-job-"))
+                {
+                    job.stage = StageId::from("build");
+                    job.persona = Persona::Builder;
+                    job.stage_contract_digest = build_stage_contract;
+                }
                 let capacity_derivation =
                     assert_paths(&capacity.facts, &capacity.git, &JudgmentStub::unavailable());
                 assert!(continue_step(&capacity_derivation).actions().iter().any(
@@ -918,23 +972,29 @@ fn c3_1306_mechanical_failure_not_blocked() {
     }
 
     for class in semantic {
-        let fixture = failed_stage_facts(class, "unit-gate", builder_model());
+        let fixture = failed_stage_facts(class, "review", builder_model());
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let semantic_reference = JobRef {
-            job: JobId::from("fixture-unit-gate-failure"),
+            job: JobId::from("fixture-review-failure"),
             attempt: 1,
         };
-        assert!(step.trace.reconciled.applied_results.iter().any(|result| {
-            result.binding.job == semantic_reference && result.outcome == JobOutcome::Failed(class)
-        }));
+        assert!(
+            step.trace.reconciled.applied_results.iter().any(|result| {
+                result.binding.job == semantic_reference
+                    && result.outcome == JobOutcome::Failed(class)
+            }),
+            "class={class:?}; applied={:?}; history={:?}",
+            step.trace.reconciled.applied_results,
+            step.trace.reconciled.history_only
+        );
         assert!(step.trace.producers.iter().any(|producer| matches!(
             producer,
             thala_domain::next_step::Producer::Stage {
                 stage,
                 reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
                 && failed_attempt == &semantic_reference
         )));
         assert!(step.trace.authorized.iter().any(|producer| matches!(
@@ -1160,6 +1220,7 @@ fn c3_1338_restart_reconcile_has_exit() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(fixture.facts.observed_seq.0 + 1),
         result: None,
     });

@@ -1,3 +1,4 @@
+use crate::agent::is_gate_stage;
 use crate::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
 use crate::budget::{balance, BudgetOwner, BudgetScope, Units};
 use crate::candidate::{
@@ -21,8 +22,8 @@ use crate::ids::{
     JudgmentId, OperationId, Seq, ShipCandidateId, StageId, WorkDiffId,
 };
 use crate::job::{
-    accept_job_result, input_manifest_covers_stage, stage_required_skill_digests, BindingMismatch,
-    FailureClass, InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
+    accept_job_result, stage_required_skill_digests_with_adopted, BindingMismatch, FailureClass,
+    InputManifest, JobOutcome, JobRef, JobResult, JobState, Recovery,
 };
 use crate::judgment::{
     promote, Judgment, JudgmentInput, JudgmentOutcome, JudgmentPoint, JudgmentReply,
@@ -70,6 +71,753 @@ pub enum WaitingCondition {
     ExternalSnapshot(SnapshotKind),
     AgentCapacity,
     WorkspaceCapacity,
+}
+
+#[cfg(test)]
+mod m3_wp1_selection_tests {
+    use super::*;
+    use crate::ports::DeterministicFallback;
+    use proptest::prelude::*;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn development_facts(tree: &str) -> ClaimFacts {
+        let external = ClaimFactsBuilder::development_m2()
+            .accepted_candidate(tree, "T0")
+            .build();
+        let facts: ClaimFacts = serde_json::from_value(
+            serde_json::to_value(external).expect("testkit facts serialize"),
+        )
+        .expect("testkit facts deserialize into the crate test type");
+        facts
+    }
+
+    fn stage(facts: &ClaimFacts, id: &str) -> Stage {
+        facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id.as_ref() == id)
+            .unwrap()
+            .clone()
+    }
+
+    fn budget_test_job(
+        facts: &ClaimFacts,
+        stage_id: &str,
+        id: &str,
+        reservation: &str,
+        state: JobState,
+        current: bool,
+    ) -> crate::job::Job {
+        let definition = stage(facts, stage_id);
+        let input = InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: facts
+                .candidates
+                .first()
+                .map(|candidate| candidate.id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        };
+        crate::job::Job {
+            r#ref: JobRef {
+                job: crate::ids::JobId::from(id),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: definition.id.clone(),
+            persona: definition.persona,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "budget-test".into(),
+            },
+            shell: crate::job::Shell::Bash,
+            stage_contract_digest: definition.contract_digest(),
+            input,
+            reservation: crate::ids::ReservationId::from(reservation),
+            generation: 0,
+            state,
+            last_runtime_envelope: None,
+            current,
+        }
+    }
+
+    fn append_budget_account(
+        ledger: &mut Vec<crate::budget::LedgerEntry>,
+        budget: &crate::ids::BudgetId,
+        reservation: &crate::ids::ReservationId,
+        job: &JobRef,
+        amount: u64,
+        settled: bool,
+    ) {
+        use crate::budget::{LedgerEntry, LedgerKind, SettlementKey};
+        use crate::ids::{LedgerEntryId, Seq};
+
+        fn push(
+            ledger: &mut Vec<LedgerEntry>,
+            budget: &crate::ids::BudgetId,
+            reservation: &crate::ids::ReservationId,
+            kind: LedgerKind,
+            amount: u64,
+            job: Option<JobRef>,
+            settlement_key: Option<SettlementKey>,
+        ) {
+            ledger.push(LedgerEntry {
+                id: LedgerEntryId::from(format!("budget-entry-{}", ledger.len() + 1)),
+                budget: budget.clone(),
+                reservation: reservation.clone(),
+                kind,
+                amount: Units(amount),
+                job,
+                settlement_key,
+                seq: Seq(ledger.len() as u64 + 1),
+            });
+        }
+
+        push(
+            ledger,
+            budget,
+            reservation,
+            LedgerKind::Estimate,
+            amount,
+            None,
+            None,
+        );
+        push(
+            ledger,
+            budget,
+            reservation,
+            LedgerKind::Reserve,
+            amount,
+            None,
+            None,
+        );
+        push(
+            ledger,
+            budget,
+            reservation,
+            LedgerKind::Bind,
+            amount,
+            Some(job.clone()),
+            None,
+        );
+        if settled {
+            push(
+                ledger,
+                budget,
+                reservation,
+                LedgerKind::Settle,
+                amount,
+                Some(job.clone()),
+                Some(SettlementKey::new(format!(
+                    "settle-{}",
+                    reservation.as_ref()
+                ))),
+            );
+        }
+    }
+
+    fn independent_budget_commitment(
+        ledger: &[crate::budget::LedgerEntry],
+        budget: &crate::ids::BudgetId,
+    ) -> u64 {
+        let reserved = ledger
+            .iter()
+            .filter(|entry| {
+                entry.budget == *budget && entry.kind == crate::budget::LedgerKind::Reserve
+            })
+            .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0));
+        let released = ledger
+            .iter()
+            .filter(|entry| {
+                entry.budget == *budget && entry.kind == crate::budget::LedgerKind::Release
+            })
+            .fold(0_u64, |sum, entry| sum.saturating_add(entry.amount.0));
+        reserved.saturating_sub(released)
+    }
+
+    #[test]
+    fn q29_local_gate_does_not_select_or_check_subscription_models() {
+        let mut facts = development_facts("m3-local-gate-tree");
+        facts.authorization.allowed_agent_models.clear();
+        facts.resources.subscriptions.clear();
+        facts.resources.running_jobs_global = 0;
+        facts.resources.workspace_capacity = 2;
+        facts.budgets.push(
+            crate::budget::Budget::new(
+                crate::ids::BudgetId::from("m3-local-gate-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .unwrap(),
+        );
+        let reconciled = reconcile_from_facts(&facts);
+        let gate = stage(&facts, "unit-gate");
+        let producer = Producer::Stage {
+            stage: gate.id.clone(),
+            input: StageInput::CurrentCandidate,
+            reason: ProduceReason::Initial,
+        };
+
+        let authorized =
+            apply_authorization(&facts, &reconciled, vec![producer], &DeterministicFallback);
+        assert!(
+            authorized.removed.is_empty(),
+            "removed: {:?}",
+            authorized.removed
+        );
+        assert!(matches!(
+            authorized.kept.as_slice(),
+            [AuthorizedProducer::Stage { agent_model, .. }]
+                if agent_model == &AgentModel::local_gate()
+        ));
+        let scheduled = schedule_resources(&facts, authorized.kept);
+        assert!(scheduled.waits.is_empty());
+        assert!(matches!(
+            scheduled.scheduled.as_slice(),
+            [ScheduledProducer::ReadyJob(job)]
+                if job.agent_model == AgentModel::local_gate()
+        ));
+    }
+
+    #[test]
+    fn s7_2_budget_self_reservation_not_double_counted() {
+        use crate::budget::{LedgerEntry, LedgerKind};
+        use crate::ids::{BudgetId, JobId, ReservationId};
+        use crate::job::{Job, JobRef, JobState, Shell};
+
+        let mut facts = development_facts("m3-budget-self-reservation-tree");
+        let budget_id = BudgetId::from("m3-budget-self-reservation");
+        let budget = crate::budget::Budget::new(
+            budget_id.clone(),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(1),
+        )
+        .unwrap();
+        facts.budgets.push(budget);
+
+        let reconciled = reconcile_from_facts(&facts);
+        let review = stage(&facts, "review");
+        let input =
+            input_manifest(&facts, &review, &StageInput::CurrentCandidate, &reconciled).unwrap();
+        let job_ref = JobRef {
+            job: JobId::from("m3-budget-self-ready"),
+            attempt: 1,
+        };
+        let reservation = ReservationId::from("m3-budget-self-reservation");
+        let pending = Job {
+            r#ref: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: review.id.clone(),
+            persona: review.persona,
+            agent_model: crate::authorization::AgentModel {
+                harness: "claude".into(),
+                model: "haiku".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: review.contract_digest(),
+            input: input.clone(),
+            reservation: reservation.clone(),
+            generation: 0,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        facts.ledger.push(LedgerEntry {
+            id: crate::ids::LedgerEntryId::from("m3-budget-self-reserve-entry"),
+            budget: budget_id,
+            reservation,
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: Some(job_ref),
+            settlement_key: None,
+            seq: facts.observed_seq,
+        });
+        facts.jobs.push(pending.clone());
+
+        let build = stage(&facts, "build");
+        let producers = vec![
+            Producer::Stage {
+                stage: review.id.clone(),
+                input: StageInput::CurrentCandidate,
+                reason: ProduceReason::Initial,
+            },
+            Producer::Stage {
+                stage: build.id.clone(),
+                input: StageInput::CurrentCandidate,
+                reason: ProduceReason::Initial,
+            },
+        ];
+        let authorized =
+            apply_authorization(&facts, &reconciled, producers, &DeterministicFallback);
+        let scheduled = schedule_resources(&facts, authorized.kept);
+        assert!(matches!(
+            scheduled.scheduled.as_slice(),
+            [ScheduledProducer::ReadyJob(ready)]
+                if ready.stage == pending.stage
+                    && ready.agent_model == pending.agent_model
+                    && ready.input == pending.input
+                    && ready.stage_contract_digest == pending.stage_contract_digest
+        ));
+        assert!(authorized.removed.iter().any(|(producer, reason)| {
+            matches!(producer, Producer::Stage { stage, .. } if stage == &build.id)
+                && *reason == BlockedReason::BudgetExhausted(BudgetScope::Claim)
+        }));
+    }
+
+    #[test]
+    fn s7_2_budget_noncurrent_ready_and_launched_reservations_are_counted() {
+        use crate::budget::{ledger_apply, Budget, BudgetOwner, BudgetScope};
+        use crate::ids::{BudgetId, JobId, ReservationId};
+        use crate::job::{JobRef, JobState, RuntimeEnvelope};
+
+        let mut facts = development_facts("m3-budget-reservation-counterexamples");
+        let budget_id = BudgetId::from("m3-budget-reservation-counterexamples");
+        let budget = Budget::new(
+            budget_id.clone(),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(10),
+        )
+        .unwrap();
+        facts
+            .budgets
+            .retain(|existing| existing.scope != BudgetScope::Claim);
+        facts.budgets.push(budget.clone());
+        facts.ledger.clear();
+
+        let self_ref = JobRef {
+            job: JobId::from("self-ready"),
+            attempt: 1,
+        };
+        let self_job = budget_test_job(
+            &facts,
+            "review",
+            "self-ready",
+            "self-reservation",
+            JobState::Ready,
+            true,
+        );
+        let noncurrent_ref = JobRef {
+            job: JobId::from("same-stage-noncurrent-ready"),
+            attempt: 1,
+        };
+        let noncurrent_job = budget_test_job(
+            &facts,
+            "review",
+            "same-stage-noncurrent-ready",
+            "same-stage-noncurrent-reservation",
+            JobState::Ready,
+            false,
+        );
+        let launched_ref = JobRef {
+            job: JobId::from("same-stage-launched"),
+            attempt: 1,
+        };
+        let mut launched_job = budget_test_job(
+            &facts,
+            "review",
+            "same-stage-launched",
+            "same-stage-launched-reservation",
+            JobState::Launched(RuntimeEnvelope {
+                runtime_instance_id: "runtime".into(),
+                pid: 11,
+                process_start_time: 12,
+                process_group_id: 11,
+                nonce: "same-stage-launched".into(),
+            }),
+            false,
+        );
+        launched_job.last_runtime_envelope = match &launched_job.state {
+            JobState::Launched(envelope) => Some(envelope.clone()),
+            _ => unreachable!(),
+        };
+        let other_stage_ref = JobRef {
+            job: JobId::from("other-stage-ready"),
+            attempt: 1,
+        };
+        let other_stage_job = budget_test_job(
+            &facts,
+            "build",
+            "other-stage-ready",
+            "other-stage-reservation",
+            JobState::Ready,
+            false,
+        );
+        facts
+            .jobs
+            .extend([self_job, noncurrent_job, launched_job, other_stage_job]);
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("self-reservation"),
+            &self_ref,
+            1,
+            false,
+        );
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("same-stage-noncurrent-reservation"),
+            &noncurrent_ref,
+            2,
+            false,
+        );
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("same-stage-launched-reservation"),
+            &launched_ref,
+            3,
+            false,
+        );
+        append_budget_account(
+            &mut facts.ledger,
+            &budget_id,
+            &ReservationId::from("other-stage-reservation"),
+            &other_stage_ref,
+            4,
+            false,
+        );
+        let mut validated = Vec::new();
+        for entry in &facts.ledger {
+            ledger_apply(&budget, &validated, entry).unwrap();
+            validated.push(entry.clone());
+        }
+
+        let counted = budget_ledger_for_stage_dispatch(&facts, &StageId::from("review"));
+        assert!(counted
+            .iter()
+            .all(|entry| entry.reservation != ReservationId::from("self-reservation")));
+        for reservation in [
+            "same-stage-noncurrent-reservation",
+            "same-stage-launched-reservation",
+            "other-stage-reservation",
+        ] {
+            assert!(counted
+                .iter()
+                .any(|entry| entry.reservation == ReservationId::from(reservation)));
+        }
+        assert_eq!(
+            budget
+                .limit
+                .0
+                .saturating_sub(independent_budget_commitment(&counted, &budget_id)),
+            1,
+            "only the current Ready job's full reservation account is excluded"
+        );
+
+        facts
+            .jobs
+            .iter_mut()
+            .find(|job| job.r#ref == self_ref)
+            .unwrap()
+            .current = false;
+        let noncurrent_counted = budget_ledger_for_stage_dispatch(&facts, &StageId::from("review"));
+        assert!(noncurrent_counted
+            .iter()
+            .any(|entry| entry.reservation == ReservationId::from("self-reservation")));
+        assert_eq!(
+            budget.limit.0.saturating_sub(independent_budget_commitment(
+                &noncurrent_counted,
+                &budget_id
+            )),
+            0,
+            "same-stage non-current Ready still consumes its Reserve"
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn s7_2_budget_self_exclusion_property(
+            state_kind in 0u8..3,
+            current in any::<bool>(),
+            same_stage in any::<bool>(),
+            target_amount in 1u64..8,
+            other_ready_amount in 1u64..8,
+            launched_amount in 1u64..8,
+            other_stage_amount in 1u64..8,
+            reservation_suffix in 0u8..32,
+        ) {
+            use crate::budget::{ledger_apply, Budget, BudgetOwner, BudgetScope};
+            use crate::ids::{BudgetId, JobId, ReservationId};
+            use crate::job::{JobRef, JobState, RuntimeEnvelope};
+
+            let mut facts = development_facts("m3-budget-self-exclusion-property");
+            let budget_id = BudgetId::from(format!("m3-budget-property-{reservation_suffix}"));
+            let total = target_amount + other_ready_amount + launched_amount + other_stage_amount;
+            let budget = Budget::new(
+                budget_id.clone(),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(total),
+            ).unwrap();
+            facts.budgets.retain(|existing| existing.scope != BudgetScope::Claim);
+            facts.budgets.push(budget.clone());
+            facts.ledger.clear();
+
+            let target_state = match state_kind {
+                0 => JobState::Ready,
+                1 => JobState::Launched(RuntimeEnvelope {
+                    runtime_instance_id: "runtime".into(),
+                    pid: 31,
+                    process_start_time: 32,
+                    process_group_id: 31,
+                    nonce: "target-launched".into(),
+                }),
+                2 => JobState::Terminal { collected: true },
+                _ => unreachable!(),
+            };
+            let target_stage = if same_stage { "review" } else { "build" };
+            let target_id = format!("target-job-{reservation_suffix}");
+            let target_reservation = ReservationId::from(format!("target-reservation-{reservation_suffix}"));
+            let target_ref = JobRef { job: JobId::from(target_id.clone()), attempt: 1 };
+            let mut target = budget_test_job(
+                &facts,
+                target_stage,
+                &target_id,
+                target_reservation.as_ref(),
+                target_state,
+                current,
+            );
+            if let JobState::Launched(envelope) = &target.state {
+                target.last_runtime_envelope = Some(envelope.clone());
+            }
+
+            let noncurrent_ready_ref = JobRef { job: JobId::from("property-noncurrent-ready"), attempt: 1 };
+            let noncurrent_ready = budget_test_job(
+                &facts,
+                "review",
+                "property-noncurrent-ready",
+                "property-noncurrent-ready-reservation",
+                JobState::Ready,
+                false,
+            );
+            let launched_ref = JobRef { job: JobId::from("property-launched"), attempt: 1 };
+            let mut launched = budget_test_job(
+                &facts,
+                "review",
+                "property-launched",
+                "property-launched-reservation",
+                JobState::Launched(RuntimeEnvelope {
+                    runtime_instance_id: "runtime".into(),
+                    pid: 41,
+                    process_start_time: 42,
+                    process_group_id: 41,
+                    nonce: "property-launched".into(),
+                }),
+                false,
+            );
+            if let JobState::Launched(envelope) = &launched.state {
+                launched.last_runtime_envelope = Some(envelope.clone());
+            }
+            let other_stage_ref = JobRef { job: JobId::from("property-other-stage"), attempt: 1 };
+            let other_stage = budget_test_job(
+                &facts,
+                "build",
+                "property-other-stage",
+                "property-other-stage-reservation",
+                JobState::Ready,
+                false,
+            );
+            facts.jobs.extend([target, noncurrent_ready, launched, other_stage]);
+
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &target_reservation,
+                &target_ref,
+                target_amount,
+                state_kind == 2,
+            );
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &ReservationId::from("property-noncurrent-ready-reservation"),
+                &noncurrent_ready_ref,
+                other_ready_amount,
+                false,
+            );
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &ReservationId::from("property-launched-reservation"),
+                &launched_ref,
+                launched_amount,
+                false,
+            );
+            append_budget_account(
+                &mut facts.ledger,
+                &budget_id,
+                &ReservationId::from("property-other-stage-reservation"),
+                &other_stage_ref,
+                other_stage_amount,
+                false,
+            );
+            let mut validated = Vec::new();
+            for entry in &facts.ledger {
+                ledger_apply(&budget, &validated, entry).unwrap();
+                validated.push(entry.clone());
+            }
+
+            let excluded = state_kind == 0 && current && same_stage;
+            let expected = facts.ledger.iter()
+                .filter(|entry| !(excluded && entry.reservation == target_reservation))
+                .cloned()
+                .collect::<Vec<_>>();
+            let actual = budget_ledger_for_stage_dispatch(&facts, &StageId::from("review"));
+            prop_assert_eq!(&actual, &expected);
+            let remaining = budget.limit.0.saturating_sub(independent_budget_commitment(&actual, &budget_id));
+            prop_assert_eq!(remaining, if excluded { target_amount } else { 0 });
+        }
+    }
+
+    #[test]
+    fn s7_5_non_gate_stage_selection_unchanged() {
+        let mut facts = development_facts("m3-non-gate-tree");
+        facts.budgets.push(
+            crate::budget::Budget::new(
+                crate::ids::BudgetId::from("m3-non-gate-budget"),
+                crate::budget::BudgetScope::Claim,
+                crate::budget::BudgetOwner::Claim(facts.claim.id.clone()),
+                crate::budget::Units(100),
+            )
+            .unwrap(),
+        );
+        let expected = AgentModel {
+            harness: "claude".into(),
+            model: "reviewer-m3-non-gate".into(),
+        };
+        facts.authorization.allowed_agent_models = vec![expected.clone()];
+        let reconciled = reconcile_from_facts(&facts);
+        let review = stage(&facts, "review");
+        let input = StageInput::CurrentCandidate;
+        let expected_manifest = input_manifest(&facts, &review, &input, &reconciled).unwrap();
+        let expected_attempt = facts
+            .jobs
+            .iter()
+            .filter(|job| job.stage == review.id)
+            .map(|job| job.r#ref.attempt)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let producer = Producer::Stage {
+            stage: review.id.clone(),
+            input: input.clone(),
+            reason: ProduceReason::Initial,
+        };
+        let production =
+            apply_authorization(&facts, &reconciled, vec![producer], &DeterministicFallback);
+        assert!(
+            production.removed.is_empty(),
+            "removed: {:?}",
+            production.removed
+        );
+        assert_eq!(
+            production.kept,
+            vec![AuthorizedProducer::Stage {
+                stage: review.id.clone(),
+                input: input.clone(),
+                reason: ProduceReason::Initial,
+                attempt: expected_attempt,
+                agent_model: expected.clone(),
+                input_manifest: expected_manifest.clone(),
+                stage_contract_digest: review.contract_digest(),
+                estimated_units: Units(1),
+            }]
+        );
+        assert!(production.judgments.is_empty());
+        assert!(production.diagnostics.is_empty());
+
+        let review_contract_digest = review.contract_digest();
+        let scheduled = schedule_resources(
+            &facts,
+            vec![AuthorizedProducer::Stage {
+                stage: review.id.clone(),
+                input,
+                reason: ProduceReason::Initial,
+                attempt: expected_attempt,
+                agent_model: expected.clone(),
+                input_manifest: expected_manifest.clone(),
+                stage_contract_digest: review_contract_digest,
+                estimated_units: Units(1),
+            }],
+        );
+        assert!(scheduled.waits.is_empty());
+        assert!(scheduled.removed.is_empty());
+        assert_eq!(
+            scheduled.scheduled,
+            vec![ScheduledProducer::ReadyJob(ReadyJob {
+                stage: review.id,
+                persona: review.persona,
+                attempt: expected_attempt,
+                agent_model: expected,
+                input: expected_manifest,
+                stage_contract_digest: review_contract_digest,
+                estimated_units: Units(1),
+            })]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn s7_5_non_gate_stage_selection_preserves_full_binding(model in "[a-z0-9]{1,12}") {
+            let mut facts = development_facts("m3-non-gate-property-tree");
+            facts.budgets.push(
+                crate::budget::Budget::new(
+                    crate::ids::BudgetId::from("m3-non-gate-property-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                ).unwrap(),
+            );
+            let expected = AgentModel {
+                harness: "claude".into(),
+                model: format!("reviewer-{model}"),
+            };
+            facts.authorization.allowed_agent_models = vec![expected.clone()];
+            let reconciled = reconcile_from_facts(&facts);
+            let review = stage(&facts, "review");
+            let input = StageInput::CurrentCandidate;
+            let expected_manifest = input_manifest(&facts, &review, &input, &reconciled).unwrap();
+            let expected_attempt = facts.jobs.iter()
+                .filter(|job| job.stage == review.id)
+                .map(|job| job.r#ref.attempt)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let production = apply_authorization(
+                &facts,
+                &reconciled,
+                vec![Producer::Stage {
+                    stage: review.id.clone(),
+                    input: input.clone(),
+                    reason: ProduceReason::Initial,
+                }],
+                &DeterministicFallback,
+            );
+            prop_assert_eq!(production.kept, vec![AuthorizedProducer::Stage {
+                stage: review.id.clone(),
+                input,
+                reason: ProduceReason::Initial,
+                attempt: expected_attempt,
+                agent_model: expected,
+                input_manifest: expected_manifest,
+                stage_contract_digest: review.contract_digest(),
+                estimated_units: Units(1),
+            }]);
+            prop_assert!(production.removed.is_empty());
+            prop_assert!(production.judgments.is_empty());
+            prop_assert!(production.diagnostics.is_empty());
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2978,6 +3726,24 @@ fn find_producers_inner(
     )
 }
 
+fn budget_ledger_for_stage_dispatch(
+    facts: &ClaimFacts,
+    stage: &StageId,
+) -> Vec<crate::budget::LedgerEntry> {
+    let current_stage_reservations = facts
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready && &job.stage == stage)
+        .map(|job| job.reservation.clone())
+        .collect::<BTreeSet<_>>();
+    facts
+        .ledger
+        .iter()
+        .filter(|entry| !current_stage_reservations.contains(&entry.reservation))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn apply_authorization(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -3025,6 +3791,7 @@ pub(crate) fn apply_authorization(
                     .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
                     .cloned()
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
+                let local_gate_stage = is_gate_stage(&stage_definition);
                 let attempt = facts
                     .jobs
                     .iter()
@@ -3075,24 +3842,30 @@ pub(crate) fn apply_authorization(
                 } else {
                     None
                 };
-                let mut eligible = facts
-                    .authorization
-                    .allowed_agent_models
-                    .iter()
-                    .filter(|model| {
-                        reassign_from.as_ref() != Some(*model)
-                            && semantic_model
-                                .as_ref()
-                                .map_or(true, |previous| *model == previous)
-                            && model_independent(facts, reconciled, &stage_definition, model)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let mut eligible = if local_gate_stage {
+                    vec![AgentModel::local_gate()]
+                } else {
+                    facts
+                        .authorization
+                        .allowed_agent_models
+                        .iter()
+                        .filter(|model| {
+                            reassign_from.as_ref() != Some(*model)
+                                && semantic_model
+                                    .as_ref()
+                                    .map_or(true, |previous| *model == previous)
+                                && model_independent(facts, reconciled, &stage_definition, model)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
                 if eligible.is_empty() {
                     removed.push((producer, BlockedReason::NoEligibleAgentModel));
                     continue;
                 }
-                let agent_model = if eligible.len() == 1 {
+                let agent_model = if local_gate_stage {
+                    AgentModel::local_gate()
+                } else if eligible.len() == 1 {
                     eligible.remove(0)
                 } else {
                     let request = JudgmentRequest {
@@ -3152,8 +3925,9 @@ pub(crate) fn apply_authorization(
                     budget.scope == BudgetScope::Claim
                         && budget.owner == BudgetOwner::Claim(facts.claim.id.clone())
                 });
+                let budget_ledger = budget_ledger_for_stage_dispatch(facts, &stage);
                 if budget.map_or(true, |budget| {
-                    balance(budget, &facts.ledger).remaining.0 < 1
+                    balance(budget, &budget_ledger).remaining.0 < 1
                 }) {
                     removed.push((producer, BlockedReason::BudgetExhausted(BudgetScope::Claim)));
                     continue;
@@ -3275,6 +4049,7 @@ pub(crate) fn schedule_resources(
                         continue;
                     }
                 }
+                let gate_stage = agent_model == AgentModel::local_gate();
                 let matched = facts
                     .resources
                     .subscriptions
@@ -3284,7 +4059,9 @@ pub(crate) fn schedule_resources(
                     .collect::<Vec<_>>();
                 let mut subscription_name = None;
                 let mut availability = AvailabilityDecision::Available;
-                if let Some((_, subscription)) = matched.first() {
+                if gate_stage {
+                    // Local gates do not depend on harness discovery or quota.
+                } else if let Some((_, subscription)) = matched.first() {
                     subscription_name = Some(subscription.subscription.clone());
                     availability = decide_availability(subscription);
                 } else {
@@ -3292,7 +4069,11 @@ pub(crate) fn schedule_resources(
                         "resource snapshot unavailable; treating agent as available".into(),
                     ));
                 }
-                match availability {
+                match if gate_stage {
+                    AvailabilityDecision::Available
+                } else {
+                    availability
+                } {
                     AvailabilityDecision::WaitingOnly { retry_after_secs } => {
                         if let Some(subscription) = subscription_name {
                             waits.push(WaitingCondition::RateLimitRetryAfter {
@@ -3383,7 +4164,18 @@ pub(crate) fn schedule_resources(
                     }
                     AvailabilityDecision::Available => {}
                 }
-                if let Some(waiting) = resource_capacity_wait(facts, &agent_model) {
+                let capacity_wait = if gate_stage {
+                    (facts.resources.running_jobs_global
+                        >= facts.authorization.max_concurrent_jobs_global)
+                        .then_some(WaitingCondition::AgentCapacity)
+                        .or_else(|| {
+                            (facts.resources.workspace_capacity == 0)
+                                .then_some(WaitingCondition::WorkspaceCapacity)
+                        })
+                } else {
+                    resource_capacity_wait(facts, &agent_model)
+                };
+                if let Some(waiting) = capacity_wait {
                     waits.push(waiting);
                     continue;
                 }
@@ -4482,7 +5274,8 @@ fn input_manifest(
         None
     };
     // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
-    let required_skill_digests = stage_required_skill_digests(stage, &list)?;
+    let required_skill_digests =
+        stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref())?;
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input
@@ -4510,7 +5303,12 @@ fn input_manifest(
         expected_build,
     };
     let manifest = InputManifest::new(manifest, &list)?;
-    input_manifest_covers_stage(&manifest, stage, &list)?;
+    crate::job::input_manifest_covers_stage_with_adopted(
+        &manifest,
+        stage,
+        &list,
+        facts.adopted_skill_list.as_ref(),
+    )?;
     Ok(manifest)
 }
 
@@ -5175,6 +5973,11 @@ mod wp15_resource_tests {
             rate_limited_retry_after_secs: None,
             credential_ok: true,
             cli_present: true,
+
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
         }];
         facts.resources.running_jobs_per_subscription = BTreeMap::from([("codex".into(), 1)]);
         facts.resources.workspace_capacity = 10;
@@ -5275,6 +6078,7 @@ mod wp5_domain_rule_tests {
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree"))),
             ship_candidate: None,
             candidate: Some(candidate),
+            child_candidate: None,
             requested_seq: Seq(10),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -5714,6 +6518,16 @@ mod wp5_domain_rule_tests {
                 .criteria
                 .contains(&AcceptanceCriterionId::from("AC-1"))
         });
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .unwrap()
+            .outputs
+            .push(StageOutput::Candidate);
         let plan = facts.plan.as_ref().unwrap();
         let gate_stage = plan
             .stages
@@ -5926,7 +6740,7 @@ mod wp5_domain_rule_tests {
             SnapshotBody::SkillList(skills) => skills,
             _ => unreachable!("fixture carries skill-list snapshot"),
         };
-        assert!(input_manifest_covers_stage(manifest, review_stage, skills).is_ok());
+        assert!(crate::job::input_manifest_covers_stage(manifest, review_stage, skills).is_ok());
     }
 
     #[test]
@@ -8153,6 +8967,7 @@ mod wp5_domain_rule_tests {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(220),
             result: Some(GitOperationResult::Failed {
                 failure,
@@ -8610,6 +9425,7 @@ mod wp5_domain_rule_tests {
                 expected_result: None,
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(220),
                 result: Some(GitOperationResult::Failed {
                     failure,
@@ -8680,6 +9496,7 @@ mod wp5_domain_rule_tests {
                 expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
                 ship_candidate: None,
                 candidate: None,
+                child_candidate: None,
                 requested_seq: Seq(310),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,

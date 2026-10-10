@@ -163,6 +163,7 @@ fn add_source_candidate_ref(facts: &mut ClaimFacts, source_commit: &CommitId) {
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(candidate.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 1),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -224,6 +225,7 @@ fn add_resync_result(
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 9),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,

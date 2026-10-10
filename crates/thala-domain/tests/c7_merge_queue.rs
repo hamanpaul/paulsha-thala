@@ -497,6 +497,7 @@ fn m2_adv_31_close_waits_for_other_accepted_candidate_ref() {
         expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
         candidate: Some(source.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 2),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -545,6 +546,7 @@ fn m2_adv_31_close_waits_for_other_accepted_candidate_ref() {
         expected_result: Some(ExpectedResult::ResultTree(other_tree.clone())),
         ship_candidate: None,
         candidate: Some(other.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 30),
         result: None,
     });
@@ -1412,6 +1414,7 @@ fn v8_receipt_missing_same_tree_before_expected_target_stays_pending() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-x"))),
         ship_candidate: Some(ship.id.clone()),
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(31),
         result: None,
     };
@@ -1615,6 +1618,7 @@ fn s7_4_done_requires_closing_operations() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(merge.requested_seq.0 + 2),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,

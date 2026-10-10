@@ -99,6 +99,7 @@ fn add_candidate_ref(facts: &mut ClaimFacts) -> CandidateRefRecord {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-candidate"))),
         ship_candidate: None,
         candidate: Some(reference.candidate.clone()),
+        child_candidate: None,
         requested_seq: Seq(490),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -839,6 +840,7 @@ fn s17f_remove_requires_candidate_ref_result_persisted() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-candidate"))),
         ship_candidate: None,
         candidate: Some(candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(490),
         result: None,
     };
@@ -1146,6 +1148,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("candidate-tree"))),
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
+        child_candidate: None,
         requested_seq: Seq(1),
         result: None,
     };
@@ -1165,6 +1168,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("other-root-tree"))),
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("other-root")),
+        child_candidate: None,
         requested_seq: Seq(2),
         result: None,
     };
@@ -1186,6 +1190,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: None,
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("other-root")),
+        child_candidate: None,
         requested_seq: Seq(3),
         result: None,
     };
@@ -1210,6 +1215,7 @@ fn s17f_7_simgit_gc_matches_rules() {
         expected_result: None,
         ship_candidate: None,
         candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
+        child_candidate: None,
         requested_seq: Seq(5),
         result: None,
     };

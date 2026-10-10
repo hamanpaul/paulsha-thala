@@ -79,6 +79,7 @@ fn insert_candidate_ref_rejects_operation_bound_to_another_candidate() {
             expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
             ship_candidate: None,
             candidate: Some(source.id.clone()),
+            child_candidate: None,
             requested_seq: Seq(600),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -126,6 +127,7 @@ fn insert_git_operation_rejects_result_tree_different_from_candidate_identity() 
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from("wrong-tree"))),
             ship_candidate: None,
             candidate: Some(candidate.id.clone()),
+            child_candidate: None,
             requested_seq: Seq(600),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1489,6 +1491,7 @@ fn seeded_resync_operation() -> (
         expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
         candidate: Some(source_candidate.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(600),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -1530,6 +1533,7 @@ fn seeded_resync_operation() -> (
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(700),
         result: None,
     };
@@ -1665,6 +1669,7 @@ fn archive_operation(
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(710),
         result: None,
     };
@@ -2009,6 +2014,7 @@ fn git_job_result_and_ledger_writes_persist_once() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(110),
         result: None,
     };

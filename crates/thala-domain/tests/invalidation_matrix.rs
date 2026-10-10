@@ -1259,7 +1259,7 @@ fn resource_race_facts() -> (ClaimFacts, AgentModel, AgentModel, AgentModel) {
     facts.evidence.retain(|evidence| {
         !evidence
             .criteria
-            .contains(&AcceptanceCriterionId::from("AC-1"))
+            .contains(&AcceptanceCriterionId::from("AC-2"))
     });
     facts.budgets.push(
         Budget::new(
@@ -1287,6 +1287,11 @@ fn subscription(subscription: &str, agent_model: AgentModel) -> SubscriptionAvai
         rate_limited_retry_after_secs: None,
         credential_ok: true,
         cli_present: true,
+
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: None,
+        valid_until_unix: None,
     }
 }
 
@@ -1940,6 +1945,7 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
         expected_result: Some(ExpectedResult::ResultTree(archive_receipt.tree.clone())),
         ship_candidate: None,
         candidate: Some(child.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 3),
         result: None,
     };
@@ -2045,6 +2051,7 @@ fn s9_5_archive_resync_descendants_roundtrip_in_lineage_order() {
         expected_result: Some(ExpectedResult::ResultTree(archive_receipt.tree.clone())),
         ship_candidate: None,
         candidate: Some(archive_child.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 3),
         result: None,
     };
@@ -2088,6 +2095,7 @@ fn s9_5_archive_resync_descendants_roundtrip_in_lineage_order() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 4),
         result: None,
     };
@@ -2907,6 +2915,7 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
         expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
         candidate: Some(old.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 2),
         result: None,
     };
@@ -2953,6 +2962,7 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 4),
         result: None,
     };
@@ -4182,6 +4192,7 @@ fn append_archive_operation(
         expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
         candidate: Some(source.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 1),
         result: None,
     };
@@ -4212,6 +4223,7 @@ fn append_archive_operation(
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: seq,
         result: None,
     };

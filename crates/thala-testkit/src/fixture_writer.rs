@@ -1265,6 +1265,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from(tree))),
             ship_candidate: None,
             candidate: Some(candidate.clone()),
+            child_candidate: None,
             requested_seq: Seq(completed_seq - 1),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1306,6 +1307,7 @@ mod tests {
             expected_result: Some(ExpectedResult::ResultTree(receipt.tree.clone())),
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(29),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1368,6 +1370,7 @@ mod tests {
             expected_result: None,
             ship_candidate: None,
             candidate: None,
+            child_candidate: None,
             requested_seq: Seq(39),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,

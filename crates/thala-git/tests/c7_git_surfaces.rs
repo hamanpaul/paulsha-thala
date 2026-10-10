@@ -102,6 +102,7 @@ fn execute_ship(
         expected_result: None,
         ship_candidate: Some(ship.id.clone()),
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(seq),
         result: None,
     };
@@ -414,6 +415,7 @@ fn run_target_advance(autocrlf: bool, crlf_checkout: bool) -> (String, String, S
         )),
         ship_candidate: None,
         candidate: Some(s0.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(105),
         result: None,
     };
@@ -433,6 +435,7 @@ fn run_target_advance(autocrlf: bool, crlf_checkout: bool) -> (String, String, S
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(110),
         result: None,
     };
@@ -893,6 +896,7 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         )),
         ship_candidate: None,
         candidate: Some(s0.id.clone()),
+        child_candidate: None,
         requested_seq: Seq(5),
         result: None,
     };
@@ -911,6 +915,7 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         expected_result: None,
         ship_candidate: None,
         candidate: None,
+        child_candidate: None,
         requested_seq: Seq(3),
         result: None,
     };

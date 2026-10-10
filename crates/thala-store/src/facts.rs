@@ -911,6 +911,9 @@ pub fn load_git_operations(
             expected_result,
             ship_candidate: row.9.map(ShipCandidateId::from),
             candidate: row.23.map(CandidateId::from),
+
+            child_candidate: None,
+
             requested_seq: seq(row.10)?,
             result,
         })
@@ -1195,6 +1198,9 @@ pub(crate) fn load_claim_facts_in_transaction(
         worktrees,
         candidate_refs,
         cleanup_candidate_references,
+        exited_process_trees: BTreeSet::new(),
+        launch_pending_jobs: BTreeSet::new(),
+        adopted_skill_list: None,
     })
 }
 

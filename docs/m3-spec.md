@@ -561,7 +561,9 @@ pub fn merge_quota_observation(
 ) -> Option<SubscriptionAvailability>;
 
 /// 有效期到期判定（§17.2「何時再看」欄）：`valid_until_unix <= now` 的失敗觀測 → 視為未知
-/// （weekly unknown → AvailableQuotaUnknown；登入 → Unknown），並由呼叫端排入免費重新盤點；未到期 → 原值。
+/// （weekly unknown → AvailableQuotaUnknown），並由呼叫端排入免費重新盤點；未到期 → 原值。登入失敗的到期不在本函式
+/// （`SubscriptionAvailability` 無登入欄）：由 `merge_discovery`（`login_failure_valid_until_unix`）與 `launch_recheck_for` 處理，
+/// WP4 載入 facts 時以 `merge_discovery` 正規化（§14.6 m3-wp1-r7-final）。
 pub fn effective_availability(stored: &SubscriptionAvailability, now_unix: u64) -> SubscriptionAvailability;
 
 /// 有效期：retry-after → observed + retry_after；有 reset 時間 → reset；皆無 → observed + 3600（§17.2 L1547「都沒有則 1 小時後再試」；L1551 retry-after）。
@@ -1019,7 +1021,7 @@ pub fn job_result_from_terminal(
     runtime: &RuntimeRecord,
     terminal: Option<&TerminalRecord>,
     cancel: Option<&CancelIntent>,
-    pinned_skills: &SkillListSnapshot,
+    // `pinned_skills` 刪除：無任何規則使用（第 11 列只比對 materialized_skills；§14.6 m3-wp1-r7-final）。
     /// job.input 的 required skill digest（§7.4.1 第 10 列）。
     required_skills: &BTreeSet<Digest>,
     /// 命令表宣告此 harness 能回報 skill 使用（`skill_usage_reporting`）；與 runtime 回報不符 → ContractViolation。
@@ -1141,27 +1143,32 @@ pub enum DispatchHoldReason {
 /// 不讀 decisions）。
 pub fn stage_dispatch_holds(facts: &ClaimFacts) -> BTreeMap<StageId, DispatchHoldReason>;
 
-/// 規則：先求 holds＝stage_dispatch_holds(facts)；對每個 current 且 state=Ready 的 job r（**綁定有效性與暫時容量分開判定**，
-/// astra r3-1）：
-///   `binding_actions`（對 `capacity_neutral_facts(facts)` 推導所得）中有同 stage 的 ReadyJob x' 且 ready_binding_eq(r, x')
-///   → keep_pending(r)：若 `actions` 中有同 stage 的 ReadyJob x，x 不派、effective 中 x 改寫為 r 的 attempt；若 `actions` 對該
-///   claim 給的是 `Waiting(AgentCapacity)`／`Waiting(WorkspaceCapacity)`，effective 保留該 Waiting（r 列於 `pending_launch`，
-///   容量 Waiting 不撤銷仍有效的預留）；
-///   否則（binding_actions 不再要求該 stage，或綁定不同）→ supersede(r)。
+/// 規則：先求 holds＝stage_dispatch_holds(facts)；對每個 current 且 state=Ready 的 job r（**綁定有效性與暫時 ResourceRace 分開判定**，
+/// astra r3-1；§14.6 m3-wp1-r7-final）：
+///   (1) `actions` 有同 stage 的 ReadyJob x：ready_binding_eq(r, x) → keep_pending(r)，x 不派，effective 中只把 x 的 attempt 改為
+///       r 的 attempt（其餘欄含 estimated_units 取 x）；綁定不同（授權改選、可用性使實際推導改選替代 model——F-A4 跳下一個訂閱、
+///       skill 清單、stage contract）→ supersede(r)，x 依 holds 決定 dispatch 或 held。
+///   (2) `actions` 沒有同 stage 的 ReadyJob（容量 Waiting、額度類 `RateLimitRetryAfter`、r 的 model 額度耗盡且無替代而
+///       `Blocked(NoEligibleAgentModel)` 等）：`binding_actions`（對 `capacity_neutral_facts(facts)` 推導所得）有同 stage 的
+///       ReadyJob x' 且 ready_binding_eq(r, x') → keep_pending(r)，effective 保留 `actions` 的結果（r 列於 `pending_launch`；
+///       ResourceRace 不撤銷仍有效的預留，F-L6、F-L8）；否則 → supersede(r)。
 ///   其餘 ReadyJob（取自 `actions`）：stage ∈ holds → held（依原因替換）；否則 → dispatch。property：輸出後每個 stage
 ///   至多一個 current Ready 列；held stage 不出現在 dispatch；effective_actions 只在「ReadyJob 的 attempt 改為既有 current
-///   Ready 列」與「held stage 的 ReadyJob 依原因替換」處與原 actions 不同；`actions` 與 `binding_actions` 只差在容量 Waiting
-///   時，keep_pending 集合與兩者皆為 ReadyJob 時相同（容量變化永不導致 supersede）。
+///   Ready 列」與「held stage 的 ReadyJob 依原因替換」處與原 actions 不同；`actions` 與 `binding_actions` 只差在 ResourceRace
+///   （容量或 r 自身 model 的額度）時，keep_pending 集合與兩者皆為同綁定 ReadyJob 時相同（ResourceRace 永不導致 supersede）。
 pub fn reconcile_pending_ready(
     facts: &ClaimFacts,
     actions: &[NextAction],
     binding_actions: &[NextAction],
 ) -> PendingReadyOutcome;
 
-/// 綁定有效性判定用的 facts（astra r3-1）：複製 facts，只把容量欄中性化——`resources.running_jobs_global = 0`、
-/// `resources.running_jobs_per_subscription` 清空、`resources.workspace_capacity = max(1, 原值)`；其餘（授權、可用性、
-/// skill、stage contract、budget）不變——不得清除 ledger、quota 或其他可用性觀測（可用性改變使綁定不同 → supersede）；本 claim
-/// 自己 pending Ready 的預留不重複扣，由推導的預算自我排除處理（§13.2 第 14 列、§14.6 m3-wp1-budget-self）。Core 對有 current Ready 列的 claim 另以它推導一次得 `binding_actions`；容量本身由
+/// 綁定有效性判定用的 facts（astra r3-1；§14.6 m3-wp1-r7-final）：複製 facts，只把 ResourceRace 類欄位中性化——(a) 容量：
+/// `resources.running_jobs_global = 0`、`resources.running_jobs_per_subscription` 清空、`resources.workspace_capacity = max(1, 原值)`；
+/// (b) 額度：本 claim 各 current Ready 列所用 agent_model 的訂閱觀測，其額度類欄（`rate_limited_retry_after_secs`、
+/// `five_hour_exhausted`、`weekly_remaining_pct < 10`（改為 None＝未知）、reset 時間與 `observed_unix`／`valid_until_unix`）視為可用。
+/// 其餘（授權、`credential_ok`／`cli_present`／登入、skill、stage contract、budget 與 ledger）不變。只在實際推導沒有該 stage 的
+/// ReadyJob 時才被採用（實際推導有替代綁定時以實際推導為準，F-A4）；本 claim 自己 pending Ready 的預留不重複扣，由推導的預算自我排除
+/// 處理（§13.2 第 14 列、§14.6 m3-wp1-budget-self）。Core 對有 current Ready 列的 claim 另以它推導一次得 `binding_actions`；容量本身由
 /// 派工交界 `dispatch_capacity_ok` 與 launch 交界 `launch_capacity_ok` 把關（§7.2.3），不由推導撤銷既有預留。
 pub fn capacity_neutral_facts(facts: &ClaimFacts) -> ClaimFacts;
 
@@ -1169,7 +1176,7 @@ pub fn capacity_neutral_facts(facts: &ClaimFacts) -> ClaimFacts;
 pub fn ready_binding_eq(job: &Job, ready: &ReadyJob) -> bool;
 ```
 
-`harvest_acceptance` 對 `!job.current` 且無綁定不符時回 `HistoryOnly(vec![])`（空清單＝非綁定原因；`Diagnostic::HistoryOnlyResult` 照常產生）；有綁定不符時一律帶出原因（不得以空清單蓋掉 `BuildId`，否則 0002 trigger RAISE、harvest 交易永遠失敗），不新增 `BindingMismatch` 變體。`launch_recheck_for` 的五 bool：`job_current` ＝ `job.current` ∧ `state == Ready` ∧ facts 中同 stage 無更高 attempt 的 job；`authorization_applies` ＝ claim 未結案 ∧（gate job：`job.agent_model == AgentModel::local_gate()`；其他：最新授權的 `allowed_agent_models` 含 `job.agent_model`）∧（`isolation == UidSeparated` ∨ 最新授權的 `same_uid_opt_in`；gate job 同樣適用；astra threat-A 9，不符 → 既有 `AuthorizationDoesNotApply`）；`agent_model_eligible` ＝ gate job 恆 true（不選 harness、不查 quota，Q-29）；其他 ＝ `effective_availability`（§4.2）後最新 Quota snapshot 的 `decide_availability ∈ {Available, AvailableQuotaUnknown}` ∧ 命令表 `dispatch_enabled`（agy 在 M3 為 false，§8.2）∧（stage 有 required skill ⇒ `skill_support == MaterializedDirectory` ∧ 命令表 `skill_usage_reporting == true`，§8.6、Q-44）；`reservation_valid ＝ reservation_open`；`pinned_snapshots_present` ＝ `load_skill_list_by_digest` 存在 ∧ `materialization_verified`。容量不在五 bool 內（不新增 `LaunchRefusal` 變體）：daemon 是唯一 launcher，launch 前以 `launch_capacity_ok(usage, job, own_worktree_created, authorization, worktree_capacity)` 讀取即判定（只計實際執行量；§6.3 第 2 步、§7.2.3；astra r2-7）。
+`harvest_acceptance` 對 `!job.current` 且無綁定不符時回 `HistoryOnly(vec![])`（空清單＝非綁定原因；`Diagnostic::HistoryOnlyResult` 照常產生）；有綁定不符時一律帶出原因（不得以空清單蓋掉 `BuildId`，否則 0002 trigger RAISE、harvest 交易永遠失敗），不新增 `BindingMismatch` 變體。`launch_recheck_for` 的五 bool：`job_current` ＝ `job.current` ∧ `state == Ready` ∧ facts 中同 stage 無更高 attempt 的 job ∧ 該列不在 `launch_pending_jobs`（重查在 `begin_launch` 之前，§6.3 第 2 步）∧ 同 stage 無其他 `ExitUnconfirmed` 的 job（L1032；§14.6 m3-wp1-r7-final）；`authorization_applies` ＝ claim 未結案 ∧（gate job：`job.agent_model == AgentModel::local_gate()`；其他：最新授權的 `allowed_agent_models` 含 `job.agent_model`）∧（`isolation == UidSeparated` ∨ 最新授權的 `same_uid_opt_in`；gate job 同樣適用；astra threat-A 9，不符 → 既有 `AuthorizationDoesNotApply`）；`agent_model_eligible` ＝ gate job 恆 true（不選 harness、不查 quota，Q-29）；其他 ＝ `effective_availability`（§4.2）後最新 Quota snapshot 的 `decide_availability ∈ {Available, AvailableQuotaUnknown}` ∧ 命令表 `dispatch_enabled`（agy 在 M3 為 false，§8.2）∧（stage 有 required skill ⇒ `skill_support == MaterializedDirectory` ∧ 命令表 `skill_usage_reporting == true`，§8.6、Q-44）；`reservation_valid ＝ reservation_open`；`pinned_snapshots_present` ＝ `load_skill_list_by_digest` 存在 ∧ `materialization_verified`。容量不在五 bool 內（不新增 `LaunchRefusal` 變體）：daemon 是唯一 launcher，launch 前以 `launch_capacity_ok(usage, job, needs_worktree, own_worktree_created, authorization, worktree_capacity)` 讀取即判定（只計實際執行量；§6.3 第 2 步、§7.2.3；astra r2-7）。
 
 ### 4.5 snapshot.rs／resource.rs／authorization.rs additive（Q-03；Q-36）
 
@@ -2648,9 +2655,9 @@ Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度�
 | 情境 | `reconcile_pending_ready` 結果 | Core 動作 | 投影 |
 |---|---|---|---|
 | 同 stage 有 current Ready 列 r，推導 ReadyJob x 與 r 綁定相同（`ready_binding_eq`） | keep_pending(r)；x 不派 | 無寫入（daemon 會 launch r） | effective NextStep 中 x 改寫為 r 的 attempt，`pending_launch` 含 r |
-| r 存在，推導因容量給 `Waiting(AgentCapacity)`／`Waiting(WorkspaceCapacity)`，而容量中性推導（`binding_actions`）的 ReadyJob x' 與 r 綁定相同（astra r3-1） | keep_pending(r) | 無寫入（原 JobRef 與 reservation 保留；daemon 依 `launch_capacity_ok` 在容量空出時 launch r） | 推導的容量 Waiting，`pending_launch` 含 r |
-| r 存在，x（或容量 Waiting 時的 x'）綁定不同（新 skill 清單、授權改選另一 agent＋model、stage contract 改版） | supersede(r)；dispatch(x) | 同交易：r `is_current=0`＋ledger Bind→Settle(0, `…:superseded`)→Release；之後 `dispatch_job(x)`（容量 Waiting 時無 x 可派，只 supersede） | x（或容量 Waiting） |
-| r 存在，容量中性推導也不再要求該 stage 的 ReadyJob（Blocked、非容量的 Waiting、claim 結案） | supersede(r) | r `is_current=0`＋同上收帳 | 推導結果 |
+| r 存在，推導沒有該 stage 的 ReadyJob——容量 Waiting（AgentCapacity／WorkspaceCapacity）或額度類（`RateLimitRetryAfter`；r 的 model 5h／weekly 耗盡且無替代而 `Blocked(NoEligibleAgentModel)`）——而中性推導（`binding_actions`）的 x' 與 r 綁定相同（astra r3-1；§14.6 m3-wp1-r7-final） | keep_pending(r) | 無寫入（原 JobRef 與 reservation 保留；daemon 依 `launch_capacity_ok` 與 launch 重查在容量空出、額度恢復時 launch r，F-L8） | 推導結果（容量／額度 Waiting 或 Blocked），`pending_launch` 含 r |
+| r 存在，x（或 ResourceRace 時的 x'）綁定不同（新 skill 清單、授權改選另一 agent＋model、可用性使實際推導改選替代 model——F-A4、stage contract 改版） | supersede(r)；dispatch(x) | 同交易：r `is_current=0`＋ledger Bind→Settle(0, `…:superseded`)→Release；之後 `dispatch_job(x)`（容量 Waiting 時無 x 可派，只 supersede） | x（或容量 Waiting） |
+| r 存在，實際推導沒有該 stage 的 ReadyJob，且中性推導也沒有綁定相同的 x'（授權收緊、登入／CLI 失效、skill 無效、預算被其他 stage 用盡、claim 結案） | supersede(r) | r `is_current=0`＋同上收帳 | 推導結果 |
 | 無 r | dispatch(x) | `dispatch_job(x)` | x |
 | 無 r，但 stage ∈ `stage_dispatch_holds`（astra r1-1） | held(stage, reason)；x 不派 | 無寫入 | `ExitUnconfirmed` → `Waiting(RunningJob(舊 job))`（任何回答都不解除，astra r2-1） |
 | r 在 `launch_pending_jobs`（spawn 前已登記 launch 中、尚未寫 Launched），且 x 綁定不同（daemon 停機期間改契約或改選 model；astra threat-A 1） | supersede(r)；同 stage 經 `stage_dispatch_holds` 得 held，x 不派 | r `is_current=0`＋同上收帳；不派 x（`dispatch_job` 即使被呼叫也回 `StageOccupied`） | `Waiting(RunningJob(r))`；r 經 `AbandonUnlaunched`＋`clear_launch_pending`（確認未 spawn）或 Adopt→`launch_job`（寫 `stale_attempt` 取消要求）→ kill → 機械退出證據後才派 x（F-L16） |
@@ -2701,7 +2708,8 @@ Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度�
 | 3 | 全部 | terminal 不可解析、未知 `format_version`、job／nonce／instance 與 runtime.json 不符；或 gate 的 `gate_build_succeeded == Some(false)` 而 `exit_code == Some(0)`（runner 矛盾，astra r2-5） | `Failed(OutputInvalid)` | 同上 | F-H2、F-T6；不 panic |
 | 4 | 全部 | `terminal.timed_out` | `Failed(Timeout)` | 同上 | 解析通過後才讀 |
 | 5 | 全部 | `skills_after` 與 `launch.materialized_skills` 不等 | `Failed(InputMutation)` | 同上 | F-S9（B-S） |
-| 6 | 全部 | `workspace_violation(...)` 為 Some(c) | `Failed(c)`（BranchMutation／InputMutation） | 同上 | E7（§10.4） |
+| 6 | 全部 | `workspace_violation(...)` 為 Some(c) | `Failed(c)`（BranchMutation／InputMutation） | 同上 | E7（§10.4）；gate、reviewer、builder 一律適用（未登記 worktree 與 seed 改動沒有 gate 豁免；builder 專屬的只有 HEAD 規則） |
+| 6b | 全部 | terminal 的 `build_location` 為 Some 且與 launch 不一致（gate／harness、builder 是否 mutating、runner 種類） | `Failed(ContractViolation)`；actual_build＝None | 同上 | 量測與 launch 不符 fail-closed（§14.6 m3-wp1-r7-final） |
 | 7 | Gate | 其餘 | `Completed{payload: Null}` | `launch.agent_model`（＝`AgentModel::local_gate()`；gate 無 model 參與，§7.5 末段） | verdict ＝ `gate_verdict_from_exit(exit)`（§7.4.3）；exit≠0 是 Fail verdict，**不是**失敗類別；markers 恆空、不呼叫 `classify_failure` |
 | 8 | Harness | `classify_failure(markers, exit)` 為 Some(c) | `Failed(c)` | observed（經別名正規化，§7.5）存在則取之，否則 `runtime.resolved_agent_model` | §7.6；失敗時 harness 多半不輸出 model，不得因此改判 ContractViolation（F-R1、F-C5-4） |
 | 9 | Harness | `observed_agent_model == None`（原生協定輸出中無可信 identity；payload 自報一律不採） | `Failed(ContractViolation)` | `runtime.resolved_agent_model` | C5「unknown 不得 silent success」；只對看似成功的結果；不回填為成功 |
@@ -3667,8 +3675,9 @@ WP0 前：Q-20（crate 切法）、Q-21（不引入 Tokio）、Q-25（unsafe 策
 | m3-threat-a2-wp1（2026-10-10） | astra threat-A 使 WP1 範圍的 thala-domain／testkit 交付需調整（pub 型別無增刪，`EXACT_WHITELIST` 不變）：(1) `Authorization.same_uid_opt_in`（`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`，既有授權 canonical JSON 與 digest 不變，§4.5）；(2) `ClaimFacts.launch_pending_jobs` 取代 `manual_recovery_exits`（§4.7）；(3) `RediscoverFacts.manual_absent_confirmed` 刪除、`rediscover_decision` 移除表 6-2 #6 與窮舉測試的 confirm-absent 維度（§4.3、§6.7）；(4) `DispatchHoldReason::ExitUnconfirmed` 的語意擴及 `launch_pending_jobs`、`stage_dispatch_holds` 讀該欄（§4.4）；(5) `launch_recheck_for` 與 `cancel_targets` 各增 `isolation: JobIsolation` 參數（§4.4）；(6) testkit：`with_launch_pending_job` 取代 `with_manual_recovery_exit`、`development_m3()` 授權預設 `same_uid_opt_in = true`（§13.2 第 11 列）；(7) `JobIsolation` 文件註解（§4.3） | 裁定：WP1 尚未合併 → 由 WP1 在本包內依新規格修正（皆在 WP1 交付檔案內）；WP1 已合併 → (1)～(7) 全部由 WP4 以條件式修補承擔（WP4 依賴 WP1，store 載入與 `begin_launch` 需要 (1)(2) 的資料形狀，而 (3)～(5) 的消費者 WP7／WP10／WP13 皆在 WP4 之後；WP6 的交付不呼叫這些函式），同包更新 `tests/m3_pure.rs`、`tests/m3_pending_ready.rs`、`tests/c8_rediscover.rs` 的對應表列；不得另增型別。thala-store 的 `DispatchOutcome::StageOccupied`（新變體）屬 WP4 自身交付。 |
 | m3-wp1-q29-tests（2026-10-10） | WP1 第 1～5 輪反覆以「改寫 M1／M2 既有測試的輸入或期望」被退回（Q-29 的連帶效應：本機 gate 不經選模後，原本靠 gate stage 觸發選模或訂閱判定的 M2 測試行為改變）；第 6 輪中途中斷且照過期規格加入已刪除欄位、無法編譯，已由編排者 revert | 編排者裁決（反覆出現，依 owner 指示由編排者直接裁定）：(1) additive Option 欄在 M1／M2 測試的 struct literal 一律只補 `None`／預設值；`None` 的語意＝逐值等同 M2（`effective_availability` 只把 `valid_until_unix <= now` 的失敗觀測視為未知，`None` 不到期；§4.5）。補 `None` 後若 M1／M2 測試失敗，是 domain 實作錯，修 domain、不改測試。(2) 唯一允許的非 additive 改動：測試情境依賴「gate stage（outputs 全為 `StageOutput::Evidence{gate}`）的選模、訂閱可用性或 RateLimit 等待」者，Q-29 依設計改變其行為；此類測試可把目標改成非 gate stage（改移除的 evidence 所屬驗收標準，或把失敗 stage 由 gate 換成 review／builder stage），斷言的語意不變，不得刪除或放寬任何斷言；逐案列在回報（測試名、改前→改後、Q-29 為何迫使）。(3) 其他既有測試的輸入或期望一律不改；M1 的可見性與簽名不做非必要變更（例：`apply_authorization` 維持 `pub(crate)`）。回歸 property `s7_5_non_gate_stage_selection_unchanged` 必須存在。(4) 表 6-2 第 15 列的「nonce 掃描失敗」以 `nonce_process_found = None`（launch.json 存在且無 runtime.json 時）表達，不新增欄位。（2b）（2026-10-10 補充，astra 第 6 輪）測試本身驗的是 gate stage 行為（#1302／V4 綁定、gate evidence 形成）而無法改到非 gate stage 者：可把 gate job 的 `agent_model` 與期望中對應的 model 改為 `AgentModel::local_gate()`（Q-29 下 gate stage 唯一有效值），其餘斷言不變；不是 gate 專屬的情境（例：`c3_1306_mechanical_failure_not_blocked` 各分支）一律依 (2) 改到非 gate stage。放寬斷言（例：「無任何 ReadyJob」改成「無特定 model 的 ReadyJob」）一律不准。 |
 | m3-wp1-scope（2026-10-10） | astra 對 WP1 第 5 輪提出的兩項規格不一致：(a) `harness_table_free_commands_valid` 列在 §12.1 A（domain），但其輸入 `HarnessCommandTable` 是 §4.9 的 thala-daemon 型別；(b) §4.3 `LaunchKind` 與 §7.9 寫「含 `StageOutput::Evidence{gate}` 即 Gate」，§13.2 第 13 列的選模例外卻是「outputs 全為 `StageOutput::Evidence{gate}`」 | 編排者裁決：(a) 該函式與其表測試歸 WP8（thala-daemon，與命令表同包），WP1 驗收不含此項；(b) 統一為「outputs 全為 `StageOutput::Evidence{gate}`」→ `LaunchKind::Gate` 且以 `AgentModel::local_gate()` 不經選模；混合 outputs 的 stage 仍要產出 candidate／review／plan，必須有 model 參與 → `LaunchKind::Harness` 並照常選模。WP1 依此實作與測試（launch 分類與選模例外用同一判準函式）。 |
-| m3-wp1-budget-self（2026-10-10） | WP1 builder（spec_gap 1）與 astra 第 6 輪：dispatch 已為 pending Ready 寫 Reserve（§5.4），推導以整本 ledger 算 claim 預算（M2 `next_step.rs` `balance(...).remaining < 1`），budget＝1 時既有 Ready r 自己的預留使同 stage 推不出 ReadyJob → `binding_actions` 無 x' → supersede(r) → 釋放後下一輪重派、再被自己的預留擋住，形成每 tick 撤銷重派的活鎖；builder 以 `capacity_neutral_facts` 清除 ledger 與 quota 迴避，越權 | 編排者裁決：(1) `capacity_neutral_facts` 維持 §4.4 原文只中性化三個容量欄，不得清除 ledger、quota 或可用性觀測；quota／可用性改變使綁定不同 → supersede（綁定改變），相關測試期望照此。(2) 推導的預算判定自我排除：判定 stage s 時排除 s 自己 current Ready 列所持 `job.reservation` 的整條帳目（計畫 L2192 不可重複扣），其他 stage 的 pending Ready 與 Launched 照計（L1223）；`actions` 與 `binding_actions` 兩次推導都適用（同一推導函式）。列 §13.2 第 14 列、§1.4 第三個例外，由 WP1 實作。 |
+| m3-wp1-budget-self（2026-10-10） | WP1 builder（spec_gap 1）與 astra 第 6 輪：dispatch 已為 pending Ready 寫 Reserve（§5.4），推導以整本 ledger 算 claim 預算（M2 `next_step.rs` `balance(...).remaining < 1`），budget＝1 時既有 Ready r 自己的預留使同 stage 推不出 ReadyJob → `binding_actions` 無 x' → supersede(r) → 釋放後下一輪重派、再被自己的預留擋住，形成每 tick 撤銷重派的活鎖；builder 以 `capacity_neutral_facts` 清除 ledger 與 quota 迴避，越權 | 編排者裁決：(1) `capacity_neutral_facts` 不得清除 ledger；預算的重複扣由 (2) 處理（額度觀測的處置以 m3-wp1-r7-final 為準，取代本列原先「不中性化 quota」的寫法）。(2) 推導的預算判定自我排除：判定 stage s 時排除 s 自己 current Ready 列所持 `job.reservation` 的整條帳目（計畫 L2192 不可重複扣），其他 stage 的 pending Ready 與 Launched 照計（L1223）；`actions` 與 `binding_actions` 兩次推導都適用（同一推導函式）。列 §13.2 第 14 列、§1.4 第三個例外，由 WP1 實作。 |
 | m3-wp1-r7-sync（2026-10-10） | WP1 第 7 輪 builder spec_gaps 2～4 與 astra 第 6 輪「規格矛盾」2、3：公開簽名缺輸入、Timeout 取消、`PendingReadyOutcome` 無法 Deserialize、nonce 四值與 `Option<bool>` 三值 | 編排者裁決：規格原型依實作同步——`launch_recheck_for` 增 `dispatch_enabled`、`skill_usage_reporting`、`now_unix`（參數順序同實作：`isolation` 之後）；`launch_capacity_ok` 增 `needs_worktree`（`job` 之後）；`quota_after_job` 增 `observed_unix`；`stage_required_skill_digests_with_adopted` 回傳 `Result`（同 M2）。`cancel_targets(_, Timeout, _)` 恆回空集合（逾時由 §7.2.2 第 7 步判定）。`PendingReadyOutcome` 只 derive Serialize。表 6-2 的 nonce 欄以 `nonce_process_found` 三值表達，`sqlite_envelope` 只用於 Launched。 |
+| m3-wp1-r7-final（2026-10-10） | WP1 第 7 輪 Sonnet 審查（含 162 個變異測試）與 astra 第 6 輪：(a) F-L8（5h 耗盡被拒時保留同一 Ready 列）與 F-A4（額度低時跳下一個訂閱）在 §7.2.2 舊規則下互相矛盾——只中性化容量則 F-L8 必 supersede，連額度一起中性化則 F-A4 卡在舊訂閱；(b) builder 實作的規格外行為：`job_result_from_terminal` 的 build_location 一致性檢查與 pinned 清單比對、`launch_recheck_for` 的 job_current 多兩條件、`reconcile_pending_ready` 的同 stage 重複 ReadyJob 去重；(c) `effective_availability` 無法表達登入到期；(d) `validate_submit` 錯誤變體不精確 | 編排者裁決：(a) `reconcile_pending_ready` 先看實際推導：有同 stage 的 x 則綁定相同才 keep、不同即 supersede（F-A4、F-L7）；沒有 x 才用 `capacity_neutral_facts`（容量＋r 自身 model 的額度類欄中性化，登入／CLI／授權／skill／預算不動）推導的 x' 判定 keep（F-L6、F-L8）；effective 只改 attempt。(b) build_location 一致性檢查成立，列為 §7.4.1 第 6b 列；pinned 清單比對與第 11 列的 materialized 比對重複且互相遮蔽 → 刪除，並刪除簽名中無規則使用的 `pinned_skills`；job_current 的兩個附加條件成立（重查在 `begin_launch` 前；L1032），WP7 依此呼叫順序；同 stage 重複 ReadyJob 去重成立（防禦性），但對外字串須用 P1 統一名稱（例：「同一 stage 推導出兩個綁定不同的 job」）。(c) `effective_availability` 只處理額度；登入到期由 `merge_discovery` 與 `launch_recheck_for` 處理，WP4 載入 facts 時以 `merge_discovery` 正規化。(d) `validate_submit` 維持既有 `DomainError` 變體（`ids.rs` 不在 WP1 範圍）；對外訊息的精確度由 WP13 的 CLI 固定文字負責。(e) 第 6 列（workspace_violation）gate 也適用，不得對 gate 提前返回。 |
 
 ---
 

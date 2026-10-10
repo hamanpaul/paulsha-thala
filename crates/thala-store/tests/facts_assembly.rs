@@ -10,7 +10,10 @@ use thala_domain::ports::DeterministicFallback;
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::ship_candidate::TargetTip;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
-use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+use thala_domain::worktree::{
+    worktree_cleanup, worktree_condition, WorktreeEvent, WorktreeIntent, WorktreeOutcome,
+    WorktreeReason, WorktreeRecord,
+};
 use thala_store::connection::{open_in_memory, StoreError};
 use thala_store::facts::load_claim_facts;
 use thala_testkit::builders::{
@@ -99,12 +102,74 @@ fn store_assembles_claim_facts_for_scenarios_a_b_and_c() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(99),
         result: None,
     });
     for facts in [a, b, c] {
         assert_materialized_facts(facts);
     }
+}
+
+#[test]
+fn m2_adv_16_sqlite_facts_keep_accepted_output_without_candidate_ref() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("adv16-store-tree", "T0")
+        .build();
+    let candidate = facts.candidates.last().unwrap().clone();
+    let job_ref = match &candidate.lineage.origin {
+        thala_domain::candidate::CandidateOrigin::JobOutput(job) => job.clone(),
+        _ => panic!("fixture candidate comes from a builder job"),
+    };
+    let job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == job_ref)
+        .unwrap();
+    job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 10,
+        process_start_time: 20,
+        process_group_id: 30,
+        nonce: "nonce".into(),
+    });
+    let worktree = WorktreeRecord {
+        intent: WorktreeIntent {
+            id: WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt)),
+            job: job_ref,
+            claim: facts.claim.id.clone(),
+            path: "tmp/adv16-worktree".into(),
+            branch: None,
+            temp_ref: None,
+        },
+        events: vec![
+            (Seq(facts.observed_seq.0 + 10), WorktreeEvent::Intended),
+            (Seq(facts.observed_seq.0 + 11), WorktreeEvent::Created),
+        ],
+    };
+    facts.worktrees.push(worktree.clone());
+
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    let mut loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    loaded.current_runtime_instance_id = "current-runtime".into();
+    let loaded_worktree = loaded
+        .worktrees
+        .iter()
+        .find(|record| record.intent.id == worktree.intent.id)
+        .unwrap();
+    let condition = worktree_condition(&loaded, loaded_worktree);
+    assert!(condition.process_exited);
+    assert!(condition.terminal_collected);
+    assert!(!condition.output_preserved);
+    assert!(condition.not_referenced);
+    assert_eq!(
+        worktree_cleanup(loaded_worktree, &condition),
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved]
+        }
+    );
+    assert!(loaded.candidate_refs.is_empty());
 }
 
 #[test]
@@ -214,6 +279,7 @@ fn target_tip_snapshot_selection_is_scoped_to_the_claim() {
             strategy: None,
             expected_result: None,
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(904),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,

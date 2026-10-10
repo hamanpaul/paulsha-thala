@@ -71,6 +71,7 @@ pub const TRIGGERS: &[&str] = &[
     "decisions_no_delete",
     "git_operations_result_immutable",
     "git_operations_request_immutable",
+    "git_operations_create_candidate_ref_requires_identity",
     "git_operations_no_delete",
     "budget_ledger_immutable",
     "budget_ledger_no_delete",
@@ -93,6 +94,7 @@ pub const TRIGGERS: &[&str] = &[
     "candidate_refs_no_delete",
     "decisions_plan_adopted_review_subject",
     "worktree_events_deleted_requires_preserved",
+    "decisions_candidate_not_retained_requires_unaccepted",
     "evidence_requires_applied_gate_result",
     "evidence_insert_requires_applied_gate_result",
 ];

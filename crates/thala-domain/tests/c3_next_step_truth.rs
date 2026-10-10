@@ -3,12 +3,15 @@ mod common;
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
 use std::collections::BTreeSet;
 use thala_domain::authorization::AgentModel;
+use thala_domain::candidate::{CandidateIdentity, CandidateRefRecord};
 use thala_domain::closure::Closure;
 use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, FindingDisposition,
     Provenance,
 };
-use thala_domain::git_operation::{GitOperation, GitOperationKind};
+use thala_domain::git_operation::{
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+};
 use thala_domain::ids::{
     AcceptanceCriterionId, DecisionId, EvidenceId, JobId, NonEmptyString, OperationId,
     ReservationId, Seq, StageId,
@@ -18,13 +21,16 @@ use thala_domain::job::{
     JobResultBinding, JobState, Recovery, RuntimeEnvelope, RuntimeEvent, Shell, WaitKind,
 };
 use thala_domain::next_step::{
-    BlockedReason, Derivation, DerivationTrace, NextAction, NextStep, Question, ReconcileSummary,
-    WaitingCondition,
+    BlockedReason, Derivation, DerivationTrace, GitOperationIntent, NextAction, NextStep, Question,
+    ReconcileSummary, WaitingCondition,
 };
 use thala_domain::persona::Persona;
+use thala_domain::ports::GitHistoryPort;
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::workflow::WorkflowKind;
-use thala_testkit::builders::{builder_model, reviewer_model};
+use thala_testkit::builders::{
+    assert_both_paths, builder_model, facts_git_for_test, reviewer_model, ClaimFactsBuilder,
+};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 fn empty_m2_trace() -> DerivationTrace {
@@ -57,6 +63,163 @@ fn empty_m2_trace() -> DerivationTrace {
         queue_event: None,
         derived_approval: None,
     }
+}
+
+#[test]
+fn m2_adv_08_accepted_candidate_appends_candidate_ref_after_existing_actions() {
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("adv08-tree", "T0")
+        .build();
+    let candidate = facts.candidates.last().unwrap().clone();
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::CreateCandidateRef);
+
+    let mut baseline = facts.clone();
+    baseline
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .remove(&GitOperationKind::CreateCandidateRef);
+    let before = assert_both_paths(&baseline, &JudgmentStub::unavailable());
+    let after = assert_both_paths(&facts, &JudgmentStub::unavailable());
+    let before_actions = continue_step(&before).actions();
+    let after_actions = continue_step(&after).actions();
+    assert!(!before_actions.is_empty());
+    assert_eq!(&after_actions[..before_actions.len()], before_actions);
+    let commit = facts_git_for_test(&facts)
+        .commit_of_candidate(&candidate.identity)
+        .expect("candidate identity has a git commit");
+    assert_eq!(
+        after_actions.last(),
+        Some(&NextAction::GitOperation(
+            GitOperationIntent::CreateCandidateRef {
+                candidate: candidate.id,
+                source_commit: commit,
+            }
+        ))
+    );
+}
+
+#[test]
+fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
+    fn prepared_facts() -> thala_domain::facts::ClaimFacts {
+        let mut facts = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("adv08-suppression-tree", "T0")
+            .build();
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .required_closing_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        facts
+    }
+
+    fn has_candidate_ref_action(facts: &thala_domain::facts::ClaimFacts) -> bool {
+        let derivation = assert_both_paths(facts, &JudgmentStub::unavailable());
+        continue_step(&derivation).actions().iter().any(|action| {
+            matches!(
+                action,
+                NextAction::GitOperation(GitOperationIntent::CreateCandidateRef { .. })
+            )
+        })
+    }
+
+    let mut no_plan_requirement = prepared_facts();
+    no_plan_requirement
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .remove(&GitOperationKind::CreateCandidateRef);
+    assert!(!has_candidate_ref_action(&no_plan_requirement));
+
+    let mut unauthorized = prepared_facts();
+    unauthorized
+        .authorization
+        .allowed_git_operations
+        .remove(&GitOperationKind::CreateCandidateRef);
+    assert!(!has_candidate_ref_action(&unauthorized));
+
+    let mut pending = prepared_facts();
+    let candidate = pending.candidates.last().unwrap().clone();
+    let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+        panic!("accepted fixture candidate is Git")
+    };
+    let source_commit = facts_git_for_test(&pending)
+        .commit_of_candidate(&candidate.identity)
+        .unwrap();
+    pending.git_operations.push(GitOperation {
+        id: OperationId::from("adv08-pending-ref"),
+        claim: pending.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+        ship_candidate: None,
+        candidate: Some(candidate.id.clone()),
+        requested_seq: Seq(pending.observed_seq.0 + 10),
+        result: None,
+    });
+    assert!(!has_candidate_ref_action(&pending));
+
+    let mut retained = prepared_facts();
+    let candidate = retained.candidates.last().unwrap().clone();
+    let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+        panic!("accepted fixture candidate is Git")
+    };
+    let operation_id = OperationId::from("adv08-successful-ref");
+    let operation = GitOperation {
+        id: operation_id.clone(),
+        claim: retained.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(
+            facts_git_for_test(&retained)
+                .commit_of_candidate(&candidate.identity)
+                .unwrap(),
+        ),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+        ship_candidate: None,
+        candidate: Some(candidate.id.clone()),
+        requested_seq: Seq(retained.observed_seq.0 + 10),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(retained.observed_seq.0 + 11),
+        }),
+    };
+    retained.git_operations.push(operation);
+    retained.candidate_refs.push(CandidateRefRecord {
+        claim: retained.claim.id.clone(),
+        candidate: candidate.id.clone(),
+        ref_name: format!(
+            "refs/thala/candidates/{}/{}",
+            retained.claim.id, candidate.id
+        ),
+        created_by: operation_id,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+    assert!(!has_candidate_ref_action(&retained));
 }
 
 fn disposition_case(disposition: FindingDisposition) -> (Vec<NextAction>, Derivation) {
@@ -811,6 +974,7 @@ fn c3_1338_restart_reconcile_has_exit() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(fixture.facts.observed_seq.0 + 1),
         result: None,
     });

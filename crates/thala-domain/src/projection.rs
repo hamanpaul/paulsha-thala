@@ -406,7 +406,7 @@ fn git_intent_label(intent: &GitOperationIntent) -> String {
         GitOperationIntent::FormShipCandidate { .. } => "建立 ship candidate".into(),
         GitOperationIntent::Merge(_) => "合併 ship candidate".into(),
         GitOperationIntent::CreatePullRequest { .. } => "建立 pull request".into(),
-        GitOperationIntent::CreateCandidateRef => "建立 candidate ref".into(),
+        GitOperationIntent::CreateCandidateRef { .. } => "建立 candidate ref".into(),
         GitOperationIntent::RecycleCandidateRef => "回收 candidate ref".into(),
         GitOperationIntent::DeleteBranch => "刪除 branch".into(),
         GitOperationIntent::CloseIssue => "關閉 issue".into(),

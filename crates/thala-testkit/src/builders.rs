@@ -1904,6 +1904,7 @@ mod tests {
             strategy: None,
             expected_result: None,
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(facts.observed_seq.0 + 1),
             result: None,
         });
@@ -2496,6 +2497,7 @@ mod tests {
             strategy: Some(MergeStrategy::MergeCommit),
             expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
             ship_candidate: Some(ship_id.clone()),
+            candidate: None,
             requested_seq: Seq(facts.observed_seq.0 + 2),
             result: Some(GitOperationResult::Succeeded {
                 receipt: Some(MergeReceipt {
@@ -2521,6 +2523,7 @@ mod tests {
                 strategy: None,
                 expected_result: None,
                 ship_candidate: Some(ship_id.clone()),
+                candidate: None,
                 requested_seq: Seq(facts.observed_seq.0 + 4),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,
@@ -2618,6 +2621,7 @@ mod tests {
                     strategy: Some(MergeStrategy::MergeCommit),
                     expected_result: Some(ExpectedResult::ResultTree(TreeId::from("result-c7-b"))),
                     ship_candidate: Some(ship_id),
+                    candidate: None,
                     requested_seq: Seq(facts.observed_seq.0),
                     result: Some(GitOperationResult::Failed {
                         failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2649,6 +2653,7 @@ mod tests {
                     strategy: Some(MergeStrategy::MergeCommit),
                     expected_result: Some(ExpectedResult::ResultTree(TreeId::from("result-v8-r2"))),
                     ship_candidate: Some(ship_id),
+                    candidate: None,
                     requested_seq: Seq(facts.observed_seq.0),
                     result: None,
                 });
@@ -2816,6 +2821,7 @@ mod tests {
                 "result-c7-b-asserted",
             ))),
             ship_candidate: Some(ship_id),
+            candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2865,6 +2871,7 @@ mod tests {
                 "result-c7-b-non-head",
             ))),
             ship_candidate: Some(ship_id),
+            candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: Some(GitOperationResult::Failed {
                 failure: GitOperationFailure::ExpectedTargetMismatch {
@@ -2910,6 +2917,7 @@ mod tests {
                 "result-v8-r2-asserted",
             ))),
             ship_candidate: Some(ship_id),
+            candidate: None,
             requested_seq: Seq(facts.observed_seq.0),
             result: None,
         });
@@ -3040,6 +3048,7 @@ mod tests {
             strategy: Some(MergeStrategy::MergeCommit),
             expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
             ship_candidate: Some(ship.id.clone()),
+            candidate: None,
             requested_seq: Seq(failed_at.0 + 1),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -3510,6 +3519,7 @@ mod tests {
                 strategy: None,
                 expected_result: None,
                 ship_candidate: None,
+                candidate: None,
                 requested_seq: Seq(completed.observed_seq.0 + 10),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,
@@ -3532,10 +3542,6 @@ mod tests {
     fn required_candidate_reference_and_branch_operations_have_intents() {
         for (kind, expected) in [
             (
-                GitOperationKind::CreateCandidateRef,
-                GitOperationIntent::CreateCandidateRef,
-            ),
-            (
                 GitOperationKind::RecycleCandidateRef,
                 GitOperationIntent::RecycleCandidateRef,
             ),
@@ -3550,6 +3556,27 @@ mod tests {
             let step = continue_step("required closing intent", &facts);
             assert!(step.actions().contains(&NextAction::GitOperation(expected)));
         }
+
+        let mut facts = completed_merge_facts(false);
+        facts.plan.as_mut().unwrap().required_closing_operations =
+            BTreeSet::from([GitOperationKind::CreateCandidateRef]);
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        let ship = facts.ship_candidates.first().unwrap();
+        let source_commit = facts
+            .git_operations
+            .iter()
+            .find(|operation| operation.kind == GitOperationKind::Merge)
+            .and_then(|operation| operation.expected_source.clone())
+            .unwrap();
+        let expected = GitOperationIntent::CreateCandidateRef {
+            candidate: ship.source.clone(),
+            source_commit,
+        };
+        let step = continue_step("required candidate ref closing intent", &facts);
+        assert!(step.actions().contains(&NextAction::GitOperation(expected)));
     }
 
     #[test]
@@ -4652,6 +4679,7 @@ mod tests {
                 strategy: None,
                 expected_result: None,
                 ship_candidate: None,
+                candidate: None,
                 requested_seq: Seq(facts.observed_seq.0 + seq),
                 result: None,
             });

@@ -431,6 +431,7 @@ pub(crate) mod tests {
                 ship_candidate.result_tree.clone(),
             )),
             ship_candidate: Some(ship_candidate.id.clone()),
+            candidate: None,
             requested_seq: Seq(13),
             result: None,
         }];

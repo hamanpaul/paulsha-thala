@@ -724,7 +724,7 @@ pub fn load_git_operations(
     claim: &ClaimId,
 ) -> Result<Vec<GitOperation>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id) FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
+        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id), candidate_id FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
@@ -751,6 +751,7 @@ pub fn load_git_operations(
             row.get::<_, Option<String>>(20)?,
             row.get::<_, Option<String>>(21)?,
             row.get::<_, Option<String>>(22)?,
+            row.get::<_, Option<String>>(23)?,
         ))
     })?;
     rows.map(|row| {
@@ -909,6 +910,7 @@ pub fn load_git_operations(
             strategy,
             expected_result,
             ship_candidate: row.9.map(ShipCandidateId::from),
+            candidate: row.23.map(CandidateId::from),
             requested_seq: seq(row.10)?,
             result,
         })

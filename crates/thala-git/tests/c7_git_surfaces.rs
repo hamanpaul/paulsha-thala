@@ -15,7 +15,7 @@ use thala_domain::evidence::{
 };
 use thala_domain::facts::ClaimFacts;
 use thala_domain::git_operation::{
-    ArchiveReceipt, GitOperation, GitOperationKind, GitOperationResult,
+    ArchiveReceipt, ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
 };
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, BudgetId, BuildId, CandidateId, ClaimId, CommitId,
@@ -101,6 +101,7 @@ fn execute_ship(
         strategy: Some(MergeStrategy::MergeCommit),
         expected_result: None,
         ship_candidate: Some(ship.id.clone()),
+        candidate: None,
         requested_seq: Seq(seq),
         result: None,
     };
@@ -408,8 +409,11 @@ fn run_target_advance(autocrlf: bool, crlf_checkout: bool) -> (String, String, S
         expected_source: Some(source.clone()),
         expected_target: Some(target(&t0)),
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(
+            fixture.cli.tree_of(&source).unwrap(),
+        )),
         ship_candidate: None,
+        candidate: Some(s0.id.clone()),
         requested_seq: Seq(105),
         result: None,
     };
@@ -428,6 +432,7 @@ fn run_target_advance(autocrlf: bool, crlf_checkout: bool) -> (String, String, S
         strategy: Some(MergeStrategy::Squash),
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(110),
         result: None,
     };
@@ -883,8 +888,11 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         expected_source: Some(source.clone()),
         expected_target: Some(target(&t0)),
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(
+            fixture.cli.tree_of(&source).unwrap(),
+        )),
         ship_candidate: None,
+        candidate: Some(s0.id.clone()),
         requested_seq: Seq(5),
         result: None,
     };
@@ -902,6 +910,7 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         strategy: Some(MergeStrategy::Squash),
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(3),
         result: None,
     };

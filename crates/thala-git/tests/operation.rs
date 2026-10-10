@@ -1,6 +1,6 @@
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::git_operation::{
-    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
+    ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
 };
 use thala_domain::ids::{
     BranchName, CandidateId, ClaimId, CommitId, JobId, OperationId, RepoId, Seq, ShipCandidateId,
@@ -38,6 +38,7 @@ fn operation(kind: GitOperationKind, claim: &str) -> GitOperation {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(9),
         result: None,
     }
@@ -65,10 +66,14 @@ fn source_candidate_operation(
     claim: &ClaimId,
     source: &CommitId,
     base: &CommitId,
+    candidate: Option<CandidateId>,
+    expected_result: Option<ExpectedResult>,
 ) -> GitOperation {
     let mut op = operation(kind, claim.as_ref());
     op.expected_source = Some(source.clone());
     op.expected_target = Some(target_tip(base.clone(), "main"));
+    op.candidate = candidate;
+    op.expected_result = expected_result;
     op
 }
 
@@ -203,6 +208,8 @@ fn git_form_ship_candidate_writes_commit_and_ref() {
             &ClaimId::from("claim"),
             &source,
             &target,
+            None,
+            None,
         );
         op.id = OperationId::from(format!("ship-{strategy:?}"));
         op.strategy = Some(strategy);
@@ -245,8 +252,15 @@ fn git_candidate_ref_create_recycle_and_branch_delete() {
         .candidate_identity_of(&claim, &commit, &base)
         .unwrap();
     let candidate = source_candidate_id(claim.clone(), identity);
-    let mut create =
-        source_candidate_operation(GitOperationKind::CreateCandidateRef, &claim, &commit, &base);
+    let expected_tree = fixture.cli.tree_of(&commit).unwrap();
+    let mut create = source_candidate_operation(
+        GitOperationKind::CreateCandidateRef,
+        &claim,
+        &commit,
+        &base,
+        Some(candidate.clone()),
+        Some(ExpectedResult::ResultTree(expected_tree)),
+    );
     assert!(matches!(
         fixture.cli.execute(&create).unwrap(),
         GitOperationResult::Succeeded { .. }
@@ -297,18 +311,25 @@ fn git_candidate_ref_recycle_after_target_advanced_removes_original_ref() {
     let base = fixture.commit_file("base.txt", b"base\n", "base");
     let source = candidate_branch(&fixture, &base, "candidate", b"candidate\n");
     let claim = ClaimId::from("claim");
-    let create =
-        source_candidate_operation(GitOperationKind::CreateCandidateRef, &claim, &source, &base);
-    assert!(matches!(
-        fixture.cli.execute(&create).unwrap(),
-        GitOperationResult::Succeeded { .. }
-    ));
-
     let identity = fixture
         .cli
         .candidate_identity_of(&claim, &source, &base)
         .unwrap();
     let candidate = source_candidate_id(claim.clone(), identity);
+    let expected_tree = fixture.cli.tree_of(&source).unwrap();
+    let create = source_candidate_operation(
+        GitOperationKind::CreateCandidateRef,
+        &claim,
+        &source,
+        &base,
+        Some(candidate.clone()),
+        Some(ExpectedResult::ResultTree(expected_tree)),
+    );
+    assert!(matches!(
+        fixture.cli.execute(&create).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+
     let ref_name = format!("refs/thala/candidates/{claim}/{candidate}");
     assert!(git(&fixture, &["show-ref", "--verify", &ref_name])
         .status
@@ -322,6 +343,10 @@ fn git_candidate_ref_recycle_after_target_advanced_removes_original_ref() {
         &claim,
         &source,
         &advanced_target,
+        Some(candidate.clone()),
+        Some(ExpectedResult::ResultTree(
+            fixture.cli.tree_of(&source).unwrap(),
+        )),
     );
     assert!(matches!(
         fixture.cli.execute(&create_after_advance).unwrap(),
@@ -346,6 +371,10 @@ fn git_candidate_ref_recycle_after_target_advanced_removes_original_ref() {
         &claim,
         &source,
         &advanced_target,
+        Some(candidate),
+        Some(ExpectedResult::ResultTree(
+            fixture.cli.tree_of(&source).unwrap(),
+        )),
     );
     assert!(matches!(
         fixture.cli.execute(&recycle).unwrap(),

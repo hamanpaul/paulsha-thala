@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 
-use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::git_operation::{
-    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, ResyncReceipt,
+    ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
+    ResyncReceipt,
 };
 use thala_domain::ids::{CandidateId, CommitId, TreeId};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
@@ -47,39 +47,28 @@ impl GitCli {
                 "candidate ref 操作缺少 source commit",
             ));
         };
+        let Some(candidate) = operation.candidate.as_ref() else {
+            return Ok(failed(
+                operation,
+                "m2-invalid-operation",
+                "candidate ref 操作缺少 candidate id",
+            ));
+        };
         let args = if delete {
-            let prefix = format!("refs/thala/candidates/{}/", operation.claim.as_ref());
-            let output = run_operation_command(self.run([
-                OsString::from("for-each-ref"),
-                OsString::from("--format=%(refname)"),
-                OsString::from("--points-at"),
-                commit.as_ref().into(),
-                prefix.clone().into(),
+            let reference = candidate_ref_name(operation.claim.as_ref(), candidate);
+            let output = run_operation_command(self.run_raw([
+                OsString::from("show-ref"),
+                OsString::from("--verify"),
+                OsString::from("--quiet"),
+                reference.clone().into(),
             ]))?;
-            let references = output_text(output.stdout, "for-each-ref candidate refs")
-                .map_err(|_error| thala_domain::git_operation::OutcomeUnknown)?;
-            let references = references
-                .lines()
-                .map(str::trim)
-                .filter(|reference| reference.starts_with(&prefix))
-                .collect::<Vec<_>>();
-            let reference = match references.as_slice() {
-                [] => {
-                    return Ok(failed(
-                        operation,
-                        "git-candidate-ref-not-found",
-                        "找不到指向 source commit 的 candidate ref",
-                    ));
-                }
-                [reference] => *reference,
-                _ => {
-                    return Ok(failed(
-                        operation,
-                        "git-candidate-ref-ambiguous",
-                        "同一 claim 有多個 candidate ref 指向 source commit",
-                    ));
-                }
-            };
+            if !output.status.success() {
+                return Ok(failed(
+                    operation,
+                    "git-candidate-ref-not-found",
+                    "找不到指定 candidate 的 canonical ref",
+                ));
+            }
             vec![
                 OsString::from("update-ref"),
                 OsString::from("-d"),
@@ -87,29 +76,30 @@ impl GitCli {
                 commit.as_ref().into(),
             ]
         } else {
-            let Some(parents) = self.parents(commit) else {
+            let Some(ExpectedResult::ResultTree(expected_tree)) =
+                operation.expected_result.as_ref()
+            else {
                 return Ok(failed(
                     operation,
                     "m2-invalid-operation",
-                    "candidate ref 操作無法取得 source commit 的完整 parents",
+                    "candidate ref 操作缺少 expected result tree",
                 ));
             };
-            let [base] = parents.as_slice() else {
+            let Some(actual_tree) = self.tree_of(commit) else {
                 return Ok(failed(
                     operation,
-                    "m2-invalid-operation",
-                    "candidate ref 操作需要恰有一個 immutable source parent",
+                    "m2-candidate-tree-unavailable",
+                    "candidate source commit 的 tree 無法讀取",
                 ));
             };
-            let Ok(identity) = self.candidate_identity_of(&operation.claim, commit, base) else {
+            if &actual_tree != expected_tree {
                 return Ok(failed(
                     operation,
-                    "m2-invalid-operation",
-                    "無法由 source commit 與 immutable parent 導出 candidate identity",
+                    "m2-candidate-tree-mismatch",
+                    "candidate source commit tree 與 expected result tree 不一致",
                 ));
-            };
-            let candidate = candidate_id(operation.claim.clone(), identity);
-            let reference = candidate_ref_name(operation.claim.as_ref(), &candidate);
+            }
+            let reference = candidate_ref_name(operation.claim.as_ref(), candidate);
             vec![
                 OsString::from("update-ref"),
                 reference.into(),
@@ -385,20 +375,6 @@ enum MergeTreeOutcome {
     Tree(TreeId),
     Conflict,
     Error(String),
-}
-
-fn candidate_id(claim: thala_domain::ids::ClaimId, identity: CandidateIdentity) -> CandidateId {
-    Candidate::new(
-        claim,
-        identity,
-        1,
-        Lineage {
-            parent: None,
-            origin: CandidateOrigin::Imported,
-        },
-        None,
-    )
-    .id
 }
 
 fn candidate_ref_name(claim: &str, candidate: &CandidateId) -> String {

@@ -1,6 +1,8 @@
 use crate::authorization::{AgentModel, ApiFallback, IndependenceRequirement};
 use crate::budget::{balance, BudgetOwner, BudgetScope, Units};
-use crate::candidate::{Candidate, CandidateIdentity, CandidateOrigin, SubjectSurfaces, Surface};
+use crate::candidate::{
+    candidate_ref_required, Candidate, CandidateIdentity, CandidateOrigin, SubjectSurfaces, Surface,
+};
 use crate::closure::{Closure, DoneRecord};
 use crate::decision::DecisionKind;
 use crate::digest::Digest;
@@ -143,7 +145,10 @@ pub enum GitOperationIntent {
     CreatePullRequest {
         source: CandidateId,
     },
-    CreateCandidateRef,
+    CreateCandidateRef {
+        candidate: CandidateId,
+        source_commit: CommitId,
+    },
     RecycleCandidateRef,
     DeleteBranch,
     CloseIssue,
@@ -516,7 +521,7 @@ pub fn derive_next_step(
         }
     }
 
-    let (producers, queue_event, derived_approval, producer_judgments, producer_diagnostics) =
+    let (mut producers, queue_event, derived_approval, producer_judgments, producer_diagnostics) =
         find_producers_with_trace(
             &effective_facts,
             &reconciled,
@@ -525,6 +530,7 @@ pub fn derive_next_step(
             git,
             judgment,
         );
+    producers.extend(candidate_ref_producers(&effective_facts, git, &producers));
     diagnostics.extend(producer_diagnostics);
     let authorized =
         apply_authorization(&effective_facts, &reconciled, producers.clone(), judgment);
@@ -2168,12 +2174,17 @@ fn find_producers_inner(
                     });
                     if let Some(source_commit) = source_commit {
                         if matches!(
-                            ship_eligibility(&eligibility_facts, ship, source_commit, evaluations),
+                            ship_eligibility(
+                                &eligibility_facts,
+                                ship,
+                                source_commit.clone(),
+                                evaluations,
+                            ),
                             ShipEligibility::Eligible(binding)
                                 if binding.strategy() == ship.strategy
                                     && matches!(binding.expected_result(), ExpectedResult::ResultTree(tree) if tree == &ship.result_tree)
                         ) {
-                            let closing = successful_closing_operations(facts);
+                            let closing = successful_closing_operations(facts, &ship.source);
                             let missing = facts.plan.as_ref().and_then(|plan| {
                                 plan.required_closing_operations
                                     .iter()
@@ -2181,7 +2192,9 @@ fn find_producers_inner(
                                     .copied()
                             });
                             if let Some(kind) = missing {
-                                if let Some(intent) = closing_intent(kind, &ship.source) {
+                                if let Some(intent) =
+                                    closing_intent(kind, &ship.source, Some(&source_commit))
+                                {
                                     producers.push(Producer::Git(intent));
                                 } else {
                                     producers.push(Producer::Ask(
@@ -3625,7 +3638,10 @@ fn reconciliation_commit(reconciliation: &MergeReconciliation) -> Option<CommitI
     }
 }
 
-fn successful_closing_operations(facts: &ClaimFacts) -> Vec<&GitOperation> {
+fn successful_closing_operations<'a>(
+    facts: &'a ClaimFacts,
+    ship_source: &CandidateId,
+) -> Vec<&'a GitOperation> {
     let Some(required) = facts
         .plan
         .as_ref()
@@ -3640,6 +3656,8 @@ fn successful_closing_operations(facts: &ClaimFacts) -> Vec<&GitOperation> {
             required.contains(&operation.kind)
                 && matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
                 && operation.claim == facts.claim.id
+                && (operation.kind != GitOperationKind::CreateCandidateRef
+                    || operation.candidate.as_ref() == Some(ship_source))
         })
         .collect::<Vec<_>>();
     operations.sort_by(|left, right| {
@@ -3648,14 +3666,81 @@ fn successful_closing_operations(facts: &ClaimFacts) -> Vec<&GitOperation> {
     operations
 }
 
-fn closing_intent(kind: GitOperationKind, source: &CandidateId) -> Option<GitOperationIntent> {
+fn candidate_ref_producers(
+    facts: &ClaimFacts,
+    git: &dyn GitHistoryPort,
+    existing: &[Producer],
+) -> Vec<Producer> {
+    let required = facts.plan.as_ref().is_some_and(|plan| {
+        plan.required_closing_operations
+            .contains(&GitOperationKind::CreateCandidateRef)
+    });
+    if !required
+        || !facts
+            .authorization
+            .allowed_git_operations
+            .contains(&GitOperationKind::CreateCandidateRef)
+    {
+        return Vec::new();
+    }
+
+    facts
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.accepted.is_some())
+        .filter(|candidate| candidate_ref_required(candidate, &facts.evidence, &facts.children))
+        .filter(|candidate| {
+            !facts.candidate_refs.iter().any(|reference| {
+                reference.candidate == candidate.id && reference.recycled_by.is_none()
+            })
+        })
+        .filter(|candidate| {
+            !facts.git_operations.iter().any(|operation| {
+                operation.kind == GitOperationKind::CreateCandidateRef
+                    && operation.candidate.as_ref() == Some(&candidate.id)
+                    && (operation.result.is_none()
+                        || matches!(operation.result, Some(GitOperationResult::Succeeded { .. })))
+            })
+        })
+        .filter(|candidate| {
+            !existing.iter().any(|producer| {
+                matches!(
+                    producer,
+                    Producer::Git(GitOperationIntent::CreateCandidateRef {
+                        candidate: requested,
+                        ..
+                    }) if requested == &candidate.id
+                )
+            })
+        })
+        .filter_map(|candidate| {
+            let CandidateIdentity::Git { .. } = &candidate.identity else {
+                return None;
+            };
+            let source_commit = git.commit_of_candidate(&candidate.identity)?;
+            Some(Producer::Git(GitOperationIntent::CreateCandidateRef {
+                candidate: candidate.id.clone(),
+                source_commit,
+            }))
+        })
+        .collect()
+}
+
+fn closing_intent(
+    kind: GitOperationKind,
+    source: &CandidateId,
+    source_commit: Option<&CommitId>,
+) -> Option<GitOperationIntent> {
     match kind {
         GitOperationKind::CreatePullRequest => Some(GitOperationIntent::CreatePullRequest {
             source: source.clone(),
         }),
         GitOperationKind::CloseIssue => Some(GitOperationIntent::CloseIssue),
         GitOperationKind::Archive => Some(GitOperationIntent::Archive),
-        GitOperationKind::CreateCandidateRef => Some(GitOperationIntent::CreateCandidateRef),
+        GitOperationKind::CreateCandidateRef => Some(GitOperationIntent::CreateCandidateRef {
+            candidate: source.clone(),
+            source_commit: source_commit?.clone(),
+        }),
         GitOperationKind::RecycleCandidateRef => Some(GitOperationIntent::RecycleCandidateRef),
         GitOperationKind::DeleteBranch => Some(GitOperationIntent::DeleteBranch),
         GitOperationKind::FormShipCandidate
@@ -4599,7 +4684,7 @@ fn intent_kind(intent: &GitOperationIntent) -> GitOperationKind {
         GitOperationIntent::FormShipCandidate { .. } => GitOperationKind::FormShipCandidate,
         GitOperationIntent::Merge(_) => GitOperationKind::Merge,
         GitOperationIntent::CreatePullRequest { .. } => GitOperationKind::CreatePullRequest,
-        GitOperationIntent::CreateCandidateRef => GitOperationKind::CreateCandidateRef,
+        GitOperationIntent::CreateCandidateRef { .. } => GitOperationKind::CreateCandidateRef,
         GitOperationIntent::RecycleCandidateRef => GitOperationKind::RecycleCandidateRef,
         GitOperationIntent::DeleteBranch => GitOperationKind::DeleteBranch,
         GitOperationIntent::CloseIssue => GitOperationKind::CloseIssue,
@@ -7964,6 +8049,7 @@ mod wp5_domain_rule_tests {
             strategy: Some(MergeStrategy::MergeCommit),
             expected_result: None,
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(220),
             result: Some(GitOperationResult::Failed {
                 failure,
@@ -8420,6 +8506,7 @@ mod wp5_domain_rule_tests {
                 strategy: Some(MergeStrategy::MergeCommit),
                 expected_result: None,
                 ship_candidate: None,
+                candidate: None,
                 requested_seq: Seq(220),
                 result: Some(GitOperationResult::Failed {
                     failure,
@@ -8489,6 +8576,7 @@ mod wp5_domain_rule_tests {
                 strategy: Some(ship.strategy),
                 expected_result: Some(ExpectedResult::ResultTree(ship.result_tree.clone())),
                 ship_candidate: None,
+                candidate: None,
                 requested_seq: Seq(310),
                 result: Some(GitOperationResult::Succeeded {
                     receipt: None,

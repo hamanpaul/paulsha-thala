@@ -753,8 +753,11 @@ fn git_operations_resync_success_requires_result_columns() {
 fn candidate_refs_name_is_canonical() {
     let conn = seeded();
     conn.execute_batch(
-        "INSERT INTO git_operations(operation_id, claim_id, kind, requested_seq)
-         VALUES ('op-ref', 'claim-1', 'create_candidate_ref', 47);",
+        "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                    expected_source_commit, expected_result_kind,
+                                    expected_result_id, requested_seq)
+         VALUES ('op-ref', 'claim-1', 'create_candidate_ref', 'cand-1',
+                 'base-1', 'result_tree', 'tree-1', 47);",
     )
     .expect("operation setup");
     let err = conn
@@ -797,9 +800,9 @@ fn worktree_events_deleted_requires_preserved() {
 }
 
 #[test]
-fn worktree_events_deleted_allowed_with_not_retained_decision() {
+fn worktree_events_deleted_rejects_not_retained_for_accepted_candidate() {
     let conn = seeded();
-    conn.execute_batch(
+    let err = conn.execute_batch(
         "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
                                 spec_version, lineage_json, created_seq, accepted_seq,
                                 accepted_job_id, accepted_attempt, acceptance_json)
@@ -812,8 +815,85 @@ fn worktree_events_deleted_allowed_with_not_retained_decision() {
          VALUES ('dec-not-retained', 'claim-1', 'candidate_not_retained', '{}',
                  'commit-a', 'job-1', 1, 51);
          INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-delete', 52, 'deleted');",
+    ).expect_err("CandidateNotRetained cannot substitute for an accepted candidate ref");
+    assert_constraint(&err, "V1: 已接受 candidate 不可記錄 CandidateNotRetained");
+}
+
+#[test]
+fn worktree_events_deleted_requires_ref_even_with_prior_not_retained_decision() {
+    let conn = seeded();
+    let err = conn.execute_batch(
+        "INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                               not_retained_job_id, not_retained_attempt, created_seq)
+         VALUES ('dec-not-retained', 'claim-1', 'candidate_not_retained', '{}',
+                 'commit-a', 'job-1', 1, 47);
+         INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq, accepted_seq,
+                                accepted_job_id, accepted_attempt, acceptance_json)
+         VALUES ('cand-worktree', 'claim-1', 'git', 'tree-worktree', 'base-1', 'wd-worktree', 1, '{}', 48,
+                 49, 'job-1', 1, '{}');
+         INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-delete', 'job-1', 1, 'claim-1', '/tmp/worktree', 50);
+         INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-delete', 51, 'deleted');",
     )
-    .expect("explicit non-retention decision allows worktree deletion");
+    .expect_err("a prior CandidateNotRetained decision cannot preserve an accepted candidate");
+    assert_constraint(
+        &err,
+        "V1: 已接受 candidate 須先以 candidate ref 保留再刪 worktree",
+    );
+}
+
+#[test]
+fn worktree_events_deleted_allowed_with_not_retained_decision_without_accepted_output() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-delete', 'job-1', 1, 'claim-1', '/tmp/worktree', 50);
+         INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                               not_retained_job_id, not_retained_attempt, created_seq)
+         VALUES ('dec-not-retained', 'claim-1', 'candidate_not_retained', '{}',
+                 'commit-a', 'job-1', 1, 51);
+         INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-delete', 52, 'deleted');",
+    )
+    .expect("unaccepted output can be explicitly not retained before deletion");
+}
+
+#[test]
+fn create_candidate_ref_requires_candidate_source_and_result_tree() {
+    let conn = seeded();
+    let missing_candidate = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, expected_source_commit,
+                                        expected_result_kind, expected_result_id, requested_seq)
+             VALUES ('op-ref-missing-candidate', 'claim-1', 'create_candidate_ref', 'commit-a',
+                    'result_tree', 'tree-a', 60)",
+            [],
+        )
+        .expect_err("CreateCandidateRef must identify its candidate");
+    assert_constraint(
+        &missing_candidate,
+        "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
+    );
+
+    conn.execute_batch(
+        "INSERT INTO candidates(candidate_id, claim_id, kind, tree_id, base_commit, work_diff_id,
+                                spec_version, lineage_json, created_seq)
+         VALUES ('cand-ref', 'claim-1', 'git', 'tree-a', 'base-a', 'wd-a', 1, '{}', 61);",
+    )
+    .unwrap();
+    let missing_tree = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                        expected_source_commit, requested_seq)
+             VALUES ('op-ref-missing-tree', 'claim-1', 'create_candidate_ref', 'cand-ref',
+                    'commit-a', 62)",
+            [],
+        )
+        .expect_err("CreateCandidateRef must include expected result tree");
+    assert_constraint(
+        &missing_tree,
+        "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
+    );
 }
 
 #[test]

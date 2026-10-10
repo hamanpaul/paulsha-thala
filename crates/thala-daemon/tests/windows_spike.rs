@@ -100,12 +100,22 @@ fn wait_for_empty_job(job: &std::os::windows::io::OwnedHandle, timeout: Duration
 }
 
 fn assert_named_job_is_gone(job_name: &str) {
-    let error = match windows_job::open_named_job_object(job_name) {
-        Ok(handle) => {
-            drop(handle);
-            panic!("Job Object name remained after every process and handle exited");
+    // The kernel removes the name when the last handle closes; terminated processes release
+    // their inherited handles during process rundown, which can trail the job's active-process
+    // count reaching zero. Poll (as the daemon's exit detection does) instead of a single probe.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        match windows_job::open_named_job_object(job_name) {
+            Ok(handle) => {
+                drop(handle);
+                assert!(
+                    Instant::now() < deadline,
+                    "Job Object name remained 10s after every process and handle exited"
+                );
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => break error,
         }
-        Err(error) => error,
     };
     assert_eq!(
         error.raw_os_error(),

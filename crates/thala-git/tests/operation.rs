@@ -590,3 +590,56 @@ fn git_unimplemented_operations_are_rejected_not_unknown() {
         ));
     }
 }
+
+#[test]
+fn m2_adv_08_resync_child_ref_written_in_same_operation() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
+    successful_git(&fixture, &["switch", "main"]);
+    let target = fixture.commit_file("target.txt", b"target\n", "target");
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("child"));
+    let reference = "refs/thala/candidates/claim/child";
+
+    let result = fixture.cli.execute(&operation).expect("execute resync");
+    let first_commit = match result {
+        GitOperationResult::Succeeded {
+            resync: Some(receipt),
+            ..
+        } => receipt.commit,
+        other => panic!("expected successful resync receipt, got {other:?}"),
+    };
+    let read_ref = git(&fixture, &["show-ref", "--hash", "--verify", reference]);
+    assert!(read_ref.status.success());
+    assert_eq!(
+        String::from_utf8(read_ref.stdout).unwrap().trim(),
+        first_commit.as_ref()
+    );
+
+    fixture.gc_prune_now();
+    let readable = git(
+        &fixture,
+        &["cat-file", "-e", &format!("{reference}^{{commit}}")],
+    );
+    assert!(readable.status.success(), "resync result must survive gc");
+
+    let repeated = fixture.cli.execute(&operation).expect("repeat resync");
+    assert!(matches!(
+        repeated,
+        GitOperationResult::Succeeded {
+            resync: Some(ref receipt),
+            ..
+        } if receipt.commit == first_commit
+    ));
+}
+
+fn successful_git(fixture: &RepoFixture, args: &[&str]) {
+    let output = git(fixture, args);
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

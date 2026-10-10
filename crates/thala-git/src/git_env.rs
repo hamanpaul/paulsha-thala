@@ -2,8 +2,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 
 pub(crate) const GIT_ENV_VARS_TO_REMOVE: [&str; 15] = [
     "GIT_DIR",
@@ -42,9 +43,23 @@ where
     let global_config = tempfile::Builder::new()
         .prefix("thala-git-empty-global-")
         .tempfile()?;
+    let hooks_path = hooks_path()?;
+    let repository = current_dir.canonicalize()?;
+    let mut args = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_os_string())
+        .collect::<Vec<_>>();
+    add_diff_safety_args(&mut args);
+
     let mut command = Command::new(git_bin);
     command
         .current_dir(current_dir)
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", hooks_path.display()))
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg(format!("safe.directory={}", repository.display()))
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global_config.path())
@@ -55,7 +70,76 @@ where
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    command.env("GIT_ATTR_NOSYSTEM", "1");
     Ok((command, global_config))
+}
+
+static HOOKS_PATH: OnceLock<Result<TempDir, String>> = OnceLock::new();
+
+fn hooks_path() -> io::Result<&'static Path> {
+    match HOOKS_PATH.get_or_init(|| {
+        let directory = tempfile::Builder::new()
+            .prefix("thala-git-empty-hooks-")
+            .tempdir()
+            .map_err(|error| error.to_string())?;
+        let mut permissions = directory
+            .path()
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(0o555);
+        }
+        #[cfg(windows)]
+        permissions.set_readonly(true);
+        std::fs::set_permissions(directory.path(), permissions)
+            .map_err(|error| error.to_string())?;
+        Ok(directory)
+    }) {
+        Ok(directory) => Ok(directory.path()),
+        Err(message) => Err(io::Error::other(message.clone())),
+    }
+}
+
+fn add_diff_safety_args(args: &mut Vec<OsString>) {
+    let mut index = 0;
+    let mut command_index = None;
+    while index < args.len() {
+        let value = args[index].to_string_lossy();
+        if matches!(
+            value.as_ref(),
+            "-c" | "-C" | "--config-env" | "--git-dir" | "--work-tree"
+        ) {
+            index = (index + 2).min(args.len());
+            continue;
+        }
+        if value.starts_with("-c") && value.len() > 2 {
+            index += 1;
+            continue;
+        }
+        if value.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        command_index = Some(index);
+        break;
+    }
+    let Some(command_index) = command_index else {
+        return;
+    };
+    if !matches!(
+        args[command_index].to_string_lossy().as_ref(),
+        "diff" | "diff-tree"
+    ) {
+        return;
+    }
+    for flag in ["--no-ext-diff", "--no-textconv"] {
+        if !args.iter().any(|arg| arg == flag) {
+            args.insert(command_index + 1, OsString::from(flag));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +168,59 @@ mod tests {
                 value,
                 Some(None),
                 "{name} must be explicitly removed from the child command"
+            );
+        }
+    }
+
+    #[test]
+    fn git_commands_carry_hooks_path_and_safe_directory() {
+        let temp = tempfile::tempdir().expect("create isolated test directory");
+        let (command, _global_config) = super::isolated_git_command(
+            Path::new("git"),
+            temp.path(),
+            ["-c", "core.quotePath=false", "diff", "--stat"],
+            &[("GIT_ATTR_NOSYSTEM", "0".into())],
+        )
+        .expect("construct isolated git command");
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let configs = args
+            .windows(2)
+            .filter_map(|pair| (pair[0] == "-c").then_some(pair[1].as_str()))
+            .collect::<Vec<_>>();
+        let hooks_path = configs
+            .iter()
+            .find_map(|value| value.strip_prefix("core.hooksPath="))
+            .expect("hooks path config");
+        let hooks_path = Path::new(hooks_path);
+        assert!(hooks_path.is_dir());
+        assert_eq!(std::fs::read_dir(hooks_path).unwrap().count(), 0);
+        assert!(configs.contains(&"core.fsmonitor=false"));
+        assert!(configs.contains(
+            &format!(
+                "safe.directory={}",
+                temp.path().canonicalize().unwrap().display()
+            )
+            .as_str()
+        ));
+        assert!(args.contains(&"--no-ext-diff".to_owned()));
+        assert!(args.contains(&"--no-textconv".to_owned()));
+        assert_eq!(
+            command
+                .get_envs()
+                .find(|(key, _)| *key == OsStr::new("GIT_ATTR_NOSYSTEM"))
+                .unwrap()
+                .1,
+            Some(OsStr::new("1"))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(hooks_path).unwrap().permissions().mode() & 0o777,
+                0o555
             );
         }
     }

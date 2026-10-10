@@ -233,7 +233,7 @@ impl GitCli {
                 failure: GitOperationFailure::Conflict,
                 completed_seq: operation.requested_seq,
             }),
-            MergeTreeOutcome::Tree(tree) => {
+            MergeTreeOutcome::Tree(expected_tree) => {
                 let source_work_diff = match self.work_diff_id_of(original_base, source) {
                     Ok(work_diff) => work_diff,
                     Err(error) => {
@@ -244,13 +244,49 @@ impl GitCli {
                         ))
                     }
                 };
-                let commit = match self.commit_tree(
-                    &tree,
-                    std::slice::from_ref(&target.commit),
-                    &format!("thala resync {}", operation.id),
-                )? {
-                    Ok(commit) => commit,
-                    Err(error) => return Ok(failed(operation, "git-commit-tree-failed", &error)),
+                let child_ref = operation
+                    .child_candidate
+                    .as_ref()
+                    .map(|child| candidate_ref_name(operation.claim.as_ref(), child));
+                let existing_child = match child_ref.as_deref() {
+                    Some(reference) => match self.ref_target(reference) {
+                        Ok(commit) => commit,
+                        Err(error) => {
+                            return Ok(failed(
+                                operation,
+                                "m2-git-command-failed",
+                                &error.to_string(),
+                            ))
+                        }
+                    },
+                    None => None,
+                };
+                let mut commit = if let Some(existing) = existing_child.as_ref() {
+                    if self.resync_commit_matches(
+                        existing,
+                        &target.commit,
+                        &expected_tree,
+                        &source_work_diff,
+                    ) {
+                        existing.clone()
+                    } else {
+                        return Ok(failed(
+                            operation,
+                            "m2-child-candidate-ref-conflict",
+                            "Resync 子代 candidate ref 已指向不相符的 commit",
+                        ));
+                    }
+                } else {
+                    match self.commit_tree(
+                        &expected_tree,
+                        std::slice::from_ref(&target.commit),
+                        &format!("thala resync {}", operation.id),
+                    )? {
+                        Ok(commit) => commit,
+                        Err(error) => {
+                            return Ok(failed(operation, "git-commit-tree-failed", &error))
+                        }
+                    }
                 };
                 let replayed_work_diff = match self.work_diff_id_of(&target.commit, &commit) {
                     Ok(work_diff) => work_diff,
@@ -269,7 +305,7 @@ impl GitCli {
                         "重放後 patch-id 與 source work-diff 不同",
                     ));
                 }
-                let tree = match self.tree_id_of(&commit) {
+                let result_tree = match self.tree_id_of(&commit) {
                     Ok(tree) => tree,
                     Err(error) => {
                         return Ok(failed(
@@ -289,18 +325,74 @@ impl GitCli {
                         ))
                     }
                 };
+                if let Some(reference) = child_ref.as_deref() {
+                    match self.update_ref_cas(reference, &commit, None) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let raced = match self.ref_target(reference) {
+                                Ok(Some(commit)) => commit,
+                                Ok(None) => {
+                                    return Ok(failed(
+                                        operation,
+                                        "git-child-candidate-ref-failed",
+                                        "Resync 子代 candidate ref 未能建立",
+                                    ))
+                                }
+                                Err(error) => {
+                                    return Ok(failed(
+                                        operation,
+                                        "m2-git-command-failed",
+                                        &error.to_string(),
+                                    ))
+                                }
+                            };
+                            if !self.resync_commit_matches(
+                                &raced,
+                                &target.commit,
+                                &expected_tree,
+                                &source_work_diff,
+                            ) {
+                                return Ok(failed(
+                                    operation,
+                                    "m2-child-candidate-ref-conflict",
+                                    "Resync 子代 candidate ref 在建立期間被不相符的 commit 佔用",
+                                ));
+                            }
+                            commit = raced;
+                        }
+                        Err(error) => {
+                            return Ok(failed(
+                                operation,
+                                "git-child-candidate-ref-failed",
+                                &error.to_string(),
+                            ))
+                        }
+                    }
+                }
                 Ok(succeeded(
                     operation,
                     None,
                     Some(ResyncReceipt {
                         commit,
-                        tree,
+                        tree: result_tree,
                         work_diff: replayed_work_diff,
                         touched_paths,
                     }),
                 ))
             }
         }
+    }
+
+    fn resync_commit_matches(
+        &self,
+        commit: &CommitId,
+        target: &CommitId,
+        expected_tree: &TreeId,
+        expected_work_diff: &thala_domain::ids::WorkDiffId,
+    ) -> bool {
+        self.parents(commit).as_deref() == Some(std::slice::from_ref(target))
+            && self.tree_id_of(commit).ok().as_ref() == Some(expected_tree)
+            && self.work_diff_id_of(target, commit).ok().as_ref() == Some(expected_work_diff)
     }
 
     fn form_ship_candidate(

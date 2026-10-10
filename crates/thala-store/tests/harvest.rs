@@ -2,7 +2,7 @@ mod common;
 
 use common::m3::{dispatch_record, seeded_m3};
 use rusqlite::params;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey, Units};
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
@@ -13,7 +13,7 @@ use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::ids::{
-    BuildId, CommitId, DecisionId, LedgerEntryId, NonEmptyString, OperationId, Seq,
+    BuildId, CommitId, DecisionId, LedgerEntryId, NonEmptyString, OperationId, ReservationId, Seq,
     ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
@@ -110,6 +110,155 @@ fn launched_job_with_build(
     )
 }
 
+fn launched_reviewer_with_candidate(
+    branch_rules_ok: bool,
+) -> (
+    thala_store::connection::Connection,
+    thala_domain::facts::ClaimFacts,
+    HarvestRecord,
+    Candidate,
+) {
+    let (connection, facts, budget) = seeded_m3(3);
+    let source = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: TreeId::from("reviewer-source-tree"),
+            base: CommitId::from("reviewer-source-base"),
+            work_diff: WorkDiffId::from("reviewer-source-diff"),
+        },
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::Imported,
+        },
+        None,
+    );
+    thala_store::write::insert_candidate(&connection, &source).unwrap();
+    let reviewer_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.persona == thala_domain::persona::Persona::Reviewer)
+        .unwrap();
+    let mut dispatch = dispatch_record(&facts, &budget, "harvest-reviewer", 1);
+    dispatch.job.stage = reviewer_stage.id.clone();
+    dispatch.job.persona = thala_domain::persona::Persona::Reviewer;
+    dispatch.job.agent_model = thala_testkit::builders::reviewer_model();
+    dispatch.job.stage_contract_digest = reviewer_stage.contract_digest();
+    dispatch.job.input.candidate_input = Some(source.id.clone());
+    assert_eq!(
+        dispatch_job(&connection, &dispatch, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    assert!(begin_launch(&connection, &dispatch.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "harvest-reviewer-runtime".into(),
+        pid: 401,
+        process_start_time: 402,
+        process_group_id: 403,
+        nonce: "harvest-reviewer-nonce".into(),
+    };
+    launch_job(&connection, &dispatch.job.r#ref, &envelope, 12).unwrap();
+    let mut candidate = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: TreeId::from("reviewer-output-tree"),
+            base: CommitId::from("reviewer-output-base"),
+            work_diff: WorkDiffId::from("reviewer-output-diff"),
+        },
+        facts.spec.version,
+        Lineage {
+            parent: Some(source.id.clone()),
+            origin: CandidateOrigin::JobOutput(dispatch.job.r#ref.clone()),
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(dispatch.job.r#ref.clone()),
+                None,
+                Seq(1),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .unwrap(),
+        ),
+    );
+    if !branch_rules_ok {
+        candidate.accepted.as_mut().unwrap().checks.branch_rules_ok = false;
+    }
+    let evidence = Evidence {
+        id: thala_domain::ids::EvidenceId::from("harvest-reviewer-evidence"),
+        claim: facts.claim.id.clone(),
+        subject: EvidenceSubject::Candidate(source.id.clone()),
+        producer: EvidenceProducer::Reviewer { round: 1 },
+        criteria: BTreeSet::new(),
+        required_surfaces: source.surfaces(facts.spec.content_digest()).surfaces,
+        verdict: EvidenceVerdict::Pass,
+        origin: dispatch.job.r#ref.clone(),
+        provenance: Provenance {
+            agent_model: dispatch.job.agent_model.clone(),
+            persona: dispatch.job.persona,
+            workflow_kind: facts.workflow.kind,
+            candidate_origin: None,
+        },
+        freshness: None,
+        accepted: true,
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: dispatch.job.r#ref.clone(),
+            stage_contract_digest: dispatch.job.stage_contract_digest,
+            input_manifest_digest: dispatch.job.input.digest(),
+            runtime_instance_id: envelope.runtime_instance_id,
+            resolved_agent_model: dispatch.job.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"review": "pass"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    let settle = LedgerEntry {
+        id: LedgerEntryId::from("harvest-reviewer-settle"),
+        budget: budget.id.clone(),
+        reservation: dispatch.job.reservation.clone(),
+        kind: LedgerKind::Settle,
+        amount: Units(2),
+        job: Some(dispatch.job.r#ref.clone()),
+        settlement_key: Some(SettlementKey::new("harvest-reviewer:1:terminal")),
+        seq: Seq(0),
+    };
+    let release = LedgerEntry {
+        id: LedgerEntryId::from("harvest-reviewer-release"),
+        budget: budget.id,
+        reservation: dispatch.job.reservation.clone(),
+        kind: LedgerKind::Release,
+        amount: Units(8),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    let record = HarvestRecord {
+        job: dispatch.job.r#ref,
+        result,
+        isolation: JobIsolation::UidSeparated,
+        candidate: Some(candidate.clone()),
+        evidence: Some(evidence),
+        settle: Some(settle),
+        release: Some(release),
+        quota: None,
+    };
+    (connection, facts, record, candidate)
+}
+
 #[test]
 fn harvest_job_result_is_idempotent() {
     let (connection, _facts, record) = launched_job();
@@ -152,6 +301,179 @@ fn harvest_job_result_is_idempotent() {
             .unwrap(),
         ledger
     );
+}
+
+#[test]
+fn harvest_settle_release_contract_errors_roll_back_all_harvest_rows() {
+    for failure in [
+        "settle_job",
+        "release_reservation",
+        "missing_settle",
+        "closed_extra",
+    ] {
+        let (connection, _facts, mut record) = launched_job();
+        if failure == "settle_job" {
+            record.settle.as_mut().unwrap().job = Some(thala_domain::job::JobRef {
+                job: "different-job".into(),
+                attempt: 1,
+            });
+        } else if failure == "release_reservation" {
+            record.release.as_mut().unwrap().reservation =
+                ReservationId::from("different-reservation");
+        } else if failure == "missing_settle" {
+            record.settle = None;
+        } else {
+            let mut settle = record.settle.clone().unwrap();
+            settle.id = LedgerEntryId::from("preclosed-harvest-settle");
+            settle.settlement_key = Some(SettlementKey::new("already-closed"));
+            settle.seq = Seq(50_000);
+            thala_store::write::insert_ledger_entry(&connection, &settle).unwrap();
+            let release = LedgerEntry {
+                id: LedgerEntryId::from("preclosed-harvest-release"),
+                budget: settle.budget.clone(),
+                reservation: settle.reservation.clone(),
+                kind: LedgerKind::Release,
+                amount: Units(8),
+                job: None,
+                settlement_key: None,
+                seq: Seq(50_001),
+            };
+            thala_store::write::insert_ledger_entry(&connection, &release).unwrap();
+        }
+        let before: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM budget_ledger),
+                        (SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+                params![record.job.job.as_ref(), record.job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(
+            harvest_job_result(&connection, &record, 20).is_err(),
+            "{failure}"
+        );
+        let after: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM budget_ledger),
+                        (SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+                params![record.job.job.as_ref(), record.job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(after, before, "{failure} must roll back harvest writes");
+    }
+}
+
+#[test]
+fn harvest_applied_accepts_candidate_and_reviewer_evidence() {
+    let (connection, facts, record, candidate) = launched_reviewer_with_candidate(true);
+    assert_eq!(
+        harvest_job_result(&connection, &record, 20).unwrap(),
+        HarvestOutcome::Collected(ResultAcceptance::Applied)
+    );
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let stored_candidate = loaded
+        .candidates
+        .iter()
+        .find(|value| value.id == candidate.id)
+        .unwrap();
+    assert!(stored_candidate.accepted.as_ref().unwrap().seq.0 > 0);
+    let stored_evidence = loaded
+        .evidence
+        .iter()
+        .find(|value| value.id.as_ref() == "harvest-reviewer-evidence")
+        .unwrap();
+    assert!(stored_evidence.accepted);
+    let accepted_seq: i64 = connection
+        .query_row(
+            "SELECT accepted_seq FROM candidates WHERE candidate_id = ?1",
+            [candidate.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        accepted_seq as u64,
+        stored_candidate.accepted.as_ref().unwrap().seq.0
+    );
+}
+
+#[test]
+fn harvest_candidate_with_failed_check_is_not_accepted() {
+    let (connection, _facts, record, candidate) = launched_reviewer_with_candidate(false);
+    assert_eq!(
+        harvest_job_result(&connection, &record, 20).unwrap(),
+        HarvestOutcome::Collected(ResultAcceptance::Applied)
+    );
+    let accepted: Option<i64> = connection
+        .query_row(
+            "SELECT accepted_seq FROM candidates WHERE candidate_id = ?1",
+            [candidate.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(accepted, None);
+}
+
+#[test]
+fn harvest_rejects_evidence_not_representable_by_frozen_schema_without_writes() {
+    for (suffix, verdict) in [
+        ("pair-pass", EvidenceVerdict::Pass),
+        (
+            "pair-outside-winner",
+            EvidenceVerdict::Preferred {
+                winner: thala_domain::ids::CandidateId::from("outside-pair"),
+            },
+        ),
+    ] {
+        let (connection, facts, mut record) = launched_job();
+        let evidence = Evidence {
+            id: thala_domain::ids::EvidenceId::from(format!("unrepresentable-{suffix}")),
+            claim: facts.claim.id.clone(),
+            subject: EvidenceSubject::CandidatePair {
+                left: thala_domain::ids::CandidateId::from("candidate-a"),
+                right: thala_domain::ids::CandidateId::from("candidate-b"),
+            },
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::new(),
+            verdict,
+            origin: record.job.clone(),
+            provenance: Provenance {
+                agent_model: record.result.binding.resolved_agent_model.clone(),
+                persona: thala_domain::persona::Persona::Reviewer,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: false,
+        };
+        assert!(!thala_store::write::evidence_representable(&evidence));
+        record.evidence = Some(evidence);
+        let before: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM job_results),
+                        (SELECT count(*) FROM candidates),
+                        (SELECT count(*) FROM budget_ledger)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert!(matches!(
+            harvest_job_result(&connection, &record, 20),
+            Err(thala_store::connection::StoreError::InvalidData(_))
+        ));
+        let after: (i64, i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM job_results),
+                        (SELECT count(*) FROM candidates),
+                        (SELECT count(*) FROM budget_ledger),
+                        (SELECT count(*) FROM evidence)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(after, (before.0, before.1, before.2, 0));
+    }
 }
 
 #[test]
@@ -389,6 +711,20 @@ fn reject_close_cancels_noncurrent_uncollected_launched_job() {
         60,
     )
     .unwrap();
+    let current: i64 = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current, 0);
+    assert!(
+        thala_store::facts::load_uncollected_launched_jobs(&connection)
+            .unwrap()
+            .iter()
+            .any(|job| job.r#ref == record.job)
+    );
     let cancellation: (String, String) = connection
         .query_row(
             "SELECT reason_kind, origin FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
@@ -421,6 +757,20 @@ fn done_close_defensively_cancels_noncurrent_uncollected_launched_job() {
         60,
     )
     .unwrap();
+    let current: i64 = connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current, 0);
+    assert!(
+        thala_store::facts::load_uncollected_launched_jobs(&connection)
+            .unwrap()
+            .iter()
+            .any(|job| job.r#ref == record.job)
+    );
     let cancellation: (String, String) = connection
         .query_row(
             "SELECT reason_kind, origin FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
@@ -433,33 +783,25 @@ fn done_close_defensively_cancels_noncurrent_uncollected_launched_job() {
 
 #[test]
 fn s11_7_settled_reservation_refuses_relaunch() {
-    let (connection, facts, record) = launched_job();
+    let (connection, _facts, record) = launched_job();
     harvest_job_result(&connection, &record, 20).unwrap();
-    let budget = thala_store::facts::load_budgets(&connection, &facts.claim.id)
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-    let mut relaunch = dispatch_record(&facts, &budget, "settled-relaunch", 1);
-    let reservation: String = connection
+    assert!(!begin_launch(&connection, &record.job, JobIsolation::UidSeparated).unwrap());
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "settled-relaunch-runtime".into(),
+        pid: 801,
+        process_start_time: 802,
+        process_group_id: 803,
+        nonce: "settled-relaunch-nonce".into(),
+    };
+    assert!(launch_job(&connection, &record.job, &envelope, 22).is_err());
+    let terminal: (String, i64) = connection
         .query_row(
-            "SELECT reservation_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
             params![record.job.job.as_ref(), record.job.attempt],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    relaunch.job.reservation = reservation.clone().into();
-    relaunch.estimate.reservation = reservation.clone().into();
-    relaunch.reserve.reservation = reservation.into();
-    assert!(dispatch_job(&connection, &relaunch, 8, 22).is_err());
-    let exists: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM jobs WHERE job_id = 'settled-relaunch'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(exists, 0);
+    assert_eq!(terminal, ("terminal".into(), 1));
 }
 
 #[test]

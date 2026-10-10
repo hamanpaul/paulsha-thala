@@ -5,6 +5,7 @@ use common::seeded;
 use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
 use thala_domain::ids::{ClaimId, JobId, Seq, ShipCandidateId};
 use thala_domain::job::{JobRef, LaunchRefusal};
+use thala_domain::next_step::{DerivationTrace, NextAction, NextStep, Question, ReconcileSummary};
 use thala_domain::projection::{
     DerivedViewRecord, MonitorCursor, NextStepView, NotificationKind, WorkflowProgress,
 };
@@ -13,7 +14,7 @@ use thala_store::facts::{
     load_pending_answer_requests, load_runtime_status,
 };
 use thala_store::write::{
-    apply_answer_request, close_claim, insert_notification, persist_derived_view,
+    apply_answer_request, cancel_claim, close_claim, insert_notification, persist_derived_view,
     record_launch_refusals, request_answer,
 };
 
@@ -39,6 +40,43 @@ fn derived_view(
     }
 }
 
+fn step_asking(question: Question) -> NextStep {
+    NextStep::new(
+        NextAction::AskMainAgent(question),
+        Vec::new(),
+        Vec::new(),
+        DerivationTrace {
+            reconciled: ReconcileSummary {
+                applied_results: Vec::new(),
+                history_only: Vec::new(),
+                pending_git_ops: Vec::new(),
+                target_moved_to: None,
+                merge_reconciliation: None,
+                current_tip: thala_domain::ids::CommitId::from("T0"),
+                current_source: None,
+                active_ship: None,
+                children_terminal: Default::default(),
+                running_current: Vec::new(),
+                retry_counts: Default::default(),
+                adversarial_rounds: 0,
+            },
+            definitions: thala_domain::next_step::DefinitionStatus {
+                ok: true,
+                problems: Vec::new(),
+                low_confidence: Vec::new(),
+            },
+            criteria: Vec::new(),
+            producers: Vec::new(),
+            authorized: Vec::new(),
+            removed: Vec::new(),
+            scheduled: Vec::new(),
+            judgments: Vec::new(),
+            queue_event: None,
+            derived_approval: None,
+        },
+    )
+}
+
 #[test]
 fn persist_derived_view_emits_hint_only_on_change() {
     let connection = seeded();
@@ -56,6 +94,27 @@ fn persist_derived_view_emits_hint_only_on_change() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, NotificationKind::NextStepChanged);
     assert_eq!(next, events[0].cursor);
+}
+
+#[test]
+fn derived_view_change_detection_includes_rendered_content() {
+    let connection = seeded();
+    let first = derived_view(ClaimId::from("claim-1"), 5, &["first"], 10);
+    assert!(persist_derived_view(&connection, &first).unwrap());
+    let second = derived_view(ClaimId::from("claim-1"), 5, &["second"], 11);
+    assert!(persist_derived_view(&connection, &second).unwrap());
+    assert_eq!(
+        load_derived_view(&connection, &ClaimId::from("claim-1")).unwrap(),
+        Some(second)
+    );
+    let hints: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM notifications WHERE kind = 'next_step_changed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(hints, 2);
 }
 
 #[test]
@@ -160,9 +219,13 @@ fn answer_requests_outcome_written_once() {
     };
     let id = request_answer(&connection, &request).unwrap();
     assert!(id.starts_with("ar-"));
+    assert_eq!(id.len(), 19);
     assert_eq!(request_answer(&connection, &request).unwrap(), id);
-    apply_answer_request(&connection, &id, "question_not_open", None).unwrap();
-    apply_answer_request(&connection, &id, "unsupported", None).unwrap();
+    let stale_step = step_asking(thala_domain::next_step::Question::FinalApproval(
+        ShipCandidateId::from("other-ship"),
+    ));
+    apply_answer_request(&connection, &id, &stale_step).unwrap();
+    apply_answer_request(&connection, &id, &step_asking(request.question.clone())).unwrap();
     let outcome: (String, i64) = connection
         .query_row(
             "SELECT outcome, processed_seq FROM answer_requests WHERE request_id = ?1",
@@ -185,8 +248,7 @@ fn answer_requests_outcome_written_once() {
     apply_answer_request(
         &connection,
         &not_applicable_id,
-        "answer_not_applicable",
-        None,
+        &step_asking(not_applicable.question.clone()),
     )
     .unwrap();
     let not_applicable_outcome: String = connection
@@ -213,6 +275,90 @@ fn answer_requests_outcome_written_once() {
 }
 
 #[test]
+fn answer_request_dedup_key_includes_origin_and_question() {
+    let (connection, facts, _) = common::m3::seeded_m3(2);
+    let base = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from("ship-a")),
+        answer: AnswerRecord::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+        },
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let original = request_answer(&connection, &base).unwrap();
+    let other_origin = AnswerRequest {
+        origin: DecisionOrigin::ManualRecovery,
+        ..base.clone()
+    };
+    let other_question = AnswerRequest {
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from("ship-b")),
+        ..base
+    };
+    assert_ne!(
+        request_answer(&connection, &other_origin).unwrap(),
+        original
+    );
+    assert_ne!(
+        request_answer(&connection, &other_question).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn apply_answer_request_closed_claim_and_unsupported_answer_outcomes() {
+    let (connection, facts, _) = common::m3::seeded_m3(2);
+    cancel_claim(&connection, &facts.claim.id, "closed before answer", 10, 60).unwrap();
+    let closed_request = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::FinalApproval(ShipCandidateId::from("ship")),
+        answer: AnswerRecord::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
+        },
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let closed_id = request_answer(&connection, &closed_request).unwrap();
+    apply_answer_request(
+        &connection,
+        &closed_id,
+        &step_asking(closed_request.question.clone()),
+    )
+    .unwrap();
+    let closed_outcome: String = connection
+        .query_row(
+            "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+            [&closed_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed_outcome, "claim_closed");
+
+    let (connection, facts, _) = common::m3::seeded_m3(2);
+    let unsupported = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: thala_domain::next_step::Question::ApproveSpecChange {
+            evidence: thala_domain::ids::EvidenceId::from("spec-evidence"),
+        },
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let unsupported_id = request_answer(&connection, &unsupported).unwrap();
+    apply_answer_request(
+        &connection,
+        &unsupported_id,
+        &step_asking(unsupported.question.clone()),
+    )
+    .unwrap();
+    let unsupported_outcome: String = connection
+        .query_row(
+            "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+            [&unsupported_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unsupported_outcome, "unsupported");
+}
+
+#[test]
 fn apply_answer_request_applied_records_origin_and_hint() {
     let (connection, facts, _) = common::m3::seeded_m3(2);
     let request = AnswerRequest {
@@ -224,22 +370,14 @@ fn apply_answer_request_applied_records_origin_and_hint() {
         origin: DecisionOrigin::MainAgentCli,
     };
     let id = request_answer(&connection, &request).unwrap();
-    let decision = thala_domain::decision::Decision {
-        id: thala_domain::ids::DecisionId::from("answer-applied"),
-        claim: Some(request.claim.clone()),
-        kind: thala_domain::decision::DecisionKind::Reject {
-            reason: thala_domain::ids::NonEmptyString::new("declined").unwrap(),
-        },
-        seq: Seq(0),
-    };
-    apply_answer_request(&connection, &id, "applied", Some(&decision)).unwrap();
+    apply_answer_request(&connection, &id, &step_asking(request.question.clone())).unwrap();
 
     let stored: (String, String, i64) = connection
         .query_row(
             "SELECT a.outcome, d.origin,
                     (SELECT count(*) FROM notifications WHERE claim_id = a.claim_id AND kind = 'decision_recorded')
              FROM answer_requests a JOIN decisions d ON d.claim_id = a.claim_id
-             WHERE a.request_id = ?1 AND d.decision_id = 'answer-applied'",
+             WHERE a.request_id = ?1 AND d.decision_id = 'answer-' || ?1",
             [&id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )

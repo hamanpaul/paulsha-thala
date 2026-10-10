@@ -141,6 +141,77 @@ fn ledger_chain_dispatch_supersede_close_pass_ledger_apply() {
 }
 
 #[test]
+fn ledger_dispatch_supersede_and_close_roll_back_when_hint_insert_fails() {
+    for phase in ["dispatch", "supersede", "close"] {
+        let (connection, facts, budget) = seeded_m3(3);
+        let record = dispatch_record(&facts, &budget, &format!("rollback-{phase}"), 1);
+        let hint_kind = match phase {
+            "dispatch" => "job_dispatched",
+            "supersede" => {
+                dispatch_job(&connection, &record, 8, 10).unwrap();
+                "next_step_changed"
+            }
+            _ => {
+                dispatch_job(&connection, &record, 8, 10).unwrap();
+                "claim_closed"
+            }
+        };
+        connection
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_{phase}_hint BEFORE INSERT ON notifications
+                 WHEN NEW.kind = '{hint_kind}'
+                 BEGIN SELECT RAISE(ABORT, 'forced {phase} hint failure'); END;"
+            ))
+            .unwrap();
+        let before: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM budget_ledger),
+                        (SELECT count(*) FROM notifications)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        match phase {
+            "dispatch" => assert!(dispatch_job(&connection, &record, 8, 10).is_err()),
+            "supersede" => {
+                assert!(supersede_ready_job(&connection, &record.job.r#ref, 11).is_err())
+            }
+            _ => assert!(
+                cancel_claim(&connection, &facts.claim.id, "rollback close", 11, 60).is_err()
+            ),
+        }
+        let after: (i64, i64, i64) = connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM jobs), (SELECT count(*) FROM budget_ledger),
+                        (SELECT count(*) FROM notifications)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            after, before,
+            "{phase} must roll back all rows and ledger entries"
+        );
+        if phase == "supersede" {
+            let current: i64 = connection
+                .query_row(
+                    "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(current, 1);
+        }
+        if phase == "close" {
+            assert!(thala_store::facts::load_open_claims(&connection)
+                .unwrap()
+                .iter()
+                .any(|claim| claim.id == facts.claim.id));
+        }
+    }
+}
+
+#[test]
 fn launch_after_supersede_does_not_bind_released_reservation() {
     let (connection, facts, budget) = seeded_m3(2);
     let dispatch = dispatch_record(&facts, &budget, "launch-after-supersede", 1);

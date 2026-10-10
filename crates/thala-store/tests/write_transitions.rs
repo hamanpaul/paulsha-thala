@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+mod common;
+
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
 use thala_domain::candidate::{
     AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
@@ -43,6 +45,66 @@ fn seeded_facts() -> (
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
 }
+
+fn assert_hint_failure_rolls_back(
+    connection: &thala_store::connection::Connection,
+    fail_kind: &str,
+    expected_kind: &str,
+    action: impl Fn() -> Result<(), StoreError>,
+    state_count: impl Fn() -> i64,
+) {
+    let state_before = state_count();
+    let notifications_before: i64 = connection
+        .query_row("SELECT count(*) FROM notifications", [], |row| row.get(0))
+        .unwrap();
+    connection
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_writer_hint BEFORE INSERT ON notifications
+             WHEN NEW.kind = '{fail_kind}'
+             BEGIN SELECT RAISE(ABORT, 'forced writer hint failure'); END;"
+        ))
+        .unwrap();
+    assert!(action().is_err(), "{fail_kind} hint insertion must fail");
+    assert_eq!(
+        state_count(),
+        state_before,
+        "{fail_kind} state must roll back"
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM notifications", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        notifications_before,
+        "failed writer must not leave a hint"
+    );
+    connection
+        .execute_batch("DROP TRIGGER fail_writer_hint;")
+        .unwrap();
+    action().unwrap();
+    let newest: (String, String) = connection
+        .query_row(
+            "SELECT kind, event_id FROM notifications ORDER BY notification_seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(newest.0, expected_kind);
+    assert!(!newest.1.is_empty());
+    let duplicate_event_id: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notifications GROUP BY event_id HAVING count(*) > 1)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !duplicate_event_id,
+        "notification event_id values are unique"
+    );
+}
+
+type HintWriterCase = (&'static str, Box<dyn FnOnce()>);
 
 #[test]
 fn insert_candidate_ref_rejects_operation_bound_to_another_candidate() {
@@ -244,14 +306,6 @@ fn insert_plan_adoption(
         seq: Seq(seq),
     };
     thala_store::write::insert_decision(connection, &decision).unwrap();
-    let origin: String = connection
-        .query_row(
-            "SELECT origin FROM decisions WHERE decision_id = ?1",
-            [decision.id.as_ref()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(origin, "core");
     thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &decision.id, &|_| true)
         .unwrap();
 }
@@ -995,9 +1049,8 @@ fn m2_adv_26_selector_seed_gate_evidence_is_rejected_by_both_store_paths() {
 
     let staged = EvidenceId::from("m2-adv-26-store-forged-gate-staged");
     forged.id = staged.clone();
-    forged.accepted = false;
-    thala_store::write::insert_evidence(&connection, &forged)
-        .expect("unaccepted Gate evidence can be staged before admission");
+    thala_store::write::insert_evidence_pending(&connection, &forged)
+        .expect("pending Gate evidence can be staged before admission");
     assert!(matches!(
         thala_store::write::accept_evidence(&connection, &staged),
         Err(StoreError::InvalidData(message))
@@ -1641,6 +1694,10 @@ fn resync_result_creates_resync_candidate_accepted_by_operation() {
     assert_eq!(operation_row.0, candidate.id.as_ref());
     assert_eq!(operation_row.1, "resynced-tree");
     assert_eq!(operation_row.2, source_work_diff.to_string());
+    assert!(!loaded
+        .candidate_refs
+        .iter()
+        .any(|reference| reference.created_by == operation));
     assert_eq!(
         loaded
             .git_operations
@@ -1731,7 +1788,7 @@ fn resync_child_id_mismatch_rolls_back_candidate_and_operation_result() {
                 commit: CommitId::from("resynced-source-commit"),
                 tree: TreeId::from("resynced-tree"),
                 work_diff,
-                touched_paths: BTreeSet::new(),
+                touched_paths: BTreeSet::from(["src/resynced.rs".to_owned()]),
             }),
             archive: None,
             completed_seq: Seq(10_000),
@@ -1811,6 +1868,119 @@ fn archive_operation(
     };
     thala_store::write::insert_git_operation(connection, &operation).unwrap();
     operation
+}
+
+fn candidate_ref_record(
+    claim: &ClaimId,
+    candidate: CandidateId,
+    operation: OperationId,
+) -> CandidateRefRecord {
+    CandidateRefRecord {
+        claim: claim.clone(),
+        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
+        candidate,
+        created_by: operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    }
+}
+
+fn finish_child_resync(
+    connection: &thala_store::connection::Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    operation: &OperationId,
+) {
+    let source = &facts.candidates[0];
+    let work_diff = match &source.identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    thala_store::write::record_git_operation_result(
+        connection,
+        operation,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: Some(ResyncReceipt {
+                commit: CommitId::from("resynced-source-commit"),
+                tree: TreeId::from("resynced-tree"),
+                work_diff,
+                touched_paths: BTreeSet::from(["src/resynced.rs".to_owned()]),
+            }),
+            archive: None,
+            completed_seq: Seq(10_000),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn insert_candidate_ref_rejects_incomplete_resync() {
+    let child = expected_resync_child_id();
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    let error = thala_store::write::insert_candidate_ref(
+        &connection,
+        &candidate_ref_record(&facts.claim.id, child, operation),
+    )
+    .unwrap_err();
+    assert!(matches!(error, StoreError::InvalidData(_)));
+}
+
+#[test]
+fn insert_candidate_ref_rejects_resync_child_id_mismatch() {
+    let child = expected_resync_child_id();
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child));
+    finish_child_resync(&connection, &facts, &operation);
+    let error = thala_store::write::insert_candidate_ref(
+        &connection,
+        &candidate_ref_record(
+            &facts.claim.id,
+            CandidateId::from("different-child-candidate"),
+            operation,
+        ),
+    )
+    .unwrap_err();
+    assert!(matches!(error, StoreError::InvalidData(_)));
+}
+
+#[test]
+fn insert_candidate_ref_rejects_non_resync_operation() {
+    let (connection, facts, _, source_commit) = seeded_resync_operation();
+    let archive = archive_operation(&connection, &facts, source_commit, "archive-ref-not-resync");
+    let source = facts.candidates[0].clone();
+    let error = thala_store::write::insert_candidate_ref(
+        &connection,
+        &candidate_ref_record(&facts.claim.id, source.id, archive.id),
+    )
+    .unwrap_err();
+    assert!(matches!(error, StoreError::InvalidData(_)));
+}
+
+#[test]
+fn insert_candidate_ref_rejects_result_candidate_mismatch() {
+    let child = expected_resync_child_id();
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    finish_child_resync(&connection, &facts, &operation);
+    connection
+        .execute_batch(
+            "DROP TRIGGER candidate_refs_no_delete;
+             DELETE FROM candidate_refs WHERE created_by = 'resync-source-candidate';
+             DROP TRIGGER git_operations_result_immutable;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE git_operations SET result_candidate_id = ?1 WHERE operation_id = ?2",
+            rusqlite::params![facts.candidates[0].id.as_ref(), operation.as_ref()],
+        )
+        .unwrap();
+    let error = thala_store::write::insert_candidate_ref(
+        &connection,
+        &candidate_ref_record(&facts.claim.id, child, operation),
+    )
+    .unwrap_err();
+    assert!(matches!(error, StoreError::InvalidData(_)));
 }
 
 #[test]
@@ -2109,7 +2279,7 @@ fn spec_and_authorization_revision_writers_emit_hints_in_their_transactions() {
 }
 
 #[test]
-fn s15_4_every_writer_entry_emits_hint_in_same_transaction() {
+fn spec_and_authorization_revision_writers_rollback_on_hint_failure() {
     let (connection, facts) = seeded_facts();
     let mut revised_spec = facts.spec.clone();
     revised_spec.version += 1;
@@ -2199,6 +2369,643 @@ fn s15_4_every_writer_entry_emits_hint_in_same_transaction() {
     assert_eq!(written.0, 1);
     assert_eq!(written.1, 1);
     assert_eq!(written.2, before_success + 2);
+}
+
+#[test]
+fn s15_4_every_writer_entry_emits_hint_in_same_transaction() {
+    let cases: Vec<HintWriterCase> = vec![
+        (
+            "insert_gate",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let mut gate = facts.gates[0].clone();
+                let source_commit = facts.gate_sources[&gate.identity()].clone();
+                gate.revision = thala_domain::ids::GateRevision(gate.revision.0 + 1);
+                gate.how_to_execute.push_str(" --hint-matrix");
+                let record = thala_domain::gate::GateRecord {
+                    content_digest: Digest::of(&gate),
+                    source_commit,
+                    gate,
+                    created_seq: Seq(5_500),
+                };
+                let gate_id = record.gate.id.clone();
+                let revision = record.gate.revision.0;
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || thala_store::write::insert_gate(&connection, &record),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM gates WHERE gate_id = ?1 AND revision = ?2",
+                                rusqlite::params![gate_id.as_ref(), revision],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "insert_worktree_intent",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let intent = thala_domain::worktree::WorktreeIntent {
+                    id: thala_domain::ids::WorktreeId("hint-intent@1".into()),
+                    job: facts.jobs[0].r#ref.clone(),
+                    claim: facts.claim.id.clone(),
+                    path: "/tmp/hint-intent".into(),
+                    branch: None,
+                    temp_ref: None,
+                };
+                let worktree_id = intent.id.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || thala_store::write::insert_worktree_intent(&connection, &intent).map(|_| ()),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM worktrees WHERE worktree_id = ?1",
+                                [worktree_id.0.as_str()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "append_worktree_event",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let intent = thala_domain::worktree::WorktreeIntent {
+                    id: thala_domain::ids::WorktreeId("hint-event@1".into()),
+                    job: facts.jobs[0].r#ref.clone(),
+                    claim: facts.claim.id.clone(),
+                    path: "/tmp/hint-event".into(),
+                    branch: None,
+                    temp_ref: None,
+                };
+                thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+                let worktree_id = intent.id.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::append_worktree_event(
+                            &connection,
+                            &worktree_id,
+                            &thala_domain::worktree::WorktreeEvent::Created,
+                        )
+                        .map(|_| ())
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM worktree_events WHERE worktree_id = ?1 AND kind = 'created'",
+                                [worktree_id.0.as_str()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "adopt_plan",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let plan = facts.plan.as_ref().unwrap();
+                let decision = Decision {
+                    id: DecisionId::from("hint-adopt-plan"),
+                    claim: Some(facts.claim.id.clone()),
+                    kind: DecisionKind::PlanAdopted {
+                        plan: plan.id.clone(),
+                        revision: plan.revision,
+                        plan_review: None,
+                    },
+                    seq: Seq(5_501),
+                };
+                thala_store::write::insert_decision(&connection, &decision).unwrap();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::adopt_plan(
+                            &connection,
+                            &plan.id,
+                            plan.revision,
+                            &decision.id,
+                            &|_| true,
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM plans WHERE plan_id = ?1 AND revision = ?2 AND adopted_decision_id IS NOT NULL",
+                                rusqlite::params![plan.id.as_ref(), plan.revision],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "insert_decision",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let decision = Decision {
+                    id: DecisionId::from("hint-direct-decision"),
+                    claim: Some(facts.claim.id.clone()),
+                    kind: DecisionKind::Reject {
+                        reason: thala_domain::ids::NonEmptyString::new("hint matrix").unwrap(),
+                    },
+                    seq: Seq(5_502),
+                };
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "decision_recorded",
+                    "decision_recorded",
+                    || thala_store::write::insert_decision(&connection, &decision),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM decisions WHERE decision_id = ?1",
+                                [decision.id.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "insert_authorization_version",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let mut authorization = facts.authorization.clone();
+                authorization.version += 1;
+                let version = authorization.version;
+                let claim = facts.claim.id.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::insert_authorization_version(
+                            &connection,
+                            &claim,
+                            version,
+                            &authorization,
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM authorization WHERE claim_id = ?1 AND version = ?2",
+                                rusqlite::params![claim.as_ref(), version],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "begin_launch",
+            Box::new(|| {
+                let (connection, facts, budget) = common::m3::seeded_m3(2);
+                let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-begin", 1);
+                thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+                let job = dispatch.job.r#ref.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::begin_launch(
+                            &connection,
+                            &job,
+                            thala_domain::job::JobIsolation::UidSeparated,
+                        )
+                        .map(|_| ())
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM jobs WHERE job_id = ?1 AND launch_pending_seq IS NOT NULL",
+                                [job.job.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "clear_launch_pending",
+            Box::new(|| {
+                let (connection, facts, budget) = common::m3::seeded_m3(2);
+                let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-clear", 1);
+                thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+                let job = dispatch.job.r#ref.clone();
+                thala_store::write::begin_launch(
+                    &connection,
+                    &job,
+                    thala_domain::job::JobIsolation::UidSeparated,
+                )
+                .unwrap();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || thala_store::write::clear_launch_pending(&connection, &job),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM jobs WHERE job_id = ?1 AND launch_pending_seq IS NOT NULL",
+                                [job.job.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "request_job_cancel",
+            Box::new(|| {
+                let (connection, facts, budget) = common::m3::seeded_m3(2);
+                let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-cancel", 1);
+                thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+                let job = dispatch.job.r#ref.clone();
+                let intent = thala_domain::job::CancelIntent {
+                    job: job.clone(),
+                    reason: thala_domain::job::CancelReason::StaleAttempt,
+                    detail: thala_domain::ids::NonEmptyString::new("hint matrix").unwrap(),
+                    origin: thala_domain::decision::DecisionOrigin::Core,
+                };
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "job_cancel_requested",
+                    "job_cancel_requested",
+                    || thala_store::write::request_job_cancel(&connection, &intent),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
+                                rusqlite::params![job.job.as_ref(), job.attempt],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "launch_job",
+            Box::new(|| {
+                let (connection, facts, budget) = common::m3::seeded_m3(2);
+                let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-launch", 1);
+                thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+                let job = dispatch.job.r#ref.clone();
+                thala_store::write::begin_launch(
+                    &connection,
+                    &job,
+                    thala_domain::job::JobIsolation::UidSeparated,
+                )
+                .unwrap();
+                let envelope = thala_domain::job::RuntimeEnvelope {
+                    runtime_instance_id: "hint-launch-runtime".into(),
+                    pid: 5_601,
+                    process_start_time: 5_602,
+                    process_group_id: 5_603,
+                    nonce: "hint-launch-nonce".into(),
+                };
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "job_launched",
+                    "job_launched",
+                    || thala_store::write::launch_job(&connection, &job, &envelope, 5_604),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM jobs WHERE job_id = ?1 AND state = 'launched'",
+                                [job.job.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "record_process_tree_exit",
+            Box::new(|| {
+                let (connection, facts, budget) = common::m3::seeded_m3(2);
+                let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-exit", 1);
+                thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+                let job = dispatch.job.r#ref.clone();
+                thala_store::write::begin_launch(
+                    &connection,
+                    &job,
+                    thala_domain::job::JobIsolation::UidSeparated,
+                )
+                .unwrap();
+                let envelope = thala_domain::job::RuntimeEnvelope {
+                    runtime_instance_id: "hint-exit-runtime".into(),
+                    pid: 5_611,
+                    process_start_time: 5_612,
+                    process_group_id: 5_613,
+                    nonce: "hint-exit-nonce".into(),
+                };
+                thala_store::write::launch_job(&connection, &job, &envelope, 5_614).unwrap();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::record_process_tree_exit(
+                            &connection,
+                            &job,
+                            &envelope.runtime_instance_id,
+                            "tree_exited",
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+                                rusqlite::params![job.job.as_ref(), job.attempt],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "isolate_snapshot",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let snapshot = facts.snapshots.values().next().unwrap().id.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "snapshot_changed",
+                    "snapshot_changed",
+                    || thala_store::write::isolate_snapshot(&connection, &snapshot, "hint matrix"),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM isolated_snapshots WHERE snapshot_id = ?1",
+                                [snapshot.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "admit_derived_approval",
+            Box::new(|| {
+                let (connection, facts, derived) = derived_approval_fixture();
+                let step = admitted_step(&facts, derived);
+                let requested = Ok(Box::new(step.actions()[0].clone()));
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "decision_recorded",
+                    "decision_recorded",
+                    || thala_store::write::admit(&connection, &facts, &step, &requested),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT (SELECT count(*) FROM decisions WHERE decision_id LIKE 'derived-approval-%') +
+                                        (SELECT count(*) FROM merge_queue WHERE claim_id = ?1)",
+                                [facts.claim.id.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "admit_queue_event",
+            Box::new(|| {
+                let (connection, facts, derived) = derived_approval_fixture();
+                let mut step = admitted_step(&facts, derived);
+                step.trace.derived_approval = None;
+                let requested = Ok(Box::new(step.actions()[0].clone()));
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || thala_store::write::admit(&connection, &facts, &step, &requested),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM merge_queue WHERE claim_id = ?1",
+                                [facts.claim.id.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "launch_cancel_race",
+            Box::new(|| {
+                let (connection, facts, budget) = common::m3::seeded_m3(2);
+                let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-launch-race", 1);
+                thala_store::write::dispatch_job(&connection, &dispatch, 8, 10).unwrap();
+                let job = dispatch.job.r#ref.clone();
+                thala_store::write::supersede_ready_job(&connection, &job, 11).unwrap();
+                let envelope = thala_domain::job::RuntimeEnvelope {
+                    runtime_instance_id: "hint-launch-race-runtime".into(),
+                    pid: 5_621,
+                    process_start_time: 5_622,
+                    process_group_id: 5_623,
+                    nonce: "hint-launch-race-nonce".into(),
+                };
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "job_cancel_requested",
+                    "job_launched",
+                    || thala_store::write::launch_job(&connection, &job, &envelope, 5_624),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
+                                rusqlite::params![job.job.as_ref(), job.attempt],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "insert_git_operation",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let candidate = &facts.candidates[0];
+                let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+                    panic!("fixture candidate is Git")
+                };
+                let operation = GitOperation {
+                    id: OperationId::from("hint-insert-git-operation"),
+                    claim: facts.claim.id.clone(),
+                    kind: GitOperationKind::CreateCandidateRef,
+                    expected_source: Some(CommitId::from("hint-source")),
+                    expected_target: None,
+                    strategy: None,
+                    expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+                    ship_candidate: None,
+                    candidate: Some(candidate.id.clone()),
+                    child_candidate: None,
+                    requested_seq: Seq(5_700),
+                    result: None,
+                };
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || thala_store::write::insert_git_operation(&connection, &operation),
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM git_operations WHERE operation_id = ?1",
+                                [operation.id.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "record_git_operation_result",
+            Box::new(|| {
+                let (connection, facts, operation, _) = seeded_resync_operation();
+                let source = &facts.candidates[0];
+                let work_diff = match &source.identity {
+                    CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+                    CandidateIdentity::Blob { .. } => unreachable!(),
+                };
+                let result = GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: Some(ResyncReceipt {
+                        commit: CommitId::from("hint-resync-commit"),
+                        tree: TreeId::from("hint-resync-tree"),
+                        work_diff,
+                        touched_paths: BTreeSet::from(["src/hint.rs".to_owned()]),
+                    }),
+                    archive: None,
+                    completed_seq: Seq(5_701),
+                };
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::record_git_operation_result(
+                            &connection,
+                            &operation,
+                            &result,
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM git_operations WHERE operation_id = ?1 AND result_kind IS NOT NULL",
+                                [operation.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "cancel_claim",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let claim = facts.claim.id.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "claim_closed",
+                    "claim_closed",
+                    || {
+                        thala_store::write::cancel_claim(
+                            &connection,
+                            &claim,
+                            "hint matrix cancellation",
+                            5_800,
+                            60,
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM claims WHERE claim_id = ?1 AND closure_kind IS NOT NULL",
+                                [claim.as_ref()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "record_worktree_cleanup_failed",
+            Box::new(|| {
+                let connection = common::seeded();
+                connection
+                    .execute(
+                        "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, temp_ref, created_seq, deleted_seq)
+                         VALUES ('hint-cleanup@1', 'job-1', 1, 'claim-1', '/tmp/hint-cleanup', NULL, 'refs/thala/tmp/hint-cleanup', 6, 7)",
+                        [],
+                    )
+                    .unwrap();
+                let worktree = thala_domain::ids::WorktreeId("hint-cleanup@1".into());
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "worktree_cleanup_failed",
+                    "worktree_cleanup_failed",
+                    || {
+                        thala_store::write::record_worktree_cleanup_failed(
+                            &connection,
+                            &worktree,
+                            "hint matrix failure",
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+                                [worktree.0.as_str()],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+    ];
+
+    for (_writer, run) in cases {
+        run();
+    }
 }
 
 #[test]
@@ -2620,6 +3427,66 @@ fn admit_atomically_persists_queue_event_and_derived_approval() {
     assert_eq!(persisted.id.as_ref(), "derived-approval-201");
     let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert_eq!(loaded.merge_queue.position, None);
+}
+
+#[test]
+fn wp4_store_decision_paths_record_core_origin() {
+    let (connection, facts) = seeded_facts();
+    let direct = Decision {
+        id: DecisionId::from("wp4-core-origin-direct"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::Reject {
+            reason: thala_domain::ids::NonEmptyString::new("test decision").unwrap(),
+        },
+        seq: Seq(5_000),
+    };
+    thala_store::write::insert_decision(&connection, &direct).unwrap();
+    let direct_origin: String = connection
+        .query_row(
+            "SELECT origin FROM decisions WHERE decision_id = ?1",
+            [direct.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(direct_origin, "core");
+
+    let plan = facts.plan.as_ref().unwrap();
+    let adoption = Decision {
+        id: DecisionId::from("wp4-core-origin-adoption"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(5_001),
+    };
+    thala_store::write::insert_decision(&connection, &adoption).unwrap();
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption.id, &|_| {
+        true
+    })
+    .unwrap();
+    let adoption_origin: String = connection
+        .query_row(
+            "SELECT origin FROM decisions WHERE decision_id = ?1",
+            [adoption.id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(adoption_origin, "core");
+
+    let (connection, facts, derived) = derived_approval_fixture();
+    let step = admitted_step(&facts, derived);
+    let requested = Ok(Box::new(step.actions()[0].clone()));
+    thala_store::write::admit(&connection, &facts, &step, &requested).unwrap();
+    let derived_origin: String = connection
+        .query_row(
+            "SELECT origin FROM decisions WHERE decision_id = 'derived-approval-201'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(derived_origin, "core");
 }
 
 #[test]

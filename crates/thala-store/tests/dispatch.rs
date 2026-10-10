@@ -83,6 +83,53 @@ fn dispatch_idempotence_ignores_lifecycle_fields_but_rejects_binding_changes() {
 }
 
 #[test]
+fn dispatch_idempotence_rejects_each_frozen_binding_dimension_without_writes() {
+    for field in [
+        "persona",
+        "stage",
+        "claim",
+        "agent_model",
+        "stage_contract_digest",
+        "generation",
+        "reservation",
+        "input",
+    ] {
+        let (connection, facts, budget) = seeded_m3(3);
+        let record = dispatch_record(&facts, &budget, "dispatch-binding-matrix", 1);
+        assert_eq!(
+            dispatch_job(&connection, &record, 8, 10).unwrap(),
+            DispatchOutcome::Dispatched
+        );
+        let before = write_counts(&connection);
+        let mut changed = record.clone();
+        match field {
+            "persona" => changed.job.persona = Persona::Reviewer,
+            "stage" => changed.job.stage = "different-stage".into(),
+            "claim" => changed.job.claim = "other-claim".into(),
+            "agent_model" => changed.job.agent_model = thala_testkit::builders::reviewer_model(),
+            "stage_contract_digest" => {
+                changed.job.stage_contract_digest = thala_domain::digest::Digest::of(field)
+            }
+            "generation" => changed.job.generation += 1,
+            "reservation" => changed.job.reservation = "different-reservation".into(),
+            "input" => {
+                changed
+                    .job
+                    .input
+                    .seed_inputs
+                    .insert("changed".into(), thala_domain::digest::Digest::of("digest"));
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            dispatch_job(&connection, &changed, 8, 11).is_err(),
+            "{field}"
+        );
+        assert_eq!(write_counts(&connection), before, "{field}");
+    }
+}
+
+#[test]
 fn dispatch_idempotence_survives_supersede_without_new_accounting() {
     let (connection, facts, budget) = seeded_m3(2);
     let record = dispatch_record(&facts, &budget, "dispatch-after-supersede", 1);
@@ -244,6 +291,25 @@ fn dispatch_job_capacity_counts_live_worktrees_and_pending_reservations() {
 }
 
 #[test]
+fn dispatch_ninth_reserved_worktree_fits_capacity_nine() {
+    let (connection, facts, budget) = seeded_m3(10);
+    let template = dispatch_record(&facts, &budget, "reserved-template", 1);
+    for index in 0..8 {
+        let mut job = template.job.clone();
+        job.r#ref.job = format!("reserved-{index}").into();
+        job.reservation = format!("reserved-reservation-{index}").into();
+        thala_store::write::insert_job(&connection, &job).unwrap();
+    }
+    assert_eq!(load_slot_usage(&connection).unwrap().reserved_worktrees, 8);
+    let ninth = dispatch_record(&facts, &budget, "reserved-ninth", 1);
+    assert_eq!(
+        dispatch_job(&connection, &ninth, 9, 20).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    assert_eq!(load_slot_usage(&connection).unwrap().reserved_worktrees, 9);
+}
+
+#[test]
 fn dispatch_capacity_is_per_subscription_and_gate_is_exempt() {
     let (connection, facts, budget) = seeded_m3(3);
     let mut authorization = facts.authorization.clone();
@@ -292,6 +358,43 @@ fn dispatch_capacity_is_per_subscription_and_gate_is_exempt() {
         dispatch_job(&connection, &gate, 8, 12).unwrap(),
         DispatchOutcome::Dispatched
     );
+    let usage = load_slot_usage(&connection).unwrap();
+    assert_eq!(usage.pending_ready_global, 2);
+    assert!(!usage.pending_ready_per_subscription.contains_key("local"));
+
+    let (connection, facts, budget) = seeded_m3(3);
+    let mut authorization = facts.authorization.clone();
+    authorization.version = 2;
+    authorization.max_concurrent_jobs_per_subscription = 0;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &facts.claim.id,
+        2,
+        &authorization,
+    )
+    .unwrap();
+    let mut zero_cap_gate = dispatch_record(&facts, &budget, "zero-cap-gate", 1);
+    let gate_stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| {
+            stage
+                .outputs
+                .iter()
+                .any(|output| matches!(output, thala_domain::plan::StageOutput::Evidence { .. }))
+        })
+        .unwrap();
+    zero_cap_gate.job.stage = gate_stage.id.clone();
+    zero_cap_gate.job.persona = gate_stage.persona;
+    zero_cap_gate.job.agent_model = thala_domain::authorization::AgentModel::local_gate();
+    zero_cap_gate.job.stage_contract_digest = gate_stage.contract_digest();
+    assert_eq!(
+        dispatch_job(&connection, &zero_cap_gate, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
 }
 
 #[test]
@@ -338,7 +441,10 @@ fn dispatch_stage_occupancy_rechecks_pending_currentity_and_exit_evidence() {
             10,
         )
         .unwrap();
-        assert!(loaded.launch_pending_jobs.contains(&first.job.r#ref));
+        assert_eq!(
+            loaded.launch_pending_jobs.contains(&first.job.r#ref),
+            !make_noncurrent
+        );
         let second = dispatch_record(&facts, &budget, &format!("contender-{suffix}"), 1);
         let before = write_counts(&connection);
         assert_eq!(
@@ -403,7 +509,22 @@ fn begin_launch_rechecks_current_authorization_and_clear_is_idempotent() {
     let record = dispatch_record(&facts, &budget, "launch-pending", 1);
     dispatch_job(&connection, &record, 8, 10).unwrap();
     assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::SameUidOptIn).unwrap());
+    let first_pending_seq: i64 = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::SameUidOptIn).unwrap());
+    let refreshed_pending_seq: i64 = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![record.job.r#ref.job.as_ref(), record.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(refreshed_pending_seq > first_pending_seq);
     clear_launch_pending(&connection, &record.job.r#ref).unwrap();
     clear_launch_pending(&connection, &record.job.r#ref).unwrap();
     let pending: Option<i64> = connection
@@ -575,8 +696,20 @@ fn load_slot_usage_counts_ready_and_uncollected_launched() {
     let usage = load_slot_usage(&connection).unwrap();
     assert_eq!(usage.pending_ready_global, 1);
     assert_eq!(usage.launched_global, 1);
+    assert_eq!(usage.pending_ready_per_subscription.get("codex"), Some(&1));
+    assert_eq!(usage.launched_per_subscription.get("codex"), Some(&1));
     assert_eq!(usage.live_worktrees, 0);
     assert_eq!(usage.reserved_worktrees, 1);
+    connection
+        .execute(
+            "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![pending.job.r#ref.job.as_ref(), pending.job.r#ref.attempt],
+        )
+        .unwrap();
+    let noncurrent = load_slot_usage(&connection).unwrap();
+    assert_eq!(noncurrent.pending_ready_global, 0);
+    assert!(noncurrent.pending_ready_per_subscription.is_empty());
+    assert_eq!(noncurrent.reserved_worktrees, 0);
 }
 
 #[test]

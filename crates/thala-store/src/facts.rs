@@ -1251,16 +1251,15 @@ fn load_runtime_subscriptions(
         .into_iter()
         .map(|(key, stored)| {
             let stored = effective_availability(&stored, now_unix);
-            let discovery = discoveries.values().find(|record| {
-                harness_name(record.harness) == key.0
-                    && record.available_models.contains(&key.1.model)
-            });
-            let value = discovery.map_or(stored.clone(), |record| {
+            let discovery = discoveries
+                .values()
+                .find(|record| harness_name(record.harness) == key.0);
+            let value = discovery.map_or(Some(stored.clone()), |record| {
                 merge_quota_observation(None, Some(stored.clone()), record, now_unix)
-                    .expect("a stored quota observation yields availability")
             });
             (key, value)
         })
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
         .collect::<BTreeMap<_, _>>();
 
     for discovery in discoveries.values() {
@@ -1328,7 +1327,8 @@ fn load_launch_pending_jobs(
 ) -> Result<BTreeSet<JobRef>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT job_id, attempt FROM jobs
-         WHERE claim_id = ?1 AND state = 'ready' AND launch_pending_seq IS NOT NULL
+         WHERE claim_id = ?1 AND state = 'ready' AND is_current = 1
+           AND launch_pending_seq IS NOT NULL
          ORDER BY job_id, attempt",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
@@ -1631,10 +1631,9 @@ pub fn load_runtime_status(
     let agents = load_runtime_subscriptions(connection, now_unix)?
         .into_iter()
         .map(|availability| {
-            let discovery = discoveries.values().find(|record| {
-                harness_name(record.harness) == availability.subscription
-                    && record.available_models.contains(&availability.agent_model.model)
-            });
+            let discovery = discoveries
+                .values()
+                .find(|record| harness_name(record.harness) == availability.subscription);
             let decision = decide_availability(&availability);
             let label = match &decision {
                 AvailabilityDecision::Available if discovery.is_some_and(|record| {
@@ -1832,25 +1831,41 @@ pub fn load_uncollected_launched_jobs(connection: &Connection) -> Result<Vec<Job
 }
 
 fn load_jobs_by_state(connection: &Connection, predicate: &str) -> Result<Vec<Job>, StoreError> {
-    let sql = format!("SELECT DISTINCT claim_id FROM jobs WHERE {predicate} ORDER BY claim_id");
+    let sql = format!(
+        "SELECT job_id, attempt, claim_id FROM jobs WHERE {predicate}
+         ORDER BY created_seq, job_id, attempt"
+    );
     let mut statement = connection.prepare(&sql)?;
-    let claim_ids = statement
-        .query_map([], |row| row.get::<_, String>(0))?
+    let ordered = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut jobs = Vec::new();
-    for claim_id in claim_ids {
-        jobs.extend(
-            load_jobs(connection, &ClaimId::from(claim_id))?
+    drop(statement);
+    let mut by_claim = BTreeMap::<String, BTreeMap<(String, u32), Job>>::new();
+    for (_, _, claim_id) in &ordered {
+        if !by_claim.contains_key(claim_id) {
+            let jobs = load_jobs(connection, &ClaimId::from(claim_id.clone()))?
                 .into_iter()
-                .filter(|job| match predicate {
-                    "state = 'ready' AND is_current = 1" => {
-                        job.state == JobState::Ready && job.current
-                    }
-                    _ => matches!(job.state, JobState::Launched(_)),
-                }),
-        );
+                .map(|job| ((job.r#ref.job.to_string(), job.r#ref.attempt), job))
+                .collect();
+            by_claim.insert(claim_id.clone(), jobs);
+        }
     }
-    Ok(jobs)
+    ordered
+        .into_iter()
+        .map(|(job_id, attempt, claim_id)| {
+            by_claim
+                .get(&claim_id)
+                .and_then(|jobs| jobs.get(&(job_id.clone(), attempt)))
+                .cloned()
+                .ok_or_else(|| StoreError::InvalidData(format!("job {job_id}@{attempt} 無法回讀")))
+        })
+        .collect()
 }
 
 pub(crate) fn load_claim_facts_in_transaction(

@@ -13,10 +13,10 @@ use thala_domain::candidate::{
 use thala_domain::claim::Claim;
 use thala_domain::closure::Closure;
 use thala_domain::decision::{
-    decision_for_answer, AnswerRecord, Decision, DecisionKind, DecisionOrigin,
+    decision_for_answer, AnswerError, AnswerRecord, Decision, DecisionKind, DecisionOrigin,
 };
 use thala_domain::digest::{canonical_json, Digest};
-use thala_domain::evidence::{evidence_admissible, Evidence, EvidenceVerdict};
+use thala_domain::evidence::{evidence_admissible, Evidence, EvidenceSubject, EvidenceVerdict};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::gate::GateRecord;
 use thala_domain::git_operation::{GitOperation, GitOperationResult};
@@ -80,6 +80,19 @@ pub struct HarvestRecord {
     pub settle: Option<LedgerEntry>,
     pub release: Option<LedgerEntry>,
     pub quota: Option<SubscriptionAvailability>,
+}
+
+/// Whether an evidence value can be represented by the frozen M2 SQLite checks.
+pub fn evidence_representable(evidence: &Evidence) -> bool {
+    match (&evidence.subject, &evidence.verdict) {
+        (EvidenceSubject::CandidatePair { left, right }, EvidenceVerdict::Preferred { winner }) => {
+            left < right && (winner == left || winner == right)
+        }
+        (EvidenceSubject::CandidatePair { .. }, _) | (_, EvidenceVerdict::Preferred { .. }) => {
+            false
+        }
+        _ => true,
+    }
 }
 
 /// Result of harvesting a terminal job.
@@ -2074,6 +2087,11 @@ pub fn insert_evidence(
     evidence: &Evidence,
 ) -> Result<(), StoreError> {
     immediate(connection, |tx| {
+        if !evidence_representable(evidence) {
+            return Err(StoreError::InvalidData(
+                "evidence 無法由 M2 schema 表示".into(),
+            ));
+        }
         if evidence.accepted {
             validate_evidence_admission_tx(tx, evidence)?;
         }
@@ -2967,6 +2985,15 @@ pub fn harvest_job_result(
                 "harvest result binding 與 job 不一致".into(),
             ));
         }
+        if record
+            .evidence
+            .as_ref()
+            .is_some_and(|evidence| !evidence_representable(evidence))
+        {
+            return Err(StoreError::InvalidData(
+                "harvest evidence 無法由 M2 schema 表示".into(),
+            ));
+        }
 
         let acceptance = thala_domain::agent::harvest_acceptance(&stored, &record.result);
         let mut result = record.result.clone();
@@ -3510,17 +3537,8 @@ pub fn request_answer(
 pub fn apply_answer_request(
     connection: &rusqlite::Connection,
     request_id: &str,
-    outcome: &str,
-    decision: Option<&Decision>,
+    step: &thala_domain::next_step::NextStep,
 ) -> Result<(), StoreError> {
-    if !matches!(
-        outcome,
-        "applied" | "question_not_open" | "answer_not_applicable" | "unsupported" | "claim_closed"
-    ) {
-        return Err(StoreError::InvalidData(
-            "answer request outcome 不在清單".into(),
-        ));
-    }
     immediate(connection, |tx| {
         let row: (String, String, String, String, Option<String>) = tx.query_row(
             "SELECT claim_id, question_json, answer_json, origin, outcome
@@ -3548,35 +3566,36 @@ pub fn apply_answer_request(
         let facts = crate::facts::load_claim_facts_in_transaction(tx, &claim)?;
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"
-        } else if outcome == "applied" {
-            let kind = decision_for_answer(&question, &answer, &facts)
-                .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-            let decision = decision.ok_or_else(|| {
-                StoreError::InvalidData("applied answer request 缺少 decision".into())
-            })?;
-            if decision.claim.as_ref() != Some(&claim) || decision.kind != kind {
-                return Err(StoreError::InvalidData(
-                    "answer decision 與問題推導結果不一致".into(),
-                ));
-            }
-            let mut decision = decision.clone();
-            decision.seq = Seq(allocate_seq(tx)? as u64);
-            insert_decision_with_origin_tx(tx, &decision, Some(&enum_tag(&origin)?))?;
-            insert_notification_tx(
-                tx,
-                Some(&claim),
-                NotificationKind::DecisionRecorded,
-                current_facts_seq(tx)?,
-                current_unix_seconds(),
-            )?;
-            "applied"
         } else {
-            if decision.is_some() {
-                return Err(StoreError::InvalidData(
-                    "非 applied answer request 不可附 decision".into(),
-                ));
+            let requested = Ok(Box::new(thala_domain::next_step::NextAction::AskMainAgent(
+                question.clone(),
+            )));
+            if thala_domain::projection::admit(step, &requested).is_err() {
+                "question_not_open"
+            } else {
+                match decision_for_answer(&question, &answer, &facts) {
+                    Ok(kind) => {
+                        let decision = Decision {
+                            id: DecisionId::from(format!("answer-{request_id}")),
+                            claim: Some(claim.clone()),
+                            kind,
+                            seq: Seq(allocate_seq(tx)? as u64),
+                        };
+                        insert_decision_with_origin_tx(tx, &decision, Some(&enum_tag(&origin)?))?;
+                        insert_notification_tx(
+                            tx,
+                            Some(&claim),
+                            NotificationKind::DecisionRecorded,
+                            current_facts_seq(tx)?,
+                            current_unix_seconds(),
+                        )?;
+                        "applied"
+                    }
+                    Err(AnswerError::QuestionNotOpen) => "question_not_open",
+                    Err(AnswerError::AnswerNotApplicable) => "answer_not_applicable",
+                    Err(AnswerError::Unsupported) => "unsupported",
+                }
             }
-            outcome
         };
         let processed_seq = current_facts_seq(tx)?;
         let changed = tx.execute(

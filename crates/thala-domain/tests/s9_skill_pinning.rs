@@ -1317,12 +1317,22 @@ fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
         scanned_seq: Seq(1),
     };
     let latest = SkillListSnapshot {
-        entries: vec![SkillListEntry {
-            name: "x".into(),
-            description: "new".into(),
-            digest: new_digest,
-            validation: SkillValidation::Valid,
-        }],
+        entries: vec![
+            SkillListEntry {
+                name: "x".into(),
+                description: "new".into(),
+                digest: new_digest,
+                validation: SkillValidation::Valid,
+            },
+            SkillListEntry {
+                name: "x-old".into(),
+                description: "stale backup with a mismatched name".into(),
+                digest: old_digest,
+                validation: SkillValidation::Invalid {
+                    reason: "名稱與目錄不一致".into(),
+                },
+            },
+        ],
         scanned_seq: Seq(2),
     };
     let stage = thala_domain::plan::Stage {
@@ -1333,10 +1343,48 @@ fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
         required_skill_digests: BTreeSet::from([old_digest]),
         required_skill_names: BTreeSet::from(["x".into()]),
     };
-    assert_eq!(
-        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&old)).unwrap(),
-        BTreeSet::from([new_digest])
-    );
+    let required = stage_required_skill_digests_with_adopted(&stage, &latest, Some(&old)).unwrap();
+    assert_eq!(required, BTreeSet::from([new_digest]));
+    let manifest = InputManifest {
+        skill_list_digest: latest.list_digest(),
+        required_skill_digests: required,
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    assert!(InputManifest::new(manifest, &latest).is_ok());
+
+    let explicit_digest = Digest::of("independent-explicit-pin");
+    let mut latest_with_explicit = latest.clone();
+    latest_with_explicit.entries.push(SkillListEntry {
+        name: "explicit-skill".into(),
+        description: "independently pinned".into(),
+        digest: explicit_digest,
+        validation: SkillValidation::Valid,
+    });
+    let stage_with_explicit = thala_domain::plan::Stage {
+        required_skill_digests: BTreeSet::from([old_digest, explicit_digest]),
+        ..stage
+    };
+    let required = stage_required_skill_digests_with_adopted(
+        &stage_with_explicit,
+        &latest_with_explicit,
+        Some(&old),
+    )
+    .unwrap();
+    assert_eq!(required, BTreeSet::from([new_digest, explicit_digest]));
+    let manifest = InputManifest {
+        skill_list_digest: latest_with_explicit.list_digest(),
+        required_skill_digests: required,
+        seed_inputs: Default::default(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    assert!(InputManifest::new(manifest, &latest_with_explicit).is_ok());
 }
 
 #[test]

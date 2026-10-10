@@ -937,8 +937,28 @@ fn c3_1306_mechanical_failure_not_blocked() {
                 )));
             }
             Recovery::Wait(WaitKind::AgentCapacity) => {
-                let mut capacity = failed_stage_facts(class, "unit-gate", builder_model());
+                let mut capacity = failed_stage_facts(class, "review", builder_model());
                 add_running_jobs_to_capacity(&mut capacity.facts, 2);
+                let build_stage_contract = capacity
+                    .facts
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .stages
+                    .iter()
+                    .find(|stage| stage.id == StageId::from("build"))
+                    .unwrap()
+                    .contract_digest();
+                for job in capacity
+                    .facts
+                    .jobs
+                    .iter_mut()
+                    .filter(|job| job.r#ref.job.0.starts_with("capacity-job-"))
+                {
+                    job.stage = StageId::from("build");
+                    job.persona = Persona::Builder;
+                    job.stage_contract_digest = build_stage_contract;
+                }
                 let capacity_derivation =
                     assert_paths(&capacity.facts, &capacity.git, &JudgmentStub::unavailable());
                 assert!(continue_step(&capacity_derivation).actions().iter().any(

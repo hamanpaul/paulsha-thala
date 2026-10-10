@@ -1172,8 +1172,7 @@ fn s7_2_reconcile_prefers_actual_binding_and_rewrites_only_attempt() {
         [NextAction::Blocked { .. }]
     ));
 
-    let mut neutral_first = ready(7);
-    neutral_first.agent_model.model = "neutral-first-binding".into();
+    let neutral_first = ready(7);
     let mut neutral_second = neutral_first.clone();
     neutral_second.agent_model.model = "neutral-second-binding".into();
     let conflicting_neutral = reconcile_pending_ready(
@@ -1907,7 +1906,7 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
         job.r#ref.job = JobId::from(id);
         job.stage = StageId::from(id);
         job.agent_model = backup.clone();
-        job.current = false;
+        job.current = id == "other-launched";
         job.state = state;
         facts.jobs.push(job);
     }
@@ -1947,7 +1946,7 @@ fn s7_2_capacity_neutral_facts_changes_only_slot_and_pending_model_quota() {
         .unwrap();
     assert_eq!(
         neutral_unrelated, &unrelated,
-        "non-current Ready, Launched, and Terminal jobs do not make their model quota-neutral"
+        "a current Launched job and non-current Ready or Terminal jobs do not make their model quota-neutral"
     );
 }
 

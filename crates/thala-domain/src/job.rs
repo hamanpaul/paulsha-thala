@@ -112,8 +112,6 @@ pub fn stage_required_skill_digests_with_adopted(
                 .map(|entry| entry.digest)
         })
         .collect();
-    let latest_digests: BTreeSet<Digest> =
-        latest.entries.iter().map(|entry| entry.digest).collect();
     let adopted_name_digests: BTreeSet<Digest> = adopted
         .into_iter()
         .flat_map(|list| {
@@ -127,7 +125,7 @@ pub fn stage_required_skill_digests_with_adopted(
         .required_skill_digests
         .iter()
         .copied()
-        .filter(|digest| latest_digests.contains(digest) || !adopted_name_digests.contains(digest))
+        .filter(|digest| !adopted_name_digests.contains(digest))
         .chain(current_names)
         .chain(resolved)
         .collect())

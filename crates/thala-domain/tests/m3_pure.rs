@@ -508,11 +508,12 @@ fn quota_after_job_failure_observations_always_expire() {
         &JobOutcome::Failed(FailureClass::ModelUnavailable),
         &BTreeSet::from([FailureMarker::FiveHourExhausted]),
         observed_unix,
-        None,
+        Some(30),
     )
     .unwrap();
     assert!(five_hour.five_hour_exhausted);
     assert_eq!(five_hour.valid_until_unix, Some(3700));
+    assert_eq!(five_hour.rate_limited_retry_after_secs, None);
 
     previous.five_hour_reset_unix = None;
     previous.rate_limited_retry_after_secs = None;
@@ -1196,6 +1197,28 @@ fn job_result_unparseable_terminal_checked_before_timed_out() {
             JobOutcome::Failed(FailureClass::OutputInvalid)
         );
     }
+
+    let mut invalid_with_measurement = terminal(&launch);
+    invalid_with_measurement.nonce = "wrong-nonce".into();
+    invalid_with_measurement.build_location = Some(harness_build_location(&launch));
+    assert!(
+        actual_build_from_location(invalid_with_measurement.build_location.as_ref().unwrap())
+            .is_some()
+    );
+    let invalid_result = result_for(
+        &launch,
+        &runtime,
+        Some(&invalid_with_measurement),
+        None,
+        &BTreeSet::new(),
+        false,
+        &[],
+    );
+    assert_eq!(
+        invalid_result.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+    assert_eq!(invalid_result.binding.actual_build, None);
 }
 
 #[test]
@@ -1247,6 +1270,14 @@ fn s11_3_m3_runtime_records_round_trip_and_deny_unknown_fields() {
     };
     runtime.isolation = JobIsolation::UidSeparated;
     assert_record_round_trip_and_reject_unknown(&runtime);
+
+    let terminal_without_retry = terminal(&harness_launch);
+    assert_eq!(
+        serde_json::to_value(&terminal_without_retry)
+            .unwrap()
+            .get("rate_limit_retry_after_secs"),
+        None
+    );
 
     let mut terminal = terminal(&harness_launch);
     terminal.rate_limit_retry_after_secs = Some(30);
@@ -2081,6 +2112,21 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         JobOutcome::Failed(FailureClass::ContractViolation)
     );
 
+    assert_eq!(
+        result_for(
+            &harness,
+            &runtime,
+            Some(&missing_identity),
+            None,
+            &empty,
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation),
+        "row 9 rejects missing native identity even when skill usage is undeclared"
+    );
+
     let required = BTreeSet::from([Digest([4; 32])]);
     let mut unreported_required = terminal(&harness);
     assert_eq!(
@@ -2096,6 +2142,20 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         .outcome,
         JobOutcome::Failed(FailureClass::ContractViolation)
     );
+    assert_eq!(
+        result_for(
+            &harness,
+            &runtime,
+            Some(&unreported_required),
+            None,
+            &required,
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation),
+        "row 10 rejects an unreported required digest even when reporting is undeclared"
+    );
     unreported_required.skill_usage_reported = true;
     assert_eq!(
         result_for(
@@ -2110,6 +2170,66 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         .outcome,
         JobOutcome::Failed(FailureClass::ContractViolation)
     );
+
+    let used_required_digest = Digest([6; 32]);
+    let mut harness_with_required_skill = launch(LaunchKind::Harness);
+    harness_with_required_skill.materialized_skills =
+        vec![("required-skill".into(), used_required_digest)];
+    let required_runtime = make_runtime_record(&harness_with_required_skill);
+    let mut required_used_but_unreported = terminal(&harness_with_required_skill);
+    required_used_but_unreported.used_skills =
+        harness_with_required_skill.materialized_skills.clone();
+    assert_eq!(
+        result_for(
+            &harness_with_required_skill,
+            &required_runtime,
+            Some(&required_used_but_unreported),
+            None,
+            &BTreeSet::from([used_required_digest]),
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation),
+        "row 10 takes precedence over row 11 for nonempty unreported required usage"
+    );
+
+    let mut nonrequired_used_but_unreported = terminal(&harness_with_required_skill);
+    nonrequired_used_but_unreported.used_skills =
+        harness_with_required_skill.materialized_skills.clone();
+    assert_eq!(
+        result_for(
+            &harness_with_required_skill,
+            &required_runtime,
+            Some(&nonrequired_used_but_unreported),
+            None,
+            &empty,
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid),
+        "row 11 rejects unreported used skills when no required digest is involved"
+    );
+
+    let mut harness_with_gate_runner = terminal(&harness);
+    let mut harness_gate_runner_location = harness_build_location(&harness);
+    harness_gate_runner_location.runner = Some(GateRunnerKind::CargoTest);
+    harness_with_gate_runner.build_location = Some(harness_gate_runner_location);
+    let runner_mismatch = result_for(
+        &harness,
+        &runtime,
+        Some(&harness_with_gate_runner),
+        None,
+        &empty,
+        false,
+        &[],
+    );
+    assert_eq!(
+        runner_mismatch.outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+    assert_eq!(runner_mismatch.binding.actual_build, None);
 
     let mut invalid_skill = terminal(&harness);
     invalid_skill.skill_usage_reported = true;
@@ -2253,6 +2373,54 @@ fn job_result_from_terminal_priority_rows_preserve_only_matching_actual_build() 
         JobOutcome::Failed(FailureClass::OutputInvalid)
     );
     assert_eq!(row_3.binding.actual_build, Some(expected_build));
+
+    let mut timeout_without_workspace = terminal(&builder);
+    timeout_without_workspace.build_location = Some(measured.clone());
+    timeout_without_workspace.workspace_check = None;
+    timeout_without_workspace.timed_out = true;
+    let timeout_without_workspace = result_for(
+        &builder,
+        &runtime,
+        Some(&timeout_without_workspace),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        timeout_without_workspace.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid),
+        "row 3 missing workspace measurement takes precedence over row 4 timeout"
+    );
+    assert_eq!(
+        timeout_without_workspace.binding.actual_build,
+        Some(expected_build)
+    );
+
+    let mut changed_skills_without_workspace = terminal(&builder);
+    changed_skills_without_workspace.build_location = Some(measured.clone());
+    changed_skills_without_workspace.workspace_check = None;
+    changed_skills_without_workspace
+        .skills_after
+        .push(("changed".into(), Digest([9; 32])));
+    let changed_skills_without_workspace = result_for(
+        &builder,
+        &runtime,
+        Some(&changed_skills_without_workspace),
+        None,
+        &empty,
+        true,
+        &[],
+    );
+    assert_eq!(
+        changed_skills_without_workspace.outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid),
+        "row 3 missing workspace measurement takes precedence over row 5 skill mutation"
+    );
+    assert_eq!(
+        changed_skills_without_workspace.binding.actual_build,
+        Some(expected_build)
+    );
 
     let mut timeout = terminal(&builder);
     timeout.build_location = Some(measured.clone());

@@ -1,3 +1,4 @@
+use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::agent::{
@@ -179,10 +180,10 @@ fn terminal(launch: &LaunchRecord) -> thala_domain::job::TerminalRecord {
         workspace_check: Some(WorkspaceCheckFacts {
             head_branch: None,
             head_commit: launch.launch_commit.clone(),
+            head_descends_from_launch: true,
             registered_branch: None,
             worktrees_after: BTreeSet::new(),
             seed_digests_after: launch.seed_digests.clone(),
-            gitdir_entry_intact: true,
         }),
     }
 }
@@ -262,113 +263,79 @@ fn s17_2_merge_discovery_and_expiry_table() {
         AvailabilityDecision::UnavailableDoctor
     );
 
-    let effective = effective_availability(&merged, 130, None);
+    let effective = effective_availability(&merged, 130);
     assert_eq!(effective.rate_limited_retry_after_secs, None);
     assert_eq!(effective.weekly_remaining_pct, None);
 }
 
 #[test]
-fn effective_availability_expires_login_failure_at_its_deadline() {
+fn effective_availability_expires_only_stored_quota_observations() {
     let mut logged_out = availability();
     logged_out.credential_ok = false;
-    let before = effective_availability(&logged_out, 129, Some(130));
-    assert!(!before.credential_ok);
-    let expired = effective_availability(&logged_out, 130, Some(130));
-    assert!(expired.credential_ok);
-    assert!(!effective_availability(&logged_out, 130, None).credential_ok);
-    logged_out.cli_present = false;
-    assert!(!effective_availability(&logged_out, 130, Some(130)).credential_ok);
+    logged_out.valid_until_unix = Some(130);
+    assert!(!effective_availability(&logged_out, 129).credential_ok);
+    assert!(!effective_availability(&logged_out, 130).credential_ok);
+
+    let mut rate_limited = availability();
+    rate_limited.rate_limited_retry_after_secs = Some(30);
+    rate_limited.valid_until_unix = Some(130);
+    let before = effective_availability(&rate_limited, 129);
+    assert_eq!(before.rate_limited_retry_after_secs, Some(30));
+    let expired = effective_availability(&rate_limited, 130);
+    assert_eq!(expired.rate_limited_retry_after_secs, None);
+    assert_eq!(expired.weekly_remaining_pct, None);
 }
 
 #[test]
-fn quota_after_job_writes_expiring_quota_and_auth_observations() {
-    let previous = availability();
-    let weekly = QuotaReading {
-        weekly_remaining_pct: Some(0),
-        five_hour_exhausted: false,
-        rate_limited_retry_after_secs: None,
-        weekly_reset_unix: Some(500),
-        five_hour_reset_unix: None,
-    };
-    let exhausted = quota_after_job(
+fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
+    let mut previous = availability();
+    previous.weekly_reset_unix = Some(10_000);
+    previous.five_hour_reset_unix = Some(5_000);
+
+    let weekly = quota_after_job(
         &previous,
         &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
         &BTreeSet::new(),
-        120,
-        Some(&weekly),
     )
     .unwrap();
-    assert_eq!(exhausted.weekly_remaining_pct, Some(0));
-    assert_eq!(exhausted.observed_unix, Some(120));
-    assert_eq!(exhausted.valid_until_unix, Some(500));
-
-    let low = quota_after_job(
-        &previous,
-        &JobOutcome::Failed(FailureClass::WeeklyQuotaLow),
-        &BTreeSet::new(),
-        121,
-        Some(&weekly),
-    )
-    .unwrap();
-    assert_eq!(low.weekly_remaining_pct, Some(9));
-    assert_eq!(low.observed_unix, Some(121));
-    assert_eq!(low.valid_until_unix, Some(500));
-
-    let limited = quota_after_job(
-        &previous,
-        &JobOutcome::Failed(FailureClass::RateLimited),
-        &BTreeSet::from([FailureMarker::RateLimited]),
-        122,
-        Some(&QuotaReading {
-            weekly_remaining_pct: None,
-            five_hour_exhausted: false,
-            rate_limited_retry_after_secs: Some(45),
-            weekly_reset_unix: None,
-            five_hour_reset_unix: None,
-        }),
-    )
-    .unwrap();
-    assert_eq!(limited.rate_limited_retry_after_secs, Some(45));
-    assert_eq!(limited.observed_unix, Some(122));
-    assert_eq!(limited.valid_until_unix, Some(167));
+    assert_eq!(weekly.weekly_remaining_pct, Some(0));
+    assert_eq!(weekly.weekly_reset_unix, Some(10_000));
+    assert_eq!(weekly.valid_until_unix, Some(10_000));
+    assert_eq!(
+        effective_availability(&weekly, 9_999).weekly_remaining_pct,
+        Some(0)
+    );
+    assert_eq!(
+        effective_availability(&weekly, 10_000).weekly_remaining_pct,
+        None
+    );
 
     let five_hour = quota_after_job(
         &previous,
         &JobOutcome::Failed(FailureClass::ModelUnavailable),
         &BTreeSet::from([FailureMarker::FiveHourExhausted]),
-        123,
-        Some(&QuotaReading {
-            weekly_remaining_pct: None,
-            five_hour_exhausted: true,
-            rate_limited_retry_after_secs: None,
-            weekly_reset_unix: None,
-            five_hour_reset_unix: Some(300),
-        }),
     )
     .unwrap();
     assert!(five_hour.five_hour_exhausted);
-    assert_eq!(five_hour.observed_unix, Some(123));
-    assert_eq!(five_hour.valid_until_unix, Some(300));
+    assert_eq!(five_hour.five_hour_reset_unix, Some(5_000));
+    assert_eq!(five_hour.valid_until_unix, Some(5_000));
 
     let auth = quota_after_job(
         &previous,
         &JobOutcome::Failed(FailureClass::Auth),
         &BTreeSet::new(),
-        124,
-        None,
-    )
-    .unwrap();
-    assert!(!auth.credential_ok);
-    assert_eq!(auth.observed_unix, Some(124));
+    );
+    assert_eq!(
+        auth, None,
+        "authentication observations belong to DiscoveryRecord"
+    );
     assert_eq!(
         quota_after_job(
             &previous,
             &JobOutcome::Completed {
-                payload: serde_json::Value::Null,
+                payload: serde_json::Value::Null
             },
             &BTreeSet::new(),
-            125,
-            None,
         ),
         None
     );
@@ -717,6 +684,55 @@ fn s11_3_envelope_wire_round_trip_and_deny_unknown_fields() {
     assert!(serde_json::from_value::<RuntimeEnvelope>(unknown).is_err());
 }
 
+fn assert_record_round_trip_and_reject_unknown<T>(record: &T)
+where
+    T: Serialize + DeserializeOwned + std::fmt::Debug + PartialEq,
+{
+    let wire = serde_json::to_value(record).unwrap();
+    assert_eq!(serde_json::from_value::<T>(wire.clone()).unwrap(), *record);
+    let mut unknown = wire;
+    unknown["unexpected"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<T>(unknown).is_err());
+}
+
+#[test]
+fn s11_3_m3_runtime_records_round_trip_and_deny_unknown_fields() {
+    let harness_launch = launch(LaunchKind::Harness);
+    assert_record_round_trip_and_reject_unknown(&harness_launch);
+
+    let gate_launch = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([4; 32])),
+        command: "cargo test".into(),
+        required_environment: "RUST_BACKTRACE=1".into(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    assert_record_round_trip_and_reject_unknown(&gate_launch);
+
+    let mut runtime = make_runtime_record(&harness_launch);
+    runtime.process_tree = ProcessTreeRef::JobObject {
+        name: "runtime/job@1/nonce".into(),
+    };
+    runtime.isolation = JobIsolation::UidSeparated;
+    assert_record_round_trip_and_reject_unknown(&runtime);
+
+    let mut terminal = terminal(&harness_launch);
+    terminal.build_location = Some(build_location());
+    terminal.workspace_check = Some(WorkspaceCheckFacts {
+        head_branch: None,
+        head_commit: Some(CommitId::from("launch-commit")),
+        head_descends_from_launch: true,
+        registered_branch: None,
+        worktrees_after: BTreeSet::from(["/tmp/worktree".into()]),
+        seed_digests_after: BTreeMap::new(),
+    });
+    assert_record_round_trip_and_reject_unknown(&terminal);
+
+    assert_eq!(
+        serde_json::to_value(thala_domain::projection::DoctorKind::CredentialNotCopied).unwrap(),
+        serde_json::json!("credential_not_copied")
+    );
+}
+
 #[test]
 fn s15_notification_event_id_stable() {
     let id = notification_event_id(
@@ -818,18 +834,22 @@ fn validate_submit_reports_specific_invalid_fields() {
         Err(thala_domain::ids::DomainError::EmptyString)
     );
 
-    let mut invalid_claim = record.clone();
-    invalid_claim.claim = ClaimId::from("claim/invalid");
-    assert_eq!(
-        validate_submit(&invalid_claim),
-        Err(thala_domain::ids::DomainError::InvalidClaimId)
-    );
+    for path in ["claim/invalid", ".", ".."] {
+        let mut invalid_claim = record.clone();
+        invalid_claim.claim = ClaimId::from(path);
+        assert_eq!(
+            validate_submit(&invalid_claim),
+            Err(thala_domain::ids::DomainError::ManifestPathInvalid {
+                path: path.to_owned()
+            })
+        );
+    }
 
     let mut missing_acceptance = record;
     missing_acceptance.spec.acceptance_criteria.clear();
     assert_eq!(
         validate_submit(&missing_acceptance),
-        Err(thala_domain::ids::DomainError::CandidateChecksInvalid)
+        Err(thala_domain::ids::DomainError::EmptyString)
     );
 }
 
@@ -889,16 +909,34 @@ fn workspace_violation_fails_closed_for_missing_builder_check() {
         None
     );
 
-    let mut branch_changed = valid.clone();
-    branch_changed.head_commit = Some(CommitId::from("other-commit"));
+    let mut descendant_commit = valid.clone();
+    descendant_commit.head_commit = Some(CommitId::from("builder-commit"));
+    descendant_commit.head_descends_from_launch = true;
     assert_eq!(
-        workspace_violation(&builder, Some(&branch_changed), &BTreeSet::new()),
+        workspace_violation(&builder, Some(&descendant_commit), &BTreeSet::new()),
+        None,
+        "a builder commit on detached HEAD is valid when it descends from launch"
+    );
+
+    let mut non_descendant_commit = valid.clone();
+    non_descendant_commit.head_commit = Some(CommitId::from("unrelated-commit"));
+    non_descendant_commit.head_descends_from_launch = false;
+    assert_eq!(
+        workspace_violation(&builder, Some(&non_descendant_commit), &BTreeSet::new()),
         Some(FailureClass::BranchMutation)
     );
-    let mut gitdir_changed = valid.clone();
-    gitdir_changed.gitdir_entry_intact = false;
+
+    let mut missing_head_commit = valid.clone();
+    missing_head_commit.head_commit = None;
     assert_eq!(
-        workspace_violation(&builder, Some(&gitdir_changed), &BTreeSet::new()),
+        workspace_violation(&builder, Some(&missing_head_commit), &BTreeSet::new()),
+        Some(FailureClass::BranchMutation)
+    );
+
+    let mut branch_changed = valid.clone();
+    branch_changed.head_branch = Some("other-branch".into());
+    assert_eq!(
+        workspace_violation(&builder, Some(&branch_changed), &BTreeSet::new()),
         Some(FailureClass::BranchMutation)
     );
     let mut unregistered_worktree = valid.clone();
@@ -927,65 +965,6 @@ fn workspace_violation_fails_closed_for_missing_builder_check() {
     );
     builder.persona = Persona::Reviewer;
     assert_eq!(workspace_violation(&builder, None, &BTreeSet::new()), None);
-}
-
-#[test]
-fn workspace_gitdir_entry_is_checked_for_every_worktree_persona() {
-    for persona in [Persona::Reviewer, Persona::Planner] {
-        let mut launch = launch(LaunchKind::Harness);
-        launch.persona = persona;
-        let mut check = terminal(&launch).workspace_check.unwrap();
-        check.gitdir_entry_intact = false;
-        assert_eq!(
-            workspace_violation(&launch, Some(&check), &BTreeSet::new()),
-            Some(FailureClass::BranchMutation)
-        );
-
-        let runtime = make_runtime_record(&launch);
-        let mut terminal = terminal(&launch);
-        terminal.workspace_check = Some(check);
-        assert_eq!(
-            result_for(
-                &launch,
-                &runtime,
-                Some(&terminal),
-                None,
-                &BTreeSet::new(),
-                true,
-                &[]
-            )
-            .outcome,
-            JobOutcome::Failed(FailureClass::BranchMutation)
-        );
-    }
-
-    let mut gate_launch = launch(LaunchKind::Gate {
-        gate: GateIdentity(Digest([4; 32])),
-        command: "cargo test".into(),
-        required_environment: "".into(),
-        runner: Some(GateRunnerKind::CargoTest),
-    });
-    gate_launch.persona = Persona::Reviewer;
-    let runtime = make_runtime_record(&gate_launch);
-    let mut terminal = terminal(&gate_launch);
-    terminal
-        .workspace_check
-        .as_mut()
-        .unwrap()
-        .gitdir_entry_intact = false;
-    assert_eq!(
-        result_for(
-            &gate_launch,
-            &runtime,
-            Some(&terminal),
-            None,
-            &BTreeSet::new(),
-            false,
-            &[]
-        )
-        .outcome,
-        JobOutcome::Failed(FailureClass::BranchMutation)
-    );
 }
 
 #[test]
@@ -1191,7 +1170,7 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         .workspace_check
         .as_mut()
         .unwrap()
-        .gitdir_entry_intact = false;
+        .head_descends_from_launch = false;
     assert_eq!(
         result_for(
             &harness,

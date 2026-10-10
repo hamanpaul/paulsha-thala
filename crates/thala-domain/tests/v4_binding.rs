@@ -115,14 +115,13 @@ fn v4_binding() {
     let stage = fixture
         .facts
         .plan
-        .as_mut()
+        .as_ref()
         .unwrap()
         .stages
-        .iter_mut()
+        .iter()
         .find(|stage| stage.id == StageId::from("unit-gate"))
-        .unwrap();
-    stage.outputs.push(thala_domain::plan::StageOutput::Review);
-    let stage = stage.clone();
+        .unwrap()
+        .clone();
     let job_ref = JobRef {
         job: JobId::from("v4-model-mismatch-unit-evidence"),
         attempt: 1,
@@ -140,7 +139,7 @@ fn v4_binding() {
         claim: fixture.facts.claim.id.clone(),
         stage: stage.id.clone(),
         persona: stage.persona,
-        agent_model: reviewer_model(),
+        agent_model: AgentModel::local_gate(),
         shell: Shell::Bash,
         stage_contract_digest: stage.contract_digest(),
         input: input.clone(),
@@ -251,7 +250,7 @@ fn v4_binding() {
             agent_model,
             reason: ProduceReason::SemanticRepair { failed_attempt },
             ..
-        } if agent_model == &reviewer_model() && failed_attempt == &job_ref
+        } if agent_model == &AgentModel::local_gate() && failed_attempt == &job_ref
     )));
     assert!(step.trace.criteria.iter().any(|criterion| {
         criterion.id == AcceptanceCriterionId::from("AC-1")

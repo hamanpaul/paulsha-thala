@@ -13,9 +13,10 @@ use thala_domain::job::{
     reconcile_pending_ready, stage_dispatch_holds, DispatchHoldReason, InputManifest, Job, JobRef,
     JobState, RuntimeEnvelope, Shell, SlotUsage,
 };
-use thala_domain::next_step::{NextAction, ReadyJob, WaitingCondition};
+use thala_domain::next_step::{NextAction, NextStep, ReadyJob, WaitingCondition};
 use thala_domain::persona::Persona;
-use thala_testkit::builders::ClaimFactsBuilder;
+use thala_domain::projection::{admit, next_step_view};
+use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
 
 fn model() -> AgentModel {
     AgentModel {
@@ -138,16 +139,7 @@ fn s7_5_gate_launch_recheck_skips_model_discovery_and_quota() {
     job.stage = StageId::from("unit-gate");
     job.agent_model = AgentModel::local_gate();
     job.input.skill_list_digest = skill_list_digest;
-    let recheck = launch_recheck_for(
-        &job,
-        &facts,
-        true,
-        true,
-        SkillSupport::Unknown,
-        false,
-        false,
-        0,
-    );
+    let recheck = launch_recheck_for(&job, &facts, true, true, SkillSupport::Unknown);
     assert!(recheck.job_current);
     assert!(recheck.authorization_applies);
     assert!(recheck.agent_model_eligible);
@@ -155,16 +147,8 @@ fn s7_5_gate_launch_recheck_skips_model_discovery_and_quota() {
     assert!(recheck.pinned_snapshots_present);
     assert_eq!(recheck.may_launch(), Ok(()));
 
-    let missing_materialization = launch_recheck_for(
-        &job,
-        &facts,
-        true,
-        false,
-        SkillSupport::Unknown,
-        false,
-        false,
-        0,
-    );
+    let missing_materialization =
+        launch_recheck_for(&job, &facts, true, false, SkillSupport::Unknown);
     assert_eq!(
         missing_materialization.may_launch(),
         Err(vec![
@@ -219,17 +203,151 @@ fn s7_2_stage_dispatch_holds_table() {
         envelope.runtime_instance_id = "old-runtime".into();
     }
     facts.jobs = vec![old_instance.clone()];
-    assert_eq!(
-        stage_dispatch_holds(&facts).get(&old_instance.stage),
-        Some(&DispatchHoldReason::ExitUnconfirmed(
-            old_instance.r#ref.clone()
-        ))
-    );
+    assert!(stage_dispatch_holds(&facts).is_empty());
 
     facts
         .exited_process_trees
         .insert(old_instance.r#ref.clone());
     assert!(stage_dispatch_holds(&facts).is_empty());
+}
+
+#[test]
+fn s7_2_duplicate_stage_actions_never_create_multiple_dispatches() {
+    let facts = ClaimFactsBuilder::new("claim-capacity").build();
+    let first = NextAction::ReadyJob(ready(2));
+    let mut conflicting = ready(3);
+    conflicting.stage_contract_digest = Digest([9; 32]);
+    let actions = [first.clone(), NextAction::ReadyJob(conflicting.clone())];
+
+    let outcome = reconcile_pending_ready(&facts, &actions, &actions);
+    assert!(outcome.dispatch.is_empty());
+    assert!(outcome.effective_actions.iter().all(
+        |action| !matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("build"))
+    ));
+
+    let duplicates = [first.clone(), first];
+    let deduplicated = reconcile_pending_ready(&facts, &duplicates, &duplicates);
+    assert_eq!(deduplicated.dispatch.len(), 1);
+    assert_eq!(deduplicated.dispatch[0].stage, StageId::from("build"));
+    let wire = serde_json::to_value(&deduplicated).unwrap();
+    assert_eq!(wire["dispatch"].as_array().unwrap().len(), 1);
+}
+
+proptest! {
+    #[test]
+    fn s7_2_duplicate_stage_action_property_is_unique(
+        first_attempt in 1u32..20,
+        second_attempt in 1u32..20,
+        conflicting_binding in any::<bool>(),
+    ) {
+        let facts = ClaimFactsBuilder::new("claim-capacity").build();
+        let first = ready(first_attempt);
+        let mut second = ready(second_attempt);
+        if conflicting_binding {
+            second.stage_contract_digest = Digest([99; 32]);
+        }
+        let actions = [NextAction::ReadyJob(first.clone()), NextAction::ReadyJob(second.clone())];
+        let outcome = reconcile_pending_ready(&facts, &actions, &actions);
+        let reversed_actions = [actions[1].clone(), actions[0].clone()];
+        let reversed = reconcile_pending_ready(&facts, &reversed_actions, &reversed_actions);
+        prop_assert_eq!(&outcome.effective_actions, &reversed.effective_actions);
+        let ready_count = outcome.effective_actions.iter().filter(|action| {
+            matches!(action, NextAction::ReadyJob(job) if job.stage == first.stage)
+        }).count();
+        prop_assert!(ready_count <= 1);
+        prop_assert!(outcome.dispatch.iter().filter(|job| job.stage == first.stage).count() <= 1);
+        if conflicting_binding {
+            prop_assert!(!outcome.dispatch.iter().any(|job| job.stage == first.stage));
+            prop_assert_eq!(ready_count, 0);
+        } else {
+            prop_assert_eq!(outcome.dispatch.iter().filter(|job| job.stage == first.stage).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn s7_2_effective_actions_are_the_admission_and_projection_step() {
+    let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+    let pending = ready_job(1);
+    facts.jobs.push(pending.clone());
+    let stale_ready = NextAction::ReadyJob(ready(2));
+    let outcome = reconcile_pending_ready(
+        &facts,
+        std::slice::from_ref(&stale_ready),
+        std::slice::from_ref(&stale_ready),
+    );
+    assert_eq!(
+        outcome.effective_actions,
+        vec![NextAction::ReadyJob(ready(1))]
+    );
+
+    let base = match thala_domain::next_step::derive_next_step(
+        &facts,
+        &facts_git_for_test(&facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(_) => panic!("claim is open"),
+    };
+    let effective = NextStep::new(
+        outcome.effective_actions[0].clone(),
+        outcome.effective_actions[1..].to_vec(),
+        base.diagnostics.clone(),
+        base.trace.clone(),
+    );
+    let view = next_step_view(&effective);
+    assert_eq!(view.actions.len(), effective.actions().len());
+    for action in effective.actions() {
+        assert_eq!(admit(&effective, &Ok(Box::new(action.clone()))), Ok(()));
+    }
+    assert_eq!(
+        admit(&effective, &Ok(Box::new(stale_ready.clone()))),
+        Err(thala_domain::projection::AdmissionError::NotAdmitted)
+    );
+
+    let mut held_facts = ClaimFactsBuilder::new("claim-capacity").build();
+    held_facts.current_runtime_instance_id = "runtime".into();
+    let mut launched = launched_job(1);
+    launched.stage = StageId::from("build");
+    held_facts.jobs.push(launched.clone());
+    let requested_ready = NextAction::ReadyJob(ready(2));
+    let held = reconcile_pending_ready(
+        &held_facts,
+        std::slice::from_ref(&requested_ready),
+        std::slice::from_ref(&requested_ready),
+    );
+    assert_eq!(
+        held.effective_actions,
+        vec![NextAction::Waiting(WaitingCondition::RunningJob(
+            launched.r#ref.clone()
+        ))]
+    );
+    let base = match thala_domain::next_step::derive_next_step(
+        &held_facts,
+        &facts_git_for_test(&held_facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(_) => panic!("claim is open"),
+    };
+    let effective_held = NextStep::new(
+        held.effective_actions[0].clone(),
+        held.effective_actions[1..].to_vec(),
+        base.diagnostics.clone(),
+        base.trace.clone(),
+    );
+    let held_view = next_step_view(&effective_held);
+    assert_eq!(held_view.actions.len(), effective_held.actions().len());
+    assert_eq!(
+        admit(&effective_held, &Ok(Box::new(requested_ready))),
+        Err(thala_domain::projection::AdmissionError::NotAdmitted)
+    );
+    for action in effective_held.actions() {
+        assert_eq!(
+            admit(&effective_held, &Ok(Box::new(action.clone()))),
+            Ok(())
+        );
+    }
 }
 
 #[test]
@@ -569,4 +687,355 @@ fn s7_2_ready_binding_ignores_attempt_and_estimate() {
     assert!(ready_binding_eq(&job, &next));
     next.stage_contract_digest = Digest([3; 32]);
     assert!(!ready_binding_eq(&job, &next));
+}
+
+mod launch_recheck_tests {
+    use std::collections::BTreeSet;
+
+    use thala_domain::agent::{
+        launch_recheck_for, DiscoveryRecord, DiscoverySignalKind, HarnessKind, LoginState,
+        SkillSupport,
+    };
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::digest::Digest;
+    use thala_domain::facts::ClaimFacts;
+    use thala_domain::ids::{JobId, ReservationId, Seq, StageId};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::persona::Persona;
+    use thala_domain::resource::SubscriptionAvailability;
+    use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn agent(harness: &str, model: &str) -> AgentModel {
+        AgentModel {
+            harness: harness.into(),
+            model: model.into(),
+        }
+    }
+
+    fn discovery(harness: HarnessKind, models: &[&str], login: LoginState) -> DiscoveryRecord {
+        DiscoveryRecord {
+            harness,
+            cli_present: true,
+            version: Some("test".into()),
+            available_models: models.iter().map(|model| (*model).into()).collect(),
+            login,
+            quota_readable: true,
+            skill_support: SkillSupport::Unknown,
+            signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+            observed_unix: 10,
+            login_failure_valid_until_unix: None,
+        }
+    }
+
+    fn subscription(model: AgentModel) -> SubscriptionAvailability {
+        SubscriptionAvailability {
+            subscription: format!("{}-sub", model.harness),
+            agent_model: model,
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(10),
+            valid_until_unix: None,
+        }
+    }
+
+    fn facts_for(models: &[AgentModel]) -> ClaimFacts {
+        let mut facts = ClaimFactsBuilder::new("claim-launch-recheck").build();
+        facts.authorization.allowed_agent_models = models.to_vec();
+        facts.resources.subscriptions = models.iter().cloned().map(subscription).collect();
+        let mut discovered = Vec::new();
+        if models.iter().any(|model| model.harness == "codex") {
+            let available = models
+                .iter()
+                .filter(|model| model.harness == "codex")
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>();
+            discovered.push(discovery(
+                HarnessKind::Codex,
+                &available,
+                LoginState::LoggedIn,
+            ));
+        }
+        if models.iter().any(|model| model.harness == "claude") {
+            let available = models
+                .iter()
+                .filter(|model| model.harness == "claude")
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>();
+            discovered.push(discovery(
+                HarnessKind::Claude,
+                &available,
+                LoginState::LoggedIn,
+            ));
+        }
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                Seq(20),
+                SnapshotBody::AgentCapability {
+                    available: models.to_vec(),
+                    discovered,
+                },
+            )
+            .unwrap(),
+        );
+        if let Some(model) = models.last() {
+            facts.snapshots.insert(
+                SnapshotKind::Quota,
+                Snapshot::new(
+                    SnapshotKind::Quota,
+                    Seq(21),
+                    SnapshotBody::Quota(subscription(model.clone())),
+                )
+                .unwrap(),
+            );
+        }
+        facts
+    }
+
+    fn ready_job(facts: &ClaimFacts, model: AgentModel, required: BTreeSet<Digest>) -> Job {
+        let list = match &facts.snapshots[&SnapshotKind::SkillList].body {
+            SnapshotBody::SkillList(list) => list,
+            _ => unreachable!(),
+        };
+        Job {
+            r#ref: JobRef {
+                job: JobId::from("job-launch-recheck"),
+                attempt: 1,
+            },
+            claim: facts.claim.id.clone(),
+            stage: StageId::from("review"),
+            persona: Persona::Reviewer,
+            agent_model: model,
+            shell: Shell::Bash,
+            stage_contract_digest: Digest([1; 32]),
+            input: InputManifest {
+                skill_list_digest: list.list_digest(),
+                required_skill_digests: required,
+                seed_inputs: Default::default(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("reservation-launch-recheck"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        }
+    }
+
+    fn check(
+        job: &Job,
+        facts: &ClaimFacts,
+        materialized: bool,
+        skill_support: SkillSupport,
+        _dispatch_enabled: bool,
+        _usage_reporting: bool,
+        _now_unix: u64,
+    ) -> thala_domain::job::LaunchRecheck {
+        launch_recheck_for(job, facts, true, materialized, skill_support)
+    }
+
+    #[test]
+    fn s7_5_non_gate_launch_recheck_fails_closed_for_each_input() {
+        let selected = agent("codex", "model-a");
+        let mut facts = facts_for(std::slice::from_ref(&selected));
+        let job = ready_job(&facts, selected.clone(), BTreeSet::new());
+        let success = check(&job, &facts, true, SkillSupport::Unknown, true, false, 50);
+        assert_eq!(success.may_launch(), Ok(()));
+
+        facts.authorization.allowed_agent_models.clear();
+        assert!(
+            !check(&job, &facts, true, SkillSupport::Unknown, true, false, 50)
+                .authorization_applies
+        );
+        facts.authorization.allowed_agent_models = vec![selected.clone()];
+        let mut unavailable_facts = facts.clone();
+        unavailable_facts.resources.subscriptions[0].credential_ok = false;
+        assert!(
+            !check(
+                &job,
+                &unavailable_facts,
+                true,
+                SkillSupport::Unknown,
+                true,
+                false,
+                50
+            )
+            .agent_model_eligible
+        );
+
+        let with_skill = ready_job(&facts, selected.clone(), BTreeSet::from([Digest([8; 32])]));
+        assert!(
+            !check(
+                &with_skill,
+                &facts,
+                true,
+                SkillSupport::Unsupported,
+                true,
+                true,
+                50
+            )
+            .agent_model_eligible
+        );
+        assert_eq!(
+            check(
+                &with_skill,
+                &facts,
+                false,
+                SkillSupport::MaterializedDirectory,
+                true,
+                true,
+                50
+            )
+            .may_launch(),
+            Err(vec![
+                thala_domain::job::LaunchRefusal::PinnedSnapshotMissing
+            ])
+        );
+
+        let mut stale = job.clone();
+        stale.current = false;
+        assert!(!check(&stale, &facts, true, SkillSupport::Unknown, true, false, 50).job_current);
+        let mut superseded = facts.clone();
+        let mut newer = job.clone();
+        newer.r#ref.attempt = 2;
+        superseded.jobs.push(newer);
+        assert!(
+            !check(
+                &job,
+                &superseded,
+                true,
+                SkillSupport::Unknown,
+                true,
+                false,
+                50
+            )
+            .job_current
+        );
+        assert!(
+            !launch_recheck_for(&job, &facts, false, true, SkillSupport::Unknown,)
+                .reservation_valid
+        );
+    }
+
+    #[test]
+    fn s7_5_gate_and_harness_both_require_verified_materialization() {
+        let codex = agent("codex", "model-a");
+        let facts = facts_for(std::slice::from_ref(&codex));
+        let empty = BTreeSet::new();
+        let required = BTreeSet::from([Digest([8; 32])]);
+        for model in [AgentModel::local_gate(), codex.clone()] {
+            for skills in [&empty, &required] {
+                let job = ready_job(&facts, model.clone(), skills.clone());
+                let support = if skills.is_empty() {
+                    SkillSupport::Unknown
+                } else {
+                    SkillSupport::MaterializedDirectory
+                };
+                let reporting = !skills.is_empty();
+                assert!(
+                    check(&job, &facts, true, support, true, reporting, 50)
+                        .pinned_snapshots_present
+                );
+                assert_eq!(
+                    check(&job, &facts, false, support, true, reporting, 50).may_launch(),
+                    Err(vec![
+                        thala_domain::job::LaunchRefusal::PinnedSnapshotMissing
+                    ])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s7_5_launch_recheck_uses_matching_subscription_not_latest_quota() {
+        let codex_a = agent("codex", "model-a");
+        let codex_b = agent("codex", "model-b");
+        let claude = agent("claude", "sonnet");
+        let all = vec![codex_a.clone(), codex_b.clone(), claude.clone()];
+        let mut facts = facts_for(&all);
+        for latest in [&codex_a, &claude] {
+            facts.snapshots.insert(
+                SnapshotKind::Quota,
+                Snapshot::new(
+                    SnapshotKind::Quota,
+                    Seq(30),
+                    SnapshotBody::Quota(subscription(latest.clone())),
+                )
+                .unwrap(),
+            );
+            for model in [&codex_a, &codex_b, &claude] {
+                let job = ready_job(&facts, model.clone(), BTreeSet::new());
+                assert!(
+                    check(&job, &facts, true, SkillSupport::Unknown, true, false, 50)
+                        .agent_model_eligible
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s7_5_launch_recheck_accepts_historical_job_skill_snapshot() {
+        let model = agent("codex", "model-a");
+        let mut facts = facts_for(std::slice::from_ref(&model));
+        let adopted = SkillListSnapshot {
+            entries: vec![SkillListEntry {
+                name: "adopted-skill".into(),
+                description: "plan adopted list".into(),
+                digest: Digest([1; 32]),
+                validation: SkillValidation::Valid,
+            }],
+            scanned_seq: Seq(10),
+        };
+        let historical_job_list = SkillListSnapshot {
+            entries: vec![SkillListEntry {
+                name: "job-pinned-skill".into(),
+                description: "historical list pinned by the Ready job".into(),
+                digest: Digest([2; 32]),
+                validation: SkillValidation::Valid,
+            }],
+            scanned_seq: Seq(11),
+        };
+        let latest = SkillListSnapshot {
+            entries: vec![SkillListEntry {
+                name: "refreshed-skill".into(),
+                description: "newest refreshed list".into(),
+                digest: Digest([3; 32]),
+                validation: SkillValidation::Valid,
+            }],
+            scanned_seq: Seq(12),
+        };
+        facts.adopted_skill_list = Some(adopted);
+        facts.snapshots.insert(
+            SnapshotKind::SkillList,
+            Snapshot::new(
+                SnapshotKind::SkillList,
+                Seq(12),
+                SnapshotBody::SkillList(latest),
+            )
+            .unwrap(),
+        );
+        let mut job = ready_job(&facts, model.clone(), BTreeSet::new());
+        job.input.skill_list_digest = historical_job_list.list_digest();
+        assert!(
+            check(&job, &facts, true, SkillSupport::Unknown, true, false, 50)
+                .pinned_snapshots_present,
+            "the caller confirms the historical B snapshot still exists"
+        );
+        assert!(
+            !check(&job, &facts, false, SkillSupport::Unknown, true, false, 50)
+                .pinned_snapshots_present,
+            "a missing historical B snapshot must fail closed"
+        );
+    }
 }

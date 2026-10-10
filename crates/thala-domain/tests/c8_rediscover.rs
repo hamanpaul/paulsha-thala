@@ -635,5 +635,15 @@ fn s17c_8_pure_runtime_instance_for_table() {
     assert_ne!(new.runtime_instance_id, prev.runtime_instance_id);
     assert_eq!(new.epoch, "boot-2");
     assert_eq!(new.created_unix, 100);
+    assert_eq!(new.runtime_instance_id.len(), 19);
     assert!(new.runtime_instance_id.starts_with("ri-"));
+    assert!(new.runtime_instance_id[3..]
+        .bytes()
+        .all(|byte| byte.is_ascii_hexdigit()));
+
+    let (same_key_later, created) =
+        runtime_instance_for(None, RuntimeInstanceSource::BootEpoch, "boot-2", 999);
+    assert!(created);
+    assert_eq!(same_key_later.runtime_instance_id, new.runtime_instance_id);
+    assert_ne!(same_key_later.created_unix, new.created_unix);
 }

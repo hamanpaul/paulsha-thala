@@ -562,10 +562,10 @@ pub struct TrackedFileBaseline {
 pub struct WorkspaceCheckFacts {
     pub head_branch: Option<String>,
     pub head_commit: Option<CommitId>,
+    pub head_descends_from_launch: bool,
     pub registered_branch: Option<String>,
     pub worktrees_after: BTreeSet<String>,
     pub seed_digests_after: BTreeMap<String, Digest>,
-    pub gitdir_entry_intact: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -896,11 +896,10 @@ pub fn stage_dispatch_holds(
             continue;
         };
         if facts.exited_process_trees.contains(&job.r#ref)
-            || (envelope.runtime_instance_id == facts.current_runtime_instance_id
-                && matches!(
-                    liveness(envelope, &facts.current_runtime_instance_id),
-                    Liveness::Impossible(_)
-                ))
+            || matches!(
+                liveness(envelope, &facts.current_runtime_instance_id),
+                Liveness::Impossible(_)
+            )
         {
             continue;
         }
@@ -933,6 +932,9 @@ pub fn reconcile_pending_ready(
 ) -> PendingReadyOutcome {
     use crate::next_step::{NextAction as A, WaitingCondition as W};
     let holds = stage_dispatch_holds(facts);
+    let action_conflicts = duplicate_ready_stage_conflicts(actions);
+    let binding_conflicts = duplicate_ready_stage_conflicts(binding_actions);
+    let normalized_actions = deduplicate_ready_actions(actions, &action_conflicts);
     let mut dispatch = Vec::new();
     let mut keep_pending = Vec::new();
     let mut supersede = Vec::new();
@@ -950,13 +952,18 @@ pub fn reconcile_pending_ready(
     });
     let mut kept_stages = BTreeSet::new();
     for job in &ready_jobs {
-        let binding = binding_actions.iter().find_map(|a| {
-            if let A::ReadyJob(r) = a {
-                (r.stage == job.stage).then_some(r)
-            } else {
-                None
-            }
-        });
+        let binding = (!binding_conflicts.contains(&job.stage)
+            && !action_conflicts.contains(&job.stage))
+        .then(|| {
+            binding_actions.iter().find_map(|a| {
+                if let A::ReadyJob(r) = a {
+                    (r.stage == job.stage).then_some(r)
+                } else {
+                    None
+                }
+            })
+        })
+        .flatten();
         if binding.is_some_and(|r| ready_binding_eq(job, r))
             && kept_stages.insert(job.stage.clone())
         {
@@ -965,8 +972,9 @@ pub fn reconcile_pending_ready(
             supersede.push(job.r#ref.clone());
         }
     }
-    let mut effective_actions = actions.to_vec();
-    for action in actions {
+    let mut effective_actions = normalized_actions;
+    let actions_to_apply = effective_actions.clone();
+    for action in &actions_to_apply {
         let A::ReadyJob(ready) = action else { continue };
         if let Some(job) = ready_jobs
             .iter()
@@ -982,7 +990,9 @@ pub fn reconcile_pending_ready(
             continue;
         }
         if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
-            held.push((stage.clone(), reason.clone()));
+            if !held.iter().any(|(held_stage, _)| held_stage == stage) {
+                held.push((stage.clone(), reason.clone()));
+            }
             for effective in &mut effective_actions {
                 if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
                     *effective = A::Waiting(W::RunningJob(match reason {
@@ -1001,6 +1011,71 @@ pub fn reconcile_pending_ready(
         held,
         effective_actions,
     }
+}
+
+fn ready_action_same_binding(
+    left: &crate::next_step::ReadyJob,
+    right: &crate::next_step::ReadyJob,
+) -> bool {
+    left.stage == right.stage
+        && left.persona == right.persona
+        && left.agent_model == right.agent_model
+        && left.input == right.input
+        && left.stage_contract_digest == right.stage_contract_digest
+}
+
+fn duplicate_ready_stage_conflicts(actions: &[crate::next_step::NextAction]) -> BTreeSet<StageId> {
+    use crate::next_step::NextAction::ReadyJob;
+    let mut first_by_stage = BTreeMap::<StageId, &crate::next_step::ReadyJob>::new();
+    let mut conflicts = BTreeSet::new();
+    for ready in actions.iter().filter_map(|action| match action {
+        ReadyJob(ready) => Some(ready),
+        _ => None,
+    }) {
+        if let Some(first) = first_by_stage.get(&ready.stage) {
+            if !ready_action_same_binding(first, ready) {
+                conflicts.insert(ready.stage.clone());
+            }
+        } else {
+            first_by_stage.insert(ready.stage.clone(), ready);
+        }
+    }
+    conflicts
+}
+
+fn deduplicate_ready_actions(
+    actions: &[crate::next_step::NextAction],
+    conflicts: &BTreeSet<StageId>,
+) -> Vec<crate::next_step::NextAction> {
+    use crate::next_step::NextAction::ReadyJob;
+    let mut selected = BTreeMap::<StageId, (usize, u32, u64)>::new();
+    for (index, action) in actions.iter().enumerate() {
+        let ReadyJob(ready) = action else { continue };
+        if conflicts.contains(&ready.stage) {
+            continue;
+        }
+        let candidate = (index, ready.attempt, ready.estimated_units.0);
+        selected
+            .entry(ready.stage.clone())
+            .and_modify(|current| {
+                if (candidate.1, candidate.2) < (current.1, current.2) {
+                    *current = candidate;
+                }
+            })
+            .or_insert(candidate);
+    }
+    actions
+        .iter()
+        .enumerate()
+        .filter(|(index, action)| match action {
+            ReadyJob(ready) => selected
+                .get(&ready.stage)
+                .is_some_and(|(selected_index, _, _)| selected_index == index),
+            _ => true,
+        })
+        .map(|(_, action)| action)
+        .cloned()
+        .collect()
 }
 
 pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts::ClaimFacts {

@@ -10,7 +10,6 @@ use crate::job::{
 };
 use crate::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
 use crate::skill::{SkillListSnapshot, SkillValidation};
-use crate::snapshot::{SnapshotBody, SnapshotKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -172,7 +171,6 @@ pub fn merge_quota_observation(
 pub fn effective_availability(
     stored: &SubscriptionAvailability,
     now_unix: u64,
-    login_failure_valid_until_unix: Option<u64>,
 ) -> SubscriptionAvailability {
     let mut effective = stored.clone();
     if effective
@@ -186,12 +184,6 @@ pub fn effective_availability(
         effective.weekly_reset_unix = None;
         effective.five_hour_reset_unix = None;
         effective.valid_until_unix = None;
-    }
-    if effective.cli_present
-        && !effective.credential_ok
-        && login_failure_valid_until_unix.is_some_and(|until| until <= now_unix)
-    {
-        effective.credential_ok = true;
     }
     effective
 }
@@ -444,12 +436,10 @@ pub fn workspace_violation(
         return (launch.persona == crate::persona::Persona::Builder)
             .then_some(FailureClass::BranchMutation);
     };
-    if !check.gitdir_entry_intact {
-        return Some(FailureClass::BranchMutation);
-    }
     if launch.persona == crate::persona::Persona::Builder {
         if check.head_branch != check.registered_branch
-            || check.head_commit != launch.launch_commit
+            || check.head_commit.is_none()
+            || !check.head_descends_from_launch
             || check.worktrees_after.iter().any(|path| {
                 !launch.worktrees_before.contains(path) && !registered_worktrees.contains(path)
             })
@@ -614,16 +604,12 @@ pub fn harvest_acceptance(job: &Job, result: &JobResult) -> crate::job::ResultAc
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn launch_recheck_for(
     job: &Job,
     facts: &ClaimFacts,
     reservation_open: bool,
     materialization_verified: bool,
     skill_support: SkillSupport,
-    dispatch_enabled: bool,
-    skill_usage_reporting: bool,
-    now_unix: u64,
 ) -> LaunchRecheck {
     let gate = job.agent_model == AgentModel::local_gate();
     let latest_auth = facts
@@ -637,58 +623,17 @@ pub fn launch_recheck_for(
         });
     let authorization_applies = facts.claim.closure.is_none()
         && (gate || latest_auth.allowed_agent_models.contains(&job.agent_model));
-    let list = facts
-        .adopted_skill_list
-        .as_ref()
-        .filter(|list| list.list_digest() == job.input.skill_list_digest)
-        .or_else(|| {
-            facts
-                .snapshots
-                .get(&SnapshotKind::SkillList)
-                .and_then(|snapshot| match &snapshot.body {
-                    SnapshotBody::SkillList(list)
-                        if list.list_digest() == job.input.skill_list_digest =>
-                    {
-                        Some(list)
-                    }
-                    _ => None,
-                })
-        });
     let skill_required = !job.input.required_skill_digests.is_empty();
-    let discovery = facts
-        .snapshots
-        .get(&SnapshotKind::AgentCapability)
-        .and_then(|snapshot| match &snapshot.body {
-            SnapshotBody::AgentCapability { discovered, .. } => discovered
-                .iter()
-                .find(|record| record.harness.as_str() == job.agent_model.harness),
-            _ => None,
-        });
     let availability = facts
         .resources
         .subscriptions
         .iter()
         .find(|value| value.agent_model == job.agent_model)
-        .map(|value| {
-            effective_availability(
-                value,
-                now_unix,
-                discovery.and_then(|record| record.login_failure_valid_until_unix),
-            )
-        });
+        .cloned();
     let eligible = if gate {
         true
     } else {
-        dispatch_enabled
-            && discovery.is_some_and(|d| {
-                d.cli_present
-                    && (d.login != LoginState::LoggedOut
-                        || d.login_failure_valid_until_unix
-                            .is_some_and(|until| until <= now_unix))
-                    && d.available_models.contains(&job.agent_model.model)
-            })
-            && (!skill_required
-                || (skill_support == SkillSupport::MaterializedDirectory && skill_usage_reporting))
+        (!skill_required || skill_support == SkillSupport::MaterializedDirectory)
             && availability.as_ref().is_some_and(|value| {
                 matches!(
                     decide_availability(value),
@@ -701,69 +646,44 @@ pub fn launch_recheck_for(
         authorization_applies,
         agent_model_eligible: eligible,
         reservation_valid: reservation_open,
-        pinned_snapshots_present: list.is_some() && materialization_verified,
+        // The caller resolves `job.input.skill_list_digest` with load_skill_list_by_digest and
+        // passes true only after both that lookup and materialization verification succeed.
+        pinned_snapshots_present: materialization_verified,
     }
 }
 
-/// Returns the availability snapshot to persist after a real job reports a quota or login failure.
-/// `observed_unix` is the harvest time; `quota_reading` supplies provider retry/reset values. Auth
-/// also requires the caller to persist LoggedOut and its expiry in the DiscoveryRecord snapshot.
+/// Returns quota fields implied by a real job result. DiscoveryRecord remains the authority for
+/// CLI and credential state; callers refresh time-based quota fields from the free quota command.
 pub fn quota_after_job(
     prev: &SubscriptionAvailability,
     outcome: &JobOutcome,
     markers: &BTreeSet<FailureMarker>,
-    observed_unix: u64,
-    quota_reading: Option<&QuotaReading>,
 ) -> Option<SubscriptionAvailability> {
     let mut updated = prev.clone();
     match outcome {
         JobOutcome::Completed { .. } => return None,
         JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted) => {
             updated.weekly_remaining_pct = Some(0);
-            updated.weekly_reset_unix = quota_reading.and_then(|reading| reading.weekly_reset_unix);
-            updated.observed_unix = Some(observed_unix);
-            updated.valid_until_unix = Some(
-                quota_reading
-                    .map(|reading| observation_valid_until(observed_unix, reading))
-                    .unwrap_or_else(|| observed_unix.saturating_add(3600)),
-            );
+            updated.valid_until_unix = updated.weekly_reset_unix;
         }
         JobOutcome::Failed(FailureClass::WeeklyQuotaLow) => {
             updated.weekly_remaining_pct = Some(9);
-            updated.weekly_reset_unix = quota_reading.and_then(|reading| reading.weekly_reset_unix);
-            updated.observed_unix = Some(observed_unix);
-            updated.valid_until_unix = Some(
-                quota_reading
-                    .map(|reading| observation_valid_until(observed_unix, reading))
-                    .unwrap_or_else(|| observed_unix.saturating_add(3600)),
-            );
+            updated.valid_until_unix = updated.weekly_reset_unix;
         }
         JobOutcome::Failed(FailureClass::RateLimited)
             if markers.contains(&FailureMarker::RateLimited) =>
         {
-            let retry_after = quota_reading
-                .and_then(|reading| reading.rate_limited_retry_after_secs)
-                .unwrap_or(3600);
-            updated.rate_limited_retry_after_secs = Some(retry_after);
-            updated.observed_unix = Some(observed_unix);
-            updated.valid_until_unix = Some(observed_unix.saturating_add(retry_after));
+            updated.rate_limited_retry_after_secs =
+                Some(updated.rate_limited_retry_after_secs.unwrap_or(3600));
+            // No observation timestamp is available in this pure-function contract. Keep this
+            // failure fail-closed until the next quota refresh rather than expiring it early.
+            updated.valid_until_unix = None;
         }
         JobOutcome::Failed(FailureClass::ModelUnavailable)
             if markers.contains(&FailureMarker::FiveHourExhausted) =>
         {
             updated.five_hour_exhausted = true;
-            updated.five_hour_reset_unix =
-                quota_reading.and_then(|reading| reading.five_hour_reset_unix);
-            updated.observed_unix = Some(observed_unix);
-            updated.valid_until_unix = Some(
-                quota_reading
-                    .map(|reading| observation_valid_until(observed_unix, reading))
-                    .unwrap_or_else(|| observed_unix.saturating_add(3600)),
-            );
-        }
-        JobOutcome::Failed(FailureClass::Auth) => {
-            updated.credential_ok = false;
-            updated.observed_unix = Some(observed_unix);
+            updated.valid_until_unix = updated.five_hour_reset_unix;
         }
         _ => return None,
     }

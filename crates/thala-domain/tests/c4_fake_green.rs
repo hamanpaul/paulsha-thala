@@ -4,6 +4,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::{continue_step, ensure_claim_budget};
+use thala_domain::authorization::AgentModel;
 use thala_domain::candidate::{CandidateOrigin, Surface};
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
@@ -42,19 +43,6 @@ fn development_facts() -> ClaimFacts {
     ClaimFactsBuilder::development_m2()
         .accepted_candidate("c4-source-tree", "T0")
         .build()
-}
-
-fn make_unit_gate_stage_non_gate(facts: &mut ClaimFacts) {
-    facts
-        .plan
-        .as_mut()
-        .unwrap()
-        .stages
-        .iter_mut()
-        .find(|stage| stage.id == StageId::from("unit-gate"))
-        .unwrap()
-        .outputs
-        .push(StageOutput::Review);
 }
 
 fn candidate(facts: &ClaimFacts) -> &thala_domain::candidate::Candidate {
@@ -1855,7 +1843,6 @@ fn m2_adv_12_latest_reviewer_verdict_matches_facts_and_sqlite_paths() {
 #[test]
 fn c4_1302_actual_is_runtime_pin_rejected() {
     let mut facts = development_facts();
-    make_unit_gate_stage_non_gate(&mut facts);
     ensure_claim_budget(&mut facts);
     let expected = BuildId::of_candidate(&candidate(&facts).identity);
     let wrong = BuildId::of_candidate(&thala_domain::candidate::CandidateIdentity::Git {
@@ -1863,7 +1850,7 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
         base: CommitId::from("T0"),
         work_diff: WorkDiffId::from("same-runtime-pin-diff"),
     });
-    let (job, result) = gate_job_result(
+    let (mut job, mut result) = gate_job_result(
         &facts,
         "unit-gate",
         "c4-1302-runtime-pin",
@@ -1874,6 +1861,8 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
         },
         Some(0),
     );
+    job.agent_model = AgentModel::local_gate();
+    result.binding.resolved_agent_model = job.agent_model.clone();
     assert_eq!(
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
@@ -2007,11 +1996,10 @@ fn c4_1302_actual_is_runtime_pin_rejected() {
 #[test]
 fn c4_1302_actual_missing_rejected() {
     let mut facts = development_facts();
-    make_unit_gate_stage_non_gate(&mut facts);
     ensure_claim_budget(&mut facts);
     let expected_build = BuildId::of_candidate(&candidate(&facts).identity);
     let expected = Some(expected_build);
-    let (job, result) = gate_job_result(
+    let (mut job, mut result) = gate_job_result(
         &facts,
         "unit-gate",
         "c4-1302-missing-build",
@@ -2022,6 +2010,8 @@ fn c4_1302_actual_missing_rejected() {
         },
         Some(0),
     );
+    job.agent_model = AgentModel::local_gate();
+    result.binding.resolved_agent_model = job.agent_model.clone();
     assert_eq!(
         accept_job_result(&job, &result),
         ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])

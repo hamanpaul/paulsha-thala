@@ -1666,7 +1666,6 @@ mod tests {
     };
     use thala_domain::persona::Persona;
     use thala_domain::plan::AcceptanceProducer;
-    use thala_domain::plan::StageOutput;
     use thala_domain::ports::DeterministicFallback;
     use thala_domain::projection::{admit, next_step_view};
     use thala_domain::projection::{workflow_progress, WorkflowProgress};
@@ -2236,8 +2235,15 @@ mod tests {
 
     fn stage_failure_facts(failure: FailureClass) -> ClaimFacts {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        let stage_id = "unit-gate";
-        make_unit_gate_stage_non_gate(&mut facts);
+        let stage_id = if matches!(
+            failure.recovery(),
+            thala_domain::job::Recovery::Reassign
+                | thala_domain::job::Recovery::Wait(thala_domain::job::WaitKind::RateLimit)
+        ) {
+            "review"
+        } else {
+            "unit-gate"
+        };
         if failure == FailureClass::RateLimited {
             facts
                 .resources
@@ -2260,7 +2266,11 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from(if stage_id == "review" {
+                    "AC-2"
+                } else {
+                    "AC-1"
+                }))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.allowed_agent_models.push(AgentModel {
@@ -2297,7 +2307,11 @@ mod tests {
             process_group_id: 100,
             nonce: "failed-attempt".into(),
         };
-        let agent_model = reviewer_model();
+        let agent_model = if stage_id == "unit-gate" {
+            AgentModel::local_gate()
+        } else {
+            reviewer_model()
+        };
         facts.jobs.push(Job {
             r#ref: job_ref.clone(),
             claim: facts.claim.id.clone(),
@@ -2330,19 +2344,6 @@ mod tests {
             terminal_exit: None,
         });
         facts
-    }
-
-    fn make_unit_gate_stage_non_gate(facts: &mut ClaimFacts) {
-        facts
-            .plan
-            .as_mut()
-            .unwrap()
-            .stages
-            .iter_mut()
-            .find(|stage| stage.id == StageId::from("unit-gate"))
-            .unwrap()
-            .outputs
-            .push(StageOutput::Review);
     }
 
     fn check_no_legal_path(name: &str, facts: &ClaimFacts) {
@@ -3191,11 +3192,10 @@ mod tests {
     #[test]
     fn blocked_is_always_reported_and_main_agent_is_asked_only_after_deadline() {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         facts.authorization.allowed_agent_models.clear();
         facts.blocked_deadline_passed = false;
@@ -3230,11 +3230,10 @@ mod tests {
     #[test]
     fn unavailable_subscriptions_block_and_only_ask_after_deadline() {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         let initial = continue_step("identify selected model", &facts);
@@ -3294,11 +3293,10 @@ mod tests {
     #[test]
     fn resource_race_is_rederived_from_the_latest_snapshot() {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         facts.resources.subscriptions = vec![SubscriptionAvailability {
@@ -3364,12 +3362,12 @@ mod tests {
                 stage,
                 reason: ProduceReason::Reassign,
                 ..
-            } if stage == &StageId::from("unit-gate")
+            } if stage == &StageId::from("review")
         )));
         assert!(reassign.actions().iter().any(|action| matches!(
             action,
             NextAction::ReadyJob(job)
-                if job.stage == StageId::from("unit-gate")
+                if job.stage == StageId::from("review")
                     && job.agent_model.model == "sonnet"
         )));
 
@@ -3457,7 +3455,7 @@ mod tests {
         let step = continue_step("cleared rate limit", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -3562,7 +3560,7 @@ mod tests {
         let step = continue_step("rate-limited job without subscription mapping", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -4505,11 +4503,10 @@ mod tests {
     #[test]
     fn newer_authorization_is_applied_before_a_stage_launch() {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         let before = continue_step("before authorization tighten", &facts);
@@ -4540,11 +4537,10 @@ mod tests {
     #[test]
     fn adopted_agent_selection_with_invalid_value_records_fallback() {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-1"))
+                .contains(&AcceptanceCriterionId::from("AC-2"))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.independence = IndependenceRequirement::None;

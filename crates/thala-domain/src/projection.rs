@@ -430,7 +430,7 @@ pub enum DoctorKind {
     TemporaryRefResidual,
     CandidateRefCount,
     UidSeparationUnavailable,
-    ExternalFilterConfigured,
+    CredentialNotCopied,
     SharedArtifactDir,
     JobUndetermined,
     CoreRestartsExhausted,
@@ -555,16 +555,20 @@ pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
     if record.claim.0.is_empty() {
         return Err(DomainError::EmptyString);
     }
-    if !record
-        .claim
-        .0
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    if record.claim.0 == "."
+        || record.claim.0 == ".."
+        || !record
+            .claim
+            .0
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {
-        return Err(DomainError::InvalidClaimId);
+        return Err(DomainError::ManifestPathInvalid {
+            path: record.claim.0.clone(),
+        });
     }
     if record.spec.acceptance_criteria.is_empty() {
-        return Err(DomainError::CandidateChecksInvalid);
+        return Err(DomainError::EmptyString);
     }
     Ok(())
 }

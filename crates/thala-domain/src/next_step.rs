@@ -76,6 +76,7 @@ pub enum WaitingCondition {
 mod m3_wp1_selection_tests {
     use super::*;
     use crate::ports::DeterministicFallback;
+    use proptest::prelude::*;
     use thala_testkit::builders::ClaimFactsBuilder;
 
     fn development_facts(tree: &str) -> ClaimFacts {
@@ -130,7 +131,6 @@ mod m3_wp1_selection_tests {
             &reconciled,
             vec![producer],
             &DeterministicFallback,
-            true,
         );
         assert!(
             authorized.removed.is_empty(),
@@ -170,9 +170,19 @@ mod m3_wp1_selection_tests {
         facts.authorization.allowed_agent_models = vec![expected.clone()];
         let reconciled = reconcile_from_facts(&facts);
         let review = stage(&facts, "review");
+        let input = StageInput::CurrentCandidate;
+        let expected_manifest = input_manifest(&facts, &review, &input, &reconciled).unwrap();
+        let expected_attempt = facts
+            .jobs
+            .iter()
+            .filter(|job| job.stage == review.id)
+            .map(|job| job.r#ref.attempt)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let producer = Producer::Stage {
             stage: review.id.clone(),
-            input: StageInput::CurrentCandidate,
+            input: input.clone(),
             reason: ProduceReason::Initial,
         };
         let production = apply_authorization_with_local_gate(
@@ -180,17 +190,109 @@ mod m3_wp1_selection_tests {
             &reconciled,
             vec![producer],
             &DeterministicFallback,
-            true,
         );
         assert!(
             production.removed.is_empty(),
             "removed: {:?}",
             production.removed
         );
-        assert!(matches!(
-            production.kept.as_slice(),
-            [AuthorizedProducer::Stage { agent_model, .. }] if agent_model == &expected
-        ));
+        assert_eq!(
+            production.kept,
+            vec![AuthorizedProducer::Stage {
+                stage: review.id.clone(),
+                input: input.clone(),
+                reason: ProduceReason::Initial,
+                attempt: expected_attempt,
+                agent_model: expected.clone(),
+                input_manifest: expected_manifest.clone(),
+                stage_contract_digest: review.contract_digest(),
+                estimated_units: Units(1),
+            }]
+        );
+        assert!(production.judgments.is_empty());
+        assert!(production.diagnostics.is_empty());
+
+        let review_contract_digest = review.contract_digest();
+        let scheduled = schedule_resources(
+            &facts,
+            vec![AuthorizedProducer::Stage {
+                stage: review.id.clone(),
+                input,
+                reason: ProduceReason::Initial,
+                attempt: expected_attempt,
+                agent_model: expected.clone(),
+                input_manifest: expected_manifest.clone(),
+                stage_contract_digest: review_contract_digest,
+                estimated_units: Units(1),
+            }],
+        );
+        assert!(scheduled.waits.is_empty());
+        assert!(scheduled.removed.is_empty());
+        assert_eq!(
+            scheduled.scheduled,
+            vec![ScheduledProducer::ReadyJob(ReadyJob {
+                stage: review.id,
+                persona: review.persona,
+                attempt: expected_attempt,
+                agent_model: expected,
+                input: expected_manifest,
+                stage_contract_digest: review_contract_digest,
+                estimated_units: Units(1),
+            })]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn s7_5_non_gate_stage_selection_preserves_full_binding(model in "[a-z0-9]{1,12}") {
+            let mut facts = development_facts("m3-non-gate-property-tree");
+            facts.budgets.push(
+                crate::budget::Budget::new(
+                    crate::ids::BudgetId::from("m3-non-gate-property-budget"),
+                    BudgetScope::Claim,
+                    BudgetOwner::Claim(facts.claim.id.clone()),
+                    Units(100),
+                ).unwrap(),
+            );
+            let expected = AgentModel {
+                harness: "claude".into(),
+                model: format!("reviewer-{model}"),
+            };
+            facts.authorization.allowed_agent_models = vec![expected.clone()];
+            let reconciled = reconcile_from_facts(&facts);
+            let review = stage(&facts, "review");
+            let input = StageInput::CurrentCandidate;
+            let expected_manifest = input_manifest(&facts, &review, &input, &reconciled).unwrap();
+            let expected_attempt = facts.jobs.iter()
+                .filter(|job| job.stage == review.id)
+                .map(|job| job.r#ref.attempt)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let production = apply_authorization_with_local_gate(
+                &facts,
+                &reconciled,
+                vec![Producer::Stage {
+                    stage: review.id.clone(),
+                    input: input.clone(),
+                    reason: ProduceReason::Initial,
+                }],
+                &DeterministicFallback,
+            );
+            prop_assert_eq!(production.kept, vec![AuthorizedProducer::Stage {
+                stage: review.id.clone(),
+                input,
+                reason: ProduceReason::Initial,
+                attempt: expected_attempt,
+                agent_model: expected,
+                input_manifest: expected_manifest,
+                stage_contract_digest: review.contract_digest(),
+                estimated_units: Units(1),
+            }]);
+            prop_assert!(production.removed.is_empty());
+            prop_assert!(production.judgments.is_empty());
+            prop_assert!(production.diagnostics.is_empty());
+        }
     }
 }
 
@@ -659,7 +761,6 @@ pub fn derive_next_step(
         &reconciled,
         producers.clone(),
         judgment,
-        true,
     );
     diagnostics.extend(authorized.diagnostics.clone());
     let scheduled = schedule_resources(&effective_facts, authorized.kept.clone());
@@ -3110,7 +3211,6 @@ fn apply_authorization_with_local_gate(
     reconciled: &Reconciled,
     producers: Vec<Producer>,
     judgment: &dyn JudgmentPort,
-    local_gate_stages: bool,
 ) -> Authorized {
     let mut kept = Vec::new();
     let mut removed = Vec::new();
@@ -3153,8 +3253,7 @@ fn apply_authorization_with_local_gate(
                     .and_then(|plan| plan.stages.iter().find(|candidate| candidate.id == stage))
                     .cloned()
                     .unwrap_or_else(|| bootstrap_stage(stage.clone()));
-                let local_gate_stage = local_gate_stages
-                    && !stage_definition.outputs.is_empty()
+                let local_gate_stage = !stage_definition.outputs.is_empty()
                     && stage_definition
                         .outputs
                         .iter()
@@ -5931,7 +6030,6 @@ mod wp5_domain_rule_tests {
                 reason: ProduceReason::Initial,
             }],
             &DeterministicFallback,
-            true,
         );
         assert!(
             authorized.kept.iter().any(|producer| matches!(
@@ -6081,7 +6179,6 @@ mod wp5_domain_rule_tests {
                 },
             }],
             &DeterministicFallback,
-            true,
         );
         let manifest = authorized
             .kept

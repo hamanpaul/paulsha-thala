@@ -89,6 +89,295 @@ fn merge_queue_ready_seq_is_unique_per_target() {
 }
 
 #[test]
+fn s15_notification_event_id_unique_across_transactions() {
+    let conn = seeded();
+    let index_exists: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'notifications_event_id_unique'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query event id index");
+    assert_eq!(index_exists, 1, "named event id unique index is present");
+    conn.execute_batch(
+        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
+         VALUES ('claim-1', 'legacy-kind', 20, 'event-unique');",
+    )
+    .expect("first event id");
+    let err = conn
+        .execute_batch(
+            "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
+             VALUES ('claim-1', 'legacy-kind', 21, 'event-unique');",
+        )
+        .expect_err("duplicate non-null event id must be rejected");
+    assert_constraint(&err, "UNIQUE constraint failed: notifications.event_id");
+
+    conn.execute_batch(
+        "INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
+         VALUES ('claim-1', 'legacy-kind', 22, NULL);
+         INSERT INTO notifications(claim_id, kind, cursor_seq, event_id)
+         VALUES ('claim-1', 'legacy-kind', 23, NULL);",
+    )
+    .expect("partial unique index permits legacy NULL event ids");
+}
+
+#[test]
+fn job_result_isolation_check_accepts_only_declared_values() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance, isolation)
+             VALUES ('job-1', 1, 20, '{}', 'completed', 'applied', 'shared_uid');",
+            [],
+        )
+        .expect_err("unknown isolation mode must be rejected");
+    assert_constraint(&err, "CHECK constraint failed");
+    conn.execute_batch(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, acceptance, isolation)
+         VALUES ('job-1', 1, 20, '{}', 'completed', 'applied', 'uid_separated');",
+    )
+    .expect("declared isolation mode is accepted");
+}
+
+#[test]
+fn process_tree_exits_reason_check_rejects_null_empty_unknown_and_accepts_daemon_reasons() {
+    for reason in ["NULL", "''", "'unknown_reason'"] {
+        let conn = seeded();
+        conn.execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-check' WHERE job_id = 'job-1';",
+        )
+        .expect("runtime identity setup");
+        let sql = format!(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-check', 'daemon', {reason}, 20);"
+        );
+        let err = conn
+            .execute_batch(&sql)
+            .expect_err("daemon reason must be non-empty and from the declared set");
+        assert_constraint(&err, "CHECK constraint failed");
+    }
+
+    let manual = seeded();
+    manual
+        .execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-manual' WHERE job_id = 'job-1';",
+        )
+        .expect("manual runtime identity setup");
+    let manual_reason_error = manual
+        .execute(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-manual', 'manual_recovery', '', 20)",
+            [],
+        )
+        .expect_err("manual recovery reason cannot be empty");
+    assert_constraint(&manual_reason_error, "CHECK constraint failed");
+
+    for reason in ["tree_exited", "runtime_instance_changed"] {
+        let conn = seeded();
+        conn.execute_batch(
+            "UPDATE jobs SET runtime_instance_id = 'runtime-valid' WHERE job_id = 'job-1';",
+        )
+        .expect("runtime identity setup");
+        conn.execute(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-valid', 'daemon', ?1, 20)",
+            [reason],
+        )
+        .unwrap_or_else(|error| panic!("declared daemon reason {reason} must be accepted: {error}"));
+    }
+}
+
+#[test]
+fn runtime_instances_source_check_accepts_only_declared_values() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+             VALUES ('runtime-invalid', 'unknown', 'epoch-a', 10, 20)",
+            [],
+        )
+        .expect_err("unknown runtime instance source must be rejected");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    for source in ["injected", "boot_epoch"] {
+        conn.execute(
+            "INSERT INTO runtime_instances(runtime_instance_id, source, epoch, created_unix, created_seq)
+             VALUES (?1, ?2, 'epoch-a', 10, 20)",
+            [format!("runtime-{source}"), source.to_string()],
+        )
+        .unwrap_or_else(|error| panic!("declared runtime source {source} must be accepted: {error}"));
+    }
+}
+
+#[test]
+fn job_cancel_requests_reason_kind_and_origin_checks_reject_unknown_values() {
+    for (reason_kind, origin) in [("unknown", "core"), ("timeout", "unknown")] {
+        let conn = seeded();
+        let err = conn
+            .execute(
+                "INSERT INTO job_cancel_requests(job_id, attempt, reason_kind, detail, origin, requested_seq)
+                 VALUES ('job-1', 1, ?1, 'cancel requested', ?2, 20)",
+                [reason_kind, origin],
+            )
+            .expect_err("unknown cancel reason kind or origin must be rejected");
+        assert_constraint(&err, "CHECK constraint failed");
+    }
+
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO job_cancel_requests(job_id, attempt, reason_kind, detail, origin, requested_seq)
+         VALUES ('job-1', 1, 'timeout', 'cancel requested', 'manual_recovery', 20)",
+        [],
+    )
+    .expect("declared cancel reason kind and origin are accepted");
+}
+
+#[test]
+fn answer_requests_outcome_check_rejects_unknown_value_and_accepts_null_or_known_values() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+             VALUES ('answer-invalid', 'claim-1', '{}', '{}', 'main_agent_cli', 20, 'unknown')",
+            [],
+        )
+        .expect_err("unknown answer outcome must be rejected");
+    assert_constraint(&err, "CHECK constraint failed");
+
+    conn.execute_batch(
+        "INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-null', 'claim-1', '{}', '{}', 'main_agent_cli', 20, NULL);
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-applied', 'claim-1', '{}', '{}', 'main_agent_cli', 21, 'applied');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-question-not-open', 'claim-1', '{}', '{}', 'manual_recovery', 22, 'question_not_open');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-not-applicable', 'claim-1', '{}', '{}', 'manual_recovery', 23, 'answer_not_applicable');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-unsupported', 'claim-1', '{}', '{}', 'main_agent_cli', 24, 'unsupported');
+         INSERT INTO answer_requests(request_id, claim_id, question_json, answer_json, origin, requested_seq, outcome)
+         VALUES ('answer-claim-closed', 'claim-1', '{}', '{}', 'main_agent_cli', 25, 'claim_closed');",
+    )
+    .expect("NULL and declared answer outcomes are accepted");
+}
+
+#[test]
+fn worktree_cleanup_failure_checks_attempt_and_reason() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq, deleted_seq)
+         VALUES ('wt-cleanup-check', 'job-1', 1, 'claim-1', '/tmp/wt-cleanup-check', 20, 21);",
+    )
+    .expect("deleted worktree setup");
+    for sql in [
+        "INSERT INTO worktree_cleanup_failures(worktree_id, attempt_no, reason, observed_seq)
+         VALUES ('wt-cleanup-check', 0, 'remove failed', 22);",
+        "INSERT INTO worktree_cleanup_failures(worktree_id, attempt_no, reason, observed_seq)
+         VALUES ('wt-cleanup-check', 1, '', 22);",
+    ] {
+        let err = conn
+            .execute_batch(sql)
+            .expect_err("invalid cleanup observation must fail its CHECK");
+        assert_constraint(&err, "CHECK constraint failed");
+    }
+    conn.execute_batch(
+        "INSERT INTO worktree_cleanup_failures(worktree_id, attempt_no, reason, observed_seq)
+         VALUES ('wt-cleanup-check', 1, 'remove failed', 22);",
+    )
+    .expect("valid cleanup observation is accepted");
+}
+
+#[test]
+fn process_tree_exits_requires_launched_job() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO process_tree_exits(job_id, attempt, runtime_instance_id, origin, reason, observed_seq)
+             VALUES ('job-1', 1, 'runtime-unlaunched', 'daemon', 'tree_exited', 20)",
+            [],
+        )
+        .expect_err("unlaunched job cannot have an exit record");
+    assert_constraint(&err, "C8: 未 launch 的 job 不能有退出紀錄");
+}
+
+#[test]
+fn worktree_cleanup_failure_requires_deleted_worktree() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-cleanup-pending', 'job-1', 1, 'claim-1', '/tmp/wt-cleanup-pending', 20);",
+    )
+    .expect("live worktree setup");
+    let err = conn
+        .execute(
+            "INSERT INTO worktree_cleanup_failures(worktree_id, attempt_no, reason, observed_seq)
+             VALUES ('wt-cleanup-pending', 1, 'remove failed', 21)",
+            [],
+        )
+        .expect_err("cleanup failure requires deleted_seq");
+    assert_constraint(
+        &err,
+        "S8: 只有已記 deleted 的 worktree 才有實體刪除失敗紀錄",
+    );
+}
+
+#[test]
+fn decisions_origin_known_accepts_only_declared_origins() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO decisions(decision_id, claim_id, kind, content_json, origin, created_seq)
+             VALUES ('decision-origin-bad', 'claim-1', 'final_approval', '{}', 'unknown', 20)",
+            [],
+        )
+        .expect_err("unknown decision origin must be rejected");
+    assert_constraint(&err, "Q-23: decision origin 不在清單");
+    conn.execute_batch(
+        "INSERT INTO decisions(decision_id, claim_id, kind, content_json, origin, created_seq)
+         VALUES ('decision-origin-good', 'claim-1', 'blocked_resolved', '{}', 'manual_recovery', 21);",
+    )
+    .expect("declared decision origin is accepted");
+}
+
+#[test]
+fn git_operations_child_candidate_only_for_resync() {
+    let conn = seeded();
+    let err = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, child_candidate_id, requested_seq)
+             VALUES ('operation-child-bad', 'claim-1', 'archive', 'cand-child', 20)",
+            [],
+        )
+        .expect_err("child candidate is only valid for resync");
+    assert_constraint(&err, "m2-adv-08: 只有 resync 可預先指派子代 candidate");
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, expected_source_commit,
+                                    expected_target_commit, child_candidate_id, requested_seq)
+         VALUES ('operation-child-good', 'claim-1', 'resync', 'source-a', 'target-a', 'cand-child', 21);",
+    )
+    .expect("resync may identify its child candidate");
+}
+
+#[test]
+fn git_operation_child_candidate_is_immutable() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO git_operations(operation_id, claim_id, kind, expected_source_commit,
+                                    expected_target_commit, child_candidate_id, requested_seq)
+         VALUES ('operation-child-immutable', 'claim-1', 'resync', 'source-a', 'target-a', 'cand-child', 20);",
+    )
+    .expect("resync setup");
+    let err = conn
+        .execute(
+            "UPDATE git_operations SET child_candidate_id = 'cand-other'
+             WHERE operation_id = 'operation-child-immutable'",
+            [],
+        )
+        .expect_err("operation child candidate cannot be rewritten");
+    assert_constraint(&err, "V1: git 操作請求不可改寫");
+}
+
+#[test]
 fn evidence_requires_applied_gate_result_on_update() {
     let conn = seeded();
     let err = conn

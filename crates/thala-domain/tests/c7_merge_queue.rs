@@ -1081,6 +1081,7 @@ fn v8_receipt_missing_same_tree_before_expected_target_stays_pending() {
         strategy: Some(MergeStrategy::Squash),
         expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-x"))),
         ship_candidate: Some(ship.id.clone()),
+        candidate: None,
         requested_seq: Seq(31),
         result: None,
     };
@@ -1283,6 +1284,7 @@ fn s7_4_done_requires_closing_operations() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(merge.requested_seq.0 + 2),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,

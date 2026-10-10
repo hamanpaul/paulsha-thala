@@ -294,7 +294,9 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
     use thala_domain::candidate::{
         AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
     };
-    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
     use thala_domain::ids::{OperationId, TreeId, WorkDiffId};
     use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 
@@ -304,7 +306,7 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         CandidateIdentity::Git { tree, .. } => tree.clone(),
         CandidateIdentity::Blob { .. } => unreachable!(),
     };
-    let source_commit = fixture.git.commit(&[], source_tree);
+    let source_commit = fixture.git.commit(&[], source_tree.clone());
     let ref_operation_id = OperationId::from("c1-1259-source-ref");
     let ref_name = format!(
         "refs/thala/candidates/{}/{}",
@@ -317,8 +319,9 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         expected_source: Some(source_commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
+        candidate: Some(source.id.clone()),
         requested_seq: Seq(fixture.facts.observed_seq.0 + 1),
         result: None,
     };
@@ -356,6 +359,7 @@ fn c1_1259_archive_surface_rerun_is_mechanical() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq,
         result: None,
     };

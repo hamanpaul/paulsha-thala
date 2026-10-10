@@ -724,7 +724,7 @@ pub fn load_git_operations(
     claim: &ClaimId,
 ) -> Result<Vec<GitOperation>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id) FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
+        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id), candidate_id FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
@@ -751,6 +751,7 @@ pub fn load_git_operations(
             row.get::<_, Option<String>>(20)?,
             row.get::<_, Option<String>>(21)?,
             row.get::<_, Option<String>>(22)?,
+            row.get::<_, Option<String>>(23)?,
         ))
     })?;
     rows.map(|row| {
@@ -909,6 +910,7 @@ pub fn load_git_operations(
             strategy,
             expected_result,
             ship_candidate: row.9.map(ShipCandidateId::from),
+            candidate: row.23.map(CandidateId::from),
             requested_seq: seq(row.10)?,
             result,
         })
@@ -1153,6 +1155,7 @@ pub(crate) fn load_claim_facts_in_transaction(
     let candidate_touched_paths = load_candidate_touched_paths(connection, id)?;
     let worktrees = load_worktrees(connection, id)?;
     let candidate_refs = load_candidate_refs(connection, id)?;
+    let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
     let resources = load_resources(connection, &authorization, &budgets, &ledger)?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
@@ -1191,7 +1194,55 @@ pub(crate) fn load_claim_facts_in_transaction(
         gate_sources,
         worktrees,
         candidate_refs,
+        cleanup_candidate_references,
     })
+}
+
+/// Collect references that can outlive the currently loaded claim's local job/child facts.
+/// This is intentionally separate from `jobs`: dispatch remains claim-scoped while cleanup sees
+/// current jobs in other claims and an accepted child output exposed to an open parent claim.
+fn load_cleanup_candidate_references(
+    connection: &Connection,
+    claim_id: &ClaimId,
+    claim: &Claim,
+) -> Result<BTreeSet<CandidateId>, StoreError> {
+    let mut references = BTreeSet::new();
+    let mut statement = connection.prepare(
+        "SELECT json_extract(j.input_manifest_json, '$.candidate_input')
+         FROM jobs j
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND json_type(j.input_manifest_json, '$.candidate_input') = 'text'
+         UNION
+         SELECT s.source_candidate_id
+         FROM jobs j JOIN ship_candidates s
+           ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
+    )?;
+    for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {
+        references.insert(CandidateId::from(row?));
+    }
+    drop(statement);
+
+    if claim.parent.is_some() {
+        let terminal_candidate: Option<String> = connection
+            .query_row(
+                "SELECT candidate.candidate_id
+                 FROM claims child
+                 JOIN claims parent ON parent.claim_id = child.parent_claim_id
+                 JOIN candidates candidate ON candidate.claim_id = child.claim_id
+                 WHERE child.claim_id = ?1 AND parent.closure_kind IS NULL
+                   AND candidate.accepted_seq IS NOT NULL
+                 ORDER BY candidate.accepted_seq DESC, candidate.candidate_id DESC LIMIT 1",
+                [claim_id.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(candidate) = terminal_candidate {
+            references.insert(CandidateId::from(candidate));
+        }
+    }
+    Ok(references)
 }
 
 fn load_latest_snapshots(

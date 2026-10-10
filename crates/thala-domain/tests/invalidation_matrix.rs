@@ -1899,7 +1899,9 @@ fn s9_5_archive_ship_gate_evidence_follows_surfaces() {
 #[test]
 fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
     use thala_domain::candidate::CandidateRefRecord;
-    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
     use thala_domain::ids::OperationId;
     use thala_domain::ports::GitOperationPort;
 
@@ -1935,8 +1937,9 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
         expected_source: Some(archive_receipt.commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(archive_receipt.tree.clone())),
         ship_candidate: None,
+        candidate: Some(child.id.clone()),
         requested_seq: Seq(facts.observed_seq.0 + 3),
         result: None,
     };
@@ -1996,7 +1999,9 @@ fn s9_5_archive_child_ref_and_ship_candidate_roundtrip() {
 #[test]
 fn s9_5_archive_resync_descendants_roundtrip_in_lineage_order() {
     use thala_domain::candidate::CandidateRefRecord;
-    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
     use thala_domain::ids::OperationId;
     use thala_domain::ports::GitOperationPort;
 
@@ -2037,8 +2042,9 @@ fn s9_5_archive_resync_descendants_roundtrip_in_lineage_order() {
         expected_source: Some(archive_receipt.commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(archive_receipt.tree.clone())),
         ship_candidate: None,
+        candidate: Some(archive_child.id.clone()),
         requested_seq: Seq(facts.observed_seq.0 + 3),
         result: None,
     };
@@ -2081,6 +2087,7 @@ fn s9_5_archive_resync_descendants_roundtrip_in_lineage_order() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 4),
         result: None,
     };
@@ -2801,7 +2808,9 @@ fn s12_2_row_15_archive_without_tree_change_keeps_all() {
 
 #[test]
 fn s12_2_row_16_resync_reruns_base_gates_only() {
-    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
     use thala_domain::ids::OperationId;
     use thala_domain::ports::GitOperationPort;
 
@@ -2895,8 +2904,9 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
         expected_source: Some(source_commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
+        candidate: Some(old.id.clone()),
         requested_seq: Seq(facts.observed_seq.0 + 2),
         result: None,
     };
@@ -2942,6 +2952,7 @@ fn s12_2_row_16_resync_reruns_base_gates_only() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(facts.observed_seq.0 + 4),
         result: None,
     };
@@ -4147,7 +4158,9 @@ fn append_archive_operation(
     thala_domain::git_operation::GitOperationResult,
 ) {
     use thala_domain::candidate::CandidateRefRecord;
-    use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+    };
     use thala_domain::ids::OperationId;
     use thala_domain::ports::GitOperationPort;
 
@@ -4156,7 +4169,7 @@ fn append_archive_operation(
         CandidateIdentity::Git { tree, .. } => tree.clone(),
         CandidateIdentity::Blob { .. } => unreachable!("Archive fixture source is a Git candidate"),
     };
-    let source_commit = git.commit(&[], source_tree);
+    let source_commit = git.commit(&[], source_tree.clone());
     let ref_operation_id = OperationId::from("wp7-archive-source-ref");
     let ref_name = format!("refs/thala/candidates/{}/{}", facts.claim.id, source.id);
     let mut ref_operation = GitOperation {
@@ -4166,8 +4179,9 @@ fn append_archive_operation(
         expected_source: Some(source_commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
         ship_candidate: None,
+        candidate: Some(source.id.clone()),
         requested_seq: Seq(facts.observed_seq.0 + 1),
         result: None,
     };
@@ -4197,6 +4211,7 @@ fn append_archive_operation(
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: seq,
         result: None,
     };

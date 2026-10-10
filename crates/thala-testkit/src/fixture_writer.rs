@@ -1272,6 +1272,7 @@ mod tests {
 
     fn successful_create_ref(
         id: &str,
+        candidate: &CandidateId,
         source: &str,
         tree: &str,
         completed_seq: u64,
@@ -1285,6 +1286,7 @@ mod tests {
             strategy: None,
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from(tree))),
             ship_candidate: None,
+            candidate: Some(candidate.clone()),
             requested_seq: Seq(completed_seq - 1),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1325,6 +1327,7 @@ mod tests {
             strategy: None,
             expected_result: Some(ExpectedResult::ResultTree(receipt.tree.clone())),
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(29),
             result: Some(GitOperationResult::Succeeded {
                 receipt: None,
@@ -1369,8 +1372,20 @@ mod tests {
     fn m2_adv_15_receipt_child_lineage_is_resolved_from_successful_source_ref() {
         let source_a = accepted_candidate("tree-a");
         let source_b = accepted_candidate("tree-b");
-        let create_a = successful_create_ref("create-ref-a", "source-commit-a", "tree-a", 20);
-        let create_b = successful_create_ref("create-ref-b", "source-commit-b", "tree-b", 21);
+        let create_a = successful_create_ref(
+            "create-ref-a",
+            &source_a.id,
+            "source-commit-a",
+            "tree-a",
+            20,
+        );
+        let create_b = successful_create_ref(
+            "create-ref-b",
+            &source_b.id,
+            "source-commit-b",
+            "tree-b",
+            21,
+        );
         let refs = vec![
             candidate_ref(&source_a, &create_a),
             candidate_ref(&source_b, &create_b),
@@ -1443,7 +1458,13 @@ mod tests {
         .expect_err("duplicate candidate identity keys must be reported");
         assert!(candidate_error.contains("candidates: duplicate keys"));
 
-        let operation = successful_create_ref("duplicate-create-ref", "source", "tree", 2);
+        let operation = successful_create_ref(
+            "duplicate-create-ref",
+            &CandidateId::from("candidate"),
+            "source",
+            "tree",
+            2,
+        );
         let operation_error = compare_fixture_round_trip(
             &[],
             &[],

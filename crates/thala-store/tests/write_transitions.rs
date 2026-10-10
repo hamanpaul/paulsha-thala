@@ -11,11 +11,13 @@ use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::git_operation::{
-    GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult, ResyncReceipt,
+    ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
+    ResyncReceipt,
 };
 use thala_domain::ids::{
-    AcceptanceCriterionId, BudgetId, BuildId, ClaimId, DecisionId, EvidenceId, JobId, JudgmentId,
-    LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
+    AcceptanceCriterionId, BudgetId, BuildId, ClaimId, CommitId, DecisionId, EvidenceId, JobId,
+    JudgmentId, LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, TreeId,
+    WorkDiffId,
 };
 use thala_domain::job::{
     FailureClass, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
@@ -40,6 +42,114 @@ fn seeded_facts() -> (
     let connection = open_in_memory().unwrap();
     let facts = write_claim_facts_fixture(&connection, &ClaimFactsBuilder::scenario_a()).unwrap();
     (connection, facts)
+}
+
+#[test]
+fn insert_candidate_ref_rejects_operation_bound_to_another_candidate() {
+    let (connection, facts) = seeded_facts();
+    let source = facts.candidates[0].clone();
+    let CandidateIdentity::Git { tree, .. } = &source.identity else {
+        panic!("source candidate is Git")
+    };
+    let other = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: TreeId::from("other-ref-tree"),
+            base: CommitId::from("T0"),
+            work_diff: WorkDiffId::from("other-ref-diff"),
+        },
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::Imported,
+        },
+        None,
+    );
+    thala_store::write::insert_candidate(&connection, &other).unwrap();
+    let operation_id = OperationId::from("ref-for-source-candidate");
+    thala_store::write::insert_git_operation(
+        &connection,
+        &GitOperation {
+            id: operation_id.clone(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from("source-commit")),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+            ship_candidate: None,
+            candidate: Some(source.id.clone()),
+            requested_seq: Seq(600),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(601),
+            }),
+        },
+    )
+    .unwrap();
+
+    let error = thala_store::write::insert_candidate_ref(
+        &connection,
+        &CandidateRefRecord {
+            claim: facts.claim.id.clone(),
+            candidate: other.id.clone(),
+            ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, other.id),
+            created_by: operation_id,
+            recycled_by: None,
+            retain_until_unix: None,
+        },
+    )
+    .expect_err("candidate ref registration must match the operation candidate");
+    assert!(error
+        .to_string()
+        .contains("operation candidate 與 CandidateRefRecord 不一致"));
+}
+
+#[test]
+fn insert_git_operation_rejects_result_tree_different_from_candidate_identity() {
+    let (connection, facts) = seeded_facts();
+    let candidate = facts.candidates[0].clone();
+    let operation_id = OperationId::from("ref-with-wrong-tree");
+    let error = thala_store::write::insert_git_operation(
+        &connection,
+        &GitOperation {
+            id: operation_id.clone(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from("source-commit")),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from("wrong-tree"))),
+            ship_candidate: None,
+            candidate: Some(candidate.id.clone()),
+            requested_seq: Seq(600),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(601),
+            }),
+        },
+    )
+    .expect_err("candidate ref result tree must equal the Git candidate identity");
+    assert!(error.to_string().contains("M2: create_candidate_ref"));
+    let operation_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM git_operations WHERE operation_id = ?1",
+            [operation_id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        operation_count, 0,
+        "invalid ref request has no store record"
+    );
 }
 
 #[test]
@@ -1240,6 +1350,10 @@ fn seeded_resync_operation() -> (
 ) {
     let (connection, facts) = seeded_facts();
     let source_commit = thala_domain::ids::CommitId::from("source-candidate-commit");
+    let source_candidate = &facts.candidates[0];
+    let CandidateIdentity::Git { tree, .. } = &source_candidate.identity else {
+        panic!("source candidate is Git")
+    };
     let create_ref_id = OperationId::from("create-source-candidate-ref");
     let create_ref = GitOperation {
         id: create_ref_id.clone(),
@@ -1248,8 +1362,9 @@ fn seeded_resync_operation() -> (
         expected_source: Some(source_commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
         ship_candidate: None,
+        candidate: Some(source_candidate.id.clone()),
         requested_seq: Seq(600),
         result: Some(GitOperationResult::Succeeded {
             receipt: None,
@@ -1261,7 +1376,6 @@ fn seeded_resync_operation() -> (
         }),
     };
     thala_store::write::insert_git_operation(&connection, &create_ref).unwrap();
-    let source_candidate = &facts.candidates[0];
     thala_store::write::insert_candidate_ref(
         &connection,
         &CandidateRefRecord {
@@ -1291,6 +1405,7 @@ fn seeded_resync_operation() -> (
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(700),
         result: None,
     };
@@ -1425,6 +1540,7 @@ fn archive_operation(
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(710),
         result: None,
     };
@@ -1768,6 +1884,7 @@ fn git_job_result_and_ledger_writes_persist_once() {
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: Seq(110),
         result: None,
     };

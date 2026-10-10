@@ -1,5 +1,7 @@
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
-use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
+use thala_domain::git_operation::{
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+};
 use thala_domain::ids::{
     BranchName, CandidateId, ClaimId, CommitId, JobId, OperationId, RepoId, Seq, ShipCandidateId,
 };
@@ -54,6 +56,7 @@ fn make_operation(
         strategy: Some(MergeStrategy::Squash),
         expected_result: None,
         ship_candidate: Some(ShipCandidateId::from("ship-candidate")),
+        candidate: None,
         requested_seq: Seq(5),
         result: None,
     }
@@ -83,6 +86,15 @@ fn keep_candidate_ref(
     base: &CommitId,
 ) {
     let operation = make_operation(GitOperationKind::CreateCandidateRef, &claim, source, base);
+    let identity = fixture
+        .cli
+        .candidate_identity_of(&claim, source, base)
+        .unwrap();
+    let mut operation = operation;
+    operation.candidate = Some(candidate_id(claim, identity));
+    operation.expected_result = Some(ExpectedResult::ResultTree(
+        fixture.cli.tree_of(source).unwrap(),
+    ));
     assert!(matches!(
         fixture.cli.execute(&operation).unwrap(),
         GitOperationResult::Succeeded { .. }
@@ -101,6 +113,37 @@ fn gc_readback_reject_candidate_tree_survives() {
     fixture.gc_prune_now();
     assert!(fixture.tree_readable(&tree));
     assert_eq!(fixture.cli.reachable(&source), Some(true));
+}
+
+#[test]
+fn m2_adv_09_gc_readback_multi_commit_candidate_ref_uses_candidate_identity() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base B");
+    fixture.commit_file("first.txt", b"first\n", "candidate commit A");
+    let source = fixture.commit_file("second.txt", b"second\n", "candidate commit C");
+    let tree = fixture.cli.tree_of(&source).unwrap();
+    let claim = ClaimId::from("multi-commit-claim");
+    let candidate = CandidateId::from("accepted-multi-commit-candidate");
+    let mut operation =
+        make_operation(GitOperationKind::CreateCandidateRef, &claim, &source, &base);
+    operation.candidate = Some(candidate.clone());
+    operation.expected_result = Some(ExpectedResult::ResultTree(tree.clone()));
+
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Succeeded { .. }
+    ));
+    let ref_name = format!("refs/thala/candidates/{claim}/{candidate}");
+    let ref_target = git(&fixture, &["rev-parse", &ref_name]);
+    assert!(ref_target.status.success());
+    assert_eq!(
+        String::from_utf8(ref_target.stdout).unwrap().trim(),
+        source.as_ref()
+    );
+
+    delete_main_branch(&fixture);
+    fixture.gc_prune_now();
+    assert!(fixture.tree_readable(&tree));
 }
 
 #[test]

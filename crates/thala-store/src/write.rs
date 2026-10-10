@@ -1001,6 +1001,39 @@ pub fn insert_candidate_ref(
             "create_candidate_ref",
             &record.claim,
         )?;
+        let (operation_candidate, expected_result_kind, expected_result_id): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = tx.query_row(
+            "SELECT candidate_id, expected_result_kind, expected_result_id
+             FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
+            params![record.created_by.as_ref(), record.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if operation_candidate.as_deref() != Some(record.candidate.as_ref()) {
+            return Err(StoreError::InvalidData(
+                "create_candidate_ref operation candidate 與 CandidateRefRecord 不一致".into(),
+            ));
+        }
+        if expected_result_kind.as_deref() != Some("result_tree") {
+            return Err(StoreError::InvalidData(
+                "create_candidate_ref operation 必須宣告 result tree".into(),
+            ));
+        }
+        let candidate_tree: Option<String> = tx.query_row(
+            "SELECT tree_id FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2",
+            params![record.candidate.as_ref(), record.claim.as_ref()],
+            |row| row.get(0),
+        )?;
+        if candidate_tree
+            .as_deref()
+            .is_some_and(|tree| Some(tree) != expected_result_id.as_deref())
+        {
+            return Err(StoreError::InvalidData(
+                "create_candidate_ref result tree 與 candidate identity 不一致".into(),
+            ));
+        }
         if record.recycled_by.is_some() {
             return Err(StoreError::InvalidData(
                 "新 candidate ref 不可預先帶 recycled_by".into(),
@@ -1593,8 +1626,8 @@ pub(crate) fn insert_git_operation_tx(
         None => (None, None),
     };
     tx.execute(
-        "INSERT INTO git_operations(operation_id, claim_id, kind, repo, target_branch, expected_source_commit, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, completed_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL)",
-        params![operation.id.as_ref(), operation.claim.as_ref(), enum_tag(&operation.kind)?, target.map(|value| value.repo.as_ref()), target.map(|value| value.branch.as_ref()), operation.expected_source.as_ref().map(ToString::to_string), target.map(|value| value.commit.to_string()), operation.strategy.map(|value| enum_tag(&value)).transpose()?, expected_result_kind, expected_result_id, operation.ship_candidate.as_ref().map(|id| id.as_ref()), sqlite_seq(operation.requested_seq)?],
+        "INSERT INTO git_operations(operation_id, claim_id, kind, repo, target_branch, expected_source_commit, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, candidate_id, requested_seq, result_kind, completed_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, NULL)",
+        params![operation.id.as_ref(), operation.claim.as_ref(), enum_tag(&operation.kind)?, target.map(|value| value.repo.as_ref()), target.map(|value| value.branch.as_ref()), operation.expected_source.as_ref().map(ToString::to_string), target.map(|value| value.commit.to_string()), operation.strategy.map(|value| enum_tag(&value)).transpose()?, expected_result_kind, expected_result_id, operation.ship_candidate.as_ref().map(|id| id.as_ref()), operation.candidate.as_ref().map(|id| id.as_ref()), sqlite_seq(operation.requested_seq)?],
     )?;
     bump_sequence(tx, operation.requested_seq)?;
     if let Some(result) = &operation.result {

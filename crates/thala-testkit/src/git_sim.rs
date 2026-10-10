@@ -11,7 +11,9 @@ use thala_domain::git_operation::{
     ArchiveReceipt, ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind,
     GitOperationResult, MergeReceipt, OutcomeUnknown, ResyncReceipt,
 };
-use thala_domain::ids::{BranchName, CommitId, OperationId, RepoId, Seq, TreeId, WorkDiffId};
+use thala_domain::ids::{
+    BranchName, CandidateId, CommitId, OperationId, RepoId, Seq, TreeId, WorkDiffId,
+};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort, MergePreview, Relation};
 use thala_domain::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, TargetTip};
 
@@ -561,9 +563,50 @@ impl SimGit {
                 completed_seq,
             };
         };
-        let Some(ref_name) = self.operation_ref(operation) else {
-            return reject_result("missing_ref", "create without candidate ref", completed_seq);
+        let Some(candidate) = operation.candidate.as_ref() else {
+            return reject_result(
+                "missing_candidate",
+                "create without candidate identity",
+                completed_seq,
+            );
         };
+        let Some(ExpectedResult::ResultTree(expected_tree)) = operation.expected_result.as_ref()
+        else {
+            return reject_result(
+                "missing_expected_tree",
+                "create without expected result tree",
+                completed_seq,
+            );
+        };
+        if self.commits.get(commit).map(|source| &source.tree) != Some(expected_tree) {
+            return reject_result(
+                "candidate_tree_mismatch",
+                "candidate source tree differs from expected result tree",
+                completed_seq,
+            );
+        }
+        let ref_name = candidate_ref_name(operation, candidate);
+        if self
+            .operation_ref(operation)
+            .is_some_and(|bound| bound != ref_name)
+        {
+            return reject_result(
+                "candidate_ref_name_mismatch",
+                "bound candidate ref differs from candidate identity",
+                completed_seq,
+            );
+        }
+        if self
+            .refs
+            .get(&ref_name)
+            .is_some_and(|existing| existing != commit)
+        {
+            return reject_result(
+                "m2-candidate-ref-conflict",
+                "candidate canonical ref already points at another commit",
+                completed_seq,
+            );
+        }
         self.refs.insert(ref_name, commit.clone());
         succeeded(operation, completed_seq, None)
     }
@@ -574,13 +617,24 @@ impl SimGit {
         seq: Seq,
     ) -> GitOperationResult {
         let completed_seq = Seq(seq.0.saturating_add(1));
-        let Some(ref_name) = self.operation_ref(operation) else {
+        let Some(candidate) = operation.candidate.as_ref() else {
             return reject_result(
-                "missing_ref",
-                "recycle without candidate ref",
+                "missing_candidate",
+                "recycle without candidate identity",
                 completed_seq,
             );
         };
+        let ref_name = candidate_ref_name(operation, candidate);
+        if self
+            .operation_ref(operation)
+            .is_some_and(|bound| bound != ref_name)
+        {
+            return reject_result(
+                "candidate_ref_name_mismatch",
+                "bound candidate ref differs from candidate identity",
+                completed_seq,
+            );
+        }
         let Some(actual) = self.refs.get(&ref_name) else {
             return reject_result(
                 "ref_not_found",
@@ -628,6 +682,10 @@ impl SimGit {
         self.branches.remove(&key);
         succeeded(operation, completed_seq, None)
     }
+}
+
+fn candidate_ref_name(operation: &GitOperation, candidate: &CandidateId) -> String {
+    format!("refs/thala/candidates/{}/{}", operation.claim, candidate)
 }
 
 fn succeeded(
@@ -834,7 +892,7 @@ mod tests {
         MergeReconciliation, OutcomeUnknown,
     };
     use thala_domain::ids::{
-        BranchName, ClaimId, CommitId, OperationId, RepoId, Seq, TreeId, WorkDiffId,
+        BranchName, CandidateId, ClaimId, CommitId, OperationId, RepoId, Seq, TreeId, WorkDiffId,
     };
     use thala_domain::ports::{GitHistoryPort, GitOperationPort, Relation};
     use thala_domain::ship_candidate::{ConflictHunk, MergeStrategy, TargetTip};
@@ -896,6 +954,7 @@ mod tests {
             strategy: Some(strategy),
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from(result_tree))),
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(10),
             result: None,
         }
@@ -934,6 +993,7 @@ mod tests {
             strategy: None,
             expected_result: None,
             ship_candidate: None,
+            candidate: None,
             requested_seq: Seq(50),
             result: None,
         }
@@ -1114,6 +1174,9 @@ mod tests {
             GitOperationKind::CreateCandidateRef,
             Some(f.source.clone()),
         );
+        let mut create = create;
+        create.candidate = Some(CandidateId::from("ref-target-check"));
+        create.expected_result = Some(ExpectedResult::ResultTree(TreeId::from("tree-source")));
         f.git.bind_operation_ref(&create.id, ref_name);
         assert!(matches!(
             f.git.execute(&create).unwrap(),
@@ -1128,6 +1191,8 @@ mod tests {
             GitOperationKind::RecycleCandidateRef,
             Some(other),
         );
+        let mut recycle = recycle;
+        recycle.candidate = Some(CandidateId::from("ref-target-check"));
         f.git.bind_operation_ref(&recycle.id, ref_name);
 
         assert!(matches!(
@@ -1136,6 +1201,102 @@ mod tests {
                 failure: GitOperationFailure::ProviderRejected { ref code, .. },
                 ..
             } if code == "ref_target_mismatch"
+        ));
+        assert_eq!(f.git.refs()[ref_name], f.source);
+    }
+
+    #[test]
+    fn m2_adv_06_candidate_ref_rejects_missing_fields_tree_mismatch_and_overwrite() {
+        let mut f = fixture();
+        let ref_name = "refs/thala/candidates/claim/ref-candidate-guard";
+        let mut missing_candidate = simple_operation(
+            &f,
+            "op-missing-candidate",
+            GitOperationKind::CreateCandidateRef,
+            Some(f.source.clone()),
+        );
+        missing_candidate.expected_result =
+            Some(ExpectedResult::ResultTree(TreeId::from("tree-source")));
+        f.git.bind_operation_ref(&missing_candidate.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&missing_candidate).unwrap(),
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "missing_candidate"
+        ));
+
+        let mut missing_tree = simple_operation(
+            &f,
+            "op-missing-tree",
+            GitOperationKind::CreateCandidateRef,
+            Some(f.source.clone()),
+        );
+        missing_tree.candidate = Some(CandidateId::from("ref-candidate-guard"));
+        f.git.bind_operation_ref(&missing_tree.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&missing_tree).unwrap(),
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "missing_expected_tree"
+        ));
+
+        let mut mismatched_tree = simple_operation(
+            &f,
+            "op-mismatched-tree",
+            GitOperationKind::CreateCandidateRef,
+            Some(f.source.clone()),
+        );
+        mismatched_tree.candidate = Some(CandidateId::from("ref-candidate-guard"));
+        mismatched_tree.expected_result =
+            Some(ExpectedResult::ResultTree(TreeId::from("wrong-tree")));
+        f.git.bind_operation_ref(&mismatched_tree.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&mismatched_tree).unwrap(),
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "candidate_tree_mismatch"
+        ));
+
+        let mut create = simple_operation(
+            &f,
+            "op-create-candidate-guard",
+            GitOperationKind::CreateCandidateRef,
+            Some(f.source.clone()),
+        );
+        create.candidate = Some(CandidateId::from("ref-candidate-guard"));
+        create.expected_result = Some(ExpectedResult::ResultTree(TreeId::from("tree-source")));
+        f.git.bind_operation_ref(&create.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&create).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+        assert!(matches!(
+            f.git.execute(&create).unwrap(),
+            GitOperationResult::Succeeded { .. }
+        ));
+
+        let replacement = f
+            .git
+            .commit(&[f.t0.clone()], TreeId::from("tree-replacement"));
+        let mut overwrite = simple_operation(
+            &f,
+            "op-overwrite-candidate-guard",
+            GitOperationKind::CreateCandidateRef,
+            Some(replacement),
+        );
+        overwrite.candidate = Some(CandidateId::from("ref-candidate-guard"));
+        overwrite.expected_result =
+            Some(ExpectedResult::ResultTree(TreeId::from("tree-replacement")));
+        f.git.bind_operation_ref(&overwrite.id, ref_name);
+        assert!(matches!(
+            f.git.execute(&overwrite).unwrap(),
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::ProviderRejected { ref code, .. },
+                ..
+            } if code == "m2-candidate-ref-conflict"
         ));
         assert_eq!(f.git.refs()[ref_name], f.source);
     }
@@ -1171,6 +1332,9 @@ mod tests {
             GitOperationKind::CreateCandidateRef,
             Some(f.source.clone()),
         );
+        let mut create = create;
+        create.candidate = Some(CandidateId::from("candidate-1"));
+        create.expected_result = Some(ExpectedResult::ResultTree(TreeId::from("tree-source")));
         f.git.bind_operation_ref(&create.id, ref_name);
         let additional_root = f
             .git
@@ -1191,6 +1355,8 @@ mod tests {
             GitOperationKind::RecycleCandidateRef,
             Some(f.source.clone()),
         );
+        let mut recycle = recycle;
+        recycle.candidate = Some(CandidateId::from("candidate-1"));
         f.git.bind_operation_ref(&recycle.id, ref_name);
         assert!(matches!(
             f.git.execute(&recycle).unwrap(),

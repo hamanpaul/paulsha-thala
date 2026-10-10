@@ -13,7 +13,7 @@ use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
 use thala_testkit::builders::ClaimFactsBuilder;
 
 #[test]
-fn m3_decide_supported_answer_table() {
+fn s7_decide_supported_mapping_rows() {
     let mut facts = ClaimFactsBuilder::t0();
     let candidate = facts.candidates[0].clone();
     let ship = ShipCandidate::new(
@@ -108,7 +108,7 @@ fn m3_decide_supported_answer_table() {
 }
 
 #[test]
-fn m3_decide_reject_and_unsupported_answer_table() {
+fn s7_decide_mapping_table() {
     let facts = ClaimFactsBuilder::t0();
     let question = Question::ApproveSpecChange {
         evidence: EvidenceId::from("ev"),

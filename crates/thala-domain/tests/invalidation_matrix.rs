@@ -1259,8 +1259,18 @@ fn resource_race_facts() -> (ClaimFacts, AgentModel, AgentModel, AgentModel) {
     facts.evidence.retain(|evidence| {
         !evidence
             .criteria
-            .contains(&AcceptanceCriterionId::from("AC-2"))
+            .contains(&AcceptanceCriterionId::from("AC-1"))
     });
+    facts
+        .plan
+        .as_mut()
+        .unwrap()
+        .stages
+        .iter_mut()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .outputs
+        .push(thala_domain::plan::StageOutput::Review);
     facts.budgets.push(
         Budget::new(
             BudgetId::from("resource-race-budget"),

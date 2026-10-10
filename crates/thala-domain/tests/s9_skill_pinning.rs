@@ -1270,7 +1270,7 @@ fn s9_m3_without_adopted_list_matches_m2_behavior() {
         required_skill_names: BTreeSet::from(["x".into()]),
     };
     assert_eq!(
-        stage_required_skill_digests_with_adopted(&stage, &list, None),
+        stage_required_skill_digests_with_adopted(&stage, &list, None).unwrap(),
         stage_required_skill_digests(&stage, &list).unwrap()
     );
 }
@@ -1306,7 +1306,7 @@ fn s9_m3_adopted_name_refresh_retires_the_old_digest() {
         required_skill_names: BTreeSet::from(["x".into()]),
     };
     assert_eq!(
-        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&old)),
+        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&old)).unwrap(),
         BTreeSet::from([new_digest])
     );
 }
@@ -1342,7 +1342,8 @@ fn s9_m3_explicit_removed_pin_stays_fail_closed() {
         required_skill_digests: BTreeSet::from([old_named, explicit]),
         required_skill_names: BTreeSet::from(["x".into()]),
     };
-    let required = stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted));
+    let required =
+        stage_required_skill_digests_with_adopted(&stage, &latest, Some(&adopted)).unwrap();
     assert_eq!(required, BTreeSet::from([new_named, explicit]));
     let manifest = InputManifest {
         skill_list_digest: latest.list_digest(),

@@ -102,7 +102,7 @@ fn launched_job(attempt: u32) -> Job {
 }
 
 #[test]
-fn s7_2_stage_dispatch_holds_table() {
+fn s7_2_stage_dispatch_holds_exit_evidence_basics() {
     let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
     facts.current_runtime_instance_id = "runtime".into();
     facts.jobs.push(launched_job(1));
@@ -138,13 +138,39 @@ fn s7_5_gate_launch_recheck_skips_model_discovery_and_quota() {
     job.stage = StageId::from("unit-gate");
     job.agent_model = AgentModel::local_gate();
     job.input.skill_list_digest = skill_list_digest;
-    let recheck = launch_recheck_for(&job, &facts, true, false, SkillSupport::Unknown);
+    let recheck = launch_recheck_for(
+        &job,
+        &facts,
+        true,
+        true,
+        SkillSupport::Unknown,
+        false,
+        false,
+        0,
+    );
     assert!(recheck.job_current);
     assert!(recheck.authorization_applies);
     assert!(recheck.agent_model_eligible);
     assert!(recheck.reservation_valid);
     assert!(recheck.pinned_snapshots_present);
     assert_eq!(recheck.may_launch(), Ok(()));
+
+    let missing_materialization = launch_recheck_for(
+        &job,
+        &facts,
+        true,
+        false,
+        SkillSupport::Unknown,
+        false,
+        false,
+        0,
+    );
+    assert_eq!(
+        missing_materialization.may_launch(),
+        Err(vec![
+            thala_domain::job::LaunchRefusal::PinnedSnapshotMissing
+        ])
+    );
 }
 
 #[test]
@@ -173,6 +199,58 @@ fn s7_2_stage_dispatch_holds_is_order_independent_and_ignores_decisions() {
         seq: thala_domain::ids::Seq(1),
     });
     assert_eq!(stage_dispatch_holds(&facts), before);
+}
+
+#[test]
+fn s7_2_stage_dispatch_holds_table() {
+    let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+    facts.current_runtime_instance_id = "runtime".into();
+
+    let mut same_instance = launched_job(1);
+    same_instance.current = false;
+    facts.jobs = vec![same_instance.clone()];
+    assert!(stage_dispatch_holds(&facts).contains_key(&same_instance.stage));
+
+    facts.jobs[0].state = JobState::Terminal { collected: false };
+    assert!(stage_dispatch_holds(&facts).is_empty());
+
+    let mut old_instance = launched_job(1);
+    if let JobState::Launched(envelope) = &mut old_instance.state {
+        envelope.runtime_instance_id = "old-runtime".into();
+    }
+    facts.jobs = vec![old_instance.clone()];
+    assert_eq!(
+        stage_dispatch_holds(&facts).get(&old_instance.stage),
+        Some(&DispatchHoldReason::ExitUnconfirmed(
+            old_instance.r#ref.clone()
+        ))
+    );
+
+    facts
+        .exited_process_trees
+        .insert(old_instance.r#ref.clone());
+    assert!(stage_dispatch_holds(&facts).is_empty());
+}
+
+#[test]
+fn s7_2_kept_ready_is_not_also_reported_held_for_same_stage() {
+    let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+    facts.current_runtime_instance_id = "runtime".into();
+    let mut launched = launched_job(1);
+    launched.stage = StageId::from("build");
+    facts.jobs.push(launched);
+    let pending = ready_job(2);
+    facts.jobs.push(pending.clone());
+    let actions = [NextAction::ReadyJob(ready(3))];
+    let outcome = reconcile_pending_ready(&facts, &actions, &actions);
+    assert_eq!(outcome.keep_pending, vec![pending.r#ref]);
+    assert!(outcome.supersede.is_empty());
+    assert!(outcome.dispatch.is_empty());
+    assert!(outcome.held.is_empty());
+    assert_eq!(
+        outcome.effective_actions,
+        vec![NextAction::ReadyJob(ready(2))]
+    );
 }
 
 #[test]
@@ -300,29 +378,73 @@ fn s7_2_effective_step_only_rewrites_pending_attempts() {
 proptest! {
     #[test]
     fn s7_2_reconcile_pending_ready_never_two_current_ready_per_stage(
-        ready_count in 0usize..5,
+        build_ready_count in 0usize..5,
+        review_ready_count in 0usize..5,
         capacity_wait in any::<bool>(),
         binding_matches in any::<bool>(),
+        hold_build in any::<bool>(),
+        hold_review in any::<bool>(),
     ) {
         let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
-        for attempt in 1..=ready_count {
-            let mut job = ready_job(attempt as u32);
-            job.r#ref.job = JobId::from("job-build");
-            facts.jobs.push(job);
+        facts.current_runtime_instance_id = "runtime".into();
+        for (stage, count) in [
+            (StageId::from("build"), build_ready_count),
+            (StageId::from("review"), review_ready_count),
+        ] {
+            for attempt in 1..=count {
+                let mut job = ready_job(attempt as u32);
+                job.r#ref.job = JobId::from(format!("job-{stage}-{attempt}"));
+                job.stage = stage.clone();
+                if stage == StageId::from("review") {
+                    job.persona = Persona::Reviewer;
+                }
+                facts.jobs.push(job);
+            }
         }
-        let mut binding = ready(77);
-        if !binding_matches {
-            binding.stage_contract_digest = Digest([99; 32]);
+        for (stage, hold) in [
+            (StageId::from("build"), hold_build),
+            (StageId::from("review"), hold_review),
+        ] {
+            if hold {
+                let mut launched = launched_job(1);
+                launched.r#ref.job = JobId::from(format!("launched-{stage}"));
+                launched.stage = stage;
+                facts.jobs.push(launched);
+            }
         }
+        let stages = [StageId::from("build"), StageId::from("review")];
         let actions = if capacity_wait {
             vec![NextAction::Waiting(WaitingCondition::AgentCapacity)]
         } else {
-            vec![NextAction::ReadyJob(ready(88))]
+            stages
+                .iter()
+                .map(|stage| {
+                    let mut ready = ready(88);
+                    ready.stage = stage.clone();
+                    if stage == &StageId::from("review") {
+                        ready.persona = Persona::Reviewer;
+                    }
+                    NextAction::ReadyJob(ready)
+                })
+                .collect()
         };
-        let binding_actions = vec![NextAction::ReadyJob(binding)];
+        let binding_actions = stages
+            .iter()
+            .map(|stage| {
+                let mut binding = ready(77);
+                binding.stage = stage.clone();
+                if stage == &StageId::from("review") {
+                    binding.persona = Persona::Reviewer;
+                }
+                if !binding_matches {
+                    binding.stage_contract_digest = Digest([99; 32]);
+                }
+                NextAction::ReadyJob(binding)
+            })
+            .collect::<Vec<_>>();
 
         let outcome = reconcile_pending_ready(&facts, &actions, &binding_actions);
-        prop_assert_eq!(outcome.keep_pending.len() + outcome.supersede.len(), ready_count);
+        prop_assert_eq!(outcome.keep_pending.len() + outcome.supersede.len(), build_ready_count + review_ready_count);
         for keep in &outcome.keep_pending {
             prop_assert!(!outcome.supersede.contains(keep));
         }
@@ -338,6 +460,15 @@ proptest! {
         }
         prop_assert!(resulting_ready_by_stage.values().all(|count| *count <= 1));
         prop_assert!(outcome.dispatch.iter().all(|dispatch| !outcome.held.iter().any(|(stage, _)| stage == &dispatch.stage)));
+        for stage in &stages {
+            let dispatched = outcome.dispatch.iter().any(|ready| &ready.stage == stage);
+            let kept = facts.jobs.iter().any(|job| {
+                job.current && job.state == JobState::Ready && &job.stage == stage
+                    && outcome.keep_pending.contains(&job.r#ref)
+            });
+            let held = outcome.held.iter().any(|(held_stage, _)| held_stage == stage);
+            prop_assert!(u8::from(dispatched) + u8::from(kept) + u8::from(held) <= 1);
+        }
     }
 
     #[test]

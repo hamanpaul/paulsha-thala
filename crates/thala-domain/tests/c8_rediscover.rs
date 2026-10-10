@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use thala_domain::authorization::AgentModel;
 use thala_domain::ids::JobId;
 use thala_domain::job::JobIsolation;
@@ -109,6 +110,56 @@ fn c8_pure_inspect_outcome_table() {
         ),
         (
             ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(false),
+                nonce_matches: None,
+                tree_member_count: Some(1),
+            },
+            InspectOutcome::Alive,
+        ),
+        (
+            ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(false),
+                nonce_matches: None,
+                tree_member_count: None,
+            },
+            InspectOutcome::Unreadable,
+        ),
+        (
+            ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(true),
+                nonce_matches: None,
+                tree_member_count: Some(1),
+            },
+            InspectOutcome::Unreadable,
+        ),
+        (
+            ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(true),
+                nonce_matches: Some(true),
+                tree_member_count: None,
+            },
+            InspectOutcome::Alive,
+        ),
+        (
+            ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(true),
+                nonce_matches: Some(false),
+                tree_member_count: Some(0),
+            },
+            InspectOutcome::ForeignProcess,
+        ),
+        (
+            ProcessFacts {
                 readable: false,
                 leader_present: false,
                 leader_start_time_matches: None,
@@ -120,6 +171,47 @@ fn c8_pure_inspect_outcome_table() {
     ];
     for (input, expected) in rows {
         assert_eq!(inspect_outcome(&input), expected);
+    }
+    for missing in [
+        ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: None,
+            nonce_matches: None,
+            tree_member_count: Some(0),
+        },
+        ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: Some(true),
+            nonce_matches: None,
+            tree_member_count: Some(0),
+        },
+        ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: Some(false),
+            nonce_matches: None,
+            tree_member_count: None,
+        },
+    ] {
+        assert_ne!(inspect_outcome(&missing), InspectOutcome::Exited);
+    }
+    for (tree_member_count, expected) in [
+        (Some(0), InspectOutcome::ForeignProcess),
+        (Some(1), InspectOutcome::Alive),
+        (None, InspectOutcome::Unreadable),
+    ] {
+        assert_eq!(
+            inspect_outcome(&ProcessFacts {
+                readable: true,
+                leader_present: true,
+                leader_start_time_matches: Some(false),
+                nonce_matches: None,
+                tree_member_count,
+            }),
+            expected
+        );
     }
 }
 
@@ -165,6 +257,41 @@ fn c8_rediscover_decision_exhaustive_table() {
     f.sqlite_state = Some(JobStateKind::Ready);
     f.runtime = None;
     f.sqlite_envelope = None;
+    f.runtime_dir_present = false;
+    f.launch_present = false;
+    f.inspect = None;
+    cases.push((f, RediscoverOutcome::NoAction));
+    let mut f = facts();
+    f.sqlite_state = Some(JobStateKind::Ready);
+    f.runtime = None;
+    f.sqlite_envelope = None;
+    f.runtime_dir_present = true;
+    f.launch_present = false;
+    f.inspect = None;
+    cases.push((f, RediscoverOutcome::AbandonUnlaunched));
+    let mut f = facts();
+    f.sqlite_state = None;
+    f.inspect = Some(InspectOutcome::Exited);
+    cases.push((f, RediscoverOutcome::KeepForDoctor));
+    let mut f = facts();
+    f.sqlite_state = Some(JobStateKind::Ready);
+    f.current_runtime_instance_id = "old".into();
+    f.inspect = Some(InspectOutcome::Alive);
+    cases.push((f, RediscoverOutcome::KeepForDoctor));
+    let mut f = facts();
+    f.sqlite_state = Some(JobStateKind::Launched);
+    f.current_runtime_instance_id = "old".into();
+    f.inspect = Some(InspectOutcome::Exited);
+    cases.push((f, RediscoverOutcome::ConfirmedAbsent));
+    let mut f = facts();
+    f.sqlite_state = Some(JobStateKind::Ready);
+    f.current_runtime_instance_id = "old".into();
+    f.inspect = Some(InspectOutcome::Exited);
+    cases.push((f, RediscoverOutcome::AbandonUnlaunched));
+    let mut f = facts();
+    f.sqlite_state = Some(JobStateKind::Ready);
+    f.runtime = None;
+    f.sqlite_envelope = None;
     f.launch_present = true;
     f.nonce_process_found = Some(true);
     f.inspect = None;
@@ -172,6 +299,82 @@ fn c8_rediscover_decision_exhaustive_table() {
     for (input, expected) in cases {
         assert_eq!(rediscover_decision(&input), expected);
     }
+
+    // Table 6-2 rows 2-3: orphaned runtime facts never authorize reclaiming a process.
+    let mut orphan = facts();
+    orphan.sqlite_state = None;
+    orphan.inspect = Some(InspectOutcome::Alive);
+    assert_eq!(
+        rediscover_decision(&orphan),
+        RediscoverOutcome::KeepForDoctor
+    );
+    orphan.inspect = Some(InspectOutcome::Unreadable);
+    assert_eq!(
+        rediscover_decision(&orphan),
+        RediscoverOutcome::KeepForDoctor
+    );
+    orphan.inspect = Some(InspectOutcome::ForeignProcess);
+    assert_eq!(
+        rediscover_decision(&orphan),
+        RediscoverOutcome::KeepForDoctor
+    );
+
+    // Table 6-2 row 5: a same-instance Ready job with a live envelope is adopted.
+    let mut ready_alive = facts();
+    ready_alive.sqlite_state = Some(JobStateKind::Ready);
+    ready_alive.inspect = Some(InspectOutcome::Alive);
+    assert_eq!(
+        rediscover_decision(&ready_alive),
+        RediscoverOutcome::Adopt(envelope("current"))
+    );
+
+    // Table 6-2 row 6: explicit owner confirmation resolves an unreadable launched job.
+    let mut confirmed = facts();
+    confirmed.inspect = Some(InspectOutcome::Unreadable);
+    confirmed.manual_absent_confirmed = true;
+    confirmed.terminal_present = true;
+    confirmed.terminal_parseable = true;
+    assert_eq!(
+        rediscover_decision(&confirmed),
+        RediscoverOutcome::Harvestable
+    );
+    confirmed.terminal_parseable = false;
+    assert_eq!(
+        rediscover_decision(&confirmed),
+        RediscoverOutcome::ExitedWithoutTerminal
+    );
+
+    // Table 6-2 row 10: a present but malformed terminal is treated as unavailable.
+    let mut malformed_terminal = facts();
+    malformed_terminal.terminal_present = true;
+    malformed_terminal.terminal_parseable = false;
+    assert_eq!(
+        rediscover_decision(&malformed_terminal),
+        RediscoverOutcome::ExitedWithoutTerminal
+    );
+
+    // Table 6-2 rows 13-15: the launch.json nonce scan distinguishes found, absent, unreadable.
+    let mut launch_without_envelope = facts();
+    launch_without_envelope.sqlite_state = Some(JobStateKind::Ready);
+    launch_without_envelope.runtime = None;
+    launch_without_envelope.sqlite_envelope = None;
+    launch_without_envelope.inspect = None;
+    launch_without_envelope.launch_present = true;
+    launch_without_envelope.nonce_process_found = Some(true);
+    assert_eq!(
+        rediscover_decision(&launch_without_envelope),
+        RediscoverOutcome::KeepForDoctor
+    );
+    launch_without_envelope.nonce_process_found = Some(false);
+    assert_eq!(
+        rediscover_decision(&launch_without_envelope),
+        RediscoverOutcome::AbandonUnlaunched
+    );
+    launch_without_envelope.nonce_process_found = None;
+    assert_eq!(
+        rediscover_decision(&launch_without_envelope),
+        RediscoverOutcome::KeepForDoctor
+    );
 }
 
 #[test]
@@ -310,24 +513,106 @@ fn expected_rediscover(f: &RediscoverFacts) -> RediscoverOutcome {
 
 #[test]
 fn c8_rediscover_decision_property() {
-    let mut f = facts();
-    f.current_runtime_instance_id = "old".into();
-    for inspect in [InspectOutcome::Alive, InspectOutcome::Unreadable] {
+    proptest!(|(state in prop_oneof![Just(None), Just(Some(JobStateKind::Ready)), Just(Some(JobStateKind::Launched)), Just(Some(JobStateKind::Terminal))],
+                 inspect in prop_oneof![Just(InspectOutcome::Alive), Just(InspectOutcome::Unreadable), Just(InspectOutcome::Exited), Just(InspectOutcome::ForeignProcess)],
+                 instance_matches in any::<bool>(),
+                 runtime_kind in 0u8..4,
+                 runtime_dir_present in any::<bool>(),
+                 launch_present in any::<bool>(),
+                 nonce_process_found in prop_oneof![Just(None), Just(Some(false)), Just(Some(true))],
+                 terminal_present in any::<bool>(),
+                 terminal_parseable in any::<bool>(),
+                 cancel_requested in any::<bool>(),
+                 manual_confirmed in any::<bool>())| {
+        let mut f = facts();
+        f.sqlite_state = state;
         f.inspect = Some(inspect);
-        assert_ne!(rediscover_decision(&f), RediscoverOutcome::ConfirmedAbsent);
-    }
-    f.inspect = Some(InspectOutcome::ForeignProcess);
-    assert_eq!(rediscover_decision(&f), RediscoverOutcome::ConfirmedAbsent);
+        f.runtime_dir_present = runtime_dir_present;
+        f.launch_present = launch_present;
+        f.nonce_process_found = nonce_process_found;
+        f.terminal_present = terminal_present;
+        f.terminal_parseable = terminal_parseable;
+        f.cancel_requested = cancel_requested;
+        f.manual_absent_confirmed = manual_confirmed;
+        let instance = if instance_matches { "current" } else { "old" };
+        match runtime_kind {
+            0 => {
+                f.runtime = None;
+                f.sqlite_envelope = None;
+            }
+            1 => {
+                f.runtime = Some(runtime(instance));
+                f.sqlite_envelope = None;
+            }
+            2 => {
+                f.runtime = None;
+                let mut value = envelope("current");
+                value.runtime_instance_id = instance.into();
+                f.sqlite_envelope = Some(value);
+            }
+            3 => {
+                f.runtime = Some(runtime(instance));
+                let mut value = envelope("current");
+                value.runtime_instance_id = instance.into();
+                f.sqlite_envelope = Some(value);
+            }
+            _ => unreachable!(),
+        }
+        let outcome = rediscover_decision(&f);
+        if inspect == InspectOutcome::ForeignProcess {
+            prop_assert_ne!(&outcome, &RediscoverOutcome::Reattach);
+        }
+        if inspect == InspectOutcome::Alive {
+            prop_assert_ne!(&outcome, &RediscoverOutcome::Harvestable);
+            prop_assert_ne!(&outcome, &RediscoverOutcome::ExitedWithoutTerminal);
+        }
+        if inspect == InspectOutcome::Unreadable && !manual_confirmed {
+            prop_assert_ne!(&outcome, &RediscoverOutcome::ConfirmedAbsent);
+        }
+        if !instance_matches
+            && runtime_kind != 0
+            && matches!(inspect, InspectOutcome::Alive | InspectOutcome::Unreadable)
+            && !manual_confirmed
+            && matches!(state, Some(JobStateKind::Ready | JobStateKind::Launched))
+        {
+            prop_assert_eq!(&outcome, &RediscoverOutcome::KeepForDoctor);
+        }
+        if runtime_kind != 0
+            && state == Some(JobStateKind::Launched)
+            && !instance_matches
+            && matches!(inspect, InspectOutcome::Exited | InspectOutcome::ForeignProcess)
+        {
+            prop_assert_eq!(&outcome, &RediscoverOutcome::ConfirmedAbsent);
+        }
+        if runtime_kind != 0
+            && state == Some(JobStateKind::Ready)
+            && !instance_matches
+            && matches!(inspect, InspectOutcome::Exited | InspectOutcome::ForeignProcess)
+        {
+            prop_assert_eq!(&outcome, &RediscoverOutcome::AbandonUnlaunched);
+        }
+    });
 }
 
 #[test]
 fn c8_pid_reused_tree_nonempty_or_unreadable_never_confirms_exit() {
-    let mut f = facts();
-    f.current_runtime_instance_id = "new".into();
-    for inspect in [InspectOutcome::Alive, InspectOutcome::Unreadable] {
-        f.inspect = Some(inspect);
-        assert_ne!(rediscover_decision(&f), RediscoverOutcome::ConfirmedAbsent);
-        assert_ne!(rediscover_decision(&f), RediscoverOutcome::Harvestable);
+    for (tree_member_count, expected_inspect) in [
+        (Some(1), InspectOutcome::Alive),
+        (None, InspectOutcome::Unreadable),
+    ] {
+        let inspected = inspect_outcome(&ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: Some(false),
+            nonce_matches: None,
+            tree_member_count,
+        });
+        assert_eq!(inspected, expected_inspect);
+        let mut f = facts();
+        f.sqlite_state = Some(JobStateKind::Launched);
+        f.current_runtime_instance_id = "new".into();
+        f.inspect = Some(inspected);
+        assert_eq!(rediscover_decision(&f), RediscoverOutcome::KeepForDoctor);
     }
 }
 

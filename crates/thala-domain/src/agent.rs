@@ -8,9 +8,8 @@ use crate::job::{
     JobResult, JobResultBinding, JobState, LaunchKind, LaunchRecheck, LaunchRecord, RuntimeRecord,
     TerminalRecord, WorkspaceCheckFacts,
 };
-use crate::plan::StageOutput;
 use crate::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
-use crate::skill::SkillListSnapshot;
+use crate::skill::{SkillListSnapshot, SkillValidation};
 use crate::snapshot::{SnapshotBody, SnapshotKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -21,6 +20,16 @@ pub enum HarnessKind {
     Codex,
     Claude,
     Agy,
+}
+
+impl HarnessKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -91,7 +100,7 @@ pub fn availability_inputs(
     SubscriptionAvailability {
         subscription: subscription.into(),
         agent_model: AgentModel {
-            harness: format!("{:?}", record.harness).to_lowercase(),
+            harness: record.harness.as_str().to_owned(),
             model: model.into(),
         },
         weekly_remaining_pct: quota.and_then(|q| q.weekly_remaining_pct),
@@ -163,6 +172,7 @@ pub fn merge_quota_observation(
 pub fn effective_availability(
     stored: &SubscriptionAvailability,
     now_unix: u64,
+    login_failure_valid_until_unix: Option<u64>,
 ) -> SubscriptionAvailability {
     let mut effective = stored.clone();
     if effective
@@ -176,6 +186,12 @@ pub fn effective_availability(
         effective.weekly_reset_unix = None;
         effective.five_hour_reset_unix = None;
         effective.valid_until_unix = None;
+    }
+    if effective.cli_present
+        && !effective.credential_ok
+        && login_failure_valid_until_unix.is_some_and(|until| until <= now_unix)
+    {
+        effective.credential_ok = true;
     }
     effective
 }
@@ -367,6 +383,12 @@ pub fn actual_build_from_location(f: &BuildLocationFacts) -> Option<BuildId> {
 }
 
 pub fn path_within(root: &str, path: &str) -> bool {
+    let has_drive_prefix = |value: &str| {
+        value
+            .as_bytes()
+            .get(0..2)
+            .is_some_and(|prefix| prefix[0].is_ascii_alphabetic() && prefix[1] == b':')
+    };
     if root.is_empty()
         || path.is_empty()
         || path.contains('\\')
@@ -374,14 +396,35 @@ pub fn path_within(root: &str, path: &str) -> bool {
     {
         return false;
     }
+    let root_is_absolute = root.starts_with('/');
     let root = root.trim_end_matches('/');
-    if root == "." {
-        return !path.starts_with('/') && path != ".";
+    let path_is_drive = has_drive_prefix(path);
+    if path == root {
+        return true;
     }
-    path == root
-        || path
-            .strip_prefix(root)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+    if root_is_absolute {
+        return path.starts_with('/')
+            && !path_is_drive
+            && (root.is_empty()
+                || path
+                    .strip_prefix(root)
+                    .is_some_and(|suffix| suffix.starts_with('/')));
+    }
+    if has_drive_prefix(root) {
+        return path_is_drive
+            && root[..1].eq_ignore_ascii_case(&path[..1])
+            && path
+                .strip_prefix(root)
+                .is_some_and(|suffix| suffix.starts_with('/'));
+    }
+    if path.starts_with('/') || path_is_drive {
+        return false;
+    }
+    if root == "." {
+        return true;
+    }
+    path.strip_prefix(root)
+        .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 pub fn gate_verdict_from_exit(exit: Option<i32>, findings: Vec<Finding>) -> EvidenceVerdict {
@@ -397,27 +440,25 @@ pub fn workspace_violation(
     check: Option<&WorkspaceCheckFacts>,
     registered_worktrees: &BTreeSet<String>,
 ) -> Option<FailureClass> {
-    if launch.persona != crate::persona::Persona::Builder {
-        return None;
-    }
     let Some(check) = check else {
-        return Some(FailureClass::BranchMutation);
+        return (launch.persona == crate::persona::Persona::Builder)
+            .then_some(FailureClass::BranchMutation);
     };
-    if check.head_branch != check.registered_branch
-        || check.head_commit != launch.launch_commit
-        || !check.gitdir_entry_intact
-    {
+    if !check.gitdir_entry_intact {
         return Some(FailureClass::BranchMutation);
     }
-    if check
-        .worktrees_after
-        .iter()
-        .any(|path| !launch.worktrees_before.contains(path) && !registered_worktrees.contains(path))
-    {
-        return Some(FailureClass::BranchMutation);
-    }
-    if check.seed_digests_after != launch.seed_digests {
-        return Some(FailureClass::InputMutation);
+    if launch.persona == crate::persona::Persona::Builder {
+        if check.head_branch != check.registered_branch
+            || check.head_commit != launch.launch_commit
+            || check.worktrees_after.iter().any(|path| {
+                !launch.worktrees_before.contains(path) && !registered_worktrees.contains(path)
+            })
+        {
+            return Some(FailureClass::BranchMutation);
+        }
+        if check.seed_digests_after != launch.seed_digests {
+            return Some(FailureClass::InputMutation);
+        }
     }
     None
 }
@@ -530,12 +571,16 @@ pub fn job_result_from_terminal(
                     !launch
                         .materialized_skills
                         .contains(&(name.clone(), *digest))
+                        || !pinned_skills.entries.iter().any(|entry| {
+                            entry.name == *name
+                                && entry.digest == *digest
+                                && entry.validation == SkillValidation::Valid
+                        })
                 }) || (!t.skill_usage_reported && !t.used_skills.is_empty())
                     || (!skill_usage_declared && t.skill_usage_reported)
                 {
                     invalid()
                 } else {
-                    let _ = pinned_skills;
                     JobOutcome::Completed {
                         payload: t.payload.clone().unwrap_or(serde_json::Value::Null),
                     }
@@ -569,12 +614,16 @@ pub fn harvest_acceptance(job: &Job, result: &JobResult) -> crate::job::ResultAc
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn launch_recheck_for(
     job: &Job,
     facts: &ClaimFacts,
     reservation_open: bool,
     materialization_verified: bool,
     skill_support: SkillSupport,
+    dispatch_enabled: bool,
+    skill_usage_reporting: bool,
+    now_unix: u64,
 ) -> LaunchRecheck {
     let gate = job.agent_model == AgentModel::local_gate();
     let latest_auth = facts
@@ -586,94 +635,136 @@ pub fn launch_recheck_for(
         && !facts.jobs.iter().any(|candidate| {
             candidate.stage == job.stage && candidate.r#ref.attempt > job.r#ref.attempt
         });
-    let stage = facts
-        .plan
-        .as_ref()
-        .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage));
-    let gate_stage = stage.is_some_and(|stage| {
-        !stage.outputs.is_empty()
-            && stage
-                .outputs
-                .iter()
-                .all(|output| matches!(output, StageOutput::Evidence { .. }))
-    });
-    let is_gate = gate && gate_stage;
     let authorization_applies = facts.claim.closure.is_none()
-        && (is_gate || latest_auth.allowed_agent_models.contains(&job.agent_model));
+        && (gate || latest_auth.allowed_agent_models.contains(&job.agent_model));
     let list = facts
-        .snapshots
-        .get(&SnapshotKind::SkillList)
-        .and_then(|snapshot| match &snapshot.body {
-            SnapshotBody::SkillList(list) if list.list_digest() == job.input.skill_list_digest => {
-                Some(list)
-            }
-            _ => None,
+        .adopted_skill_list
+        .as_ref()
+        .filter(|list| list.list_digest() == job.input.skill_list_digest)
+        .or_else(|| {
+            facts
+                .snapshots
+                .get(&SnapshotKind::SkillList)
+                .and_then(|snapshot| match &snapshot.body {
+                    SnapshotBody::SkillList(list)
+                        if list.list_digest() == job.input.skill_list_digest =>
+                    {
+                        Some(list)
+                    }
+                    _ => None,
+                })
         });
     let skill_required = !job.input.required_skill_digests.is_empty();
     let discovery = facts
         .snapshots
         .get(&SnapshotKind::AgentCapability)
         .and_then(|snapshot| match &snapshot.body {
-            SnapshotBody::AgentCapability { discovered, .. } => discovered.iter().find(|record| {
-                format!("{:?}", record.harness).eq_ignore_ascii_case(&job.agent_model.harness)
-            }),
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness.as_str() == job.agent_model.harness),
             _ => None,
         });
-    let availability =
-        facts
-            .snapshots
-            .get(&SnapshotKind::Quota)
-            .and_then(|snapshot| match &snapshot.body {
-                SnapshotBody::Quota(value) if value.agent_model == job.agent_model => Some(value),
-                _ => None,
-            });
-    let eligible = if is_gate {
+    let availability = facts
+        .resources
+        .subscriptions
+        .iter()
+        .find(|value| value.agent_model == job.agent_model)
+        .map(|value| {
+            effective_availability(
+                value,
+                now_unix,
+                discovery.and_then(|record| record.login_failure_valid_until_unix),
+            )
+        });
+    let eligible = if gate {
         true
     } else {
-        discovery.is_some_and(|d| {
-            d.cli_present
-                && d.login != LoginState::LoggedOut
-                && d.skill_support == skill_support
-                && (!skill_required || d.skill_support == SkillSupport::MaterializedDirectory)
-        }) && availability.is_some_and(|a| {
-            matches!(
-                decide_availability(a),
-                AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
-            )
-        })
+        dispatch_enabled
+            && discovery.is_some_and(|d| {
+                d.cli_present
+                    && (d.login != LoginState::LoggedOut
+                        || d.login_failure_valid_until_unix
+                            .is_some_and(|until| until <= now_unix))
+                    && d.available_models.contains(&job.agent_model.model)
+            })
+            && (!skill_required
+                || (skill_support == SkillSupport::MaterializedDirectory && skill_usage_reporting))
+            && availability.as_ref().is_some_and(|value| {
+                matches!(
+                    decide_availability(value),
+                    AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+                )
+            })
     };
     LaunchRecheck {
         job_current,
         authorization_applies,
         agent_model_eligible: eligible,
         reservation_valid: reservation_open,
-        pinned_snapshots_present: list.is_some() && (!skill_required || materialization_verified),
+        pinned_snapshots_present: list.is_some() && materialization_verified,
     }
 }
 
+/// Returns the availability snapshot to persist after a real job reports a quota or login failure.
+/// `observed_unix` is the harvest time; `quota_reading` supplies provider retry/reset values. Auth
+/// also requires the caller to persist LoggedOut and its expiry in the DiscoveryRecord snapshot.
 pub fn quota_after_job(
     prev: &SubscriptionAvailability,
     outcome: &JobOutcome,
     markers: &BTreeSet<FailureMarker>,
+    observed_unix: u64,
+    quota_reading: Option<&QuotaReading>,
 ) -> Option<SubscriptionAvailability> {
     let mut updated = prev.clone();
     match outcome {
         JobOutcome::Completed { .. } => return None,
         JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted) => {
-            updated.weekly_remaining_pct = Some(0)
+            updated.weekly_remaining_pct = Some(0);
+            updated.weekly_reset_unix = quota_reading.and_then(|reading| reading.weekly_reset_unix);
+            updated.observed_unix = Some(observed_unix);
+            updated.valid_until_unix = Some(
+                quota_reading
+                    .map(|reading| observation_valid_until(observed_unix, reading))
+                    .unwrap_or_else(|| observed_unix.saturating_add(3600)),
+            );
         }
-        JobOutcome::Failed(FailureClass::WeeklyQuotaLow) => updated.weekly_remaining_pct = Some(9),
+        JobOutcome::Failed(FailureClass::WeeklyQuotaLow) => {
+            updated.weekly_remaining_pct = Some(9);
+            updated.weekly_reset_unix = quota_reading.and_then(|reading| reading.weekly_reset_unix);
+            updated.observed_unix = Some(observed_unix);
+            updated.valid_until_unix = Some(
+                quota_reading
+                    .map(|reading| observation_valid_until(observed_unix, reading))
+                    .unwrap_or_else(|| observed_unix.saturating_add(3600)),
+            );
+        }
         JobOutcome::Failed(FailureClass::RateLimited)
             if markers.contains(&FailureMarker::RateLimited) =>
         {
-            return None
+            let retry_after = quota_reading
+                .and_then(|reading| reading.rate_limited_retry_after_secs)
+                .unwrap_or(3600);
+            updated.rate_limited_retry_after_secs = Some(retry_after);
+            updated.observed_unix = Some(observed_unix);
+            updated.valid_until_unix = Some(observed_unix.saturating_add(retry_after));
         }
         JobOutcome::Failed(FailureClass::ModelUnavailable)
             if markers.contains(&FailureMarker::FiveHourExhausted) =>
         {
-            updated.five_hour_exhausted = true
+            updated.five_hour_exhausted = true;
+            updated.five_hour_reset_unix =
+                quota_reading.and_then(|reading| reading.five_hour_reset_unix);
+            updated.observed_unix = Some(observed_unix);
+            updated.valid_until_unix = Some(
+                quota_reading
+                    .map(|reading| observation_valid_until(observed_unix, reading))
+                    .unwrap_or_else(|| observed_unix.saturating_add(3600)),
+            );
         }
-        JobOutcome::Failed(FailureClass::Auth) => return None,
+        JobOutcome::Failed(FailureClass::Auth) => {
+            updated.credential_ok = false;
+            updated.observed_unix = Some(observed_unix);
+        }
         _ => return None,
     }
     if updated == *prev {
@@ -683,6 +774,8 @@ pub fn quota_after_job(
     }
 }
 
+/// `Timeout` means the caller has already selected the timed-out current jobs using its clock;
+/// this pure selector has no clock input and returns every current launched job for that reason.
 pub fn cancel_targets(facts: &ClaimFacts, reason: CancelReason) -> Vec<JobRef> {
     let latest_auth = facts
         .latest_authorization

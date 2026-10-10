@@ -189,7 +189,7 @@ pub fn decision_for_answer(
             })
         }
         (Q::ResolveBlocked(reason), AnswerRecord::Approve) => Ok(DecisionKind::BlockedResolved {
-            reason_resolved: blocked_reason_resolution(reason).into(),
+            reason_resolved: blocked_reason_resolution(reason),
         }),
         (
             Q::FindingDisposition { evidence, finding },
@@ -210,23 +210,8 @@ pub fn decision_for_answer(
     }
 }
 
-fn blocked_reason_resolution(reason: &crate::next_step::BlockedReason) -> &'static str {
-    use crate::next_step::BlockedReason as B;
-    match reason {
-        B::SpecContradiction(_) => "規格衝突已排除",
-        B::DefinitionUnresolved(_) => "定義問題已處理",
-        B::JobRecoveryBlocked(_) => "工作結果阻擋已處理",
-        B::InputManifestUnavailable => "輸入清單問題已處理",
-        B::AdversarialReviewExhausted { .. } => "對抗審查限制已處理",
-        B::RetryExhausted(_) => "重試限制已處理",
-        B::AuthorizationInsufficient(_) => "授權問題已處理",
-        B::NoEligibleAgentModel => "agent model 可用性已恢復",
-        B::BudgetExhausted(_) => "budget 限制已處理",
-        B::MergeResultMismatch(_) => "合併結果差異已排除",
-        B::RequiredSkillInvalid { .. } => "必要 skill 已修復",
-        B::RequiredSkillMissing { .. } => "必要 skill 已補齊",
-        B::NoLegalPath { .. } => "可執行路徑已確認",
-    }
+fn blocked_reason_resolution(reason: &crate::next_step::BlockedReason) -> String {
+    crate::projection::blocked_label(reason)
 }
 
 #[cfg(test)]

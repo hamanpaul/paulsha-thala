@@ -768,6 +768,8 @@ impl Display for NonEmptyString {
 pub enum DomainError {
     #[error("必要文字不可為空")]
     EmptyString,
+    #[error("claim id 含不允許的字元")]
+    InvalidClaimId,
     #[error("budget scope 與 owner 不一致")]
     BudgetScopeOwnerMismatch,
     #[error("agent＋model 清單含重複項")]

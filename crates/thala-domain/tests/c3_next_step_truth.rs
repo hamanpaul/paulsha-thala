@@ -700,6 +700,18 @@ fn c3_1206_legal_repair_present() {
 
 fn failed_stage_facts(class: FailureClass, stage_id: &str, model: AgentModel) -> common::Fixture {
     let mut fixture = fixture();
+    if stage_id == "unit-gate" {
+        let stage = fixture
+            .facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from(stage_id))
+            .unwrap();
+        stage.outputs.push(thala_domain::plan::StageOutput::Review);
+    }
     ensure_claim_budget(&mut fixture.facts);
     fixture.facts.authorization.independence =
         thala_domain::authorization::IndependenceRequirement::None;
@@ -849,19 +861,8 @@ fn c3_1306_mechanical_failure_not_blocked() {
     assert!(!semantic.is_empty(), "fixture enumerates Semantic classes");
 
     for class in mechanical {
-        let stage_id = if matches!(class.recovery(), Recovery::Reassign) {
-            "review"
-        } else {
-            "unit-gate"
-        };
-        let mut fixture = failed_stage_facts(class, stage_id, builder_model());
-        if stage_id == "review" {
-            fixture.facts.evidence.retain(|evidence| {
-                !evidence
-                    .criteria
-                    .contains(&AcceptanceCriterionId::from("AC-2"))
-            });
-        }
+        let stage_id = "unit-gate";
+        let fixture = failed_stage_facts(class, stage_id, builder_model());
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let job = fixture
@@ -890,16 +891,10 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     if next.stage == job.stage && next.agent_model != job.agent_model
             ))),
             Recovery::Wait(WaitKind::RateLimit) => {
-                let mut rate_limited = common::fixture();
-                ensure_claim_budget(&mut rate_limited.facts);
-                rate_limited.facts.evidence.retain(|evidence| {
-                    !evidence
-                        .criteria
-                        .contains(&AcceptanceCriterionId::from("AC-2"))
-                });
+                let mut rate_limited = failed_stage_facts(class, "unit-gate", builder_model());
                 rate_limited.facts.resources.subscriptions = vec![SubscriptionAvailability {
                     subscription: "fixture-rate-limited".into(),
-                    agent_model: reviewer_model(),
+                    agent_model: builder_model(),
                     weekly_remaining_pct: Some(80),
                     five_hour_exhausted: false,
                     rate_limited_retry_after_secs: Some(30),
@@ -943,7 +938,7 @@ fn c3_1306_mechanical_failure_not_blocked() {
     }
 
     for class in semantic {
-        let fixture = failed_stage_facts(class, "unit-gate", AgentModel::local_gate());
+        let fixture = failed_stage_facts(class, "unit-gate", builder_model());
         let derivation = assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
         let step = continue_step(&derivation);
         let semantic_reference = JobRef {
@@ -968,7 +963,7 @@ fn c3_1306_mechanical_failure_not_blocked() {
                 agent_model,
                 reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
                 ..
-            } if agent_model == &AgentModel::local_gate() && failed_attempt == &semantic_reference
+            } if agent_model == &builder_model() && failed_attempt == &semantic_reference
         )));
     }
 }

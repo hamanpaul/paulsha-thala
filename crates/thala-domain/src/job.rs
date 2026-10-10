@@ -88,15 +88,16 @@ pub fn stage_required_skill_digests(
 }
 
 /// M3 preserves explicit pins while retiring digests that were resolved from names at adoption.
+/// As with `stage_required_skill_digests`, unresolved names are returned as a domain error.
 pub fn stage_required_skill_digests_with_adopted(
     stage: &Stage,
     latest: &SkillListSnapshot,
     adopted: Option<&SkillListSnapshot>,
-) -> BTreeSet<Digest> {
+) -> Result<BTreeSet<Digest>, DomainError> {
     if adopted.is_none() {
-        return stage_required_skill_digests(stage, latest)
-            .unwrap_or_else(|_| stage.required_skill_digests.clone());
+        return stage_required_skill_digests(stage, latest);
     }
+    let resolved = resolve_required_skills(&stage.required_skill_names, latest)?;
     let current_names: BTreeSet<Digest> = stage
         .required_skill_names
         .iter()
@@ -122,13 +123,14 @@ pub fn stage_required_skill_digests_with_adopted(
                 .map(|entry| entry.digest)
         })
         .collect();
-    stage
+    Ok(stage
         .required_skill_digests
         .iter()
         .copied()
         .filter(|digest| latest_digests.contains(digest) || !adopted_name_digests.contains(digest))
         .chain(current_names)
-        .collect()
+        .chain(resolved)
+        .collect())
 }
 
 pub fn input_manifest_covers_stage(
@@ -146,7 +148,7 @@ pub(crate) fn input_manifest_covers_stage_with_adopted(
     adopted: Option<&SkillListSnapshot>,
 ) -> Result<(), DomainError> {
     crate::plan::resolve_required_skills(&stage.required_skill_names, list)?;
-    for digest in &stage_required_skill_digests_with_adopted(stage, list, adopted) {
+    for digest in &stage_required_skill_digests_with_adopted(stage, list, adopted)? {
         if !manifest.required_skill_digests.contains(digest) {
             let name = list
                 .entries
@@ -589,35 +591,28 @@ pub fn inspect_outcome(facts: &ProcessFacts) -> InspectOutcome {
     if !facts.readable {
         return InspectOutcome::Unreadable;
     }
-    let Some(tree_members) = facts.tree_member_count else {
-        return InspectOutcome::Unreadable;
-    };
     if !facts.leader_present {
-        return if tree_members == 0 {
-            InspectOutcome::Exited
-        } else {
-            InspectOutcome::Alive
+        return match facts.tree_member_count {
+            Some(0) => InspectOutcome::Exited,
+            Some(_) => InspectOutcome::Alive,
+            None => InspectOutcome::Unreadable,
         };
     }
     match facts.leader_start_time_matches {
         None => InspectOutcome::Unreadable,
-        Some(false) => {
-            if tree_members == 0 {
-                InspectOutcome::ForeignProcess
-            } else {
-                InspectOutcome::Alive
-            }
-        }
+        Some(false) => match facts.tree_member_count {
+            Some(0) => InspectOutcome::ForeignProcess,
+            Some(_) => InspectOutcome::Alive,
+            None => InspectOutcome::Unreadable,
+        },
         Some(true) => match facts.nonce_matches {
             None => InspectOutcome::Unreadable,
             Some(true) => InspectOutcome::Alive,
-            Some(false) => {
-                if tree_members == 0 {
-                    InspectOutcome::ForeignProcess
-                } else {
-                    InspectOutcome::Alive
-                }
-            }
+            Some(false) => match facts.tree_member_count {
+                Some(0) => InspectOutcome::ForeignProcess,
+                Some(_) => InspectOutcome::Alive,
+                None => InspectOutcome::Unreadable,
+            },
         },
     }
 }
@@ -871,6 +866,8 @@ pub fn launch_capacity_ok(
             return false;
         }
     }
+    // The caller sets `own_worktree_created` for jobs that do not need a worktree; this selector
+    // has no separate `needs_worktree` input by design.
     own_worktree_created || usage.live_worktrees.saturating_add(1) <= worktree_capacity
 }
 
@@ -899,10 +896,11 @@ pub fn stage_dispatch_holds(
             continue;
         };
         if facts.exited_process_trees.contains(&job.r#ref)
-            || matches!(
-                liveness(envelope, &facts.current_runtime_instance_id),
-                Liveness::Impossible(_)
-            )
+            || (envelope.runtime_instance_id == facts.current_runtime_instance_id
+                && matches!(
+                    liveness(envelope, &facts.current_runtime_instance_id),
+                    Liveness::Impossible(_)
+                ))
         {
             continue;
         }
@@ -970,17 +968,6 @@ pub fn reconcile_pending_ready(
     let mut effective_actions = actions.to_vec();
     for action in actions {
         let A::ReadyJob(ready) = action else { continue };
-        if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
-            held.push((stage.clone(), reason.clone()));
-            for effective in &mut effective_actions {
-                if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
-                    *effective = A::Waiting(W::RunningJob(match reason {
-                        DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
-                    }));
-                }
-            }
-            continue;
-        }
         if let Some(job) = ready_jobs
             .iter()
             .find(|j| j.stage == ready.stage && keep_pending.contains(&j.r#ref))
@@ -992,9 +979,20 @@ pub fn reconcile_pending_ready(
                     }
                 }
             }
-        } else {
-            dispatch.push(ready.clone());
+            continue;
         }
+        if let Some((stage, reason)) = holds.get_key_value(&ready.stage) {
+            held.push((stage.clone(), reason.clone()));
+            for effective in &mut effective_actions {
+                if matches!(effective, A::ReadyJob(x) if x.stage == ready.stage) {
+                    *effective = A::Waiting(W::RunningJob(match reason {
+                        DispatchHoldReason::ExitUnconfirmed(r) => r.clone(),
+                    }));
+                }
+            }
+            continue;
+        }
+        dispatch.push(ready.clone());
     }
     PendingReadyOutcome {
         dispatch,

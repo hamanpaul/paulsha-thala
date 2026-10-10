@@ -552,15 +552,19 @@ pub struct SubmitRecord {
 }
 
 pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
-    if record.claim.0.is_empty()
-        || !record
-            .claim
-            .0
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        || record.spec.acceptance_criteria.is_empty()
-    {
+    if record.claim.0.is_empty() {
         return Err(DomainError::EmptyString);
+    }
+    if !record
+        .claim
+        .0
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(DomainError::InvalidClaimId);
+    }
+    if record.spec.acceptance_criteria.is_empty() {
+        return Err(DomainError::CandidateChecksInvalid);
     }
     Ok(())
 }
@@ -677,7 +681,7 @@ fn action_label(action: &NextAction) -> String {
     }
 }
 
-fn blocked_label(reason: &BlockedReason) -> String {
+pub(crate) fn blocked_label(reason: &BlockedReason) -> String {
     match reason {
         BlockedReason::SpecContradiction(_) => "spec 定義需要釐清".into(),
         BlockedReason::DefinitionUnresolved(_) => "spec 定義尚未解決".into(),

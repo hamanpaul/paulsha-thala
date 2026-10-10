@@ -1,26 +1,37 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::agent::{
-    actual_build_from_location, availability_inputs, effective_availability,
+    actual_build_from_location, availability_inputs, cancel_targets, effective_availability,
     gate_verdict_from_exit, job_result_from_terminal, merge_discovery, merge_quota_observation,
-    observation_valid_until, path_within, workspace_violation, BuildInputKind, BuildLocationFacts,
-    DiscoveryRecord, DiscoverySignalKind, ExecutedArtifact, GateRunnerKind, LoginState,
-    QuotaReading, SkillSupport,
+    observation_valid_until, path_within, quota_after_job, workspace_violation, BuildInputKind,
+    BuildLocationFacts, DiscoveryRecord, DiscoverySignalKind, ExecutedArtifact, FailureMarker,
+    GateRunnerKind, LoginState, QuotaReading, SkillSupport,
 };
 use thala_domain::authorization::AgentModel;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+use thala_domain::closure::Closure;
 use thala_domain::digest::Digest;
 use thala_domain::evidence::{EvidenceVerdict, Finding, FindingDisposition};
 use thala_domain::gate::GateIdentity;
-use thala_domain::ids::{BuildId, ClaimId, CommitId, JobId, Seq, StageId, TreeId};
+use thala_domain::ids::{
+    BudgetId, BuildId, ClaimId, CommitId, DecisionId, JobId, NonEmptyString, Seq, StageId, TreeId,
+};
 use thala_domain::job::{
     CancelIntent, CancelReason, FailureClass, JobIsolation, JobOutcome, JobRef, LaunchKind,
     LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord, Shell, TerminalRecord,
     WorkspaceCheckFacts,
 };
+use thala_domain::next_step::{derive_next_step, Derivation};
 use thala_domain::persona::Persona;
+use thala_domain::ports::DeterministicFallback;
+use thala_domain::projection::{
+    derived_view_for, events_page_is_gapless, notification_event_id, validate_submit,
+    MonitorCursor, NotificationKind, NotificationRecord, SubmitRecord,
+};
 use thala_domain::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
-use thala_domain::skill::SkillListSnapshot;
+use thala_domain::skill::{SkillListEntry, SkillListSnapshot, SkillValidation};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
 
 fn model() -> AgentModel {
     AgentModel {
@@ -251,9 +262,168 @@ fn s17_2_merge_discovery_and_expiry_table() {
         AvailabilityDecision::UnavailableDoctor
     );
 
-    let effective = effective_availability(&merged, 130);
+    let effective = effective_availability(&merged, 130, None);
     assert_eq!(effective.rate_limited_retry_after_secs, None);
     assert_eq!(effective.weekly_remaining_pct, None);
+}
+
+#[test]
+fn effective_availability_expires_login_failure_at_its_deadline() {
+    let mut logged_out = availability();
+    logged_out.credential_ok = false;
+    let before = effective_availability(&logged_out, 129, Some(130));
+    assert!(!before.credential_ok);
+    let expired = effective_availability(&logged_out, 130, Some(130));
+    assert!(expired.credential_ok);
+    assert!(!effective_availability(&logged_out, 130, None).credential_ok);
+    logged_out.cli_present = false;
+    assert!(!effective_availability(&logged_out, 130, Some(130)).credential_ok);
+}
+
+#[test]
+fn quota_after_job_writes_expiring_quota_and_auth_observations() {
+    let previous = availability();
+    let weekly = QuotaReading {
+        weekly_remaining_pct: Some(0),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        weekly_reset_unix: Some(500),
+        five_hour_reset_unix: None,
+    };
+    let exhausted = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
+        &BTreeSet::new(),
+        120,
+        Some(&weekly),
+    )
+    .unwrap();
+    assert_eq!(exhausted.weekly_remaining_pct, Some(0));
+    assert_eq!(exhausted.observed_unix, Some(120));
+    assert_eq!(exhausted.valid_until_unix, Some(500));
+
+    let low = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::WeeklyQuotaLow),
+        &BTreeSet::new(),
+        121,
+        Some(&weekly),
+    )
+    .unwrap();
+    assert_eq!(low.weekly_remaining_pct, Some(9));
+    assert_eq!(low.observed_unix, Some(121));
+    assert_eq!(low.valid_until_unix, Some(500));
+
+    let limited = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::RateLimited),
+        &BTreeSet::from([FailureMarker::RateLimited]),
+        122,
+        Some(&QuotaReading {
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: Some(45),
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+        }),
+    )
+    .unwrap();
+    assert_eq!(limited.rate_limited_retry_after_secs, Some(45));
+    assert_eq!(limited.observed_unix, Some(122));
+    assert_eq!(limited.valid_until_unix, Some(167));
+
+    let five_hour = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::ModelUnavailable),
+        &BTreeSet::from([FailureMarker::FiveHourExhausted]),
+        123,
+        Some(&QuotaReading {
+            weekly_remaining_pct: None,
+            five_hour_exhausted: true,
+            rate_limited_retry_after_secs: None,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: Some(300),
+        }),
+    )
+    .unwrap();
+    assert!(five_hour.five_hour_exhausted);
+    assert_eq!(five_hour.observed_unix, Some(123));
+    assert_eq!(five_hour.valid_until_unix, Some(300));
+
+    let auth = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::Auth),
+        &BTreeSet::new(),
+        124,
+        None,
+    )
+    .unwrap();
+    assert!(!auth.credential_ok);
+    assert_eq!(auth.observed_unix, Some(124));
+    assert_eq!(
+        quota_after_job(
+            &previous,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            &BTreeSet::new(),
+            125,
+            None,
+        ),
+        None
+    );
+}
+
+#[test]
+fn cancel_targets_table_selects_only_matching_launched_jobs() {
+    let mut facts = ClaimFactsBuilder::t0();
+    let make_launched = |mut job: thala_domain::job::Job, id: &str, model: AgentModel, current| {
+        job.r#ref.job = JobId::from(id);
+        job.agent_model = model;
+        job.current = current;
+        job.state = thala_domain::job::JobState::Launched(RuntimeEnvelope {
+            runtime_instance_id: "runtime".into(),
+            pid: 7,
+            process_start_time: 8,
+            process_group_id: 7,
+            nonce: format!("nonce-{id}"),
+        });
+        job
+    };
+    let source = facts.jobs[0].clone();
+    let current = make_launched(source.clone(), "cancel-current", model(), true);
+    let stale = make_launched(source.clone(), "cancel-stale", model(), false);
+    let gate = make_launched(source, "cancel-gate", AgentModel::local_gate(), true);
+    facts.jobs = vec![current.clone(), stale.clone(), gate.clone()];
+
+    let mut timeout_expected = vec![current.r#ref.clone(), gate.r#ref.clone()];
+    timeout_expected.sort();
+    assert_eq!(
+        cancel_targets(&facts, CancelReason::Timeout),
+        timeout_expected
+    );
+    assert_eq!(
+        cancel_targets(&facts, CancelReason::StaleAttempt),
+        vec![stale.r#ref.clone()]
+    );
+
+    facts.authorization.cancel_running_on_tighten = true;
+    facts.authorization.allowed_agent_models.clear();
+    assert_eq!(
+        cancel_targets(&facts, CancelReason::AuthorizationTightened),
+        vec![current.r#ref.clone(), stale.r#ref.clone()]
+    );
+
+    facts.claim.closure = Some(Closure::Reject {
+        reason: NonEmptyString::new("rejected").unwrap(),
+        decided_by: DecisionId::from("decision-cancel"),
+    });
+    let mut rejected_expected = vec![current.r#ref, stale.r#ref, gate.r#ref];
+    rejected_expected.sort();
+    assert_eq!(
+        cancel_targets(&facts, CancelReason::ClaimRejected),
+        rejected_expected
+    );
 }
 
 #[test]
@@ -318,6 +488,57 @@ fn c4_1302_gate_runner_artifact_rules_table() {
     let mut outside = good.clone();
     outside.executed_artifacts.as_mut().unwrap()[0].path = "../outside/test".into();
     assert_eq!(actual_build_from_location(&outside), None);
+
+    for mutate in [
+        |facts: &mut BuildLocationFacts| facts.cwd_in_worktree = false,
+        |facts: &mut BuildLocationFacts| facts.worktree_fresh_at_launch = false,
+        |facts: &mut BuildLocationFacts| facts.tracked_matches_baseline = false,
+    ] {
+        let mut rejected = good.clone();
+        mutate(&mut rejected);
+        assert_eq!(actual_build_from_location(&rejected), None);
+    }
+
+    let mut mutating = good.clone();
+    mutating.mutating_job = true;
+    mutating.tracked_matches_baseline = false;
+    mutating.head_tree = Some(TreeId::from("changed-by-builder"));
+    assert!(actual_build_from_location(&mutating).is_some());
+
+    let mut runner_missing = good.clone();
+    runner_missing.runner = None;
+    assert_eq!(actual_build_from_location(&runner_missing), None);
+    let mut artifacts_missing = good.clone();
+    artifacts_missing.executed_artifacts = None;
+    assert_eq!(actual_build_from_location(&artifacts_missing), None);
+    let mut empty_success = good.clone();
+    empty_success.executed_artifacts = Some(Vec::new());
+    assert_eq!(actual_build_from_location(&empty_success), None);
+    let mut build_result_missing = good.clone();
+    build_result_missing.gate_build_succeeded = None;
+    assert_eq!(actual_build_from_location(&build_result_missing), None);
+    let mut failed_with_artifact = good.clone();
+    failed_with_artifact.gate_build_succeeded = Some(false);
+    assert_eq!(actual_build_from_location(&failed_with_artifact), None);
+    let mut same_uid_scan_hit = good.clone();
+    same_uid_scan_hit.artifacts_verified = Some(false);
+    assert_eq!(actual_build_from_location(&same_uid_scan_hit), None);
+
+    let mut harness_with_gate_fields = good.clone();
+    harness_with_gate_fields.gate_job = false;
+    assert_eq!(actual_build_from_location(&harness_with_gate_fields), None);
+
+    let mut no_candidate = good.clone();
+    no_candidate.input = BuildInputKind::NoCandidate;
+    assert_eq!(actual_build_from_location(&no_candidate), None);
+    let mut ship_candidate = good.clone();
+    ship_candidate.input = BuildInputKind::ShipCandidate;
+    assert_eq!(
+        actual_build_from_location(&ship_candidate),
+        Some(BuildId::of_integration_tree(&TreeId::from(
+            "candidate-tree"
+        )))
+    );
 
     let mut changed = good.clone();
     changed.executed_artifacts.as_mut().unwrap()[0].unchanged_after_run = false;
@@ -406,19 +627,36 @@ fn path_within_is_component_aware_and_rejects_parent_segments() {
     assert!(path_within("/work/tree", "/work/tree"));
     assert!(!path_within("/work/tree", "/work/tree-other/src.rs"));
     assert!(!path_within("/work/tree", "/work/tree/../outside"));
+    assert!(path_within(".", "tests/gate.py"));
+    for path in [
+        "C:/outside/gate.py",
+        "C:gate.py",
+        "\\\\server\\share\\gate.py",
+    ] {
+        assert!(!path_within(".", path), "path={path}");
+        let mut worktree_exec = build_location();
+        worktree_exec.runner = Some(GateRunnerKind::WorktreeExec);
+        worktree_exec.executed_artifacts.as_mut().unwrap()[0].path = path.into();
+        worktree_exec.gate_build_succeeded = None;
+        assert_eq!(
+            actual_build_from_location(&worktree_exec),
+            None,
+            "path={path}"
+        );
+    }
 }
 
 #[test]
-fn f_t6_terminal_identity_is_checked_before_timeout() {
+fn job_result_unparseable_terminal_checked_before_timed_out() {
     let launch = launch(LaunchKind::Harness);
     let runtime = make_runtime_record(&launch);
-    let mut terminal = terminal(&launch);
-    terminal.timed_out = true;
-    terminal.nonce = "wrong-nonce".into();
+    let mut terminal_record = terminal(&launch);
+    terminal_record.timed_out = true;
+    terminal_record.nonce = "wrong-nonce".into();
     let result = job_result_from_terminal(
         &launch,
         &runtime,
-        Some(&terminal),
+        Some(&terminal_record),
         None,
         &SkillListSnapshot {
             entries: Vec::new(),
@@ -433,6 +671,165 @@ fn f_t6_terminal_identity_is_checked_before_timeout() {
     assert_eq!(
         result.outcome,
         JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+
+    for mutate in [
+        |terminal: &mut TerminalRecord| terminal.format_version = 2,
+        |terminal: &mut TerminalRecord| terminal.job.attempt += 1,
+        |terminal: &mut TerminalRecord| terminal.runtime_instance_id.push_str("-wrong"),
+        |terminal: &mut TerminalRecord| terminal.nonce.push_str("-wrong"),
+    ] {
+        let mut invalid = terminal(&launch);
+        invalid.timed_out = true;
+        mutate(&mut invalid);
+        assert_eq!(
+            result_for(
+                &launch,
+                &runtime,
+                Some(&invalid),
+                None,
+                &BTreeSet::new(),
+                true,
+                &[]
+            )
+            .outcome,
+            JobOutcome::Failed(FailureClass::OutputInvalid)
+        );
+    }
+}
+
+#[test]
+fn s11_3_envelope_wire_round_trip_and_deny_unknown_fields() {
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: "runtime-wire".into(),
+        pid: 7,
+        process_start_time: 11,
+        process_group_id: 7,
+        nonce: "nonce-wire".into(),
+    };
+    let wire = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RuntimeEnvelope>(wire.clone()).unwrap(),
+        envelope
+    );
+    let mut unknown = wire;
+    unknown["unexpected"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<RuntimeEnvelope>(unknown).is_err());
+}
+
+#[test]
+fn s15_notification_event_id_stable() {
+    let id = notification_event_id(
+        NotificationKind::LaunchRefused,
+        Some(ClaimId::from("claim-notification")),
+        Seq(12),
+        3,
+        MonitorCursor(90),
+    );
+    assert_eq!(
+        id,
+        notification_event_id(
+            NotificationKind::LaunchRefused,
+            Some(ClaimId::from("claim-notification")),
+            Seq(12),
+            3,
+            MonitorCursor(90),
+        )
+    );
+    assert_ne!(
+        id,
+        notification_event_id(
+            NotificationKind::LaunchRefused,
+            Some(ClaimId::from("claim-notification")),
+            Seq(12),
+            3,
+            MonitorCursor(91),
+        )
+    );
+}
+
+#[test]
+fn s15_events_page_gapless_rule() {
+    let event = |cursor| NotificationRecord {
+        cursor: MonitorCursor(cursor),
+        event_id: format!("event-{cursor}"),
+        claim: None,
+        kind: NotificationKind::NextStepChanged,
+        facts_seq: Seq(cursor as u64),
+        created_at_core: Some(cursor as u64),
+    };
+    assert!(events_page_is_gapless(
+        MonitorCursor(10),
+        &[event(12), event(20), event(34)]
+    ));
+    assert!(!events_page_is_gapless(
+        MonitorCursor(10),
+        &[event(12), event(12)]
+    ));
+    assert!(!events_page_is_gapless(MonitorCursor(12), &[event(12)]));
+    assert!(!events_page_is_gapless(
+        MonitorCursor(10),
+        &[event(15), event(14)]
+    ));
+}
+
+#[test]
+fn derived_view_for_uses_effective_step_and_claim_facts() {
+    let facts = ClaimFactsBuilder::t0();
+    let git = facts_git_for_test(&facts);
+    let derivation = derive_next_step(&facts, &git, &DeterministicFallback);
+    let Derivation::Continue(step) = derivation else {
+        panic!("fixture should remain open");
+    };
+    let view = derived_view_for(&step, &facts, &facts.workflow, 1234);
+    assert_eq!(view.claim, facts.claim.id);
+    assert_eq!(view.facts_seq, facts.observed_seq);
+    assert_eq!(view.derived_unix, 1234);
+    assert_eq!(view.closed, facts.claim.closure.is_some());
+    assert_eq!(view.rendered.actions.len(), step.actions().len());
+}
+
+#[test]
+fn validate_submit_reports_specific_invalid_fields() {
+    let facts = ClaimFactsBuilder::t0();
+    let budget = Budget::new(
+        BudgetId::from("submit-budget"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(10),
+    )
+    .unwrap();
+    let record = SubmitRecord {
+        claim: facts.claim.id.clone(),
+        issue: None,
+        repo: facts.claim.repo.to_string(),
+        target_branch: facts.claim.target_branch.to_string(),
+        spec: facts.spec,
+        authorization: facts.authorization,
+        budget,
+        workflow: facts.workflow.kind,
+    };
+    assert_eq!(validate_submit(&record), Ok(()));
+
+    let mut empty_claim = record.clone();
+    empty_claim.claim = ClaimId::from("");
+    assert_eq!(
+        validate_submit(&empty_claim),
+        Err(thala_domain::ids::DomainError::EmptyString)
+    );
+
+    let mut invalid_claim = record.clone();
+    invalid_claim.claim = ClaimId::from("claim/invalid");
+    assert_eq!(
+        validate_submit(&invalid_claim),
+        Err(thala_domain::ids::DomainError::InvalidClaimId)
+    );
+
+    let mut missing_acceptance = record;
+    missing_acceptance.spec.acceptance_criteria.clear();
+    assert_eq!(
+        validate_submit(&missing_acceptance),
+        Err(thala_domain::ids::DomainError::CandidateChecksInvalid)
     );
 }
 
@@ -533,6 +930,65 @@ fn workspace_violation_fails_closed_for_missing_builder_check() {
 }
 
 #[test]
+fn workspace_gitdir_entry_is_checked_for_every_worktree_persona() {
+    for persona in [Persona::Reviewer, Persona::Planner] {
+        let mut launch = launch(LaunchKind::Harness);
+        launch.persona = persona;
+        let mut check = terminal(&launch).workspace_check.unwrap();
+        check.gitdir_entry_intact = false;
+        assert_eq!(
+            workspace_violation(&launch, Some(&check), &BTreeSet::new()),
+            Some(FailureClass::BranchMutation)
+        );
+
+        let runtime = make_runtime_record(&launch);
+        let mut terminal = terminal(&launch);
+        terminal.workspace_check = Some(check);
+        assert_eq!(
+            result_for(
+                &launch,
+                &runtime,
+                Some(&terminal),
+                None,
+                &BTreeSet::new(),
+                true,
+                &[]
+            )
+            .outcome,
+            JobOutcome::Failed(FailureClass::BranchMutation)
+        );
+    }
+
+    let mut gate_launch = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([4; 32])),
+        command: "cargo test".into(),
+        required_environment: "".into(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    gate_launch.persona = Persona::Reviewer;
+    let runtime = make_runtime_record(&gate_launch);
+    let mut terminal = terminal(&gate_launch);
+    terminal
+        .workspace_check
+        .as_mut()
+        .unwrap()
+        .gitdir_entry_intact = false;
+    assert_eq!(
+        result_for(
+            &gate_launch,
+            &runtime,
+            Some(&terminal),
+            None,
+            &BTreeSet::new(),
+            false,
+            &[]
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::BranchMutation)
+    );
+}
+
+#[test]
 fn snapshot_m1_agent_capability_and_quota_json_round_trip_id_unchanged() {
     let capability = Snapshot::new(
         SnapshotKind::AgentCapability,
@@ -619,6 +1075,82 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         result_for(&harness, &runtime, None, None, &empty, true, &[]).outcome,
         JobOutcome::Failed(FailureClass::ProcessCrash)
     );
+
+    let gate = launch(LaunchKind::Gate {
+        gate: GateIdentity(Digest([6; 32])),
+        command: "cargo test".into(),
+        required_environment: "".into(),
+        runner: Some(GateRunnerKind::CargoTest),
+    });
+    let gate_runtime = make_runtime_record(&gate);
+    let mut contradictory_gate = terminal(&gate);
+    contradictory_gate.build_location = Some(BuildLocationFacts {
+        gate_build_succeeded: Some(false),
+        ..build_location()
+    });
+    assert_eq!(
+        result_for(
+            &gate,
+            &gate_runtime,
+            Some(&contradictory_gate),
+            None,
+            &empty,
+            false,
+            &[]
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::OutputInvalid)
+    );
+
+    let skill_digest = Digest([5; 32]);
+    let skill = SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "required-skill".into(),
+            description: "required fixture".into(),
+            digest: skill_digest,
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    };
+    let mut skilled = launch(LaunchKind::Harness);
+    skilled.materialized_skills = vec![("required-skill".into(), skill_digest)];
+    let skilled_runtime = make_runtime_record(&skilled);
+    let mut skilled_terminal = terminal(&skilled);
+    skilled_terminal.skill_usage_reported = true;
+    skilled_terminal.used_skills = skilled.materialized_skills.clone();
+    let skilled_result = job_result_from_terminal(
+        &skilled,
+        &skilled_runtime,
+        Some(&skilled_terminal),
+        None,
+        &skill,
+        &BTreeSet::from([skill_digest]),
+        true,
+        &[],
+        &BTreeSet::new(),
+        Seq(2),
+    );
+    assert!(matches!(
+        skilled_result.outcome,
+        JobOutcome::Completed { .. }
+    ));
+
+    let mut gate_with_unreported_skill = terminal(&gate);
+    gate_with_unreported_skill.skill_usage_reported = true;
+    gate_with_unreported_skill.used_skills = vec![("not-materialized".into(), Digest([8; 32]))];
+    assert!(matches!(
+        result_for(
+            &gate,
+            &gate_runtime,
+            Some(&gate_with_unreported_skill),
+            None,
+            &empty,
+            false,
+            &[]
+        )
+        .outcome,
+        JobOutcome::Completed { .. }
+    ));
 
     let mut timed_out = terminal(&harness);
     timed_out.timed_out = true;

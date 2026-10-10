@@ -12,6 +12,7 @@ use thala_domain::ids::{
 };
 use thala_domain::job::{JobRef, JobState, RuntimeEnvelope};
 use thala_domain::next_step::derive_next_step;
+use thala_domain::plan::StageOutput;
 use thala_domain::ports::{DeterministicFallback, GitHistoryPort};
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
@@ -26,6 +27,21 @@ use thala_testkit::builders::{
     assert_both_paths, facts_git_for_test, reviewer_model, write_claim_facts_fixture,
     ClaimFactsBuilder,
 };
+
+fn make_evidence_stages_non_gate(facts: &mut thala_domain::facts::ClaimFacts) {
+    if let Some(plan) = facts.plan.as_mut() {
+        for stage in &mut plan.stages {
+            if !stage.outputs.is_empty()
+                && stage
+                    .outputs
+                    .iter()
+                    .all(|output| matches!(output, StageOutput::Evidence { .. }))
+            {
+                stage.outputs.push(StageOutput::Review);
+            }
+        }
+    }
+}
 
 fn assert_materialized_facts(facts: thala_domain::facts::ClaimFacts) {
     let connection = open_in_memory().unwrap();
@@ -1142,6 +1158,7 @@ fn running_jobs_from_other_claims_consume_harness_subscription_capacity() {
 fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_limit: u32) {
     let connection = open_in_memory().unwrap();
     let mut seed = ClaimFactsBuilder::new("claim-capacity-b").build();
+    make_evidence_stages_non_gate(&mut seed);
     seed.budgets.push(
         Budget::new(
             BudgetId::from("capacity-claim-budget"),
@@ -1213,10 +1230,11 @@ fn assert_other_claim_job_blocks_with_limits(global_limit: u32, subscription_lim
         "global capacity must stop the otherwise schedulable claim: {:?}",
         step.actions()
     );
-    assert!(!step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model.harness == "codex")),
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
         "the running harness must consume its subscription slot: {:?}",
         step.actions()
     );
@@ -1234,6 +1252,7 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
         model: "gpt-6-luna".into(),
     };
     let mut astra_facts = ClaimFactsBuilder::new("claim-quota-astra").build();
+    make_evidence_stages_non_gate(&mut astra_facts);
     astra_facts.authorization.allowed_agent_models = vec![astra.clone()];
     astra_facts.authorization.independence = IndependenceRequirement::None;
     astra_facts.authorization.max_concurrent_jobs_global = 8;
@@ -1275,6 +1294,7 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
     write_claim_facts_fixture(&connection, &astra_facts).unwrap();
 
     let mut luna_facts = ClaimFactsBuilder::new("claim-quota-luna").build();
+    make_evidence_stages_non_gate(&mut luna_facts);
     let target_snapshot = luna_facts
         .snapshots
         .get(&SnapshotKind::GitTargetTip)
@@ -1353,10 +1373,11 @@ fn quota_snapshots_keep_each_agent_model_for_a_shared_harness() {
             }
         ) if subscription == "codex-primary"
     )));
-    assert!(!step
-        .actions()
-        .iter()
-        .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(job) if job.agent_model == astra)),
+    assert!(
+        !step
+            .actions()
+            .iter()
+            .any(|action| matches!(action, thala_domain::next_step::NextAction::ReadyJob(_))),
         "the rate-limited model must not be launched: {:?}",
         step.actions()
     );

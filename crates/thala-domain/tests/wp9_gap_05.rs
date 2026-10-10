@@ -1,11 +1,14 @@
 use thala_domain::agent::harvest_acceptance;
+use thala_domain::digest::Digest;
 use thala_domain::facts::ClaimFacts;
-use thala_domain::ids::Seq;
+use thala_domain::ids::{BuildId, Seq};
 use thala_domain::job::{
     BindingMismatch, JobOutcome, JobResult, JobResultBinding, JobState, ResultAcceptance,
     RuntimeEnvelope,
 };
-use thala_testkit::builders::ClaimFactsBuilder;
+use thala_domain::next_step::{derive_next_step, Derivation, NextAction, ProduceReason, Producer};
+use thala_domain::ports::DeterministicFallback;
+use thala_testkit::builders::{facts_git_for_test, ClaimFactsBuilder};
 
 fn cancelled_crash(facts: &mut ClaimFacts) -> (thala_domain::job::Job, JobResult) {
     let mut job = facts.jobs[0].clone();
@@ -40,9 +43,38 @@ fn cancelled_crash(facts: &mut ClaimFacts) -> (thala_domain::job::Job, JobResult
 fn wp9_gap_05_cancelled_job_result_never_triggers_retry() {
     let mut facts = ClaimFactsBuilder::t0();
     let (job, result) = cancelled_crash(&mut facts);
+    facts.jobs[0] = job.clone();
+    facts.pending_results.push(result.clone());
     assert_eq!(
         harvest_acceptance(&job, &result),
         ResultAcceptance::HistoryOnly(Vec::<BindingMismatch>::new())
+    );
+
+    let derivation = derive_next_step(&facts, &facts_git_for_test(&facts), &DeterministicFallback);
+    let Derivation::Continue(step) = derivation else {
+        panic!("non-current failure must not close the claim");
+    };
+    assert!(!step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        Producer::Stage {
+            stage,
+            reason: ProduceReason::Retry,
+            ..
+        } if stage == &job.stage
+    )));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::ReadyJob(ready) if ready.stage == job.stage && ready.attempt == job.r#ref.attempt + 1
+    )));
+
+    let mut mismatched = result.clone();
+    mismatched.binding.actual_build = Some(BuildId(Digest([8; 32])));
+    let mut pinned_job = job.clone();
+    pinned_job.input.expected_build = Some(BuildId(Digest([9; 32])));
+    mismatched.binding.input_manifest_digest = pinned_job.input.digest();
+    assert_eq!(
+        harvest_acceptance(&pinned_job, &mismatched),
+        ResultAcceptance::HistoryOnly(vec![BindingMismatch::BuildId])
     );
 
     let mut current = job;

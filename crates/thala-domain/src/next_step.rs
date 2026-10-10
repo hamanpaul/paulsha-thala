@@ -154,10 +154,20 @@ mod m3_wp1_selection_tests {
     #[test]
     fn s7_5_non_gate_stage_selection_unchanged() {
         let mut facts = development_facts("m3-non-gate-tree");
-        facts.authorization.allowed_agent_models = vec![AgentModel {
+        facts.budgets.push(
+            crate::budget::Budget::new(
+                crate::ids::BudgetId::from("m3-non-gate-budget"),
+                crate::budget::BudgetScope::Claim,
+                crate::budget::BudgetOwner::Claim(facts.claim.id.clone()),
+                crate::budget::Units(100),
+            )
+            .unwrap(),
+        );
+        let expected = AgentModel {
             harness: "claude".into(),
-            model: "reviewer".into(),
-        }];
+            model: "reviewer-m3-non-gate".into(),
+        };
+        facts.authorization.allowed_agent_models = vec![expected.clone()];
         let reconciled = reconcile_from_facts(&facts);
         let review = stage(&facts, "review");
         let producer = Producer::Stage {
@@ -165,22 +175,22 @@ mod m3_wp1_selection_tests {
             input: StageInput::CurrentCandidate,
             reason: ProduceReason::Initial,
         };
-        let legacy = apply_authorization_with_local_gate(
-            &facts,
-            &reconciled,
-            vec![producer.clone()],
-            &DeterministicFallback,
-            false,
-        );
-        let m3 = apply_authorization_with_local_gate(
+        let production = apply_authorization_with_local_gate(
             &facts,
             &reconciled,
             vec![producer],
             &DeterministicFallback,
             true,
         );
-        assert_eq!(legacy.kept, m3.kept);
-        assert_eq!(legacy.removed, m3.removed);
+        assert!(
+            production.removed.is_empty(),
+            "removed: {:?}",
+            production.removed
+        );
+        assert!(matches!(
+            production.kept.as_slice(),
+            [AuthorizedProducer::Stage { agent_model, .. }] if agent_model == &expected
+        ));
     }
 }
 
@@ -3095,16 +3105,6 @@ fn find_producers_inner(
     )
 }
 
-#[cfg(test)]
-pub(crate) fn apply_authorization(
-    facts: &ClaimFacts,
-    reconciled: &Reconciled,
-    producers: Vec<Producer>,
-    judgment: &dyn JudgmentPort,
-) -> Authorized {
-    apply_authorization_with_local_gate(facts, reconciled, producers, judgment, false)
-}
-
 fn apply_authorization_with_local_gate(
     facts: &ClaimFacts,
     reconciled: &Reconciled,
@@ -4642,7 +4642,7 @@ fn input_manifest(
     // §13.8 wp5-dev-13：名稱解析用最新清單，舊 digest 不在清單且 stage 有名稱宣告 → 退休（新 job 用新 digest）。
     crate::plan::resolve_required_skills(&stage.required_skill_names, &list)?;
     let required_skill_digests =
-        stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref());
+        stage_required_skill_digests_with_adopted(stage, &list, facts.adopted_skill_list.as_ref())?;
     let expected_build = match stage_input {
         StageInput::Spec => None,
         StageInput::CurrentCandidate | StageInput::ChildOutput(_) => candidate_input
@@ -5835,7 +5835,7 @@ mod wp5_domain_rule_tests {
     }
 
     #[test]
-    fn cross_validation_review_deduplication_does_not_block_reviewer_gate_dispatch() {
+    fn cross_validation_review_deduplication_does_not_block_reviewer_stage_dispatch() {
         let mut facts = workflow_facts(
             WorkflowKind::CrossValidation,
             KindParams::CrossValidation {
@@ -5885,6 +5885,16 @@ mod wp5_domain_rule_tests {
                 .criteria
                 .contains(&AcceptanceCriterionId::from("AC-1"))
         });
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .unwrap()
+            .outputs
+            .push(StageOutput::Candidate);
         let plan = facts.plan.as_ref().unwrap();
         let gate_stage = plan
             .stages
@@ -5912,7 +5922,7 @@ mod wp5_domain_rule_tests {
         ));
 
         let reconciled = reconcile_from_facts(&facts);
-        let authorized = apply_authorization(
+        let authorized = apply_authorization_with_local_gate(
             &facts,
             &reconciled,
             vec![Producer::Stage {
@@ -5921,6 +5931,7 @@ mod wp5_domain_rule_tests {
                 reason: ProduceReason::Initial,
             }],
             &DeterministicFallback,
+            true,
         );
         assert!(
             authorized.kept.iter().any(|producer| matches!(
@@ -6059,7 +6070,7 @@ mod wp5_domain_rule_tests {
             .iter()
             .find(|stage| stage.id == StageId::from("review"))
             .unwrap();
-        let authorized = apply_authorization(
+        let authorized = apply_authorization_with_local_gate(
             &facts,
             &reconciled,
             vec![Producer::Stage {
@@ -6070,6 +6081,7 @@ mod wp5_domain_rule_tests {
                 },
             }],
             &DeterministicFallback,
+            true,
         );
         let manifest = authorized
             .kept

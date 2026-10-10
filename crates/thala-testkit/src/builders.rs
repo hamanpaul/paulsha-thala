@@ -687,6 +687,7 @@ pub struct ClaimFactsBuilder {
     candidate_count: u64,
     evidence_count: u64,
     gate_records: BTreeMap<GateIdentity, GateRecord>,
+    review_evidence_exclude_base: bool,
 }
 
 impl ClaimFactsBuilder {
@@ -697,6 +698,7 @@ impl ClaimFactsBuilder {
             candidate_count: 0,
             evidence_count: 0,
             gate_records: BTreeMap::new(),
+            review_evidence_exclude_base: false,
         };
         builder.facts.merge_queue = MergeQueueView {
             position: Some(0),
@@ -800,15 +802,14 @@ impl ClaimFactsBuilder {
         builder
     }
 
-    /// M3 development scenario with review and gate surfaces that do not include the base.
+    /// M3 development scenario with review evidence surfaces `{WorkDiff, Spec}`.
     pub fn development_m3() -> Self {
         let mut builder = Self::development_m2();
-        for gate in &mut builder.facts.gates {
-            gate.evidence_surfaces.remove(&Surface::Base);
-        }
-        for record in builder.gate_records.values_mut() {
-            record.gate.evidence_surfaces.remove(&Surface::Base);
-            record.content_digest = Digest::of(&record.gate);
+        builder.review_evidence_exclude_base = true;
+        for evidence in &mut builder.facts.evidence {
+            if matches!(&evidence.producer, EvidenceProducer::Reviewer { .. }) {
+                evidence.required_surfaces.remove(&Surface::Base);
+            }
         }
         builder
     }
@@ -1049,13 +1050,17 @@ impl ClaimFactsBuilder {
             EvidenceProducer::Reviewer { round: 1 }
         };
         let persona = Persona::Reviewer;
+        let mut required_surfaces = surfaces.clone();
+        if kind == "review" && self.review_evidence_exclude_base {
+            required_surfaces.remove(&Surface::Base);
+        }
         let evidence = Evidence {
             id: EvidenceId::from(format!("ev-{}-{}", kind, self.evidence_count)),
             claim: self.facts.claim.id.clone(),
             subject: EvidenceSubject::Candidate(candidate.clone()),
             producer,
             criteria: BTreeSet::from([criterion_id(criterion)]),
-            required_surfaces: surfaces.clone(),
+            required_surfaces,
             verdict: EvidenceVerdict::Pass,
             origin: JobRef {
                 job: JobId::from(format!("job-{kind}-{}", self.evidence_count)),
@@ -1661,6 +1666,7 @@ mod tests {
     };
     use thala_domain::persona::Persona;
     use thala_domain::plan::AcceptanceProducer;
+    use thala_domain::plan::StageOutput;
     use thala_domain::ports::DeterministicFallback;
     use thala_domain::projection::{admit, next_step_view};
     use thala_domain::projection::{workflow_progress, WorkflowProgress};
@@ -1750,14 +1756,23 @@ mod tests {
 
     #[test]
     fn wp6_dev_03_m3_review_surfaces_exclude_base() {
-        let (facts, gate_records) = ClaimFactsBuilder::development_m3().build_with_gate_records();
-        assert!(facts
-            .gates
+        let facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("m3-review-surfaces", "T0")
+            .build();
+        let review_evidence = facts
+            .evidence
             .iter()
-            .all(|gate| !gate.evidence_surfaces.contains(&Surface::Base)));
-        assert!(gate_records
-            .iter()
-            .all(|record| !record.gate.evidence_surfaces.contains(&Surface::Base)));
+            .filter(|evidence| matches!(&evidence.producer, EvidenceProducer::Reviewer { .. }))
+            .collect::<Vec<_>>();
+        assert!(!review_evidence.is_empty());
+        assert!(review_evidence.iter().all(|evidence| {
+            evidence
+                .required_surfaces
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                == BTreeSet::from([Surface::WorkDiff, Surface::Spec])
+        }));
     }
 
     #[test]
@@ -2221,15 +2236,8 @@ mod tests {
 
     fn stage_failure_facts(failure: FailureClass) -> ClaimFacts {
         let mut facts = ClaimFactsBuilder::scenario_a();
-        let stage_id = if matches!(
-            failure.recovery(),
-            thala_domain::job::Recovery::Reassign
-                | thala_domain::job::Recovery::Wait(thala_domain::job::WaitKind::RateLimit)
-        ) {
-            "review"
-        } else {
-            "unit-gate"
-        };
+        let stage_id = "unit-gate";
+        make_unit_gate_stage_non_gate(&mut facts);
         if failure == FailureClass::RateLimited {
             facts
                 .resources
@@ -2252,11 +2260,7 @@ mod tests {
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from(if stage_id == "review" {
-                    "AC-2"
-                } else {
-                    "AC-1"
-                }))
+                .contains(&AcceptanceCriterionId::from("AC-1"))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.allowed_agent_models.push(AgentModel {
@@ -2293,11 +2297,7 @@ mod tests {
             process_group_id: 100,
             nonce: "failed-attempt".into(),
         };
-        let agent_model = if stage_id == "unit-gate" {
-            AgentModel::local_gate()
-        } else {
-            reviewer_model()
-        };
+        let agent_model = reviewer_model();
         facts.jobs.push(Job {
             r#ref: job_ref.clone(),
             claim: facts.claim.id.clone(),
@@ -2330,6 +2330,19 @@ mod tests {
             terminal_exit: None,
         });
         facts
+    }
+
+    fn make_unit_gate_stage_non_gate(facts: &mut ClaimFacts) {
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .unwrap()
+            .outputs
+            .push(StageOutput::Review);
     }
 
     fn check_no_legal_path(name: &str, facts: &ClaimFacts) {
@@ -3178,10 +3191,11 @@ mod tests {
     #[test]
     fn blocked_is_always_reported_and_main_agent_is_asked_only_after_deadline() {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
+                .contains(&AcceptanceCriterionId::from("AC-1"))
         });
         facts.authorization.allowed_agent_models.clear();
         facts.blocked_deadline_passed = false;
@@ -3216,10 +3230,11 @@ mod tests {
     #[test]
     fn unavailable_subscriptions_block_and_only_ask_after_deadline() {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
+                .contains(&AcceptanceCriterionId::from("AC-1"))
         });
         add_claim_budget(&mut facts, 10);
         let initial = continue_step("identify selected model", &facts);
@@ -3279,10 +3294,11 @@ mod tests {
     #[test]
     fn resource_race_is_rederived_from_the_latest_snapshot() {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
+                .contains(&AcceptanceCriterionId::from("AC-1"))
         });
         add_claim_budget(&mut facts, 10);
         facts.resources.subscriptions = vec![SubscriptionAvailability {
@@ -3348,12 +3364,12 @@ mod tests {
                 stage,
                 reason: ProduceReason::Reassign,
                 ..
-            } if stage == &StageId::from("review")
+            } if stage == &StageId::from("unit-gate")
         )));
         assert!(reassign.actions().iter().any(|action| matches!(
             action,
             NextAction::ReadyJob(job)
-                if job.stage == StageId::from("review")
+                if job.stage == StageId::from("unit-gate")
                     && job.agent_model.model == "sonnet"
         )));
 
@@ -3441,7 +3457,7 @@ mod tests {
         let step = continue_step("cleared rate limit", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -3546,7 +3562,7 @@ mod tests {
         let step = continue_step("rate-limited job without subscription mapping", &facts);
         assert!(step.actions().iter().any(|action| matches!(
             action,
-            NextAction::ReadyJob(job) if job.stage == StageId::from("review")
+            NextAction::ReadyJob(job) if job.stage == StageId::from("unit-gate")
         )));
         assert!(!step.actions().iter().any(|action| matches!(
             action,
@@ -4489,10 +4505,11 @@ mod tests {
     #[test]
     fn newer_authorization_is_applied_before_a_stage_launch() {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
+                .contains(&AcceptanceCriterionId::from("AC-1"))
         });
         add_claim_budget(&mut facts, 10);
         let before = continue_step("before authorization tighten", &facts);
@@ -4523,10 +4540,11 @@ mod tests {
     #[test]
     fn adopted_agent_selection_with_invalid_value_records_fallback() {
         let mut facts = ClaimFactsBuilder::scenario_a();
+        make_unit_gate_stage_non_gate(&mut facts);
         facts.evidence.retain(|evidence| {
             !evidence
                 .criteria
-                .contains(&AcceptanceCriterionId::from("AC-2"))
+                .contains(&AcceptanceCriterionId::from("AC-1"))
         });
         add_claim_budget(&mut facts, 10);
         facts.authorization.independence = IndependenceRequirement::None;

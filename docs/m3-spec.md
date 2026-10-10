@@ -3528,7 +3528,10 @@ WP0 前：Q-20（crate 切法）、Q-21（不引入 Tokio）、Q-25（unsafe 策
 
 | ID | 偏差／缺口 | 處置（編排者裁決） |
 |---|---|---|
-| — | — | — |
+| m3-wp0-grep（2026-10-10） | WP0 依 M2 合併後的程式（main af06fc2）重新 grep 掛點：`next_step.rs` 的 `input_manifest` 在 :4451（規格寫 :4299）、skill digest 計算在 :4485（規格 :4333）、stage 檢查呼叫在 :4513；`job.rs` `input_manifest_covers_stage` 自 :90 起、digest 迴圈 :95（相符）；`facts.rs` running-job 聚合在 :1653–1687（規格 :1602–1616）、`observed_seq` 查詢在 :1081（規格 :1079）；`worktree.rs` `CleanupFailed` 分支在 :107（規格 :104）、`worktree_condition` 在 :136；store fixture 寫入掛點為 `write.rs` :371、:380、:1210、:1234、:1320（規格後三個 :1177／:1201／:1287 過時）；`job.rs:278–284`、`projection.rs:107`、`skill.rs:31–44`、`migrate.rs:25–70` 仍相符；migration 最後編號 0003（M3 新增 0004） | 收錄。各包以本列行號為準，實作前再自行 grep 確認。 |
+| m3-wp0-dev-01（2026-10-10） | §13.1 一處把 changelog 列給 WP0，另一處與 §13.3 WP15 列為最後一包；repo CLAUDE.md 另要求每個 PR 一個 fragment | 裁定：changelog 只由 WP15 更新 `changelog.d/m3-core.md`（R-09 以 PR 分支 slug 命名，M3 整體一個 PR）與 CHANGELOG.md [Unreleased]；其他工作包不得新增 fragment。WP0 已新增的 `changelog.d/m3-skeleton.md` 與 Unreleased 條目移除。 |
+| m3-wp0-dev-02（2026-10-10） | harness 表的 `subscription: String` 在 §8.2／§14.5 沒有指定值 | 接受 WP0 採用的穩定鍵：`codex`、`claude`、`agy`（與 harness 名稱相同）。 |
+| m3-wp0-dev-03（2026-10-10） | astra：散文 lint 的「已宣告」保證偏弱——M2 §3 第 3 點允許後綴白名單與 `code.contains`，M3 §2.4 沿用，因此完全未宣告但符合後綴規則的名稱仍會通過 | 沿用 M2 語意，不另加嚴格宣告檢查（M3 不改 naming lint 的判定模型）；新型別仍須依 §13.1 在 §4 code block 宣告，由審查把關。 |
 
 ---
 

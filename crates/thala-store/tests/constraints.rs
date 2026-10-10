@@ -894,6 +894,65 @@ fn create_candidate_ref_requires_candidate_source_and_result_tree() {
         &missing_tree,
         "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
     );
+
+    let missing_source = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                        expected_result_kind, expected_result_id, requested_seq)
+             VALUES ('op-ref-missing-source', 'claim-1', 'create_candidate_ref', 'cand-ref',
+                    'result_tree', 'tree-a', 63)",
+            [],
+        )
+        .expect_err("CreateCandidateRef must include expected source commit");
+    assert_constraint(
+        &missing_source,
+        "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
+    );
+
+    let empty_source = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                        expected_source_commit, expected_result_kind,
+                                        expected_result_id, requested_seq)
+             VALUES ('op-ref-empty-source', 'claim-1', 'create_candidate_ref', 'cand-ref',
+                    '  ', 'result_tree', 'tree-a', 64)",
+            [],
+        )
+        .expect_err("CreateCandidateRef source commit must be nonblank");
+    assert_constraint(
+        &empty_source,
+        "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
+    );
+
+    let wrong_result_kind = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                        expected_source_commit, expected_result_kind,
+                                        expected_result_id, requested_seq)
+             VALUES ('op-ref-wrong-result-kind', 'claim-1', 'create_candidate_ref', 'cand-ref',
+                    'commit-a', 'merge_commit', 'tree-a', 65)",
+            [],
+        )
+        .expect_err("CreateCandidateRef expected result kind must be result_tree");
+    assert_constraint(
+        &wrong_result_kind,
+        "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
+    );
+
+    let wrong_candidate_tree = conn
+        .execute(
+            "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                        expected_source_commit, expected_result_kind,
+                                        expected_result_id, requested_seq)
+             VALUES ('op-ref-wrong-candidate-tree', 'claim-1', 'create_candidate_ref', 'cand-ref',
+                    'commit-a', 'result_tree', 'other-tree', 66)",
+            [],
+        )
+        .expect_err("CreateCandidateRef result tree must match candidate identity");
+    assert_constraint(
+        &wrong_candidate_tree,
+        "M2: create_candidate_ref 須綁 candidate、source commit 與 result tree",
+    );
 }
 
 #[test]

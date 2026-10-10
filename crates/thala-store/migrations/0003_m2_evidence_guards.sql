@@ -6,7 +6,13 @@ CREATE TRIGGER git_operations_request_immutable BEFORE UPDATE OF operation_id, c
 CREATE TRIGGER git_operations_create_candidate_ref_requires_identity BEFORE INSERT ON git_operations
   WHEN NEW.kind = 'create_candidate_ref'
    AND (NEW.candidate_id IS NULL OR NEW.expected_source_commit IS NULL
-        OR NEW.expected_result_kind IS NOT 'result_tree' OR NEW.expected_result_id IS NULL)
+        OR length(trim(NEW.expected_source_commit)) = 0
+        OR NEW.expected_result_kind IS NOT 'result_tree'
+        OR NEW.expected_result_id IS NULL OR length(trim(NEW.expected_result_id)) = 0
+        OR NOT EXISTS (
+          SELECT 1 FROM candidates c
+          WHERE c.candidate_id = NEW.candidate_id AND c.claim_id = NEW.claim_id
+            AND c.kind = 'git' AND c.tree_id = NEW.expected_result_id))
   BEGIN SELECT RAISE(ABORT, 'M2: create_candidate_ref 須綁 candidate、source commit 與 result tree'); END;
 
 -- m2-adv-07: accepted outputs require a live candidate ref; CandidateNotRetained is only for

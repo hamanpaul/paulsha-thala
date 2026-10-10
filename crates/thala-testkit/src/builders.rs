@@ -655,6 +655,7 @@ fn scaffold(claim: &str) -> ClaimFacts {
         gate_sources,
         worktrees: Vec::new(),
         candidate_refs: Vec::new(),
+        cleanup_candidate_references: BTreeSet::new(),
     }
 }
 

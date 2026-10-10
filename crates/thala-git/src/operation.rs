@@ -100,11 +100,61 @@ impl GitCli {
                 ));
             }
             let reference = candidate_ref_name(operation.claim.as_ref(), candidate);
-            vec![
+            let existing = run_operation_command(self.run_raw([
+                OsString::from("show-ref"),
+                OsString::from("--hash"),
+                OsString::from("--verify"),
+                reference.clone().into(),
+            ]))?;
+            if existing.status.success() {
+                let actual = String::from_utf8_lossy(&existing.stdout).trim().to_owned();
+                return if actual == commit.as_ref() {
+                    Ok(succeeded(operation, None, None))
+                } else {
+                    Ok(failed(
+                        operation,
+                        "m2-candidate-ref-conflict",
+                        "candidate canonical ref 已指向另一個 commit",
+                    ))
+                };
+            }
+
+            // Empty old value makes creation a compare-and-swap: a competing writer cannot
+            // replace the root after the existence check above.
+            let zero_oid = "0".repeat(commit.as_ref().len());
+            let output = run_operation_command(self.run_raw([
                 OsString::from("update-ref"),
-                reference.into(),
+                reference.clone().into(),
                 commit.as_ref().into(),
-            ]
+                zero_oid.into(),
+            ]))?;
+            if output.status.success() {
+                return Ok(succeeded(operation, None, None));
+            }
+
+            let current = run_operation_command(self.run_raw([
+                OsString::from("show-ref"),
+                OsString::from("--hash"),
+                OsString::from("--verify"),
+                reference.into(),
+            ]))?;
+            if current.status.success()
+                && String::from_utf8_lossy(&current.stdout).trim() == commit.as_ref()
+            {
+                return Ok(succeeded(operation, None, None));
+            }
+            if current.status.success() {
+                return Ok(failed(
+                    operation,
+                    "m2-candidate-ref-conflict",
+                    "candidate canonical ref 在建立期間被另一個 commit 佔用",
+                ));
+            }
+            return Ok(provider_rejected(
+                operation,
+                "git-update-ref-failed",
+                &output.stderr,
+            ));
         };
         let output = run_operation_command(self.run_raw(args.iter()))?;
         if output.status.success() {

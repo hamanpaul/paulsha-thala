@@ -181,30 +181,35 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
         .iter()
         .map(|candidate| candidate.id.clone())
         .collect::<std::collections::BTreeSet<_>>();
-    let not_referenced = !facts.jobs.iter().any(|current| {
-        current.current
-            && (current
-                .input
-                .candidate_input
-                .as_ref()
-                .is_some_and(|candidate| output_ids.contains(candidate))
-                || current
+    let referenced_by_another_claim = output_ids
+        .iter()
+        .any(|candidate| facts.cleanup_candidate_references.contains(candidate));
+    let not_referenced = !referenced_by_another_claim
+        && !facts.jobs.iter().any(|current| {
+            current.current
+                && (current
                     .input
-                    .ship_candidate_input
+                    .candidate_input
                     .as_ref()
-                    .is_some_and(|ship_id| {
-                        facts
-                            .ship_candidates
-                            .iter()
-                            .find(|ship| &ship.id == ship_id)
-                            .is_some_and(|ship| output_ids.contains(&ship.source))
-                    }))
-    }) && !facts.children.iter().any(|child| {
-        child
-            .terminal_candidate
-            .as_ref()
-            .is_some_and(|id| output_ids.contains(id))
-    });
+                    .is_some_and(|candidate| output_ids.contains(candidate))
+                    || current
+                        .input
+                        .ship_candidate_input
+                        .as_ref()
+                        .is_some_and(|ship_id| {
+                            facts
+                                .ship_candidates
+                                .iter()
+                                .find(|ship| &ship.id == ship_id)
+                                .is_some_and(|ship| output_ids.contains(&ship.source))
+                        }))
+        })
+        && !facts.children.iter().any(|child| {
+            child
+                .terminal_candidate
+                .as_ref()
+                .is_some_and(|id| output_ids.contains(id))
+        });
 
     WorktreeCondition {
         process_exited,

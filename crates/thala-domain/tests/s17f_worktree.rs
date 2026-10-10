@@ -274,6 +274,10 @@ fn m2_adv_16_worktree_condition_derives_process_collection_and_candidate_retenti
     facts.candidate_refs.push(reference);
     assert!(worktree_condition(&facts, &record).output_preserved);
 
+    facts.candidate_refs[0].recycled_by = Some(OperationId::from("recycle-ref"));
+    assert!(!worktree_condition(&facts, &record).output_preserved);
+    facts.candidate_refs[0].recycled_by = None;
+
     facts
         .jobs
         .iter_mut()
@@ -283,6 +287,8 @@ fn m2_adv_16_worktree_condition_derives_process_collection_and_candidate_retenti
     assert!(!worktree_condition(&facts, &record).terminal_collected);
 
     facts.current_runtime_instance_id.clear();
+    assert!(!worktree_condition(&facts, &record).process_exited);
+    facts.current_runtime_instance_id = "old-runtime".into();
     assert!(!worktree_condition(&facts, &record).process_exited);
 }
 
@@ -294,6 +300,24 @@ fn m2_adv_16_unaccepted_output_needs_candidate_not_retained_decision() {
     else {
         panic!("fixture candidate comes from a builder job")
     };
+    let mut record = created_record();
+    record.intent.job = job_ref.clone();
+    record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
+    facts.decisions.push(Decision {
+        id: DecisionId::from("not-retained-cannot-preserve-accepted-output"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: CommitId::from("candidate-commit"),
+            job: job_ref.clone(),
+            reason: NonEmptyString::new("accepted output still needs a live ref").unwrap(),
+        },
+        seq: Seq(498),
+    });
+    assert!(!worktree_condition(&facts, &record).output_preserved);
+    facts.decisions.retain(|decision| {
+        decision.id != DecisionId::from("not-retained-cannot-preserve-accepted-output")
+    });
+
     facts
         .candidates
         .iter_mut()
@@ -301,12 +325,6 @@ fn m2_adv_16_unaccepted_output_needs_candidate_not_retained_decision() {
         .unwrap()
         .accepted = None;
     facts.evidence.clear();
-    let record = {
-        let mut record = created_record();
-        record.intent.job = job_ref.clone();
-        record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
-        record
-    };
     let output = worktree_condition(&facts, &record);
     assert!(!output.output_preserved);
 
@@ -322,6 +340,36 @@ fn m2_adv_16_unaccepted_output_needs_candidate_not_retained_decision() {
     });
     assert!(worktree_condition(&facts, &record).output_preserved);
 
+    facts.candidates.clear();
+    assert!(worktree_condition(&facts, &record).output_preserved);
+}
+
+#[test]
+fn m2_adv_16_non_builder_and_no_output_need_no_candidate_retention() {
+    let mut facts = closed_facts();
+    let candidate = facts.candidates[0].clone();
+    let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin
+    else {
+        panic!("fixture candidate comes from a builder job")
+    };
+    let mut record = created_record();
+    record.intent.job = job_ref.clone();
+    record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .persona = Persona::Reviewer;
+    assert!(worktree_condition(&facts, &record).output_preserved);
+
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .persona = Persona::Builder;
     facts.candidates.clear();
     assert!(worktree_condition(&facts, &record).output_preserved);
 }
@@ -346,6 +394,19 @@ fn m2_adv_16_current_candidate_ship_and_child_inputs_keep_worktree() {
         .input
         .candidate_input = Some(candidate.id.clone());
     assert!(!worktree_condition(&facts, &record).not_referenced);
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .current = false;
+    assert!(worktree_condition(&facts, &record).not_referenced);
+    facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == *job_ref)
+        .unwrap()
+        .current = true;
 
     facts
         .jobs

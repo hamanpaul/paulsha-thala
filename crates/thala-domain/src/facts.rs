@@ -67,6 +67,9 @@ pub struct ClaimFacts {
     pub worktrees: Vec<WorktreeRecord>,
     #[serde(default)]
     pub candidate_refs: Vec<CandidateRefRecord>,
+    /// Candidate ids referenced by other claims, loaded for worktree cleanup only.
+    #[serde(default)]
+    pub cleanup_candidate_references: BTreeSet<CandidateId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +272,7 @@ pub(crate) mod tests {
             gate_sources: BTreeMap::new(),
             worktrees: Vec::new(),
             candidate_refs: Vec::new(),
+            cleanup_candidate_references: BTreeSet::new(),
         }
     }
 

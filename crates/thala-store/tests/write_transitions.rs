@@ -110,11 +110,11 @@ fn insert_candidate_ref_rejects_operation_bound_to_another_candidate() {
 }
 
 #[test]
-fn insert_candidate_ref_rejects_result_tree_different_from_candidate_identity() {
+fn insert_git_operation_rejects_result_tree_different_from_candidate_identity() {
     let (connection, facts) = seeded_facts();
     let candidate = facts.candidates[0].clone();
     let operation_id = OperationId::from("ref-with-wrong-tree");
-    thala_store::write::insert_git_operation(
+    let error = thala_store::write::insert_git_operation(
         &connection,
         &GitOperation {
             id: operation_id.clone(),
@@ -137,22 +137,19 @@ fn insert_candidate_ref_rejects_result_tree_different_from_candidate_identity() 
             }),
         },
     )
-    .unwrap();
-    let error = thala_store::write::insert_candidate_ref(
-        &connection,
-        &CandidateRefRecord {
-            claim: facts.claim.id.clone(),
-            candidate: candidate.id.clone(),
-            ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id),
-            created_by: operation_id,
-            recycled_by: None,
-            retain_until_unix: None,
-        },
-    )
     .expect_err("candidate ref result tree must equal the Git candidate identity");
-    assert!(error
-        .to_string()
-        .contains("result tree 與 candidate identity 不一致"));
+    assert!(error.to_string().contains("M2: create_candidate_ref"));
+    let operation_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM git_operations WHERE operation_id = ?1",
+            [operation_id.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        operation_count, 0,
+        "invalid ref request has no store record"
+    );
 }
 
 #[test]

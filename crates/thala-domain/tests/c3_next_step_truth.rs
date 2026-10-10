@@ -3,6 +3,7 @@ mod common;
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
 use std::collections::BTreeSet;
 use thala_domain::authorization::AgentModel;
+use thala_domain::budget::Units;
 use thala_domain::candidate::{CandidateIdentity, CandidateRefRecord};
 use thala_domain::closure::Closure;
 use thala_domain::evidence::{
@@ -153,6 +154,26 @@ fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
         .allowed_git_operations
         .remove(&GitOperationKind::CreateCandidateRef);
     assert!(!has_candidate_ref_action(&unauthorized));
+    let mut unauthorized_without_requirement = unauthorized.clone();
+    unauthorized_without_requirement
+        .plan
+        .as_mut()
+        .unwrap()
+        .required_closing_operations
+        .remove(&GitOperationKind::CreateCandidateRef);
+    assert_eq!(
+        continue_step(&assert_both_paths(
+            &unauthorized,
+            &JudgmentStub::unavailable()
+        ))
+        .actions(),
+        continue_step(&assert_both_paths(
+            &unauthorized_without_requirement,
+            &JudgmentStub::unavailable()
+        ))
+        .actions(),
+        "missing authorization does not add a ref action or a new Blocked action"
+    );
 
     let mut pending = prepared_facts();
     let candidate = pending.candidates.last().unwrap().clone();
@@ -208,6 +229,7 @@ fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
         }),
     };
     retained.git_operations.push(operation);
+    assert!(!has_candidate_ref_action(&retained));
     retained.candidate_refs.push(CandidateRefRecord {
         claim: retained.claim.id.clone(),
         candidate: candidate.id.clone(),
@@ -220,6 +242,109 @@ fn m2_adv_08_existing_pending_or_unrequested_candidate_ref_is_not_appended() {
         retain_until_unix: None,
     });
     assert!(!has_candidate_ref_action(&retained));
+}
+
+#[test]
+fn m2_adv_08_candidate_ref_keeps_waiting_and_blocked_actions_ahead() {
+    fn accepted_with_ref_required() -> thala_domain::facts::ClaimFacts {
+        let mut facts = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("adv08-order-tree", "T0")
+            .build();
+        facts.evidence.clear();
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .required_closing_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        ensure_claim_budget(&mut facts);
+        facts
+    }
+
+    fn assert_ref_is_appended(facts: thala_domain::facts::ClaimFacts) -> Vec<NextAction> {
+        let mut baseline = facts.clone();
+        baseline
+            .plan
+            .as_mut()
+            .unwrap()
+            .required_closing_operations
+            .remove(&GitOperationKind::CreateCandidateRef);
+        let before = continue_step(&assert_both_paths(&baseline, &JudgmentStub::unavailable()))
+            .actions()
+            .to_vec();
+        let after = continue_step(&assert_both_paths(&facts, &JudgmentStub::unavailable()))
+            .actions()
+            .to_vec();
+        assert!(!before.is_empty(), "fixture must already have an action");
+        assert_eq!(&after[..before.len()], before.as_slice());
+        assert!(matches!(
+            after.last(),
+            Some(NextAction::GitOperation(
+                GitOperationIntent::CreateCandidateRef { .. }
+            ))
+        ));
+        before
+    }
+
+    let mut waiting = accepted_with_ref_required();
+    waiting.authorization.max_concurrent_jobs_global = 1;
+    waiting
+        .budgets
+        .iter_mut()
+        .find(|budget| budget.scope == thala_domain::budget::BudgetScope::Claim)
+        .unwrap()
+        .limit = Units(i64::MAX as u64);
+    let active_job = waiting.jobs[0].r#ref.clone();
+    waiting
+        .worktrees
+        .push(thala_domain::worktree::WorktreeRecord {
+            intent: thala_domain::worktree::WorktreeIntent {
+                id: thala_domain::ids::WorktreeId("capacity-worktree".into()),
+                job: active_job,
+                claim: waiting.claim.id.clone(),
+                path: "tmp/capacity-worktree".into(),
+                branch: None,
+                temp_ref: None,
+            },
+            events: vec![
+                (
+                    Seq(waiting.observed_seq.0 + 20),
+                    thala_domain::worktree::WorktreeEvent::Intended,
+                ),
+                (
+                    Seq(waiting.observed_seq.0 + 21),
+                    thala_domain::worktree::WorktreeEvent::Created,
+                ),
+            ],
+        });
+    let waiting_actions = assert_ref_is_appended(waiting);
+    assert!(
+        waiting_actions.iter().any(|action| matches!(
+            action,
+            NextAction::Waiting(WaitingCondition::WorkspaceCapacity)
+        )),
+        "{waiting_actions:#?}"
+    );
+
+    let mut blocked = accepted_with_ref_required();
+    ensure_claim_budget(&mut blocked);
+    blocked
+        .budgets
+        .iter_mut()
+        .find(|budget| budget.scope == thala_domain::budget::BudgetScope::Claim)
+        .unwrap()
+        .limit = Units(0);
+    let blocked_actions = assert_ref_is_appended(blocked);
+    assert!(blocked_actions.iter().any(|action| matches!(
+        action,
+        NextAction::Blocked {
+            reason: BlockedReason::BudgetExhausted(_)
+        }
+    )));
 }
 
 fn disposition_case(disposition: FindingDisposition) -> (Vec<NextAction>, Derivation) {

@@ -546,13 +546,35 @@ pub fn derive_next_step(
     judgments.sort_by(|left, right| left.id.cmp(&right.id));
     judgments.dedup_by(|left, right| left.id == right.id);
 
-    let mut trace_scheduled = scheduled.scheduled.clone();
+    let mut trace_scheduled = scheduled
+        .scheduled
+        .iter()
+        .filter(|producer| {
+            !matches!(
+                producer,
+                ScheduledProducer::Git(GitOperationIntent::CreateCandidateRef { .. })
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     trace_scheduled.extend(
         scheduled
             .waits
             .iter()
             .cloned()
             .map(ScheduledProducer::Waiting),
+    );
+    trace_scheduled.extend(
+        scheduled
+            .scheduled
+            .iter()
+            .filter(|producer| {
+                matches!(
+                    producer,
+                    ScheduledProducer::Git(GitOperationIntent::CreateCandidateRef { .. })
+                )
+            })
+            .cloned(),
     );
     let trace = DerivationTrace {
         reconciled,
@@ -3403,6 +3425,7 @@ pub(crate) fn produce(
     mut trace: DerivationTrace,
 ) -> Derivation {
     let mut actions = Vec::new();
+    let mut deferred_candidate_refs = Vec::new();
     let mut missing_snapshots = evaluations
         .iter()
         .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Missing))
@@ -3434,6 +3457,9 @@ pub(crate) fn produce(
             ScheduledProducer::ReadyJob(job) => actions.push(NextAction::ReadyJob(job)),
             ScheduledProducer::Waiting(condition) => actions.push(NextAction::Waiting(condition)),
             ScheduledProducer::Ask(question) => actions.push(NextAction::AskMainAgent(question)),
+            ScheduledProducer::Git(intent @ GitOperationIntent::CreateCandidateRef { .. }) => {
+                deferred_candidate_refs.push(NextAction::GitOperation(intent));
+            }
             ScheduledProducer::Git(intent) => actions.push(NextAction::GitOperation(intent)),
             ScheduledProducer::EnqueueMergeQueue => {
                 actions.push(NextAction::Waiting(WaitingCondition::MergeQueueTurn {
@@ -3458,7 +3484,7 @@ pub(crate) fn produce(
             )));
         }
     }
-    if actions.is_empty() {
+    if actions.is_empty() && deferred_candidate_refs.is_empty() {
         let reason = BlockedReason::NoLegalPath {
             diagnostics: diagnostics.clone(),
         };
@@ -3469,6 +3495,7 @@ pub(crate) fn produce(
             actions.push(NextAction::AskMainAgent(Question::ResolveBlocked(reason)));
         }
     }
+    actions.extend(deferred_candidate_refs);
     let first = actions.remove(0);
     Derivation::Continue(NextStep::new(first, actions, diagnostics, trace))
 }
@@ -5194,6 +5221,50 @@ mod wp5_domain_rule_tests {
             },
             Some(accepted),
         )
+    }
+
+    #[test]
+    fn m2_adv_08_successful_candidate_ref_closes_only_its_ship_source() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts).id;
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .required_closing_operations
+            .insert(GitOperationKind::CreateCandidateRef);
+        let succeeded = |id: &str, candidate: CandidateId| GitOperation {
+            id: OperationId::from(id),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from("source-commit")),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree"))),
+            ship_candidate: None,
+            candidate: Some(candidate),
+            requested_seq: Seq(10),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(11),
+            }),
+        };
+        facts.git_operations.push(succeeded(
+            "candidate-ref-for-another-candidate",
+            CandidateId::from("different-candidate"),
+        ));
+        assert!(successful_closing_operations(&facts, &source).is_empty());
+
+        facts
+            .git_operations
+            .push(succeeded("candidate-ref-for-source", source.clone()));
+        let completed = successful_closing_operations(&facts, &source);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].candidate.as_ref(), Some(&source));
     }
 
     fn workflow_facts(

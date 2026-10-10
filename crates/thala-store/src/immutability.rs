@@ -71,6 +71,7 @@ pub const INSERT_GUARD_TRIGGERS: &[&str] = &[
     "worktree_events_no_after_deleted",
     "worktree_events_created_requires_intended",
     "worktree_events_deleted_requires_preserved",
+    "worktree_events_deleted_requires_builder_disposition",
     "decisions_candidate_not_retained_requires_unaccepted",
     "evidence_insert_requires_applied_gate_result",
 ];

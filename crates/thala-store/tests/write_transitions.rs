@@ -1173,6 +1173,22 @@ fn worktree_deleted_event_mirrors_deleted_seq() {
         &thala_domain::worktree::WorktreeEvent::Created,
     )
     .unwrap();
+    // §13.8 m2-adv-34：builder worktree 無已接受產出，刪除前須有 CandidateNotRetained（輸入補齊，期望不變）。
+    thala_store::write::insert_decision(
+        &connection,
+        &thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("deleted-seq-worktree-not-retained"),
+            claim: Some(facts.claim.id.clone()),
+            kind: thala_domain::decision::DecisionKind::CandidateNotRetained {
+                commit: thala_domain::ids::CommitId::from("deleted-seq-worktree-commit"),
+                job: job.r#ref.clone(),
+                reason: thala_domain::ids::NonEmptyString::new("builder output not retained")
+                    .unwrap(),
+            },
+            seq: thala_domain::ids::Seq(facts.observed_seq.0 + 1),
+        },
+    )
+    .unwrap();
     let deleted_seq = thala_store::write::append_worktree_event(
         &connection,
         &intent.id,

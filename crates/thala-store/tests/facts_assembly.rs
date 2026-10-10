@@ -508,6 +508,17 @@ fn m2_adv_30_sqlite_builder_without_candidate_or_decision_keeps_worktree() {
         &decision.kind,
         DecisionKind::CandidateNotRetained { job, .. } if job == &producer
     )));
+    // §13.8 m2-adv-34：store 刪除防線與 domain 一致——沒有決定前，直接寫 Deleted 被拒。
+    let refused = thala_store::write::append_worktree_event(
+        &connection,
+        &worktree.intent.id,
+        &WorktreeEvent::Deleted,
+    );
+    let refused = refused.expect_err("builder worktree without disposition must not be deleted");
+    assert!(
+        refused.to_string().contains("CandidateNotRetained"),
+        "deletion refused by the builder disposition guard: {refused}"
+    );
 
     let not_retained = Decision {
         id: DecisionId::from("adv30-empty-output-not-retained"),
@@ -530,6 +541,40 @@ fn m2_adv_30_sqlite_builder_without_candidate_or_decision_keeps_worktree() {
         &decision.kind,
         DecisionKind::CandidateNotRetained { job, .. } if job == &producer
     )));
+    thala_store::write::append_worktree_event(
+        &connection,
+        &worktree.intent.id,
+        &WorktreeEvent::Deleted,
+    )
+    .expect("builder worktree with CandidateNotRetained can be deleted");
+}
+
+#[test]
+fn m2_adv_34_sqlite_intent_only_builder_worktree_recycles_without_disposition() {
+    // §13.8 m2-adv-34：只有 intended、從未建立目錄的 builder worktree 可直接回收意圖，不需要 CandidateNotRetained。
+    let mut facts = ClaimFactsBuilder::development_m2()
+        .accepted_candidate("adv34-intent-only-tree", "T0")
+        .build();
+    let candidate = facts.candidates.last().unwrap().clone();
+    let producer = match &candidate.lineage.origin {
+        CandidateOrigin::JobOutput(job) => job.clone(),
+        _ => panic!("fixture candidate comes from a builder job"),
+    };
+    facts.candidates.clear();
+    facts.evidence.clear();
+    let mut worktree = worktree_for_job_ref(&mut facts, &producer, "intent-only");
+    worktree.events.truncate(1);
+    assert_eq!(worktree.events[0].1, WorktreeEvent::Intended);
+    facts.worktrees.push(worktree.clone());
+
+    let connection = open_in_memory().unwrap();
+    write_claim_facts_fixture(&connection, &facts).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &worktree.intent.id,
+        &WorktreeEvent::Deleted,
+    )
+    .expect("intent-only recycling stays allowed");
 }
 
 fn cross_claim_worktree_fixture(

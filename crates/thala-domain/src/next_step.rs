@@ -2723,17 +2723,18 @@ fn find_producers_inner(
                 .surfaces,
             facts.observed_seq,
         );
+        // §13.8 m2-adv-33：衝突修正的 reviewer evidence 與 criterion 評估共用可採過濾：未被本輪
+        // pending result 的 admission 否決（admission 要求 Applied 結果，故 origin 有 HistoryOnly
+        // 或孤兒結果者必在否決集合內，m2-adv-23）；未接受者由 evidence_applicability 的 NotAccepted 排除。
+        let (denied_reviewer_evidence, _) =
+            pending_result_evidence_admissibility(facts, reconciled);
         let mut reviewer_evidence = facts
             .evidence
             .iter()
             .filter(|evidence| {
                 evidence.subject == reviewer_subject
+                    && !denied_reviewer_evidence.contains(&evidence.id)
                     && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
-                    && !reconciled.history_only.iter().any(|(job, mismatches)| {
-                        job == &evidence.origin
-                            && (mismatches.contains(&BindingMismatch::AgentModel)
-                                || mismatches.contains(&BindingMismatch::BuildId))
-                    })
                     && evidence_applicability(evidence, &reviewer_subject, &reviewer_surfaces, &[])
                         == Applicability::Applicable
                     && review_is_independent(facts, &reviewer_subject, evidence, independence)

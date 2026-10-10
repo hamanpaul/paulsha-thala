@@ -984,6 +984,11 @@ fn worktree_path_reusable_after_deleted() {
            VALUES ('wt-old', 'job-1', 1, 'claim-1', '/tmp/reusable', 56);
            INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-old', 1, 'intended');
            INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-old', 2, 'created');
+           -- §13.8 m2-adv-34：builder worktree 無已接受產出，刪除前須有 CandidateNotRetained（輸入補齊，期望不變）
+           INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                                 not_retained_job_id, not_retained_attempt, created_seq)
+           VALUES ('dec-reuse-not-retained', 'claim-1', 'candidate_not_retained', '{}',
+                   'commit-a', 'job-1', 1, 56);
            INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-old', 3, 'deleted');
            UPDATE worktrees SET deleted_seq = 3 WHERE worktree_id = 'wt-old';
            INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
@@ -1234,4 +1239,78 @@ fn c2_501_contract_columns_immutable_store() {
             .unwrap();
         assert_eq!(after, before);
     }
+}
+
+const BUILDER_DISPOSITION_GUARD: &str =
+    "V1: builder worktree 無已接受產出時須先記錄 CandidateNotRetained 才能刪除";
+
+#[test]
+fn m2_adv_34_created_builder_worktree_deletion_requires_disposition() {
+    let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+         VALUES ('wt-builder', 'job-1', 1, 'claim-1', '/tmp/wt-builder', 60);
+         INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-builder', 61, 'intended');
+         INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-builder', 62, 'created');",
+    )
+    .unwrap();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-builder', 63, 'deleted');",
+        )
+        .expect_err("created builder worktree without accepted output or decision must be kept");
+    assert_constraint(&err, BUILDER_DISPOSITION_GUARD);
+}
+
+#[test]
+fn m2_adv_34_not_retained_decision_must_match_the_attempt() {
+    let conn = seeded();
+    conn.execute_batch(
+        r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                            stage_contract_digest, input_manifest_digest, input_manifest_json,
+                            skill_list_digest, reservation_id, state, created_seq)
+           VALUES ('job-1', 2, 'claim-1', 'stage-1', 'builder', 'codex', 'model-x', 'bash',
+                   'd-stage', 'd-manifest-2', '{}', 'd-skills', 'res-1-attempt-2', 'ready', 64);
+           INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                                 not_retained_job_id, not_retained_attempt, created_seq)
+           VALUES ('dec-attempt-1', 'claim-1', 'candidate_not_retained', '{}',
+                   'commit-a', 'job-1', 1, 65);
+           INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+           VALUES ('wt-attempt-2', 'job-1', 2, 'claim-1', '/tmp/wt-attempt-2', 66);
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-attempt-2', 67, 'intended');
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-attempt-2', 68, 'created');"#,
+    )
+    .unwrap();
+    let err = conn
+        .execute_batch(
+            "INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-attempt-2', 69, 'deleted');",
+        )
+        .expect_err("a decision for attempt 1 does not cover attempt 2");
+    assert_constraint(&err, BUILDER_DISPOSITION_GUARD);
+    conn.execute_batch(
+        "INSERT INTO decisions(decision_id, claim_id, kind, content_json, not_retained_commit,
+                               not_retained_job_id, not_retained_attempt, created_seq)
+         VALUES ('dec-attempt-2', 'claim-1', 'candidate_not_retained', '{}',
+                 'commit-b', 'job-1', 2, 70);
+         INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-attempt-2', 71, 'deleted');",
+    )
+    .expect("the matching attempt's decision allows deletion");
+}
+
+#[test]
+fn m2_adv_34_non_builder_worktree_deletes_without_disposition() {
+    let conn = seeded();
+    conn.execute_batch(
+        r#"INSERT INTO jobs(job_id, attempt, claim_id, stage_id, persona, agent_harness, agent_model, shell,
+                            stage_contract_digest, input_manifest_digest, input_manifest_json,
+                            skill_list_digest, reservation_id, state, created_seq)
+           VALUES ('job-review', 1, 'claim-1', 'stage-review', 'reviewer', 'claude', 'model-r', 'bash',
+                   'd-stage-r', 'd-manifest-r', '{}', 'd-skills', 'res-review', 'ready', 72);
+           INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+           VALUES ('wt-review', 'job-review', 1, 'claim-1', '/tmp/wt-review', 73);
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-review', 74, 'intended');
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-review', 75, 'created');
+           INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-review', 76, 'deleted');"#,
+    )
+    .expect("read-only (non-builder) worktrees need no CandidateNotRetained");
 }

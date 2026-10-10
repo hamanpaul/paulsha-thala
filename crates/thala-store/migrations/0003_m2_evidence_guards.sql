@@ -27,6 +27,25 @@ CREATE TRIGGER worktree_events_deleted_requires_preserved BEFORE INSERT ON workt
         SELECT 1 FROM candidate_refs r
         WHERE r.candidate_id = c.candidate_id AND r.recycled_by IS NULL))
   BEGIN SELECT RAISE(ABORT, 'V1: 已接受 candidate 須先以 candidate ref 保留再刪 worktree'); END;
+-- m2-adv-34: a created Builder worktree without an accepted output needs a CandidateNotRetained
+-- decision for the same job/attempt before deletion; intent-only recycling and non-Builder jobs are unaffected.
+CREATE TRIGGER worktree_events_deleted_requires_builder_disposition BEFORE INSERT ON worktree_events
+  WHEN NEW.kind = 'deleted' AND EXISTS (
+    SELECT 1 FROM worktrees w
+    JOIN jobs j ON j.job_id = w.job_id AND j.attempt = w.attempt
+    WHERE w.worktree_id = NEW.worktree_id
+      AND j.persona = 'builder'
+      AND EXISTS (
+        SELECT 1 FROM worktree_events e
+        WHERE e.worktree_id = w.worktree_id AND e.kind = 'created')
+      AND NOT EXISTS (
+        SELECT 1 FROM candidates c
+        WHERE c.accepted_job_id = w.job_id AND c.accepted_attempt = w.attempt)
+      AND NOT EXISTS (
+        SELECT 1 FROM decisions d
+        WHERE d.kind = 'candidate_not_retained'
+          AND d.not_retained_job_id = w.job_id AND d.not_retained_attempt = w.attempt))
+  BEGIN SELECT RAISE(ABORT, 'V1: builder worktree 無已接受產出時須先記錄 CandidateNotRetained 才能刪除'); END;
 CREATE TRIGGER decisions_candidate_not_retained_requires_unaccepted BEFORE INSERT ON decisions
   WHEN NEW.kind = 'candidate_not_retained' AND EXISTS (
     SELECT 1 FROM candidates c

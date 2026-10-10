@@ -566,7 +566,7 @@ fn eligibility_context(
                 CandidateOrigin::ConflictResolution { ship_candidate, .. }
                     if ship_candidate == &sc.id
             )
-            && conflict_resolution_candidate_is_approved(facts, candidate)
+            && conflict_resolution_candidate_is_approved(facts, candidate, &inadmissible_evidence)
     });
     Ok(EligibilityContext {
         required_criteria,
@@ -584,7 +584,11 @@ fn eligibility_context(
     })
 }
 
-fn conflict_resolution_candidate_is_approved(facts: &ClaimFacts, candidate: &Candidate) -> bool {
+fn conflict_resolution_candidate_is_approved(
+    facts: &ClaimFacts,
+    candidate: &Candidate,
+    inadmissible_evidence: &BTreeSet<EvidenceId>,
+) -> bool {
     let latest_final = facts
         .decisions
         .iter()
@@ -607,7 +611,13 @@ fn conflict_resolution_candidate_is_approved(facts: &ClaimFacts, candidate: &Can
                 DecisionKind::DerivedApproval { new_source, .. }
                     if new_source == &candidate.id
             )
-            && derived_approval_is_valid(facts, decision, &facts.claim.id, &candidate.id)
+            && derived_approval_is_valid(
+                facts,
+                decision,
+                &facts.claim.id,
+                &candidate.id,
+                inadmissible_evidence,
+            )
     })
 }
 
@@ -671,8 +681,13 @@ fn latest_approval(
         })
         .max_by_key(|candidate| candidate.seq);
     if let Some(derived) = derived {
-        if derived_approval_is_valid(facts, derived, &facts.claim.id, &sc.source)
-            && first_unpassed_gate.is_none()
+        if derived_approval_is_valid(
+            facts,
+            derived,
+            &facts.claim.id,
+            &sc.source,
+            inadmissible_evidence,
+        ) && first_unpassed_gate.is_none()
         {
             return Ok(Some((derived.id.clone(), ApprovalApplicability::Reusable)));
         }
@@ -750,6 +765,7 @@ fn derived_approval_is_valid(
     derived: &Decision,
     claim: &ClaimId,
     new_source: &CandidateId,
+    inadmissible_evidence: &BTreeSet<EvidenceId>,
 ) -> bool {
     let DecisionKind::DerivedApproval {
         original,
@@ -891,7 +907,11 @@ fn derived_approval_is_valid(
     else {
         return false;
     };
+    // §13.8 m2-adv-33：DerivedApproval 的 reviewer evidence 與 criterion 評估共用同一個可採過濾：
+    // 未被本輪 pending result 的 admission 否決（含 HistoryOnly）；未接受者由下方
+    // evidence_applicability 的 NotAccepted 排除。
     if evidence.claim != *claim
+        || inadmissible_evidence.contains(&evidence.id)
         || evidence.subject != EvidenceSubject::Candidate(candidate.id.clone())
         || !matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
         || !matches!(evidence.verdict, EvidenceVerdict::Pass)
@@ -2547,6 +2567,165 @@ mod tests {
     }
 
     #[test]
+    fn m2_adv_33_derived_approval_rejects_reviewer_evidence_denied_this_round() {
+        // §13.8 m2-adv-33：DerivedApproval 的 reviewer evidence 必須通過與 criterion 評估相同的可採過濾。
+        let (facts, sc, candidate) = conflict_resolution_facts();
+        let resolved_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            candidate.id.clone(),
+            sc.expected_target.clone(),
+            sc.strategy,
+            TreeId::from("resolved-tree"),
+            None,
+            Seq(4),
+        );
+        let derived = facts
+            .decisions
+            .iter()
+            .find(|decision| matches!(decision.kind, DecisionKind::DerivedApproval { .. }))
+            .unwrap()
+            .clone();
+        let reuses_derived = |facts: &ClaimFacts| {
+            matches!(
+                ship_eligibility(facts, &resolved_ship, CommitId::from("source"), &[]),
+                ShipEligibility::Eligible(binding)
+                    if binding.approval() == &DecisionId::from("derived-approval")
+            )
+        };
+
+        // 把 scope-review 的 origin 換成真正的 reviewer job，並附一筆可對帳的 pending result。
+        let with_reviewer_origin = |candidate_input: CandidateId, runtime_id: &str| {
+            let mut facts = facts.clone();
+            let origin_ref = JobRef {
+                job: JobId::from("m2-adv-33-scope-reviewer"),
+                attempt: 1,
+            };
+            let evidence = facts
+                .evidence
+                .iter_mut()
+                .find(|evidence| evidence.id == EvidenceId::from("scope-review"))
+                .unwrap();
+            evidence.origin = origin_ref.clone();
+            let provenance_model = evidence.provenance.agent_model.clone();
+            let mut origin = facts.jobs[0].clone();
+            origin.r#ref = origin_ref.clone();
+            origin.persona = Persona::Reviewer;
+            origin.agent_model = provenance_model;
+            origin.input.candidate_input = Some(candidate_input);
+            origin.input.ship_candidate_input = None;
+            origin.input.expected_build = None;
+            origin.input.seed_inputs.clear();
+            let runtime = RuntimeEnvelope {
+                runtime_instance_id: "m2-adv-33-runtime".into(),
+                pid: 33,
+                process_start_time: 33,
+                process_group_id: 33,
+                nonce: "m2-adv-33-nonce".into(),
+            };
+            origin.state = JobState::Launched(runtime.clone());
+            origin.last_runtime_envelope = Some(runtime);
+            let result = JobResult {
+                binding: JobResultBinding {
+                    job: origin_ref,
+                    stage_contract_digest: origin.stage_contract_digest,
+                    input_manifest_digest: origin.input.digest(),
+                    runtime_instance_id: runtime_id.into(),
+                    resolved_agent_model: origin.agent_model.clone(),
+                    actual_build: None,
+                },
+                outcome: JobOutcome::Completed {
+                    payload: serde_json::Value::Null,
+                },
+                used_skills: Vec::new(),
+                result_seq: Seq(40),
+                terminal_exit: Some(0),
+            };
+            facts.jobs.push(origin);
+            facts.pending_results.push(result);
+            facts
+        };
+
+        // 正例：origin 測的就是 resolution candidate、結果可套用 → 不被否決，DerivedApproval 可沿用。
+        let admissible = with_reviewer_origin(candidate.id.clone(), "m2-adv-33-runtime");
+        let none_denied = crate::next_step::pending_evidence_admission_denials(&admissible);
+        assert!(!none_denied.contains(&EvidenceId::from("scope-review")));
+        assert!(derived_approval_is_valid(
+            &admissible,
+            &derived,
+            &admissible.claim.id,
+            &candidate.id,
+            &none_denied
+        ));
+        assert!(conflict_resolution_candidate_is_approved(
+            &admissible,
+            &candidate,
+            &none_denied
+        ));
+
+        // 反例零：reviewer evidence 未接受 → 不得沿用（即使沒有任何 pending result）。
+        let mut unaccepted = facts.clone();
+        unaccepted
+            .evidence
+            .iter_mut()
+            .find(|evidence| evidence.id == EvidenceId::from("scope-review"))
+            .unwrap()
+            .accepted = false;
+        let unaccepted_denied = crate::next_step::pending_evidence_admission_denials(&unaccepted);
+        assert!(!derived_approval_is_valid(
+            &unaccepted,
+            &derived,
+            &unaccepted.claim.id,
+            &candidate.id,
+            &unaccepted_denied
+        ));
+        assert!(!reuses_derived(&unaccepted));
+        assert!(reuses_derived(&admissible));
+
+        // 反例一：結果的 runtime instance 不符 → HistoryOnly → 本輪否決。
+        let history_only = with_reviewer_origin(candidate.id.clone(), "foreign-runtime");
+        let denied = crate::next_step::pending_evidence_admission_denials(&history_only);
+        assert!(denied.contains(&EvidenceId::from("scope-review")));
+        assert!(!derived_approval_is_valid(
+            &history_only,
+            &derived,
+            &history_only.claim.id,
+            &candidate.id,
+            &denied
+        ));
+        assert!(!conflict_resolution_candidate_is_approved(
+            &history_only,
+            &candidate,
+            &denied
+        ));
+        assert!(!reuses_derived(&history_only));
+
+        // 反例二：origin 測的是另一個 candidate（subject 不是 job 的輸入）→ admission 否決。
+        let other_input = facts
+            .candidates
+            .iter()
+            .find(|tracked| tracked.id != candidate.id)
+            .unwrap()
+            .id
+            .clone();
+        let subject_mismatch = with_reviewer_origin(other_input, "m2-adv-33-runtime");
+        let denied = crate::next_step::pending_evidence_admission_denials(&subject_mismatch);
+        assert!(denied.contains(&EvidenceId::from("scope-review")));
+        assert!(!derived_approval_is_valid(
+            &subject_mismatch,
+            &derived,
+            &subject_mismatch.claim.id,
+            &candidate.id,
+            &denied
+        ));
+        assert!(!conflict_resolution_candidate_is_approved(
+            &subject_mismatch,
+            &candidate,
+            &denied
+        ));
+        assert!(!reuses_derived(&subject_mismatch));
+    }
+
+    #[test]
     fn ship_eligibility_from_facts_checks_derived_approval_bindings() {
         let (facts, sc, candidate) = conflict_resolution_facts();
         let derived = facts
@@ -2558,7 +2737,8 @@ mod tests {
             &facts,
             derived,
             &facts.claim.id,
-            &candidate.id
+            &candidate.id,
+            &crate::next_step::pending_evidence_admission_denials(&facts),
         ));
         assert!(matches!(
             ship_eligibility(&facts, &sc, CommitId::from("source"), &[]),
@@ -2655,7 +2835,8 @@ mod tests {
                 &facts,
                 &invalid,
                 &facts.claim.id,
-                &candidate.id
+                &candidate.id,
+                &crate::next_step::pending_evidence_admission_denials(&facts)
             ));
 
             let mut invalid_facts = facts.clone();

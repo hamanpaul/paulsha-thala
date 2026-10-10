@@ -1,16 +1,17 @@
 //! 不可變性 trigger 名稱常數（規格 §2.3「V1 trigger 名稱常數（測試輔助）」）。
 //!
 //! `IMMUTABLE_TRIGGERS`：所有在 UPDATE／DELETE 時 RAISE(ABORT) 的守護 trigger（含 V1／V4／V5／V8 標記者）。
-//! `INSERT_GUARD_TRIGGERS`：P4 的 BEFORE INSERT trigger（限定 derived approval 只能出現在 conflict flow）。
+//! `INSERT_GUARD_TRIGGERS`：V4／C4／P4／G13 與 worktree 的 BEFORE INSERT trigger。
 //! 兩者合起來必須等於 `schema::TRIGGERS`；`tests/immutability.rs` 斷言此事。
 
-/// UPDATE／DELETE 守護 trigger（38 個）。
+/// UPDATE／DELETE 守護 trigger。
 pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "specs_immutable",
     "specs_no_delete",
     "workflows_immutable",
     "workflows_no_delete",
     "claims_closure_immutable",
+    "claims_child_name_immutable",
     "claims_identity_immutable",
     "claims_no_delete",
     "authorization_immutable",
@@ -27,6 +28,7 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "ship_candidates_immutable",
     "ship_candidates_no_delete",
     "jobs_binding_immutable",
+    "jobs_expected_build_immutable",
     "jobs_no_delete",
     "job_results_immutable",
     "job_results_no_delete",
@@ -44,10 +46,32 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "git_operations_no_delete",
     "budget_ledger_immutable",
     "budget_ledger_no_delete",
+    "gates_immutable",
+    "gates_no_delete",
+    "worktrees_immutable",
+    "worktrees_deleted_once",
+    "worktrees_no_delete",
+    "worktree_events_immutable",
+    "worktree_events_no_delete",
+    "candidate_refs_recycle_once",
+    "candidate_refs_identity_immutable",
+    "candidate_refs_no_delete",
+    "evidence_requires_applied_gate_result",
 ];
 
-/// P4 BEFORE INSERT 守護 trigger（2 個）。
+/// BEFORE INSERT 守護 trigger。
 pub const INSERT_GUARD_TRIGGERS: &[&str] = &[
+    "git_operations_create_candidate_ref_requires_identity",
+    "jobs_expected_build_matches_manifest",
+    "job_results_actual_build_matches_binding",
+    "job_results_build_id_mismatch_is_history_only",
     "decisions_derived_requires_adopted_conflict_judgment",
     "decisions_derived_requires_conflict_resolution_candidate",
+    "decisions_plan_adopted_review_subject",
+    "worktree_events_no_after_deleted",
+    "worktree_events_created_requires_intended",
+    "worktree_events_deleted_requires_preserved",
+    "worktree_events_deleted_requires_builder_disposition",
+    "decisions_candidate_not_retained_requires_unaccepted",
+    "evidence_insert_requires_applied_gate_result",
 ];

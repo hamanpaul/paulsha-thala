@@ -1,8 +1,12 @@
 use crate::digest::Digest;
+use crate::evidence::{Evidence, EvidenceSubject};
+use crate::facts::{ChildClaimFact, ClaimFacts};
 use crate::ids::{
-    CandidateId, ClaimId, CommitId, DomainError, Seq, ShipCandidateId, TreeId, WorkDiffId,
+    CandidateId, ClaimId, CommitId, DomainError, EvidenceId, OperationId, Seq, ShipCandidateId,
+    TreeId, WorkDiffId,
 };
 use crate::job::JobRef;
+use crate::ship_candidate::ShipCandidate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -142,12 +146,17 @@ pub enum CandidateOrigin {
     },
     ChildOutput(ClaimId),
     Imported,
+    Archive {
+        from: CandidateId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptanceRecord {
-    pub by_job: JobRef,
+    pub by_job: Option<JobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_operation: Option<OperationId>,
     pub seq: Seq,
     pub checks: CandidateChecks,
 }
@@ -155,7 +164,9 @@ pub struct AcceptanceRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AcceptanceRecordWire {
-    by_job: JobRef,
+    by_job: Option<JobRef>,
+    #[serde(default)]
+    by_operation: Option<OperationId>,
     seq: Seq,
     checks: CandidateChecks,
 }
@@ -166,13 +177,21 @@ impl<'de> Deserialize<'de> for AcceptanceRecord {
         D: serde::Deserializer<'de>,
     {
         let wire = AcceptanceRecordWire::deserialize(deserializer)?;
-        Self::new(wire.by_job, wire.seq, wire.checks)
+        Self::new(wire.by_job, wire.by_operation, wire.seq, wire.checks)
             .map_err(<D::Error as serde::de::Error>::custom)
     }
 }
 
 impl AcceptanceRecord {
-    pub fn new(by_job: JobRef, seq: Seq, checks: CandidateChecks) -> Result<Self, DomainError> {
+    pub fn new(
+        by_job: Option<JobRef>,
+        by_operation: Option<OperationId>,
+        seq: Seq,
+        checks: CandidateChecks,
+    ) -> Result<Self, DomainError> {
+        if by_job.is_some() == by_operation.is_some() {
+            return Err(DomainError::AcceptanceSourceInvalid);
+        }
         if !checks.commit_exists
             || !checks.lineage_ok
             || !checks.within_allowed_scope
@@ -183,10 +202,154 @@ impl AcceptanceRecord {
         }
         Ok(Self {
             by_job,
+            by_operation,
             seq,
             checks,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentManifest {
+    pub artifact_type: ArtifactType,
+    pub entries: BTreeMap<String, Digest>,
+}
+
+impl ContentManifest {
+    pub fn new(
+        artifact_type: ArtifactType,
+        entries: BTreeMap<String, Digest>,
+    ) -> Result<Self, DomainError> {
+        for path in entries.keys() {
+            if !manifest_path_is_valid(path) {
+                return Err(DomainError::ManifestPathInvalid { path: path.clone() });
+            }
+        }
+        Ok(Self {
+            artifact_type,
+            entries,
+        })
+    }
+
+    pub fn content_hash(&self) -> Digest {
+        Digest::of(self)
+    }
+}
+
+fn manifest_path_is_valid(path: &str) -> bool {
+    // §4.7 路徑規則：UTF-8、NFC（`unicode_normalization::is_nfc`，§13.8 wp3-dev-01）、`/` 分隔、
+    // 無前導 `/`、無 `.`／`..` 區段、無 `\\`、非空。
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        && unicode_normalization::is_nfc(path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateRefRecord {
+    pub claim: ClaimId,
+    pub candidate: CandidateId,
+    pub ref_name: String,
+    pub created_by: OperationId,
+    pub recycled_by: Option<OperationId>,
+    pub retain_until_unix: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateRefRetainReason {
+    ClaimOpen,
+    RetentionNotExpired,
+    ReferencedByEvidence(EvidenceId),
+    ReferencedByChildClaim(ClaimId),
+    ParentClaimOpen(ClaimId),
+    ReferencedByJevDataset,
+}
+
+pub fn candidate_ref_required(
+    candidate: &Candidate,
+    evidence: &[Evidence],
+    children: &[ChildClaimFact],
+) -> bool {
+    candidate.accepted.is_some()
+        || evidence
+            .iter()
+            .any(|ev| evidence_references_candidate(ev, &candidate.id, &[]))
+        || children
+            .iter()
+            .any(|child| child.terminal_candidate.as_ref() == Some(&candidate.id))
+}
+
+fn evidence_references_candidate(
+    ev: &Evidence,
+    candidate: &CandidateId,
+    ship_candidates: &[ShipCandidate],
+) -> bool {
+    match &ev.subject {
+        EvidenceSubject::Candidate(id) => id == candidate,
+        EvidenceSubject::CandidatePair { left, right } => left == candidate || right == candidate,
+        EvidenceSubject::ShipCandidate(id) => {
+            ship_candidates
+                .iter()
+                .any(|ship| &ship.id == id && &ship.source == candidate)
+                || ev
+                    .provenance
+                    .candidate_origin
+                    .as_ref()
+                    .is_some_and(|origin| match origin {
+                        CandidateOrigin::ConflictResolution {
+                            from,
+                            ship_candidate,
+                        } => from == candidate && ship_candidate == id,
+                        _ => false,
+                    })
+        }
+        EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => false,
+    }
+}
+
+pub fn candidate_ref_recyclable(
+    rec: &CandidateRefRecord,
+    facts: &ClaimFacts,
+    parent_closed: Option<bool>,
+    now_unix: i64,
+) -> Result<(), CandidateRefRetainReason> {
+    if facts.claim.closure.is_none() {
+        return Err(CandidateRefRetainReason::ClaimOpen);
+    }
+    if let Some(parent) = facts.claim.parent.as_ref() {
+        if parent_closed != Some(true) {
+            return Err(CandidateRefRetainReason::ParentClaimOpen(parent.clone()));
+        }
+    }
+    if rec
+        .retain_until_unix
+        .map_or(true, |deadline| now_unix < deadline)
+    {
+        return Err(CandidateRefRetainReason::RetentionNotExpired);
+    }
+    if let Some(evidence) = facts.evidence.iter().find(|evidence| {
+        evidence_references_candidate(evidence, &rec.candidate, &facts.ship_candidates)
+    }) {
+        return Err(CandidateRefRetainReason::ReferencedByEvidence(
+            evidence.id.clone(),
+        ));
+    }
+    if let Some(child) = facts
+        .children
+        .iter()
+        .find(|child| child.terminal_candidate.as_ref() == Some(&rec.candidate))
+    {
+        return Err(CandidateRefRetainReason::ReferencedByChildClaim(
+            child.id.clone(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,7 +514,7 @@ mod tests {
             branch_rules_ok: true,
             terminal_collected: true,
         };
-        assert!(AcceptanceRecord::new(job.clone(), Seq(1), all_pass.clone()).is_ok());
+        assert!(AcceptanceRecord::new(Some(job.clone()), None, Seq(1), all_pass.clone()).is_ok());
         for field in 0..5 {
             let mut checks = all_pass.clone();
             match field {
@@ -362,7 +525,7 @@ mod tests {
                 _ => checks.terminal_collected = false,
             }
             assert_eq!(
-                AcceptanceRecord::new(job.clone(), Seq(1), checks),
+                AcceptanceRecord::new(Some(job.clone()), None, Seq(1), checks),
                 Err(DomainError::CandidateChecksInvalid)
             );
         }
@@ -371,10 +534,11 @@ mod tests {
     #[test]
     fn acceptance_record_deserialization_rejects_invalid_checks() {
         let record = AcceptanceRecord::new(
-            JobRef {
+            Some(JobRef {
                 job: JobId("job".into()),
                 attempt: 1,
-            },
+            }),
+            None,
             Seq(1),
             CandidateChecks {
                 commit_exists: true,
@@ -396,3 +560,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/candidate.rs"]
+mod m2_candidate_wp1_tests;

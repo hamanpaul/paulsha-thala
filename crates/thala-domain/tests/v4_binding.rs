@@ -10,13 +10,13 @@ use thala_domain::ids::{
     AcceptanceCriterionId, EvidenceId, GateId, JobId, ReservationId, Seq, StageId,
 };
 use thala_domain::job::{
-    accept_job_result, BindingMismatch, Job, JobOutcome, JobRef, JobResult, JobResultBinding,
-    JobState, ResultAcceptance, RuntimeEnvelope, Shell,
+    accept_job_result, BindingMismatch, InputManifest, Job, JobOutcome, JobRef, JobResult,
+    JobResultBinding, JobState, ResultAcceptance, RuntimeEnvelope, Shell,
 };
 use thala_domain::next_step::{Diagnostic, ProduceReason, Producer};
 use thala_domain::persona::Persona;
 use thala_domain::workflow::WorkflowKind;
-use thala_testkit::builders::{builder_model, reviewer_model};
+use thala_testkit::builders::{assert_both_paths_with_git, builder_model, reviewer_model};
 use thala_testkit::judgment_stub::JudgmentStub;
 
 fn matched_result(job: &thala_domain::job::Job) -> JobResult {
@@ -31,12 +31,16 @@ fn matched_result(job: &thala_domain::job::Job) -> JobResult {
             input_manifest_digest: job.input.digest(),
             runtime_instance_id: runtime.runtime_instance_id.clone(),
             resolved_agent_model: job.agent_model.clone(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"result": "no payload hash required"}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(101),
+
+        terminal_exit: None,
     }
 }
 
@@ -198,12 +202,16 @@ fn v4_binding() {
             input_manifest_digest: input.digest(),
             runtime_instance_id: runtime.runtime_instance_id,
             resolved_agent_model: builder_model(),
+
+            actual_build: None,
         },
         outcome: JobOutcome::Completed {
             payload: serde_json::json!({"unit": "pass"}),
         },
         used_skills: Vec::new(),
         result_seq: Seq(fixture.facts.observed_seq.0 + 1),
+
+        terminal_exit: None,
     };
     assert_eq!(mismatch_result.binding.job, job_ref);
     fixture.facts.pending_results.push(mismatch_result);
@@ -252,4 +260,175 @@ fn v4_binding() {
         diagnostic,
         Diagnostic::NonApplicableEvidence { evidence, .. } if evidence == &mismatch_evidence
     )));
+}
+
+#[test]
+fn v4_seventh_field_build_id_mismatch_history_only() {
+    let matching_fixture = v4_build_id_fixture(true);
+    let matching_job = matching_fixture.facts.jobs.last().unwrap().r#ref.clone();
+    let matching_result = matching_fixture
+        .facts
+        .pending_results
+        .iter()
+        .find(|result| result.binding.job == matching_job)
+        .expect("matching result is pending");
+    let matching_derivation = assert_both_paths_with_git(
+        &matching_fixture.facts,
+        &matching_fixture.git,
+        &JudgmentStub::unavailable(),
+    );
+    let matching_step = continue_step(&matching_derivation);
+    assert!(matching_step
+        .trace
+        .reconciled
+        .applied_results
+        .iter()
+        .any(|result| result.binding.job == matching_job));
+    assert!(!matching_step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .any(|(job, _)| job == &matching_job));
+
+    let mismatch_fixture = v4_build_id_fixture(false);
+    let mismatch_job = mismatch_fixture.facts.jobs.last().unwrap().r#ref.clone();
+    assert_eq!(matching_job, mismatch_job);
+    let mismatch_result = mismatch_fixture
+        .facts
+        .pending_results
+        .iter()
+        .find(|result| result.binding.job == mismatch_job)
+        .expect("mismatching result is pending");
+    let mut expected_mismatch_result = matching_result.clone();
+    expected_mismatch_result.binding.actual_build = mismatch_result.binding.actual_build;
+    assert_eq!(expected_mismatch_result, *mismatch_result);
+    let mismatch_derivation = assert_both_paths_with_git(
+        &mismatch_fixture.facts,
+        &mismatch_fixture.git,
+        &JudgmentStub::unavailable(),
+    );
+    let mismatch_step = continue_step(&mismatch_derivation);
+    let mismatch_history = mismatch_step
+        .trace
+        .reconciled
+        .history_only
+        .iter()
+        .filter(|(job, _)| job == &mismatch_job)
+        .collect::<Vec<_>>();
+    assert_eq!(mismatch_history.len(), 1);
+    assert_eq!(
+        mismatch_history[0].1.as_slice(),
+        &[BindingMismatch::BuildId]
+    );
+    assert!(!mismatch_step
+        .trace
+        .reconciled
+        .applied_results
+        .iter()
+        .any(|result| result.binding.job == mismatch_job));
+}
+
+fn v4_build_id_fixture(actual_matches: bool) -> common::Fixture {
+    let mut fixture = common::fixture();
+    let source = fixture.facts.candidates[0].clone();
+    let expected = thala_domain::ids::BuildId::of_candidate(&source.identity);
+    let actual = if actual_matches {
+        expected
+    } else {
+        thala_domain::ids::BuildId::of_candidate(&thala_domain::candidate::CandidateIdentity::Git {
+            tree: thala_domain::ids::TreeId::from("runtime-pin-tree"),
+            base: thala_domain::ids::CommitId::from("T0"),
+            work_diff: thala_domain::ids::WorkDiffId::from("runtime-pin-diff"),
+        })
+    };
+    let plan = fixture.facts.plan.as_ref().unwrap();
+    let stage = plan
+        .stages
+        .iter()
+        .find(|stage| stage.id == StageId::from("unit-gate"))
+        .unwrap()
+        .clone();
+    let job_ref = JobRef {
+        job: JobId::from("v4-build-id-result"),
+        attempt: 1,
+    };
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "v4-build-id-runtime".into(),
+        pid: 41,
+        process_start_time: 42,
+        process_group_id: 43,
+        nonce: "v4-build-id-nonce".into(),
+    };
+    let input = InputManifest {
+        skill_list_digest: plan.skill_list_digest,
+        required_skill_digests: stage.required_skill_digests.clone(),
+        seed_inputs: Default::default(),
+        candidate_input: Some(source.id),
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: Some(expected),
+    };
+    let stage_contract_digest = stage.contract_digest();
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: fixture.facts.claim.id.clone(),
+        stage: stage.id,
+        persona: Persona::Reviewer,
+        agent_model: reviewer_model(),
+        shell: Shell::Bash,
+        stage_contract_digest,
+        input: input.clone(),
+        reservation: ReservationId::from(format!("reservation-{}", job_ref.job)),
+        generation: 1,
+        state: JobState::Launched(runtime.clone()),
+        last_runtime_envelope: Some(runtime.clone()),
+        current: true,
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job_ref,
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            runtime_instance_id: runtime.runtime_instance_id,
+            resolved_agent_model: job.agent_model.clone(),
+            actual_build: Some(actual),
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::json!({"unit":"pass"}),
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(fixture.facts.observed_seq.0 + 50),
+        terminal_exit: Some(0),
+    };
+    fixture.facts.jobs.push(job);
+    fixture.facts.pending_results.push(result);
+    fixture
+}
+
+#[test]
+fn v4_unpinned_build_does_not_claim_runtime_identity() {
+    let mut fixture = common::fixture();
+    let job = &mut fixture.facts.jobs[0];
+    let runtime = RuntimeEnvelope {
+        runtime_instance_id: "runtime-v4-unpinned-build".into(),
+        pid: 51,
+        process_start_time: 52,
+        process_group_id: 53,
+        nonce: "nonce-v4-unpinned-build".into(),
+    };
+    job.input.expected_build = None;
+    job.last_runtime_envelope = Some(runtime);
+    let job = fixture.facts.jobs[0].clone();
+    let mut result = matched_result(&job);
+    result.binding.actual_build = Some(thala_domain::ids::BuildId::of_candidate(
+        &thala_domain::candidate::CandidateIdentity::Git {
+            tree: thala_domain::ids::TreeId::from("unrequested-runtime-tree"),
+            base: thala_domain::ids::CommitId::from("T0"),
+            work_diff: thala_domain::ids::WorkDiffId::from("unrequested-runtime-diff"),
+        },
+    ));
+
+    assert_eq!(job.input.expected_build, None);
+    assert_eq!(accept_job_result(&job, &result), ResultAcceptance::Applied);
 }

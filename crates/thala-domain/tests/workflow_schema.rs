@@ -78,3 +78,61 @@ fn workflow_schema() {
         assert!(serde_json::from_value::<Workflow>(value).is_err(), "{key}");
     }
 }
+
+#[test]
+fn workflow_schema_development_fixture_is_pinned() {
+    use thala_domain::persona::Persona;
+    use thala_domain::workflow::{
+        ArtifactEvidenceBinding, BindingSource, FanIn, FanInSet, KindParams, ProducerInput,
+        ProducerOutput, ProducerRole, WorkflowKind,
+    };
+
+    let development: Workflow =
+        serde_json::from_str(include_str!("fixtures/workflow/development.json")).unwrap();
+    assert_eq!(development.validate(), Ok(()));
+    assert_eq!(
+        serde_json::to_value(development.identity())
+            .unwrap()
+            .as_str(),
+        Some("476d12fe6d4b477eef2860886f95de2b9d6e7661d5d29812a0027532b9587127")
+    );
+    assert_eq!(development.kind, WorkflowKind::SatisfyUntilDone);
+    assert_eq!(
+        development.producers,
+        vec![
+            ProducerRole {
+                name: "build".into(),
+                persona: Persona::Builder,
+                input: ProducerInput::Spec,
+                output: ProducerOutput::Candidate,
+            },
+            ProducerRole {
+                name: "review".into(),
+                persona: Persona::Reviewer,
+                input: ProducerInput::CandidateOf("build".into()),
+                output: ProducerOutput::Review,
+            },
+        ]
+    );
+    assert!(development.children.is_empty());
+    assert_eq!(
+        development.fan_in,
+        FanIn::AllOf {
+            of: [FanInSet::Producers].into_iter().collect(),
+        }
+    );
+    assert_eq!(development.params, KindParams::SatisfyUntilDone {});
+    assert_eq!(
+        development.bindings,
+        vec![ArtifactEvidenceBinding {
+            from: BindingSource::Producer("review".into()),
+            satisfies: vec!["AC-review".into()],
+        }]
+    );
+}
+
+#[test]
+fn workflow_schema_nine_fixtures_pinned() {
+    workflow_schema();
+    workflow_schema_development_fixture_is_pinned();
+}

@@ -2,7 +2,8 @@
 
 use crate::authorization::IndependenceRequirement;
 use crate::candidate::CandidateOrigin;
-use crate::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict};
+use crate::decision::DecisionKind;
+use crate::evidence::{Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict};
 use crate::facts::ClaimFacts;
 use crate::ids::CandidateId;
 use crate::ids::NonEmptyString;
@@ -10,7 +11,7 @@ use crate::next_step::{
     self, BlockedReason, CriterionVerdict, GitOperationIntent, NextAction, NextStep, Question,
     WaitingCondition,
 };
-use crate::workflow::{KindParams, Workflow, WorkflowKind};
+use crate::workflow::{ComparisonSchedule, KindParams, Workflow, WorkflowKind};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -21,6 +22,37 @@ pub struct NextStepView {
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
+
+pub fn independent_review_count(
+    evidence: &[Evidence],
+    requirement: IndependenceRequirement,
+) -> usize {
+    let mut jobs = std::collections::BTreeSet::new();
+    let mut models = std::collections::BTreeSet::new();
+    let mut harnesses = std::collections::BTreeSet::new();
+    for item in evidence.iter().filter(|item| {
+        item.accepted
+            && matches!(item.producer, EvidenceProducer::Reviewer { .. })
+            && matches!(item.verdict, EvidenceVerdict::Pass)
+    }) {
+        match requirement {
+            IndependenceRequirement::None => {
+                jobs.insert(item.origin.clone());
+            }
+            IndependenceRequirement::DifferentAgentModel => {
+                models.insert(item.provenance.agent_model.clone());
+            }
+            IndependenceRequirement::DifferentHarness => {
+                harnesses.insert(item.provenance.agent_model.harness.clone());
+            }
+        }
+    }
+    match requirement {
+        IndependenceRequirement::None => jobs.len(),
+        IndependenceRequirement::DifferentAgentModel => models.len(),
+        IndependenceRequirement::DifferentHarness => harnesses.len(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -123,11 +155,9 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
         }
         WorkflowKind::GenerateSelect => {
             let count = next_step::current_candidate_ids_from_facts(facts).len();
-            // DecisionKind has no candidate-selection decision shape yet; do not confuse a
-            // final approval with selection.
             WorkflowProgress::Candidates {
                 count,
-                selected: None,
+                selected: latest_current_selection(facts),
             }
         }
         WorkflowKind::SatisfyUntilDone => {
@@ -154,12 +184,90 @@ pub fn workflow_progress(workflow: &Workflow, facts: &ClaimFacts) -> WorkflowPro
                 },
                 _ => 0,
             };
-            // EvidenceSubject has no comparison-pair identity, so unrelated review evidence
-            // cannot safely be counted as tournament comparisons.
-            let done = 0;
+            let candidates = current_candidates(facts);
+            let (pairs, _, _) = next_step::comparison_schedule_state(
+                facts,
+                &candidates,
+                match &workflow.params {
+                    KindParams::CompareTournament { comparisons } => *comparisons,
+                    _ => ComparisonSchedule::RoundRobin,
+                },
+            );
+            let done = pairs
+                .iter()
+                .filter(|pair| next_step::preferred_winner(facts, pair).is_some())
+                .count();
             WorkflowProgress::Comparisons { done, required }
         }
     }
+}
+
+pub fn workflow_progress_with_trace(
+    workflow: &Workflow,
+    facts: &ClaimFacts,
+    trace: &next_step::DerivationTrace,
+) -> WorkflowProgress {
+    if workflow.kind == WorkflowKind::SatisfyUntilDone {
+        let satisfied = trace
+            .criteria
+            .iter()
+            .filter(|evaluation| matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. }))
+            .count();
+        let post_merge_snapshots = if matches!(
+            &trace.reconciled.merge_reconciliation,
+            Some(crate::git_operation::MergeReconciliation::Done { .. })
+        ) {
+            facts
+                .spec
+                .acceptance_criteria
+                .iter()
+                .filter(|criterion| {
+                    matches!(
+                        criterion.verification,
+                        crate::spec::VerificationKind::GitSnapshot { .. }
+                    )
+                })
+                .filter(|criterion| {
+                    !trace.criteria.iter().any(|evaluation| {
+                        evaluation.id == criterion.id
+                            && matches!(evaluation.verdict, CriterionVerdict::Satisfied { .. })
+                    })
+                })
+                .count()
+        } else {
+            0
+        };
+        return WorkflowProgress::Criteria {
+            satisfied: satisfied + post_merge_snapshots,
+            total: facts.spec.acceptance_criteria.len(),
+        };
+    }
+    workflow_progress(workflow, facts)
+}
+
+fn latest_current_selection(facts: &ClaimFacts) -> Option<CandidateId> {
+    let candidates = next_step::current_candidate_ids_from_facts(facts);
+    facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::CandidateSelected {
+                selected,
+                spec_version,
+                ..
+            } if *spec_version == facts.spec.version && candidates.contains(selected) => {
+                Some((decision.seq, selected.clone()))
+            }
+            _ => None,
+        })
+        .max_by_key(|(seq, _)| *seq)
+        .map(|(_, selected)| selected)
+}
+
+fn current_candidates(facts: &ClaimFacts) -> Vec<&crate::candidate::Candidate> {
+    let contract_violation_jobs = next_step::agent_model_contract_violation_jobs(facts);
+    next_step::candidates_current_for_facts(facts, &contract_violation_jobs)
 }
 
 fn producer_complete(
@@ -285,6 +393,8 @@ fn question_label(question: &Question) -> String {
         }
         Question::JudgmentFallback(_) => "請主 agent 決定判斷結果".into(),
         Question::ApproveChildClaim(name) => format!("請主 agent 核准子 claim {name}"),
+        Question::ApproveGateChange { .. } => "請主 agent 核准 gate 變更".into(),
+        Question::SelectCandidate { .. } => "請主 agent 選擇 candidate".into(),
         Question::FindingDisposition { finding, .. } => {
             format!("請主 agent 決定發現事項 {finding} 的處置")
         }
@@ -296,11 +406,35 @@ fn git_intent_label(intent: &GitOperationIntent) -> String {
         GitOperationIntent::FormShipCandidate { .. } => "建立 ship candidate".into(),
         GitOperationIntent::Merge(_) => "合併 ship candidate".into(),
         GitOperationIntent::CreatePullRequest { .. } => "建立 pull request".into(),
-        GitOperationIntent::CreateCandidateRef => "建立 candidate ref".into(),
+        GitOperationIntent::CreateCandidateRef { .. } => "建立 candidate ref".into(),
         GitOperationIntent::RecycleCandidateRef => "回收 candidate ref".into(),
         GitOperationIntent::DeleteBranch => "刪除 branch".into(),
         GitOperationIntent::CloseIssue => "關閉 issue".into(),
         GitOperationIntent::Archive => "封存 claim".into(),
+        GitOperationIntent::Resync { .. } => "git 操作：sync candidate 到新 target".into(),
+    }
+}
+
+#[allow(dead_code)]
+fn diagnostic_label(diagnostic: &next_step::Diagnostic) -> Option<&'static str> {
+    match diagnostic {
+        next_step::Diagnostic::GateImplementationTouched { .. } => {
+            Some("candidate 修改了 gate 實作路徑")
+        }
+        next_step::Diagnostic::SelectionCriterionUnmapped { .. } => {
+            Some("selection 準則對不到 spec 驗收標準")
+        }
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn ship_blocker_label(blocker: &crate::ship_candidate::ShipBlocker) -> Option<&'static str> {
+    use crate::ship_candidate::ShipBlocker;
+    match blocker {
+        ShipBlocker::ShipGateNotPassed(_) => Some("ship gate 尚未通過"),
+        ShipBlocker::SelectionMissing => Some("尚無 candidate 選擇"),
+        _ => None,
     }
 }
 
@@ -314,5 +448,346 @@ fn git_kind_label(kind: crate::git_operation::GitOperationKind) -> &'static str 
         crate::git_operation::GitOperationKind::CreateCandidateRef => "建立 candidate ref",
         crate::git_operation::GitOperationKind::RecycleCandidateRef => "回收 candidate ref",
         crate::git_operation::GitOperationKind::DeleteBranch => "刪除 branch",
+        crate::git_operation::GitOperationKind::Resync => "sync candidate 到新 target",
+    }
+}
+#[cfg(test)]
+#[path = "m2_domain_type_tests/projection.rs"]
+mod m2_projection_wp1_tests;
+
+#[cfg(test)]
+mod wp5_projection_tests {
+    use super::*;
+    use crate::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage, Surface};
+    use crate::decision::{Decision, DecisionKind};
+    use crate::digest::Digest;
+    use crate::evidence::{
+        Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
+    };
+    use crate::ids::{
+        AcceptanceCriterionId, CommitId, DecisionId, EvidenceId, JobId, OperationId, Seq, TreeId,
+    };
+    use crate::job::JobRef;
+    use crate::persona::Persona;
+    use crate::workflow::{ComparisonSchedule, KindParams, WorkflowKind};
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    #[test]
+    fn new_ship_blockers_have_user_facing_labels() {
+        assert_eq!(
+            ship_blocker_label(&crate::ship_candidate::ShipBlocker::ShipGateNotPassed(
+                crate::ids::GateId::from("conventions"),
+            )),
+            Some("ship gate 尚未通過")
+        );
+        assert_eq!(
+            ship_blocker_label(&crate::ship_candidate::ShipBlocker::SelectionMissing),
+            Some("尚無 candidate 選擇")
+        );
+    }
+
+    #[test]
+    fn generate_select_projects_the_latest_current_selection() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree-a", "T0")
+                .accepted_candidate("tree-b", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: crate::facts::ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::GenerateSelect;
+        facts.workflow.params = KindParams::GenerateSelect {
+            generators: 2,
+            selection: crate::workflow::SelectionContract {
+                selector: "review".into(),
+                criteria: vec![AcceptanceCriterionId::from("AC-2")],
+            },
+        };
+        let selected = facts.candidates[1].id.clone();
+        facts.decisions.push(Decision {
+            id: DecisionId::from("candidate-selection"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateSelected {
+                selected: selected.clone(),
+                considered: facts
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.id.clone())
+                    .collect(),
+                selection_evidence: BTreeSet::new(),
+                spec_version: facts.spec.version,
+            },
+            seq: Seq(100),
+        });
+        assert_eq!(
+            workflow_progress(&facts.workflow, &facts),
+            WorkflowProgress::Candidates {
+                count: 2,
+                selected: Some(selected),
+            }
+        );
+    }
+
+    #[test]
+    fn comparison_projection_counts_unique_applicable_preferred_pairs() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree-a", "T0")
+                .accepted_candidate("tree-b", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: crate::facts::ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::CompareTournament;
+        facts.workflow.params = KindParams::CompareTournament {
+            comparisons: ComparisonSchedule::RoundRobin,
+        };
+        let mut candidates = facts.candidates.clone();
+        candidates.sort_by(|left, right| left.id.cmp(&right.id));
+        let left = &candidates[0];
+        let right = &candidates[1];
+        let (left_diff, right_diff) = match (&left.identity, &right.identity) {
+            (
+                CandidateIdentity::Git {
+                    work_diff: left, ..
+                },
+                CandidateIdentity::Git {
+                    work_diff: right, ..
+                },
+            ) => (left.clone(), right.clone()),
+            _ => unreachable!("fixture candidates are Git"),
+        };
+        let evidence = Evidence {
+            id: EvidenceId::from("preferred"),
+            claim: facts.claim.id.clone(),
+            subject: EvidenceSubject::CandidatePair {
+                left: left.id.clone(),
+                right: right.id.clone(),
+            },
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::from([
+                (Surface::WorkDiff, Digest::of(&(left_diff, right_diff))),
+                (
+                    Surface::Spec,
+                    facts
+                        .latest_spec
+                        .as_ref()
+                        .unwrap_or(&facts.spec)
+                        .content_digest(),
+                ),
+            ]),
+            verdict: EvidenceVerdict::Preferred {
+                winner: left.id.clone(),
+            },
+            origin: JobRef {
+                job: JobId::from("compare-job"),
+                attempt: 1,
+            },
+            provenance: Provenance {
+                agent_model: crate::authorization::AgentModel {
+                    harness: "reviewer".into(),
+                    model: "m1".into(),
+                },
+                persona: Persona::Reviewer,
+                workflow_kind: WorkflowKind::CompareTournament,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: true,
+        };
+        facts.evidence.push(evidence.clone());
+        let mut duplicate = evidence;
+        duplicate.id = EvidenceId::from("preferred-duplicate");
+        duplicate.origin.job = JobId::from("compare-job-2");
+        facts.evidence.push(duplicate);
+
+        assert_eq!(
+            workflow_progress(&facts.workflow, &facts),
+            WorkflowProgress::Comparisons {
+                done: 1,
+                required: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn cross_validation_projection_deduplicates_by_harness() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: crate::facts::ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::CrossValidation;
+        facts.workflow.params = KindParams::CrossValidation {
+            required_independent_reviews: 2,
+            independence: crate::authorization::IndependenceRequirement::DifferentHarness,
+        };
+        let mut second = facts
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            })
+            .unwrap()
+            .clone();
+        second.id = EvidenceId::from("same-harness-other-model");
+        second.origin.job = JobId::from("review-job-2");
+        second.provenance.agent_model.model = "different-model".into();
+        facts.evidence.push(second);
+
+        assert_eq!(
+            workflow_progress(&facts.workflow, &facts),
+            WorkflowProgress::Reviews {
+                satisfied: 1,
+                required: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn cross_validation_projection_counts_applicable_lineage_reviews() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: crate::facts::ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::CrossValidation;
+        facts.workflow.params = KindParams::CrossValidation {
+            required_independent_reviews: 2,
+            independence: IndependenceRequirement::DifferentAgentModel,
+        };
+        let parent = facts.candidates[0].clone();
+        let parent_subject = EvidenceSubject::Candidate(parent.id.clone());
+        for evidence in &mut facts.evidence {
+            if evidence.subject == parent_subject
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+            {
+                evidence
+                    .required_surfaces
+                    .retain(|surface, _| *surface != Surface::Base);
+            }
+        }
+        let CandidateIdentity::Git {
+            work_diff,
+            base: _,
+            tree: _,
+        } = &parent.identity
+        else {
+            unreachable!("fixture candidate is Git")
+        };
+        let mut accepted = parent.accepted.clone().unwrap();
+        accepted.by_job = None;
+        accepted.by_operation = Some(OperationId::from("projection-resync"));
+        accepted.seq = Seq(200);
+        let child = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("resync-tree"),
+                base: CommitId::from("T1"),
+                work_diff: work_diff.clone(),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::Resync {
+                    from: parent.id,
+                    new_base: CommitId::from("T1"),
+                },
+            },
+            Some(accepted),
+        );
+        facts.candidates.push(child);
+
+        assert_eq!(
+            workflow_progress(&facts.workflow, &facts),
+            WorkflowProgress::Reviews {
+                satisfied: 1,
+                required: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn completed_merge_trace_counts_git_snapshot_criteria() {
+        let encoded = serde_json::to_value(
+            ClaimFactsBuilder::development_m2()
+                .accepted_candidate("tree", "T0")
+                .build(),
+        )
+        .unwrap();
+        let mut facts: crate::facts::ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = WorkflowKind::SatisfyUntilDone;
+        facts.spec.acceptance_criteria[0].verification =
+            crate::spec::VerificationKind::GitSnapshot {
+                kind: crate::snapshot::SnapshotKind::GitTargetTip,
+            };
+        facts.plan = None;
+
+        let before = workflow_progress(&facts.workflow, &facts);
+        let reconciled = next_step::ReconcileSummary {
+            applied_results: Vec::new(),
+            history_only: Vec::new(),
+            pending_git_ops: Vec::new(),
+            target_moved_to: None,
+            merge_reconciliation: Some(crate::git_operation::MergeReconciliation::Done {
+                merge_commit: crate::ids::CommitId::from("merge-commit"),
+            }),
+            current_tip: crate::ids::CommitId::from("T0"),
+            current_source: None,
+            active_ship: None,
+            children_terminal: BTreeMap::new(),
+            running_current: Vec::new(),
+            retry_counts: BTreeMap::new(),
+            adversarial_rounds: 0,
+        };
+        let trace = next_step::DerivationTrace {
+            reconciled,
+            definitions: next_step::DefinitionStatus {
+                ok: true,
+                problems: Vec::new(),
+                low_confidence: Vec::new(),
+            },
+            criteria: vec![next_step::AcceptanceCriterionEvaluation {
+                id: facts.spec.acceptance_criteria[1].id.clone(),
+                verdict: next_step::CriterionVerdict::Satisfied {
+                    evidence: crate::ids::EvidenceId::from("trace-review-pass"),
+                },
+            }],
+            producers: Vec::new(),
+            authorized: Vec::new(),
+            removed: Vec::new(),
+            scheduled: Vec::new(),
+            judgments: Vec::new(),
+            queue_event: None,
+            derived_approval: None,
+        };
+
+        let after = workflow_progress_with_trace(&facts.workflow, &facts, &trace);
+        let (
+            WorkflowProgress::Criteria {
+                satisfied: _before_satisfied,
+                total: before_total,
+            },
+            WorkflowProgress::Criteria {
+                satisfied: after_satisfied,
+                total: after_total,
+            },
+        ) = (before, after)
+        else {
+            panic!("SatisfyUntilDone projects criterion progress");
+        };
+        assert_eq!(after_satisfied, 2);
+        assert_eq!(after_total, before_total);
     }
 }

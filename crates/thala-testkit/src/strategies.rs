@@ -11,13 +11,17 @@ use proptest::prelude::*;
 
 use thala_domain::authorization::AgentModel;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
-use thala_domain::candidate::CandidateOrigin;
+use thala_domain::candidate::{CandidateOrigin, Surface};
 use thala_domain::digest::Digest;
-use thala_domain::evidence::{Evidence, EvidenceVerdict, Finding, FindingDisposition, Provenance};
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, FindingDisposition,
+    Provenance,
+};
 use thala_domain::facts::ClaimFacts;
 use thala_domain::git_operation::{GitOperation, GitOperationKind, GitOperationResult};
 use thala_domain::ids::{
-    BudgetId, ChildName, CommitId, JobId, LedgerEntryId, OperationId, ReservationId, Seq, StageId,
+    AcceptanceCriterionId, BudgetId, CandidateId, ChildName, ClaimId, CommitId, EvidenceId, JobId,
+    LedgerEntryId, OperationId, ReservationId, Seq, ShipCandidateId, StageId, WorktreeId,
 };
 use thala_domain::job::{
     FailureClass, InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState,
@@ -32,6 +36,7 @@ use thala_domain::workflow::{
     FanInSet, KindParams, ProducerInput, ProducerOutput, ProducerRole, SelectionContract, Workflow,
     WorkflowKind,
 };
+use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 
 use crate::builders::{
     builder_model, reviewer_model, satisfy_until_done_workflow, ClaimFactsBuilder,
@@ -389,6 +394,8 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
                 candidate_input: Some(candidate),
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             };
             let old_envelope = RuntimeEnvelope {
                 runtime_instance_id: "runtime-old".to_owned(),
@@ -470,10 +477,14 @@ pub fn arb_running_job_late_result() -> BoxedStrategy<ClaimFacts> {
                     input_manifest_digest: input.digest(),
                     runtime_instance_id: old_envelope.runtime_instance_id,
                     resolved_agent_model: reviewer_model(),
+
+                    actual_build: None,
                 },
                 outcome: JobOutcome::Failed(FailureClass::Timeout),
                 used_skills: Vec::new(),
                 result_seq: Seq(facts.observed_seq.0 + 2),
+
+                terminal_exit: None,
             });
             facts
         })
@@ -525,6 +536,7 @@ fn git_operation(facts: &mut ClaimFacts, kind: GitOperationKind, result: GitOper
         strategy: None,
         expected_result: None,
         ship_candidate: None,
+        candidate: None,
         requested_seq: seq,
         result: Some(result),
     });
@@ -540,7 +552,10 @@ pub fn pr_created(mut facts: ClaimFacts) -> ClaimFacts {
             receipt: None,
             ship_candidate: None,
             pr_number: Some(7),
+            archive: None,
             completed_seq: completed,
+
+            resync: None,
         },
     );
     facts
@@ -556,7 +571,10 @@ pub fn archived(mut facts: ClaimFacts) -> ClaimFacts {
             receipt: None,
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: completed,
+
+            resync: None,
         },
     );
     facts
@@ -597,20 +615,120 @@ pub fn arb_legal_evolution() -> BoxedStrategy<Vec<LegalEvolution>> {
 
 /// 任意 provenance（persona、workflow kind、agent model、candidate origin 皆隨機；V3 的變異來源）。
 pub fn arb_provenance() -> BoxedStrategy<Provenance> {
-    (0usize..3, 0usize..6, 0usize..2, any::<bool>())
-        .prop_map(|(persona, kind, model, has_origin)| {
+    (0usize..3, 0usize..6, 0usize..2, 0usize..7, any::<u32>())
+        .prop_map(|(persona, kind, model, origin, seed)| {
             let persona = [Persona::Planner, Persona::Builder, Persona::Reviewer][persona];
             let agent_model: AgentModel = if model == 0 {
                 builder_model()
             } else {
                 reviewer_model()
             };
+            let candidate = CandidateId::from(format!("candidate-{seed}"));
+            let candidate_origin = match origin {
+                0 => None,
+                1 => Some(CandidateOrigin::Imported),
+                2 => Some(CandidateOrigin::Archive { from: candidate }),
+                3 => Some(CandidateOrigin::Resync {
+                    from: candidate,
+                    new_base: CommitId::from(format!("base-{seed}")),
+                }),
+                4 => Some(CandidateOrigin::ConflictResolution {
+                    from: candidate,
+                    ship_candidate: ShipCandidateId::from(format!("ship-{seed}")),
+                }),
+                5 => Some(CandidateOrigin::ChildOutput(ClaimId::from(format!(
+                    "child-{seed}"
+                )))),
+                _ => Some(CandidateOrigin::JobOutput(JobRef {
+                    job: JobId::from(format!("job-{seed}")),
+                    attempt: 1,
+                })),
+            };
             Provenance {
                 agent_model,
                 persona,
                 workflow_kind: WORKFLOW_KINDS[kind],
-                candidate_origin: has_origin.then_some(CandidateOrigin::Imported),
+                candidate_origin,
             }
+        })
+        .boxed()
+}
+
+/// Generate legal worktree lifecycle histories, including direct retirement of an Intended row.
+pub fn arb_worktree_events() -> BoxedStrategy<WorktreeRecord> {
+    (0u32..10_000, vec(0u8..4, 0..=12))
+        .prop_map(|(seed, attempted_events)| {
+            let intent = WorktreeIntent {
+                id: WorktreeId(format!("worktree-{seed}")),
+                job: JobRef {
+                    job: JobId::from(format!("job-{seed}")),
+                    attempt: 1,
+                },
+                claim: ClaimId::from("claim-worktree-events"),
+                path: format!("/tmp/worktree-{seed}"),
+                branch: None,
+                temp_ref: None,
+            };
+            let mut record = WorktreeRecord {
+                intent,
+                events: Vec::new(),
+            }
+            .apply(Seq(1), WorktreeEvent::Intended)
+            .expect("intent starts a legal lifecycle");
+            for (index, choice) in attempted_events.into_iter().enumerate() {
+                let event = match choice {
+                    0 => WorktreeEvent::Created,
+                    1 => WorktreeEvent::Deleted,
+                    2 => WorktreeEvent::CleanupFailed {
+                        reason: format!("cleanup-{seed}-{index}"),
+                    },
+                    _ => WorktreeEvent::Intended,
+                };
+                if let Ok(updated) = record.apply(Seq(index as u64 + 2), event) {
+                    record = updated;
+                }
+            }
+            record
+        })
+        .boxed()
+}
+
+/// Generate accepted Preferred evidence over an ordered, non-degenerate candidate pair.
+pub fn arb_candidate_pair_evidence() -> BoxedStrategy<Evidence> {
+    (0u32..10_000, any::<bool>())
+        .prop_map(|(seed, right_wins)| {
+            let left = CandidateId::from(format!("candidate-{seed}-a"));
+            let right = CandidateId::from(format!("candidate-{seed}-b"));
+            let winner = if right_wins {
+                right.clone()
+            } else {
+                left.clone()
+            };
+            Evidence::new(
+                Evidence {
+                    id: EvidenceId::from(format!("pair-evidence-{seed}")),
+                    claim: ClaimId::from("claim-candidate-pair"),
+                    subject: EvidenceSubject::CandidatePair { left, right },
+                    producer: EvidenceProducer::Reviewer { round: 1 },
+                    criteria: BTreeSet::from([AcceptanceCriterionId::from("AC-pair")]),
+                    required_surfaces: std::collections::BTreeMap::<Surface, Digest>::new(),
+                    verdict: EvidenceVerdict::Preferred { winner },
+                    origin: JobRef {
+                        job: JobId::from(format!("review-pair-{seed}")),
+                        attempt: 1,
+                    },
+                    provenance: Provenance {
+                        agent_model: reviewer_model(),
+                        persona: Persona::Reviewer,
+                        workflow_kind: WorkflowKind::CompareTournament,
+                        candidate_origin: Some(CandidateOrigin::Imported),
+                    },
+                    freshness: None,
+                    accepted: true,
+                },
+                Persona::Reviewer,
+            )
+            .expect("reviewer evidence is valid")
         })
         .boxed()
 }
@@ -649,11 +767,202 @@ pub fn arb_fence_events(max: usize) -> BoxedStrategy<Vec<FenceEvent>> {
 mod tests {
     use super::*;
     use crate::builders::{assert_facts_well_formed, ClaimFactsBuilder};
+    use proptest::test_runner::TestRunner;
     use thala_domain::claim::Claim;
     use thala_domain::evidence::{
         evidence_applicability, Applicability, EvidenceSubject, NotApplicableReason,
     };
     use thala_domain::replacement_fence::{fence_apply, ReplacementFence};
+
+    #[test]
+    fn worktree_event_strategy_keeps_created_and_deleted_exclusive() {
+        let mut runner = TestRunner::default();
+        for _ in 0..64 {
+            let record = arb_worktree_events()
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            assert!(!(record.is_created() && record.is_deleted()));
+            let replayed = record.events.iter().fold(
+                WorktreeRecord {
+                    intent: record.intent.clone(),
+                    events: Vec::new(),
+                },
+                |state, (seq, event)| state.apply(*seq, event.clone()).unwrap(),
+            );
+            assert_eq!(
+                replayed, record,
+                "generated events are a valid arbitrary history"
+            );
+            let mut facts = ClaimFactsBuilder::t0();
+            let mut fact_record = record;
+            fact_record.intent.claim = facts.claim.id.clone();
+            fact_record.intent.job = facts.jobs[0].r#ref.clone();
+            facts.worktrees.push(fact_record);
+            assert_facts_well_formed(&facts);
+        }
+    }
+
+    #[test]
+    fn candidate_pair_strategy_emits_ordered_preferred_subjects() {
+        let mut runner = TestRunner::default();
+        for _ in 0..64 {
+            let evidence = arb_candidate_pair_evidence()
+                .new_tree(&mut runner)
+                .unwrap()
+                .current();
+            let EvidenceSubject::CandidatePair { left, right } = &evidence.subject else {
+                panic!("pair subject expected")
+            };
+            assert!(left < right);
+            assert!(
+                matches!(&evidence.verdict, EvidenceVerdict::Preferred { winner } if winner == left || winner == right)
+            );
+            let mut facts = ClaimFactsBuilder::new("claim-candidate-pair").build();
+            let left_candidate = thala_domain::candidate::Candidate::new(
+                facts.claim.id.clone(),
+                thala_domain::candidate::CandidateIdentity::Git {
+                    tree: thala_domain::ids::TreeId::from("pair-left-tree"),
+                    base: thala_domain::ids::CommitId::from("T0"),
+                    work_diff: thala_domain::ids::WorkDiffId::from("pair-left-diff"),
+                },
+                facts.spec.version,
+                thala_domain::candidate::Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::Imported,
+                },
+                None,
+            );
+            let right_candidate = thala_domain::candidate::Candidate::new(
+                facts.claim.id.clone(),
+                thala_domain::candidate::CandidateIdentity::Git {
+                    tree: thala_domain::ids::TreeId::from("pair-right-tree"),
+                    base: thala_domain::ids::CommitId::from("T0"),
+                    work_diff: thala_domain::ids::WorkDiffId::from("pair-right-diff"),
+                },
+                facts.spec.version,
+                thala_domain::candidate::Lineage {
+                    parent: None,
+                    origin: CandidateOrigin::Imported,
+                },
+                None,
+            );
+            let (pair_left, pair_right) = if left_candidate.id < right_candidate.id {
+                (left_candidate.id.clone(), right_candidate.id.clone())
+            } else {
+                (right_candidate.id.clone(), left_candidate.id.clone())
+            };
+            let pair_evidence = Evidence {
+                id: evidence.id,
+                claim: facts.claim.id.clone(),
+                subject: EvidenceSubject::CandidatePair {
+                    left: pair_left.clone(),
+                    right: pair_right.clone(),
+                },
+                verdict: EvidenceVerdict::Preferred { winner: pair_left },
+                ..evidence
+            };
+            facts.candidates.extend([left_candidate, right_candidate]);
+            facts.evidence.push(pair_evidence);
+            assert_facts_well_formed(&facts);
+        }
+    }
+
+    #[test]
+    fn development_m2_builder_loads_its_plan_fixture() {
+        let facts = ClaimFactsBuilder::development_m2().build();
+        assert_facts_well_formed(&facts);
+        let plan = facts.plan.as_ref().unwrap();
+        assert_eq!(plan.revision, 1);
+        assert!(plan.stages.iter().any(|stage| {
+            stage.id == StageId::from("conventions-gate")
+                && stage.persona == Persona::Reviewer
+                && stage.inputs == [thala_domain::plan::StageInput::ShipCandidate]
+                && stage.outputs
+                    == [thala_domain::plan::StageOutput::Evidence {
+                        gate: thala_domain::ids::GateId::from("conventions"),
+                    }]
+        }));
+        assert!(plan.stages.iter().any(|stage| {
+            stage.id == StageId::from("preflight-ci-gate")
+                && stage.persona == Persona::Reviewer
+                && stage.inputs == [thala_domain::plan::StageInput::ShipCandidate]
+                && stage.outputs
+                    == [thala_domain::plan::StageOutput::Evidence {
+                        gate: thala_domain::ids::GateId::from("preflight-ci"),
+                    }]
+        }));
+        let review = plan
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .unwrap();
+        assert!(review.required_skill_names.contains("paulsha-conventions"));
+        let skills = match &facts.snapshots[&SnapshotKind::SkillList].body {
+            SnapshotBody::SkillList(list) => list,
+            _ => panic!("development_m2 must carry its skill list"),
+        };
+        let conventions_skill = skills
+            .entries
+            .iter()
+            .find(|entry| entry.name == "paulsha-conventions")
+            .unwrap();
+        assert!(review
+            .required_skill_digests
+            .contains(&conventions_skill.digest));
+        assert!(thala_domain::plan::validate_plan_against_gates(
+            plan,
+            None,
+            &facts.gates,
+            &facts.gate_sources,
+            &|_| true,
+            skills,
+            &facts.spec,
+            &facts.workflow,
+        )
+        .is_ok());
+        for gate_id in ["conventions", "preflight-ci"] {
+            let gate = facts
+                .gates
+                .iter()
+                .find(|gate| gate.id == thala_domain::ids::GateId::from(gate_id))
+                .unwrap();
+            assert!(gate.ship_required);
+            assert_eq!(
+                gate.evidence_surfaces,
+                BTreeSet::from([Surface::IntegrationTree, Surface::Base, Surface::Spec,])
+            );
+            assert_eq!(
+                facts.gate_sources.get(&gate.identity()),
+                Some(&facts.merge_queue.current_tip)
+            );
+            let expected_paths = match gate_id {
+                "conventions" => BTreeSet::from([
+                    ".project-policy.yml".to_owned(),
+                    "scripts/gates.sh".to_owned(),
+                ]),
+                "preflight-ci" => BTreeSet::from([".github/workflows/".to_owned()]),
+                _ => unreachable!(),
+            };
+            assert_eq!(gate.implementation_paths, expected_paths);
+            assert!(plan.gate_pins.iter().any(|pin| pin.gate == gate.id));
+            assert!(facts.spec.acceptance_criteria.iter().any(|criterion| {
+                matches!(
+                    &criterion.verification,
+                    thala_domain::spec::VerificationKind::MachineGate { gate: id }
+                        if id == &gate.id
+                )
+            }));
+        }
+        assert_eq!(
+            plan.required_closing_operations,
+            BTreeSet::from([
+                GitOperationKind::Archive,
+                GitOperationKind::DeleteBranch,
+                GitOperationKind::CreateCandidateRef,
+            ])
+        );
+    }
 
     /// 依現行 candidate 的 surfaces 與 gate pins 重新判定一筆 evidence 的 applicability。
     fn applicability_now(facts: &ClaimFacts, evidence: &Evidence) -> Applicability {
@@ -818,7 +1127,10 @@ mod tests {
         fn provenance_strategy_round_trips(provenance in arb_provenance()) {
             let json = serde_json::to_string(&provenance).expect("serialize");
             let back: Provenance = serde_json::from_str(&json).expect("deserialize");
-            prop_assert_eq!(back, provenance);
+            prop_assert_eq!(&back, &provenance);
+            let mut facts = ClaimFactsBuilder::t0();
+            facts.evidence[0].provenance = provenance;
+            assert_facts_well_formed(&facts);
         }
 
         #[test]

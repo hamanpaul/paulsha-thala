@@ -47,6 +47,23 @@ fn file_connection_busy_timeout_is_5000() {
 }
 
 #[test]
+fn legacy_alter_table_is_off() {
+    let memory = open_in_memory().expect("open_in_memory");
+    assert_eq!(pragma_i64(&memory, "legacy_alter_table"), 0);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = open_path(&dir.path().join("legacy-alter.db")).expect("open_path");
+    assert_eq!(pragma_i64(&file, "legacy_alter_table"), 0);
+}
+
+#[test]
+fn foreign_keys_on_after_migrate() {
+    let conn = open_in_memory().expect("open_in_memory");
+    assert_eq!(pragma_i64(&conn, "user_version"), 3);
+    assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+}
+
+#[test]
 fn foreign_key_violation_is_rejected_when_enabled() {
     let conn = open_in_memory().expect("open_in_memory");
     // evidence 指向不存在的 claim 與 job；FK 生效時必須失敗。
@@ -99,5 +116,5 @@ fn reopening_an_existing_file_keeps_schema_version() {
     let path = dir.path().join("thala.db");
     drop(open_path(&path).expect("first open"));
     let conn = open_path(&path).expect("reopen must succeed and be idempotent");
-    assert_eq!(pragma_i64(&conn, "user_version"), 1);
+    assert_eq!(pragma_i64(&conn, "user_version"), 3);
 }

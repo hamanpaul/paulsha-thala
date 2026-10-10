@@ -1,9 +1,9 @@
 //! §5 SQLite schema 常數（規格 §5「§5 常數」）。
 //!
-//! `TABLES`／`TRIGGERS` 與 `migrations/0001_init.sql` 逐字對應；migration 測試以名稱集合斷言兩者一致。
+//! `TABLES`／`TRIGGERS` 與 migrations 0001～0003 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// §12.1 表名（16 張）與 §12.6 允許的小表（5 張），共 21 張。`sqlite_sequence` 不在此列。
+/// §12.1 表名（16 張）、§12.6 允許的小表（5 張）與 M2 四表，共 25 張。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -26,9 +26,13 @@ pub const TABLES: &[&str] = &[
     "budget_ledger",
     "merge_queue",
     "notifications",
+    "gates",
+    "worktrees",
+    "worktree_events",
+    "candidate_refs",
 ];
 
-/// 本檔所有 `CREATE TRIGGER` 名稱（V1／V4／V5／V8／P4 守護 trigger）。
+/// migrations 0001＋0002 所有 `CREATE TRIGGER` 名稱（V1／V4／V5／V8／P4 守護 trigger）。
 pub const TRIGGERS: &[&str] = &[
     "specs_immutable",
     "specs_no_delete",
@@ -67,7 +71,31 @@ pub const TRIGGERS: &[&str] = &[
     "decisions_no_delete",
     "git_operations_result_immutable",
     "git_operations_request_immutable",
+    "git_operations_create_candidate_ref_requires_identity",
     "git_operations_no_delete",
     "budget_ledger_immutable",
     "budget_ledger_no_delete",
+    "jobs_expected_build_immutable",
+    "jobs_expected_build_matches_manifest",
+    "job_results_actual_build_matches_binding",
+    "job_results_build_id_mismatch_is_history_only",
+    "claims_child_name_immutable",
+    "gates_immutable",
+    "gates_no_delete",
+    "worktrees_immutable",
+    "worktrees_deleted_once",
+    "worktrees_no_delete",
+    "worktree_events_no_after_deleted",
+    "worktree_events_created_requires_intended",
+    "worktree_events_immutable",
+    "worktree_events_no_delete",
+    "candidate_refs_recycle_once",
+    "candidate_refs_identity_immutable",
+    "candidate_refs_no_delete",
+    "decisions_plan_adopted_review_subject",
+    "worktree_events_deleted_requires_preserved",
+    "worktree_events_deleted_requires_builder_disposition",
+    "decisions_candidate_not_retained_requires_unaccepted",
+    "evidence_requires_applied_gate_result",
+    "evidence_insert_requires_applied_gate_result",
 ];

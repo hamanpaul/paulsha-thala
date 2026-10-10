@@ -71,6 +71,12 @@ const CASES: &[Case] = &[
         needle: "V1: claims append-only",
     },
     Case {
+        trigger: "claims_child_name_immutable",
+        setup: "UPDATE claims SET child_name = 'declared-child' WHERE claim_id = 'claim-2';",
+        action: "UPDATE claims SET child_name = 'renamed-child' WHERE claim_id = 'claim-2';",
+        needle: "V1: child 名稱不可改寫",
+    },
+    Case {
         trigger: "authorization_immutable",
         setup: "INSERT INTO authorization(claim_id, version, content_json, content_digest, created_seq)
                 VALUES ('claim-1', 1, '{}', 'd-auth', 6);",
@@ -181,6 +187,12 @@ const CASES: &[Case] = &[
         needle: "V1: jobs append-only",
     },
     Case {
+        trigger: "jobs_expected_build_immutable",
+        setup: "",
+        action: "UPDATE jobs SET expected_build_id = 'build-x' WHERE job_id = 'job-1' AND attempt = 1;",
+        needle: "V4: job 綁定欄位不可改寫",
+    },
+    Case {
         trigger: "job_results_immutable",
         setup: "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json, acceptance)
                 VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied');",
@@ -195,8 +207,17 @@ const CASES: &[Case] = &[
         needle: "V1: job 結果 append-only",
     },
     Case {
+        trigger: "evidence_requires_applied_gate_result",
+        setup: "",
+        action: "UPDATE evidence SET accepted = 1, accepted_seq = 7 WHERE evidence_id = 'ev-1';",
+        needle: "C4: gate evidence 的 origin job 結果必須已套用、成功且 terminal exit 0",
+    },
+    Case {
         trigger: "evidence_immutable_when_accepted",
-        setup: "INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
+        setup: "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json,
+                                       acceptance, terminal_exit)
+                VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied', 0);
+                INSERT INTO evidence(evidence_id, claim_id, subject_kind, subject_id, producer_kind,
                                      gate_identity, origin_job_id, origin_attempt, criteria_json,
                                      required_surfaces_json, verdict, provenance_json,
                                      accepted, created_seq, accepted_seq)
@@ -279,6 +300,99 @@ const CASES: &[Case] = &[
                 VALUES ('op-3', 'claim-1', 'archive', 18);",
         action: "DELETE FROM git_operations WHERE operation_id = 'op-3';",
         needle: "V1: git 操作 append-only",
+    },
+    Case {
+        trigger: "gates_immutable",
+        setup: "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment,
+                                 evidence_surfaces_json, source_commit, content_digest, created_seq)
+                VALUES ('gate-immut', 1, 'cargo test', '{}', '[\"test\"]', 'commit-a',
+                        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 20);",
+        action: "UPDATE gates SET source_commit = 'commit-b' WHERE gate_id = 'gate-immut' AND revision = 1;",
+        needle: "V1: gate 定義不可改寫",
+    },
+    Case {
+        trigger: "gates_no_delete",
+        setup: "INSERT INTO gates(gate_id, revision, how_to_execute, required_environment,
+                                 evidence_surfaces_json, source_commit, content_digest, created_seq)
+                VALUES ('gate-delete', 1, 'cargo test', '{}', '[\"test\"]', 'commit-a',
+                        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 20);",
+        action: "DELETE FROM gates WHERE gate_id = 'gate-delete' AND revision = 1;",
+        needle: "V1: gates append-only",
+    },
+    Case {
+        trigger: "worktrees_immutable",
+        setup: "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+                VALUES ('wt-immut', 'job-1', 1, 'claim-1', '/tmp/wt-immut', 20);",
+        action: "UPDATE worktrees SET path = '/tmp/changed' WHERE worktree_id = 'wt-immut';",
+        needle: "V1: worktree 登記不可改寫",
+    },
+    Case {
+        trigger: "worktrees_deleted_once",
+        setup: "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq, deleted_seq)
+                VALUES ('wt-deleted', 'job-1', 1, 'claim-1', '/tmp/wt-deleted', 20, 21);",
+        action: "UPDATE worktrees SET deleted_seq = 22 WHERE worktree_id = 'wt-deleted';",
+        needle: "V1: worktree 刪除紀錄不可改寫",
+    },
+    Case {
+        trigger: "worktrees_no_delete",
+        setup: "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+                VALUES ('wt-delete', 'job-1', 1, 'claim-1', '/tmp/wt-delete', 20);",
+        action: "DELETE FROM worktrees WHERE worktree_id = 'wt-delete';",
+        needle: "V1: worktrees append-only",
+    },
+    Case {
+        trigger: "worktree_events_immutable",
+        setup: "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+                VALUES ('wt-event-immut', 'job-1', 1, 'claim-1', '/tmp/wt-event-immut', 20);
+                INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-event-immut', 1, 'intended');",
+        action: "UPDATE worktree_events SET detail_json = '{\"changed\":true}' WHERE worktree_id = 'wt-event-immut';",
+        needle: "V1: worktree 事件不可改寫",
+    },
+    Case {
+        trigger: "worktree_events_no_delete",
+        setup: "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, created_seq)
+                VALUES ('wt-event-delete', 'job-1', 1, 'claim-1', '/tmp/wt-event-delete', 20);
+                INSERT INTO worktree_events(worktree_id, seq, kind) VALUES ('wt-event-delete', 1, 'intended');",
+        action: "DELETE FROM worktree_events WHERE worktree_id = 'wt-event-delete';",
+        needle: "V1: worktree 事件 append-only",
+    },
+    Case {
+        trigger: "candidate_refs_recycle_once",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                            expected_source_commit, expected_result_kind,
+                                            expected_result_id, requested_seq)
+                VALUES ('op-ref-create', 'claim-1', 'create_candidate_ref', 'cand-1',
+                        'base-1', 'result_tree', 'tree-1', 20);
+                INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id, requested_seq)
+                VALUES ('op-ref-recycle', 'claim-1', 'recycle_candidate_ref', 'cand-1', 21);
+                INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by, recycled_by)
+                VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref-create', 'op-ref-recycle');",
+        action: "UPDATE candidate_refs SET recycled_by = 'op-ref-create' WHERE candidate_id = 'cand-1';",
+        needle: "V1: candidate ref 回收紀錄不可改寫",
+    },
+    Case {
+        trigger: "candidate_refs_identity_immutable",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                            expected_source_commit, expected_result_kind,
+                                            expected_result_id, requested_seq)
+                VALUES ('op-ref-identity', 'claim-1', 'create_candidate_ref', 'cand-1',
+                        'base-1', 'result_tree', 'tree-1', 20);
+                INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by)
+                VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref-identity');",
+        action: "UPDATE candidate_refs SET ref_name = 'refs/thala/candidates/claim-1/changed' WHERE candidate_id = 'cand-1';",
+        needle: "V1: candidate ref 身分不可改寫",
+    },
+    Case {
+        trigger: "candidate_refs_no_delete",
+        setup: "INSERT INTO git_operations(operation_id, claim_id, kind, candidate_id,
+                                            expected_source_commit, expected_result_kind,
+                                            expected_result_id, requested_seq)
+                VALUES ('op-ref-delete', 'claim-1', 'create_candidate_ref', 'cand-1',
+                        'base-1', 'result_tree', 'tree-1', 20);
+                INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by)
+                VALUES ('refs/thala/candidates/claim-1/cand-1', 'claim-1', 'cand-1', 'op-ref-delete');",
+        action: "DELETE FROM candidate_refs WHERE candidate_id = 'cand-1';",
+        needle: "V1: candidate_refs append-only",
     },
     Case {
         trigger: "budget_ledger_immutable",
@@ -432,6 +546,12 @@ fn candidate_accepts_exactly_once() {
 #[test]
 fn evidence_accepts_exactly_once() {
     let conn = seeded();
+    conn.execute_batch(
+        "INSERT INTO job_results(job_id, attempt, result_seq, binding_json, outcome, payload_json,
+                                acceptance, terminal_exit)
+         VALUES ('job-1', 1, 1, '{}', 'completed', '{}', 'applied', 0);",
+    )
+    .expect("applied origin job result is required by G1");
     conn.execute_batch(
         "UPDATE evidence SET accepted = 1, accepted_seq = 7 WHERE evidence_id = 'ev-1';",
     )

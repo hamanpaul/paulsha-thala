@@ -1,23 +1,78 @@
 use crate::authorization::AgentModel;
-use crate::candidate::{CandidateOrigin, SubjectSurfaces, Surface};
+use crate::candidate::{Candidate, CandidateOrigin, SubjectSurfaces, Surface};
 use crate::digest::Digest;
+use crate::gate::Gate;
 use crate::gate::GateIdentity;
 use crate::ids::{
-    AcceptanceCriterionId, CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString, Seq,
-    ShipCandidateId, SpecVersionRef,
+    AcceptanceCriterionId, BuildId, CandidateId, ClaimId, DomainError, EvidenceId, NonEmptyString,
+    PlanId, Seq, ShipCandidateId, SpecVersionRef,
 };
-use crate::job::JobRef;
+use crate::job::{Job, JobOutcome, JobRef, JobResult, ResultAcceptance};
 use crate::persona::Persona;
 use crate::workflow::WorkflowKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum EvidenceSubject {
     Candidate(CandidateId),
     ShipCandidate(ShipCandidateId),
     Spec(SpecVersionRef),
+    CandidatePair {
+        left: CandidateId,
+        right: CandidateId,
+    },
+    Plan {
+        plan: PlanId,
+        revision: u32,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum EvidenceSubjectWire {
+    Candidate(CandidateId),
+    ShipCandidate(ShipCandidateId),
+    Spec(SpecVersionRef),
+    CandidatePair {
+        left: CandidateId,
+        right: CandidateId,
+    },
+    Plan {
+        plan: PlanId,
+        revision: u32,
+    },
+}
+
+impl<'de> Deserialize<'de> for EvidenceSubject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match EvidenceSubjectWire::deserialize(deserializer)? {
+            EvidenceSubjectWire::Candidate(id) => Ok(Self::Candidate(id)),
+            EvidenceSubjectWire::ShipCandidate(id) => Ok(Self::ShipCandidate(id)),
+            EvidenceSubjectWire::Spec(spec) => Ok(Self::Spec(spec)),
+            EvidenceSubjectWire::CandidatePair { left, right } if left < right => {
+                Ok(Self::CandidatePair { left, right })
+            }
+            EvidenceSubjectWire::CandidatePair { .. } => Err(serde::de::Error::custom(
+                "candidate pair must have distinct ids in ascending order",
+            )),
+            EvidenceSubjectWire::Plan { plan, revision } => Ok(Self::Plan { plan, revision }),
+        }
+    }
+}
+
+impl EvidenceSubject {
+    pub fn candidate_pair(a: CandidateId, b: CandidateId) -> Result<Self, DomainError> {
+        if a == b {
+            return Err(DomainError::CandidatePairDegenerate);
+        }
+        let (left, right) = if a < b { (a, b) } else { (b, a) };
+        Ok(Self::CandidatePair { left, right })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +87,7 @@ pub enum EvidenceProducer {
 pub enum EvidenceVerdict {
     Pass,
     Fail { findings: Vec<Finding> },
+    Preferred { winner: CandidateId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -85,6 +141,8 @@ impl<'de> Deserialize<'de> for Evidence {
             freshness: wire.freshness,
             accepted: wire.accepted,
         };
+        validate_preferred_wire_shape(&value.subject, &value.verdict)
+            .map_err(serde::de::Error::custom)?;
         let persona = value.provenance.persona;
         Self::new(value, persona).map_err(serde::de::Error::custom)
     }
@@ -97,6 +155,125 @@ impl Evidence {
         }
         Ok(value)
     }
+}
+
+fn validate_preferred_wire_shape(
+    subject: &EvidenceSubject,
+    verdict: &EvidenceVerdict,
+) -> Result<(), DomainError> {
+    if matches!(verdict, EvidenceVerdict::Preferred { .. })
+        && !matches!(subject, EvidenceSubject::CandidatePair { .. })
+    {
+        return Err(DomainError::EvidenceVerdictSubjectMismatch);
+    }
+    Ok(())
+}
+
+fn validate_subject_verdict(
+    subject: &EvidenceSubject,
+    verdict: &EvidenceVerdict,
+) -> Result<(), DomainError> {
+    match (subject, verdict) {
+        (EvidenceSubject::CandidatePair { left, right }, EvidenceVerdict::Preferred { winner })
+            if left < right && (winner == left || winner == right) =>
+        {
+            Ok(())
+        }
+        (EvidenceSubject::CandidatePair { .. }, EvidenceVerdict::Preferred { .. }) => {
+            Err(DomainError::EvidenceVerdictSubjectMismatch)
+        }
+        (EvidenceSubject::CandidatePair { .. }, _) | (_, EvidenceVerdict::Preferred { .. }) => {
+            Err(DomainError::EvidenceVerdictSubjectMismatch)
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn evidence_surfaces_complete(ev: &Evidence, gate: &Gate) -> Result<(), DomainError> {
+    for surface in &gate.evidence_surfaces {
+        if !ev.required_surfaces.contains_key(surface) {
+            return Err(DomainError::EvidenceSurfacesIncomplete(*surface));
+        }
+    }
+    Ok(())
+}
+
+pub fn evidence_admissible(
+    ev: &Evidence,
+    origin: &Job,
+    results: &[(JobResult, ResultAcceptance)],
+    gates: &[Gate],
+    candidates: &[Candidate],
+) -> Result<(), DomainError> {
+    if origin.persona == Persona::Builder || ev.provenance.persona == Persona::Builder {
+        return Err(DomainError::EvidenceBuilderOrigin);
+    }
+    if origin.r#ref != ev.origin {
+        return Err(DomainError::EvidenceOriginNotCompleted);
+    }
+    let completed = results.iter().find_map(|(result, acceptance)| {
+        (result.binding.job == ev.origin
+            && matches!(acceptance, ResultAcceptance::Applied)
+            && matches!(result.outcome, JobOutcome::Completed { .. }))
+        .then_some(result)
+    });
+    let Some(result) = completed else {
+        return Err(DomainError::EvidenceOriginNotCompleted);
+    };
+    if matches!(ev.producer, EvidenceProducer::Gate { .. })
+        && matches!(ev.verdict, EvidenceVerdict::Pass)
+        && result.terminal_exit != Some(0)
+    {
+        return Err(DomainError::EvidenceOriginNotCompleted);
+    }
+    if let EvidenceProducer::Gate { identity } = ev.producer {
+        let Some(gate) = gates.iter().find(|gate| gate.identity() == identity) else {
+            return Err(DomainError::EvidenceGateUnknown(identity));
+        };
+        evidence_surfaces_complete(ev, gate)?;
+    }
+    validate_subject_verdict(&ev.subject, &ev.verdict)?;
+    let subject_is_job_input = match &ev.subject {
+        EvidenceSubject::Candidate(candidate) => {
+            origin.input.candidate_input.as_ref() == Some(candidate)
+                || (matches!(ev.producer, EvidenceProducer::Reviewer { .. })
+                    && origin.input.candidate_input.is_none()
+                    && origin.input.ship_candidate_input.is_none()
+                    && candidates
+                        .iter()
+                        .find(|input| &input.id == candidate)
+                        .is_some_and(|input| {
+                            origin.input.seed_inputs.get(candidate.as_ref())
+                                == Some(&BuildId::of_candidate(&input.identity).0)
+                        }))
+        }
+        EvidenceSubject::ShipCandidate(ship_candidate) => {
+            origin.input.ship_candidate_input.as_ref() == Some(ship_candidate)
+        }
+        EvidenceSubject::CandidatePair { left, right } => {
+            let candidate_build = |id: &CandidateId| {
+                candidates
+                    .iter()
+                    .find(|candidate| &candidate.id == id)
+                    .map(|candidate| BuildId::of_candidate(&candidate.identity).0)
+            };
+            let left_build = candidate_build(left);
+            let right_build = candidate_build(right);
+            left_build.is_some_and(|build| origin.input.seed_inputs.get("left") == Some(&build))
+                && right_build
+                    .is_some_and(|build| origin.input.seed_inputs.get("right") == Some(&build))
+        }
+        EvidenceSubject::Spec(_) | EvidenceSubject::Plan { .. } => {
+            origin.input.candidate_input.is_none() && origin.input.ship_candidate_input.is_none()
+        }
+    };
+    if !subject_is_job_input {
+        return Err(DomainError::EvidenceSubjectNotJobInput);
+    }
+    if ev.provenance.agent_model != origin.agent_model || ev.provenance.persona != origin.persona {
+        return Err(DomainError::EvidenceProvenanceMismatch);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,3 +520,6 @@ mod tests {
         assert!(serde_json::from_value::<Evidence>(value).is_err());
     }
 }
+#[cfg(test)]
+#[path = "m2_domain_type_tests/evidence.rs"]
+mod m2_evidence_wp1_tests;

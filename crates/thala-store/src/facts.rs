@@ -7,7 +7,9 @@ use thala_domain::authorization::{AgentModel, Authorization};
 use thala_domain::budget::{
     balance, Budget, BudgetOwner, BudgetScope, LedgerEntry, SettlementKey, Units,
 };
-use thala_domain::candidate::{AcceptanceRecord, Candidate, CandidateIdentity, Lineage, Surface};
+use thala_domain::candidate::{
+    AcceptanceRecord, Candidate, CandidateIdentity, CandidateRefRecord, Lineage, Surface,
+};
 use thala_domain::claim::Claim;
 use thala_domain::closure::Closure;
 use thala_domain::decision::{Decision, DecisionKind};
@@ -17,14 +19,14 @@ use thala_domain::evidence::{
     Provenance,
 };
 use thala_domain::facts::{ChildClaimFact, ClaimFacts};
-use thala_domain::gate::Gate;
+use thala_domain::gate::{Gate, GateRecord};
 use thala_domain::git_operation::{
     ExpectedResult, GitOperation, GitOperationKind, GitOperationResult, MergeReceipt,
 };
 use thala_domain::ids::{
     AcceptanceCriterionId, BranchName, BudgetId, CandidateId, ClaimId, CommitId, DecisionId,
-    EvidenceId, JobId, JudgmentId, LedgerEntryId, OperationId, RepoId, ReservationId, Seq,
-    ShipCandidateId, SnapshotId, SpecId, SpecVersionRef, StageId, TreeId, WorkDiffId,
+    EvidenceId, JobId, JudgmentId, LedgerEntryId, OperationId, PlanId, RepoId, ReservationId, Seq,
+    ShipCandidateId, SnapshotId, SpecId, SpecVersionRef, StageId, TreeId, WorkDiffId, WorktreeId,
 };
 use thala_domain::job::{
     InputManifest, Job, JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
@@ -38,9 +40,11 @@ use thala_domain::persona::Persona;
 use thala_domain::plan::Plan;
 use thala_domain::resource::{ResourceFacts, SubscriptionAvailability};
 use thala_domain::ship_candidate::{ConflictInfo, MergeStrategy, ShipCandidate, TargetTip};
+use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_domain::spec::Spec;
 use thala_domain::workflow::{Workflow, WorkflowIdentity};
+use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
 
 use crate::connection::StoreError;
 
@@ -92,6 +96,8 @@ impl_from_json!(
     thala_domain::job::FailureClass,
     JobResultBinding,
     Vec<(String, Digest)>,
+    BTreeSet<Surface>,
+    BTreeSet<String>,
     BudgetScope,
     thala_domain::budget::LedgerKind,
 );
@@ -488,30 +494,63 @@ pub fn load_snapshot(connection: &Connection, id: &SnapshotId) -> Result<Snapsho
     Ok(snapshot)
 }
 
+/// Read the immutable skill-list snapshot referenced by a job's launch-time digest.
+pub fn load_skill_list_by_digest(
+    connection: &Connection,
+    wanted: &Digest,
+) -> Result<Option<SkillListSnapshot>, StoreError> {
+    let snapshot_id: Option<String> = connection
+        .query_row(
+            "SELECT snapshot_id FROM snapshots WHERE kind = 'skill_list' AND body_digest = ?1
+             ORDER BY observed_seq DESC, snapshot_id LIMIT 1",
+            [wanted.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(snapshot_id) = snapshot_id else {
+        return Ok(None);
+    };
+    let snapshot = load_snapshot(connection, &SnapshotId::from(snapshot_id))?;
+    match snapshot.body {
+        SnapshotBody::SkillList(list) if list.list_digest() == *wanted => Ok(Some(list)),
+        SnapshotBody::SkillList(_) => Err(StoreError::InvalidData(
+            "skill_list snapshot digest 不一致".into(),
+        )),
+        _ => Err(StoreError::InvalidData(
+            "skill_list snapshot kind 與 body 不一致".into(),
+        )),
+    }
+}
+
 pub fn load_evidence(
     connection: &Connection,
     claim: &ClaimId,
 ) -> Result<Vec<Evidence>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT evidence_id, subject_kind, subject_id, producer_kind, gate_identity, review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json, verdict, findings_json, provenance_json, freshness_json, accepted FROM evidence WHERE claim_id = ?1 ORDER BY created_seq, evidence_id",
+        "SELECT evidence_id, subject_kind, subject_id, subject_right_id, producer_kind, gate_identity,
+                review_round, origin_job_id, origin_attempt, criteria_json, required_surfaces_json,
+                verdict, winner_candidate_id, findings_json, provenance_json, freshness_json, accepted
+         FROM evidence WHERE claim_id = ?1 ORDER BY created_seq, evidence_id",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, Option<u32>>(5)?,
-            row.get::<_, String>(6)?,
-            row.get::<_, u32>(7)?,
-            row.get::<_, String>(8)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<u32>>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, u32>(8)?,
             row.get::<_, String>(9)?,
             row.get::<_, String>(10)?,
             row.get::<_, String>(11)?,
-            row.get::<_, String>(12)?,
-            row.get::<_, Option<String>>(13)?,
-            row.get::<_, i64>(14)?,
+            row.get::<_, Option<String>>(12)?,
+            row.get::<_, String>(13)?,
+            row.get::<_, String>(14)?,
+            row.get::<_, Option<String>>(15)?,
+            row.get::<_, i64>(16)?,
         ))
     })?;
     rows.map(|row| {
@@ -530,21 +569,36 @@ pub fn load_evidence(
                     })?,
                 })
             }
+            "candidate_pair" => EvidenceSubject::CandidatePair {
+                left: CandidateId::from(row.2),
+                right: CandidateId::from(required(row.3, "candidate pair right id")?),
+            },
+            "plan" => {
+                let (plan, revision) = row.2.rsplit_once('@').ok_or_else(|| {
+                    StoreError::InvalidData("plan evidence subject 無 revision".into())
+                })?;
+                EvidenceSubject::Plan {
+                    plan: PlanId::from(plan),
+                    revision: revision.parse().map_err(|error| {
+                        StoreError::InvalidData(format!("plan revision 無效：{error}"))
+                    })?,
+                }
+            }
             kind => {
                 return Err(StoreError::InvalidData(format!(
                     "未知 evidence subject kind：{kind}"
                 )))
             }
         };
-        let producer = match row.3.as_str() {
+        let producer = match row.4.as_str() {
             "gate" => EvidenceProducer::Gate {
                 identity: thala_domain::gate::GateIdentity(digest(&required(
-                    row.4,
+                    row.5,
                     "gate identity",
                 )?)?),
             },
             "reviewer" => EvidenceProducer::Reviewer {
-                round: required(row.5, "review round")?,
+                round: required(row.6, "review round")?,
             },
             kind => {
                 return Err(StoreError::InvalidData(format!(
@@ -552,10 +606,13 @@ pub fn load_evidence(
                 )))
             }
         };
-        let verdict = match row.10.as_str() {
+        let verdict = match row.11.as_str() {
             "pass" => EvidenceVerdict::Pass,
             "fail" => EvidenceVerdict::Fail {
-                findings: decode(&row.11)?,
+                findings: decode(&row.13)?,
+            },
+            "preferred" => EvidenceVerdict::Preferred {
+                winner: CandidateId::from(required(row.12, "preferred winner")?),
             },
             value => {
                 return Err(StoreError::InvalidData(format!(
@@ -568,16 +625,16 @@ pub fn load_evidence(
             claim: claim.clone(),
             subject,
             producer,
-            criteria: decode::<BTreeSet<AcceptanceCriterionId>>(&row.8)?,
-            required_surfaces: decode::<BTreeMap<Surface, Digest>>(&row.9)?,
+            criteria: decode::<BTreeSet<AcceptanceCriterionId>>(&row.9)?,
+            required_surfaces: decode::<BTreeMap<Surface, Digest>>(&row.10)?,
             verdict,
             origin: JobRef {
-                job: JobId::from(row.6),
-                attempt: row.7,
+                job: JobId::from(row.7),
+                attempt: row.8,
             },
-            provenance: decode::<Provenance>(&row.12)?,
-            freshness: row.13.as_deref().map(decode::<FreshnessRule>).transpose()?,
-            accepted: row.14 != 0,
+            provenance: decode::<Provenance>(&row.14)?,
+            freshness: row.15.as_deref().map(decode::<FreshnessRule>).transpose()?,
+            accepted: row.16 != 0,
         })
     })
     .collect()
@@ -667,7 +724,7 @@ pub fn load_git_operations(
     claim: &ClaimId,
 ) -> Result<Vec<GitOperation>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
+        "SELECT operation_id, kind, expected_source_commit, repo, target_branch, expected_target_commit, strategy, expected_result_kind, expected_result_id, ship_candidate_id, requested_seq, result_kind, receipt_commit, receipt_tree, receipt_strategy, result_ship_candidate_id, result_pr_number, failure_json, completed_seq, result_candidate_id, result_tree, result_work_diff_id, (SELECT touched_paths_json FROM candidates WHERE candidate_id = git_operations.result_candidate_id), candidate_id FROM git_operations WHERE claim_id = ?1 ORDER BY requested_seq, operation_id",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
@@ -690,6 +747,11 @@ pub fn load_git_operations(
             row.get::<_, Option<i64>>(16)?,
             row.get::<_, Option<String>>(17)?,
             row.get::<_, Option<i64>>(18)?,
+            row.get::<_, Option<String>>(19)?,
+            row.get::<_, Option<String>>(20)?,
+            row.get::<_, Option<String>>(21)?,
+            row.get::<_, Option<String>>(22)?,
+            row.get::<_, Option<String>>(23)?,
         ))
     })?;
     rows.map(|row| {
@@ -729,14 +791,90 @@ pub fn load_git_operations(
         let result = match row.11.as_deref() {
             None => None,
             Some("succeeded") => {
-                let receipt = match (row.12, row.13, row.14) {
-                    (Some(commit), Some(tree), Some(strategy)) => Some(MergeReceipt {
-                        commit: CommitId::from(commit),
-                        tree: TreeId::from(tree),
-                        strategy_used: decode(&format!("\"{strategy}\""))?,
-                    }),
-                    (None, None, None) => None,
-                    _ => return Err(StoreError::InvalidData("merge receipt 欄位不完整".into())),
+                let (receipt, resync, archive) = if row.1 == "resync" {
+                    let (Some(commit), Some(candidate), Some(tree), Some(work_diff), Some(paths)) =
+                        (row.12, row.19, row.20, row.21, row.22)
+                    else {
+                        return Err(StoreError::InvalidData(
+                            "Resync receipt 或 result candidate 欄位不完整".into(),
+                        ));
+                    };
+                    if row.13.is_some() || row.14.is_some() {
+                        return Err(StoreError::InvalidData(
+                            "Resync 不可攜帶 merge receipt 欄位".into(),
+                        ));
+                    }
+                    let candidate_exists: bool = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2 AND accepted_operation_id = ?3)",
+                        params![candidate, claim.as_ref(), row.0],
+                        |value| value.get(0),
+                    )?;
+                    if !candidate_exists {
+                        return Err(StoreError::InvalidData(
+                            "Resync result candidate 不存在或 operation 綁定不一致".into(),
+                        ));
+                    }
+                    (
+                        None,
+                        Some(thala_domain::git_operation::ResyncReceipt {
+                            commit: CommitId::from(commit),
+                            tree: TreeId::from(tree),
+                            work_diff: WorkDiffId::from(work_diff),
+                            touched_paths: decode(&paths)?,
+                        }),
+                        None,
+                    )
+                } else if row.1 == "archive" {
+                    if row.13.is_some() || row.14.is_some() {
+                        return Err(StoreError::InvalidData(
+                            "Archive 不可攜帶 merge receipt 欄位".into(),
+                        ));
+                    }
+                    let archive = match (row.12, row.19, row.20, row.21, row.22) {
+                        (Some(commit), Some(candidate), Some(tree), Some(work_diff), Some(paths)) => {
+                            let candidate_exists: bool = connection.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2 AND accepted_operation_id = ?3)",
+                                params![candidate, claim.as_ref(), row.0],
+                                |value| value.get(0),
+                            )?;
+                            if !candidate_exists {
+                                return Err(StoreError::InvalidData(
+                                    "Archive result candidate 不存在或 operation 綁定不一致".into(),
+                                ));
+                            }
+                            Some(thala_domain::git_operation::ArchiveReceipt {
+                                commit: CommitId::from(commit),
+                                tree: TreeId::from(tree),
+                                work_diff: WorkDiffId::from(work_diff),
+                                touched_paths: decode(&paths)?,
+                            })
+                        }
+                        (None, None, None, None, None) => None,
+                        _ => {
+                            return Err(StoreError::InvalidData(
+                                "Archive receipt 或 result candidate 欄位不完整".into(),
+                            ))
+                        }
+                    };
+                    (None, None, archive)
+                } else {
+                    let receipt = match (row.12, row.13, row.14) {
+                        (Some(commit), Some(tree), Some(strategy)) => Some(MergeReceipt {
+                            commit: CommitId::from(commit),
+                            tree: TreeId::from(tree),
+                            strategy_used: decode(&format!("\"{strategy}\""))?,
+                        }),
+                        (None, None, None) => None,
+                        _ => {
+                            return Err(StoreError::InvalidData("merge receipt 欄位不完整".into()))
+                        }
+                    };
+                    if row.19.is_some() || row.20.is_some() || row.21.is_some() {
+                        return Err(StoreError::InvalidData(
+                            "非 Resync／Archive 操作不可有 result candidate 欄位".into(),
+                        ));
+                    }
+                    (receipt, None, None)
                 };
                 Some(GitOperationResult::Succeeded {
                     receipt,
@@ -748,6 +886,8 @@ pub fn load_git_operations(
                                 .map_err(|_| StoreError::InvalidData("PR number 為負值".into()))
                         })
                         .transpose()?,
+                    resync,
+                    archive,
                     completed_seq: seq(required(row.18, "git operation completed_seq")?)?,
                 })
             }
@@ -770,6 +910,7 @@ pub fn load_git_operations(
             strategy,
             expected_result,
             ship_candidate: row.9.map(ShipCandidateId::from),
+            candidate: row.23.map(CandidateId::from),
             requested_seq: seq(row.10)?,
             result,
         })
@@ -782,7 +923,10 @@ pub fn load_job_results(
     claim: &ClaimId,
 ) -> Result<Vec<JobResult>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT r.binding_json, r.outcome, r.payload_json, r.failure_class, r.used_skills_json, r.result_seq FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
+        "SELECT r.binding_json, r.outcome, r.payload_json, r.failure_class, r.used_skills_json,
+                r.result_seq, r.terminal_exit
+         FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt
+         WHERE j.claim_id = ?1 ORDER BY r.result_seq, r.job_id, r.attempt",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {
         Ok((
@@ -792,6 +936,7 @@ pub fn load_job_results(
             row.get::<_, Option<String>>(3)?,
             row.get::<_, String>(4)?,
             row.get::<_, i64>(5)?,
+            row.get::<_, Option<i32>>(6)?,
         ))
     })?;
     rows.map(|row| {
@@ -815,6 +960,7 @@ pub fn load_job_results(
             outcome,
             used_skills: decode(&row.4)?,
             result_seq: seq(row.5)?,
+            terminal_exit: row.6,
         })
     })
     .collect()
@@ -927,7 +1073,7 @@ pub fn load_claim_facts(connection: &Connection, id: &ClaimId) -> Result<ClaimFa
     Ok(facts)
 }
 
-fn load_claim_facts_in_transaction(
+pub(crate) fn load_claim_facts_in_transaction(
     connection: &Connection,
     id: &ClaimId,
 ) -> Result<ClaimFacts, StoreError> {
@@ -949,13 +1095,14 @@ fn load_claim_facts_in_transaction(
         )?
         .map_or(Ok((authorization.version, None)), |latest| {
             if latest > authorization.version {
-                load_authorization(connection, id, latest).map(|value| {
-                    if value.version == latest {
-                        (latest, Some(value))
-                    } else {
-                        (latest, None)
-                    }
-                })
+                let value = load_authorization(connection, id, latest)?;
+                if value.version != latest {
+                    return Err(StoreError::InvalidData(format!(
+                        "authorization row 身分與版本不一致：預期 {id} v{latest}，實際 v{}",
+                        value.version
+                    )));
+                }
+                Ok((latest, Some(value)))
             } else {
                 Ok((latest, None))
             }
@@ -995,12 +1142,25 @@ fn load_claim_facts_in_transaction(
     let snapshots = load_latest_snapshots(connection, &claim, &git_operations)?;
     let queue = load_queue(connection, &claim, &snapshots)?;
     let children = load_children(connection, &claim, &workflow)?;
+    let gate_records = load_gate_records(connection)?;
+    let gates = gate_records
+        .iter()
+        .map(|record| record.gate.clone())
+        .collect::<Vec<_>>();
+    let gate_sources = gate_records
+        .iter()
+        .map(|record| (record.gate.identity(), record.source_commit.clone()))
+        .collect();
+    let evidence_seq = load_evidence_seq(connection, id)?;
+    let candidate_touched_paths = load_candidate_touched_paths(connection, id)?;
+    let worktrees = load_worktrees(connection, id)?;
+    let candidate_refs = load_candidate_refs(connection, id)?;
+    let cleanup_candidate_references = load_cleanup_candidate_references(connection, id, &claim)?;
     let resources = load_resources(connection, &authorization, &budgets, &ledger)?;
     let blocked_deadline_passed = authorization.blocked_ask_after_secs.is_none();
     // The schema has no daemon runtime authority. The empty value marks this external fact as
     // unavailable; adapters with the current runtime id supply it alongside the loaded facts.
     let current_runtime_instance_id = String::new();
-    let gates = assemble_gates(plan.as_ref(), &evidence);
     Ok(ClaimFacts {
         claim,
         spec,
@@ -1029,7 +1189,60 @@ fn load_claim_facts_in_transaction(
         resources,
         blocked_deadline_passed,
         current_runtime_instance_id,
+        evidence_seq,
+        candidate_touched_paths,
+        gate_sources,
+        worktrees,
+        candidate_refs,
+        cleanup_candidate_references,
     })
+}
+
+/// Collect references that can outlive the currently loaded claim's local job/child facts.
+/// This is intentionally separate from `jobs`: dispatch remains claim-scoped while cleanup sees
+/// current jobs in other claims and an accepted child output exposed to an open parent claim.
+fn load_cleanup_candidate_references(
+    connection: &Connection,
+    claim_id: &ClaimId,
+    claim: &Claim,
+) -> Result<BTreeSet<CandidateId>, StoreError> {
+    let mut references = BTreeSet::new();
+    let mut statement = connection.prepare(
+        "SELECT json_extract(j.input_manifest_json, '$.candidate_input')
+         FROM jobs j
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND json_type(j.input_manifest_json, '$.candidate_input') = 'text'
+         UNION
+         SELECT s.source_candidate_id
+         FROM jobs j JOIN ship_candidates s
+           ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
+         WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
+    )?;
+    for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {
+        references.insert(CandidateId::from(row?));
+    }
+    drop(statement);
+
+    if claim.parent.is_some() {
+        let terminal_candidate: Option<String> = connection
+            .query_row(
+                "SELECT candidate.candidate_id
+                 FROM claims child
+                 JOIN claims parent ON parent.claim_id = child.parent_claim_id
+                 JOIN candidates candidate ON candidate.claim_id = child.claim_id
+                 WHERE child.claim_id = ?1 AND parent.closure_kind IS NULL
+                   AND candidate.accepted_seq IS NOT NULL
+                 ORDER BY candidate.accepted_seq DESC, candidate.candidate_id DESC LIMIT 1",
+                [claim_id.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(candidate) = terminal_candidate {
+            references.insert(CandidateId::from(candidate));
+        }
+    }
+    Ok(references)
 }
 
 fn load_latest_snapshots(
@@ -1147,7 +1360,8 @@ fn load_children(
     workflow: &Workflow,
 ) -> Result<Vec<ChildClaimFact>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT claim_id, workflow_identity, closure_kind, closure_json FROM claims WHERE parent_claim_id = ?1 ORDER BY claim_id",
+        "SELECT claim_id, workflow_identity, child_name, closure_kind, closure_json
+         FROM claims WHERE parent_claim_id = ?1 ORDER BY claim_id",
     )?;
     let rows = statement.query_map([claim.id.as_ref()], |row| {
         Ok((
@@ -1155,17 +1369,19 @@ fn load_children(
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     let declarations = &workflow.children;
     rows.map(|row| {
-        let (id, identity, closure_kind, closure_json) = row?;
+        let (id, identity, child_name, closure_kind, closure_json) = row?;
         let child_workflow: WorkflowIdentity = decode(&format!("\"{identity}\""))?;
-        let mut matching = declarations
-            .iter()
-            .filter(|declaration| declaration.workflow == child_workflow);
+        let mut matching = declarations.iter().filter(|declaration| match &child_name {
+            Some(name) => declaration.name.as_ref() == name,
+            None => declaration.workflow == child_workflow,
+        });
         let declaration = matching.next().ok_or_else(|| {
-            StoreError::InvalidData(format!("child claim 沒有 workflow declaration：{id}"))
+            StoreError::InvalidData(format!("child claim 沒有對應 declaration：{id}"))
         })?;
         if matching.next().is_some() {
             return Err(StoreError::InvalidData(format!(
@@ -1205,40 +1421,212 @@ fn load_children(
     .collect()
 }
 
-fn assemble_gates(plan: Option<&Plan>, evidence: &[Evidence]) -> Vec<Gate> {
-    let Some(plan) = plan else {
-        return Vec::new();
-    };
-    let mut gates = Vec::new();
-    for pin in &plan.gate_pins {
-        let mut surfaces = evidence
-            .iter()
-            .filter(|evidence| matches!(evidence.producer, EvidenceProducer::Gate { identity } if identity == pin.identity()))
-            .flat_map(|evidence| evidence.required_surfaces.keys().copied())
-            .collect::<BTreeSet<_>>();
-        if surfaces.is_empty()
-            && plan.stages.iter().any(|stage| {
-                stage
-                    .inputs
-                    .contains(&thala_domain::plan::StageInput::ShipCandidate)
-                    && stage
-                        .outputs
-                        .contains(&thala_domain::plan::StageOutput::Evidence {
-                            gate: pin.gate.clone(),
-                        })
-            })
-        {
-            surfaces.insert(Surface::IntegrationTree);
+pub(crate) fn load_gate_records(connection: &Connection) -> Result<Vec<GateRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT gate_id, revision, how_to_execute, required_environment, evidence_surfaces_json,
+                ship_required, implementation_paths_json, source_commit, content_digest, created_seq
+         FROM gates ORDER BY gate_id, revision",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, i64>(9)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (
+            id,
+            revision,
+            how_to_execute,
+            required_environment,
+            surfaces,
+            ship_required,
+            paths,
+            source_commit,
+            content_digest,
+            created_seq,
+        ) = row?;
+        let gate = Gate {
+            id: thala_domain::ids::GateId::from(id),
+            revision: thala_domain::ids::GateRevision(revision),
+            how_to_execute,
+            required_environment,
+            evidence_surfaces: decode(&surfaces)?,
+            ship_required: ship_required != 0,
+            implementation_paths: decode(&paths)?,
+        };
+        gate.validate()
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+        let content_digest = digest(&content_digest)?;
+        if Digest::of(&gate) != content_digest {
+            return Err(StoreError::InvalidData(format!(
+                "gate {}@{} content_digest 不一致",
+                gate.id, gate.revision.0
+            )));
         }
-        gates.push(Gate {
-            id: pin.gate.clone(),
-            revision: pin.revision,
-            how_to_execute: String::new(),
-            required_environment: String::new(),
-            evidence_surfaces: surfaces,
-        });
-    }
-    gates
+        Ok(GateRecord {
+            gate,
+            source_commit: CommitId::from(source_commit),
+            content_digest,
+            created_seq: seq(created_seq)?,
+        })
+    })
+    .collect()
+}
+
+fn load_evidence_seq(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<BTreeMap<EvidenceId, Seq>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT evidence_id, created_seq FROM evidence WHERE claim_id = ?1 ORDER BY evidence_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    rows.map(|row| {
+        let (id, created_seq) = row?;
+        Ok((EvidenceId::from(id), seq(created_seq)?))
+    })
+    .collect()
+}
+
+fn load_candidate_touched_paths(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<BTreeMap<CandidateId, BTreeSet<String>>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT candidate_id, touched_paths_json FROM candidates
+         WHERE claim_id = ?1 AND touched_paths_json IS NOT NULL ORDER BY candidate_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (candidate, paths) = row?;
+        Ok((CandidateId::from(candidate), decode(&paths)?))
+    })
+    .collect()
+}
+
+pub(crate) fn load_worktrees(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<WorktreeRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT worktree_id, job_id, attempt, claim_id, path, branch, temp_ref
+         FROM worktrees WHERE claim_id = ?1 ORDER BY created_seq, worktree_id",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(|(id, job, attempt, claim, path, branch, temp_ref)| {
+            let intent = WorktreeIntent {
+                id: WorktreeId(id.clone()),
+                job: JobRef {
+                    job: JobId::from(job),
+                    attempt,
+                },
+                claim: ClaimId::from(claim),
+                path,
+                branch: branch.map(BranchName::from),
+                temp_ref,
+            };
+            let mut record = WorktreeRecord {
+                intent,
+                events: Vec::new(),
+            };
+            let mut events = connection.prepare(
+                "SELECT seq, kind, detail_json FROM worktree_events
+                 WHERE worktree_id = ?1 ORDER BY seq",
+            )?;
+            let rows = events.query_map([id.as_str()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (event_seq, kind, detail) = row?;
+                let event = match kind.as_str() {
+                    "intended" => WorktreeEvent::Intended,
+                    "created" => WorktreeEvent::Created,
+                    "deleted" => WorktreeEvent::Deleted,
+                    "cleanup_failed" => {
+                        let detail: serde_json::Value = decode(&detail)?;
+                        let reason = detail
+                            .get("reason")
+                            .and_then(|value| value.as_str())
+                            .ok_or_else(|| {
+                                StoreError::InvalidData("cleanup_failed 缺少 reason".into())
+                            })?;
+                        WorktreeEvent::CleanupFailed {
+                            reason: reason.to_owned(),
+                        }
+                    }
+                    _ => {
+                        return Err(StoreError::InvalidData(format!(
+                            "未知 worktree event：{kind}"
+                        )))
+                    }
+                };
+                record = record
+                    .apply(seq(event_seq)?, event)
+                    .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+            }
+            Ok(record)
+        })
+        .collect()
+}
+
+fn load_candidate_refs(
+    connection: &Connection,
+    claim: &ClaimId,
+) -> Result<Vec<CandidateRefRecord>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT candidate_id, ref_name, created_by, recycled_by, retain_until_unix
+         FROM candidate_refs WHERE claim_id = ?1 ORDER BY ref_name",
+    )?;
+    let rows = statement.query_map([claim.as_ref()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (candidate, ref_name, created_by, recycled_by, retain_until_unix) = row?;
+        Ok(CandidateRefRecord {
+            claim: claim.clone(),
+            candidate: CandidateId::from(candidate),
+            ref_name,
+            created_by: OperationId::from(created_by),
+            recycled_by: recycled_by.map(OperationId::from),
+            retain_until_unix,
+        })
+    })
+    .collect()
 }
 
 fn load_resources(
@@ -1282,6 +1670,16 @@ fn load_resources(
         .filter(|budget| budget.scope == BudgetScope::Api)
         .map(|budget| balance(budget, ledger).remaining.0)
         .fold(0u64, u64::saturating_add);
+    let active_worktrees: i64 = connection.query_row(
+        "SELECT count(*) FROM worktrees w
+         WHERE w.deleted_seq IS NULL AND EXISTS (
+           SELECT 1 FROM worktree_events e WHERE e.worktree_id = w.worktree_id AND e.kind = 'created'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let active_worktrees = u32::try_from(active_worktrees)
+        .map_err(|_| StoreError::InvalidData("worktree 數量超出 u32 範圍".into()))?;
     Ok(ResourceFacts {
         subscriptions: subscriptions.into_values().collect(),
         api_budget_remaining: Units(api_budget_remaining),
@@ -1289,7 +1687,7 @@ fn load_resources(
         running_jobs_per_subscription: per_subscription,
         workspace_capacity: authorization
             .max_concurrent_jobs_global
-            .saturating_sub(running_global),
+            .saturating_sub(active_worktrees),
     })
 }
 

@@ -5,6 +5,7 @@ use crate::ids::{BranchName, CommitId, RepoId};
 use crate::judgment::{JudgmentReply, JudgmentRequest};
 use crate::ship_candidate::{ConflictHunk, MergeStrategy, ResolutionDiff, TargetTip};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -44,6 +45,21 @@ pub trait GitHistoryPort {
     ) -> Option<CommitId>;
     fn commit_of_candidate(&self, candidate: &CandidateIdentity) -> Option<CommitId>;
     fn resolution_diff(&self, auto_merge: &TreeId, resolved: &TreeId) -> ResolutionDiff;
+    /// m2-adv-04：fallible path used by conflict approval so adapter failures cannot look like an empty diff.
+    /// The M1 method remains intact for existing adapters; GitCli overrides this with command and parser errors.
+    fn resolution_diff_checked(
+        &self,
+        auto_merge: &TreeId,
+        resolved: &TreeId,
+    ) -> Result<ResolutionDiff, String> {
+        Ok(self.resolution_diff(auto_merge, resolved))
+    }
+    fn changed_paths(&self, _base: &CommitId, _commit: &CommitId) -> Option<BTreeSet<String>> {
+        None
+    }
+    fn reachable(&self, _commit: &CommitId) -> Option<bool> {
+        None
+    }
 }
 
 pub trait GitOperationPort {

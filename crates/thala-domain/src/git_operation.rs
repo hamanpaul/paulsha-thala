@@ -1,4 +1,4 @@
-use crate::ids::{ClaimId, OperationId, Seq, ShipCandidateId};
+use crate::ids::{CandidateId, ClaimId, OperationId, Seq, ShipCandidateId, WorkDiffId};
 use crate::ids::{CommitId, TreeId};
 use crate::ports::{GitHistoryPort, Relation};
 use crate::ship_candidate::{MergeStrategy, ShipBinding, ShipCandidate, TargetTip};
@@ -16,6 +16,7 @@ pub enum GitOperationKind {
     CreateCandidateRef,
     RecycleCandidateRef,
     DeleteBranch,
+    Resync,
 }
 
 /// Expected merge output referenced by the ship binding contract.
@@ -36,6 +37,25 @@ pub struct MergeReceipt {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ResyncReceipt {
+    pub commit: CommitId,
+    pub tree: TreeId,
+    pub work_diff: WorkDiffId,
+    pub touched_paths: std::collections::BTreeSet<String>,
+}
+
+/// Archive success receipt computed by the git adapter; the store persists its identity verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveReceipt {
+    pub commit: CommitId,
+    pub tree: TreeId,
+    pub work_diff: WorkDiffId,
+    pub touched_paths: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitOperation {
     pub id: OperationId,
     pub claim: ClaimId,
@@ -45,6 +65,8 @@ pub struct GitOperation {
     pub strategy: Option<MergeStrategy>,
     pub expected_result: Option<ExpectedResult>,
     pub ship_candidate: Option<ShipCandidateId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateId>,
     pub requested_seq: Seq,
     pub result: Option<GitOperationResult>,
 }
@@ -60,6 +82,7 @@ impl GitOperation {
             strategy: Some(binding.strategy()),
             expected_result: Some(binding.expected_result().clone()),
             ship_candidate: Some(binding.ship_candidate().clone()),
+            candidate: None,
             requested_seq: seq,
             result: None,
         }
@@ -68,11 +91,17 @@ impl GitOperation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// The receipt field shape is pinned by the M2 wire contract; boxing it would change the Rust API.
+#[allow(clippy::large_enum_variant)]
 pub enum GitOperationResult {
     Succeeded {
         receipt: Option<MergeReceipt>,
         ship_candidate: Option<ShipCandidateId>,
         pr_number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resync: Option<ResyncReceipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive: Option<ArchiveReceipt>,
         completed_seq: Seq,
     },
     Failed {
@@ -272,6 +301,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn succeeded_git_operation_result_loads_m1_json_without_resync() {
+        let m1_json = serde_json::json!({
+            "succeeded": {
+                "receipt": null,
+                "ship_candidate": null,
+                "pr_number": null,
+                "completed_seq": 3
+            }
+        });
+        let result: GitOperationResult = serde_json::from_value(m1_json).unwrap();
+        assert!(matches!(
+            &result,
+            GitOperationResult::Succeeded {
+                resync: None,
+                archive: None,
+                ..
+            }
+        ));
+        let encoded = serde_json::to_value(result).unwrap();
+        let succeeded = encoded["succeeded"].as_object().unwrap();
+        assert!(!succeeded.contains_key("resync"));
+        assert!(!succeeded.contains_key("archive"));
+    }
+
+    #[test]
+    fn archive_receipt_roundtrips_and_rejects_unknown_fields() {
+        let receipt = ArchiveReceipt {
+            commit: CommitId::from("archive-commit"),
+            tree: TreeId::from("archive-tree"),
+            work_diff: WorkDiffId::from("archive-work-diff"),
+            touched_paths: ["src/archive.rs".to_owned()].into(),
+        };
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ArchiveReceipt>(&encoded).unwrap(),
+            receipt
+        );
+        let mut unknown: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        unknown["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ArchiveReceipt>(unknown).is_err());
+    }
+
     struct GitHistory {
         expected_result: Option<ExpectedResult>,
         recovered: Option<CommitId>,
@@ -389,9 +461,28 @@ mod tests {
             strategy: Some(MergeStrategy::Squash),
             expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tested-tree"))),
             ship_candidate: Some(ShipCandidateId::from("ship")),
+            candidate: None,
             requested_seq: Seq(2),
             result,
         }
+    }
+
+    #[test]
+    fn git_operation_candidate_field_is_additive_and_omitted_when_absent() {
+        let mut value = serde_json::to_value(operation(None)).unwrap();
+        assert!(value.get("candidate").is_none());
+        value.as_object_mut().unwrap().remove("candidate");
+        let decoded: GitOperation = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.candidate, None);
+
+        let mut operation = operation(None);
+        operation.candidate = Some(CandidateId::from("candidate-a"));
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded["candidate"], serde_json::json!("candidate-a"));
+        assert_eq!(
+            serde_json::from_value::<GitOperation>(encoded).unwrap(),
+            operation
+        );
     }
 
     #[test]
@@ -405,7 +496,10 @@ mod tests {
             }),
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: Seq(3),
+
+            resync: None,
         }));
 
         assert_eq!(
@@ -435,7 +529,10 @@ mod tests {
             receipt: None,
             ship_candidate: Some(ShipCandidateId::from("ship")),
             pr_number: None,
+            archive: None,
             completed_seq: Seq(3),
+
+            resync: None,
         }));
         assert_eq!(
             reconcile_merge(&operation, &ship_candidate(), &history),
@@ -483,7 +580,10 @@ mod tests {
             }),
             ship_candidate: None,
             pr_number: None,
+            archive: None,
             completed_seq: Seq(3),
+
+            resync: None,
         }));
         let mut absent = GitHistory::with_receipt("tested-tree", Relation::IsTip);
         absent.included = false;
@@ -511,7 +611,10 @@ mod tests {
                 }),
                 ship_candidate: None,
                 pr_number: None,
+                archive: None,
                 completed_seq: Seq(3),
+
+                resync: None,
             }))
         };
 

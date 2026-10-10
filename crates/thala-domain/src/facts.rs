@@ -1,13 +1,13 @@
 use crate::authorization::Authorization;
 use crate::budget::{Budget, LedgerEntry};
-use crate::candidate::Candidate;
+use crate::candidate::{Candidate, CandidateRefRecord};
 use crate::claim::Claim;
 use crate::closure::Closure;
 use crate::decision::Decision;
 use crate::evidence::Evidence;
-use crate::gate::Gate;
+use crate::gate::{Gate, GateIdentity};
 use crate::git_operation::GitOperation;
-use crate::ids::{CandidateId, ChildName, ClaimId, Seq};
+use crate::ids::{CandidateId, ChildName, ClaimId, CommitId, EvidenceId, Seq};
 use crate::job::{Job, JobResult};
 use crate::judgment::Judgment;
 use crate::merge_queue::MergeQueueView;
@@ -17,8 +17,9 @@ use crate::ship_candidate::ShipCandidate;
 use crate::snapshot::{Snapshot, SnapshotKind};
 use crate::spec::Spec;
 use crate::workflow::Workflow;
+use crate::worktree::WorktreeRecord;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +57,19 @@ pub struct ClaimFacts {
     /// M1 store default: `authorization.blocked_ask_after_secs.is_none()`.
     pub blocked_deadline_passed: bool,
     pub current_runtime_instance_id: String,
+    #[serde(default)]
+    pub evidence_seq: BTreeMap<EvidenceId, Seq>,
+    #[serde(default)]
+    pub candidate_touched_paths: BTreeMap<CandidateId, BTreeSet<String>>,
+    #[serde(default)]
+    pub gate_sources: BTreeMap<GateIdentity, CommitId>,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeRecord>,
+    #[serde(default)]
+    pub candidate_refs: Vec<CandidateRefRecord>,
+    /// Candidate ids referenced by other claims, loaded for worktree cleanup only.
+    #[serde(default)]
+    pub cleanup_candidate_references: BTreeSet<CandidateId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +144,8 @@ pub(crate) mod tests {
                 candidate_input: Some(candidate.id.clone()),
                 ship_candidate_input: None,
                 memory_bundle: None,
+
+                expected_build: None,
             },
             reservation: ReservationId("reservation".into()),
             generation: 1,
@@ -250,6 +266,13 @@ pub(crate) mod tests {
             },
             blocked_deadline_passed: false,
             current_runtime_instance_id: "runtime".into(),
+
+            evidence_seq: BTreeMap::new(),
+            candidate_touched_paths: BTreeMap::new(),
+            gate_sources: BTreeMap::new(),
+            worktrees: Vec::new(),
+            candidate_refs: Vec::new(),
+            cleanup_candidate_references: BTreeSet::new(),
         }
     }
 
@@ -264,6 +287,8 @@ pub(crate) mod tests {
             how_to_execute: "cargo test".into(),
             required_environment: "rust".into(),
             evidence_surfaces: BTreeSet::from([crate::candidate::Surface::IntegrationTree]),
+            ship_required: false,
+            implementation_paths: BTreeSet::new(),
         };
         let gate_pin = crate::plan::GatePin {
             gate: gate.id.clone(),
@@ -384,12 +409,15 @@ pub(crate) mod tests {
                 input_manifest_digest: job.input.digest(),
                 runtime_instance_id: "runtime".into(),
                 resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
             },
             outcome: crate::job::JobOutcome::Completed {
                 payload: serde_json::json!({ "candidate": source.id.clone() }),
             },
             used_skills: vec![("review".into(), Digest([5; 32]))],
             result_seq: Seq(12),
+
+            terminal_exit: None,
         };
         facts.plan = Some(plan);
         facts.gates = vec![gate];
@@ -407,6 +435,7 @@ pub(crate) mod tests {
                 ship_candidate.result_tree.clone(),
             )),
             ship_candidate: Some(ship_candidate.id.clone()),
+            candidate: None,
             requested_seq: Seq(13),
             result: None,
         }];

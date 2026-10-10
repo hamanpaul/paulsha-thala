@@ -264,6 +264,7 @@ fn roundtrips_all_nine_decision_kinds() {
             claim: Some(facts.claim.id.clone()),
             kind: DecisionKind::ChildClaimAuthorized {
                 child: thala_domain::ids::ClaimId::from("child"),
+                name: thala_domain::ids::ChildName::default(),
             },
             seq: Seq(207),
         },
@@ -543,16 +544,43 @@ fn roundtrips_all_git_operation_kinds_and_budget_ledger_kinds() {
                 branch: facts.claim.target_branch.clone(),
                 commit: thala_domain::ids::CommitId::from("T0"),
             };
-            let expected_result = (kind == GitOperationKind::Merge).then(|| {
-                thala_domain::git_operation::ExpectedResult::ResultTree(ship.result_tree.clone())
-            });
+            let candidate = (kind == GitOperationKind::CreateCandidateRef
+                || kind == GitOperationKind::RecycleCandidateRef)
+                .then(|| facts.candidates[0].id.clone());
+            let expected_result = match kind {
+                GitOperationKind::Merge => {
+                    Some(thala_domain::git_operation::ExpectedResult::ResultTree(
+                        ship.result_tree.clone(),
+                    ))
+                }
+                GitOperationKind::CreateCandidateRef => {
+                    let thala_domain::candidate::CandidateIdentity::Git { tree, .. } =
+                        &facts.candidates[0].identity
+                    else {
+                        panic!("roundtrip candidate is Git")
+                    };
+                    Some(thala_domain::git_operation::ExpectedResult::ResultTree(
+                        tree.clone(),
+                    ))
+                }
+                _ => None,
+            };
             GitOperation {
                 id: OperationId::from(format!("roundtrip-git-{index}")),
                 claim: facts.claim.id.clone(),
                 kind,
                 expected_source: (kind == GitOperationKind::FormShipCandidate
-                    || kind == GitOperationKind::Merge)
-                    .then(|| thala_domain::ids::CommitId::from("source")),
+                    || kind == GitOperationKind::Merge
+                    || kind == GitOperationKind::CreateCandidateRef)
+                    .then(|| {
+                        thala_domain::ids::CommitId::from(
+                            if kind == GitOperationKind::CreateCandidateRef {
+                                "base-1"
+                            } else {
+                                "source"
+                            },
+                        )
+                    }),
                 expected_target: (kind == GitOperationKind::FormShipCandidate
                     || kind == GitOperationKind::Merge)
                     .then_some(target),
@@ -561,6 +589,7 @@ fn roundtrips_all_git_operation_kinds_and_budget_ledger_kinds() {
                     .then_some(MergeStrategy::MergeCommit),
                 expected_result,
                 ship_candidate: (kind == GitOperationKind::Merge).then(|| ship.id.clone()),
+                candidate,
                 requested_seq: Seq(200 + index as u64),
                 result: None,
             }

@@ -452,63 +452,107 @@ fn expected_rediscover(f: &RediscoverFacts) -> RediscoverOutcome {
     use InspectOutcome as I;
     use JobStateKind as S;
     use RediscoverOutcome as O;
-    match f.sqlite_state {
-        Some(S::Terminal) => return O::NoAction,
-        None => return O::KeepForDoctor,
-        _ => {}
-    }
-    let state = f.sqlite_state.unwrap();
+    let state = f.sqlite_state;
     let envelope = f
         .runtime
         .as_ref()
         .map(|r| &r.envelope)
         .or(f.sqlite_envelope.as_ref());
-    if envelope.is_none() {
-        if state == S::Launched {
-            return O::KeepForDoctor;
+    let inspect = f.inspect.unwrap_or(I::Unreadable);
+    let state_has_no_job_row = state.is_none();
+    let inspect_proves_absence = matches!(inspect, I::Exited | I::ForeignProcess)
+        || (inspect == I::Unreadable && f.manual_absent_confirmed && state == Some(S::Launched));
+
+    // These predicates correspond directly to numbered rows in spec table 6-2.
+    if state == Some(S::Terminal) {
+        return O::NoAction; // row 1
+    }
+    if state_has_no_job_row {
+        return O::KeepForDoctor; // rows 2-3: never kill or mutate an unowned job
+    }
+    if state == Some(S::Launched) && envelope.is_none() {
+        return O::KeepForDoctor; // row 16: defensive impossible state
+    }
+    if state == Some(S::Ready) && envelope.is_none() {
+        if !f.launch_present && !f.runtime_dir_present {
+            return O::NoAction; // row 4, ordinary pending Ready
         }
-        if f.launch_present {
-            return if f.nonce_process_found == Some(false) {
-                O::AbandonUnlaunched
-            } else {
-                O::KeepForDoctor
-            };
+        if !f.launch_present || f.nonce_process_found == Some(false) {
+            return O::AbandonUnlaunched; // rows 4 and 14
         }
-        return if f.runtime_dir_present {
-            O::AbandonUnlaunched
+        return O::KeepForDoctor; // rows 13 and 15
+    }
+
+    let envelope = envelope.expect("rows 5-12 require runtime or SQLite envelope");
+    let same_instance = envelope.runtime_instance_id == f.current_runtime_instance_id;
+    if inspect == I::Alive {
+        if !same_instance {
+            return O::KeepForDoctor; // row 5, old instance still alive
+        }
+        return if state == Some(S::Ready) {
+            O::Adopt(envelope.clone()) // row 5
         } else {
-            O::NoAction
+            O::Reattach // row 5
         };
     }
-    let envelope = envelope.unwrap();
-    let same = envelope.runtime_instance_id == f.current_runtime_instance_id;
-    match f.inspect.unwrap_or(I::Unreadable) {
-        I::Alive => {
-            if !same {
-                O::KeepForDoctor
-            } else if state == S::Ready {
-                O::Adopt(envelope.clone())
-            } else {
-                O::Reattach
-            }
-        }
-        I::Unreadable if !(f.manual_absent_confirmed && state == S::Launched) => O::KeepForDoctor,
-        I::Unreadable | I::Exited | I::ForeignProcess => {
-            if !same {
-                if state == S::Launched {
-                    O::ConfirmedAbsent
-                } else {
-                    O::AbandonUnlaunched
-                }
-            } else if state == S::Ready {
-                O::Adopt(envelope.clone())
-            } else if f.terminal_present && f.terminal_parseable {
-                O::Harvestable
-            } else {
-                O::ExitedWithoutTerminal
-            }
-        }
+    if inspect == I::Unreadable && !inspect_proves_absence {
+        return O::KeepForDoctor; // row 7
     }
+    if state == Some(S::Ready) && same_instance {
+        return O::Adopt(envelope.clone()); // rows 6 and 8
+    }
+    if state == Some(S::Launched) && same_instance {
+        return if f.terminal_present && f.terminal_parseable {
+            O::Harvestable // row 9
+        } else {
+            O::ExitedWithoutTerminal // row 10
+        };
+    }
+    if state == Some(S::Launched) {
+        O::ConfirmedAbsent // row 11
+    } else {
+        O::AbandonUnlaunched // row 12
+    }
+}
+
+#[test]
+fn c8_inspect_outcome_property_requires_complete_exit_evidence() {
+    proptest!(|(readable in any::<bool>(),
+                 leader_present in any::<bool>(),
+                 leader_start_time_matches in prop_oneof![Just(None), any::<bool>().prop_map(Some)],
+                 nonce_matches in prop_oneof![Just(None), any::<bool>().prop_map(Some)],
+                 tree_member_count in prop_oneof![Just(None), (0u32..4).prop_map(Some)])| {
+        let facts = ProcessFacts {
+            readable,
+            leader_present,
+            leader_start_time_matches,
+            nonce_matches,
+            tree_member_count,
+        };
+        let outcome = inspect_outcome(&facts);
+        if outcome == InspectOutcome::Exited {
+            prop_assert!(readable && !leader_present && tree_member_count == Some(0));
+        }
+        if outcome == InspectOutcome::ForeignProcess {
+            prop_assert!(
+                readable
+                    && leader_present
+                    && tree_member_count == Some(0)
+                    && (leader_start_time_matches == Some(false)
+                        || (leader_start_time_matches == Some(true)
+                            && nonce_matches == Some(false)))
+            );
+        }
+        if leader_present
+            && (leader_start_time_matches.is_none()
+                || (leader_start_time_matches == Some(true) && nonce_matches.is_none()))
+        {
+            prop_assert_ne!(outcome, InspectOutcome::Exited);
+        }
+        if !readable {
+            prop_assert_eq!(outcome, InspectOutcome::Unreadable);
+        }
+    });
 }
 
 #[test]

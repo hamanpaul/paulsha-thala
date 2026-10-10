@@ -550,6 +550,7 @@ pub fn job_result_from_terminal(
                 if let Some(failure) = failure {
                     JobOutcome::Failed(failure)
                 } else if t.observed_agent_model.is_none()
+                    || (skill_usage_declared && !t.skill_usage_reported)
                     || (!required_skills.is_empty()
                         && (!t.skill_usage_reported
                             || !required_skills
@@ -630,16 +631,17 @@ pub fn launch_recheck_for(
         .iter()
         .find(|value| value.agent_model == job.agent_model)
         .cloned();
+    let quota_eligible = match availability.as_ref() {
+        Some(value) => matches!(
+            decide_availability(value),
+            AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
+        ),
+        None => true,
+    };
     let eligible = if gate {
         true
     } else {
-        (!skill_required || skill_support == SkillSupport::MaterializedDirectory)
-            && availability.as_ref().is_some_and(|value| {
-                matches!(
-                    decide_availability(value),
-                    AvailabilityDecision::Available | AvailabilityDecision::AvailableQuotaUnknown
-                )
-            })
+        (!skill_required || skill_support == SkillSupport::MaterializedDirectory) && quota_eligible
     };
     LaunchRecheck {
         job_current,
@@ -652,41 +654,50 @@ pub fn launch_recheck_for(
     }
 }
 
-/// Returns quota fields implied by a real job result. DiscoveryRecord remains the authority for
-/// CLI and credential state; callers refresh time-based quota fields from the free quota command.
+/// Returns quota fields implied by a real job result. `observed_unix` anchors a finite validity
+/// window for every failure observation. DiscoveryRecord remains authoritative for CLI and
+/// credential state; callers may replace quota fields with a fresh free-quota reading.
 pub fn quota_after_job(
     prev: &SubscriptionAvailability,
     outcome: &JobOutcome,
     markers: &BTreeSet<FailureMarker>,
+    observed_unix: u64,
 ) -> Option<SubscriptionAvailability> {
     let mut updated = prev.clone();
     match outcome {
         JobOutcome::Completed { .. } => return None,
         JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted) => {
             updated.weekly_remaining_pct = Some(0);
-            updated.valid_until_unix = updated.weekly_reset_unix;
         }
         JobOutcome::Failed(FailureClass::WeeklyQuotaLow) => {
             updated.weekly_remaining_pct = Some(9);
-            updated.valid_until_unix = updated.weekly_reset_unix;
         }
         JobOutcome::Failed(FailureClass::RateLimited)
             if markers.contains(&FailureMarker::RateLimited) =>
         {
             updated.rate_limited_retry_after_secs =
                 Some(updated.rate_limited_retry_after_secs.unwrap_or(3600));
-            // No observation timestamp is available in this pure-function contract. Keep this
-            // failure fail-closed until the next quota refresh rather than expiring it early.
-            updated.valid_until_unix = None;
         }
         JobOutcome::Failed(FailureClass::ModelUnavailable)
             if markers.contains(&FailureMarker::FiveHourExhausted) =>
         {
             updated.five_hour_exhausted = true;
-            updated.valid_until_unix = updated.five_hour_reset_unix;
         }
         _ => return None,
     }
+    updated.observed_unix = Some(observed_unix);
+    let quota = QuotaReading {
+        weekly_remaining_pct: updated.weekly_remaining_pct,
+        five_hour_exhausted: updated.five_hour_exhausted,
+        rate_limited_retry_after_secs: updated.rate_limited_retry_after_secs,
+        weekly_reset_unix: updated
+            .weekly_reset_unix
+            .filter(|reset| *reset > observed_unix),
+        five_hour_reset_unix: updated
+            .five_hour_reset_unix
+            .filter(|reset| *reset > observed_unix),
+    };
+    updated.valid_until_unix = Some(observation_valid_until(observed_unix, &quota));
     if updated == *prev {
         None
     } else {
@@ -694,9 +705,14 @@ pub fn quota_after_job(
     }
 }
 
-/// `Timeout` means the caller has already selected the timed-out current jobs using its clock;
-/// this pure selector has no clock input and returns every current launched job for that reason.
+/// `Timeout` has no targets here because this pure selector has no clock or `launched_unix` input;
+/// the caller must select expired jobs before invoking timeout cancellation.
 pub fn cancel_targets(facts: &ClaimFacts, reason: CancelReason) -> Vec<JobRef> {
+    if reason == CancelReason::Timeout {
+        // The domain facts carry neither a clock nor launched_unix. The daemon must select jobs
+        // whose deadline elapsed before it asks the domain to filter other cancellation reasons.
+        return Vec::new();
+    }
     let latest_auth = facts
         .latest_authorization
         .as_ref()
@@ -710,7 +726,7 @@ pub fn cancel_targets(facts: &ClaimFacts, reason: CancelReason) -> Vec<JobRef> {
                 facts.claim.closure,
                 Some(crate::closure::Closure::Reject { .. })
             ),
-            CancelReason::Timeout => job.current,
+            CancelReason::Timeout => false,
             CancelReason::AuthorizationTightened => {
                 job.agent_model != AgentModel::local_gate()
                     && latest_auth.cancel_running_on_tighten

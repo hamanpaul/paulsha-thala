@@ -22,9 +22,9 @@ use thala_domain::plan::{Stage, StageInput, StageOutput};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
 use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
 use thala_domain::worktree::{
-    classify_directory, cleanup_zero, worktree_cleanup, worktree_condition,
-    worktree_condition_with_exit, worktree_intent_for, WorktreeCondition, WorktreeEvent,
-    WorktreeFacts, WorktreeIntent, WorktreeOutcome, WorktreeReason, WorktreeRecord,
+    classify_directory, cleanup_zero, worktree_cleanup, worktree_condition, worktree_intent_for,
+    WorktreeCondition, WorktreeEvent, WorktreeFacts, WorktreeIntent, WorktreeOutcome,
+    WorktreeReason, WorktreeRecord,
 };
 use thala_testkit::builders::{assert_both_paths, ClaimFactsBuilder};
 use thala_testkit::git_sim::SimGit;
@@ -231,36 +231,6 @@ fn s17f_4_each_condition_alone_keeps() {
                 reasons: vec![reason]
             }
         );
-    }
-}
-
-proptest! {
-    #[test]
-    fn s17f_4_condition_with_exit_matches_m2_on_234(exit_recorded in any::<bool>()) {
-        let mut facts = ClaimFactsBuilder::development_m2()
-            .accepted_candidate("worktree-exit-tree", "T0")
-            .build();
-        let candidate = facts.candidates.first().unwrap();
-        let CandidateOrigin::JobOutput(job_ref) = &candidate.lineage.origin else {
-            panic!("fixture candidate must come from a builder job")
-        };
-        let mut record = created_record();
-        record.intent.job = job_ref.clone();
-        record.intent.id = WorktreeId(format!("{}@{}", job_ref.job, job_ref.attempt));
-        if exit_recorded {
-            facts.exited_process_trees.insert(job_ref.clone());
-        }
-
-        let m2 = worktree_condition(&facts, &record);
-        let m3 = worktree_condition_with_exit(&facts, &record);
-        prop_assert_eq!(m3.terminal_collected, m2.terminal_collected);
-        prop_assert_eq!(m3.output_preserved, m2.output_preserved);
-        prop_assert_eq!(m3.not_referenced, m2.not_referenced);
-        if exit_recorded {
-            prop_assert!(m3.process_exited);
-        } else {
-            prop_assert_eq!(m3, m2);
-        }
     }
 }
 

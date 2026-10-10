@@ -849,7 +849,9 @@ fn c3_1306_mechanical_failure_not_blocked() {
     assert!(!semantic.is_empty(), "fixture enumerates Semantic classes");
 
     for class in mechanical {
-        let stage_id = if matches!(class.recovery(), Recovery::Reassign) {
+        let stage_id = if matches!(class.recovery(), Recovery::Reassign)
+            || matches!(class, FailureClass::RateLimited)
+        {
             "review"
         } else {
             "unit-gate"
@@ -890,42 +892,61 @@ fn c3_1306_mechanical_failure_not_blocked() {
                     if next.stage == job.stage && next.agent_model != job.agent_model
             ))),
             Recovery::Wait(WaitKind::RateLimit) => {
-                let mut rate_limited = common::fixture();
-                ensure_claim_budget(&mut rate_limited.facts);
-                rate_limited.facts.evidence.retain(|evidence| {
-                    !evidence
-                        .criteria
-                        .contains(&AcceptanceCriterionId::from("AC-2"))
-                });
-                rate_limited.facts.resources.subscriptions = vec![SubscriptionAvailability {
+                fixture.facts.resources.subscriptions = vec![SubscriptionAvailability {
                     subscription: "fixture-rate-limited".into(),
-                    agent_model: reviewer_model(),
+                    agent_model: job.agent_model.clone(),
                     weekly_remaining_pct: Some(80),
                     five_hour_exhausted: false,
                     rate_limited_retry_after_secs: Some(30),
                     credential_ok: true,
                     cli_present: true,
-
                     weekly_reset_unix: None,
                     five_hour_reset_unix: None,
-                    observed_unix: None,
-                    valid_until_unix: None,
+                    observed_unix: Some(100),
+                    valid_until_unix: Some(130),
                 }];
-                let rate_limited_derivation = assert_paths(
-                    &rate_limited.facts,
-                    &rate_limited.git,
-                    &JudgmentStub::unavailable(),
-                );
-                assert!(continue_step(&rate_limited_derivation)
-                    .actions()
+                let rate_limited_derivation =
+                    assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+                let rate_limited_step = continue_step(&rate_limited_derivation);
+                assert!(rate_limited_step
+                    .trace
+                    .reconciled
+                    .applied_results
                     .iter()
-                    .any(|action| matches!(
+                    .any(|result| result.binding.job == job.r#ref
+                        && result.outcome == JobOutcome::Failed(FailureClass::RateLimited)));
+                assert!(
+                    rate_limited_step.actions().iter().any(|action| matches!(
                         action,
                         NextAction::Waiting(WaitingCondition::RateLimitRetryAfter {
                             subscription,
                             retry_after_secs: Some(30),
                         }) if subscription == "fixture-rate-limited"
-                    )));
+                    )),
+                    "actions={:?}; authorized={:?}; applied={:?}",
+                    rate_limited_step.actions(),
+                    rate_limited_step.trace.authorized,
+                    rate_limited_step.trace.reconciled.applied_results
+                );
+                assert!(!rate_limited_step.actions().iter().any(|action| matches!(
+                    action,
+                    NextAction::ReadyJob(next) if next.stage == job.stage
+                )));
+
+                fixture.facts.resources.subscriptions[0].rate_limited_retry_after_secs = None;
+                fixture.facts.resources.subscriptions[0].valid_until_unix = Some(200);
+                let recovered_derivation =
+                    assert_paths(&fixture.facts, &fixture.git, &JudgmentStub::unavailable());
+                assert!(continue_step(&recovered_derivation)
+                    .actions()
+                    .iter()
+                    .any(|action| {
+                        matches!(
+                            action,
+                            NextAction::ReadyJob(next)
+                                if next.stage == job.stage && next.attempt == job.r#ref.attempt + 1
+                        )
+                    }));
             }
             Recovery::Wait(WaitKind::AgentCapacity) => {
                 let mut capacity = failed_stage_facts(class, "unit-gate", builder_model());

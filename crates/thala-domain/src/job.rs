@@ -934,7 +934,9 @@ pub fn reconcile_pending_ready(
     let holds = stage_dispatch_holds(facts);
     let action_conflicts = duplicate_ready_stage_conflicts(actions);
     let binding_conflicts = duplicate_ready_stage_conflicts(binding_actions);
-    let normalized_actions = deduplicate_ready_actions(actions, &action_conflicts);
+    let mut conflicts = action_conflicts.clone();
+    conflicts.extend(binding_conflicts.iter().cloned());
+    let normalized_actions = deduplicate_ready_actions(actions, &conflicts);
     let mut dispatch = Vec::new();
     let mut keep_pending = Vec::new();
     let mut supersede = Vec::new();
@@ -1048,10 +1050,15 @@ fn deduplicate_ready_actions(
     conflicts: &BTreeSet<StageId>,
 ) -> Vec<crate::next_step::NextAction> {
     use crate::next_step::NextAction::ReadyJob;
+    use crate::next_step::{BlockedReason, Diagnostic, NextAction};
     let mut selected = BTreeMap::<StageId, (usize, u32, u64)>::new();
+    let mut first_conflicting_action = BTreeMap::<StageId, usize>::new();
     for (index, action) in actions.iter().enumerate() {
         let ReadyJob(ready) = action else { continue };
         if conflicts.contains(&ready.stage) {
+            first_conflicting_action
+                .entry(ready.stage.clone())
+                .or_insert(index);
             continue;
         }
         let candidate = (index, ready.attempt, ready.estimated_units.0);
@@ -1067,14 +1074,24 @@ fn deduplicate_ready_actions(
     actions
         .iter()
         .enumerate()
-        .filter(|(index, action)| match action {
+        .filter_map(|(index, action)| match action {
+            ReadyJob(ready) if conflicts.contains(&ready.stage) => (first_conflicting_action
+                .get(&ready.stage)
+                == Some(&index))
+            .then(|| NextAction::Blocked {
+                reason: BlockedReason::NoLegalPath {
+                    diagnostics: vec![Diagnostic::ResourcePolicy(format!(
+                        "conflicting ReadyJob bindings for stage {}",
+                        ready.stage
+                    ))],
+                },
+            }),
             ReadyJob(ready) => selected
                 .get(&ready.stage)
-                .is_some_and(|(selected_index, _, _)| selected_index == index),
-            _ => true,
+                .is_some_and(|(selected_index, _, _)| selected_index == &index)
+                .then(|| action.clone()),
+            _ => Some(action.clone()),
         })
-        .map(|(_, action)| action)
-        .cloned()
         .collect()
 }
 
@@ -1083,6 +1100,37 @@ pub fn capacity_neutral_facts(facts: &crate::facts::ClaimFacts) -> crate::facts:
     neutral.resources.running_jobs_global = 0;
     neutral.resources.running_jobs_per_subscription.clear();
     neutral.resources.workspace_capacity = neutral.resources.workspace_capacity.max(1);
+
+    // A current Ready row already owns its reservation. Hide that reservation only in the
+    // binding-validation copy so a budget exhausted by the row itself cannot invalidate it.
+    // Quota failures are temporary admission facts; launch_recheck_for evaluates current
+    // availability before the daemon starts the process. Credential and CLI failures remain.
+    let pending_reservations = neutral
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready)
+        .map(|job| job.reservation.clone())
+        .collect::<BTreeSet<_>>();
+    let pending_models = neutral
+        .jobs
+        .iter()
+        .filter(|job| job.current && job.state == JobState::Ready)
+        .map(|job| job.agent_model.clone())
+        .collect::<BTreeSet<_>>();
+    neutral
+        .ledger
+        .retain(|entry| !pending_reservations.contains(&entry.reservation));
+    for availability in &mut neutral.resources.subscriptions {
+        if pending_models.contains(&availability.agent_model) {
+            availability.weekly_remaining_pct = None;
+            availability.five_hour_exhausted = false;
+            availability.rate_limited_retry_after_secs = None;
+            availability.weekly_reset_unix = None;
+            availability.five_hour_reset_unix = None;
+            availability.observed_unix = None;
+            availability.valid_until_unix = None;
+        }
+    }
     neutral
 }
 

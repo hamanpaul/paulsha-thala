@@ -158,6 +158,19 @@ fn s7_5_gate_launch_recheck_skips_model_discovery_and_quota() {
 }
 
 #[test]
+fn s7_5_missing_quota_recheck_is_available_quota_unknown() {
+    let mut facts = ClaimFactsBuilder::new("claim-missing-quota").build();
+    facts.authorization.allowed_agent_models = vec![model()];
+    facts.resources.subscriptions.clear();
+    let mut job = ready_job(1);
+    job.input.required_skill_digests.clear();
+
+    let recheck = launch_recheck_for(&job, &facts, true, true, SkillSupport::Unknown);
+    assert!(recheck.agent_model_eligible);
+    assert_eq!(recheck.may_launch(), Ok(()));
+}
+
+#[test]
 fn s7_2_stage_dispatch_holds_is_order_independent_and_ignores_decisions() {
     let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
     facts.current_runtime_instance_id = "runtime".into();
@@ -183,6 +196,32 @@ fn s7_2_stage_dispatch_holds_is_order_independent_and_ignores_decisions() {
         seq: thala_domain::ids::Seq(1),
     });
     assert_eq!(stage_dispatch_holds(&facts), before);
+}
+
+proptest! {
+    #[test]
+    fn s7_2_stage_dispatch_holds_ignores_any_decision_sequence_property(
+        reasons in prop::collection::vec("[a-zA-Z0-9 ]{0,32}", 0..32),
+    ) {
+        let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+        facts.current_runtime_instance_id = "runtime".into();
+        let launched = launched_job(1);
+        facts.jobs.push(launched);
+        let expected = stage_dispatch_holds(&facts);
+
+        facts.decisions = reasons.into_iter().enumerate().map(|(index, reason)| {
+            thala_domain::decision::Decision {
+                id: format!("decision-{index}").into(),
+                claim: Some(facts.claim.id.clone()),
+                kind: thala_domain::decision::DecisionKind::BlockedResolved {
+                    reason_resolved: reason,
+                },
+                seq: thala_domain::ids::Seq(index as u64 + 1),
+            }
+        }).collect();
+
+        prop_assert_eq!(stage_dispatch_holds(&facts), expected);
+    }
 }
 
 #[test]
@@ -221,9 +260,17 @@ fn s7_2_duplicate_stage_actions_never_create_multiple_dispatches() {
 
     let outcome = reconcile_pending_ready(&facts, &actions, &actions);
     assert!(outcome.dispatch.is_empty());
-    assert!(outcome.effective_actions.iter().all(
-        |action| !matches!(action, NextAction::ReadyJob(job) if job.stage == StageId::from("build"))
-    ));
+    assert_eq!(
+        outcome.effective_actions,
+        vec![NextAction::Blocked {
+            reason: thala_domain::next_step::BlockedReason::NoLegalPath {
+                diagnostics: vec![thala_domain::next_step::Diagnostic::ResourcePolicy(
+                    "conflicting ReadyJob bindings for stage build".into(),
+                )],
+            },
+        }],
+        "conflicting actions need a visible non-empty fail-closed outcome"
+    );
 
     let duplicates = [first.clone(), first];
     let deduplicated = reconcile_pending_ready(&facts, &duplicates, &duplicates);
@@ -479,6 +526,162 @@ fn s7_2_capacity_wait_never_supersedes_valid_pending_ready() {
     assert_eq!(outcome.effective_actions, actions);
 }
 
+fn derived_actions(facts: &thala_domain::facts::ClaimFacts) -> Vec<NextAction> {
+    match thala_domain::next_step::derive_next_step(
+        facts,
+        &facts_git_for_test(facts),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step.actions().to_vec(),
+        thala_domain::next_step::Derivation::Close(closure) => {
+            panic!("claim unexpectedly closed: {closure:?}")
+        }
+    }
+}
+
+fn pending_ready_facts() -> (thala_domain::facts::ClaimFacts, ReadyJob) {
+    use thala_domain::budget::{
+        ledger_apply, Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind,
+    };
+    use thala_domain::ids::{BudgetId, LedgerEntryId, ReservationId, Seq};
+
+    let mut facts = ClaimFactsBuilder::development_m3().build();
+    facts.authorization.allowed_agent_models = vec![model()];
+    facts.resources.running_jobs_global = 0;
+    facts.resources.running_jobs_per_subscription.clear();
+    facts.resources.workspace_capacity = 8;
+    let budget_id = BudgetId::from("pending-ready-budget");
+    facts
+        .budgets
+        .retain(|budget| budget.scope != BudgetScope::Claim);
+    let budget = Budget::new(
+        budget_id.clone(),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(1),
+    )
+    .unwrap();
+    facts.budgets.push(budget.clone());
+    facts.resources.api_budget_remaining = Units(100);
+    let available = thala_domain::resource::SubscriptionAvailability {
+        subscription: "codex".into(),
+        agent_model: model(),
+        weekly_remaining_pct: Some(80),
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: None,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: Some(100),
+        valid_until_unix: None,
+    };
+    facts.resources.subscriptions = vec![available];
+
+    let initial_ready = derived_actions(&facts)
+        .into_iter()
+        .find_map(|action| match action {
+            NextAction::ReadyJob(ready) if ready.agent_model == model() => Some(ready),
+            _ => None,
+        })
+        .expect("development facts should derive a harness ReadyJob");
+    assert_eq!(initial_ready.estimated_units, Units(1));
+
+    let job_ref = JobRef {
+        job: JobId::from("pending-ready-existing"),
+        attempt: initial_ready.attempt,
+    };
+    let reservation = ReservationId::from("pending-ready-reservation");
+    facts.jobs.push(Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: initial_ready.stage.clone(),
+        persona: initial_ready.persona,
+        agent_model: initial_ready.agent_model.clone(),
+        shell: Shell::Bash,
+        stage_contract_digest: initial_ready.stage_contract_digest,
+        input: initial_ready.input.clone(),
+        reservation: reservation.clone(),
+        generation: 0,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    });
+    for (offset, kind, job) in [
+        (1, LedgerKind::Estimate, None),
+        (2, LedgerKind::Reserve, None),
+        (3, LedgerKind::Bind, Some(job_ref)),
+    ] {
+        let entry = LedgerEntry {
+            id: LedgerEntryId::from(format!("pending-ready-ledger-{offset}")),
+            budget: budget_id.clone(),
+            reservation: reservation.clone(),
+            kind,
+            amount: initial_ready.estimated_units,
+            job,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + offset),
+        };
+        ledger_apply(&budget, &facts.ledger, &entry)
+            .expect("Estimate -> Reserve -> Bind must be a valid reservation chain");
+        facts.ledger.push(entry);
+    }
+    (facts, initial_ready)
+}
+
+#[test]
+fn s7_2_pending_ready_reservation_survives_budget_and_quota_races() {
+    let (base_facts, expected_ready) = pending_ready_facts();
+    for resource_race in ["budget", "rate_limited", "five_hour"] {
+        let mut facts = base_facts.clone();
+        match resource_race {
+            "budget" => {}
+            "rate_limited" => {
+                facts.resources.subscriptions[0].rate_limited_retry_after_secs = Some(30);
+                facts.resources.subscriptions[0].observed_unix = Some(100);
+                facts.resources.subscriptions[0].valid_until_unix = Some(130);
+            }
+            "five_hour" => {
+                facts.resources.subscriptions[0].five_hour_exhausted = true;
+                facts.resources.subscriptions[0].five_hour_reset_unix = Some(500);
+                facts.resources.subscriptions[0].valid_until_unix = Some(500);
+            }
+            _ => unreachable!(),
+        }
+
+        let actions = derived_actions(&facts);
+        assert!(
+            actions.iter().all(|action| !matches!(
+                action,
+                NextAction::ReadyJob(ready) if ready.stage == expected_ready.stage
+            )),
+            "{resource_race}: new dispatch must not pass current budget or quota admission"
+        );
+        let binding_actions = derived_actions(&capacity_neutral_facts(&facts));
+        assert!(binding_actions.iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(ready) if ready.stage == expected_ready.stage
+                && ready.agent_model == expected_ready.agent_model
+        )), "{resource_race}: binding derivation must ignore the existing reservation's temporary resource refusal");
+        let outcome = reconcile_pending_ready(&facts, &actions, &binding_actions);
+        assert_eq!(
+            outcome.keep_pending,
+            vec![facts.jobs[0].r#ref.clone()],
+            "{resource_race}"
+        );
+        assert!(outcome.supersede.is_empty(), "{resource_race}");
+        assert!(outcome.dispatch.is_empty(), "{resource_race}");
+
+        if resource_race != "budget" {
+            assert!(
+                !launch_recheck_for(&facts.jobs[0], &facts, true, true, SkillSupport::Unknown,)
+                    .agent_model_eligible,
+                "{resource_race}: launch recheck must reject the still-unavailable subscription"
+            );
+        }
+    }
+}
+
 #[test]
 fn s7_2_effective_step_only_rewrites_pending_attempts() {
     let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
@@ -664,7 +867,7 @@ proptest! {
 }
 
 #[test]
-fn s7_2_capacity_neutral_facts_only_changes_capacity_inputs() {
+fn s7_2_capacity_neutral_facts_clears_slot_counts_and_floors_worktree_capacity() {
     let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
     facts.resources.running_jobs_global = 5;
     facts

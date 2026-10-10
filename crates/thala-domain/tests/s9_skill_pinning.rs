@@ -1,6 +1,7 @@
 mod common;
 
 use common::{assert_paths, continue_step, ensure_claim_budget, fixture};
+use proptest::prelude::*;
 use std::collections::BTreeSet;
 use thala_domain::decision::{Decision, DecisionKind, FinalApproval};
 use thala_domain::digest::Digest;
@@ -1249,34 +1250,61 @@ fn development_ship_gate_evidence(
     Evidence::new(evidence, Persona::Reviewer).expect("gate pass fixture evidence is valid")
 }
 
-#[test]
-fn s9_m3_without_adopted_list_matches_m2_behavior() {
-    let digest = Digest::of("skill-x-v1");
-    let list = SkillListSnapshot {
-        entries: vec![SkillListEntry {
-            name: "x".into(),
-            description: "skill x".into(),
-            digest,
-            validation: SkillValidation::Valid,
-        }],
-        scanned_seq: Seq(1),
-    };
-    let stage = thala_domain::plan::Stage {
-        id: StageId::from("review"),
-        persona: Persona::Reviewer,
-        inputs: vec![thala_domain::plan::StageInput::Spec],
-        outputs: vec![thala_domain::plan::StageOutput::Review],
-        required_skill_digests: BTreeSet::from([digest]),
-        required_skill_names: BTreeSet::from(["x".into()]),
-    };
-    assert_eq!(
-        stage_required_skill_digests_with_adopted(&stage, &list, None).unwrap(),
-        stage_required_skill_digests(&stage, &list).unwrap()
-    );
+proptest! {
+    #[test]
+    fn s9_m3_without_adopted_list_matches_m2_behavior(
+        required_digest_mask in any::<u8>(),
+        required_name_mask in any::<u8>(),
+        present_mask in any::<u8>(),
+        invalid_mask in any::<u8>(),
+    ) {
+        let digests = [Digest::of("skill-alpha"), Digest::of("skill-beta"), Digest::of("explicit-pin")];
+        let names = ["alpha", "beta"];
+        let mut entries = Vec::new();
+        for index in 0..2 {
+            if present_mask & (1 << index) != 0 {
+                entries.push(SkillListEntry {
+                    name: names[index].into(),
+                    description: format!("skill {}", names[index]),
+                    digest: digests[index],
+                    validation: if invalid_mask & (1 << index) != 0 {
+                        SkillValidation::Invalid {
+                            reason: "invalid fixture".into(),
+                        }
+                    } else {
+                        SkillValidation::Valid
+                    },
+                });
+            }
+        }
+        let list = SkillListSnapshot {
+            entries,
+            scanned_seq: Seq(1),
+        };
+        let stage = thala_domain::plan::Stage {
+            id: StageId::from("review"),
+            persona: Persona::Reviewer,
+            inputs: vec![thala_domain::plan::StageInput::Spec],
+            outputs: vec![thala_domain::plan::StageOutput::Review],
+            required_skill_digests: (0..3)
+                .filter(|index| required_digest_mask & (1 << index) != 0)
+                .map(|index| digests[index])
+                .collect(),
+            required_skill_names: (0..2)
+                .filter(|index| required_name_mask & (1 << index) != 0)
+                .map(|index| names[index].into())
+                .collect(),
+        };
+
+        prop_assert_eq!(
+            stage_required_skill_digests_with_adopted(&stage, &list, None),
+            stage_required_skill_digests(&stage, &list),
+        );
+    }
 }
 
 #[test]
-fn s9_m3_adopted_name_refresh_retires_the_old_digest() {
+fn s9_m3_name_resolution_retires_old_digest_with_adopted_list() {
     let old_digest = Digest::of("skill-x-v1");
     let new_digest = Digest::of("skill-x-v2");
     let old = SkillListSnapshot {
@@ -1312,7 +1340,7 @@ fn s9_m3_adopted_name_refresh_retires_the_old_digest() {
 }
 
 #[test]
-fn s9_m3_explicit_removed_pin_stays_fail_closed() {
+fn s9_m3_explicit_pin_removed_fails_closed() {
     let old_named = Digest::of("skill-x-v1");
     let new_named = Digest::of("skill-x-v2");
     let explicit = Digest::of("explicit-pin-not-in-list");

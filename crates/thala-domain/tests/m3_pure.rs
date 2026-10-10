@@ -1,3 +1,4 @@
+use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -269,6 +270,100 @@ fn s17_2_merge_discovery_and_expiry_table() {
 }
 
 #[test]
+fn s17_2_merge_quota_observation_table_covers_fresh_unknown_expiry_and_discovery() {
+    let latest_discovery = discovery(LoginState::LoggedIn, 200);
+    let mut previous = availability();
+    previous.weekly_remaining_pct = Some(8);
+    previous.five_hour_exhausted = true;
+    previous.rate_limited_retry_after_secs = Some(30);
+    previous.weekly_reset_unix = Some(500);
+    previous.five_hour_reset_unix = Some(400);
+    previous.observed_unix = Some(100);
+    previous.valid_until_unix = Some(300);
+
+    let mut known_fresh = availability();
+    known_fresh.weekly_remaining_pct = Some(40);
+    let replaced = merge_quota_observation(
+        Some(&previous),
+        Some(known_fresh.clone()),
+        &latest_discovery,
+        200,
+    )
+    .unwrap();
+    assert_eq!(replaced.weekly_remaining_pct, Some(40));
+    assert!(!replaced.five_hour_exhausted);
+    assert_eq!(replaced.rate_limited_retry_after_secs, None);
+
+    let mut unknown_fresh = availability();
+    unknown_fresh.weekly_remaining_pct = None;
+    let retained = merge_quota_observation(
+        Some(&previous),
+        Some(unknown_fresh.clone()),
+        &latest_discovery,
+        200,
+    )
+    .unwrap();
+    assert_eq!(retained.weekly_remaining_pct, Some(8));
+    assert!(retained.five_hour_exhausted);
+    assert_eq!(retained.rate_limited_retry_after_secs, Some(30));
+    assert_eq!(retained.weekly_reset_unix, Some(500));
+    assert_eq!(retained.five_hour_reset_unix, Some(400));
+    assert_eq!(retained.observed_unix, Some(100));
+    assert_eq!(retained.valid_until_unix, Some(300));
+    assert!(retained.credential_ok);
+    assert!(retained.cli_present);
+
+    let expired = merge_quota_observation(
+        Some(&previous),
+        Some(unknown_fresh.clone()),
+        &latest_discovery,
+        300,
+    )
+    .unwrap();
+    assert_eq!(expired.weekly_remaining_pct, None);
+    assert!(!expired.five_hour_exhausted);
+    assert_eq!(expired.rate_limited_retry_after_secs, None);
+
+    assert_eq!(
+        merge_quota_observation(Some(&previous), None, &latest_discovery, 300),
+        None,
+        "an expired failure with no fresh row must disappear"
+    );
+
+    let mut non_failure = availability();
+    non_failure.weekly_remaining_pct = Some(50);
+    assert_eq!(
+        merge_quota_observation(Some(&non_failure), None, &latest_discovery, 200),
+        None,
+        "a previous available observation is not retained when discovery is unknown"
+    );
+
+    let mut missing_cli = discovery(LoginState::LoggedIn, 210);
+    missing_cli.cli_present = false;
+    let from_missing_cli =
+        merge_quota_observation(Some(&previous), None, &missing_cli, 200).unwrap();
+    assert!(!from_missing_cli.cli_present);
+    assert!(!from_missing_cli.credential_ok);
+    assert_eq!(
+        decide_availability(&from_missing_cli),
+        AvailabilityDecision::UnavailableDoctor
+    );
+
+    let logged_out = merge_quota_observation(
+        Some(&previous),
+        None,
+        &discovery(LoginState::LoggedOut, 210),
+        200,
+    )
+    .unwrap();
+    assert!(!logged_out.credential_ok);
+    assert_eq!(
+        decide_availability(&logged_out),
+        AvailabilityDecision::UnavailableDoctor
+    );
+}
+
+#[test]
 fn effective_availability_expires_only_stored_quota_observations() {
     let mut logged_out = availability();
     logged_out.credential_ok = false;
@@ -296,6 +391,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
         &previous,
         &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
         &BTreeSet::new(),
+        100,
     )
     .unwrap();
     assert_eq!(weekly.weekly_remaining_pct, Some(0));
@@ -314,6 +410,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
         &previous,
         &JobOutcome::Failed(FailureClass::ModelUnavailable),
         &BTreeSet::from([FailureMarker::FiveHourExhausted]),
+        100,
     )
     .unwrap();
     assert!(five_hour.five_hour_exhausted);
@@ -324,6 +421,7 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
         &previous,
         &JobOutcome::Failed(FailureClass::Auth),
         &BTreeSet::new(),
+        100,
     );
     assert_eq!(
         auth, None,
@@ -336,9 +434,76 @@ fn quota_after_job_preserves_reset_deadlines_and_discovery_owns_credentials() {
                 payload: serde_json::Value::Null
             },
             &BTreeSet::new(),
+            100,
         ),
         None
     );
+}
+
+#[test]
+fn quota_after_job_failure_observations_always_expire() {
+    let observed_unix = 100;
+    let mut previous = availability();
+
+    let weekly_exhausted = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
+        &BTreeSet::new(),
+        observed_unix,
+    )
+    .unwrap();
+    assert_eq!(weekly_exhausted.weekly_remaining_pct, Some(0));
+    assert_eq!(weekly_exhausted.observed_unix, Some(observed_unix));
+    assert_eq!(weekly_exhausted.valid_until_unix, Some(3700));
+
+    previous.weekly_reset_unix = Some(90);
+    let weekly_low = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::WeeklyQuotaLow),
+        &BTreeSet::from([FailureMarker::WeeklyQuotaLow]),
+        observed_unix,
+    )
+    .unwrap();
+    assert_eq!(weekly_low.weekly_remaining_pct, Some(9));
+    assert_eq!(weekly_low.valid_until_unix, Some(3700));
+
+    previous.weekly_reset_unix = None;
+    previous.five_hour_reset_unix = Some(90);
+    let five_hour = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::ModelUnavailable),
+        &BTreeSet::from([FailureMarker::FiveHourExhausted]),
+        observed_unix,
+    )
+    .unwrap();
+    assert!(five_hour.five_hour_exhausted);
+    assert_eq!(five_hour.valid_until_unix, Some(3700));
+
+    previous.five_hour_reset_unix = None;
+    previous.rate_limited_retry_after_secs = None;
+    let rate_limited_without_retry = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::RateLimited),
+        &BTreeSet::from([FailureMarker::RateLimited]),
+        observed_unix,
+    )
+    .unwrap();
+    assert_eq!(
+        rate_limited_without_retry.rate_limited_retry_after_secs,
+        Some(3600)
+    );
+    assert_eq!(rate_limited_without_retry.valid_until_unix, Some(3700));
+
+    previous.rate_limited_retry_after_secs = Some(30);
+    let rate_limited_with_retry = quota_after_job(
+        &previous,
+        &JobOutcome::Failed(FailureClass::RateLimited),
+        &BTreeSet::from([FailureMarker::RateLimited]),
+        observed_unix,
+    )
+    .unwrap();
+    assert_eq!(rate_limited_with_retry.observed_unix, Some(observed_unix));
+    assert_eq!(rate_limited_with_retry.valid_until_unix, Some(130));
 }
 
 #[test]
@@ -363,11 +528,10 @@ fn cancel_targets_table_selects_only_matching_launched_jobs() {
     let gate = make_launched(source, "cancel-gate", AgentModel::local_gate(), true);
     facts.jobs = vec![current.clone(), stale.clone(), gate.clone()];
 
-    let mut timeout_expected = vec![current.r#ref.clone(), gate.r#ref.clone()];
-    timeout_expected.sort();
     assert_eq!(
         cancel_targets(&facts, CancelReason::Timeout),
-        timeout_expected
+        Vec::<JobRef>::new(),
+        "without a clock or launched timestamp the pure selector cannot prove timeout"
     );
     assert_eq!(
         cancel_targets(&facts, CancelReason::StaleAttempt),
@@ -428,6 +592,16 @@ fn s17_2_observation_valid_until_table() {
         ),
         (
             QuotaReading {
+                weekly_remaining_pct: Some(9),
+                five_hour_exhausted: true,
+                rate_limited_retry_after_secs: Some(30),
+                weekly_reset_unix: Some(500),
+                five_hour_reset_unix: Some(300),
+            },
+            130,
+        ),
+        (
+            QuotaReading {
                 weekly_remaining_pct: None,
                 five_hour_exhausted: false,
                 rate_limited_retry_after_secs: None,
@@ -440,6 +614,24 @@ fn s17_2_observation_valid_until_table() {
     for (quota, expected) in cases {
         assert_eq!(observation_valid_until(100, &quota), expected);
     }
+
+    let simultaneous_failures = SubscriptionAvailability {
+        subscription: "codex-primary".into(),
+        agent_model: model(),
+        weekly_remaining_pct: Some(9),
+        five_hour_exhausted: true,
+        rate_limited_retry_after_secs: Some(30),
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: Some(500),
+        five_hour_reset_unix: Some(300),
+        observed_unix: Some(100),
+        valid_until_unix: Some(130),
+    };
+    let expired = effective_availability(&simultaneous_failures, 130);
+    assert_eq!(expired.weekly_remaining_pct, None);
+    assert!(!expired.five_hour_exhausted);
+    assert_eq!(expired.rate_limited_retry_after_secs, None);
 }
 
 #[test]
@@ -554,8 +746,63 @@ fn c4_1302_gate_runner_artifact_rules_table() {
     assert_eq!(actual_build_from_location(&multiple_entries), None);
 }
 
+proptest! {
+    #[test]
+    fn c4_1302_load_rule_never_substitutes_head_without_location(
+        input in 0u8..3,
+        gate_job in any::<bool>(),
+        mutating_job in any::<bool>(),
+        isolated_git in any::<bool>(),
+        cwd_in_worktree in any::<bool>(),
+        fresh_at_launch in any::<bool>(),
+        tracked_matches in any::<bool>(),
+        runner_present in any::<bool>(),
+        artifacts_present in any::<bool>(),
+        build_succeeded in 0u8..3,
+        artifacts_verified in 0u8..3,
+        head_present in any::<bool>(),
+    ) {
+        let mut facts = build_location();
+        facts.input = match input {
+            0 => BuildInputKind::CurrentCandidate,
+            1 => BuildInputKind::ShipCandidate,
+            _ => BuildInputKind::NoCandidate,
+        };
+        facts.gate_job = gate_job;
+        facts.mutating_job = mutating_job;
+        facts.measured_with_isolated_git = isolated_git;
+        facts.cwd_in_worktree = cwd_in_worktree;
+        facts.worktree_fresh_at_launch = fresh_at_launch;
+        facts.tracked_matches_baseline = tracked_matches;
+        facts.runner = runner_present.then_some(GateRunnerKind::CargoTest);
+        facts.executed_artifacts = artifacts_present.then(|| vec![ExecutedArtifact {
+            path: "target/debug/deps/gate-test".into(),
+            digest: Digest([3; 32]),
+            unchanged_after_run: true,
+        }]);
+        facts.gate_build_succeeded = match build_succeeded {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        };
+        facts.artifacts_verified = match artifacts_verified {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        };
+        facts.launch_tree = None;
+        facts.head_tree = head_present.then(|| TreeId::from("head-without-launch-location"));
+
+        prop_assert_eq!(
+            actual_build_from_location(&facts),
+            None,
+            "HEAD is not a substitute for a measured launch tree"
+        );
+    }
+}
+
 #[test]
-fn c4_1302_load_rule_never_substitutes_head_without_location() {
+fn c4_1302_load_rule_never_substitutes_head_without_location_example() {
     let mut facts = build_location();
     facts.launch_tree = None;
     assert_eq!(actual_build_from_location(&facts), None);
@@ -1304,7 +1551,7 @@ fn job_result_from_terminal_7_4_1_priority_table() {
         Some(&terminal(&harness)),
         None,
         &empty,
-        true,
+        false,
         &[],
     );
     assert_eq!(
@@ -1359,6 +1606,78 @@ fn job_result_from_terminal_7_4_1_priority_table() {
             expected
         );
     }
+}
+
+#[test]
+fn s9_6_declared_skill_usage_without_report_is_contract_violation() {
+    let harness = launch(LaunchKind::Harness);
+    let runtime = make_runtime_record(&harness);
+    let empty = BTreeSet::new();
+
+    let mut omitted_empty_usage = terminal(&harness);
+    omitted_empty_usage.skill_usage_reported = false;
+    omitted_empty_usage.used_skills.clear();
+    assert_eq!(
+        result_for(
+            &harness,
+            &runtime,
+            Some(&omitted_empty_usage),
+            None,
+            &empty,
+            true,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::ContractViolation)
+    );
+
+    let mut reported_empty_usage = terminal(&harness);
+    reported_empty_usage.skill_usage_reported = true;
+    assert!(matches!(
+        result_for(
+            &harness,
+            &runtime,
+            Some(&reported_empty_usage),
+            None,
+            &empty,
+            true,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Completed { .. }
+    ));
+
+    assert!(matches!(
+        result_for(
+            &harness,
+            &runtime,
+            Some(&terminal(&harness)),
+            None,
+            &empty,
+            false,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Completed { .. }
+    ));
+
+    let mut failed_and_unreported = terminal(&harness);
+    failed_and_unreported.skill_usage_reported = false;
+    failed_and_unreported.failure_markers = BTreeSet::from([FailureMarker::AuthRequired]);
+    assert_eq!(
+        result_for(
+            &harness,
+            &runtime,
+            Some(&failed_and_unreported),
+            None,
+            &empty,
+            true,
+            &[],
+        )
+        .outcome,
+        JobOutcome::Failed(FailureClass::Auth),
+        "a real harness failure keeps its precedence over usage-report validation"
+    );
 }
 
 #[test]
@@ -1444,5 +1763,49 @@ fn c5_alias_table_exact_match_only() {
                 model: expected_name.into(),
             }
         );
+    }
+}
+
+proptest! {
+    #[test]
+    fn s17f_4_condition_with_exit_matches_m2_on_234(exit_recorded in any::<bool>()) {
+        let mut facts = ClaimFactsBuilder::development_m2()
+            .accepted_candidate("worktree-exit-tree", "T0")
+            .build();
+        let candidate = facts.candidates.first().expect("fixture candidate exists");
+        let thala_domain::candidate::CandidateOrigin::JobOutput(job_ref) =
+            &candidate.lineage.origin else {
+                panic!("fixture candidate must come from a builder job");
+            };
+        let stage = facts.plan.as_ref().unwrap().stages.first()
+            .expect("development fixture has a stage");
+        let intent = thala_domain::worktree::worktree_intent_for(
+            job_ref,
+            stage,
+            &facts.claim.id,
+            None,
+            "/tmp/m3-worktree-condition-property",
+        );
+        let record = thala_domain::worktree::WorktreeRecord {
+            intent,
+            events: vec![
+                (Seq(1), thala_domain::worktree::WorktreeEvent::Intended),
+                (Seq(2), thala_domain::worktree::WorktreeEvent::Created),
+            ],
+        };
+        if exit_recorded {
+            facts.exited_process_trees.insert(job_ref.clone());
+        }
+
+        let m2 = thala_domain::worktree::worktree_condition(&facts, &record);
+        let m3 = thala_domain::worktree::worktree_condition_with_exit(&facts, &record);
+        prop_assert_eq!(m3.terminal_collected, m2.terminal_collected);
+        prop_assert_eq!(m3.output_preserved, m2.output_preserved);
+        prop_assert_eq!(m3.not_referenced, m2.not_referenced);
+        if exit_recorded {
+            prop_assert!(m3.process_exited);
+        } else {
+            prop_assert_eq!(m3, m2);
+        }
     }
 }

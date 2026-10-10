@@ -394,7 +394,7 @@ impl GitHistoryPort for GitCli {
         auto_merge: &TreeId,
         resolved: &TreeId,
     ) -> Result<ResolutionDiff, String> {
-        let mut args = crate::identity::fixed_diff_config();
+        let mut args = resolution_diff_config();
         args.extend([
             OsString::from("diff"),
             OsString::from("--no-ext-diff"),
@@ -444,6 +444,21 @@ impl GitHistoryPort for GitCli {
         }
         Some(!output.stdout.is_empty())
     }
+}
+
+fn resolution_diff_config() -> Vec<OsString> {
+    [
+        "core.quotePath=false",
+        "diff.algorithm=myers",
+        "diff.indentHeuristic=true",
+        "diff.interHunkContext=0",
+        "diff.noprefix=false",
+        "diff.mnemonicPrefix=false",
+        "diff.relative=false",
+    ]
+    .into_iter()
+    .flat_map(|setting| [OsString::from("-c"), OsString::from(setting)])
+    .collect()
 }
 
 fn parse_conflict_hunks(output: &[u8]) -> Vec<ConflictHunk> {

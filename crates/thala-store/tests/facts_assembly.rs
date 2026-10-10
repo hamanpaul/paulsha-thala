@@ -472,7 +472,7 @@ fn m2_adv_29_sqlite_conflict_resolution_output_tracks_accepted_job_and_reference
 }
 
 #[test]
-fn m2_adv_30_sqlite_candidate_not_retained_without_candidate_allows_cleanup() {
+fn m2_adv_30_sqlite_builder_without_candidate_or_decision_keeps_worktree() {
     let mut facts = ClaimFactsBuilder::development_m2()
         .accepted_candidate("adv30-empty-output-tree", "T0")
         .build();
@@ -483,32 +483,53 @@ fn m2_adv_30_sqlite_candidate_not_retained_without_candidate_allows_cleanup() {
     };
     facts.candidates.clear();
     facts.evidence.clear();
+    let builder = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == producer)
+        .expect("builder job remains in facts");
+    assert_eq!(builder.persona, thala_domain::persona::Persona::Builder);
+    builder.state = JobState::Terminal { collected: true };
     let worktree = worktree_for_job_ref(&mut facts, &producer, "empty-output");
     facts.worktrees.push(worktree.clone());
-    facts.decisions.push(Decision {
+
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
+    let loaded = check_loaded_worktree_outcome(
+        &connection,
+        &facts.claim.id,
+        &worktree.intent.id,
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::OutputNotPreserved],
+        },
+    );
+    assert!(loaded.candidates.is_empty());
+    assert!(!loaded.decisions.iter().any(|decision| matches!(
+        &decision.kind,
+        DecisionKind::CandidateNotRetained { job, .. } if job == &producer
+    )));
+
+    let not_retained = Decision {
         id: DecisionId::from("adv30-empty-output-not-retained"),
         claim: Some(facts.claim.id.clone()),
         kind: DecisionKind::CandidateNotRetained {
             commit: CommitId::from("adv30-empty-output-commit"),
-            job: producer,
+            job: producer.clone(),
             reason: NonEmptyString::new("builder produced no candidate row").unwrap(),
         },
-        seq: Seq(facts.observed_seq.0 + 15),
-    });
-
-    let connection = open_in_memory().unwrap();
-    write_claim_facts_fixture(&connection, &facts).unwrap();
+        seq: Seq(facts.observed_seq.0 + 1),
+    };
+    thala_store::write::insert_decision(&connection, &not_retained).unwrap();
     let loaded = check_loaded_worktree_outcome(
         &connection,
         &facts.claim.id,
         &worktree.intent.id,
         WorktreeOutcome::Delete,
     );
-    assert!(loaded.candidates.is_empty());
-    assert!(loaded
-        .decisions
-        .iter()
-        .any(|decision| matches!(&decision.kind, DecisionKind::CandidateNotRetained { .. })));
+    assert!(loaded.decisions.iter().any(|decision| matches!(
+        &decision.kind,
+        DecisionKind::CandidateNotRetained { job, .. } if job == &producer
+    )));
 }
 
 fn cross_claim_worktree_fixture(

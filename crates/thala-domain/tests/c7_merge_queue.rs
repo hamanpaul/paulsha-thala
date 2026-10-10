@@ -539,21 +539,45 @@ fn m2_adv_31_close_waits_for_other_accepted_candidate_ref() {
         id: other_ref_operation.clone(),
         claim: facts.claim.id.clone(),
         kind: GitOperationKind::CreateCandidateRef,
-        expected_source: Some(other_commit),
+        expected_source: Some(other_commit.clone()),
         expected_target: None,
         strategy: None,
-        expected_result: Some(ExpectedResult::ResultTree(other_tree)),
+        expected_result: Some(ExpectedResult::ResultTree(other_tree.clone())),
         ship_candidate: None,
         candidate: Some(other.id.clone()),
         requested_seq: Seq(facts.observed_seq.0 + 30),
-        result: Some(GitOperationResult::Succeeded {
-            receipt: None,
-            ship_candidate: None,
-            pr_number: None,
-            resync: None,
-            archive: None,
-            completed_seq: Seq(facts.observed_seq.0 + 31),
-        }),
+        result: None,
+    });
+    let pending = assert_both_paths_with_git(&facts, &git, &DeterministicFallback);
+    let Derivation::Continue(pending_step) = pending else {
+        panic!("pending candidate ref must keep the claim open: {pending:?}");
+    };
+    assert!(pending_step.actions().iter().any(|action| matches!(
+        action,
+        NextAction::Waiting(WaitingCondition::GitOperationPending(operation))
+            if operation == &other_ref_operation
+    )));
+    assert!(
+        !pending_step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::GitOperation(GitOperationIntent::CreateCandidateRef { candidate, .. })
+                if candidate == &other.id
+        )),
+        "a pending operation must not be submitted twice"
+    );
+
+    facts
+        .git_operations
+        .iter_mut()
+        .find(|operation| operation.id == other_ref_operation)
+        .unwrap()
+        .result = Some(GitOperationResult::Succeeded {
+        receipt: None,
+        ship_candidate: None,
+        pr_number: None,
+        resync: None,
+        archive: None,
+        completed_seq: Seq(facts.observed_seq.0 + 31),
     });
     facts.candidate_refs.push(CandidateRefRecord {
         claim: facts.claim.id.clone(),

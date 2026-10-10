@@ -360,6 +360,37 @@ fn m2_adv_28_resolution_rejects_textconv_hidden_change_outside_conflict_hunk() {
 }
 
 #[test]
+fn m2_adv_28_resolution_diff_keeps_non_ascii_paths_unquoted() {
+    let fixture = RepoFixture::init(false);
+    let path = "閘門.txt";
+    let base = fixture.commit_file(path, b"before\nold\nafter\n", "base non-ascii path");
+    let auto_tree = fixture.cli.tree_of(&base).expect("base tree exists");
+    let resolved = fixture.commit_file(path, b"before\nnew\nafter\n", "resolve non-ascii path");
+    let resolved_tree = fixture
+        .cli
+        .tree_of(&resolved)
+        .expect("resolved tree exists");
+
+    let diff = fixture
+        .cli
+        .resolution_diff_checked(&auto_tree, &resolved_tree)
+        .expect("resolution diff parses non-ASCII file paths");
+    assert_eq!(diff.regions.len(), 1);
+    assert_eq!(diff.regions[0].file, path);
+    assert_eq!(
+        resolution_within_hunks(
+            &diff,
+            &[ConflictHunk {
+                file: path.into(),
+                start: 2,
+                end: 2,
+            }]
+        ),
+        ResolutionSurface::WithinHunks
+    );
+}
+
+#[test]
 fn m2_adv_04_resolution_diff_git_failure_returns_error() {
     let fixture = RepoFixture::init(false);
     let resolved = fixture.commit_file("resolved.txt", b"resolved\n", "resolved");

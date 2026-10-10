@@ -460,6 +460,20 @@ fn m2_adv_30_builder_without_candidate_or_decision_keeps_worktree() {
         CandidateOrigin::JobOutput(job) => job.clone(),
         _ => panic!("fixture candidate comes from a builder job"),
     };
+    let producer_job = facts
+        .jobs
+        .iter_mut()
+        .find(|job| job.r#ref == producer)
+        .expect("builder output producer exists");
+    producer_job.state = thala_domain::job::JobState::Terminal { collected: true };
+    producer_job.last_runtime_envelope = Some(thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: "old-runtime".into(),
+        pid: 1,
+        process_start_time: 1,
+        process_group_id: 1,
+        nonce: "m2-adv-30-nonce".into(),
+    });
+    facts.current_runtime_instance_id = "current-runtime".into();
     facts.candidates.clear();
     facts.evidence.clear();
     let mut worktree = created_record();
@@ -469,13 +483,7 @@ fn m2_adv_30_builder_without_candidate_or_decision_keeps_worktree() {
     let observed = worktree_condition(&facts, &worktree);
     assert!(!observed.output_preserved);
     assert_eq!(
-        worktree_cleanup(
-            &worktree,
-            &WorktreeCondition {
-                output_preserved: observed.output_preserved,
-                ..condition(None)
-            }
-        ),
+        worktree_cleanup(&worktree, &observed),
         WorktreeOutcome::Keep {
             reasons: vec![WorktreeReason::OutputNotPreserved]
         }
@@ -491,9 +499,10 @@ fn m2_adv_30_builder_without_candidate_or_decision_keeps_worktree() {
         },
         seq: Seq(500),
     });
-    assert!(worktree_condition(&facts, &worktree).output_preserved);
+    let preserved = worktree_condition(&facts, &worktree);
+    assert!(preserved.output_preserved);
     assert_eq!(
-        worktree_cleanup(&worktree, &condition(None)),
+        worktree_cleanup(&worktree, &preserved),
         WorktreeOutcome::Delete,
         "CandidateNotRetained permits cleanup when no candidate row exists"
     );

@@ -3481,7 +3481,20 @@ pub(crate) fn produce(
             ScheduledProducer::Close(record) => close_after_candidate_refs = Some(record),
         }
     }
-    if deferred_candidate_refs.is_empty() {
+    let candidate_ref_missing = close_after_candidate_refs.is_some()
+        && facts.plan.as_ref().is_some_and(|plan| {
+            plan.required_closing_operations
+                .contains(&GitOperationKind::CreateCandidateRef)
+        })
+        && facts.candidates.iter().any(|candidate| {
+            candidate.accepted.is_some()
+                && matches!(&candidate.identity, CandidateIdentity::Git { .. })
+                && candidate_ref_required(candidate, &facts.evidence, &facts.children)
+                && !facts.candidate_refs.iter().any(|reference| {
+                    reference.candidate == candidate.id && reference.recycled_by.is_none()
+                })
+        });
+    if deferred_candidate_refs.is_empty() && !candidate_ref_missing {
         if let Some(record) = close_after_candidate_refs {
             return Derivation::Close(Closure::Done(record));
         }

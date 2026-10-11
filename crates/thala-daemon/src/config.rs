@@ -1,1 +1,132 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::path::Path;
 
+use crate::agents::HarnessCommandTable;
+use serde::{Deserialize, Serialize};
+use thala_domain::persona::Persona;
+
+/// All daemon paths are supplied by the caller; library code never consults HOME.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePaths {
+    pub state_dir: String,
+    pub state_db: String,
+    pub runtime_root: String,
+    pub worktree_root: String,
+    pub isolation_root: String,
+    pub job_home_root: String,
+    pub skill_mount_root: String,
+    pub skills_root: String,
+    pub skill_cache_root: String,
+    pub credential_source_home: String,
+    pub monitor_endpoint: String,
+}
+
+/// Fully injected daemon settings. Environment discovery belongs to bin main.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub paths: RuntimePaths,
+    pub repo_dir: String,
+    pub harness_tables: Vec<HarnessCommandTable>,
+    pub persona_uids: BTreeMap<Persona, (u32, u32)>,
+    pub core_uid: Option<(u32, u32)>,
+    pub same_uid_execution_enabled: bool,
+    pub discovery_concurrency: u32,
+    pub launch_quota_max_age_secs: u64,
+    pub job_timeout_secs: BTreeMap<Persona, u64>,
+    pub gate_timeout_secs: u64,
+    pub straggler_grace_secs: u64,
+    pub kill_grace_secs: u64,
+    pub retention_secs: u64,
+    pub tick_interval_ms: u64,
+    pub worktree_capacity: u32,
+    pub job_git_identity: (String, String),
+    pub powershell_bin: String,
+    pub inherited_env: BTreeMap<String, String>,
+    pub toolchain_executables: BTreeMap<String, String>,
+}
+
+impl RuntimePaths {
+    pub fn validate(&self) -> io::Result<()> {
+        let paths = [
+            ("state_dir", &self.state_dir),
+            ("state_db", &self.state_db),
+            ("runtime_root", &self.runtime_root),
+            ("worktree_root", &self.worktree_root),
+            ("isolation_root", &self.isolation_root),
+            ("job_home_root", &self.job_home_root),
+            ("skill_mount_root", &self.skill_mount_root),
+            ("skills_root", &self.skills_root),
+            ("skill_cache_root", &self.skill_cache_root),
+            ("credential_source_home", &self.credential_source_home),
+            ("monitor_endpoint", &self.monitor_endpoint),
+        ];
+        for (name, value) in paths {
+            if value.trim().is_empty() {
+                return Err(invalid_config(format!("paths.{name} must not be empty")));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DaemonConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        self.paths.validate()?;
+        if self.repo_dir.trim().is_empty() {
+            return Err(invalid_config("repo_dir must not be empty"));
+        }
+        if self.discovery_concurrency == 0 || self.worktree_capacity == 0 {
+            return Err(invalid_config(
+                "discovery_concurrency and worktree_capacity must be positive",
+            ));
+        }
+        for (name, path) in &self.toolchain_executables {
+            if name.trim().is_empty() || !Path::new(path).is_absolute() {
+                return Err(invalid_config(format!(
+                    "toolchain executable {name:?} must have an absolute path"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Load a JSON configuration without expanding or reading environment variables.
+pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
+    let config: DaemonConfig = serde_json::from_reader(File::open(path)?)
+        .map_err(|error| invalid_config(error.to_string()))?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Build the conventional paths from an explicitly supplied home and data root.
+pub fn runtime_paths_from(home: &Path, data_root: &Path) -> RuntimePaths {
+    let path = |name: &str| data_root.join(name).to_string_lossy().into_owned();
+    RuntimePaths {
+        state_dir: path("state"),
+        state_db: data_root
+            .join("state/state.sqlite")
+            .to_string_lossy()
+            .into_owned(),
+        runtime_root: path("runtime"),
+        worktree_root: path("worktrees"),
+        isolation_root: path("isolation"),
+        job_home_root: path("job-homes"),
+        skill_mount_root: path("skill-mounts"),
+        skills_root: home.join(".agents/skills").to_string_lossy().into_owned(),
+        skill_cache_root: path("skill-cache"),
+        credential_source_home: home.to_string_lossy().into_owned(),
+        monitor_endpoint: data_root
+            .join("state/monitor.sock")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+fn invalid_config(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}

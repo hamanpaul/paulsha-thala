@@ -1,1 +1,777 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use thala_domain::agent::{
+    BuildInputKind, BuildLocationFacts, ExecutedArtifact, FailureMarker, HarnessKind,
+};
+use thala_domain::digest::Digest;
+use thala_domain::job::{
+    CancelIntent, CancelReason, LaunchKind, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
+    RuntimeRecord, TerminalRecord, TrackedFileBaseline, WorkspaceCheckFacts,
+};
+use thala_domain::persona::Persona;
+use thala_domain::skill::SkillFileFacts;
+
+use crate::agents::{AgentPort, CollectedFacts};
+use crate::config::DaemonConfig;
+
+type GateRunnerFacts = (Option<Vec<ExecutedArtifact>>, Option<bool>, Option<bool>);
+
+/// Run one wrapper attempt using only the injected configuration and launch record.
+pub fn run_wrapper(
+    launch_path: impl AsRef<Path>,
+    config: &DaemonConfig,
+) -> io::Result<TerminalRecord> {
+    config.validate()?;
+    let launch_path = launch_path.as_ref();
+    let launch: LaunchRecord = crate::envelope_io::read_json(launch_path)?;
+    let runtime_dir = launch_path
+        .parent()
+        .ok_or_else(|| invalid_input("launch path has no parent"))?;
+
+    #[cfg(windows)]
+    let _job_handle = crate::platform::windows::attach_current_wrapper_to_job(
+        &crate::platform::windows::job_object_name(&launch),
+    )?;
+
+    let pid = std::process::id();
+    let process_start_time = crate::platform::process_start_time(pid)?;
+    let process_tree = process_tree_ref(&launch);
+    let runtime = RuntimeRecord {
+        format_version: launch.format_version,
+        job: launch.job.clone(),
+        envelope: RuntimeEnvelope {
+            runtime_instance_id: launch.runtime_instance_id.clone(),
+            pid: u64::from(pid),
+            process_start_time,
+            process_group_id: u64::from(pid),
+            nonce: launch.nonce.clone(),
+        },
+        resolved_agent_model: launch.agent_model.clone(),
+        process_tree,
+        isolation: launch.isolation,
+        launched_unix: now_unix(),
+    };
+    let worktree_fresh_at_launch = measure_worktree_fresh_at_launch(&launch, config);
+    write_with_crash_point(
+        &runtime_dir.join("runtime.json"),
+        &runtime,
+        crate::crash_point::CrashPoint::WrapperRuntimeTmpWritten,
+    )?;
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::WrapperAfterRuntimeJson);
+
+    let stdout_path = runtime_dir.join("stdout.log");
+    let stderr_path = runtime_dir.join("stderr.log");
+    let mut stdout_log = crate::envelope_io::append_log(&stdout_path)?;
+    let mut stderr_log = crate::envelope_io::append_log(&stderr_path)?;
+    let mut build_runner = None;
+    let mut collected = empty_collected_facts();
+
+    let (exit_code, timed_out, stragglers_killed) = match &launch.kind {
+        LaunchKind::Gate {
+            runner: Some(_), ..
+        } => {
+            match crate::gate_runner::run_gate(
+                &launch,
+                config,
+                runtime_dir,
+                &mut stdout_log,
+                &mut stderr_log,
+            ) {
+                Ok((exit, artifacts, build_succeeded, artifacts_verified, count)) => {
+                    build_runner = Some((artifacts, build_succeeded, artifacts_verified));
+                    (exit, exit.is_none(), count)
+                }
+                Err(error) => {
+                    collected
+                        .failure_markers
+                        .insert(FailureMarker::ConfigInvalid);
+                    let _ = writeln!(stderr_log, "{error}");
+                    (Some(101), false, 0)
+                }
+            }
+        }
+        LaunchKind::Gate {
+            command,
+            runner: None,
+            ..
+        } => {
+            let script = shell_contract(&launch, command)?;
+            let mut child = job_shell_command(&launch, &script)?;
+            configure_child(&mut child, &launch, config, runtime_dir)?;
+            let (exit, timed_out) = run_child(
+                &mut child,
+                launch.timeout_secs,
+                &mut stdout_log,
+                &mut stderr_log,
+            )?;
+            let count = crate::platform::reap_current_tree_stragglers(
+                &launch,
+                config.straggler_grace_secs,
+            )?;
+            (exit, timed_out, count)
+        }
+        LaunchKind::Harness => {
+            let harness = match launch.agent_model.harness.as_str() {
+                "codex" => HarnessKind::Codex,
+                "claude" => HarnessKind::Claude,
+                "agy" => HarnessKind::Agy,
+                _ => return Err(invalid_input("launch agent model has unknown harness")),
+            };
+            let table = config
+                .harness_tables
+                .iter()
+                .find(|table| table.harness == harness)
+                .ok_or_else(|| invalid_input("harness command table is not loaded"))?;
+            let executable = launch
+                .env
+                .get(&table.executable_env)
+                .map(String::as_str)
+                .unwrap_or(match harness {
+                    HarnessKind::Codex => "codex",
+                    HarnessKind::Claude => "claude",
+                    HarnessKind::Agy => "agy",
+                });
+            let mut command = Command::new(executable);
+            command.args(&launch.argv);
+            configure_child(&mut command, &launch, config, runtime_dir)?;
+            let (exit, timed_out) = run_child(
+                &mut command,
+                launch.timeout_secs,
+                &mut stdout_log,
+                &mut stderr_log,
+            )?;
+            let count = crate::platform::reap_current_tree_stragglers(
+                &launch,
+                config.straggler_grace_secs,
+            )?;
+            let adapter = crate::agents::fake_agent(harness);
+            collected = adapter.collect(
+                &stdout_path.to_string_lossy(),
+                &stderr_path.to_string_lossy(),
+                &Path::new(&launch.job_home)
+                    .join("payload.json")
+                    .to_string_lossy(),
+            );
+            (exit, timed_out, count)
+        }
+    };
+
+    let (build_location, workspace_check) = if launch.worktree_path.is_some() {
+        measure_worktree(
+            &launch,
+            config,
+            runtime_dir,
+            build_runner,
+            worktree_fresh_at_launch,
+            &mut collected.failure_markers,
+        )?
+    } else {
+        (None, None)
+    };
+    let skills_after = measure_skills_after(&launch)?;
+    let terminal = TerminalRecord {
+        format_version: launch.format_version,
+        job: launch.job.clone(),
+        runtime_instance_id: launch.runtime_instance_id.clone(),
+        nonce: launch.nonce.clone(),
+        exit_code,
+        timed_out: timed_out || cancel_is_timeout(&runtime_dir.join("cancel.json")),
+        stragglers_killed,
+        rate_limit_retry_after_secs: collected.rate_limit_retry_after_secs,
+        observed_agent_model: collected.observed_agent_model,
+        payload: collected.payload,
+        failure_markers: collected.failure_markers,
+        used_skills: collected.used_skills,
+        skill_usage_reported: collected.skill_usage_reported,
+        skills_after,
+        build_location,
+        workspace_check,
+    };
+    write_with_crash_point(
+        &runtime_dir.join("terminal.json"),
+        &terminal,
+        crate::crash_point::CrashPoint::WrapperTerminalTmpWritten,
+    )?;
+    Ok(terminal)
+}
+
+pub fn run_shell_script(
+    program: &str,
+    script: &str,
+    env: Option<&BTreeMap<String, String>>,
+) -> io::Result<ExitStatus> {
+    let is_powershell = program.to_ascii_lowercase().contains("pwsh")
+        || program.to_ascii_lowercase().contains("powershell");
+    let mut command = if is_powershell {
+        powershell_command(program, script)?
+    } else {
+        shell_command(
+            program,
+            &thala_domain::job::Shell::Bash,
+            &format!("set -euo pipefail\n{script}"),
+        )?
+    };
+    if let Some(env) = env {
+        command.env_clear().envs(env);
+    }
+    command.status()
+}
+
+pub fn powershell_gate_supported(version: &str) -> Result<(), String> {
+    let mut parts = version.trim().split('.');
+    let major = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .unwrap_or(0);
+    if major > 7 || (major == 7 && minor >= 4) {
+        Ok(())
+    } else {
+        Err(format!("PowerShell >= 7.4 is required (found {version})"))
+    }
+}
+
+fn process_tree_ref(launch: &LaunchRecord) -> ProcessTreeRef {
+    #[cfg(unix)]
+    {
+        let _ = launch;
+        ProcessTreeRef::ProcessGroup {
+            pgid: u64::from(std::process::id()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        ProcessTreeRef::JobObject {
+            name: crate::platform::windows::job_object_name(launch),
+        }
+    }
+}
+
+fn shell_contract(launch: &LaunchRecord, command: &str) -> io::Result<String> {
+    match launch.shell {
+        thala_domain::job::Shell::Bash => Ok(format!("set -euo pipefail\n{command}")),
+        thala_domain::job::Shell::PowerShell => {
+            ensure_powershell_supported(&launch.shell_program)?;
+            Ok(format!(
+                "$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; {command}; exit $LASTEXITCODE"
+            ))
+        }
+    }
+}
+
+fn shell_command(
+    program: &str,
+    shell: &thala_domain::job::Shell,
+    script: &str,
+) -> io::Result<Command> {
+    match shell {
+        thala_domain::job::Shell::Bash => {
+            let mut command = Command::new(program);
+            command.args(["-c", script]);
+            Ok(command)
+        }
+        thala_domain::job::Shell::PowerShell => powershell_command(program, script),
+    }
+}
+
+fn job_shell_command(launch: &LaunchRecord, script: &str) -> io::Result<Command> {
+    match launch.shell {
+        thala_domain::job::Shell::Bash => {
+            let mut command = Command::new(&launch.shell_program);
+            command.args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                script,
+                &format!("thala-job-{}", launch.nonce),
+            ]);
+            Ok(command)
+        }
+        thala_domain::job::Shell::PowerShell => powershell_command(&launch.shell_program, script),
+    }
+}
+
+fn powershell_command(program: &str, script: &str) -> io::Result<Command> {
+    ensure_powershell_supported(program)?;
+    let mut command = Command::new(program);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    Ok(command)
+}
+
+fn ensure_powershell_supported(program: &str) -> io::Result<()> {
+    let output = Command::new(program)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$PSVersionTable.PSVersion.ToString()",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PowerShell version query failed",
+        ));
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    powershell_gate_supported(&version)
+        .map_err(|message| io::Error::new(io::ErrorKind::Unsupported, message))
+}
+
+fn configure_child(
+    command: &mut Command,
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    runtime_dir: &Path,
+) -> io::Result<()> {
+    let cwd = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(&config.inherited_env)
+        .envs(&launch.env)
+        .env("HOME", &launch.job_home)
+        .env("USERPROFILE", &launch.job_home)
+        .env(
+            "THALA_JOB",
+            format!("{}@{}", launch.job.job, launch.job.attempt),
+        )
+        .env("THALA_SKILLS_DIR", &launch.skill_mount)
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    if launch.worktree_path.is_some() {
+        command.env("CARGO_TARGET_DIR", Path::new(cwd).join("target"));
+    }
+    let path = prepare_toolchain_bin(launch, config)?;
+    command.env("PATH", path);
+    if let Some((uid, gid)) = launch.uid_gid {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.uid(uid).gid(gid);
+        }
+        #[cfg(not(unix))]
+        let _ = (uid, gid);
+    }
+    let _ = runtime_dir;
+    Ok(())
+}
+
+fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Result<String> {
+    let bin_dir = Path::new(&launch.job_home).join(".thala-bin");
+    fs::create_dir_all(&bin_dir)?;
+    for (name, executable) in &config.toolchain_executables {
+        let destination = bin_dir.join(name);
+        if destination.exists() {
+            continue;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(executable, &destination)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(executable, &destination)?;
+    }
+    let mut entries = vec![bin_dir.to_string_lossy().into_owned()];
+    #[cfg(unix)]
+    entries.push("/usr/bin:/bin".into());
+    #[cfg(windows)]
+    entries.push(
+        config
+            .inherited_env
+            .get("SystemRoot")
+            .map(|root| {
+                Path::new(root)
+                    .join("System32")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| r"C:\Windows\System32".into()),
+    );
+    Ok(entries.join(if cfg!(windows) { ";" } else { ":" }))
+}
+
+fn run_child(
+    command: &mut Command,
+    timeout_secs: u64,
+    stdout_log: &mut File,
+    stderr_log: &mut File,
+) -> io::Result<(Option<i32>, bool)> {
+    command
+        .stdout(Stdio::from(stdout_log.try_clone()?))
+        .stderr(Stdio::from(stderr_log.try_clone()?))
+        .stdin(Stdio::null());
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let (status, timed_out) = loop {
+        match child.try_wait()? {
+            Some(status) => break (Some(status), false),
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                break (child.wait().ok(), true);
+            }
+        }
+    };
+    Ok((status.and_then(|status| status.code()), timed_out))
+}
+
+fn measure_worktree(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    runtime_dir: &Path,
+    gate_result: Option<GateRunnerFacts>,
+    worktree_fresh_at_launch: Option<bool>,
+    failures: &mut BTreeSet<FailureMarker>,
+) -> io::Result<(Option<BuildLocationFacts>, Option<WorkspaceCheckFacts>)> {
+    let worktree = PathBuf::from(launch.worktree_path.as_deref().unwrap_or_default());
+    let repo = PathBuf::from(&config.repo_dir);
+    let git_bin = config
+        .toolchain_executables
+        .get("git")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("git"));
+    let git = thala_git::cli::GitCli {
+        repo_dir: repo,
+        git_bin,
+    };
+    let baseline: Option<Vec<TrackedFileBaseline>> =
+        crate::envelope_io::read_json(runtime_dir.join("baseline.json")).ok();
+    let baseline_matches_launch = baseline.as_ref().is_some_and(|baseline| {
+        launch
+            .checkout_baseline_digest
+            .is_some_and(|digest| Digest::of(baseline) == digest)
+    });
+    let current = git.tracked_file_baseline(&worktree);
+    let head_tree = git.head_tree(&worktree).ok().flatten();
+    let launch_tree = launch.launch_commit.as_ref().and_then(|commit| {
+        match git
+            .candidate_identity_of(&launch.claim, commit, commit)
+            .ok()?
+        {
+            thala_domain::candidate::CandidateIdentity::Git { tree, .. } => Some(tree),
+            thala_domain::candidate::CandidateIdentity::Blob { .. } => None,
+        }
+    });
+    let tracked_matches_baseline = match (baseline.as_ref(), current) {
+        (Some(before), Ok(after)) => {
+            baselines_equal(before, &after) && head_tree.is_some() && head_tree == launch_tree
+        }
+        _ => false,
+    };
+    let gate_job = matches!(launch.kind, LaunchKind::Gate { .. });
+    let runner = match &launch.kind {
+        LaunchKind::Gate { runner, .. } => *runner,
+        LaunchKind::Harness => None,
+    };
+    let (executed_artifacts, gate_build_succeeded, artifacts_verified) =
+        gate_result.unwrap_or((None, None, None));
+    let build_location = if launch.checkout_baseline_digest.is_some() {
+        Some(BuildLocationFacts {
+            input: BuildInputKind::CurrentCandidate,
+            gate_job,
+            mutating_job: launch.persona == Persona::Builder,
+            measured_with_isolated_git: head_tree.is_some() && launch_tree.is_some(),
+            cwd_in_worktree: launch
+                .worktree_path
+                .as_deref()
+                .and_then(|path| Path::new(path).canonicalize().ok())
+                .is_some(),
+            worktree_fresh_at_launch: worktree_fresh_at_launch
+                .is_some_and(|fresh| fresh && baseline_matches_launch),
+            tracked_matches_baseline,
+            runner,
+            executed_artifacts,
+            gate_build_succeeded,
+            artifacts_verified,
+            launch_tree,
+            head_tree,
+        })
+    } else {
+        None
+    };
+    let workspace_check = match measure_workspace_check(launch, &git, &worktree, runtime_dir) {
+        Ok(check) => Some(check),
+        Err(_) => {
+            failures.insert(FailureMarker::OutputUnparseable);
+            None
+        }
+    };
+    let _ = failures;
+    Ok((build_location, workspace_check))
+}
+
+fn measure_worktree_fresh_at_launch(launch: &LaunchRecord, config: &DaemonConfig) -> Option<bool> {
+    let worktree = PathBuf::from(launch.worktree_path.as_deref()?);
+    let git = thala_git::cli::GitCli {
+        repo_dir: PathBuf::from(&config.repo_dir),
+        git_bin: config
+            .toolchain_executables
+            .get("git")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("git")),
+    };
+    git.worktree_untracked_or_ignored(&worktree)
+        .ok()
+        .map(|paths| paths.is_empty())
+}
+
+fn measure_workspace_check(
+    launch: &LaunchRecord,
+    git: &thala_git::cli::GitCli,
+    worktree: &Path,
+    runtime_dir: &Path,
+) -> io::Result<WorkspaceCheckFacts> {
+    let worktrees_after = git
+        .worktree_list()
+        .map_err(|error| invalid_data(error.to_string()))?
+        .into_iter()
+        .map(|record| record.path)
+        .collect::<BTreeSet<_>>();
+    let mut worktrees_after = worktrees_after;
+    if let Ok(paths) = crate::envelope_io::read_json::<BTreeSet<String>>(
+        runtime_dir.join("unregistered-worktrees.json"),
+    ) {
+        worktrees_after.extend(paths);
+    }
+    let seed_digests_after = measure_seed_digests(launch)?;
+    if launch.persona == Persona::Builder {
+        let head_branch = git
+            .head_branch(worktree)
+            .map_err(|error| invalid_data(error.to_string()))?;
+        let head_commit = git
+            .head_commit(worktree)
+            .map_err(|error| invalid_data(error.to_string()))?;
+        let head_descends_from_launch = launch
+            .launch_commit
+            .as_ref()
+            .zip(head_commit.as_ref())
+            .is_some_and(|(launch, head)| git.commit_is_ancestor(launch, head));
+        Ok(WorkspaceCheckFacts {
+            head_branch,
+            head_commit,
+            head_descends_from_launch,
+            registered_branch: None,
+            worktrees_after,
+            seed_digests_after,
+        })
+    } else {
+        Ok(WorkspaceCheckFacts {
+            head_branch: None,
+            head_commit: None,
+            head_descends_from_launch: true,
+            registered_branch: None,
+            worktrees_after,
+            seed_digests_after,
+        })
+    }
+}
+
+fn measure_seed_digests(launch: &LaunchRecord) -> io::Result<BTreeMap<String, Digest>> {
+    let mut measured = BTreeMap::new();
+    let Some(worktree) = launch.worktree_path.as_deref() else {
+        return Ok(measured);
+    };
+    for key in launch.seed_digests.keys() {
+        let path = PathBuf::from(key);
+        let absolute = if path.is_absolute() {
+            path
+        } else {
+            Path::new(worktree).join(path)
+        };
+        if let Ok(digest) = digest_path(&absolute) {
+            measured.insert(key.clone(), digest);
+        }
+    }
+    Ok(measured)
+}
+
+fn digest_path(path: &Path) -> io::Result<Digest> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(invalid_data("tracked input is a symlink"));
+    }
+    if metadata.is_file() {
+        return Ok(thala_git::worktree::raw_bytes_digest(
+            &crate::envelope_io::read_limited_nofollow(path, 64 * 1024 * 1024)?,
+        ));
+    }
+    if metadata.is_dir() {
+        let mut entries = Vec::new();
+        collect_tree_facts(path, path, &mut entries)?;
+        return Ok(Digest::of(&entries));
+    }
+    Err(invalid_data("unsupported seed file type"))
+}
+
+fn collect_tree_facts(
+    root: &Path,
+    directory: &Path,
+    facts: &mut Vec<(String, u32, Digest)>,
+) -> io::Result<()> {
+    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    children.sort_by_key(|entry| entry.file_name());
+    for entry in children {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(invalid_data("seed tree contains a symlink"));
+        }
+        if metadata.is_dir() {
+            collect_tree_facts(root, &path, facts)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| invalid_data(error.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o777
+            };
+            #[cfg(windows)]
+            let mode = u32::from(
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
+            );
+            let digest = thala_git::worktree::raw_bytes_digest(
+                &crate::envelope_io::read_limited_nofollow(&path, 64 * 1024 * 1024)?,
+            );
+            facts.push((relative, mode, digest));
+        }
+    }
+    Ok(())
+}
+
+fn baselines_equal(left: &[TrackedFileBaseline], right: &[TrackedFileBaseline]) -> bool {
+    let as_map = |items: &[TrackedFileBaseline]| {
+        items
+            .iter()
+            .map(|item| (item.path.clone(), (item.mode, item.digest)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    as_map(left) == as_map(right)
+}
+
+fn measure_skills_after(launch: &LaunchRecord) -> io::Result<Vec<(String, Digest)>> {
+    let root = Path::new(&launch.skill_mount);
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut result = Vec::new();
+    for (name, _) in &launch.materialized_skills {
+        let directory = root.join(name);
+        if fs::symlink_metadata(&directory).is_err() {
+            continue;
+        }
+        let mut facts = Vec::new();
+        collect_skill_facts(&directory, &directory, &mut facts)?;
+        result.push((
+            name.clone(),
+            thala_domain::skill::skill_content_digest(&facts),
+        ));
+    }
+    result.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(result)
+}
+
+fn collect_skill_facts(
+    root: &Path,
+    directory: &Path,
+    facts: &mut Vec<SkillFileFacts>,
+) -> io::Result<()> {
+    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    children.sort_by_key(|entry| entry.file_name());
+    for entry in children {
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(invalid_data("materialized skill contains a symlink"));
+        }
+        if metadata.is_dir() {
+            collect_skill_facts(root, &path, facts)?;
+        } else if metadata.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| invalid_data(error.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative
+                .split('/')
+                .any(|part| part == ".git" || part == "__pycache__")
+                || relative.ends_with(".pyc")
+                || relative.ends_with(".DS_Store")
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(windows)]
+            let executable = path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+            let digest = thala_git::worktree::raw_bytes_digest(
+                &crate::envelope_io::read_limited_nofollow(&path, 64 * 1024 * 1024)?,
+            );
+            facts.push(SkillFileFacts {
+                path: relative,
+                digest,
+                executable,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn write_with_crash_point<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    point: crate::crash_point::CrashPoint,
+) -> io::Result<()> {
+    let temporary = crate::envelope_io::write_json_temporary(path, value)?;
+    crate::crash_point::crash_point(point);
+    crate::envelope_io::rename_json_temporary(&temporary, path)
+}
+
+fn read_cancel_intent(path: &Path) -> Option<CancelIntent> {
+    crate::envelope_io::read_json(path).ok()
+}
+
+fn cancel_is_timeout(path: &Path) -> bool {
+    read_cancel_intent(path).is_some_and(|intent| intent.reason == CancelReason::Timeout)
+}
+
+fn empty_collected_facts() -> CollectedFacts {
+    CollectedFacts {
+        observed_agent_model: None,
+        payload: None,
+        failure_markers: BTreeSet::new(),
+        used_skills: Vec::new(),
+        skill_usage_reported: false,
+        rate_limit_retry_after_secs: None,
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}

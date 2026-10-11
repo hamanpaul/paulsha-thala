@@ -3,12 +3,13 @@
 
 use std::io;
 use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    SetHandleInformation, FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, SetHandleInformation, SetLastError, ERROR_ALREADY_EXISTS, FALSE,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -19,8 +20,9 @@ use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE,
 };
 
 const BOOT_ID_KEY: &str =
@@ -30,6 +32,8 @@ const BOOT_ID_KEY: &str =
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_QUERY: u32 = 0x0004;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
+const ERROR_MORE_DATA: u32 = 234;
 const JOB_OBJECT_SPIKE_ACCESS: u32 =
     JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 
@@ -49,12 +53,44 @@ fn own_handle(handle: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+pub fn current_executable_path() -> io::Result<std::path::PathBuf> {
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: current process is a valid pseudo-handle and buffer/length are writable.
+    let queried = unsafe {
+        QueryFullProcessImageNameW(GetCurrentProcess(), 0, buffer.as_mut_ptr(), &mut length)
+    };
+    if queried == 0 || length as usize >= buffer.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+        &buffer[..length as usize],
+    )))
+}
+
 /// Create a named Job Object without setting KILL_ON_JOB_CLOSE or either breakaway flag.
 pub fn create_named_job_object(name: &str) -> io::Result<OwnedHandle> {
     let name = wide(name);
+    // SAFETY: clearing the calling thread's last-error value is valid before the API call.
+    unsafe { SetLastError(0) };
     // SAFETY: name is NUL-terminated and remains alive for the call; a null security
     // descriptor selects the current process token's default DACL.
     let handle = unsafe { CreateJobObjectW(null(), name.as_ptr()) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // GetLastError must be read immediately after CreateJobObjectW: the API
+    // returns a handle to an existing object when the nonce unexpectedly collides.
+    // SAFETY: GetLastError reads the calling thread's last-error value and has no preconditions.
+    let error = unsafe { GetLastError() };
+    if error == ERROR_ALREADY_EXISTS {
+        // SAFETY: CreateJobObjectW returned a valid handle owned by this call.
+        unsafe { CloseHandle(handle) };
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "named Job Object already exists",
+        ));
+    }
     own_handle(handle)
 }
 
@@ -120,11 +156,55 @@ pub fn active_processes(job: &OwnedHandle) -> io::Result<u32> {
     }
 }
 
+/// List process IDs currently assigned to a Job Object.
+pub fn process_ids(job: &OwnedHandle) -> io::Result<Vec<u32>> {
+    #[repr(C)]
+    struct ProcessIdList {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 0],
+    }
+    let header = size_of::<ProcessIdList>();
+    let mut capacity = 64_usize;
+    loop {
+        let words = (header + capacity * size_of::<usize>()).div_ceil(size_of::<u64>());
+        let mut storage = vec![0_u64; words];
+        // SAFETY: the buffer is suitably aligned and sized for the header plus
+        // `capacity` process IDs; Windows fills only the supplied output buffer.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                storage.as_mut_ptr().cast(),
+                (storage.len() * size_of::<u64>()) as u32,
+                null_mut(),
+            )
+        };
+        if queried == 0 {
+            // SAFETY: GetLastError reports the failed query's thread-local error code.
+            let error = unsafe { GetLastError() };
+            if error == ERROR_MORE_DATA && capacity < 1_000_000 {
+                capacity *= 2;
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful query initialized the two header fields and each
+        // process ID reported by NumberOfProcessIdsInList.
+        let list = unsafe { &*storage.as_ptr().cast::<ProcessIdList>() };
+        // SAFETY: the successful query filled exactly `list.listed` IDs into this aligned buffer.
+        let ids = unsafe { std::slice::from_raw_parts(list.ids.as_ptr(), list.listed as usize) };
+        return Ok(ids.iter().map(|pid| *pid as u32).collect());
+    }
+}
+
 /// Check whether a process ID is a member of the given Job Object.
 pub fn process_id_is_in_job(process_id: u32, job: &OwnedHandle) -> io::Result<bool> {
     // SAFETY: OpenProcess receives a process ID and requests query-only access.
-    let process =
-        own_handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id) })?;
+    let process = own_handle(
+        // SAFETY: OpenProcess receives a process ID and requests query-only access.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id) },
+    )?;
     let mut is_member = 0;
     // SAFETY: process and job are valid handles and is_member is writable.
     let queried =
@@ -134,6 +214,34 @@ pub fn process_id_is_in_job(process_id: u32, job: &OwnedHandle) -> io::Result<bo
     } else {
         Ok(is_member != 0)
     }
+}
+
+/// Read the process creation timestamp used to distinguish PID reuse.
+pub fn process_start_time(process_id: u32) -> io::Result<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let process = own_handle(
+        // SAFETY: OpenProcess receives a process ID and requests query-only access.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id) },
+    )?;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: process is open for query and each FILETIME output is writable.
+    if unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 /// Terminate a process by ID and wait until Windows has completed its exit.

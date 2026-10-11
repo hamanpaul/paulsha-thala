@@ -1,1 +1,795 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use thala_domain::agent::{ExecutedArtifact, GateRunnerKind};
+use thala_domain::job::{LaunchKind, LaunchRecord};
+
+use crate::config::DaemonConfig;
+
+const MAX_EVIDENCE_BYTES: usize = 1024 * 1024;
+const MAX_CAPTURE_BYTES: usize = 512 * 1024 * 1024;
+static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+type GateRunResult = (
+    Option<i32>,
+    Option<Vec<ExecutedArtifact>>,
+    Option<bool>,
+    Option<bool>,
+    u32,
+);
+type ParsedRequiredEnvironment = (Vec<(String, String)>, Vec<String>);
+const WORKTREE_BOOTSTRAP: &str = r#"
+import importlib.util, json, os, runpy, shutil, sys, traceback
+entry = os.path.realpath(sys.argv[1])
+entry_args = sys.argv[2:]
+packages = json.loads(os.environ.get('THALA_GATE_PACKAGES', '[]'))
+worktree = os.path.realpath(os.environ['THALA_GATE_WORKTREE'])
+child = {'python': False}
+diagnostic = {}
+def _is_python(value):
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    if not isinstance(value, str) or not value:
+        return False
+    path = shutil.which(value) or value
+    base = os.path.basename(path).lower()
+    try:
+        if os.path.realpath(path) == os.path.realpath(sys.executable):
+            return True
+    except Exception:
+        pass
+    if base.startswith(('python', 'pypy')):
+        return True
+    try:
+        with open(path, 'rb') as stream:
+            first = stream.readline(4096).decode('utf-8', 'replace').strip()
+        if first.startswith('#!'):
+            line = first[2:].strip().split()
+            if line and (os.path.basename(line[0]).lower().startswith(('python', 'pypy'))
+                         or (os.path.basename(line[0]) == 'env' and len(line) > 1
+                             and os.path.basename(line[1]).lower().startswith(('python', 'pypy')))):
+                return True
+    except Exception:
+        pass
+    return False
+def _audit(event, args):
+    if event in ('os.fork', 'os.forkpty', 'os.system'):
+        child['python'] = True
+    elif event == 'subprocess.Popen':
+        executable = args[0] if args else None
+        argv = args[1] if len(args) > 1 else None
+        if _is_python(executable or argv):
+            child['python'] = True
+    elif event in ('os.exec', 'os.posix_spawn', 'os.spawn'):
+        if args and _is_python(args[0]):
+            child['python'] = True
+sys.addaudithook(_audit)
+sys.argv = [entry] + entry_args
+sys.path[0] = os.path.dirname(entry)
+status = 0
+try:
+    runpy.run_path(entry, run_name='__main__')
+except SystemExit as error:
+    if isinstance(error.code, int):
+        status = error.code
+    elif error.code is not None:
+        status = 1
+except BaseException:
+    traceback.print_exc()
+    status = 1
+finally:
+    loaded = {}
+    for package in packages:
+        module = sys.modules.get(package)
+        path = getattr(module, '__file__', None) if module is not None else None
+        real = os.path.realpath(path) if path else None
+        loaded[package] = real
+        try:
+            spec = importlib.util.find_spec(package)
+            diagnostic[package] = getattr(spec, 'origin', None) if spec else None
+        except Exception as error:
+            diagnostic[package] = str(error)
+    record = {'packages': loaded, 'diagnostic': diagnostic,
+              'python_child_spawned': child['python'], 'status': status}
+    try:
+        handle = int(os.environ['THALA_GATE_EVIDENCE_FD'])
+        os.set_inheritable(handle, False)
+        if os.name == 'nt':
+            import msvcrt
+            handle = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+        data = json.dumps(record, separators=(',', ':')).encode('utf-8')
+        if len(data) > 1048576:
+            raise ValueError('evidence exceeds one MiB')
+        os.write(handle, data)
+        if os.name == 'nt':
+            os.close(handle)
+    except Exception:
+        pass
+sys.exit(status)
+"#;
+
+/// Split the only supported CargoTest command form without invoking a shell.
+pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    if command.chars().any(|character| {
+        matches!(
+            character,
+            ';' | '|' | '&' | '<' | '>' | '$' | '`' | '\'' | '"' | '\n' | '\r'
+        )
+    }) {
+        return Err("shell syntax is not accepted".into());
+    }
+    let words = command
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if words.len() < 3 || words[0] != "cargo" || words[1] != "test" {
+        return Err("expected cargo test command".into());
+    }
+    let separator = words.iter().position(|word| word == "--");
+    let build_end = separator.unwrap_or(words.len());
+    let build_words = &words[2..build_end];
+    let test_words = separator.map(|index| &words[index + 1..]).unwrap_or(&[]);
+    let mut build = Vec::new();
+    let mut index = 0;
+    let mut selected_target = false;
+    while index < build_words.len() {
+        let word = &build_words[index];
+        if let Some(value) = word.strip_prefix("--package=") {
+            if value.is_empty() {
+                return Err("empty package name".into());
+            }
+            build.push(word.clone());
+        } else if let Some(value) = word.strip_prefix("--features=") {
+            if value.is_empty() {
+                return Err("empty feature list".into());
+            }
+            build.push(word.clone());
+        } else if let Some(value) = word.strip_prefix("--exclude=") {
+            if value.is_empty() {
+                return Err("empty excluded package".into());
+            }
+            build.push(word.clone());
+        } else if [
+            "-p",
+            "--package",
+            "--exclude",
+            "-F",
+            "--features",
+            "--profile",
+            "-j",
+            "--jobs",
+        ]
+        .contains(&word.as_str())
+        {
+            let value = build_words
+                .get(index + 1)
+                .ok_or_else(|| format!("missing value for {word}"))?;
+            if value.starts_with('-') || value.is_empty() {
+                return Err(format!("invalid value for {word}"));
+            }
+            build.extend([word.clone(), value.clone()]);
+            index += 1;
+        } else if [
+            "--workspace",
+            "--all-features",
+            "--no-default-features",
+            "--release",
+            "--locked",
+            "--frozen",
+            "--offline",
+            "--no-fail-fast",
+            "--lib",
+            "--bins",
+            "--tests",
+            "--examples",
+            "--all-targets",
+        ]
+        .contains(&word.as_str())
+        {
+            selected_target |= matches!(
+                word.as_str(),
+                "--lib" | "--bins" | "--tests" | "--examples" | "--all-targets"
+            );
+            build.push(word.clone());
+        } else if ["--bin", "--test", "--example"].contains(&word.as_str()) {
+            let value = build_words
+                .get(index + 1)
+                .ok_or_else(|| format!("missing value for {word}"))?;
+            if value.starts_with('-') || value.is_empty() {
+                return Err(format!("invalid value for {word}"));
+            }
+            selected_target = true;
+            build.extend([word.clone(), value.clone()]);
+            index += 1;
+        } else {
+            return Err(format!("unsupported CargoTest build argument: {word}"));
+        }
+        index += 1;
+    }
+    if !selected_target {
+        return Err("CargoTest requires an explicit target selection".into());
+    }
+    let mut test = Vec::new();
+    index = 0;
+    while index < test_words.len() {
+        let word = &test_words[index];
+        if !word.starts_with('-')
+            || [
+                "--ignored",
+                "--include-ignored",
+                "--exact",
+                "--nocapture",
+                "--show-output",
+                "-q",
+                "--quiet",
+            ]
+            .contains(&word.as_str())
+        {
+            test.push(word.clone());
+        } else if ["--skip", "--test-threads", "--color"].contains(&word.as_str()) {
+            let value = test_words
+                .get(index + 1)
+                .ok_or_else(|| format!("missing value for {word}"))?;
+            match word.as_str() {
+                "--test-threads"
+                    if value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|count| *count > 0)
+                        .is_none() =>
+                {
+                    return Err("invalid --test-threads value".into())
+                }
+                "--color" if !["auto", "always", "never"].contains(&value.as_str()) => {
+                    return Err("invalid --color value".into())
+                }
+                _ if value.starts_with('-') || value.is_empty() => {
+                    return Err(format!("invalid value for {word}"))
+                }
+                _ => {}
+            }
+            test.extend([word.clone(), value.clone()]);
+            index += 1;
+        } else if ["--color=auto", "--color=always", "--color=never"].contains(&word.as_str()) {
+            test.push(word.clone());
+        } else {
+            return Err(format!("unsupported CargoTest test argument: {word}"));
+        }
+        index += 1;
+    }
+    Ok((build, test))
+}
+
+/// Run the trusted runner portion of a gate. The returned tuple is exit code,
+/// executed artifacts, build success, and artifact verification.
+pub fn run_gate(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    runtime_dir: &Path,
+    stdout_log: &mut File,
+    stderr_log: &mut File,
+) -> io::Result<GateRunResult> {
+    let LaunchKind::Gate {
+        command,
+        required_environment,
+        runner: Some(runner),
+        ..
+    } = &launch.kind
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "launch is not a runner gate",
+        ));
+    };
+    let (required_env, packages) = parse_required_environment(required_environment)?;
+    match runner {
+        GateRunnerKind::CargoTest => run_cargo_test(
+            launch,
+            config,
+            runtime_dir,
+            command,
+            &required_env,
+            stdout_log,
+            stderr_log,
+        ),
+        GateRunnerKind::WorktreeExec => run_worktree_exec(
+            launch,
+            config,
+            runtime_dir,
+            command,
+            &required_env,
+            &packages,
+            stdout_log,
+            stderr_log,
+        ),
+    }
+}
+
+fn parse_required_environment(value: &str) -> io::Result<ParsedRequiredEnvironment> {
+    let mut environment = Vec::new();
+    let mut packages = Vec::new();
+    for line in value.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(package) = line.strip_prefix("package=") {
+            if package.is_empty() {
+                return Err(invalid_input("empty package declaration"));
+            }
+            packages.push(package.to_owned());
+        } else if line.starts_with("runner=") || line.starts_with("load-probe=") {
+            continue;
+        } else if line.starts_with("runner-args=") {
+            return Err(invalid_input("runner-args is not supported"));
+        } else if let Some((key, value)) = line.split_once('=') {
+            if ["PATH", "HOME", "USERPROFILE", "CARGO_TARGET_DIR"].contains(&key) {
+                return Err(invalid_input(format!(
+                    "required_environment cannot override {key}"
+                )));
+            }
+            if key.is_empty()
+                || key.contains(|character: char| {
+                    !character.is_ascii_alphanumeric() && character != '_'
+                })
+            {
+                return Err(invalid_input("invalid required environment key"));
+            }
+            environment.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    Ok((environment, packages))
+}
+
+fn run_cargo_test(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    runtime_dir: &Path,
+    command_text: &str,
+    required_env: &[(String, String)],
+    stdout_log: &mut File,
+    stderr_log: &mut File,
+) -> io::Result<GateRunResult> {
+    let (build_args, test_args) = match split_cargo_test_args(command_text) {
+        Ok(parts) => parts,
+        Err(_) => return Ok((Some(101), None, None, Some(false), 0)),
+    };
+    let Some(cargo) = config.toolchain_executables.get("cargo") else {
+        return Ok((Some(101), None, None, Some(false), 0));
+    };
+    if !Path::new(cargo).is_absolute() {
+        return Ok((Some(101), None, None, Some(false), 0));
+    }
+    let worktree = launch
+        .worktree_path
+        .as_deref()
+        .ok_or_else(|| invalid_input("CargoTest requires worktree_path"))?;
+    let worktree = PathBuf::from(worktree);
+    let target = worktree.join("target");
+    fs::create_dir_all(&target)?;
+    let build_log_path = runtime_dir.join("gate-build.jsonl");
+    let mut build_log = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&build_log_path)?;
+    let mut build = Command::new(cargo);
+    build
+        .args(["test", "--no-run", "--message-format=json", "--target-dir"])
+        .arg(&target)
+        .args(&build_args)
+        .current_dir(&worktree);
+    configure_command(&mut build, launch, config, required_env);
+    let (build_exit, timed_out, output, mut stragglers_killed) = run_capture(
+        build,
+        launch,
+        config.straggler_grace_secs,
+        runtime_dir,
+        stderr_log,
+    )?;
+    build_log.write_all(&output)?;
+    build_log.sync_all()?;
+    stdout_log.write_all(&output)?;
+    let mut build_finished = None;
+    let mut executables = Vec::new();
+    for line in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        if let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) {
+            match message.get("reason").and_then(serde_json::Value::as_str) {
+                Some("build-finished") => {
+                    build_finished = message.get("success").and_then(serde_json::Value::as_bool)
+                }
+                Some("compiler-artifact")
+                    if message
+                        .get("profile")
+                        .and_then(|profile| profile.get("test"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true) =>
+                {
+                    if let Some(path) = message
+                        .get("executable")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        executables.push(PathBuf::from(path));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let success = !timed_out && build_exit == Some(0) && build_finished == Some(true);
+    if !success {
+        crate::envelope_io::write_json_atomic(
+            runtime_dir.join("gate-artifacts.json"),
+            &Vec::<ExecutedArtifact>::new(),
+        )?;
+        return Ok((
+            if timed_out {
+                None
+            } else {
+                build_exit.or(Some(101))
+            },
+            Some(Vec::new()),
+            Some(false),
+            Some(true),
+            stragglers_killed,
+        ));
+    }
+    let target_root = target.canonicalize()?;
+    let baseline = read_baseline(runtime_dir, launch)?;
+    let mut artifacts = Vec::new();
+    for executable in executables {
+        let canonical = executable.canonicalize()?;
+        if !canonical.starts_with(&target_root) {
+            crate::envelope_io::write_json_atomic(
+                runtime_dir.join("gate-artifacts.json"),
+                &artifacts,
+            )?;
+            return Ok((Some(101), None, Some(true), Some(false), stragglers_killed));
+        }
+        let relative = canonical
+            .strip_prefix(&worktree.canonicalize()?)
+            .map_err(|_| invalid_input("artifact escaped worktree"))?;
+        let relative_text = relative.to_string_lossy().replace('\\', "/");
+        if baseline.iter().any(|entry| entry.path == relative_text) {
+            return Ok((Some(101), None, Some(true), Some(false), stragglers_killed));
+        }
+        let bytes = crate::envelope_io::read_limited_nofollow(&canonical, 512 * 1024 * 1024)?;
+        artifacts.push(ExecutedArtifact {
+            path: relative_text,
+            digest: thala_git::worktree::raw_bytes_digest(&bytes),
+            unchanged_after_run: false,
+        });
+    }
+    if artifacts.is_empty() {
+        crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
+        return Ok((
+            Some(101),
+            Some(artifacts),
+            Some(true),
+            Some(false),
+            stragglers_killed,
+        ));
+    }
+    let mut final_exit = Some(0);
+    for artifact in &mut artifacts {
+        let path = worktree.join(&artifact.path);
+        let mut test = Command::new(&path);
+        test.args(&test_args).current_dir(&worktree);
+        configure_command(&mut test, launch, config, required_env);
+        let (exit, timed_out, output, killed) = run_capture(
+            test,
+            launch,
+            config.straggler_grace_secs,
+            runtime_dir,
+            stderr_log,
+        )?;
+        stragglers_killed = stragglers_killed.saturating_add(killed);
+        stdout_log.write_all(&output)?;
+        if timed_out {
+            final_exit = None;
+            break;
+        }
+        if exit != Some(0) {
+            final_exit = exit;
+            break;
+        }
+        let after = crate::envelope_io::read_limited_nofollow(&path, 512 * 1024 * 1024)?;
+        artifact.unchanged_after_run =
+            thala_git::worktree::raw_bytes_digest(&after) == artifact.digest;
+    }
+    crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
+    let verified = artifacts
+        .iter()
+        .all(|artifact| artifact.unchanged_after_run);
+    Ok((
+        final_exit,
+        Some(artifacts),
+        Some(true),
+        Some(verified),
+        stragglers_killed,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worktree_exec(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    runtime_dir: &Path,
+    command_text: &str,
+    required_env: &[(String, String)],
+    packages: &[String],
+    stdout_log: &mut File,
+    stderr_log: &mut File,
+) -> io::Result<GateRunResult> {
+    let mut argv = command_text
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if argv.is_empty()
+        || argv.iter().any(|part| {
+            part.chars().any(|character| {
+                matches!(
+                    character,
+                    ';' | '|' | '&' | '<' | '>' | '$' | '`' | '\'' | '"'
+                )
+            })
+        })
+    {
+        return Ok((Some(101), None, None, Some(false), 0));
+    }
+    let worktree = launch
+        .worktree_path
+        .as_deref()
+        .ok_or_else(|| invalid_input("WorktreeExec requires worktree_path"))?;
+    let root = PathBuf::from(worktree).canonicalize()?;
+    let entry = PathBuf::from(&argv[0]);
+    if entry.is_absolute() {
+        return Ok((Some(101), None, None, Some(false), 0));
+    }
+    let entry_path = root.join(&entry).canonicalize()?;
+    if !entry_path.starts_with(&root) || !entry_path.is_file() {
+        return Ok((Some(101), None, None, Some(false), 0));
+    }
+    let baseline = read_baseline(runtime_dir, launch)?;
+    let relative = entry_path
+        .strip_prefix(&root)
+        .map_err(|_| invalid_input("entry escaped worktree"))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let Some(baseline_entry) = baseline.iter().find(|item| item.path == relative) else {
+        return Ok((Some(101), None, None, Some(false), 0));
+    };
+    let bytes = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
+    if thala_git::worktree::raw_bytes_digest(&bytes) != baseline_entry.digest || packages.is_empty()
+    {
+        return Ok((Some(101), None, None, Some(false), 0));
+    }
+    argv.remove(0);
+    let Some(python) = config.toolchain_executables.get("python3") else {
+        return Ok((Some(101), None, None, Some(false), 0));
+    };
+    let (evidence_read, evidence_write, evidence_handle) = crate::platform::create_evidence_pipe()?;
+    let reader = thread::spawn(move || {
+        let file = evidence_read;
+        let mut bytes = Vec::new();
+        let _ = file
+            .take((MAX_EVIDENCE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes);
+        bytes
+    });
+    let mut command = Command::new(python);
+    configure_command(&mut command, launch, config, required_env);
+    command
+        .arg("-B")
+        .arg("-c")
+        .arg(WORKTREE_BOOTSTRAP)
+        .arg(&entry_path)
+        .args(&argv)
+        .current_dir(&root)
+        .env("THALA_GATE_EVIDENCE_FD", evidence_handle)
+        .env("THALA_GATE_WORKTREE", &root)
+        .env(
+            "THALA_GATE_PACKAGES",
+            serde_json::to_string(packages).map_err(invalid_data)?,
+        );
+    let (exit, timed_out, output, stragglers_killed) = run_capture(
+        command,
+        launch,
+        config.straggler_grace_secs,
+        runtime_dir,
+        stderr_log,
+    )?;
+    drop(evidence_write);
+    stdout_log.write_all(&output)?;
+    let evidence = reader.join().unwrap_or_default();
+    if evidence.is_empty() || evidence.len() > MAX_EVIDENCE_BYTES {
+        crate::envelope_io::write_json_atomic(
+            runtime_dir.join("gate-artifacts.json"),
+            &serde_json::json!({"diagnostic":"missing or oversized evidence"}),
+        )?;
+        return Ok((
+            if timed_out { None } else { exit },
+            None,
+            None,
+            Some(false),
+            stragglers_killed,
+        ));
+    }
+    let observation: serde_json::Value = match serde_json::from_slice(&evidence) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::envelope_io::write_json_atomic(
+                runtime_dir.join("gate-artifacts.json"),
+                &serde_json::json!({"diagnostic":error.to_string()}),
+            )?;
+            return Ok((
+                if timed_out { None } else { exit },
+                None,
+                None,
+                Some(false),
+                stragglers_killed,
+            ));
+        }
+    };
+    let loaded = observation
+        .get("packages")
+        .and_then(serde_json::Value::as_object);
+    let packages_loaded = loaded.is_some_and(|loaded| {
+        packages.iter().all(|package| {
+            loaded
+                .get(package)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| Path::new(path).starts_with(root.as_path()))
+        })
+    });
+    let no_python_child = observation
+        .get("python_child_spawned")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false);
+    let after = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
+    let digest = thala_git::worktree::raw_bytes_digest(&bytes);
+    let unchanged = thala_git::worktree::raw_bytes_digest(&after) == digest;
+    let artifact = ExecutedArtifact {
+        path: relative,
+        digest,
+        unchanged_after_run: unchanged,
+    };
+    let verified = packages_loaded && no_python_child && unchanged;
+    crate::envelope_io::write_json_atomic(
+        runtime_dir.join("gate-artifacts.json"),
+        &serde_json::json!({
+            "observation": observation,
+            "executed_artifacts": [artifact.clone()],
+            "artifacts_verified": verified,
+        }),
+    )?;
+    Ok((
+        if timed_out { None } else { exit },
+        Some(vec![artifact]),
+        None,
+        Some(verified),
+        stragglers_killed,
+    ))
+}
+
+fn configure_command(
+    command: &mut Command,
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    required_env: &[(String, String)],
+) {
+    command
+        .env_clear()
+        .envs(&config.inherited_env)
+        .envs(&launch.env)
+        .env("HOME", &launch.job_home)
+        .env("USERPROFILE", &launch.job_home)
+        .env("CARGO_HOME", Path::new(&launch.job_home).join(".cargo"));
+    for (key, value) in required_env {
+        command.env(key, value);
+    }
+    if let Some(uid_gid) = launch.uid_gid {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.uid(uid_gid.0).gid(uid_gid.1);
+        }
+        #[cfg(not(unix))]
+        let _ = uid_gid;
+    }
+}
+
+fn read_baseline(
+    runtime_dir: &Path,
+    launch: &LaunchRecord,
+) -> io::Result<Vec<thala_domain::job::TrackedFileBaseline>> {
+    let baseline: Vec<thala_domain::job::TrackedFileBaseline> =
+        crate::envelope_io::read_json(runtime_dir.join("baseline.json"))?;
+    if launch.checkout_baseline_digest != Some(thala_domain::digest::Digest::of(&baseline)) {
+        return Err(invalid_data(
+            "checkout baseline digest does not match launch record",
+        ));
+    }
+    Ok(baseline)
+}
+
+fn run_capture(
+    mut command: Command,
+    launch: &LaunchRecord,
+    straggler_grace_secs: u64,
+    runtime_dir: &Path,
+    stderr_log: &mut File,
+) -> io::Result<(Option<i32>, bool, Vec<u8>, u32)> {
+    let (capture_path, capture) = create_capture_file(runtime_dir)?;
+    command
+        .stdout(Stdio::from(capture.try_clone()?))
+        .stderr(Stdio::from(stderr_log.try_clone()?))
+        .stdin(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = fs::remove_file(&capture_path);
+            return Err(error);
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(launch.timeout_secs.max(1));
+    let (status, timed_out) = loop {
+        match child.try_wait()? {
+            Some(status) => break (Some(status), false),
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                break (child.wait().ok(), true);
+            }
+        }
+    };
+    let stragglers_killed =
+        crate::platform::reap_current_tree_stragglers(launch, straggler_grace_secs)?;
+    capture.sync_all()?;
+    drop(capture);
+    let output = crate::envelope_io::read_limited_nofollow(&capture_path, MAX_CAPTURE_BYTES);
+    let _ = fs::remove_file(capture_path);
+    Ok((
+        status.and_then(|status| status.code()),
+        timed_out,
+        output?,
+        stragglers_killed,
+    ))
+}
+
+fn create_capture_file(runtime_dir: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..16 {
+        let sequence = CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = runtime_dir.join(format!(
+            "gate-capture-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate gate capture file",
+    ))
+}
+
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}

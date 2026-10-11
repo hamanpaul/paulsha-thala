@@ -92,7 +92,10 @@ impl GitCli {
     {
         let args = collect_args(args);
         let (mut command, _global_config) = self.command(&args, &[])?;
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -435,6 +438,8 @@ where
         })
 }
 
+/// 終止逾時的 git 子程序。Unix 上先以外部 `/bin/kill` 終止整個 process group（涵蓋 filter 等
+/// 衍生子程序）；找不到 kill 時退化為只終止 git 本身。
 fn terminate_timed_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {

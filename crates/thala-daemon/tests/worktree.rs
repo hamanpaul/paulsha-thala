@@ -237,6 +237,54 @@ fn s17f_k2_existing_detached_worktree_gets_created_without_second_add() {
 }
 
 #[test]
+fn s17f_k2_only_adopts_a_registered_worktree_at_its_own_intent_path() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let recorded = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let foreign = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join("foreign-job")
+        .join("1");
+    let recorded_intent = intent(&job, &recorded);
+    let connection = seeded_connection(&job);
+    seed_intent(&connection, &recorded_intent);
+    let checkout = checkout(&runtime);
+    fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .worktree_add(&foreign, &checkout, None)
+        .unwrap();
+    // Same job attempt, so the same WorktreeId, but a path the recorded intent never named.
+    let foreign_intent = intent(&job, &foreign);
+    assert_eq!(foreign_intent.id, recorded_intent.id);
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+
+    let error = create(
+        &runtime,
+        &connection,
+        &job,
+        &foreign_intent,
+        &checkout,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .expect_err("an intent for another path must not adopt a registered worktree");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(event_kinds(&connection, &recorded_intent.id), ["intended"]);
+    assert!(
+        foreign.join("README.md").is_file(),
+        "the foreign worktree must be left in place"
+    );
+    assert!(diagnostics.is_empty());
+    assert!(doctor.is_empty());
+}
+
+#[test]
 fn s10_1_ship_candidate_worktree_uses_detached_temporary_ref() {
     let runtime = TestRuntime::new().unwrap();
     let job = job(None);
@@ -287,6 +335,67 @@ fn s10_1_ship_candidate_worktree_uses_detached_temporary_ref() {
     assert_eq!(record.head, Some(checkout));
     assert!(record.detached);
     assert!(record.branch.is_none());
+    assert!(diagnostics.is_empty());
+    assert!(doctor.is_empty());
+}
+
+#[test]
+fn s10_1_ship_candidate_checkout_follows_temp_ref_not_the_caller_commit() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let mut intent = intent(&job, &target);
+    let temp_ref = "refs/thala/ship/claim-worktree/candidate-newer";
+    intent.temp_ref = Some(temp_ref.into());
+    let connection = seeded_connection(&job);
+    let older = checkout(&runtime);
+    fs::write(runtime.repo_dir.join("later.txt"), "integration commit\n").unwrap();
+    runtime.git_fixture(&["add", "later.txt"]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "integration commit"])
+        .unwrap();
+    let newer = checkout(&runtime);
+    assert_ne!(older, newer);
+    GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .update_ref_cas(temp_ref, &newer, None)
+        .unwrap();
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+
+    // The caller's checkout is deliberately stale; §10.1 requires the temporary ref to win.
+    create(
+        &runtime,
+        &connection,
+        &job,
+        &intent,
+        &older,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "ShipCandidate worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
+
+    let record = GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .worktree_list()
+        .unwrap()
+        .into_iter()
+        .find(|record| thala_daemon::worktree::worktree_path_matches(&record.path, &target))
+        .unwrap_or_else(|| {
+            panic!(
+                "ShipCandidate worktree is registered with Git; {}",
+                worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+            )
+        });
+    assert_eq!(record.head, Some(newer));
     assert!(diagnostics.is_empty());
     assert!(doctor.is_empty());
 }
@@ -515,6 +624,64 @@ fn s17f_2_unregistered_directory_isolated_not_deleted_live() {
         intent_count, 0,
         "a colliding path must be isolated before intent insertion"
     );
+}
+
+#[test]
+fn s17f_2_worktree_add_failure_isolates_partial_directory_under_seeded_intent() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let intent = intent(&job, &target);
+    let connection = seeded_connection(&job);
+    seed_intent(&connection, &intent);
+    let checkout = checkout(&runtime);
+    // A non-empty, unregistered directory makes `git worktree add` fail after intent recording.
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), "partial worktree data\n").unwrap();
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+
+    assert!(create(
+        &runtime,
+        &connection,
+        &job,
+        &intent,
+        &checkout,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .unwrap()
+    .is_none());
+
+    assert!(
+        !target.exists(),
+        "the partial directory must be moved out of the managed path"
+    );
+    let isolated = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().join("keep.txt").is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "the partial directory is preserved under isolation_root; {}",
+                worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+            )
+        });
+    assert!(isolated
+        .file_name()
+        .to_string_lossy()
+        .starts_with("worktree-add-failed-"));
+    assert_eq!(
+        fs::read_to_string(isolated.path().join("keep.txt")).unwrap(),
+        "partial worktree data\n"
+    );
+    assert_eq!(event_kinds(&connection, &intent.id), ["intended"]);
+    assert!(doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeAddFailed));
 }
 
 #[test]
@@ -877,10 +1044,7 @@ fn s7_4_2_expected_build_writes_baseline_json_with_raw_bytes_digest() {
 
     let baseline: Vec<thala_domain::job::TrackedFileBaseline> =
         thala_daemon::envelope_io::read_json(runtime_dir.join("baseline.json")).unwrap();
-    assert_eq!(
-        digest,
-        thala_git::worktree::raw_bytes_digest(&serde_json::to_vec(&baseline).unwrap())
-    );
+    assert_eq!(digest, Digest::of(&baseline));
     let readme = baseline
         .iter()
         .find(|file| file.path == "README.md")
@@ -900,9 +1064,64 @@ fn s7_4_2_expected_build_writes_baseline_json_with_raw_bytes_digest() {
     );
 }
 
-#[cfg(windows)]
 #[test]
-fn windows_s17f_worktree_add_accepts_symlink_text_when_core_symlinks_is_false() {
+fn s7_4_2_baseline_digest_is_recomputed_by_wp6_consumer_from_baseline_json() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(Some(expected_build()));
+    let target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let intent = intent(&job, &target);
+    let connection = seeded_connection(&job);
+    let checkout = checkout(&runtime);
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+
+    let digest = create(
+        &runtime,
+        &connection,
+        &job,
+        &intent,
+        &checkout,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "baseline worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "expected build requires a checkout baseline; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
+
+    // Recompute exactly as the WP6 consumers do (`gate_runner::read_baseline`): read the
+    // stored baseline.json back and hash the deserialized Vec with Digest::of.
+    let stored: Vec<thala_domain::job::TrackedFileBaseline> =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("baseline.json")).unwrap();
+    assert!(
+        stored.iter().any(|file| file.path == "README.md"),
+        "the tracked README must be part of the stored baseline"
+    );
+    assert_eq!(
+        digest,
+        Digest::of(&stored),
+        "the returned build digest must equal the WP6 consumer recomputation"
+    );
+    assert!(diagnostics.is_empty());
+    assert!(doctor.is_empty());
+}
+
+#[test]
+fn s17f_worktree_add_accepts_symlink_text_when_core_symlinks_is_false() {
     let runtime = TestRuntime::new().unwrap();
     let job = job(Some(expected_build()));
     fs::write(runtime.repo_dir.join("link-target.txt"), b"README.md").unwrap();
@@ -965,15 +1184,17 @@ fn windows_s17f_worktree_add_accepts_symlink_text_when_core_symlinks_is_false() 
         .iter()
         .find(|file| file.path == "tracked-link")
         .expect("link-text checkout must be represented in baseline.json");
-    assert_eq!(tracked_link.mode, 0o120000);
+    // Windows keeps the index mode for a link-text file. Unix records the regular file that
+    // core.symlinks=false actually wrote, so the expected mode is platform-specific.
+    assert_eq!(
+        tracked_link.mode,
+        if cfg!(windows) { 0o120000 } else { 0o100644 }
+    );
     assert_eq!(
         tracked_link.digest,
         thala_git::worktree::raw_bytes_digest(b"README.md")
     );
-    assert_eq!(
-        digest,
-        thala_git::worktree::raw_bytes_digest(&serde_json::to_vec(&baseline).unwrap())
-    );
+    assert_eq!(digest, Digest::of(&baseline));
     assert!(diagnostics.is_empty());
     assert!(doctor.is_empty());
 }

@@ -290,13 +290,9 @@ pub fn ensure_worktree_created(
             return Ok(None);
         }
     };
-    let baseline_bytes = serde_json::to_vec(&baseline).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("cannot serialize checkout baseline: {error}"),
-        )
-    })?;
-    let digest = thala_git::worktree::raw_bytes_digest(&baseline_bytes);
+    // §4.3 `checkout_baseline_digest` 為 `Vec<TrackedFileBaseline>` 的 Digest::of。WP6 消費端
+    // （wrapper 與 gate_runner）讀回 baseline.json 後以同一公式重算比對，不得改用 raw bytes。
+    let digest = Digest::of(&baseline);
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", intent.job.job, intent.job.attempt));
     write_baseline_atomic(

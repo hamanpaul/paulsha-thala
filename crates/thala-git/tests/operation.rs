@@ -179,13 +179,25 @@ fn git_resync_clean_conflict_and_drift() {
         b"ONE\ntwo\nthree\nfour\nfive\n",
         "target contains partial source patch",
     );
+    let preview = drift
+        .cli
+        .resync_preview(&source, &target)
+        .expect("preview drifted resync");
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("drifted"));
+    operation.expected_result = Some(ExpectedResult::ResultTree(preview.0));
     assert!(matches!(
-        drift.cli.execute(&resync_operation(&source, &target)).unwrap(),
+        drift.cli.execute(&operation).unwrap(),
         GitOperationResult::Failed {
             failure: GitOperationFailure::ProviderRejected { code, .. },
             ..
         } if code == "resync-diff-drift"
     ));
+    assert!(drift
+        .cli
+        .for_each_ref("refs/thala/candidates/claim/drifted")
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -631,6 +643,12 @@ fn m2_adv_08_resync_child_ref_written_in_same_operation() {
     };
     assert_eq!(receipt.tree, preview.0);
     assert_eq!(receipt.work_diff, preview.1);
+    assert_eq!(
+        receipt.touched_paths,
+        ["second-source.txt".to_owned(), "src.txt".to_owned()]
+            .into_iter()
+            .collect()
+    );
     assert!(fixture
         .cli
         .commit_is_ancestor(&first_source_commit, &source));
@@ -678,6 +696,102 @@ fn git_resync_expected_tree_mismatch_fails_without_child_ref() {
         } if code == "resync-result-tree-mismatch"
     ));
     assert!(fixture.cli.for_each_ref(reference).unwrap().is_empty());
+}
+
+#[test]
+fn git_resync_rejects_merge_commit_expected_result() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("src.txt", b"base\n", "base");
+    let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
+    successful_git(&fixture, &["switch", "main"]);
+    let target = fixture.commit_file("target.txt", b"target\n", "target");
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("merge-result"));
+    operation.expected_result = Some(ExpectedResult::MergeCommit(source));
+    let reference = "refs/thala/candidates/claim/merge-result";
+
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { ref code, .. },
+            ..
+        } if code == "m2-invalid-operation"
+    ));
+    assert!(fixture.cli.for_each_ref(reference).unwrap().is_empty());
+}
+
+#[test]
+fn git_resync_maps_missing_merge_base_to_unavailable() {
+    let mut fixture = RepoFixture::init(false);
+    let source = fixture.commit_file("src.txt", b"source\n", "source");
+    let tree = fixture.cli.tree_of(&source).unwrap();
+    let target_output = git(
+        &fixture,
+        &["commit-tree", tree.as_ref(), "-m", "unrelated root"],
+    );
+    assert!(target_output.status.success());
+    let target = CommitId::from(String::from_utf8(target_output.stdout).unwrap().trim());
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("missing-base"));
+    let reference = "refs/thala/candidates/claim/missing-base";
+
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { ref code, .. },
+            ..
+        } if code == "resync-merge-base-unavailable"
+    ));
+    assert!(fixture.cli.for_each_ref(reference).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_resync_ref_creation_race_with_wrong_commit_fails_without_replacing_it() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("src.txt", b"base\n", "base");
+    let source = candidate_branch(&fixture, &base, "candidate", b"source\n");
+    successful_git(&fixture, &["switch", "main"]);
+    let target = fixture.commit_file("target.txt", b"target\n", "target");
+    let preview = fixture.cli.resync_preview(&source, &target).unwrap();
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("raced"));
+    operation.expected_result = Some(ExpectedResult::ResultTree(preview.0));
+    let reference = "refs/thala/candidates/claim/raced";
+    let zero_oid = "0".repeat(source.as_ref().len());
+    let wrapper_dir = tempfile::tempdir().expect("create git wrapper directory");
+    let wrapper = wrapper_dir.path().join("git-preempt-child-ref");
+    let marker_path = wrapper_dir.path().join("preempted");
+    let marker = marker_path.to_string_lossy().replace('\'', "'\\''");
+    let delegate = fixture.cli.git_bin.to_string_lossy().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\nsaw_update_ref=0\nsaw_reference=0\nsaw_zero=0\nfor arg in \"$@\"; do\n  [ \"$arg\" = update-ref ] && saw_update_ref=1\n  [ \"$arg\" = '{reference}' ] && saw_reference=1\n  [ \"$arg\" = '{zero_oid}' ] && saw_zero=1\ndone\nif [ \"$saw_update_ref\" = 1 ] && [ \"$saw_reference\" = 1 ] && [ \"$saw_zero\" = 1 ] && [ ! -e '{marker}' ]; then\n  '{delegate}' update-ref '{reference}' '{source}'\n  : > '{marker}'\nfi\nexec '{delegate}' \"$@\"\n"
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).unwrap();
+    let verify_cli = fixture.cli.clone();
+    fixture.cli = thala_git::cli::GitCli {
+        repo_dir: fixture.dir.path().to_path_buf(),
+        git_bin: wrapper,
+    };
+
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { ref code, .. },
+            ..
+        } if code == "m2-child-candidate-ref-conflict"
+    ));
+    assert!(
+        marker_path.exists(),
+        "wrapper did not pre-create the child ref"
+    );
+    assert_eq!(verify_cli.for_each_ref(reference).unwrap()[0].1, source);
 }
 
 #[test]
@@ -898,6 +1012,53 @@ fn git_resync_existing_child_ref_with_wrong_parent_or_tree_is_unchanged() {
     }
 }
 
+#[test]
+fn git_resync_child_ref_with_same_patch_id_but_different_tree_is_unchanged() {
+    let mut fixture = RepoFixture::init(false);
+    let base = fixture.commit_file("base.txt", b"base\n", "base");
+    let source = candidate_branch(&fixture, &base, "candidate", b"setting = 2\n");
+    successful_git(&fixture, &["switch", "main"]);
+    let target = fixture.commit_file("target.txt", b"target\n", "target");
+    let preview = fixture
+        .cli
+        .resync_preview(&source, &target)
+        .expect("preview expected child commit");
+
+    std::fs::write(fixture.dir.path().join("src.txt"), b"setting =  2\n").unwrap();
+    successful_git(&fixture, &["add", "--", "src.txt"]);
+    successful_git(&fixture, &["commit", "-m", "whitespace-only variation"]);
+    let stored = fixture
+        .cli
+        .head_commit(fixture.dir.path())
+        .unwrap()
+        .unwrap();
+    let stored_work_diff = match fixture
+        .cli
+        .candidate_identity_of(&ClaimId::from("claim"), &stored, &target)
+        .unwrap()
+    {
+        CandidateIdentity::Git { work_diff, .. } => work_diff,
+        other => panic!("expected Git identity, got {other:?}"),
+    };
+    assert_eq!(preview.1, stored_work_diff, "patch-id ignores whitespace");
+    assert_ne!(fixture.cli.tree_of(&stored), Some(preview.0.clone()));
+
+    let reference = "refs/thala/candidates/claim/child";
+    successful_git(&fixture, &["update-ref", reference, stored.as_ref()]);
+    let mut operation = resync_operation(&source, &target);
+    operation.child_candidate = Some(CandidateId::from("child"));
+    operation.expected_result = Some(ExpectedResult::ResultTree(preview.0));
+
+    assert!(matches!(
+        fixture.cli.execute(&operation).unwrap(),
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { ref code, .. },
+            ..
+        } if code == "m2-child-candidate-ref-conflict"
+    ));
+    assert_eq!(fixture.cli.for_each_ref(reference).unwrap()[0].1, stored);
+}
+
 #[cfg(unix)]
 #[test]
 fn git_resync_existing_child_ref_with_wrong_work_diff_is_unchanged() {
@@ -951,7 +1112,10 @@ fn git_resync_existing_child_ref_with_wrong_work_diff_is_unchanged() {
 
     assert!(matches!(
         fixture.cli.execute(&op).unwrap(),
-        GitOperationResult::Failed { .. }
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { ref code, .. },
+            ..
+        } if code == "m2-child-candidate-ref-conflict"
     ));
     assert_eq!(verify_cli.for_each_ref(reference).unwrap()[0].1, existing);
 }

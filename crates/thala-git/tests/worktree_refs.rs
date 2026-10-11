@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
 use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
-use thala_domain::ids::BranchName;
+use thala_domain::ids::{BranchName, CommitId};
 use thala_git::cli::GitCli;
 use thala_git::fixture::RepoFixture;
 use thala_git::worktree::raw_bytes_digest;
@@ -264,7 +266,12 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
         .expect("add second detached worktree");
     successful_git(
         &fixture,
-        &["worktree", "lock", detached_path.to_str().unwrap()],
+        &[
+            "worktree",
+            "lock",
+            "--reason=maintenance window",
+            detached_path.to_str().unwrap(),
+        ],
     );
     fs::remove_dir_all(&prunable_path).expect("remove worktree directory without unregistering");
 
@@ -275,7 +282,9 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
         .filter(|field| !field.is_empty())
         .map(|field| String::from_utf8_lossy(field).into_owned())
         .collect::<Vec<_>>();
-    assert!(fields.iter().any(|field| field == "locked"));
+    assert!(fields
+        .iter()
+        .any(|field| field == "locked maintenance window"));
     assert!(fields
         .iter()
         .any(|field| field.starts_with("prunable ") && field.len() > "prunable ".len()));
@@ -333,6 +342,30 @@ fn git_worktree_add_branch_and_remove_with_untracked_files() {
 }
 
 #[test]
+fn git_worktree_add_branch_refuses_to_reset_an_existing_branch() {
+    let fixture = RepoFixture::init(false);
+    let original = fixture.commit_file("tracked.txt", b"base\n", "base");
+    let checkout = fixture.commit_file("next.txt", b"next\n", "next");
+    successful_git(&fixture, &["branch", "existing-branch", original.as_ref()]);
+    let parent = tempfile::tempdir().expect("create worktree parent");
+    let path = parent.path().join("existing-branch");
+
+    assert!(fixture
+        .cli
+        .worktree_add(&path, &checkout, Some(&BranchName::from("existing-branch")))
+        .is_err());
+    assert!(!path.exists());
+    assert_eq!(
+        fixture
+            .cli
+            .for_each_ref("refs/heads/existing-branch")
+            .unwrap()[0]
+            .1,
+        original
+    );
+}
+
+#[test]
 fn git_head_branch_uses_symbolic_full_ref_when_tag_has_same_short_name() {
     let fixture = RepoFixture::init(false);
     fixture.commit_file("tracked.txt", b"base\n", "base");
@@ -348,6 +381,38 @@ fn git_head_branch_uses_symbolic_full_ref_when_tag_has_same_short_name() {
             .as_deref(),
         Some("topic")
     );
+}
+
+#[test]
+fn git_head_branch_rejects_symbolic_refs_outside_local_branches() {
+    let fixture = RepoFixture::init(false);
+    let commit = fixture.commit_file("tracked.txt", b"base\n", "base");
+    successful_git(&fixture, &["tag", "tag-only", commit.as_ref()]);
+    successful_git(&fixture, &["symbolic-ref", "HEAD", "refs/tags/tag-only"]);
+
+    assert!(fixture.cli.head_branch(fixture.dir.path()).is_err());
+}
+
+#[test]
+fn git_unborn_head_has_no_commit_or_tree() {
+    let directory = tempfile::tempdir().expect("create empty repository");
+    let (mut command, _global_config) = git_env::isolated_git_command(
+        "git",
+        directory.path(),
+        ["init", "--quiet", "--initial-branch=main"],
+        &[],
+    )
+    .expect("construct isolated git init command");
+    let output = command.output().expect("initialize empty repository");
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli = GitCli::open(directory.path()).expect("open empty repository");
+
+    assert_eq!(cli.head_commit(directory.path()).unwrap(), None);
+    assert_eq!(cli.head_tree(directory.path()).unwrap(), None);
 }
 
 #[test]
@@ -486,6 +551,58 @@ fn git_update_ref_cas_rejects_non_refs_and_symbolic_refs() {
 }
 
 #[test]
+fn git_update_ref_cas_rejects_origs_head_without_creating_it() {
+    let fixture = RepoFixture::init(false);
+    let commit = fixture.commit_file("tracked.txt", b"base\n", "base");
+
+    assert!(fixture
+        .cli
+        .update_ref_cas("ORIG_HEAD", &commit, None)
+        .is_err());
+    assert!(!fixture.dir.path().join(".git/ORIG_HEAD").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_update_ref_cas_does_not_dereference_a_ref_swapped_to_symref() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = RepoFixture::init(false);
+    let original = fixture.commit_file("tracked.txt", b"original\n", "original");
+    let replacement = fixture.commit_file("tracked.txt", b"replacement\n", "replacement");
+    let alias = "refs/heads/racing-alias";
+    let other = "refs/heads/untouched";
+    successful_git(&fixture, &["update-ref", alias, original.as_ref()]);
+    successful_git(&fixture, &["update-ref", other, original.as_ref()]);
+
+    let wrapper_dir = tempfile::tempdir().expect("create git wrapper directory");
+    let wrapper = wrapper_dir.path().join("git-swap-ref-to-symref");
+    let marker = wrapper_dir.path().join("swapped");
+    let delegate = shell_quote(&fixture.cli.git_bin);
+    let marker = shell_quote(&marker);
+    let script = format!(
+        "#!/bin/sh\nsaw_update_ref=0\nsaw_alias=0\nfor arg in \"$@\"; do\n  [ \"$arg\" = update-ref ] && saw_update_ref=1\n  [ \"$arg\" = '{alias}' ] && saw_alias=1\ndone\nif [ \"$saw_update_ref\" = 1 ] && [ \"$saw_alias\" = 1 ] && [ ! -e '{marker}' ]; then\n  '{delegate}' update-ref -d '{alias}' '{original}' && '{delegate}' symbolic-ref '{alias}' '{other}' && : > '{marker}'\nfi\nexec '{delegate}' \"$@\"\n"
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).unwrap();
+    let cli = GitCli {
+        repo_dir: fixture.dir.path().to_path_buf(),
+        git_bin: wrapper,
+    };
+
+    let update = cli.update_ref_cas(alias, &replacement, Some(&original));
+    assert!(
+        matches!(&update, Ok(true) | Err(_)),
+        "unexpected update result: {update:?}"
+    );
+
+    assert_eq!(fixture.cli.for_each_ref(other).unwrap()[0].1, original);
+    assert!(fs::read_to_string(wrapper_dir.path().join("swapped")).is_ok());
+}
+
+#[test]
 fn git_update_ref_cas_concurrent_create_has_exactly_one_winner() {
     let fixture = RepoFixture::init(false);
     fixture.commit_file("tracked.txt", b"initial\n", "initial");
@@ -552,6 +669,17 @@ fn git_read_blob_at_commit_ignores_worktree_edits() {
             .read_blob_at(&commit, "tracked.txt")
             .expect("read original commit after index staging"),
         Some(b"committed bytes\n".to_vec())
+    );
+}
+
+#[test]
+fn git_read_blob_at_missing_path_returns_none() {
+    let fixture = RepoFixture::init(false);
+    let commit = fixture.commit_file("tracked.txt", b"committed bytes\n", "base");
+
+    assert_eq!(
+        fixture.cli.read_blob_at(&commit, "missing.txt").unwrap(),
+        None
     );
 }
 
@@ -693,9 +821,11 @@ fn git_tracked_file_baseline_reads_worktree_bytes_without_filters() {
     };
 
     set_config("filter.probe.clean", &clean);
-    assert!(raw_git(&fixture, &["add", "--", "tracked.txt"])
-        .status
-        .success());
+    assert!(
+        raw_git(&fixture, &["add", "--renormalize", "--", "tracked.txt"])
+            .status
+            .success()
+    );
     assert_control_ran(&clean_marker, "clean-probe");
     fs::write(&clean_marker, b"").unwrap();
 
@@ -708,7 +838,7 @@ fn git_tracked_file_baseline_reads_worktree_bytes_without_filters() {
     fs::write(&smudge_marker, b"").unwrap();
 
     set_config("filter.probe.process", &process);
-    let _process_control = raw_git(&fixture, &["add", "--", "tracked.txt"]);
+    let _process_control = raw_git(&fixture, &["add", "--renormalize", "--", "tracked.txt"]);
     assert_control_ran(&process_marker, "process-probe");
     fs::write(&process_marker, b"").unwrap();
     assert!(raw_git(
@@ -832,6 +962,16 @@ fn git_commit_is_ancestor_detects_descendant_and_non_descendant() {
     assert!(!fixture.cli.commit_is_ancestor(&descendant, &launch));
 }
 
+#[test]
+fn git_commit_is_ancestor_returns_false_for_missing_commits_in_both_directions() {
+    let fixture = RepoFixture::init(false);
+    let existing = fixture.commit_file("tracked.txt", b"present\n", "present");
+    let missing = CommitId::from("0000000000000000000000000000000000000000");
+
+    assert!(!fixture.cli.commit_is_ancestor(&missing, &existing));
+    assert!(!fixture.cli.commit_is_ancestor(&existing, &missing));
+}
+
 #[cfg(unix)]
 #[test]
 fn git_tracked_file_baseline_preserves_executable_and_symlink_modes() {
@@ -868,6 +1008,29 @@ fn git_tracked_file_baseline_preserves_executable_and_symlink_modes() {
     assert_eq!(symlink.digest, raw_bytes_digest(b"target-name"));
 }
 
+#[cfg(unix)]
+#[test]
+fn git_tracked_file_baseline_detects_executable_mode_changed_after_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = RepoFixture::init(false);
+    fixture.commit_file("tracked.txt", b"#!/bin/sh\nexit 0\n", "tracked");
+    let path = fixture.dir.path().join("tracked.txt");
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).unwrap();
+
+    let baseline = fixture
+        .cli
+        .tracked_file_baseline(fixture.dir.path())
+        .expect("read changed executable mode");
+    let tracked = baseline
+        .iter()
+        .find(|file| file.path == "tracked.txt")
+        .unwrap();
+    assert_eq!(tracked.mode, 0o100755);
+}
+
 #[test]
 fn git_tracked_file_baseline_rejects_gitlinks_unmerged_missing_and_directory_paths() {
     let gitlink = RepoFixture::init(false);
@@ -882,6 +1045,12 @@ fn git_tracked_file_baseline_rejects_gitlinks_unmerged_missing_and_directory_pat
             &format!("160000,{},submodule", commit.as_ref()),
         ],
     );
+    assert!(gitlink
+        .cli
+        .tracked_file_baseline(gitlink.dir.path())
+        .is_err());
+    fs::remove_dir(gitlink.dir.path().join("submodule")).unwrap();
+    fs::write(gitlink.dir.path().join("submodule"), b"ordinary file\n").unwrap();
     assert!(gitlink
         .cli
         .tracked_file_baseline(gitlink.dir.path())
@@ -915,4 +1084,54 @@ fn git_tracked_file_baseline_rejects_gitlinks_unmerged_missing_and_directory_pat
         .cli
         .tracked_file_baseline(directory.dir.path())
         .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_cli_retries_etxtbsy_for_raw_and_input_commands() {
+    for use_input in [false, true] {
+        let fixture = RepoFixture::init(false);
+        fixture.commit_file("tracked.txt", b"content\n", "tracked");
+        let wrapper_dir = tempfile::tempdir().expect("create git wrapper directory");
+        let wrapper = write_fake_git(
+            wrapper_dir.path(),
+            &format!("exec '{}' \"$@\"", shell_quote(&fixture.cli.git_bin)),
+        );
+        let cli = GitCli {
+            repo_dir: fixture.dir.path().to_path_buf(),
+            git_bin: wrapper.clone(),
+        };
+        let marker = wrapper_dir.path().join("writer-open");
+        let mut writer = Command::new("sh")
+            .args(["-c", "exec 9>>\"$1\"; : >\"$2\"; sleep 0.045", "sh"])
+            .arg(&wrapper)
+            .arg(&marker)
+            .spawn()
+            .expect("start process holding a write descriptor");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(marker.exists(), "writer did not acquire its descriptor");
+
+        if use_input {
+            cli.blob_manifest_hash(
+                "fixture".into(),
+                &[("tracked.txt".into(), PathBuf::from("tracked.txt"))],
+            )
+            .expect("run stdin-backed hash-object after ETXTBSY retry");
+        } else {
+            cli.for_each_ref("refs/heads")
+                .expect("run output-backed for-each-ref after ETXTBSY retry");
+        }
+        assert!(writer
+            .wait()
+            .expect("wait for write descriptor holder")
+            .success());
+    }
+}
+
+#[cfg(unix)]
+fn shell_quote(path: &Path) -> String {
+    path.to_string_lossy().replace('\'', "'\\''")
 }

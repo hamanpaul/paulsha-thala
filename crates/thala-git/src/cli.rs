@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+#[cfg(unix)]
 const ETXTBSY_RAW_OS_ERROR: i32 = 26;
 const SPAWN_ATTEMPTS: usize = 5;
 
@@ -181,10 +182,7 @@ impl GitCli {
 fn with_etxtbsy_retry<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for attempt in 1..=SPAWN_ATTEMPTS {
         match spawn() {
-            Err(error)
-                if error.raw_os_error() == Some(ETXTBSY_RAW_OS_ERROR)
-                    && attempt < SPAWN_ATTEMPTS =>
-            {
+            Err(error) if is_etxtbsy(&error) && attempt < SPAWN_ATTEMPTS => {
                 // A concurrent fork can briefly retain a script's write fd before exec,
                 // making Linux reject this spawn with ETXTBSY. Retry only that race.
                 thread::sleep(Duration::from_millis(20));
@@ -193,6 +191,16 @@ fn with_etxtbsy_retry<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result
         }
     }
     unreachable!("the final spawn attempt returns its result")
+}
+
+#[cfg(unix)]
+fn is_etxtbsy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ETXTBSY_RAW_OS_ERROR)
+}
+
+#[cfg(not(unix))]
+fn is_etxtbsy(_error: &io::Error) -> bool {
+    false
 }
 
 fn collect_args<I, S>(args: I) -> Vec<OsString>
@@ -229,7 +237,9 @@ mod tests {
     use std::cell::Cell;
     use std::io;
 
-    use super::{version_is_supported, with_etxtbsy_retry, SPAWN_ATTEMPTS};
+    #[cfg(unix)]
+    use super::SPAWN_ATTEMPTS;
+    use super::{version_is_supported, with_etxtbsy_retry};
 
     #[test]
     fn spawn_retry_only_retries_etxtbsy_and_is_bounded() {
@@ -240,7 +250,10 @@ mod tests {
         })
         .expect_err("repeated ETXTBSY should eventually be returned");
         assert_eq!(error.raw_os_error(), Some(26));
+        #[cfg(unix)]
         assert_eq!(attempts.get(), SPAWN_ATTEMPTS);
+        #[cfg(not(unix))]
+        assert_eq!(attempts.get(), 1);
 
         let attempts = Cell::new(0);
         let error = with_etxtbsy_retry(|| {

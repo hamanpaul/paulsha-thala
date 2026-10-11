@@ -242,6 +242,12 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::Path;
 
+    #[cfg(unix)]
+    fn owner_id(path: &Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().uid().to_string()
+    }
+
     #[test]
     fn isolated_git_command_removes_every_inherited_git_routing_variable() {
         let temp = tempfile::tempdir().expect("create isolated test directory");
@@ -331,5 +337,69 @@ mod tests {
                 0o555
             );
         }
+    }
+
+    #[test]
+    fn isolation_validation_rejects_nonempty_directory() {
+        let temp = tempfile::tempdir().expect("create validation root");
+        let directory = temp.path().join("hooks");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("hook"), b"unexpected").unwrap();
+        #[cfg(unix)]
+        let owner = owner_id(&directory);
+        #[cfg(not(unix))]
+        let owner = "unused".to_owned();
+
+        assert!(super::validate_directory(&directory, 0o700, true, &owner).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolation_validation_rejects_wrong_owner() {
+        let temp = tempfile::tempdir().expect("create validation root");
+        let directory = temp.path().join("hooks");
+        std::fs::create_dir(&directory).unwrap();
+        let actual = owner_id(&directory).parse::<u32>().unwrap();
+        let other = if actual == u32::MAX {
+            actual - 1
+        } else {
+            actual + 1
+        };
+
+        assert!(super::validate_directory(&directory, 0o700, true, &other.to_string()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolation_validation_repairs_wrong_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("create validation root");
+        let directory = temp.path().join("hooks");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let owner = owner_id(&directory);
+
+        super::validate_directory(&directory, 0o555, true, &owner).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolation_validation_rejects_symlink_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("create validation root");
+        let target = temp.path().join("target");
+        let link = temp.path().join("hooks");
+        std::fs::create_dir(&target).unwrap();
+        symlink(&target, &link).unwrap();
+        let owner = owner_id(&target);
+
+        assert!(super::validate_directory(&link, 0o555, true, &owner).is_err());
     }
 }

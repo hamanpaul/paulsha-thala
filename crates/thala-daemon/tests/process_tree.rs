@@ -605,12 +605,14 @@ fn linux_c8_reused_leader_with_old_tree_port_stays_alive_and_is_never_signalled(
 #[cfg(unix)]
 #[test]
 fn linux_s11_2_setpgid_child_keeps_tree_alive_and_is_killed() {
+    let nonce = format!("setpgid-child-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
     let child = thala_daemon::platform::unix::spawn_in_new_session(
         "sh",
         &[
             "-c",
             "python3 -c 'import os,time; os.setpgid(0, 0); time.sleep(30)' & wait",
-            "--thala-nonce=test-nonce",
+            &nonce_argument,
         ],
     )
     .unwrap();
@@ -622,7 +624,7 @@ fn linux_s11_2_setpgid_child_keeps_tree_alive_and_is_killed() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() >= 1);
-    thala_daemon::platform::unix::kill_session(pid, "test-nonce", 1).unwrap();
+    thala_daemon::platform::unix::kill_session(pid, &nonce, 1).unwrap();
     let _ = common::wait_for_child(child, std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(
         thala_daemon::platform::unix::session_member_count(pid).unwrap(),
@@ -1212,13 +1214,11 @@ fn linux_s11_2_daemon_pty_death_does_not_hup_detached_job() {
 #[cfg(unix)]
 #[test]
 fn c8_harvest_never_while_tree_alive() {
+    let nonce = format!("c8-harvest-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
     let child = thala_daemon::platform::unix::spawn_in_new_session(
         "sh",
-        &[
-            "-c",
-            "sleep 30 & child=$!; exit 0",
-            "--thala-nonce=test-nonce",
-        ],
+        &["-c", "sleep 30 & child=$!; exit 0", &nonce_argument],
     )
     .unwrap();
     let pid = child.id();
@@ -1289,12 +1289,21 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
     let name = format!("Local\\thala-test-descendants-{}", std::process::id());
     let job = thala_daemon::platform::windows_job::create_named_job_object(&name).unwrap();
     let pid_file = runtime.root.path().join("job-child.pid");
+    let assigned_file = runtime.root.path().join("job-assigned");
+    let stderr_file = runtime.root.path().join("job-child.stderr");
     let mut environment = common::runtime_shell_environment(&runtime);
     environment.insert(
         "THALA_CHILD_PID_FILE".into(),
         pid_file.to_string_lossy().into_owned(),
     );
-    let script = "$ErrorActionPreference='Stop'; Start-Sleep -Milliseconds 500; $grandchild=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -PassThru; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString()); Start-Sleep -Seconds 30";
+    environment.insert(
+        "THALA_JOB_ASSIGNED_FILE".into(),
+        assigned_file.to_string_lossy().into_owned(),
+    );
+    // Sync point: the grandchild is started only after the test has put the child into
+    // `job` (the test creates `assigned_file` right after assign_process_id succeeds).
+    // A grandchild created before that would escape the job and never be listed in it.
+    let script = "$ErrorActionPreference='Stop'; $deadline=[DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath $env:THALA_JOB_ASSIGNED_FILE)) { if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine('timed out waiting for job assignment: ' + $env:THALA_JOB_ASSIGNED_FILE); exit 3 }; Start-Sleep -Milliseconds 20 }; $grandchild=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -PassThru; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString()); Start-Sleep -Seconds 30";
     let child = std::process::Command::new(&config.powershell_bin)
         .args([
             "-NoLogo",
@@ -1307,16 +1316,26 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         .envs(&environment)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&stderr_file).unwrap())
         .spawn()
         .unwrap();
     thala_daemon::platform::windows_job::assign_process_id(child.id(), &job).unwrap();
+    std::fs::write(&assigned_file, "assigned").unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !pid_file.is_file() && std::time::Instant::now() < deadline {
+    // Set-Content creates the file before it writes the record, so existence alone can observe
+    // an empty file; wait until the record contains the `pid|parent` separator.
+    let pid_record = loop {
+        let record = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if record.contains('|') || std::time::Instant::now() >= deadline {
+            break record;
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(pid_file.is_file(), "PowerShell did not start its child");
-    let pid_record = std::fs::read_to_string(&pid_file).unwrap();
+    };
+    assert!(
+        pid_record.contains('|'),
+        "PowerShell did not start its child; stderr={}; pid_file_content={pid_record:?}",
+        std::fs::read_to_string(&stderr_file).unwrap_or_default()
+    );
     let (grandchild, grandchild_parent) = pid_record
         .split_once('|')
         .unwrap_or_else(|| panic!("invalid child PID record: {pid_record:?}"));

@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -67,6 +67,75 @@ impl GitCli {
             Ok(output)
         } else {
             Err(self.command_error(args, &output.stderr))
+        }
+    }
+
+    /// Run a Git command with a caller supplied deadline.
+    pub fn run_with_timeout<I, S>(&self, args: I, timeout: Duration) -> Result<Output, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args = collect_args(args);
+        let (mut command, _global_config) = self.command(&args, &[])?;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child =
+            with_etxtbsy_retry(|| command.spawn()).map_err(|error| GitCliError::Command {
+                command: self.command_label(&args),
+                stderr: error.to_string(),
+            })?;
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let output =
+                        child
+                            .wait_with_output()
+                            .map_err(|error| GitCliError::Command {
+                                command: self.command_label(&args),
+                                stderr: error.to_string(),
+                            })?;
+                    return if output.status.success() {
+                        Ok(output)
+                    } else {
+                        Err(self.command_error(args, &output.stderr))
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    terminate_timed_child(&mut child);
+                    return Err(GitCliError::Command {
+                        command: self.command_label(&args),
+                        stderr: error.to_string(),
+                    });
+                }
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                terminate_timed_child(&mut child);
+                let output = child
+                    .wait_with_output()
+                    .map_err(|error| GitCliError::Command {
+                        command: self.command_label(&args),
+                        stderr: error.to_string(),
+                    })?;
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(GitCliError::Command {
+                    command: self.command_label(&args),
+                    stderr: format!(
+                        "timed out after {} ms{}{}",
+                        timeout.as_millis(),
+                        if stderr.is_empty() { "" } else { ": " },
+                        stderr.trim()
+                    ),
+                });
+            }
+            thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
         }
     }
 
@@ -176,6 +245,28 @@ impl GitCli {
             .collect::<Vec<_>>()
             .join(" ");
         format!("{} {rendered}", self.git_bin.display())
+    }
+}
+
+fn terminate_timed_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let process_group = format!("-{}", child.id());
+        let group_killed = Command::new("/bin/kill")
+            .args(["-KILL", "--", process_group.as_str()])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !group_killed {
+            let _ = child.kill();
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = child.kill();
     }
 }
 

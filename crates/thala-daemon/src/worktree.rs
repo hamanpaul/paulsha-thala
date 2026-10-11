@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension};
 use thala_domain::digest::Digest;
@@ -17,6 +20,7 @@ use thala_store::connection::StoreError;
 use thala_store::write::{append_worktree_event, insert_worktree_intent, record_launch_refusals};
 
 const MAX_CONSECUTIVE_ADD_FAILURES: u8 = 3;
+const WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(600);
 static ADD_FAILURES: OnceLock<Mutex<BTreeMap<String, u8>>> = OnceLock::new();
 static ISOLATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +56,32 @@ pub fn ensure_worktree_created(
 
     let (canonical_root, target) =
         canonical_managed_target(Path::new(&config.paths.worktree_root), &intent.path)?;
+    let existing = load_worktree_record(connection, intent)?;
+    let git = GitCli::open(PathBuf::from(&config.repo_dir)).map_err(git_io)?;
+    if existing.is_none() {
+        let registered = matching_git_worktree(&git, &target)?;
+        let target_is_directory = match fs::symlink_metadata(&target) {
+            Ok(metadata) => metadata.is_dir() && !metadata.file_type().is_symlink(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if registered.is_some() || target_is_directory {
+            let mut detail =
+                "worktree target already exists without an intent for this job attempt".to_owned();
+            if target_is_directory {
+                if let Err(error) = isolate_partial_directory(
+                    Path::new(&config.paths.isolation_root),
+                    &target,
+                    &intent.id.0,
+                ) {
+                    detail.push_str(&format!("; collision isolation failed: {error}"));
+                }
+            }
+            report_worktree_problem(connection, job, intent, &detail, diagnostics, doctor)?;
+            return Ok(None);
+        }
+    }
+
     let job_owner = match owner_for_job(config, job, isolation) {
         Ok(owner) => owner,
         Err(detail) => {
@@ -69,7 +99,6 @@ pub fn ensure_worktree_created(
         }
     };
 
-    let existing = load_worktree_record(connection, intent)?;
     let (record, inserted_intent) = if let Some(existing) = existing {
         if existing.is_deleted() {
             return Err(io::Error::new(
@@ -92,20 +121,24 @@ pub fn ensure_worktree_created(
         crate::crash_point::crash_point(crate::crash_point::CrashPoint::WorktreeAfterIntent);
     }
 
-    let git = GitCli::open(PathBuf::from(&config.repo_dir)).map_err(git_io)?;
-    let (checkout_argument, checkout) = checkout_for_intent(&git, intent, checkout)?;
+    let (checkout_argument, expected_checkout) = checkout_for_intent(&git, intent, checkout)?;
     let listed = matching_git_worktree(&git, &target)?;
     let already_created = record.is_created();
 
     let git_record = if already_created {
         match listed {
-            Some(record) if worktree_record_matches(&record, &checkout) => record,
+            Some(record)
+                if worktree_checkout_complete(&git, &target, &record, &expected_checkout)
+                    .unwrap_or(false) =>
+            {
+                record
+            }
             _ => {
                 report_worktree_problem(
                     connection,
                     job,
                     intent,
-                    "Created worktree is missing or does not match its detached checkout",
+                    "Created worktree is missing, locked, incomplete, or does not match its detached checkout",
                     diagnostics,
                     doctor,
                 )?;
@@ -113,12 +146,13 @@ pub fn ensure_worktree_created(
             }
         }
     } else if let Some(record) = listed {
-        if !worktree_record_matches(&record, &checkout) {
+        if !worktree_checkout_complete(&git, &target, &record, &expected_checkout).unwrap_or(false)
+        {
             report_worktree_problem(
                 connection,
                 job,
                 intent,
-                "existing Git worktree does not match the intended detached checkout",
+                "existing Git worktree is locked, incomplete, or does not match the intended detached checkout",
                 diagnostics,
                 doctor,
             )?;
@@ -139,17 +173,43 @@ pub fn ensure_worktree_created(
             return Ok(None);
         }
         prepare_target_parent(&canonical_root, &target)?;
-        match git.worktree_add(&target, &checkout_argument, None) {
-            Ok(()) => {
+        let target_argument = target.to_string_lossy().replace('\\', "/");
+        let checkout_argument = checkout_argument.to_string();
+        match git.run_with_timeout(
+            [
+                "worktree",
+                "add",
+                "--detach",
+                target_argument.as_str(),
+                checkout_argument.as_str(),
+            ],
+            WORKTREE_ADD_TIMEOUT,
+        ) {
+            Ok(_) => {
                 crate::crash_point::crash_point(crate::crash_point::CrashPoint::WorktreeAfterAdd);
                 clear_add_failures(&intent.id.0);
                 match matching_git_worktree(&git, &target)? {
-                    Some(record) if worktree_record_matches(&record, &checkout) => record,
+                    Some(record)
+                        if worktree_checkout_complete(
+                            &git,
+                            &target,
+                            &record,
+                            &expected_checkout,
+                        )
+                        .unwrap_or(false) =>
+                    {
+                        record
+                    }
                     _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "git worktree add succeeded but the detached worktree was not listed",
-                        ));
+                        report_worktree_problem(
+                            connection,
+                            job,
+                            intent,
+                            "git worktree add returned but the detached checkout is not complete",
+                            diagnostics,
+                            doctor,
+                        )?;
+                        return Ok(None);
                     }
                 }
             }
@@ -197,9 +257,13 @@ pub fn ensure_worktree_created(
     let baseline = match git.tracked_file_baseline(&target) {
         Ok(baseline) => baseline,
         Err(error) => {
-            let detail = format!("checkout baseline unavailable: {error}");
+            let detail = if error.to_string().contains("gitlink") {
+                "tracked tree 含 gitlink，M3 不支援（m3-wp5-r1-rulings (a)）".to_owned()
+            } else {
+                format!("checkout baseline unavailable: {error}")
+            };
             diagnostics.push(Diagnostic::ResourcePolicy(format!(
-                "worktree baseline 建立失敗：{error}"
+                "worktree baseline 建立失敗：{detail}"
             )));
             doctor.push(DoctorEntry {
                 kind: DoctorKind::WorktreeAddFailed,
@@ -214,7 +278,11 @@ pub fn ensure_worktree_created(
     let digest = Digest::of(&baseline);
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", intent.job.job, intent.job.attempt));
-    crate::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)?;
+    write_baseline_atomic(
+        &runtime_dir.join("baseline.json"),
+        &baseline,
+        config.core_uid,
+    )?;
     Ok(Some(digest))
 }
 
@@ -351,6 +419,10 @@ fn canonical_managed_target(root: &Path, requested: &str) -> io::Result<(PathBuf
     let requested = PathBuf::from(requested);
     let candidate = if requested.is_absolute() {
         requested
+    } else if requested.starts_with(root) {
+        // `worktree_intent_for` stores `<root>/<claim>/<job>/<attempt>` already.
+        // Resolve it from the daemon working directory instead of prefixing root twice.
+        requested
     } else {
         root.join(requested)
     };
@@ -460,11 +532,16 @@ fn matching_git_worktree(
     target: &Path,
 ) -> io::Result<Option<thala_git::worktree::GitWorktreeRecord>> {
     for record in git.worktree_list().map_err(git_io)? {
-        if crate::config::canonical_paths_match(Path::new(&record.path), target) {
+        if worktree_path_matches(&record.path, target) {
             return Ok(Some(record));
         }
     }
     Ok(None)
+}
+
+/// Match Git's rendered path to a filesystem path using the daemon's canonical path contract.
+pub fn worktree_path_matches(git_path: &str, target: &Path) -> bool {
+    crate::config::canonical_paths_match(Path::new(git_path), target)
 }
 
 fn worktree_record_matches(
@@ -473,8 +550,113 @@ fn worktree_record_matches(
 ) -> bool {
     record.head.as_ref() == Some(checkout)
         && record.detached
+        && !record.locked
         && !record.prunable
         && record.branch.is_none()
+}
+
+fn worktree_checkout_complete(
+    git: &GitCli,
+    worktree: &Path,
+    record: &thala_git::worktree::GitWorktreeRecord,
+    checkout: &CommitId,
+) -> Result<bool, GitCliError> {
+    if !worktree_record_matches(record, checkout) {
+        return Ok(false);
+    }
+    let admin = worktree_admin_dir(worktree)
+        .map_err(|error| GitCliError::Parse(format!("invalid worktree Git directory: {error}")))?;
+    let index = admin.join("index");
+    match fs::symlink_metadata(&index) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(GitCliError::Parse(error.to_string())),
+    }
+    match fs::symlink_metadata(admin.join("index.lock")) {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(GitCliError::Parse(error.to_string())),
+    }
+
+    let worktree_argument = worktree.to_string_lossy().replace('\\', "/");
+    let index_tree = git.run_with_timeout(
+        ["-C", worktree_argument.as_str(), "write-tree"],
+        WORKTREE_ADD_TIMEOUT,
+    )?;
+    let index_tree = std::str::from_utf8(&index_tree.stdout)
+        .map_err(|error| GitCliError::Parse(format!("index tree is not UTF-8: {error}")))?
+        .trim();
+    let Some(head_tree) = git.head_tree(worktree)? else {
+        return Ok(false);
+    };
+    if index_tree != head_tree.as_ref() {
+        return Ok(false);
+    }
+
+    let tracked = git.run_with_timeout(
+        [
+            "-C",
+            worktree_argument.as_str(),
+            "ls-files",
+            "--stage",
+            "-z",
+        ],
+        WORKTREE_ADD_TIMEOUT,
+    )?;
+    for entry in tracked
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            return Err(GitCliError::Parse(
+                "ls-files --stage record has no path separator".into(),
+            ));
+        };
+        let header = std::str::from_utf8(&entry[..tab])
+            .map_err(|error| GitCliError::Parse(format!("index metadata is not UTF-8: {error}")))?;
+        let mut fields = header.split_ascii_whitespace();
+        let mode = fields.next().unwrap_or_default();
+        let _object = fields
+            .next()
+            .ok_or_else(|| GitCliError::Parse("ls-files --stage record has no object id".into()))?;
+        let stage = fields
+            .next()
+            .and_then(|stage| stage.parse::<u8>().ok())
+            .ok_or_else(|| GitCliError::Parse("ls-files returned an invalid stage".into()))?;
+        if stage != 0 {
+            return Ok(false);
+        }
+        if mode == "160000" {
+            continue;
+        }
+        if !matches!(mode, "100644" | "100755" | "120000") {
+            return Ok(false);
+        }
+        let path = std::str::from_utf8(&entry[tab + 1..])
+            .map_err(|error| GitCliError::Parse(format!("tracked path is not UTF-8: {error}")))?;
+        let relative = Path::new(path);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+        {
+            return Ok(false);
+        }
+        let full_path = worktree.join(relative);
+        let metadata = match fs::symlink_metadata(&full_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(GitCliError::Parse(error.to_string())),
+        };
+        if (mode == "120000") != metadata.file_type().is_symlink()
+            || (mode != "120000" && !metadata.is_file())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn checkout_for_intent(
@@ -499,6 +681,50 @@ fn checkout_for_intent(
     // GitCli's checkout parameter is a CommitId wrapper around an argv string. Passing the
     // verified full ref here preserves the §10.1 ShipCandidate `--detach <temp_ref>` contract.
     Ok((CommitId::from(temp_ref), commit))
+}
+
+fn write_baseline_atomic<T: serde::Serialize>(
+    path: &Path,
+    baseline: &T,
+    core_uid: Option<(u32, u32)>,
+) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = core_uid;
+    #[cfg(unix)]
+    if let Some((_, core_gid)) = core_uid {
+        if crate::platform::unix::is_root() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            let parent = path.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "baseline path has no parent")
+            })?;
+            let metadata = fs::symlink_metadata(parent)?;
+            if metadata.file_type().is_symlink()
+                || !metadata.is_dir()
+                || metadata.uid() != 0
+                || metadata.gid() != core_gid
+                || metadata.permissions().mode() & 0o777 != 0o750
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "baseline runtime directory must be root:core mode 0750",
+                ));
+            }
+
+            let temporary = crate::envelope_io::write_json_temporary(path, baseline)?;
+            let result = (|| {
+                crate::platform::unix::set_owner(&temporary, 0, core_gid)?;
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o640))?;
+                File::open(&temporary)?.sync_all()?;
+                crate::envelope_io::rename_json_temporary(&temporary, path)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temporary);
+            }
+            return result;
+        }
+    }
+    crate::envelope_io::write_json_atomic(path, baseline)
 }
 
 fn isolate_partial_directory(root: &Path, target: &Path, id: &str) -> io::Result<()> {
@@ -786,7 +1012,6 @@ fn common_git_dir(repo: &Path) -> io::Result<PathBuf> {
     common_dir.canonicalize()
 }
 
-#[cfg(unix)]
 fn worktree_admin_dir(worktree: &Path) -> io::Result<PathBuf> {
     let contents = fs::read_to_string(worktree.join(".git"))?;
     let value = contents.trim().strip_prefix("gitdir: ").ok_or_else(|| {

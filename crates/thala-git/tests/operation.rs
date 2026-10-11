@@ -179,6 +179,27 @@ fn git_resync_clean_conflict_and_drift() {
         b"ONE\ntwo\nthree\nfour\nfive\n",
         "target contains partial source patch",
     );
+    assert!(matches!(
+        drift.cli.execute(&resync_operation(&source, &target)).unwrap(),
+        GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected { code, .. },
+            ..
+        } if code == "resync-diff-drift"
+    ));
+}
+
+#[test]
+fn git_resync_drift_with_child_candidate_creates_no_ref() {
+    let mut drift = RepoFixture::init(false);
+    let base = drift.commit_file("src.txt", b"one\ntwo\nthree\nfour\nfive\n", "base");
+    let source = candidate_branch(&drift, &base, "candidate", b"ONE\ntwo\nthree\nfour\nFIVE\n");
+    let output = git(&drift, &["switch", "main"]);
+    assert!(output.status.success());
+    let target = drift.commit_file(
+        "src.txt",
+        b"ONE\ntwo\nthree\nfour\nfive\n",
+        "target contains partial source patch",
+    );
     let preview = drift
         .cli
         .resync_preview(&source, &target)

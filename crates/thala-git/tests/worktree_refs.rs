@@ -254,12 +254,22 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
     let checkout = fixture.commit_file("tracked.txt", b"base\n", "base");
     let parent = tempfile::tempdir().expect("create worktree parent");
     let detached_path = parent.path().join("detached");
+    let no_reason_path = parent.path().join("no-reason-lock");
+    let unlocked_path = parent.path().join("unlocked");
     let prunable_path = parent.path().join("prunable");
 
     fixture
         .cli
         .worktree_add(&detached_path, &checkout, None)
         .expect("add detached worktree");
+    fixture
+        .cli
+        .worktree_add(&no_reason_path, &checkout, None)
+        .expect("add worktree to lock without a reason");
+    fixture
+        .cli
+        .worktree_add(&unlocked_path, &checkout, None)
+        .expect("add unlocked worktree");
     fixture
         .cli
         .worktree_add(&prunable_path, &checkout, None)
@@ -273,6 +283,10 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
             detached_path.to_str().unwrap(),
         ],
     );
+    successful_git(
+        &fixture,
+        &["worktree", "lock", no_reason_path.to_str().unwrap()],
+    );
     fs::remove_dir_all(&prunable_path).expect("remove worktree directory without unregistering");
 
     let porcelain = successful_git(&fixture, &["worktree", "list", "--porcelain", "-z"]);
@@ -285,6 +299,7 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
     assert!(fields
         .iter()
         .any(|field| field == "locked maintenance window"));
+    assert!(fields.iter().any(|field| field == "locked"));
     assert!(fields
         .iter()
         .any(|field| field.starts_with("prunable ") && field.len() > "prunable ".len()));
@@ -295,6 +310,16 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
     assert!(detached.locked);
     assert!(!detached.prunable);
 
+    let no_reason = record(&listed, &no_reason_path);
+    assert!(no_reason.detached);
+    assert!(no_reason.locked);
+    assert!(!no_reason.prunable);
+
+    let unlocked = record(&listed, &unlocked_path);
+    assert!(unlocked.detached);
+    assert!(!unlocked.locked);
+    assert!(!unlocked.prunable);
+
     let prunable = record(&listed, &prunable_path);
     assert!(prunable.detached);
     assert!(!prunable.locked);
@@ -304,7 +329,7 @@ fn git_worktree_list_porcelain_parses_detached_and_prunable() {
         .worktree_prune()
         .expect("prune missing worktree");
     let after_prune = fixture.cli.worktree_list().expect("list after prune");
-    assert_eq!(after_prune.len(), 2);
+    assert_eq!(after_prune.len(), 4);
     assert!(!after_prune
         .iter()
         .any(|worktree| paths_match(&worktree.path, &prunable_path)));
@@ -1088,6 +1113,31 @@ fn git_tracked_file_baseline_rejects_gitlinks_unmerged_missing_and_directory_pat
 
 #[cfg(unix)]
 #[test]
+fn git_tracked_file_baseline_rejects_gitlink_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = RepoFixture::init(false);
+    let commit = fixture.commit_file("tracked.txt", b"base\n", "base");
+    let submodule = fixture.dir.path().join("submodule");
+    successful_git(
+        &fixture,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},submodule", commit.as_ref()),
+        ],
+    );
+    symlink("tracked.txt", &submodule).expect("replace gitlink path with symlink");
+
+    assert!(fixture
+        .cli
+        .tracked_file_baseline(fixture.dir.path())
+        .is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn git_cli_retries_etxtbsy_for_raw_and_input_commands() {
     for use_input in [false, true] {
         let fixture = RepoFixture::init(false);
@@ -1103,7 +1153,7 @@ fn git_cli_retries_etxtbsy_for_raw_and_input_commands() {
         };
         let marker = wrapper_dir.path().join("writer-open");
         let mut writer = Command::new("sh")
-            .args(["-c", "exec 9>>\"$1\"; : >\"$2\"; sleep 0.045", "sh"])
+            .args(["-c", "exec 9>>\"$1\"; : >\"$2\"; sleep 0.020", "sh"])
             .arg(&wrapper)
             .arg(&marker)
             .spawn()

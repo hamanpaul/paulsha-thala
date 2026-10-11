@@ -1,1 +1,379 @@
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
 
+use crate::agents::HarnessCommandTable;
+use serde::{Deserialize, Serialize};
+use thala_domain::agent::HarnessKind;
+use thala_domain::job::LaunchRecord;
+use thala_domain::persona::Persona;
+
+/// All daemon paths are supplied by the caller; library code never consults HOME.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimePaths {
+    pub state_dir: String,
+    pub state_db: String,
+    pub runtime_root: String,
+    pub worktree_root: String,
+    pub isolation_root: String,
+    pub job_home_root: String,
+    pub skill_mount_root: String,
+    pub skills_root: String,
+    pub skill_cache_root: String,
+    pub credential_source_home: String,
+    pub monitor_endpoint: String,
+}
+
+/// Fully injected daemon settings. Environment discovery belongs to bin main.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub paths: RuntimePaths,
+    pub repo_dir: String,
+    pub harness_tables: Vec<HarnessCommandTable>,
+    /// Resolved absolute harness executable paths selected by bin main.
+    #[serde(default)]
+    pub harness_executables: BTreeMap<HarnessKind, String>,
+    pub persona_uids: BTreeMap<Persona, (u32, u32)>,
+    pub core_uid: Option<(u32, u32)>,
+    pub same_uid_execution_enabled: bool,
+    pub discovery_concurrency: u32,
+    pub launch_quota_max_age_secs: u64,
+    pub job_timeout_secs: BTreeMap<Persona, u64>,
+    pub gate_timeout_secs: u64,
+    pub straggler_grace_secs: u64,
+    pub kill_grace_secs: u64,
+    pub retention_secs: u64,
+    pub tick_interval_ms: u64,
+    pub worktree_capacity: u32,
+    pub job_git_identity: (String, String),
+    pub powershell_bin: String,
+    pub inherited_env: BTreeMap<String, String>,
+    pub toolchain_executables: BTreeMap<String, String>,
+}
+
+impl RuntimePaths {
+    pub fn validate(&self) -> io::Result<()> {
+        let paths = [
+            ("state_dir", &self.state_dir),
+            ("state_db", &self.state_db),
+            ("runtime_root", &self.runtime_root),
+            ("worktree_root", &self.worktree_root),
+            ("isolation_root", &self.isolation_root),
+            ("job_home_root", &self.job_home_root),
+            ("skill_mount_root", &self.skill_mount_root),
+            ("skills_root", &self.skills_root),
+            ("skill_cache_root", &self.skill_cache_root),
+            ("credential_source_home", &self.credential_source_home),
+            ("monitor_endpoint", &self.monitor_endpoint),
+        ];
+        for (name, value) in paths {
+            if value.trim().is_empty() {
+                return Err(invalid_config(format!("paths.{name} must not be empty")));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DaemonConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        self.paths.validate()?;
+        if self.repo_dir.trim().is_empty() {
+            return Err(invalid_config("repo_dir must not be empty"));
+        }
+        for (harness, executable) in &self.harness_executables {
+            if !Path::new(executable).is_absolute() {
+                return Err(invalid_config(format!(
+                    "{harness:?} harness executable must have an absolute path"
+                )));
+            }
+        }
+        if self.discovery_concurrency == 0 || self.worktree_capacity == 0 {
+            return Err(invalid_config(
+                "discovery_concurrency and worktree_capacity must be positive",
+            ));
+        }
+        for (name, path) in &self.toolchain_executables {
+            if name.trim().is_empty() || !Path::new(path).is_absolute() {
+                return Err(invalid_config(format!(
+                    "toolchain executable {name:?} must have an absolute path"
+                )));
+            }
+        }
+        #[cfg(windows)]
+        self.validate_windows_toolchain_paths(&[])?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_for_launch(&self, launch: &LaunchRecord) -> io::Result<()> {
+        self.validate()?;
+        #[cfg(windows)]
+        {
+            let mut forbidden = vec![launch.job_home.as_str(), launch.skill_mount.as_str()];
+            if let Some(worktree) = launch.worktree_path.as_deref() {
+                forbidden.push(worktree);
+            }
+            self.validate_windows_toolchain_paths(&forbidden)?;
+        }
+        #[cfg(not(windows))]
+        let _ = launch;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn validate_windows_toolchain_paths(&self, extra_forbidden: &[&str]) -> io::Result<()> {
+        let mut forbidden = vec![
+            self.paths.job_home_root.as_str(),
+            self.paths.worktree_root.as_str(),
+            self.paths.skill_mount_root.as_str(),
+            self.paths.skills_root.as_str(),
+        ];
+        forbidden.extend(extra_forbidden.iter().copied());
+        let forbidden = forbidden
+            .into_iter()
+            .map(|path| canonicalize_for_comparison(Path::new(path)))
+            .collect::<io::Result<Vec<_>>>()?;
+
+        for (name, executable) in &self.toolchain_executables {
+            let executable = canonicalize_for_comparison(Path::new(executable))?;
+            let directory = executable.parent().ok_or_else(|| {
+                invalid_config(format!(
+                    "toolchain executable {name:?} has no parent directory"
+                ))
+            })?;
+            if has_cargo_bin_component(directory)
+                || forbidden
+                    .iter()
+                    .any(|root| windows_path_is_within(directory, root))
+            {
+                return Err(invalid_config(format!(
+                    "toolchain executable {name:?} resolves inside a forbidden job, worktree, skill, or .cargo\\bin directory"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve command-table executable overrides without reading process state.
+/// Bin main passes its environment; test fixtures pass their temporary values.
+pub fn resolve_harness_executables(
+    harness_tables: &[HarnessCommandTable],
+    environment: &BTreeMap<String, String>,
+) -> io::Result<BTreeMap<HarnessKind, String>> {
+    let path = environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    let path_ext = environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut executables = BTreeMap::new();
+    for table in harness_tables {
+        let default = match table.harness {
+            HarnessKind::Codex => "codex",
+            HarnessKind::Claude => "claude",
+            HarnessKind::Agy => "agy",
+        };
+        let requested = environment
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&table.executable_env))
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(default);
+        let resolved = resolve_executable(requested, path, path_ext)?;
+        if executables
+            .insert(table.harness, resolved.to_string_lossy().into_owned())
+            .is_some()
+        {
+            return Err(invalid_config(format!(
+                "duplicate executable configuration for {:?}",
+                table.harness
+            )));
+        }
+    }
+    Ok(executables)
+}
+
+pub(crate) fn canonical_paths_match(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let (Ok(left), Ok(right)) = (
+            canonical_windows_path_for_display(left),
+            canonical_windows_path_for_display(right),
+        ) else {
+            return false;
+        };
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
+    }
+}
+
+fn resolve_executable(requested: &str, path: &str, path_ext: &str) -> io::Result<PathBuf> {
+    let requested_path = Path::new(requested);
+    if requested_path.is_absolute() {
+        return canonical_executable(requested_path);
+    }
+    if requested_path.components().count() != 1 {
+        return Err(invalid_config(format!(
+            "harness executable must be absolute or a PATH command: {requested:?}"
+        )));
+    }
+
+    #[cfg(windows)]
+    let suffixes = {
+        let extension = requested_path.extension().and_then(|value| value.to_str());
+        if extension.is_some() {
+            vec![String::new()]
+        } else {
+            path_ext
+                .split(';')
+                .filter(|suffix| !suffix.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        }
+    };
+    #[cfg(not(windows))]
+    let suffixes = {
+        let _ = path_ext;
+        vec![String::new()]
+    };
+
+    for directory in std::env::split_paths(std::ffi::OsStr::new(path)) {
+        for suffix in &suffixes {
+            let candidate = directory.join(format!("{requested}{suffix}"));
+            if candidate.is_file() {
+                return canonical_executable(&candidate);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("harness executable was not found on PATH: {requested}"),
+    ))
+}
+
+fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if !canonical.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("harness executable is not a file: {}", path.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Load a JSON configuration without expanding or reading environment variables.
+pub fn load_config(path: impl AsRef<Path>) -> io::Result<DaemonConfig> {
+    let config: DaemonConfig = serde_json::from_reader(File::open(path)?)
+        .map_err(|error| invalid_config(error.to_string()))?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Build the conventional paths from an explicitly supplied home and data root.
+pub fn runtime_paths_from(home: &Path, data_root: &Path) -> RuntimePaths {
+    let path = |name: &str| data_root.join(name).to_string_lossy().into_owned();
+    RuntimePaths {
+        state_dir: path("state"),
+        state_db: data_root
+            .join("state/state.sqlite")
+            .to_string_lossy()
+            .into_owned(),
+        runtime_root: path("runtime"),
+        worktree_root: path("worktrees"),
+        isolation_root: path("isolation"),
+        job_home_root: path("job-homes"),
+        skill_mount_root: path("skill-mounts"),
+        skills_root: home.join(".agents/skills").to_string_lossy().into_owned(),
+        skill_cache_root: path("skill-cache"),
+        credential_source_home: home.to_string_lossy().into_owned(),
+        monitor_endpoint: data_root
+            .join("state/monitor.sock")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+fn invalid_config(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(windows)]
+fn canonicalize_for_comparison(path: &Path) -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+
+    let mut current = path;
+    let mut missing = Vec::<OsString>::new();
+    while !current.exists() {
+        let component = current.file_name().ok_or_else(|| {
+            invalid_config(format!("path cannot be canonicalized: {}", path.display()))
+        })?;
+        missing.push(component.to_owned());
+        current = current.parent().ok_or_else(|| {
+            invalid_config(format!("path cannot be canonicalized: {}", path.display()))
+        })?;
+    }
+    let mut result = current.canonicalize()?;
+    for component in missing.iter().rev() {
+        result.push(component);
+    }
+    Ok(result)
+}
+
+/// Canonicalize a Windows path for serialized evidence and environment values.
+/// Windows APIs may return extended-length `\\\\?\\` paths; those are useful
+/// internally but differ textually from equivalent paths in Cargo output.
+#[cfg(windows)]
+pub fn canonical_windows_path_for_display(path: &Path) -> io::Result<std::path::PathBuf> {
+    let canonical = canonicalize_for_comparison(path)?;
+    let value = canonical.to_string_lossy();
+    let display = if let Some(tail) = value.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{tail}")
+    } else if let Some(tail) = value.strip_prefix(r"\\?\") {
+        tail.to_owned()
+    } else {
+        value.into_owned()
+    };
+    Ok(std::path::PathBuf::from(display))
+}
+
+#[cfg(windows)]
+fn windows_path_is_within(path: &Path, root: &Path) -> bool {
+    let path = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let root = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|tail| tail.starts_with('\\'))
+}
+
+#[cfg(windows)]
+fn has_cargo_bin_component(path: &Path) -> bool {
+    let parts = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == ".cargo" && pair[1] == "bin")
+}

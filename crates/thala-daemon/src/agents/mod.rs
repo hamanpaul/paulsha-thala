@@ -1,3 +1,502 @@
 pub mod agy;
 pub mod claude;
 pub mod codex;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+#[cfg(feature = "test-support")]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use thala_domain::agent::{
+    DiscoveryRecord, FailureMarker, HarnessCommandKind, HarnessKind, SkillSupport,
+};
+#[cfg(feature = "test-support")]
+use thala_domain::agent::{DiscoverySignalKind, LoginState};
+use thala_domain::authorization::AgentModel;
+use thala_domain::digest::Digest;
+use thala_domain::job::LaunchRecord;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectedFacts {
+    pub observed_agent_model: Option<AgentModel>,
+    pub payload: Option<serde_json::Value>,
+    pub failure_markers: BTreeSet<FailureMarker>,
+    pub used_skills: Vec<(String, Digest)>,
+    pub skill_usage_reported: bool,
+    /// Parsed retry-after from the adapter; the wrapper persists this value unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_retry_after_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentError {
+    UnsupportedOption(String),
+    SkillDeliveryUnsupported,
+    UnknownPlaceholder(String),
+}
+
+impl std::fmt::Display for AgentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedOption(value) => write!(formatter, "unsupported option: {value}"),
+            Self::SkillDeliveryUnsupported => formatter.write_str("skill delivery unsupported"),
+            Self::UnknownPlaceholder(value) => write!(formatter, "unknown placeholder: {value}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+/// Adapter boundary: translates a harness protocol and never schedules workflow work.
+pub trait AgentPort {
+    fn harness(&self) -> HarnessKind;
+    fn discover(&self, table: &HarnessCommandTable, runner: &dyn CommandRunPort)
+        -> DiscoveryRecord;
+    fn launch_argv(
+        &self,
+        launch: &LaunchRecord,
+        prompt_file: &str,
+    ) -> Result<Vec<String>, AgentError>;
+    fn inspect(&self, _runtime_dir: &str) -> Option<serde_json::Value> {
+        None
+    }
+    fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts;
+    fn cancel(&self, _runtime_dir: &str) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessCommandTable {
+    pub harness: HarnessKind,
+    pub subscription: String,
+    pub executable_env: String,
+    pub commands: BTreeMap<HarnessCommandKind, Vec<String>>,
+    pub markers: Vec<(String, FailureMarker)>,
+    pub models: Vec<String>,
+    pub model_aliases: Vec<(String, String)>,
+    pub launch_argv: Vec<String>,
+    pub identity_pointer: Option<String>,
+    pub skill_support: SkillSupport,
+    pub skill_usage_reporting: bool,
+    pub credential_files: Vec<String>,
+    pub dispatch_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandOutcome {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub not_found: bool,
+}
+
+pub trait CommandRunPort {
+    fn run(
+        &self,
+        program: &str,
+        argv: &[String],
+        env: &BTreeMap<String, String>,
+        timeout_secs: u64,
+    ) -> CommandOutcome;
+}
+
+pub fn load_harness_command_table(path: impl AsRef<Path>) -> io::Result<HarnessCommandTable> {
+    let table: HarnessCommandTable = serde_json::from_reader(File::open(path)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !harness_table_free_commands_valid(&table) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "harness command table failed static checks",
+        ));
+    }
+    Ok(table)
+}
+
+pub fn load_harness_command_tables(
+    directory: impl AsRef<Path>,
+) -> io::Result<Vec<HarnessCommandTable>> {
+    let mut tables = Vec::new();
+    for harness in ["codex", "claude", "agy"] {
+        tables.push(load_harness_command_table(
+            directory.as_ref().join(format!("{harness}.json")),
+        )?);
+    }
+    Ok(tables)
+}
+
+/// Validate the safe, non-prompt command surface before a table can be loaded.
+pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
+    const ALLOWED_PLACEHOLDERS: [&str; 6] = [
+        "{model}",
+        "{prompt}",
+        "{home}",
+        "{worktree}",
+        "{skills}",
+        "{payload}",
+    ];
+    if table.launch_argv.is_empty()
+        || !table
+            .launch_argv
+            .iter()
+            .any(|part| part.contains("{model}"))
+        || table.launch_argv.iter().any(|part| {
+            let mut rest = part.as_str();
+            while let Some(open) = rest.find('{') {
+                rest = &rest[open..];
+                let Some(close) = rest.find('}') else {
+                    return true;
+                };
+                if !ALLOWED_PLACEHOLDERS.contains(&&rest[..=close]) {
+                    return true;
+                }
+                rest = &rest[close + 1..];
+            }
+            false
+        })
+    {
+        return false;
+    }
+
+    let forbidden: &[&str] = match table.harness {
+        HarnessKind::Codex => &["exec", "e", "review"],
+        HarnessKind::Claude => &["-p", "--print", "--prompt"],
+        HarnessKind::Agy => &["-p", "--print", "--prompt"],
+    };
+    let launch_tokens = table
+        .launch_argv
+        .iter()
+        .filter(|part| !part.contains('{'))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for kind in [
+        HarnessCommandKind::Version,
+        HarnessCommandKind::LoginStatus,
+        HarnessCommandKind::FreeQuota,
+    ] {
+        let Some(argv) = table.commands.get(&kind) else {
+            continue;
+        };
+        if argv.is_empty() || argv.iter().any(|part| part.contains('{')) {
+            return false;
+        }
+        for part in argv {
+            let lower = part.to_ascii_lowercase();
+            let normalized = lower.split_once('=').map_or(lower.as_str(), |(key, _)| key);
+            if is_forbidden_flag(&lower, forbidden) || launch_tokens.contains(part) {
+                return false;
+            }
+            if forbidden.contains(&normalized) || !safe_free_argument(part) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_forbidden_flag(argument: &str, forbidden: &[&str]) -> bool {
+    forbidden.iter().any(|flag| {
+        argument == *flag
+            || (flag.starts_with('-')
+                && !flag.starts_with("--")
+                && argument.starts_with(flag)
+                && argument.len() > flag.len())
+    })
+}
+
+fn safe_free_argument(argument: &str) -> bool {
+    const SAFE_WORDS: [&str; 7] = [
+        "login", "status", "auth", "whoami", "usage", "limits", "version",
+    ];
+    if SAFE_WORDS.contains(&argument) {
+        return true;
+    }
+    let Some(value) = argument.strip_prefix('-') else {
+        return false;
+    };
+    if value.starts_with('-') {
+        let Some(value) = value.strip_prefix('-') else {
+            return false;
+        };
+        if value.starts_with('-') {
+            return false;
+        }
+        safe_flag_body(value)
+    } else {
+        safe_flag_body(value)
+    }
+}
+
+fn safe_flag_body(value: &str) -> bool {
+    let (key, setting) = value.split_once('=').unwrap_or((value, ""));
+    let Some(first) = key.chars().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && key
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        && (!value.contains('=') || !setting.is_empty())
+        && !setting.contains('=')
+        && setting.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '/' | '-')
+        })
+}
+
+#[derive(Clone, Copy)]
+#[cfg(feature = "test-support")]
+struct FakeAgentAdapter(HarnessKind);
+
+pub fn adapter_for(harness: HarnessKind, fake_harness: bool) -> Option<Box<dyn AgentPort>> {
+    #[cfg(feature = "test-support")]
+    if fake_harness {
+        return Some(Box::new(FakeAgentAdapter(harness)));
+    }
+    let _ = (harness, fake_harness);
+    None
+}
+
+#[cfg(feature = "test-support")]
+impl AgentPort for FakeAgentAdapter {
+    fn harness(&self) -> HarnessKind {
+        self.0
+    }
+
+    fn discover(
+        &self,
+        table: &HarnessCommandTable,
+        runner: &dyn CommandRunPort,
+    ) -> DiscoveryRecord {
+        let mut signals = BTreeSet::new();
+        let mut version = None;
+        let mut cli_present = true;
+        let mut login = LoginState::Unknown;
+        for (kind, signal) in [
+            (HarnessCommandKind::Version, DiscoverySignalKind::CliVersion),
+            (
+                HarnessCommandKind::LoginStatus,
+                DiscoverySignalKind::LoginStatus,
+            ),
+        ] {
+            let Some(argv) = table.commands.get(&kind) else {
+                continue;
+            };
+            let outcome = runner.run(&table.executable_env, argv, &BTreeMap::new(), 10);
+            if outcome.not_found {
+                cli_present = false;
+                continue;
+            }
+            if outcome.exit_code != Some(0) {
+                continue;
+            }
+            signals.insert(signal);
+            let output = String::from_utf8_lossy(&outcome.stdout);
+            match kind {
+                HarnessCommandKind::Version => version = Some(output.trim().to_owned()),
+                HarnessCommandKind::LoginStatus => {
+                    let normalized = output.to_ascii_lowercase();
+                    if normalized.contains("logged in")
+                        || normalized.contains("\"loggedin\": true")
+                        || normalized.contains("loggedin=true")
+                    {
+                        login = LoginState::LoggedIn;
+                    } else if normalized.contains("not logged in")
+                        || normalized.contains("logged out")
+                        || normalized.contains("\"loggedin\": false")
+                    {
+                        login = LoginState::LoggedOut;
+                    }
+                }
+                HarnessCommandKind::FreeQuota => {}
+            }
+        }
+        DiscoveryRecord {
+            harness: table.harness,
+            cli_present,
+            version,
+            available_models: table.models.clone(),
+            login,
+            quota_readable: false,
+            skill_support: table.skill_support,
+            signals,
+            observed_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs()),
+            login_failure_valid_until_unix: None,
+        }
+    }
+
+    fn launch_argv(
+        &self,
+        launch: &LaunchRecord,
+        prompt_file: &str,
+    ) -> Result<Vec<String>, AgentError> {
+        let model = launch.agent_model.model.as_str();
+        let worktree = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
+        let replacements = [
+            ("{model}", model),
+            ("{prompt}", prompt_file),
+            ("{home}", launch.job_home.as_str()),
+            ("{worktree}", worktree),
+            ("{skills}", launch.skill_mount.as_str()),
+            ("{payload}", "payload.json"),
+        ];
+        launch
+            .argv
+            .iter()
+            .map(|argument| {
+                let mut result = argument.clone();
+                for (placeholder, value) in replacements {
+                    result = result.replace(placeholder, value);
+                }
+                if let Some(start) = result.find('{') {
+                    return Err(AgentError::UnknownPlaceholder(
+                        result[start..]
+                            .split('}')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ));
+                }
+                Ok(result)
+            })
+            .collect()
+    }
+
+    fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
+        let stdout = read_small(stdout_path).unwrap_or_default();
+        let stderr = read_small(stderr_path).unwrap_or_default();
+        let payload_bytes = read_small(payload_path).ok();
+        let payload = payload_bytes
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok());
+        let mut failure_markers = BTreeSet::new();
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        )
+        .to_ascii_lowercase();
+        for (needle, marker) in [
+            ("rate limited", FailureMarker::RateLimited),
+            ("rate_limit", FailureMarker::RateLimited),
+            ("auth required", FailureMarker::AuthRequired),
+            ("sandbox denied", FailureMarker::SandboxDenied),
+            ("config invalid", FailureMarker::ConfigInvalid),
+            ("model unavailable", FailureMarker::ModelUnavailable),
+            ("output unparseable", FailureMarker::OutputUnparseable),
+        ] {
+            if combined.contains(needle) {
+                failure_markers.insert(marker);
+            }
+        }
+        let rate_limit_retry_after_secs = payload
+            .as_ref()
+            .and_then(|value| value.get("rate_limit_retry_after_secs"))
+            .and_then(serde_json::Value::as_u64);
+        let used_skills = payload
+            .as_ref()
+            .and_then(|value| value.get("used_skills"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.get("name")?.as_str()?.to_owned();
+                let digest = serde_json::from_value::<Digest>(entry.get("digest")?.clone()).ok()?;
+                Some((name, digest))
+            })
+            .collect();
+        let skill_usage_reported = payload
+            .as_ref()
+            .and_then(|value| value.get("skill_usage_reported"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let observed_agent_model = stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .find(|event| {
+                event.get("type").and_then(serde_json::Value::as_str) == Some("agent_model")
+            })
+            .and_then(|event| event.get("agent_model").cloned())
+            .and_then(|model| serde_json::from_value::<AgentModel>(model).ok());
+        CollectedFacts {
+            observed_agent_model,
+            payload,
+            failure_markers,
+            used_skills,
+            skill_usage_reported,
+            rate_limit_retry_after_secs,
+        }
+    }
+}
+
+impl CommandRunPort for () {
+    fn run(
+        &self,
+        program: &str,
+        argv: &[String],
+        env: &BTreeMap<String, String>,
+        timeout_secs: u64,
+    ) -> CommandOutcome {
+        let mut command = Command::new(program);
+        command
+            .args(argv)
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return CommandOutcome {
+                    exit_code: None,
+                    stdout: Vec::new(),
+                    stderr: error.to_string().into_bytes(),
+                    not_found: error.kind() == io::ErrorKind::NotFound,
+                }
+            }
+        };
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let out_reader = thread::spawn(move || read_pipe(&mut stdout));
+        let err_reader = thread::spawn(move || read_pipe(&mut stderr));
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let exit_code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    break child.wait().ok().and_then(|status| status.code());
+                }
+                Err(_) => break None,
+            }
+        };
+        CommandOutcome {
+            exit_code,
+            stdout: out_reader.join().unwrap_or_default(),
+            stderr: err_reader.join().unwrap_or_default(),
+            not_found: false,
+        }
+    }
+}
+
+fn read_pipe(reader: &mut impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = reader.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes);
+    bytes
+}
+
+#[cfg(feature = "test-support")]
+fn read_small(path: &str) -> io::Result<Vec<u8>> {
+    crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
+}

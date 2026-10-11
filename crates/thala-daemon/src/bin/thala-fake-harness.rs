@@ -1,1 +1,300 @@
-fn main() {}
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Err(error) => {
+            eprintln!("fake harness error: {error}");
+            ExitCode::from(70)
+        }
+    }
+}
+
+fn run() -> io::Result<i32> {
+    if let Some(seconds) = std::env::var_os("THALA_FAKE_CHILD")
+        .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
+    {
+        let levels = std::env::var("THALA_FAKE_DESCENDANT_LEVELS")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        if levels > 1 {
+            Command::new(std::env::current_exe()?)
+                .env("THALA_FAKE_CHILD", seconds.to_string())
+                .env("THALA_FAKE_DESCENDANT_LEVELS", (levels - 1).to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+        }
+        thread::sleep(Duration::from_secs(seconds.max(1)));
+        return Ok(0);
+    }
+
+    let harness = std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into());
+    let scenario = read_scenario()?;
+    let argv = std::env::args().skip(1).collect::<Vec<_>>();
+    append_argv_log(&argv, &harness)?;
+
+    let command = argv.first().map(String::as_str).unwrap_or_default();
+    let launch = is_launch_invocation(&harness, &argv);
+    if launch {
+        increment_counter("THALA_FAKE_EXEC_COUNT")?;
+    }
+    if launch && scenario.get("paid_call").and_then(Value::as_bool) != Some(false) {
+        increment_counter("THALA_FAKE_PAID_COUNT")?;
+    }
+
+    if launch {
+        if scenario.get("payload").is_some()
+            || scenario.get("model").is_some()
+            || scenario.get("used_skills").is_some()
+            || scenario.get("skill_usage_reported").is_some()
+        {
+            let payload = scenario
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "job HOME is not set"))?;
+            fs::create_dir_all(&home)?;
+            let mut payload = payload.clone();
+            if let Some(object) = payload.as_object_mut() {
+                if let Some(model) = scenario.get("model").and_then(Value::as_str) {
+                    object.insert(
+                        "observed_agent_model".into(),
+                        json!({"harness": harness, "model": model}),
+                    );
+                }
+                if let Some(skills) = scenario.get("used_skills") {
+                    object.insert("used_skills".into(), skills.clone());
+                }
+                if let Some(reported) = scenario.get("skill_usage_reported") {
+                    object.insert("skill_usage_reported".into(), reported.clone());
+                }
+            }
+            fs::write(
+                home.join("payload.json"),
+                serde_json::to_vec(&payload).map_err(invalid_data)?,
+            )?;
+        }
+        if let Some(path) = scenario.get("write_file").and_then(Value::as_str) {
+            let content = scenario
+                .get("write_content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            fs::write(path, content)?;
+        }
+        if let Some(seconds) = scenario
+            .get("spawn_descendant_secs")
+            .and_then(Value::as_u64)
+        {
+            let levels = scenario
+                .get("spawn_descendant_levels")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let executable = std::env::current_exe()?;
+            let detach = cfg!(unix) && std::env::var_os("THALA_FAKE_CHILD_SETSID").is_some();
+            let mut descendant = if detach {
+                let mut command = Command::new("setsid");
+                command.arg(executable);
+                command
+            } else {
+                Command::new(executable)
+            };
+            let child = descendant
+                .env("THALA_FAKE_CHILD", seconds.to_string())
+                .env("THALA_FAKE_DESCENDANT_LEVELS", levels.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            if let Some(ready_path) = std::env::var_os("THALA_FAKE_DESCENDANT_READY") {
+                fs::write(ready_path, child.id().to_string())?;
+            }
+        }
+        run_git_actions(&scenario)?;
+        rewrite_skill_mount(&scenario)?;
+    }
+
+    if !launch {
+        let output = match command {
+            "--version" | "version" => scenario
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{harness} fake 0.1.0")),
+            "login" | "auth" => scenario
+                .get("login_status")
+                .and_then(Value::as_str)
+                .unwrap_or("Logged in")
+                .to_owned(),
+            _ => scenario
+                .get("quota_output")
+                .or_else(|| scenario.get("stdout"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        if !output.is_empty() {
+            println!("{output}");
+        }
+    } else {
+        if let Some(model) = scenario.get("model").and_then(Value::as_str) {
+            println!(
+                "{}",
+                json!({
+                    "type": "agent_model",
+                    "agent_model": {"harness": harness, "model": model}
+                })
+            );
+        }
+        if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
+            print!("{output}");
+            io::stdout().flush()?;
+        } else {
+            println!("{}", json!({"fake_harness": harness, "argv": argv}));
+        }
+    }
+
+    if let Some(output) = scenario.get("stderr").and_then(Value::as_str) {
+        eprint!("{output}");
+        io::stderr().flush()?;
+    }
+
+    if let Some(milliseconds) = scenario.get("sleep_ms").and_then(Value::as_u64) {
+        thread::sleep(Duration::from_millis(milliseconds));
+    } else if let Some(seconds) = scenario.get("sleep_secs").and_then(Value::as_u64) {
+        thread::sleep(Duration::from_secs(seconds));
+    }
+
+    Ok(scenario
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
+fn run_git_actions(scenario: &Value) -> io::Result<()> {
+    let Some(actions) = scenario.get("git_actions").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for action in actions {
+        let args = action
+            .as_array()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "git action must be an array")
+            })?
+            .iter()
+            .map(|argument| {
+                argument.as_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "git argument must be text")
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let status = Command::new("git").args(args).status()?;
+        if !status.success() {
+            return Err(io::Error::other("scenario git action failed"));
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_skill_mount(scenario: &Value) -> io::Result<()> {
+    let Some(rewrite) = scenario.get("rewrite_skill_mount") else {
+        return Ok(());
+    };
+    if rewrite.as_bool() == Some(false) {
+        return Ok(());
+    }
+    let Some(root) = std::env::var_os("THALA_SKILLS_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let skill = rewrite.as_str().map(PathBuf::from).or_else(|| {
+        fs::read_dir(&root)
+            .ok()?
+            .filter_map(Result::ok)
+            .find(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+    });
+    let Some(skill) = skill.map(|path| {
+        if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        }
+    }) else {
+        return Ok(());
+    };
+    let marker = skill.join("SKILL.md");
+    fs::write(marker, "# changed by fake harness\n")
+}
+
+fn is_launch_invocation(harness: &str, argv: &[String]) -> bool {
+    match harness {
+        "codex" => argv.first().is_some_and(|argument| argument == "exec"),
+        "claude" | "agy" => argv
+            .iter()
+            .any(|argument| argument == "-p" || argument == "--print"),
+        _ => false,
+    }
+}
+
+fn read_scenario() -> io::Result<Value> {
+    let Some(path) = std::env::var_os("THALA_FAKE_SCENARIO") else {
+        return Ok(json!({}));
+    };
+    let value: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid_data)?;
+    if !value.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "scenario must be a JSON object",
+        ));
+    }
+    Ok(value)
+}
+
+fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
+    let Some(path) = std::env::var_os("THALA_FAKE_ARGV_LOG") else {
+        return Ok(());
+    };
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    serde_json::to_writer(
+        &mut file,
+        &json!({
+            "harness": harness,
+            "executable": std::env::current_exe()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned()),
+            "argv": argv,
+            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
+        }),
+    )
+    .map_err(invalid_data)?;
+    file.write_all(b"\n")
+}
+
+fn increment_counter(environment: &str) -> io::Result<()> {
+    let Some(path) = std::env::var_os(environment) else {
+        return Ok(());
+    };
+    let path = PathBuf::from(path);
+    let current = fs::read_to_string(&path)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    fs::write(path, (current + 1).to_string())
+}
+
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}

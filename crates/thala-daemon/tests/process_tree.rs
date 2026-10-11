@@ -167,6 +167,85 @@ fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s11_2_tracked_descendant_session_change_does_not_escape_reaping() {
+    use std::fs;
+    use std::process::Command;
+
+    let ready = tempfile::tempdir().unwrap();
+    let ready_file = ready.path().join("tracked-descendant.pid");
+    let changed_file = ready.path().join("tracked-descendant.setsid");
+    let nonce = format!("tracked-setsid-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
+    let child_script = "import os,signal,sys,time; ready=sys.argv[1]; changed=sys.argv[2]; parent=os.getppid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); open(ready,'w').write(str(os.getpid()));\nwhile os.getppid()==parent: time.sleep(.005)\nos.setsid(); open(changed,'w').write(str(os.getpid()));\nwhile True: time.sleep(1)";
+    let wrapper_script = "python3 -c \"$2\" \"$1\" \"$3\" & sleep 0.3";
+    let child = thala_daemon::platform::unix::spawn_in_new_session(
+        "bash",
+        &[
+            "--noprofile",
+            "--norc",
+            "-c",
+            wrapper_script,
+            "job-wrapper",
+            ready_file.to_str().unwrap(),
+            child_script,
+            changed_file.to_str().unwrap(),
+            "--launch",
+            "fixture-launch.json",
+            "--config",
+            "fixture-daemon.json",
+            &nonce_argument,
+        ],
+    )
+    .unwrap();
+    let wrapper_pid = child.id();
+    let runtime = runtime_record(
+        wrapper_pid,
+        thala_daemon::platform::unix::process_start_time(wrapper_pid).unwrap(),
+        &nonce,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        ready_file.exists(),
+        "tracked descendant did not become ready"
+    );
+    let descendant_pid: u32 = fs::read_to_string(&ready_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let descendant_start = thala_daemon::platform::unix::process_start_time(descendant_pid)
+        .expect("descendant is alive before the wrapper exits");
+
+    let result = thala_daemon::platform::ProcessTreePort::kill_tree(
+        &thala_daemon::platform::unix::process_tree_port(),
+        &runtime,
+        1,
+    );
+    let _ = common::wait_for_child(child, std::time::Duration::from_secs(10));
+    let _ = common::poll_until(std::time::Duration::from_secs(2), || !changed_file.exists());
+    let descendant_gone = thala_daemon::platform::unix::process_start_time(descendant_pid)
+        .map_or(true, |start| start != descendant_start);
+    if !descendant_gone {
+        let _ = Command::new("kill")
+            .args(["-KILL", &descendant_pid.to_string()])
+            .status();
+    }
+    result.unwrap();
+    assert!(
+        changed_file.exists(),
+        "descendant never changed session after its wrapper exited"
+    );
+    assert!(
+        descendant_gone,
+        "tracked descendant {descendant_pid} survived after changing session"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn linux_s11_2_kill_by_nonce_uses_authenticated_wrapper_tree() {

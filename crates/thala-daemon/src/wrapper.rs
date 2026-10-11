@@ -150,6 +150,7 @@ pub fn run_wrapper(
             let (exit, timed_out) = run_child(
                 &mut child,
                 launch.timeout_secs,
+                runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
             )?;
@@ -188,11 +189,12 @@ pub fn run_wrapper(
                 set_terminal_permissions(&runtime_dir.join("terminal.json"), &launch, config)?;
                 return Ok(terminal);
             };
-            let mut command = harness_command(&launch)?;
+            let mut command = harness_shell_command(&launch, config)?;
             configure_child(&mut command, &launch, config, runtime_dir)?;
             let (exit, timed_out) = run_child(
                 &mut command,
                 launch.timeout_secs,
+                runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
             )?;
@@ -393,7 +395,12 @@ fn harness_launch_configuration_valid(launch: &LaunchRecord, config: &DaemonConf
     let Some(configured) = config.harness_executables.get(&harness) else {
         return false;
     };
-    launch.argv.first() == Some(configured) && Path::new(configured).is_absolute()
+    let Some(argument) = launch.argv.first() else {
+        return false;
+    };
+    Path::new(configured).is_absolute()
+        && Path::new(argument).is_absolute()
+        && crate::config::canonical_paths_match(Path::new(argument), Path::new(configured))
 }
 
 #[cfg(windows)]
@@ -600,15 +607,55 @@ fn job_shell_command(
     }
 }
 
-fn harness_command(launch: &LaunchRecord) -> io::Result<Command> {
-    let executable = launch
+fn harness_shell_command(launch: &LaunchRecord, config: &DaemonConfig) -> io::Result<Command> {
+    if !launch
         .argv
         .first()
-        .filter(|executable| Path::new(executable).is_absolute())
-        .ok_or_else(|| invalid_input("launch argv[0] must be an absolute harness executable"))?;
-    let mut command = Command::new(executable);
-    command.args(&launch.argv[1..]);
-    Ok(command)
+        .is_some_and(|executable| Path::new(executable).is_absolute())
+    {
+        return Err(invalid_input(
+            "launch argv[0] must be an absolute harness executable",
+        ));
+    }
+    let shell_zero = format!("thala-job-{}", launch.nonce);
+    match launch.shell {
+        thala_domain::job::Shell::Bash => {
+            #[cfg(feature = "test-support")]
+            let script = "set -euo pipefail\nexport THALA_FAKE_SHELL_ZERO=\"$0\"\nexec \"$@\"";
+            #[cfg(not(feature = "test-support"))]
+            let script = "set -euo pipefail\nexec \"$@\"";
+            let mut command = Command::new(&launch.shell_program);
+            command
+                .args(["--noprofile", "--norc", "-c", script, &shell_zero])
+                .args(&launch.argv);
+            Ok(command)
+        }
+        thala_domain::job::Shell::PowerShell => {
+            let environment = job_environment_values(launch, config, &[])?;
+            let arguments = launch
+                .argv
+                .iter()
+                .map(|argument| powershell_string_literal(argument))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut script = format!(
+                "$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$false; $jobArgv=@({arguments}); $program=$jobArgv[0]; $jobArgs=@($jobArgv | Select-Object -Skip 1); "
+            );
+            #[cfg(feature = "test-support")]
+            script.push_str(&format!(
+                "$env:THALA_FAKE_SHELL_ZERO={}; ",
+                powershell_string_literal(&shell_zero)
+            ));
+            script.push_str(
+                "& $program @jobArgs; $nativeExitCode=$LASTEXITCODE; if ($null -eq $nativeExitCode) { exit 0 }; exit $nativeExitCode",
+            );
+            powershell_command(&launch.shell_program, &script, &environment)
+        }
+    }
+}
+
+fn powershell_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn powershell_command(
@@ -896,6 +943,7 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
 fn run_child(
     command: &mut Command,
     timeout_secs: u64,
+    runtime_dir: &Path,
     stdout_log: &mut File,
     stderr_log: &mut File,
 ) -> io::Result<(Option<i32>, bool)> {
@@ -903,7 +951,9 @@ fn run_child(
         .stdout(Stdio::from(stdout_log.try_clone()?))
         .stderr(Stdio::from(stderr_log.try_clone()?))
         .stdin(Stdio::null());
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| crate::platform::command_spawn_error(command, runtime_dir, error))?;
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let (status, timed_out) = loop {
         match child.try_wait()? {

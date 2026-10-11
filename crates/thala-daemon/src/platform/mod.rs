@@ -5,7 +5,8 @@ pub mod windows_pipe;
 
 use std::fs::File;
 use std::io;
-use std::process::Child;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 
 use thala_domain::job::{LaunchRecord, ProcessFacts, RuntimeRecord};
 
@@ -34,6 +35,72 @@ pub trait ProcessTreePort {
     fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool>;
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError>;
     fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError>;
+}
+
+pub(crate) fn command_spawn_error(
+    command: &Command,
+    runtime_dir: &Path,
+    error: io::Error,
+) -> io::Error {
+    let program = PathBuf::from(command.get_program());
+    let cwd = command.get_current_dir().map(Path::to_path_buf);
+    let mut paths = vec![program.clone(), runtime_dir.to_path_buf()];
+    if let Some(cwd) = &cwd {
+        paths.push(cwd.clone());
+    }
+    if let Some(home) = command
+        .get_envs()
+        .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("HOME"))
+        .and_then(|(_, value)| value)
+    {
+        paths.push(PathBuf::from(home));
+    }
+    paths.extend([
+        runtime_dir.join("launch.json"),
+        runtime_dir.join("daemon-config.json"),
+    ]);
+    let context = paths
+        .iter()
+        .map(|path| path_access_context(path))
+        .collect::<Vec<_>>()
+        .join("; ");
+    io::Error::new(
+        error.kind(),
+        format!(
+            "failed to spawn {} with cwd {} ({error}); path access: {context}",
+            program.display(),
+            cwd.as_deref()
+                .map_or_else(|| "<inherited>".into(), |path| path.display().to_string())
+        ),
+    )
+}
+
+fn path_access_context(path: &Path) -> String {
+    path.ancestors()
+        .map(|ancestor| match std::fs::metadata(ancestor) {
+            #[cfg(unix)]
+            Ok(metadata) => {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                format!(
+                    "{} [uid={} gid={} mode={:04o}]",
+                    ancestor.display(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.permissions().mode() & 0o7777
+                )
+            }
+            #[cfg(not(unix))]
+            Ok(metadata) => {
+                format!(
+                    "{} [readonly={}]",
+                    ancestor.display(),
+                    metadata.permissions().readonly()
+                )
+            }
+            Err(error) => format!("{} [metadata error: {error}]", ancestor.display()),
+        })
+        .collect::<Vec<_>>()
+        .join(" <- ")
 }
 
 #[cfg(unix)]

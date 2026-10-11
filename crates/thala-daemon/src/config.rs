@@ -201,6 +201,24 @@ pub fn resolve_harness_executables(
     Ok(executables)
 }
 
+pub(crate) fn canonical_paths_match(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let (Ok(left), Ok(right)) = (
+            canonical_windows_path_for_display(left),
+            canonical_windows_path_for_display(right),
+        ) else {
+            return false;
+        };
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
+    }
+}
+
 fn resolve_executable(requested: &str, path: &str, path_ext: &str) -> io::Result<PathBuf> {
     let requested_path = Path::new(requested);
     if requested_path.is_absolute() {

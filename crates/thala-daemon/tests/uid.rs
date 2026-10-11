@@ -2,6 +2,8 @@
 
 mod common;
 
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
 
 #[test]
@@ -223,13 +225,32 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
         .unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
-    config.toolchain_executables.insert(
-        "cargo".into(),
-        common::direct_rust_toolchain()
-            .unwrap()
-            .0
-            .to_string_lossy()
-            .into_owned(),
+    let (cargo, rustc) = common::direct_rust_toolchain().unwrap();
+    config
+        .toolchain_executables
+        .insert("cargo".into(), cargo.to_string_lossy().into_owned());
+    config
+        .toolchain_executables
+        .insert("rustc".into(), rustc.to_string_lossy().into_owned());
+    common::assert_access_as_uid(&cargo, "-x", common::TEST_JOB_UID, common::TEST_JOB_GID);
+    common::assert_access_as_uid(&rustc, "-x", common::TEST_JOB_UID, common::TEST_JOB_GID);
+    common::assert_access_as_uid(&worktree, "-w", common::TEST_JOB_UID, common::TEST_JOB_GID);
+    common::assert_access_as_uid(
+        &PathBuf::from(&launch.job_home),
+        "-w",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+    assert!(
+        !common::access_as_uid(
+            &runtime_dir,
+            "-w",
+            common::TEST_JOB_UID,
+            common::TEST_JOB_GID
+        ),
+        "job UID unexpectedly has runtime-directory write access: {} ({})",
+        runtime_dir.display(),
+        common::path_owner_and_mode_for_test(&runtime_dir)
     );
 
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
@@ -246,26 +267,16 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
 #[ignore = "requires root and the CI persona users"]
 fn test_runtime_root_mode_paths_traversable_by_job_uid() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
-    assert!(common::access_as_uid(
+    common::assert_access_as_uid(
         runtime.root.path(),
         "-x",
         common::TEST_JOB_UID,
-        common::TEST_JOB_GID
-    ));
+        common::TEST_JOB_GID,
+    );
     let home = PathBuf::from(&runtime.paths.job_home_root).join("job-test");
     let worktree = PathBuf::from(&runtime.paths.worktree_root).join("job-test");
-    assert!(common::access_as_uid(
-        &home,
-        "-r",
-        common::TEST_JOB_UID,
-        common::TEST_JOB_GID
-    ));
-    assert!(common::access_as_uid(
-        &worktree,
-        "-w",
-        common::TEST_JOB_UID,
-        common::TEST_JOB_GID
-    ));
+    common::assert_access_as_uid(&home, "-r", common::TEST_JOB_UID, common::TEST_JOB_GID);
+    common::assert_access_as_uid(&worktree, "-w", common::TEST_JOB_UID, common::TEST_JOB_GID);
 }
 
 #[cfg(unix)]
@@ -374,17 +385,46 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
         eprintln!("skipping UID WorktreeExec fixture: Python executable not found");
         return;
     }
+    common::assert_access_as_uid(
+        Path::new(&config.toolchain_executables["python3"]),
+        "-x",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+    common::assert_access_as_uid(
+        &worktree.join("check.py"),
+        "-r",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+    common::assert_access_as_uid(
+        &worktree.join("fixture_pkg"),
+        "-x",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
     let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
     let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
 
-    let (exit, _, artifacts, _, verified, _) = thala_daemon::gate_runner::run_gate(
+    let gate_result = thala_daemon::gate_runner::run_gate(
         &launch,
         &config,
         &runtime_dir,
         &mut stdout,
         &mut stderr,
-    )
-    .unwrap();
+    );
+    let (exit, _, artifacts, _, verified, _) = gate_result.unwrap_or_else(|error| {
+        panic!(
+            "UID WorktreeExec failed: {error}; worktree {}; entry {}; python {}; runtime {}; baseline {}; artifacts {}; HOME {}",
+            common::path_owner_and_mode_for_test(&worktree),
+            common::path_owner_and_mode_for_test(&worktree.join("check.py")),
+            common::path_owner_and_mode_for_test(Path::new(&config.toolchain_executables["python3"])),
+            common::path_owner_and_mode_for_test(&runtime_dir),
+            common::path_owner_and_mode_for_test(&runtime_dir.join("baseline.json")),
+            common::path_owner_and_mode_for_test(&artifacts_path),
+            common::path_owner_and_mode_for_test(Path::new(&launch.job_home)),
+        )
+    });
     assert_eq!(exit, Some(0));
     assert_eq!(verified, Some(true));
     assert_eq!(artifacts.unwrap().len(), 1);

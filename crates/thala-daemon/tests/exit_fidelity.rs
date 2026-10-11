@@ -54,7 +54,7 @@ fn f_sh1_fake_harness_runs_from_argv_zero_with_exit_fidelity() {
         "fake harness was not executed from the trusted argv[0]"
     );
     assert_eq!(event["argv"][0], "exec");
-    assert_eq!(event["shell_zero"], "");
+    assert_eq!(event["shell_zero"], format!("thala-job-{}", launch.nonce));
     #[cfg(unix)]
     assert_eq!(launch.shell, thala_domain::job::Shell::Bash);
     #[cfg(windows)]
@@ -154,7 +154,13 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
             expected.push(parent);
         }
     }
-    let system32 = std::path::Path::new(config.inherited_env.get("SystemRoot").unwrap())
+    let system_root = config
+        .inherited_env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("SystemRoot"))
+        .map(|(_, value)| value)
+        .expect("inherited Windows environment contains SystemRoot");
+    let system32 = std::path::Path::new(system_root)
         .join("System32")
         .canonicalize()
         .unwrap();
@@ -243,7 +249,11 @@ fn windows_s11_6_wrapper_children_receive_complete_minimal_environment() {
     assert!(fields[3]
         .to_ascii_lowercase()
         .ends_with(r"system32\cmd.exe"));
-    assert_eq!(fields[4], ".COM;.EXE;.BAT;.CMD");
+    assert!(
+        fields[4] == ".COM;.EXE;.BAT;.CMD" || fields[4] == ".COM;.EXE;.BAT;.CMD;.CPL",
+        "PowerShell-modified PATHEXT was {pathext:?}",
+        pathext = fields[4]
+    );
     assert_eq!(fields[5], fields[6]);
     assert_eq!(fields[7], launch.job_home);
     assert_eq!(fields[8], launch.job_home);

@@ -958,7 +958,11 @@ fn run_capture(
         Ok(child) => child,
         Err(error) => {
             let _ = fs::remove_file(&capture_path);
-            return Err(error);
+            return Err(crate::platform::command_spawn_error(
+                &command,
+                runtime_dir,
+                error,
+            ));
         }
     };
     let deadline = Instant::now() + Duration::from_secs(launch.timeout_secs.max(1));

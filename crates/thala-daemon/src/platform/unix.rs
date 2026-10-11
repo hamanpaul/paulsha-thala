@@ -423,6 +423,8 @@ struct ProcStat {
     zombie: bool,
 }
 
+/// Session and process group are used only for initial tree membership. Once a
+/// member is observed, PID plus start time identify that process incarnation.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ProcIdentity {
     pid: u32,
@@ -625,16 +627,17 @@ fn signal_tree(
     for member in snapshot {
         // The wrapper may exit naturally when its last child receives SIGTERM.
         // Authenticate the wrapper before taking this snapshot, then validate
-        // each exact PID/start-time/session tuple before signalling it. This
-        // avoids both requiring a still-live leader and chasing new members.
+        // each member by PID and start time before signalling it. This avoids
+        // requiring a still-live leader and does not lose members that changed
+        // process group or session after initial discovery.
         let Some(current) = read_identity(member.pid)? else {
             continue;
         };
-        if current != member {
+        if !same_process_incarnation(current, member) {
             continue;
         }
-        // SAFETY: the wrapper authenticated this exact tree snapshot and the
-        // target PID/start time/session still match the captured identity.
+        // SAFETY: the wrapper authenticated this tree snapshot and the target
+        // PID/start time still identify the captured process incarnation.
         if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -773,11 +776,11 @@ fn signal_session_snapshot(
         let Some(current) = read_identity(member.pid)? else {
             continue;
         };
-        if current != member {
+        if !same_process_incarnation(current, member) {
             continue;
         }
         // SAFETY: this member was taken from the authenticated wrapper tree or
-        // session snapshot and its complete process identity was revalidated.
+        // session snapshot and its PID/start-time identity was revalidated.
         if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -792,7 +795,9 @@ fn signal_session_snapshot(
 
 fn tracked_members_alive(tracked: &BTreeSet<ProcIdentity>) -> io::Result<bool> {
     for member in tracked {
-        if read_identity(member.pid)? == Some(*member) {
+        if read_identity(member.pid)?
+            .is_some_and(|current| same_process_incarnation(current, *member))
+        {
             return Ok(true);
         }
     }
@@ -805,11 +810,14 @@ fn signal_tracked_members(
     signalled: &mut BTreeSet<ProcIdentity>,
 ) -> io::Result<()> {
     for member in tracked {
-        if read_identity(member.pid)? != Some(*member) {
+        if !read_identity(member.pid)?
+            .is_some_and(|current| same_process_incarnation(current, *member))
+        {
             continue;
         }
-        // SAFETY: each retained PID/start-time/pgrp/session tuple is checked
-        // immediately before signalling, so a reused PID is never targeted.
+        // SAFETY: each retained PID/start-time identity is checked immediately
+        // before signalling, so a reused PID is never targeted. Session and
+        // process-group changes do not invalidate a positively identified member.
         if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -820,6 +828,10 @@ fn signal_tracked_members(
         }
     }
     Ok(())
+}
+
+fn same_process_incarnation(current: ProcIdentity, tracked: ProcIdentity) -> bool {
+    current.pid == tracked.pid && current.start_time == tracked.start_time
 }
 
 fn confirm_unix_tree_empty(
@@ -1043,7 +1055,8 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod process_entry_tests {
     use super::{
-        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared, ProcIdentity,
+        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared,
+        same_process_incarnation, ProcIdentity,
     };
     use std::io;
 
@@ -1068,6 +1081,27 @@ mod process_entry_tests {
         assert!(!process_entry_disappeared(&io::Error::from(
             io::ErrorKind::PermissionDenied
         )));
+    }
+
+    #[test]
+    fn linux_tracked_process_identity_ignores_session_and_group_changes() {
+        let tracked = ProcIdentity {
+            pid: 17,
+            start_time: 23,
+            pgrp: 17,
+            session: 17,
+        };
+        let changed_session = ProcIdentity {
+            pgrp: 31,
+            session: 31,
+            ..tracked
+        };
+        let reused_pid = ProcIdentity {
+            start_time: 24,
+            ..changed_session
+        };
+        assert!(same_process_incarnation(changed_session, tracked));
+        assert!(!same_process_incarnation(reused_pid, tracked));
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub struct TestRuntime {
     pub paths: RuntimePaths,
     pub repo_dir: PathBuf,
     pub fake_harness_dir: PathBuf,
+    pub harness_executables: BTreeMap<thala_domain::agent::HarnessKind, String>,
     pub empty_git_config: PathBuf,
     pub xdg_config_dir: PathBuf,
 }
@@ -157,7 +158,27 @@ pub fn run_wrapper(
         &thala_daemon::platform::windows::job_object_name(&launch),
     )?;
     let mut command = wrapper_child_command(launch_path, &launch, config, &config_path)?;
-    let output = command.output()?;
+    let wrapper_executable = PathBuf::from(command.get_program());
+    let output = command.output().map_err(|error| {
+        let paths = [
+            wrapper_executable.as_path(),
+            launch_path,
+            config_path.as_path(),
+            runtime_dir,
+            Path::new(&launch.job_home),
+        ]
+        .iter()
+        .map(|path| spawn_path_diagnostic(path))
+        .collect::<Vec<_>>()
+        .join("; ");
+        io::Error::new(
+            error.kind(),
+            format!(
+                "failed to spawn wrapper test helper {} ({error}); paths: {paths}",
+                wrapper_executable.display()
+            ),
+        )
+    })?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}",
@@ -199,7 +220,7 @@ pub(super) fn wrapper_child_command(
     }
     #[cfg(windows)]
     for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"] {
-        if let Some(value) = config.inherited_env.get(key) {
+        if let Some(value) = inherited_environment_value(config, key) {
             command.env(key, value);
         }
     }
@@ -252,7 +273,7 @@ pub(super) fn run_gate(
         .env("PATH", minimal_system_path());
     #[cfg(windows)]
     for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"] {
-        if let Some(value) = config.inherited_env.get(key) {
+        if let Some(value) = inherited_environment_value(config, key) {
             command.env(key, value);
         }
     }
@@ -390,7 +411,13 @@ fn ci_wrapper_child_runs_wrapper() {
         return;
     };
     let launch_path = PathBuf::from(launch_path);
-    let launch: LaunchRecord = thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+    let launch: LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).unwrap_or_else(|error| {
+            panic!(
+                "read launch {}: {error}",
+                spawn_path_diagnostic(&launch_path)
+            )
+        });
     #[cfg(unix)]
     thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
     #[cfg(unix)]
@@ -401,9 +428,21 @@ fn ci_wrapper_child_runs_wrapper() {
     if std::env::var_os("THALA_TEST_REAPER_FAILURE").is_some() {
         thala_daemon::platform::windows::fail_next_reaper_for_test();
     }
-    let config = thala_daemon::config::load_config(config_path).unwrap();
+    let config_path = PathBuf::from(config_path);
+    let config = thala_daemon::config::load_config(&config_path).unwrap_or_else(|error| {
+        panic!(
+            "load daemon config {}: {error}",
+            spawn_path_diagnostic(&config_path)
+        )
+    });
     let args = wrapper_args(&launch_path, &launch.nonce);
-    thala_daemon::wrapper::run_wrapper(&launch_path, &config, &args).unwrap();
+    thala_daemon::wrapper::run_wrapper(&launch_path, &config, &args).unwrap_or_else(|error| {
+        panic!(
+            "run wrapper with launch {} and config {}: {error}",
+            spawn_path_diagnostic(&launch_path),
+            spawn_path_diagnostic(&config_path)
+        )
+    });
 }
 
 #[test]
@@ -517,6 +556,7 @@ impl TestRuntime {
                 fake_harness_dir.join(format!("{harness}{fake_harness_suffix}")),
             )?;
         }
+        let harness_executables = resolve_fake_harness_executables(&fake_harness_dir)?;
         for directory in [
             job_homes.join("job-test"),
             worktrees.join("job-test"),
@@ -579,6 +619,7 @@ impl TestRuntime {
             paths,
             repo_dir,
             fake_harness_dir,
+            harness_executables,
             empty_git_config,
             xdg_config_dir,
         })
@@ -708,6 +749,34 @@ impl TestRuntime {
     }
 }
 
+fn resolve_fake_harness_executables(
+    fake_harness_dir: &Path,
+) -> io::Result<BTreeMap<thala_domain::agent::HarnessKind, String>> {
+    let tables = thala_daemon::agents::load_harness_command_tables(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/harness"
+    ))?;
+    let mut environment = BTreeMap::from([(
+        "PATH".into(),
+        fake_harness_dir.to_string_lossy().into_owned(),
+    )]);
+    for table in &tables {
+        let name = match table.harness {
+            thala_domain::agent::HarnessKind::Codex => "codex",
+            thala_domain::agent::HarnessKind::Claude => "claude",
+            thala_domain::agent::HarnessKind::Agy => "agy",
+        };
+        environment.insert(
+            table.executable_env.clone(),
+            fake_harness_dir
+                .join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }))
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    thala_daemon::config::resolve_harness_executables(&tables, &environment)
+}
+
 pub(super) fn daemon_config(
     runtime: &TestRuntime,
 ) -> io::Result<thala_daemon::config::DaemonConfig> {
@@ -715,32 +784,11 @@ pub(super) fn daemon_config(
         env!("CARGO_MANIFEST_DIR"),
         "/harness"
     ))?;
-    let mut harness_environment = BTreeMap::from([(
-        "PATH".into(),
-        runtime.fake_harness_dir.to_string_lossy().into_owned(),
-    )]);
-    for table in &harness_tables {
-        let name = match table.harness {
-            thala_domain::agent::HarnessKind::Codex => "codex",
-            thala_domain::agent::HarnessKind::Claude => "claude",
-            thala_domain::agent::HarnessKind::Agy => "agy",
-        };
-        harness_environment.insert(
-            table.executable_env.clone(),
-            runtime
-                .fake_harness_dir
-                .join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }))
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    let harness_executables =
-        thala_daemon::config::resolve_harness_executables(&harness_tables, &harness_environment)?;
     Ok(thala_daemon::config::DaemonConfig {
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),
         harness_tables,
-        harness_executables,
+        harness_executables: runtime.harness_executables.clone(),
         persona_uids: BTreeMap::from([
             (Persona::Planner, (TEST_JOB_UID, TEST_JOB_GID)),
             (Persona::Builder, (TEST_JOB_UID, TEST_JOB_GID)),
@@ -803,6 +851,18 @@ pub(super) fn runtime_shell_environment(runtime: &TestRuntime) -> BTreeMap<Strin
 fn inherited_environment() -> BTreeMap<String, String> {
     let environment = BTreeMap::from([("PATH".into(), minimal_system_path())]);
     add_windows_system_environment(environment)
+}
+
+#[cfg(windows)]
+pub(super) fn inherited_environment_value<'a>(
+    config: &'a thala_daemon::config::DaemonConfig,
+    key: &str,
+) -> Option<&'a String> {
+    config
+        .inherited_env
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
 }
 
 #[cfg(windows)]
@@ -890,12 +950,12 @@ pub(super) fn launch_record(
         }
     };
     let argv = if is_harness {
-        let suffix = if cfg!(windows) { ".exe" } else { "" };
-        let mut launch_argv = vec![runtime
-            .fake_harness_dir
-            .join(format!("codex{suffix}"))
-            .to_string_lossy()
-            .into_owned()];
+        let executable = runtime
+            .harness_executables
+            .get(&thala_domain::agent::HarnessKind::Codex)
+            .expect("TestRuntime has a resolved Codex executable")
+            .clone();
+        let mut launch_argv = vec![executable];
         launch_argv.extend(argv);
         launch_argv
     } else {
@@ -1266,6 +1326,49 @@ pub fn access_as_uid(path: &Path, access: &str, uid: u32, gid: u32) -> bool {
         .gid(gid)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+pub fn assert_access_as_uid(path: &Path, access: &str, uid: u32, gid: u32) {
+    assert!(
+        access_as_uid(path, access, uid, gid),
+        "uid={uid} gid={gid} lacks {access} access to {} ({})",
+        path.display(),
+        path_owner_and_mode_for_test(path)
+    );
+}
+
+#[cfg(unix)]
+pub(super) fn path_owner_and_mode_for_test(path: &Path) -> String {
+    spawn_path_diagnostic(path)
+}
+
+fn spawn_path_diagnostic(path: &Path) -> String {
+    let mut details = Vec::new();
+    for ancestor in path.ancestors() {
+        let detail = match fs::metadata(ancestor) {
+            #[cfg(unix)]
+            Ok(metadata) => {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                format!(
+                    "{} [uid={} gid={} mode={:04o}]",
+                    ancestor.display(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.permissions().mode() & 0o7777
+                )
+            }
+            #[cfg(not(unix))]
+            Ok(metadata) => format!(
+                "{} [readonly={}]",
+                ancestor.display(),
+                metadata.permissions().readonly()
+            ),
+            Err(error) => format!("{} [metadata error: {error}]", ancestor.display()),
+        };
+        details.push(detail);
+    }
+    details.join(" <- ")
 }
 
 pub fn poll_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {

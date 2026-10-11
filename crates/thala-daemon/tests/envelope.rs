@@ -95,6 +95,46 @@ fn c4_fake_harness_executable_is_resolved_into_argv_zero() {
 }
 
 #[test]
+fn c4_fake_harness_argv_zero_is_compared_after_path_canonicalization() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    let config = common::daemon_config(&runtime).unwrap();
+    let configured = std::path::PathBuf::from(
+        &config.harness_executables[&thala_domain::agent::HarnessKind::Codex],
+    );
+    let parent = configured.parent().expect("fake harness has a parent");
+    let parent_parent = parent.parent().expect("fake harness parent has a parent");
+    let executable = configured.file_name().expect("fake harness has a name");
+    let alternate = parent_parent
+        .join(parent.file_name().expect("fake bin has a name"))
+        .join("..")
+        .join(parent.file_name().unwrap())
+        .join(executable)
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    let alternate = alternate.to_ascii_lowercase();
+    launch.argv[0] = alternate;
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("canonical-argv-zero");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(0));
+    assert!(!terminal
+        .failure_markers
+        .contains(&thala_domain::agent::FailureMarker::ConfigInvalid));
+}
+
+#[test]
 fn c4_harness_executable_environment_key_is_rejected_case_insensitively() {
     let runtime = common::TestRuntime::new().unwrap();
     let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
@@ -410,7 +450,7 @@ fn ci_crash_point_enabled_aborts_child_process() {
             .env("THALA_CRASH_POINT", serde_json::to_string(&point).unwrap());
         #[cfg(windows)]
         for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
-            if let Some(value) = config.inherited_env.get(key) {
+            if let Some(value) = common::inherited_environment_value(&config, key) {
                 command.env(key, value);
             }
         }

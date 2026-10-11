@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
+use thala_domain::agent::HarnessKind;
 use thala_domain::job::LaunchRecord;
 use thala_domain::persona::Persona;
 
@@ -32,6 +33,9 @@ pub struct DaemonConfig {
     pub paths: RuntimePaths,
     pub repo_dir: String,
     pub harness_tables: Vec<HarnessCommandTable>,
+    /// Resolved absolute harness executable paths selected by bin main.
+    #[serde(default)]
+    pub harness_executables: BTreeMap<HarnessKind, String>,
     pub persona_uids: BTreeMap<Persona, (u32, u32)>,
     pub core_uid: Option<(u32, u32)>,
     pub same_uid_execution_enabled: bool,
@@ -79,6 +83,13 @@ impl DaemonConfig {
         self.paths.validate()?;
         if self.repo_dir.trim().is_empty() {
             return Err(invalid_config("repo_dir must not be empty"));
+        }
+        for (harness, executable) in &self.harness_executables {
+            if !Path::new(executable).is_absolute() {
+                return Err(invalid_config(format!(
+                    "{harness:?} harness executable must have an absolute path"
+                )));
+            }
         }
         if self.discovery_concurrency == 0 || self.worktree_capacity == 0 {
             return Err(invalid_config(
@@ -145,6 +156,104 @@ impl DaemonConfig {
         }
         Ok(())
     }
+}
+
+/// Resolve command-table executable overrides without reading process state.
+/// Bin main passes its environment; test fixtures pass their temporary values.
+pub fn resolve_harness_executables(
+    harness_tables: &[HarnessCommandTable],
+    environment: &BTreeMap<String, String>,
+) -> io::Result<BTreeMap<HarnessKind, String>> {
+    let path = environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    let path_ext = environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut executables = BTreeMap::new();
+    for table in harness_tables {
+        let default = match table.harness {
+            HarnessKind::Codex => "codex",
+            HarnessKind::Claude => "claude",
+            HarnessKind::Agy => "agy",
+        };
+        let requested = environment
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&table.executable_env))
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(default);
+        let resolved = resolve_executable(requested, path, path_ext)?;
+        if executables
+            .insert(table.harness, resolved.to_string_lossy().into_owned())
+            .is_some()
+        {
+            return Err(invalid_config(format!(
+                "duplicate executable configuration for {:?}",
+                table.harness
+            )));
+        }
+    }
+    Ok(executables)
+}
+
+fn resolve_executable(requested: &str, path: &str, path_ext: &str) -> io::Result<PathBuf> {
+    let requested_path = Path::new(requested);
+    if requested_path.is_absolute() {
+        return canonical_executable(requested_path);
+    }
+    if requested_path.components().count() != 1 {
+        return Err(invalid_config(format!(
+            "harness executable must be absolute or a PATH command: {requested:?}"
+        )));
+    }
+
+    #[cfg(windows)]
+    let suffixes = {
+        let extension = requested_path.extension().and_then(|value| value.to_str());
+        if extension.is_some() {
+            vec![String::new()]
+        } else {
+            path_ext
+                .split(';')
+                .filter(|suffix| !suffix.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        }
+    };
+    #[cfg(not(windows))]
+    let suffixes = {
+        let _ = path_ext;
+        vec![String::new()]
+    };
+
+    for directory in std::env::split_paths(std::ffi::OsStr::new(path)) {
+        for suffix in &suffixes {
+            let candidate = directory.join(format!("{requested}{suffix}"));
+            if candidate.is_file() {
+                return canonical_executable(&candidate);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("harness executable was not found on PATH: {requested}"),
+    ))
+}
+
+fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if !canonical.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("harness executable is not a file: {}", path.display()),
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Load a JSON configuration without expanding or reading environment variables.

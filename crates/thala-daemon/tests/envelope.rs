@@ -34,7 +34,12 @@ fn s11_3_envelope_wire_round_trip_and_deny_unknown_fields() {
 fn s11_3_envelope_five_files_written_durably() {
     let runtime = common::TestRuntime::new().unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("job-test");
-    let launch = common::gate_launch(&runtime, "printf 'wrapper-output\\n'");
+    let command = if cfg!(windows) {
+        "Write-Output wrapper-output"
+    } else {
+        "printf 'wrapper-output\\n'"
+    };
+    let launch = common::gate_launch(&runtime, command);
     common::write_launch(&runtime_dir, &launch).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
     let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
@@ -51,6 +56,74 @@ fn s11_3_envelope_five_files_written_durably() {
     assert!(fs::read_to_string(runtime_dir.join("stdout.log"))
         .unwrap()
         .contains("wrapper-output"));
+}
+
+#[test]
+fn c4_fake_harness_executable_is_resolved_into_argv_zero() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+
+    let executable = std::path::Path::new(
+        launch
+            .argv
+            .first()
+            .expect("harness argv must contain executable"),
+    );
+    assert!(executable.is_absolute(), "argv[0]={executable:?}");
+    assert!(
+        executable.is_file(),
+        "harness executable is missing: {executable:?}"
+    );
+    assert_eq!(&launch.argv[1..], ["exec", "-m", "gpt-6-luna"]);
+    assert!(launch
+        .env
+        .keys()
+        .all(|key| !key.to_ascii_lowercase().ends_with("_bin")));
+    let config = common::daemon_config(&runtime).unwrap();
+    assert_eq!(
+        config.harness_executables[&thala_domain::agent::HarnessKind::Codex],
+        launch.argv[0]
+    );
+}
+
+#[test]
+fn c4_harness_executable_environment_key_is_rejected_case_insensitively() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime
+        .fake_harness_env("codex", &scenario)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment,
+        None,
+    );
+    launch
+        .env
+        .insert("tHaLa_CoDeX_BiN".into(), "/invalid/executable".into());
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("reserved-harness");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(terminal
+        .failure_markers
+        .contains(&thala_domain::agent::FailureMarker::ConfigInvalid));
+    assert!(!std::path::Path::new(&launch.job_home)
+        .join("argv.log")
+        .exists());
 }
 
 #[test]
@@ -224,7 +297,8 @@ fn s11_2_reaper_failure_does_not_write_terminal_or_measurement() {
         };
         let mut launch = common::launch_record(&runtime, kind, Vec::new(), environment, None);
         if case == "harness" {
-            launch.argv = vec!["exec".into(), "-m".into(), "gpt-6-luna".into()];
+            let executable = launch.argv[0].clone();
+            launch.argv = vec![executable, "exec".into(), "-m".into(), "gpt-6-luna".into()];
         }
         launch.env.insert("TEST_REAPER_FAILURE".into(), "1".into());
         let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join(case);
@@ -303,7 +377,12 @@ fn ci_crash_point_enabled_aborts_child_process() {
     ] {
         let runtime = common::TestRuntime::new().unwrap();
         let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join(name);
-        let launch = common::gate_launch(&runtime, "printf 'crash-point-output\\n'");
+        let command = if cfg!(windows) {
+            "Write-Output crash-point-output"
+        } else {
+            "printf 'crash-point-output\\n'"
+        };
+        let launch = common::gate_launch(&runtime, command);
         let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
         let config = common::daemon_config(&runtime).unwrap();
         let config_path = runtime.root.path().join("daemon-config.json");
@@ -439,7 +518,15 @@ fn s11_3_invalid_launch_version_writes_config_invalid_without_running_job() {
     let config = common::daemon_config(&runtime).unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("invalid-launch");
     let marker = runtime.root.path().join("must-not-run");
-    let mut launch = common::gate_launch(&runtime, &format!("touch '{}'", marker.display()));
+    let command = if cfg!(windows) {
+        format!(
+            "Set-Content -Path '{}' -Value 'must-not-run'",
+            marker.display().to_string().replace('\'', "''")
+        )
+    } else {
+        format!("touch '{}'", marker.display())
+    };
+    let mut launch = common::gate_launch(&runtime, &command);
     launch.format_version = 99;
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
 
@@ -460,7 +547,15 @@ fn s11_3_mismatched_wrapper_nonce_writes_config_invalid_without_running_job() {
     let config = common::daemon_config(&runtime).unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("invalid-nonce");
     let marker = runtime.root.path().join("must-not-run");
-    let launch = common::gate_launch(&runtime, &format!("touch '{}'", marker.display()));
+    let command = if cfg!(windows) {
+        format!(
+            "Set-Content -Path '{}' -Value 'must-not-run'",
+            marker.display().to_string().replace('\'', "''")
+        )
+    } else {
+        format!("touch '{}'", marker.display())
+    };
+    let launch = common::gate_launch(&runtime, &command);
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     let args = common::wrapper_args(&launch_path, "wrong-nonce");
 

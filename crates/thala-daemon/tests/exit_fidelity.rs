@@ -23,7 +23,7 @@ fn s12_6_gate_exit_fidelity_bash_sequence_and_pipeline() {
 }
 
 #[test]
-fn f_sh1_fake_harness_runs_through_platform_shell_with_nonce_and_exit_fidelity() {
+fn f_sh1_fake_harness_runs_from_argv_zero_with_exit_fidelity() {
     let runtime = common::TestRuntime::new().unwrap();
     let scenario = runtime
         .write_scenario(&serde_json::json!({"exit_code": 17, "sleep_ms": 250}))
@@ -49,8 +49,12 @@ fn f_sh1_fake_harness_runs_through_platform_shell_with_nonce_and_exit_fidelity()
         std::fs::read_to_string(std::path::Path::new(&launch.job_home).join("argv.log")).unwrap();
     let event: serde_json::Value = serde_json::from_str(argv_log.lines().next().unwrap()).unwrap();
     assert_eq!(event["harness"], "codex");
+    assert_eq!(
+        event["executable"], launch.argv[0],
+        "fake harness was not executed from the trusted argv[0]"
+    );
     assert_eq!(event["argv"][0], "exec");
-    assert_eq!(event["shell_zero"], format!("thala-job-{}", launch.nonce));
+    assert_eq!(event["shell_zero"], "");
     #[cfg(unix)]
     assert_eq!(launch.shell, thala_domain::job::Shell::Bash);
     #[cfg(windows)]
@@ -126,13 +130,16 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
     common::write_launch(&runtime_dir, &launch).unwrap();
     let mut expected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    let shell_parent = std::path::Path::new(&launch.shell_program)
-        .parent()
-        .unwrap();
-    let shell_parent = thala_daemon::config::canonical_windows_path_for_display(shell_parent)
-        .unwrap()
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let shell_parents = [
+        launch.shell_program.as_str(),
+        config.powershell_bin.as_str(),
+    ]
+    .iter()
+    .filter_map(|shell| std::path::Path::new(shell).parent())
+    .map(thala_daemon::config::canonical_windows_path_for_display)
+    .map(Result::unwrap)
+    .map(|path| path.to_string_lossy().to_ascii_lowercase())
+    .collect::<std::collections::BTreeSet<_>>();
     for executable in config.toolchain_executables.values() {
         let parent = std::path::Path::new(executable)
             .canonicalize()
@@ -141,7 +148,7 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
             .unwrap()
             .to_path_buf();
         let parent = thala_daemon::config::canonical_windows_path_for_display(&parent).unwrap();
-        if parent.to_string_lossy().to_ascii_lowercase() != shell_parent
+        if !shell_parents.contains(&parent.to_string_lossy().to_ascii_lowercase())
             && seen.insert(parent.to_string_lossy().to_ascii_lowercase())
         {
             expected.push(parent);
@@ -176,22 +183,59 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
 fn windows_s11_6_wrapper_children_receive_complete_minimal_environment() {
     let runtime = common::TestRuntime::new().unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("minimal-env");
-    let launch = common::gate_launch(
-        &runtime,
-        "Write-Output ($env:PATH + '|' + $env:SystemRoot + '|' + $env:windir + '|' + $env:COMSPEC + '|' + $env:PATHEXT + '|' + $env:TEMP + '|' + $env:TMP + '|' + $env:HOME + '|' + $env:USERPROFILE + '|' + $env:APPDATA + '|' + $env:LOCALAPPDATA)",
-    );
     let config = common::daemon_config(&runtime).unwrap();
+    let machine_keys = [
+        "SYSTEMDRIVE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "PROGRAMDATA",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
+        "ALLUSERSPROFILE",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+    ];
+    let machine_values = machine_keys
+        .iter()
+        .map(|key| format!("[Environment]::GetEnvironmentVariable('{key}')"))
+        .collect::<Vec<_>>();
+    let mut fields = vec![
+        "$env:PATH",
+        "$env:SystemRoot",
+        "$env:windir",
+        "$env:COMSPEC",
+        "$env:PATHEXT",
+        "$env:TEMP",
+        "$env:TMP",
+        "$env:HOME",
+        "$env:USERPROFILE",
+        "$env:APPDATA",
+        "$env:LOCALAPPDATA",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    fields.extend(machine_values);
+    let command = format!("Write-Output ({})", fields.join(" + '|' + "));
+    let launch = common::gate_launch(&runtime, &command);
     common::write_launch(&runtime_dir, &launch).unwrap();
     let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
     assert_eq!(terminal.exit_code, Some(0));
     let output = std::fs::read_to_string(runtime_dir.join("stdout.log")).unwrap();
     let fields = output.trim().split('|').collect::<Vec<_>>();
-    assert_eq!(fields.len(), 11, "observed child environment: {output:?}");
+    assert_eq!(
+        fields.len(),
+        11 + machine_keys.len(),
+        "observed child environment: {output:?}"
+    );
     assert!(fields[0]
         .split(';')
         .all(|entry| !entry.starts_with(r"\\?\")));
     assert!(
-        !fields[0].contains("PowerShell"),
+        !fields[0].to_ascii_lowercase().contains("powershell"),
         "shell directory leaked into PATH: {}",
         fields[0]
     );
@@ -205,6 +249,19 @@ fn windows_s11_6_wrapper_children_receive_complete_minimal_environment() {
     assert_eq!(fields[8], launch.job_home);
     assert!(fields[9].starts_with(&launch.job_home));
     assert!(fields[10].starts_with(&launch.job_home));
+    for (index, key) in machine_keys.iter().enumerate() {
+        let expected = config
+            .inherited_env
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        assert_eq!(
+            fields[11 + index],
+            expected,
+            "machine environment key {key}"
+        );
+    }
 }
 
 #[cfg(windows)]

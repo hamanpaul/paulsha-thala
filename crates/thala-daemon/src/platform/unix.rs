@@ -673,6 +673,10 @@ fn terminate_confirmed_tree(
     require_nonce: bool,
 ) -> io::Result<BTreeSet<ProcIdentity>> {
     let mut killed = BTreeSet::new();
+    // Keep the exact identities of every process positively observed below
+    // the authenticated wrapper. A setsid descendant may be reparented as
+    // soon as the wrapper exits, so rediscovering only by parent links loses it.
+    let mut tracked = BTreeSet::new();
     // Stage one is a single signal to the member snapshot taken now. The
     // wrapper itself remains alive to observe cancellation and write terminal.
     killed.extend(signal_session_snapshot(
@@ -681,9 +685,11 @@ fn terminate_confirmed_tree(
         libc::SIGTERM,
         require_nonce,
         false,
+        &mut tracked,
     )?);
     let wrapper_deadline = Instant::now() + Duration::from_secs(grace_secs);
     while read_identity(wrapper.pid)? == Some(wrapper) && Instant::now() < wrapper_deadline {
+        tracked.extend(tree_members(wrapper.pid, wrapper.session)?);
         thread::sleep(Duration::from_millis(20));
     }
 
@@ -696,9 +702,11 @@ fn terminate_confirmed_tree(
             libc::SIGTERM,
             require_nonce,
             true,
+            &mut tracked,
         )?);
         let term_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
         while read_identity(wrapper.pid)? == Some(wrapper) && Instant::now() < term_deadline {
+            tracked.extend(tree_members(wrapper.pid, wrapper.session)?);
             thread::sleep(Duration::from_millis(20));
         }
         killed.extend(signal_session_snapshot(
@@ -707,15 +715,23 @@ fn terminate_confirmed_tree(
             libc::SIGKILL,
             require_nonce,
             true,
+            &mut tracked,
         )?);
-        return confirm_unix_tree_empty(wrapper, Duration::from_secs(5), &mut killed);
+        signal_tracked_members(&tracked, libc::SIGKILL, &mut killed)?;
+        return confirm_unix_tree_empty(wrapper, Duration::from_secs(5), &mut killed, &tracked);
     }
 
     // New children started by wrapper cleanup are allowed. Once the wrapper
     // exits, give its remaining members up to five seconds to finish naturally.
+    // Continue collecting while the wrapper is alive so that cleanup children
+    // are retained before their parent can disappear.
     let drain_deadline = Instant::now() + Duration::from_secs(5);
-    while !tree_members(wrapper.pid, wrapper.session)?.is_empty() && Instant::now() < drain_deadline
-    {
+    while Instant::now() < drain_deadline {
+        let members = tree_members(wrapper.pid, wrapper.session)?;
+        tracked.extend(members.iter().copied());
+        if members.is_empty() && !tracked_members_alive(&tracked)? {
+            break;
+        }
         thread::sleep(Duration::from_millis(20));
     }
     if !tree_members(wrapper.pid, wrapper.session)?.is_empty() {
@@ -725,9 +741,11 @@ fn terminate_confirmed_tree(
             libc::SIGKILL,
             require_nonce,
             false,
+            &mut tracked,
         )?);
     }
-    confirm_unix_tree_empty(wrapper, Duration::from_secs(5), &mut killed)
+    signal_tracked_members(&tracked, libc::SIGKILL, &mut killed)?;
+    confirm_unix_tree_empty(wrapper, Duration::from_secs(5), &mut killed, &tracked)
 }
 
 fn signal_session_snapshot(
@@ -736,6 +754,7 @@ fn signal_session_snapshot(
     signal: i32,
     require_nonce: bool,
     include_wrapper: bool,
+    tracked: &mut BTreeSet<ProcIdentity>,
 ) -> io::Result<BTreeSet<ProcIdentity>> {
     if include_wrapper {
         if let Err(error) = wrapper_still_matches(wrapper, nonce, require_nonce) {
@@ -750,17 +769,15 @@ fn signal_session_snapshot(
     }
     let mut signalled = BTreeSet::new();
     for member in snapshot {
-        if member.session != wrapper.session {
-            continue;
-        }
+        tracked.insert(member);
         let Some(current) = read_identity(member.pid)? else {
             continue;
         };
         if current != member {
             continue;
         }
-        // SAFETY: this member was taken from the authenticated session tree and
-        // its PID/start-time/session identity was revalidated immediately above.
+        // SAFETY: this member was taken from the authenticated wrapper tree or
+        // session snapshot and its complete process identity was revalidated.
         if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
@@ -773,16 +790,49 @@ fn signal_session_snapshot(
     Ok(signalled)
 }
 
+fn tracked_members_alive(tracked: &BTreeSet<ProcIdentity>) -> io::Result<bool> {
+    for member in tracked {
+        if read_identity(member.pid)? == Some(*member) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn signal_tracked_members(
+    tracked: &BTreeSet<ProcIdentity>,
+    signal: i32,
+    signalled: &mut BTreeSet<ProcIdentity>,
+) -> io::Result<()> {
+    for member in tracked {
+        if read_identity(member.pid)? != Some(*member) {
+            continue;
+        }
+        // SAFETY: each retained PID/start-time/pgrp/session tuple is checked
+        // immediately before signalling, so a reused PID is never targeted.
+        if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        } else {
+            signalled.insert(*member);
+        }
+    }
+    Ok(())
+}
+
 fn confirm_unix_tree_empty(
     wrapper: ProcIdentity,
     timeout: Duration,
     killed: &mut BTreeSet<ProcIdentity>,
+    tracked: &BTreeSet<ProcIdentity>,
 ) -> io::Result<BTreeSet<ProcIdentity>> {
     let deadline = Instant::now() + timeout;
     loop {
         let wrapper_alive = read_identity(wrapper.pid)? == Some(wrapper);
         let members = tree_members(wrapper.pid, wrapper.session)?;
-        if !wrapper_alive && members.is_empty() {
+        if !wrapper_alive && members.is_empty() && !tracked_members_alive(tracked)? {
             return Ok(std::mem::take(killed));
         }
         if Instant::now() >= deadline {

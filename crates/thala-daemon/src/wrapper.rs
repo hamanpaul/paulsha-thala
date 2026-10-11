@@ -22,6 +22,22 @@ use crate::config::DaemonConfig;
 
 type GateRunnerFacts = (Option<Vec<ExecutedArtifact>>, Option<bool>, Option<bool>);
 
+#[cfg(windows)]
+const WINDOWS_MACHINE_ENVIRONMENT_KEYS: [&str; 12] = [
+    "SYSTEMDRIVE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "PROGRAMDATA",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "ALLUSERSPROFILE",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "OS",
+];
+
 /// Run one wrapper attempt using only the injected configuration and launch record.
 pub fn run_wrapper(
     launch_path: impl AsRef<Path>,
@@ -36,6 +52,7 @@ pub fn run_wrapper(
     if !wrapper_launch_valid(&launch, launch_path, process_args)
         || config.validate_for_launch(&launch).is_err()
         || validate_launch_environment(&launch).is_err()
+        || !harness_launch_configuration_valid(&launch, config)
         || crate::gate_runner::validate_launch_record(&launch).is_err()
     {
         let mut failure_markers = BTreeSet::new();
@@ -149,7 +166,7 @@ pub fn run_wrapper(
                 "agy" => HarnessKind::Agy,
                 _ => return Err(invalid_input("launch agent model has unknown harness")),
             };
-            let table = config
+            let _table = config
                 .harness_tables
                 .iter()
                 .find(|table| table.harness == harness)
@@ -171,16 +188,7 @@ pub fn run_wrapper(
                 set_terminal_permissions(&runtime_dir.join("terminal.json"), &launch, config)?;
                 return Ok(terminal);
             };
-            let executable = launch
-                .env
-                .get(&table.executable_env)
-                .map(String::as_str)
-                .unwrap_or(match harness {
-                    HarnessKind::Codex => "codex",
-                    HarnessKind::Claude => "claude",
-                    HarnessKind::Agy => "agy",
-                });
-            let mut command = harness_shell_command(&launch, config, executable)?;
+            let mut command = harness_command(&launch)?;
             configure_child(&mut command, &launch, config, runtime_dir)?;
             let (exit, timed_out) = run_child(
                 &mut command,
@@ -345,6 +353,18 @@ fn wrapper_invocation_valid(
 }
 
 fn validate_launch_environment(launch: &LaunchRecord) -> io::Result<()> {
+    for key in launch.env.keys() {
+        let normalized = key.to_ascii_lowercase();
+        if normalized.starts_with("thala_") {
+            #[cfg(feature = "test-support")]
+            if normalized.starts_with("thala_fake_") {
+                continue;
+            }
+            return Err(invalid_data(format!(
+                "launch.env cannot provide reserved daemon environment key {key:?}"
+            )));
+        }
+    }
     #[cfg(windows)]
     {
         for key in launch.env.keys() {
@@ -358,6 +378,22 @@ fn validate_launch_environment(launch: &LaunchRecord) -> io::Result<()> {
     #[cfg(not(windows))]
     let _ = launch;
     Ok(())
+}
+
+fn harness_launch_configuration_valid(launch: &LaunchRecord, config: &DaemonConfig) -> bool {
+    if !matches!(&launch.kind, LaunchKind::Harness) {
+        return true;
+    }
+    let harness = match launch.agent_model.harness.as_str() {
+        "codex" => HarnessKind::Codex,
+        "claude" => HarnessKind::Claude,
+        "agy" => HarnessKind::Agy,
+        _ => return false,
+    };
+    let Some(configured) = config.harness_executables.get(&harness) else {
+        return false;
+    };
+    launch.argv.first() == Some(configured) && Path::new(configured).is_absolute()
 }
 
 #[cfg(windows)]
@@ -383,6 +419,18 @@ fn is_windows_reserved_environment_key(key: &str) -> bool {
             | "tmp"
             | "appdata"
             | "localappdata"
+            | "systemdrive"
+            | "programfiles"
+            | "programfiles(x86)"
+            | "programw6432"
+            | "programdata"
+            | "commonprogramfiles"
+            | "commonprogramfiles(x86)"
+            | "commonprogramw6432"
+            | "allusersprofile"
+            | "processor_architecture"
+            | "number_of_processors"
+            | "os"
             | "cargo_target_dir"
             | "pythondontwritebytecode"
     )
@@ -552,42 +600,15 @@ fn job_shell_command(
     }
 }
 
-fn harness_shell_command(
-    launch: &LaunchRecord,
-    config: &DaemonConfig,
-    executable: &str,
-) -> io::Result<Command> {
-    match launch.shell {
-        thala_domain::job::Shell::Bash => {
-            let mut command = Command::new(&launch.shell_program);
-            command.args([
-                "--noprofile",
-                "--norc",
-                "-c",
-                "set -euo pipefail\nexport THALA_FAKE_SHELL_ZERO=\"$0\"\nexec \"$@\"",
-                &format!("thala-job-{}", launch.nonce),
-                executable,
-            ]);
-            command.args(&launch.argv);
-            Ok(command)
-        }
-        thala_domain::job::Shell::PowerShell => {
-            let environment = job_environment_values(launch, config, &[])?;
-            ensure_powershell_supported(&launch.shell_program, &environment)?;
-            let mut command = Command::new(&launch.shell_program);
-            command.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-CommandWithArgs",
-                "$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; $env:THALA_FAKE_SHELL_ZERO=$args[0]; & $args[1] @($args | Select-Object -Skip 2); exit $LASTEXITCODE",
-                &format!("thala-job-{}", launch.nonce),
-                executable,
-            ]);
-            command.args(&launch.argv);
-            Ok(command)
-        }
-    }
+fn harness_command(launch: &LaunchRecord) -> io::Result<Command> {
+    let executable = launch
+        .argv
+        .first()
+        .filter(|executable| Path::new(executable).is_absolute())
+        .ok_or_else(|| invalid_input("launch argv[0] must be an absolute harness executable"))?;
+    let mut command = Command::new(executable);
+    command.args(&launch.argv[1..]);
+    Ok(command)
 }
 
 fn powershell_command(
@@ -596,13 +617,25 @@ fn powershell_command(
     environment: &BTreeMap<String, String>,
 ) -> io::Result<Command> {
     ensure_powershell_supported(program, environment)?;
+    let script = if cfg!(windows) {
+        environment
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, path)| {
+                let escaped_path = path.replace('\'', "''");
+                format!("$env:PATH = '{escaped_path}'; {script}")
+            })
+            .unwrap_or_else(|| script.to_owned())
+    } else {
+        script.to_owned()
+    };
     let mut command = Command::new(program);
     command.args([
         "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        script,
+        &script,
     ]);
     Ok(command)
 }
@@ -739,6 +772,14 @@ fn job_environment_values(
         ] {
             insert_environment_value(&mut environment, key, value);
         }
+        for (key, value) in &config.inherited_env {
+            if WINDOWS_MACHINE_ENVIRONMENT_KEYS
+                .iter()
+                .any(|machine_key| key.eq_ignore_ascii_case(machine_key))
+            {
+                insert_environment_value(&mut environment, key.clone(), value.clone());
+            }
+        }
     }
     if launch.worktree_path.is_some() {
         insert_environment_value(
@@ -809,21 +850,24 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
     {
         let mut entries = Vec::<PathBuf>::new();
         let mut seen = BTreeSet::new();
-        let shell_parent = crate::config::canonical_windows_path_for_display(
-            Path::new(&launch.shell_program)
-                .parent()
-                .ok_or_else(|| invalid_data("shell executable has no parent"))?,
-        )?;
+        let shell_parents = [
+            launch.shell_program.as_str(),
+            config.powershell_bin.as_str(),
+        ]
+        .iter()
+        .filter_map(|shell| Path::new(shell).parent())
+        .map(crate::config::canonical_windows_path_for_display)
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
         for executable in config.toolchain_executables.values() {
             let canonical =
                 crate::config::canonical_windows_path_for_display(Path::new(executable))?;
             let parent = canonical
                 .parent()
                 .ok_or_else(|| invalid_data("toolchain executable has no parent"))?;
-            if parent
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&shell_parent.to_string_lossy())
-            {
+            if shell_parents.contains(&parent.to_string_lossy().to_ascii_lowercase()) {
                 continue;
             }
             let key = parent.to_string_lossy().to_ascii_lowercase();

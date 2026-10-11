@@ -105,8 +105,21 @@ jobs:
           sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty > root-trust.log 2>&1 || trust_status=$?
           cat root-uid.log
           cat root-trust.log
-          uid_count=$(grep -Ec '^test .* \.\.\. (ok|FAILED)$' root-uid.log || true)
-          trust_count=$(grep -Ec '^test .* \.\.\. (ok|FAILED)$' root-trust.log || true)
+          count_listed_results() {
+            local list_file="$1"
+            local log_file="$2"
+            local count=0
+            local test_name
+            while IFS= read -r test_name; do
+              if grep -Fxq "test $test_name ... ok" "$log_file" || \
+                 grep -Fxq "test $test_name ... FAILED" "$log_file"; then
+                count=$((count + 1))
+              fi
+            done < <(sed -n 's/: test$//p' "$list_file")
+            printf '%s\n' "$count"
+          }
+          uid_count=$(count_listed_results root-uid.list root-uid.log)
+          trust_count=$(count_listed_results root-trust.list root-trust.log)
           if (( uid_count != uid_expected || trust_count != trust_expected )); then
             echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, trust $trust_count/$trust_expected"
             exit 1

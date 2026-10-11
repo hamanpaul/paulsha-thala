@@ -328,7 +328,7 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
     std::fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
     std::fs::write(
         worktree.join("check.py"),
-        "import fixture_pkg, os\nassert fixture_pkg.VALUE == 17\ntry:\n open(os.environ['THALA_GATE_ARTIFACTS_PATH'], 'w').close()\n raise AssertionError('job UID wrote runtime evidence')\nexcept PermissionError:\n pass\n",
+        "import fixture_pkg, os\nassert fixture_pkg.VALUE == 17\ntry:\n open(os.environ['GATE_ARTIFACTS_PATH'], 'w').close()\n raise AssertionError('job UID wrote runtime evidence')\nexcept PermissionError:\n pass\n",
     )
     .unwrap();
     runtime.git_fixture(&["add", "."]).unwrap();
@@ -351,7 +351,7 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
             gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(&"uid-python")),
             command: "check.py".into(),
             required_environment: format!(
-                "package=fixture_pkg\nTHALA_GATE_ARTIFACTS_PATH={}",
+                "package=fixture_pkg\nGATE_ARTIFACTS_PATH={}",
                 artifacts_path.display()
             ),
             runner: Some(thala_domain::agent::GateRunnerKind::WorktreeExec),

@@ -97,6 +97,76 @@ fn linux_s11_2_process_group_kill_reaches_grandchildren() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
+    use std::fs;
+    use std::process::Command;
+
+    let ready = tempfile::tempdir().unwrap();
+    let ready_file = ready.path().join("setsid-child.pid");
+    let nonce = format!("setsid-descendant-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
+    let script = "trap 'exit 0' TERM; setsid bash -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1\"; while :; do sleep 1; done' bash \"$1\" & wait";
+    let child = thala_daemon::platform::unix::spawn_in_new_session(
+        "bash",
+        &[
+            "--noprofile",
+            "--norc",
+            "-c",
+            script,
+            "job-wrapper",
+            ready_file.to_str().unwrap(),
+            "--launch",
+            "fixture-launch.json",
+            "--config",
+            "fixture-daemon.json",
+            &nonce_argument,
+        ],
+    )
+    .unwrap();
+    let wrapper_pid = child.id();
+    let runtime = runtime_record(
+        wrapper_pid,
+        thala_daemon::platform::unix::process_start_time(wrapper_pid).unwrap(),
+        &nonce,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        ready_file.exists(),
+        "setsid descendant did not become ready"
+    );
+    let descendant_pid: u32 = fs::read_to_string(&ready_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let descendant_start = thala_daemon::platform::unix::process_start_time(descendant_pid)
+        .expect("setsid descendant remains alive before cancellation");
+
+    let result = thala_daemon::platform::ProcessTreePort::kill_tree(
+        &thala_daemon::platform::unix::process_tree_port(),
+        &runtime,
+        1,
+    );
+    let descendant_gone = thala_daemon::platform::unix::process_start_time(descendant_pid)
+        .map_or(true, |start| start != descendant_start);
+    if !descendant_gone {
+        let _ = Command::new("kill")
+            .args(["-KILL", &descendant_pid.to_string()])
+            .status();
+    }
+    let _ = common::wait_for_child(child, std::time::Duration::from_secs(10));
+    result.unwrap();
+    assert!(
+        descendant_gone,
+        "setsid descendant {descendant_pid} survived after wrapper exit"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn linux_s11_2_kill_by_nonce_uses_authenticated_wrapper_tree() {
@@ -605,10 +675,20 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
         let port = thala_daemon::platform::unix::process_tree_port();
         #[cfg(windows)]
         let port = thala_daemon::platform::windows::process_tree_port();
-        let facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+        let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+        while facts.tree_member_count.is_some_and(|count| count == 0)
+            && !runtime_dir.join("terminal.json").exists()
+            && std::time::Instant::now() < probe_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+        }
+        let observation = serde_json::to_string(&facts).unwrap();
         assert!(
             facts.tree_member_count.is_some_and(|count| count > 0),
-            "{facts:?}"
+            "observation={observation}\n{}",
+            common::gate_diagnostics(&runtime_dir)
         );
         assert!(!runtime_dir.join("terminal.json").exists());
         thala_daemon::envelope_io::write_json_atomic(

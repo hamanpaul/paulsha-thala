@@ -54,7 +54,7 @@ def _resolve(value, env, cwd):
     if os.path.dirname(value):
         path = value if os.path.isabs(value) else os.path.join(cwd or os.getcwd(), value)
     else:
-        child_cwd = cwd or os.getcwd()
+        child_cwd = os.path.abspath(cwd or os.getcwd())
         path_entries = []
         for item in env.get('PATH', '').split(os.pathsep):
             item = item or child_cwd
@@ -444,6 +444,18 @@ fn required_environment_key_is_reserved(key: &str) -> bool {
             | "tmp"
             | "appdata"
             | "localappdata"
+            | "systemdrive"
+            | "programfiles"
+            | "programfiles(x86)"
+            | "programw6432"
+            | "programdata"
+            | "commonprogramfiles"
+            | "commonprogramfiles(x86)"
+            | "commonprogramw6432"
+            | "allusersprofile"
+            | "processor_architecture"
+            | "number_of_processors"
+            | "os"
             | "cargo_target_dir"
             | "pythondontwritebytecode"
             | "thala_job"

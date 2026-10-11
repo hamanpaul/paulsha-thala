@@ -272,6 +272,9 @@ fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
         &mut file,
         &json!({
             "harness": harness,
+            "executable": std::env::current_exe()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned()),
             "argv": argv,
             "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
         }),

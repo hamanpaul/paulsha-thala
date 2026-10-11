@@ -285,14 +285,11 @@ fn windows_c4_1302_pwsh_exe_child_is_detected_as_shell() {
     config
         .toolchain_executables
         .insert("python3".into(), python.to_string_lossy().into_owned());
-    let pwsh = config
-        .powershell_bin
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'");
+    let pwsh = serde_json::to_string(&config.powershell_bin).unwrap();
     fs::write(
         worktree.join("check.py"),
         format!(
-            "import fixture_pkg, subprocess\nsubprocess.run([{pwsh:?}, '-NoProfile', '-Command', 'python -B -c pass'], check=True)\n"
+            "import fixture_pkg, subprocess\nsubprocess.run([{pwsh}, '-NoProfile', '-Command', 'Write-Output thala-pwsh-child-ran'], check=True)\n"
         ),
     )
     .unwrap();
@@ -309,6 +306,20 @@ fn windows_c4_1302_pwsh_exe_child_is_detected_as_shell() {
     assert_eq!(
         verified,
         Some(false),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
+    let stdout = fs::read_to_string(runtime_dir.join("stdout.log")).unwrap();
+    assert!(
+        stdout.contains("thala-pwsh-child-ran"),
+        "pwsh child did not emit its success marker\n{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
+    let evidence: serde_json::Value =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json")).unwrap();
+    assert_eq!(
+        evidence["observation"]["python_child_spawned"],
+        true,
         "{}",
         common::gate_diagnostics(&runtime_dir)
     );
@@ -339,6 +350,57 @@ fn worktree_exec_python_child_is_not_verified() {
     let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_eq!(exit, Some(0));
     assert_eq!(verified, Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn c4_1302_worktree_exec_resolves_empty_and_relative_path_entries_from_relative_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
+    fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
+    fs::create_dir_all(worktree.join("bin")).unwrap();
+    fs::create_dir_all(worktree.join("tools")).unwrap();
+    for path in [
+        worktree.join("bin/empty-path-command"),
+        worktree.join("bin/local-path-command"),
+        worktree.join("tools/relative-path-command"),
+    ] {
+        fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        worktree.join("check.py"),
+        "import fixture_pkg, os, subprocess\nsubprocess.run(['empty-path-command'], cwd='bin', env={'PATH': ''}, check=True)\nenv = {'PATH': os.pathsep.join(['', '../tools'])}\nsubprocess.run(['local-path-command'], cwd='bin', env=env, check=True)\nsubprocess.run(['relative-path-command'], cwd='bin', env=env, check=True)\n",
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "relative child PATH fixture"])
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let python = common::required_python();
+    config
+        .toolchain_executables
+        .insert("python3".into(), python.to_string_lossy().into_owned());
+    let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
+    let (launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
+
+    let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir)
+        .unwrap_or_else(|error| panic!("{error}\n{}", common::gate_diagnostics(&runtime_dir)));
+    assert_eq!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+    assert_eq!(
+        verified,
+        Some(true),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
+    let evidence: serde_json::Value =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json")).unwrap();
+    assert_eq!(evidence["observation"]["python_child_spawned"], false);
 }
 
 #[cfg(unix)]

@@ -307,6 +307,25 @@ pub fn gate_diagnostics(runtime_dir: &Path) -> String {
         let contents =
             fs::read_to_string(&path).unwrap_or_else(|error| format!("<unavailable: {error}>"));
         diagnostic.push_str(&format!("\n{}:\n{}", path.display(), contents));
+        if name == "gate-build.jsonl" {
+            for line in contents.lines() {
+                let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                if message.get("reason").and_then(serde_json::Value::as_str)
+                    == Some("compiler-message")
+                {
+                    if let Some(rendered) = message
+                        .get("message")
+                        .and_then(|message| message.get("rendered"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        diagnostic.push_str("\nrendered compiler-message:\n");
+                        diagnostic.push_str(rendered);
+                    }
+                }
+            }
+        }
         if name == "gate-artifacts.json" {
             if let (Some(launch), Ok(value)) = (
                 launch.as_ref(),
@@ -379,11 +398,7 @@ fn ci_wrapper_child_runs_wrapper() {
         thala_daemon::platform::unix::fail_next_reaper_for_test();
     }
     #[cfg(windows)]
-    if launch
-        .env
-        .get("THALA_TEST_REAPER_FAILURE")
-        .is_some_and(|value| value == "1")
-    {
+    if std::env::var_os("THALA_TEST_REAPER_FAILURE").is_some() {
         thala_daemon::platform::windows::fail_next_reaper_for_test();
     }
     let config = thala_daemon::config::load_config(config_path).unwrap();
@@ -494,6 +509,14 @@ impl TestRuntime {
         ] {
             fs::create_dir_all(directory)?;
         }
+        let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
+        let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
+        for harness in ["codex", "claude", "agy"] {
+            fs::copy(
+                &fake_harness_binary,
+                fake_harness_dir.join(format!("{harness}{fake_harness_suffix}")),
+            )?;
+        }
         for directory in [
             job_homes.join("job-test"),
             worktrees.join("job-test"),
@@ -572,20 +595,6 @@ impl TestRuntime {
         harness: &str,
         scenario: &Path,
     ) -> io::Result<Vec<(String, String)>> {
-        let binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
-        let suffix = if cfg!(windows) { ".exe" } else { "" };
-        let harness_names = ["codex", "claude", "agy"];
-        let mut paths = Vec::new();
-        for name in harness_names {
-            let destination = self.fake_harness_dir.join(format!("{name}{suffix}"));
-            if !destination.exists() {
-                fs::copy(&binary, &destination)?;
-            }
-            paths.push((
-                format!("THALA_{}_BIN", name.to_ascii_uppercase()),
-                destination,
-            ));
-        }
         let mut path_entries = vec![self.fake_harness_dir.clone()];
         for name in ["git", "python3", "python"] {
             if let Some(path) = find_executable(name) {
@@ -600,6 +609,7 @@ impl TestRuntime {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
             .to_string_lossy()
             .into_owned();
+        #[allow(unused_mut)]
         let mut env = vec![
             ("THALA_FAKE_AS".into(), harness.into()),
             (
@@ -650,11 +660,6 @@ impl TestRuntime {
                 self.xdg_config_dir.to_string_lossy().into_owned(),
             ),
         ];
-        env.extend(
-            paths
-                .drain(..)
-                .map(|(key, path)| (key, path.to_string_lossy().into_owned())),
-        );
         #[cfg(windows)]
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
             if let Some(value) = std::env::var_os(key) {
@@ -665,12 +670,17 @@ impl TestRuntime {
     }
 
     pub fn install_fake_harness(&self, harness: &str, scenario: &Path) -> io::Result<PathBuf> {
-        let env = self.fake_harness_env(harness, scenario)?;
-        let key = format!("THALA_{}_BIN", harness.to_ascii_uppercase());
-        env.iter()
-            .find(|(name, _)| name == &key)
-            .map(|(_, path)| PathBuf::from(path))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown fake harness"))
+        self.fake_harness_env(harness, scenario)?;
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        match harness {
+            "codex" | "claude" | "agy" => {
+                Ok(self.fake_harness_dir.join(format!("{harness}{suffix}")))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown fake harness",
+            )),
+        }
     }
 
     pub fn git_fixture(&self, args: &[&str]) -> io::Result<()> {
@@ -705,10 +715,32 @@ pub(super) fn daemon_config(
         env!("CARGO_MANIFEST_DIR"),
         "/harness"
     ))?;
+    let mut harness_environment = BTreeMap::from([(
+        "PATH".into(),
+        runtime.fake_harness_dir.to_string_lossy().into_owned(),
+    )]);
+    for table in &harness_tables {
+        let name = match table.harness {
+            thala_domain::agent::HarnessKind::Codex => "codex",
+            thala_domain::agent::HarnessKind::Claude => "claude",
+            thala_domain::agent::HarnessKind::Agy => "agy",
+        };
+        harness_environment.insert(
+            table.executable_env.clone(),
+            runtime
+                .fake_harness_dir
+                .join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }))
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let harness_executables =
+        thala_daemon::config::resolve_harness_executables(&harness_tables, &harness_environment)?;
     Ok(thala_daemon::config::DaemonConfig {
         paths: runtime.paths.clone(),
         repo_dir: runtime.repo_dir.to_string_lossy().into_owned(),
         harness_tables,
+        harness_executables,
         persona_uids: BTreeMap::from([
             (Persona::Planner, (TEST_JOB_UID, TEST_JOB_GID)),
             (Persona::Builder, (TEST_JOB_UID, TEST_JOB_GID)),
@@ -747,6 +779,10 @@ pub(super) fn daemon_config(
             if let Some(python) = find_python() {
                 tools.insert("python3".into(), python.to_string_lossy().into_owned());
             }
+            #[cfg(windows)]
+            if let Some(linker) = find_executable("link") {
+                tools.insert("link.exe".into(), linker.to_string_lossy().into_owned());
+            }
             tools
         },
     })
@@ -773,9 +809,32 @@ fn inherited_environment() -> BTreeMap<String, String> {
 fn add_windows_system_environment(
     mut environment: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
-        if let Some(value) = std::env::var_os(key) {
-            environment.insert(key.into(), value.to_string_lossy().into_owned());
+    const ALLOWED_KEYS: [&str; 17] = [
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "COMSPEC",
+        "SYSTEMDRIVE",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMW6432",
+        "PROGRAMDATA",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
+        "ALLUSERSPROFILE",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+    ];
+    for (name, value) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if ALLOWED_KEYS
+            .iter()
+            .any(|key| name.eq_ignore_ascii_case(key))
+        {
+            environment.insert(name.into_owned(), value.to_string_lossy().into_owned());
         }
     }
     environment
@@ -821,6 +880,27 @@ pub(super) fn launch_record(
         env
     };
     let is_gate = matches!(&kind, LaunchKind::Gate { .. });
+    let is_harness = matches!(&kind, LaunchKind::Harness);
+    let agent_model = if is_gate {
+        AgentModel::local_gate()
+    } else {
+        AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        }
+    };
+    let argv = if is_harness {
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        let mut launch_argv = vec![runtime
+            .fake_harness_dir
+            .join(format!("codex{suffix}"))
+            .to_string_lossy()
+            .into_owned()];
+        launch_argv.extend(argv);
+        launch_argv
+    } else {
+        argv
+    };
     LaunchRecord {
         format_version: 1,
         job: JobRef {
@@ -839,14 +919,7 @@ pub(super) fn launch_record(
         stage: StageId::from("stage-test"),
         persona: Persona::Builder,
         kind,
-        agent_model: if is_gate {
-            AgentModel::local_gate()
-        } else {
-            AgentModel {
-                harness: "codex".into(),
-                model: "gpt-6-luna".into(),
-            }
-        },
+        agent_model,
         shell: if cfg!(windows) {
             Shell::PowerShell
         } else {

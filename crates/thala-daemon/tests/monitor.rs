@@ -519,15 +519,31 @@ fn linux_monitor_connection_limit_drops_excess_clients_and_recovers_slots() {
     excess
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("bound excess connection read");
-    serde_json::to_writer(&mut excess, &request).expect("write excess request");
-    excess.write_all(b"\n").expect("finish excess request");
+    // The server drops an over-limit client without reading its request. The close can race the
+    // request write, and an unread request turns the close into a reset, so the client may observe
+    // a reset or broken pipe instead of EOF. All of those mean "closed without a reply"; any reply
+    // bytes still fail the test.
+    let closed_without_reply = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+        )
+    };
+    let mut payload = serde_json::to_vec(&request).expect("serialize excess request");
+    payload.push(b'\n');
+    if let Err(error) = excess.write_all(&payload) {
+        assert!(
+            closed_without_reply(&error),
+            "excess request write failed unexpectedly: {error}"
+        );
+    }
     let mut reply = String::new();
-    assert_eq!(
-        BufReader::new(&mut excess)
-            .read_line(&mut reply)
-            .expect("excess connection closes without a reply"),
-        0
-    );
+    match BufReader::new(&mut excess).read_line(&mut reply) {
+        Ok(0) => {}
+        Err(error) if closed_without_reply(&error) => {}
+        Ok(_) => panic!("excess connection must not reply, got {reply:?}"),
+        Err(error) => panic!("excess connection read failed unexpectedly: {error}"),
+    }
 
     drop(held);
     let recovery_deadline = Instant::now() + Duration::from_secs(5);

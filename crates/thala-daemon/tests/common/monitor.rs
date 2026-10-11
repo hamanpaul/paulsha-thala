@@ -49,7 +49,6 @@ impl Fixture {
         let claim = facts.claim.id.clone();
         let job = facts.jobs[0].r#ref.clone();
         let selected_job = facts.jobs[0].clone();
-        let job_record = selected_job.clone();
         let job_runtime = RuntimeRecord {
             format_version: 1,
             job: job.clone(),
@@ -66,6 +65,9 @@ impl Fixture {
             launched_unix: 1_800_000_111,
         };
         facts.jobs[0].last_runtime_envelope = Some(job_runtime.envelope.clone());
+        // Snapshot the job after stamping its launch envelope: the store persists that envelope and
+        // Inspect returns it, so the expected record must carry it as well.
+        let job_record = facts.jobs[0].clone();
         let job_result = JobResult {
             binding: JobResultBinding {
                 job: job.clone(),

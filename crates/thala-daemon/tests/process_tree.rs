@@ -702,9 +702,9 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
         config.kill_grace_secs = 10;
         let runtime_dir = Path::new(&runtime.paths.runtime_root).join(format!("kill-{case}"));
         let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 30"
+            "Write-Output 'THALA_JOB_READY'; Start-Sleep -Seconds 30"
         } else {
-            "sleep 30"
+            "printf 'THALA_JOB_READY\\n'; sleep 30"
         };
         let mut launch = common::gate_launch(&runtime, command);
         launch.timeout_secs = 120;
@@ -755,6 +755,20 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stdout = fs::read_to_string(runtime_dir.join("stdout.log")).unwrap_or_default();
+            if stdout.lines().any(|line| line.trim() == "THALA_JOB_READY") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "job command did not reach its ready marker; child status={:?}; stdout={stdout:?}; stderr={}",
+                child.try_wait().unwrap(),
+                fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         #[cfg(unix)]
         let port = thala_daemon::platform::unix::process_tree_port();
         #[cfg(windows)]

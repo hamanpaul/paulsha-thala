@@ -241,9 +241,10 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
 
     let git = common::find_executable("git").expect("git is available for TestRuntime");
     let git_cli = thala_git::cli::GitCli {
-        repo_dir: runtime.repo_dir.clone(),
-        git_bin: git,
+        repo_dir: worktree.clone(),
+        git_bin: git.clone(),
     };
+    let launch_untracked_or_ignored = git_cli.worktree_untracked_or_ignored(&worktree).unwrap();
     let baseline = git_cli.tracked_file_baseline(&worktree).unwrap();
     let launch_commit = git_cli.head_commit(&worktree).unwrap().unwrap();
     let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("cargo-uid-job");
@@ -321,6 +322,59 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
             common::gate_diagnostics(&runtime_dir)
         )
     });
+    let current_baseline = git_cli.tracked_file_baseline(&worktree);
+    let tracked_mismatch_paths = match &current_baseline {
+        Ok(actual) => {
+            let expected_by_path = baseline
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let actual_by_path = actual
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            expected_by_path
+                .keys()
+                .chain(actual_by_path.keys())
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|path| {
+                    let expected = expected_by_path.get(path);
+                    let actual = actual_by_path.get(path);
+                    if expected == actual {
+                        return None;
+                    }
+                    let describe = |entry: Option<&&thala_domain::job::TrackedFileBaseline>| {
+                        entry.map_or_else(
+                            || "missing".to_owned(),
+                            |entry| format!("mode={:#o}, digest={:?}", entry.mode, entry.digest),
+                        )
+                    };
+                    Some(format!(
+                        "{path}: expected [{}], actual [{}]",
+                        describe(expected),
+                        describe(actual)
+                    ))
+                })
+                .collect::<Vec<_>>()
+        }
+        Err(error) => vec![format!(
+            "unable to collect current tracked baseline: {error}"
+        )],
+    };
+    let diagnostics = format!(
+        "launch_untracked_or_ignored={launch_untracked_or_ignored:?}; checkout_baseline_digest_matches_launch={}; tracked_mismatch_paths={tracked_mismatch_paths:?}",
+        launch.checkout_baseline_digest == Some(thala_domain::digest::Digest::of(&baseline))
+    );
+    assert!(
+        location.worktree_fresh_at_launch,
+        "CargoTest worktree was not fresh at launch: {diagnostics}; facts={location:#?}"
+    );
+    assert!(
+        location.tracked_matches_baseline,
+        "CargoTest tracked files did not match the launch baseline: {diagnostics}; facts={location:#?}"
+    );
     assert_eq!(location.gate_build_succeeded, Some(true));
     assert_eq!(location.artifacts_verified, Some(true));
     let actual_build = thala_domain::agent::actual_build_from_location(location);

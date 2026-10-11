@@ -64,11 +64,13 @@ def _env_value(env, key):
     return env.get(key)
 def _resolve(value, env, cwd):
     value = _first(value)
-    if not value or env is None:
+    if not value:
         return None
-    if os.path.dirname(value):
+    if os.path.isabs(value) or os.path.dirname(value):
         candidates = [value if os.path.isabs(value) else os.path.join(cwd or os.getcwd(), value)]
     else:
+        if env is None:
+            return None
         child_cwd = os.path.abspath(cwd or os.getcwd())
         path_entries = []
         for item in (_env_value(env, 'PATH') or '').split(os.pathsep):
@@ -139,7 +141,10 @@ def _windows_command_line_first_token(command_line):
         if not argv:
             return None, 'CommandLineToArgvW failed with {}'.format(ctypes.get_last_error())
         try:
-            return (argv[0] if argc.value else None), 'CommandLineToArgvW'
+            token = argv[0] if argc.value else None
+            if token and any(ord(character) < 32 for character in token):
+                return None, 'CommandLineToArgvW returned a control-character executable token'
+            return token, 'CommandLineToArgvW'
         finally:
             kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
             local_free = kernel32.LocalFree
@@ -148,15 +153,16 @@ def _windows_command_line_first_token(command_line):
             local_free(ctypes.cast(argv, ctypes.c_void_p))
     except Exception as error:
         return None, 'CommandLineToArgvW failed: {}'.format(error)
-def _same_spawn(left, right):
-    if not left or not right:
-        return False
-    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
 def _record_spawn(event, raw_arguments, raw_executable, candidate, env, cwd,
                   parser=None, command_line_first_token=None, decision_id=None,
-                  paired_event=None):
+                  paired_event=None, reuse_decision=None):
     child_env = _event_env(env)
-    resolved, classification, reason = _classify_executable(candidate, child_env, cwd)
+    if reuse_decision is None:
+        resolved, classification, reason = _classify_executable(candidate, child_env, cwd)
+    else:
+        resolved = reuse_decision['resolved_executable']
+        classification = reuse_decision['classification']
+        reason = 'paired subprocess.Popen decision: {}'.format(reuse_decision['reason'])
     if decision_id is None:
         child['next_decision'] += 1
         decision_id = 'spawn-{}'.format(child['next_decision'])
@@ -182,6 +188,8 @@ def _record_spawn(event, raw_arguments, raw_executable, candidate, env, cwd,
     child['events'].append(record)
     return record
 def _audit(event, args):
+    if event not in ('subprocess.Popen', '_winapi.CreateProcess'):
+        child['pending_popen'] = None
     if event in ('os.fork', 'os.forkpty', 'os.system'):
         reason = 'fork/system audit event is treated as a possible Python or shell child'
         child['next_decision'] += 1
@@ -207,14 +215,25 @@ def _audit(event, args):
         argv = args[1] if len(args) > 1 else None
         cwd = args[2] if len(args) > 2 else None
         env = args[3] if len(args) > 3 else None
-        candidate = executable if executable is not None else argv
+        parser = None
+        command_line_first_token = None
+        if executable is not None:
+            candidate = executable
+        elif os.name == 'nt' and isinstance(argv, str):
+            command_line_first_token, parser = _windows_command_line_first_token(argv)
+            candidate = command_line_first_token
+        else:
+            candidate = argv
         safe_env = _event_env(env)
         raw_arguments = (executable, argv, cwd, ('environment keys', sorted(safe_env) if safe_env is not None else None))
-        record = _record_spawn(event, raw_arguments, executable, candidate, env, cwd)
+        record = _record_spawn(event, raw_arguments, executable, candidate, env, cwd,
+                               parser, command_line_first_token)
         child['pending_popen'] = {
             'decision_id': record['decision_id'],
             'resolved_executable': record['resolved_executable'],
             'parsed_executable': record['parsed_executable'],
+            'classification': record['classification'],
+            'reason': record['reason'],
             'cwd': cwd,
             'env': env,
         }
@@ -224,23 +243,13 @@ def _audit(event, args):
         cwd = args[2] if len(args) > 2 else None
         first_token, parser = _windows_command_line_first_token(command_line)
         candidate = application_name if application_name is not None else first_token
-        pending = child.get('pending_popen')
+        pending = child.pop('pending_popen', None)
         env = pending['env'] if pending is not None else None
-        if pending is not None and pending['cwd'] == cwd:
-            api_resolved = _resolve(candidate, _event_env(env), cwd)
-            if _same_spawn(api_resolved or _first(candidate),
-                           pending['resolved_executable'] or pending['parsed_executable']):
-                decision_id = pending['decision_id']
-                paired_event = 'subprocess.Popen'
-            else:
-                decision_id = None
-                paired_event = None
-        else:
-            decision_id = None
-            paired_event = None
+        decision_id = pending['decision_id'] if pending is not None else None
+        paired_event = 'subprocess.Popen' if pending is not None else None
         _record_spawn(event, (application_name, command_line, cwd), application_name,
-                      candidate, env, cwd, parser, first_token, decision_id, paired_event)
-        child['pending_popen'] = None
+                      candidate, env, cwd, parser, first_token, decision_id, paired_event,
+                      pending)
     elif event in ('os.spawn', 'os.exec', 'os.posix_spawn'):
         if event == 'os.spawn':
             executable = args[1] if len(args) > 1 else None

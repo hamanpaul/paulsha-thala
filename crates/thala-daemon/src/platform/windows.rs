@@ -366,17 +366,19 @@ impl ProcessTreePort for WindowsProcessTree {
             })?;
             if active as usize == members.len() {
                 diagnostics.push(format!(
-                    "phase=membership_snapshot waited_ms={} active_processes={active} process_ids={members:?}",
-                    membership_started.elapsed().as_millis()
+                    "phase=membership_snapshot waited_ms={} active_processes={active} process_ids={members:?} process_images={:?}",
+                    membership_started.elapsed().as_millis(),
+                    process_image_snapshot(&members)
                 ));
                 break members;
             }
             if Instant::now() >= initial_deadline {
                 return Err(kill_tree_failure(
                     format!(
-                        "phase=membership_snapshot timed_out=true waited_ms={} active_processes={active} process_ids={:?}; keep for doctor",
+                        "phase=membership_snapshot timed_out=true waited_ms={} active_processes={active} process_ids={:?} process_images={:?}; keep for doctor",
                         membership_started.elapsed().as_millis(),
-                        members
+                        members,
+                        process_image_snapshot(&members)
                     ),
                     &diagnostics,
                 ));
@@ -385,6 +387,7 @@ impl ProcessTreePort for WindowsProcessTree {
         };
         let first_stage_started = Instant::now();
         let mut terminated_pids = Vec::new();
+        let mut access_denied_live_pids = Vec::new();
         let mut skipped_wrapper_identity = None;
         for process_id in initial_members.iter().copied() {
             let observed_start_time = if process_id == leader {
@@ -404,24 +407,56 @@ impl ProcessTreePort for WindowsProcessTree {
                 skipped_wrapper_identity = Some((process_id, observed_start_time));
                 continue;
             }
-            let terminated = windows_job::terminate_job_member(
+            let termination = windows_job::terminate_job_member(
                 process_id,
                 &job,
                 KILL_TREE_TERMINATION_EXIT_CODE,
-            )
-            .map_err(|error| {
-                kill_tree_failure(
-                    format!("phase=first_stage terminate failed for pid={process_id}: {error}"),
-                    &diagnostics,
-                )
-            })?;
-            if terminated {
-                terminated_pids.push(process_id);
+            );
+            match termination {
+                Ok(true) => terminated_pids.push(process_id),
+                Ok(false) => {}
+                Err(error) if error.raw_os_error() == Some(5) => {
+                    let image = process_image_snapshot(&[process_id]);
+                    match windows_job::process_exit_code(process_id) {
+                        Ok(None) => diagnostics.push(format!(
+                            "phase=first_stage terminate_access_denied_but_exited pid={process_id} image={image:?}"
+                        )),
+                        Ok(Some(exit_code))
+                            if exit_code != windows_job::PROCESS_STILL_ACTIVE =>
+                        {
+                            diagnostics.push(format!(
+                                "phase=first_stage terminate_access_denied_but_exited pid={process_id} image={image:?} exit_code={exit_code}"
+                            ));
+                        }
+                        Ok(Some(exit_code)) => {
+                            access_denied_live_pids.push(process_id);
+                            diagnostics.push(format!(
+                                "phase=first_stage terminate_access_denied_temporarily_unavailable pid={process_id} image={image:?} exit_code={exit_code}; deferred_to_wrapper_exit_and_final_confirmation"
+                            ));
+                        }
+                        Err(check_error) => {
+                            access_denied_live_pids.push(process_id);
+                            diagnostics.push(format!(
+                                "phase=first_stage terminate_access_denied_exit_check_failed pid={process_id} image={image:?} error={check_error}; deferred_to_wrapper_exit_and_final_confirmation"
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    return Err(kill_tree_failure(
+                        format!(
+                            "phase=first_stage terminate failed for pid={process_id} image={:?}: {error}",
+                            process_image_snapshot(&[process_id])
+                        ),
+                        &diagnostics,
+                    ));
+                }
             }
         }
         diagnostics.push(format!(
-            "phase=first_stage elapsed_ms={} initial_process_ids={initial_members:?} wrapper_identity_skipped={skipped_wrapper_identity:?} terminated_pids={terminated_pids:?}",
-            first_stage_started.elapsed().as_millis()
+            "phase=first_stage elapsed_ms={} initial_process_ids={initial_members:?} process_images={:?} wrapper_identity_skipped={skipped_wrapper_identity:?} terminated_pids={terminated_pids:?} access_denied_live_pids={access_denied_live_pids:?}",
+            first_stage_started.elapsed().as_millis(),
+            process_image_snapshot(&initial_members)
         ));
 
         // During wrapper cleanup, new measurement children are allowed. Wait
@@ -457,7 +492,8 @@ impl ProcessTreePort for WindowsProcessTree {
         if wrapper_timed_out {
             let remaining_pids = windows_job::process_ids(&job).unwrap_or_default();
             diagnostics.push(format!(
-                "phase=wrapper_timeout_termination exit_code=0x{KILL_TREE_TERMINATION_EXIT_CODE:08x} process_ids={remaining_pids:?}"
+                "phase=wrapper_timeout_termination exit_code=0x{KILL_TREE_TERMINATION_EXIT_CODE:08x} process_ids={remaining_pids:?} process_images={:?}",
+                process_image_snapshot(&remaining_pids)
             ));
             emit_kill_tree_diagnostics(name, &diagnostics);
             windows_job::terminate_job_object(&job, KILL_TREE_TERMINATION_EXIT_CODE).map_err(
@@ -507,31 +543,37 @@ impl ProcessTreePort for WindowsProcessTree {
                 &diagnostics,
             )
         })?;
-        let mut drain_terminated_pids = Vec::new();
-        for process_id in &residual {
-            let terminated = windows_job::terminate_job_member(
-                *process_id,
-                &job,
-                KILL_TREE_TERMINATION_EXIT_CODE,
+        let residual_active = windows_job::active_processes(&job).map_err(|error| {
+            kill_tree_failure(
+                format!("phase=post_wrapper_drain active-count failed: {error}"),
+                &diagnostics,
             )
-            .map_err(|error| {
-                kill_tree_failure(
-                    format!("phase=post_wrapper_termination failed for pid={process_id}: {error}"),
-                    &diagnostics,
-                )
-            })?;
-            if terminated {
-                drain_terminated_pids.push(*process_id);
-            }
+        })?;
+        if residual_active == 0 && residual.is_empty() {
+            diagnostics.push(format!(
+                "phase=post_wrapper_drain elapsed_ms={} active_processes=0 process_ids=[] process_images=[]",
+                drain_started.elapsed().as_millis()
+            ));
+            emit_kill_tree_diagnostics(name, &diagnostics);
+            return Ok(());
         }
         diagnostics.push(format!(
-            "phase=post_wrapper_termination timed_out=true elapsed_ms={} residual_pids={residual:?} terminated_pids={drain_terminated_pids:?} exit_code=0x{KILL_TREE_TERMINATION_EXIT_CODE:08x}",
-            drain_started.elapsed().as_millis()
+            "phase=post_wrapper_job_termination timed_out=true elapsed_ms={} active_processes={residual_active} residual_pids={residual:?} process_images={:?} exit_code=0x{KILL_TREE_TERMINATION_EXIT_CODE:08x}",
+            drain_started.elapsed().as_millis(),
+            process_image_snapshot(&residual)
         ));
         emit_kill_tree_diagnostics(name, &diagnostics);
+        windows_job::terminate_job_object(&job, KILL_TREE_TERMINATION_EXIT_CODE).map_err(
+            |error| {
+                kill_tree_failure(
+                    format!("phase=post_wrapper_job_termination failed: {error}"),
+                    &diagnostics,
+                )
+            },
+        )?;
         confirm_job_empty(&job, Duration::from_secs(5)).map_err(|error| {
             kill_tree_failure(
-                format!("phase=post_wrapper_confirmation failed: {error}"),
+                format!("phase=post_wrapper_job_confirmation failed: {error}"),
                 &diagnostics,
             )
         })
@@ -566,6 +608,21 @@ impl ProcessTreePort for WindowsProcessTree {
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
         confirm_job_empty(&job, Duration::from_secs(grace_secs.max(1)))
     }
+}
+
+fn process_image_snapshot(process_ids: &[u32]) -> Vec<(u32, String)> {
+    process_ids
+        .iter()
+        .copied()
+        .map(|process_id| {
+            let image = match windows_job::process_image_name(process_id) {
+                Ok(Some(image)) => image,
+                Ok(None) => "<exited-or-unavailable>".into(),
+                Err(error) => format!("<unavailable: {error}>"),
+            };
+            (process_id, image)
+        })
+        .collect()
 }
 
 fn kill_tree_failure(message: String, diagnostics: &[String]) -> LaunchError {

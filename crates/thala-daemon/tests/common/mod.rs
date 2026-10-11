@@ -1186,26 +1186,41 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
         (fake_bin, TEST_CORE_UID, TEST_JOB_GID, 0o750),
     ];
     for (path, uid, gid, mode) in owners_and_modes {
-        thala_daemon::platform::unix::set_owner(path, uid, gid)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        thala_daemon::platform::unix::set_owner(path, uid, gid)
+            .map_err(|error| root_mode_operation_error("chown", path, error))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|error| root_mode_operation_error("chmod", path, error))?;
     }
 
     let git_dir = repo.join(".git");
     set_tree_owner_mode(&git_dir, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
-    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o711))?;
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o711))
+        .map_err(|error| root_mode_operation_error("chmod", &git_dir, error))?;
     let objects = git_dir.join("objects");
-    set_tree_owner_mode(&objects, TEST_CORE_UID, TEST_JOB_GID, 0o2770, 0o660)?;
+    match fs::symlink_metadata(&objects) {
+        Ok(_) => set_tree_owner_mode(&objects, TEST_CORE_UID, TEST_JOB_GID, 0o2770, 0o660)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(root_mode_operation_error("inspect", &objects, error)),
+    }
     for protected in ["config", "packed-refs"] {
         let path = git_dir.join(protected);
-        if path.exists() {
-            thala_daemon::platform::unix::set_owner(&path, TEST_CORE_UID, TEST_CORE_GID)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                thala_daemon::platform::unix::set_owner(&path, TEST_CORE_UID, TEST_CORE_GID)
+                    .map_err(|error| root_mode_operation_error("chown", &path, error))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o640))
+                    .map_err(|error| root_mode_operation_error("chmod", &path, error))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(root_mode_operation_error("inspect", &path, error)),
         }
     }
     for protected in ["hooks", "info", "refs", "logs", "worktrees"] {
         let path = git_dir.join(protected);
-        if path.exists() {
-            set_tree_owner_mode(&path, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => set_tree_owner_mode(&path, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(root_mode_operation_error("inspect", &path, error)),
         }
     }
 
@@ -1214,11 +1229,22 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
         worktrees.join("job-test"),
         skill_mounts.join("job-test"),
     ] {
-        fs::create_dir_all(&path)?;
-        thala_daemon::platform::unix::set_owner(&path, TEST_JOB_UID, TEST_JOB_GID)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(&path)
+            .map_err(|error| root_mode_operation_error("create_dir_all", &path, error))?;
+        thala_daemon::platform::unix::set_owner(&path, TEST_JOB_UID, TEST_JOB_GID)
+            .map_err(|error| root_mode_operation_error("chown", &path, error))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| root_mode_operation_error("chmod", &path, error))?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn root_mode_operation_error(operation: &str, path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{operation} {}: {error}", path.display()),
+    )
 }
 
 #[cfg(unix)]
@@ -1230,11 +1256,13 @@ fn set_tree_owner_mode(
     file_mode: u32,
 ) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| root_mode_operation_error("inspect", path, error))?;
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
-    thala_daemon::platform::unix::set_owner(path, uid, gid)?;
+    thala_daemon::platform::unix::set_owner(path, uid, gid)
+        .map_err(|error| root_mode_operation_error("chown", path, error))?;
     fs::set_permissions(
         path,
         fs::Permissions::from_mode(if metadata.is_dir() {
@@ -1242,10 +1270,15 @@ fn set_tree_owner_mode(
         } else {
             file_mode
         }),
-    )?;
+    )
+    .map_err(|error| root_mode_operation_error("chmod", path, error))?;
     if metadata.is_dir() {
-        for entry in fs::read_dir(path)? {
-            set_tree_owner_mode(&entry?.path(), uid, gid, directory_mode, file_mode)?;
+        for entry in fs::read_dir(path)
+            .map_err(|error| root_mode_operation_error("read_dir", path, error))?
+        {
+            let entry =
+                entry.map_err(|error| root_mode_operation_error("read_dir entry", path, error))?;
+            set_tree_owner_mode(&entry.path(), uid, gid, directory_mode, file_mode)?;
         }
     }
     Ok(())

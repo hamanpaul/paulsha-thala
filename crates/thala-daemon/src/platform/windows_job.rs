@@ -20,9 +20,9 @@ use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+    TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 const BOOT_ID_KEY: &str =
@@ -34,6 +34,7 @@ const JOB_OBJECT_QUERY: u32 = 0x0004;
 const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: i32 = 3;
 const ERROR_MORE_DATA: u32 = 234;
+pub const PROCESS_STILL_ACTIVE: u32 = 259;
 const JOB_OBJECT_SPIKE_ACCESS: u32 =
     JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
 
@@ -319,6 +320,73 @@ pub fn live_process_start_time(process_id: u32) -> io::Result<Option<u64>> {
     Ok(Some(
         (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
     ))
+}
+
+/// Read a process exit code, preserving STILL_ACTIVE so callers can distinguish
+/// a denied termination of a live member from a process that has already exited.
+pub fn process_exit_code(process_id: u32) -> io::Result<Option<u32>> {
+    let process = match own_handle(
+        // SAFETY: OpenProcess requests query and wait access for the supplied process ID.
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                FALSE,
+                process_id,
+            )
+        },
+    ) {
+        Ok(process) => process,
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 87)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut exit_code = 0_u32;
+    // SAFETY: process is open for query and exit_code points to writable storage.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if exit_code == PROCESS_STILL_ACTIVE {
+        // Exit code 259 is legal too; use the waitable handle to distinguish
+        // that completed process from one that is still running.
+        // SAFETY: process is a valid waitable handle; zero polls without blocking.
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => return Ok(None),
+            WAIT_TIMEOUT => {}
+            _ => return Err(io::Error::last_os_error()),
+        }
+    }
+    Ok(Some(exit_code))
+}
+
+/// Return the executable image basename for diagnostics without making it a
+/// prerequisite for process-tree cleanup.
+pub fn process_image_name(process_id: u32) -> io::Result<Option<String>> {
+    let process = match own_handle(
+        // SAFETY: OpenProcess requests only limited query access for the process ID.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id) },
+    ) {
+        Ok(process) => process,
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 87)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut buffer = vec![0_u16; 32_768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: process is open for limited query access and buffer/length are writable.
+    let queried = unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut length)
+    };
+    if queried == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize > buffer.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process image path exceeded the query buffer",
+        ));
+    }
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+    Ok(path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned()))
 }
 
 /// Terminate a process by ID and wait until Windows has completed its exit.

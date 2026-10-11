@@ -794,6 +794,14 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
         "python-child",
         "import fixture_pkg, subprocess\nsubprocess.run(['python', '-c', 'pass'], check=True)\n",
         Some(false),
+    ), (
+        "string-git-native-child",
+        "import fixture_pkg, subprocess\nsubprocess.run('git --version', check=True)\n",
+        Some(true),
+    ), (
+        "string-python-child",
+        "import fixture_pkg, subprocess\nsubprocess.run('python -c pass', check=True)\n",
+        Some(false),
     )]);
     for (case, source, expected) in cases {
         let runtime = common::TestRuntime::new().unwrap();
@@ -836,7 +844,11 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             "{case}\n{}",
             common::gate_diagnostics(&runtime_dir)
         );
-        if case == "git-native-child" || case == "python-child" {
+        if case == "git-native-child"
+            || case == "python-child"
+            || case == "string-git-native-child"
+            || case == "string-python-child"
+        {
             let evidence: serde_json::Value =
                 thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json"))
                     .unwrap();
@@ -845,6 +857,21 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
                 .as_array()
                 .unwrap_or_else(|| panic!("{case}: child_events missing\n{evidence:#}"));
             let event_diagnostics = serde_json::to_string_pretty(events).unwrap();
+            #[cfg(windows)]
+            {
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event["audit_event"] == "subprocess.Popen"),
+                    "Windows child did not produce a Popen audit event: {event_diagnostics}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event["audit_event"] == "_winapi.CreateProcess"),
+                    "Windows Popen did not produce a CreateProcess audit event: {event_diagnostics}"
+                );
+            }
             if let (Some(popen), Some(create_process)) = (
                 events
                     .iter()
@@ -858,11 +885,31 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
                     "Popen and CreateProcess for one child must share one decision: {event_diagnostics}"
                 );
                 assert_eq!(
+                    create_process["paired_event"], "subprocess.Popen",
+                    "CreateProcess must reuse the immediately preceding Popen decision: {event_diagnostics}"
+                );
+                assert_eq!(
                     popen["aggregate_python_child"], create_process["aggregate_python_child"],
                     "paired audit events must not overwrite the aggregate: {event_diagnostics}"
                 );
+                assert_eq!(
+                    popen["classification"], create_process["classification"],
+                    "CreateProcess must retain the Popen classification: {event_diagnostics}"
+                );
+                #[cfg(windows)]
+                if case == "string-git-native-child" || case == "string-python-child" {
+                    let expected_token = if case == "string-git-native-child" {
+                        "git"
+                    } else {
+                        "python"
+                    };
+                    assert_eq!(
+                        popen["command_line_first_token"], expected_token,
+                        "Windows Popen string args were not parsed as a command line: {event_diagnostics}"
+                    );
+                }
             }
-            if case == "git-native-child" {
+            if case == "git-native-child" || case == "string-git-native-child" {
                 assert_eq!(
                     observation["python_child_spawned"],
                     false,

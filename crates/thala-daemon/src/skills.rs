@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "test-support")]
+use std::time::{Duration, Instant};
 
 use thala_domain::digest::Digest;
 use thala_domain::ids::Seq;
@@ -84,6 +86,8 @@ pub fn cache_skill_directory(
         return Ok(current_entry);
     }
     let source_files = fresh.facts.files.clone();
+    #[cfg(feature = "test-support")]
+    wait_for_cache_test_sync(skill_cache_root, &fresh.facts.dir_name)?;
     fs::create_dir_all(skill_cache_root)?;
 
     let wanted_digest = current_entry.digest;
@@ -358,6 +362,37 @@ pub fn skills_after(
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
 ) -> io::Result<Vec<(String, Digest)>> {
+    skills_after_inner(skill_mount, materialized_skills, None)
+}
+
+/// Recompute a UID-separated Linux mount and compare every file owner with
+/// the mount directory owner recorded by `materialize_skills` on creation.
+pub fn skills_after_uid_separated(
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+) -> io::Result<Vec<(String, Digest)>> {
+    #[cfg(target_os = "linux")]
+    let expected_owner = match fs::symlink_metadata(skill_mount) {
+        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {
+            use std::os::unix::fs::MetadataExt;
+            Some((metadata.uid(), metadata.gid()))
+        }
+        Ok(_) => return Err(invalid_data("materialized skill root is not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return skills_after_inner(skill_mount, materialized_skills, None);
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let expected_owner = None;
+    skills_after_inner(skill_mount, materialized_skills, expected_owner)
+}
+
+fn skills_after_inner(
+    skill_mount: &Path,
+    materialized_skills: &[(String, Digest)],
+    expected_owner: Option<(u32, u32)>,
+) -> io::Result<Vec<(String, Digest)>> {
     if path_exists(skill_mount) {
         let metadata = fs::symlink_metadata(skill_mount)?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -380,12 +415,39 @@ pub fn skills_after(
             }
             Ok(_) => result.push((
                 name.clone(),
-                digest_all_files(&collect_materialized_files(&directory, false)?),
+                digest_all_files(&collect_materialized_files_with_owner(
+                    &directory,
+                    false,
+                    expected_owner,
+                )?),
             )),
         }
     }
     result.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(result)
+}
+
+#[cfg(feature = "test-support")]
+fn wait_for_cache_test_sync(skill_cache_root: &Path, dir_name: &str) -> io::Result<()> {
+    if !valid_entry_name(dir_name) {
+        return Ok(());
+    }
+    let sync = skill_cache_root.join(".test-sync").join(dir_name);
+    if !sync.is_dir() {
+        return Ok(());
+    }
+    fs::write(sync.join("ready"), b"scanned")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sync.join("continue").exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "skill cache test synchronization exceeded its deadline",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 fn collect_skill_directory(entry_path: &Path, dir_name: &str) -> SkillCollection {
@@ -674,26 +736,107 @@ fn collect_materialized_files(
     directory: &Path,
     apply_exclusions: bool,
 ) -> io::Result<Vec<SkillFileFacts>> {
+    collect_materialized_files_with_owner(directory, apply_exclusions, None)
+}
+
+fn collect_materialized_files_with_owner(
+    directory: &Path,
+    apply_exclusions: bool,
+    expected_owner: Option<(u32, u32)>,
+) -> io::Result<Vec<SkillFileFacts>> {
     let metadata = fs::symlink_metadata(directory)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(invalid_data("skill snapshot root is not a directory"));
     }
     let canonical_root = fs::canonicalize(directory)?;
-    let mut state = WalkState::default();
-    collect_entry_path(
+    let mut files = Vec::new();
+    collect_materialized_path(
         &canonical_root,
         &canonical_root,
         "",
         apply_exclusions,
-        &mut state,
-    );
-    if state.symlink_dangling || state.symlink_outside_root || state.unreadable {
-        return Err(invalid_data("skill snapshot contains an unreadable entry"));
+        expected_owner,
+        &mut files,
+    )?;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+fn collect_materialized_path(
+    root: &Path,
+    path: &Path,
+    relative: &str,
+    apply_exclusions: bool,
+    expected_owner: Option<(u32, u32)>,
+    files: &mut Vec<SkillFileFacts>,
+) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(invalid_data("materialized skill contains a symlink"));
     }
-    state
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(state.files)
+    if metadata.is_dir() {
+        let mut children = fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+        children.sort_by_key(|entry| entry.file_name());
+        let mut normalized_children = BTreeSet::new();
+        for child in children {
+            let Some(name) = child.file_name().to_str().map(str::to_owned) else {
+                return Err(invalid_data("materialized skill has a non-text path"));
+            };
+            let normalized_name = normalize_path_component(&name);
+            if normalized_name
+                .chars()
+                .any(|character| matches!(character, '/' | '\\' | '\0'))
+                || !normalized_children.insert(normalized_name.clone())
+            {
+                return Err(invalid_data("materialized skill has an invalid path"));
+            }
+            let next_relative = if relative.is_empty() {
+                normalized_name
+            } else {
+                format!("{relative}/{normalized_name}")
+            };
+            if apply_exclusions && excluded_skill_path(&next_relative) {
+                continue;
+            }
+            collect_materialized_path(
+                root,
+                &child.path(),
+                &next_relative,
+                apply_exclusions,
+                expected_owner,
+                files,
+            )?;
+        }
+        return Ok(());
+    }
+    if !metadata.is_file() {
+        return Err(invalid_data("materialized skill contains a non-file entry"));
+    }
+    if apply_exclusions && excluded_skill_path(relative) {
+        return Ok(());
+    }
+    let normalized = normalize_path_component(relative);
+    validate_relative_file_path(&normalized)?;
+    let canonical = fs::canonicalize(path)?;
+    if !canonical_path_within(root, &canonical)? {
+        return Err(invalid_data("materialized skill file escaped its directory"));
+    }
+    let (bytes, opened_metadata) = read_file_nofollow(path)?;
+    #[cfg(target_os = "linux")]
+    if let Some((expected_uid, expected_gid)) = expected_owner {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_metadata.uid(), opened_metadata.gid()) != (expected_uid, expected_gid) {
+            return Err(invalid_data("materialized skill file owner changed"));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_owner;
+    files.push(SkillFileFacts {
+        path: normalized,
+        digest: thala_git::worktree::raw_bytes_digest(&bytes),
+        executable: executable(&opened_metadata),
+    });
+    Ok(())
 }
 
 fn verify_cache_entry(path: &Path, expected: Digest) -> io::Result<bool> {
@@ -856,25 +999,139 @@ fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
 }
 
 fn parse_yaml_string(raw: &str) -> Option<String> {
-    let value = raw.trim();
+    let value = raw.trim_start();
+    if value.is_empty() {
+        return None;
+    }
+    let parsed = match value.as_bytes()[0] {
+        b'\'' => parse_yaml_single_quoted(value)?,
+        b'"' => parse_yaml_double_quoted(value)?,
+        _ => parse_yaml_plain_string(value)?,
+    };
+    (!parsed.trim().is_empty()).then_some(parsed)
+}
+
+fn parse_yaml_single_quoted(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut parsed = String::new();
+    let mut cursor = 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\'' {
+            if bytes.get(cursor + 1) == Some(&b'\'') {
+                parsed.push('\'');
+                cursor += 2;
+                continue;
+            }
+            return yaml_quoted_tail_is_valid(&value[cursor + 1..]).then_some(parsed);
+        }
+        let character = value.get(cursor..)?.chars().next()?;
+        parsed.push(character);
+        cursor += character.len_utf8();
+    }
+    None
+}
+
+fn parse_yaml_double_quoted(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut parsed = String::new();
+    let mut cursor = 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'"' => return yaml_quoted_tail_is_valid(&value[cursor + 1..]).then_some(parsed),
+            b'\\' => {
+                cursor += 1;
+                let escaped = *bytes.get(cursor)?;
+                cursor += 1;
+                match escaped {
+                    b'0' => parsed.push('\0'),
+                    b'a' => parsed.push('\x07'),
+                    b'b' => parsed.push('\x08'),
+                    b't' | b'\t' => parsed.push('\t'),
+                    b'n' => parsed.push('\n'),
+                    b'v' => parsed.push('\x0b'),
+                    b'f' => parsed.push('\x0c'),
+                    b'r' => parsed.push('\r'),
+                    b'e' => parsed.push('\x1b'),
+                    b' ' => parsed.push(' '),
+                    b'"' => parsed.push('"'),
+                    b'/' => parsed.push('/'),
+                    b'\\' => parsed.push('\\'),
+                    b'N' => parsed.push('\u{0085}'),
+                    b'_' => parsed.push('\u{00a0}'),
+                    b'L' => parsed.push('\u{2028}'),
+                    b'P' => parsed.push('\u{2029}'),
+                    b'x' => parsed.push(decode_yaml_escape(value, &mut cursor, 2)?),
+                    b'u' => parsed.push(decode_yaml_escape(value, &mut cursor, 4)?),
+                    b'U' => parsed.push(decode_yaml_escape(value, &mut cursor, 8)?),
+                    _ => return None,
+                }
+            }
+            _ => {
+                let character = value.get(cursor..)?.chars().next()?;
+                parsed.push(character);
+                cursor += character.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn decode_yaml_escape(value: &str, cursor: &mut usize, digits: usize) -> Option<char> {
+    let end = cursor.checked_add(digits)?;
+    let codepoint = u32::from_str_radix(value.get(*cursor..end)?, 16).ok()?;
+    *cursor = end;
+    char::from_u32(codepoint)
+}
+
+fn yaml_quoted_tail_is_valid(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(rest) = tail.strip_prefix(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.is_empty() || rest.starts_with('#')
+}
+
+fn parse_yaml_plain_string(value: &str) -> Option<String> {
+    let end = value
+        .char_indices()
+        .find_map(|(index, character)| {
+            (character == '#' && (index == 0 || value[..index].ends_with(char::is_whitespace)))
+                .then_some(index)
+        })
+        .unwrap_or(value.len());
+    let value = value[..end].trim_end();
     if value.is_empty()
-        || value == "null"
-        || value == "~"
-        || value.starts_with('|')
-        || value.starts_with('>')
+        || value.starts_with(['[', '{', ']', '}', ',', '#', '&', '*', '!', '|', '>', '%', '@', '`', '\'', '"'])
+        || value.starts_with("- ")
+        || value.starts_with("? ")
+        || value.starts_with(": ")
+        || value.contains(": ")
+        || yaml_plain_scalar_is_non_string(value)
     {
         return None;
     }
-    let parsed = if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-        serde_json::from_str::<String>(value).ok()?
-    } else if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
-        value[1..value.len() - 1].replace("''", "'")
-    } else if value.starts_with(['"', '\'']) {
-        return None;
-    } else {
-        value.to_owned()
-    };
-    (!parsed.trim().is_empty()).then_some(parsed)
+    Some(value.to_owned())
+}
+
+fn yaml_plain_scalar_is_non_string(value: &str) -> bool {
+    let normalized = value.to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "~" | "null" | "true" | "false" | "yes" | "no" | "on" | "off" | ".nan" | ".inf"
+            | "+.inf" | "-.inf"
+    ) {
+        return true;
+    }
+    let numeric = value.replace('_', "");
+    for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        if let Some(digits) = normalized.strip_prefix(prefix) {
+            return !digits.is_empty() && i128::from_str_radix(digits, radix).is_ok();
+        }
+    }
+    numeric.parse::<i128>().is_ok() || numeric.parse::<f64>().is_ok()
 }
 
 fn excluded_skill_path(path: &str) -> bool {

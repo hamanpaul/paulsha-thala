@@ -6,6 +6,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::thread;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use std::time::Duration;
 
 use common::skills::{
@@ -20,7 +26,7 @@ use thala_daemon::skills::{
 #[cfg(target_os = "linux")]
 use thala_domain::digest::Digest;
 use thala_domain::ids::Seq;
-use thala_domain::job::{JobRef, LaunchKind, LaunchRefusal};
+use thala_domain::job::{FailureClass, JobOutcome, JobRef, LaunchKind, LaunchRefusal};
 use thala_domain::projection::DoctorKind;
 use thala_domain::skill::{SkillInvalidReason, SkillValidation};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -123,6 +129,90 @@ fn s9_6_1_status_skill_list_equals_directory() {
             scanned_seq: Seq(999),
         }
         .list_digest()
+    );
+}
+
+#[test]
+fn s9_2_manifest_single_line_yaml_strings_follow_scalar_semantics() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let inline_comment = create_skill_with_manifest(
+        &root,
+        "alpha",
+        "---\nname: alpha # manifest label\ndescription: A useful skill # trailing note\n---\n",
+    )
+    .unwrap();
+    let quoted_hash = create_skill_with_manifest(
+        &root,
+        "quoted-hash",
+        "---\nname: quoted-hash\ndescription: \"keeps # inside the value\" # trailing note\n---\n",
+    )
+    .unwrap();
+    let comment_only = create_skill_with_manifest(
+        &root,
+        "comment-only",
+        "---\nname: comment-only\ndescription: # not a description\n---\n",
+    )
+    .unwrap();
+    let collection = create_skill_with_manifest(
+        &root,
+        "collection",
+        "---\nname: collection\ndescription: [a, b]\n---\n",
+    )
+    .unwrap();
+
+    let alpha = thala_daemon::skills::inspect_skill_directory(&inline_comment, "alpha");
+    let quoted = thala_daemon::skills::inspect_skill_directory(&quoted_hash, "quoted-hash");
+    let empty = thala_daemon::skills::inspect_skill_directory(&comment_only, "comment-only");
+    let non_string = thala_daemon::skills::inspect_skill_directory(&collection, "collection");
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&alpha).validation,
+        SkillValidation::Valid
+    );
+    assert_eq!(alpha.frontmatter_name.as_deref(), Some("alpha"));
+    assert_eq!(
+        alpha.frontmatter_description.as_deref(),
+        Some("A useful skill")
+    );
+    assert_eq!(quoted.frontmatter_description.as_deref(), Some("keeps # inside the value"));
+    for facts in [empty, non_string] {
+        assert!(matches!(
+            thala_domain::skill::validate_skill_directory(&facts).validation,
+            SkillValidation::Invalid { .. }
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s9_4_test_process_output_reaping_kills_descendants_on_parent_exit() {
+    let runtime = runtime();
+    let child_pid_path = runtime.root.path().join("descendant.pid");
+    let command_text = format!(
+        "sleep 3 & echo $! > '{}'\nexit 0",
+        child_pid_path.display()
+    );
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(command_text)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    let started = Instant::now();
+    let output = run_bounded(command, Duration::from_millis(500)).unwrap();
+    assert!(output.status.success());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "output reaping outlived the shared deadline: {:?}",
+        started.elapsed()
+    );
+    let descendant_pid = fs::read_to_string(&child_pid_path).unwrap();
+    assert!(
+        common::poll_until(Duration::from_secs(1), || {
+            !Path::new("/proc").join(descendant_pid.trim()).exists()
+        }),
+        "descendant {} remained after bounded output reaping",
+        descendant_pid.trim()
     );
 }
 
@@ -353,6 +443,60 @@ fn s9_4_excluded_files_never_materialized() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn linux_s9_4_materialized_internal_symlink_is_not_equal_to_pinned_files() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let skill = create_skill(&root, "same-bytes").unwrap();
+    write_skill_file(&skill, "a.txt", b"same bytes", false).unwrap();
+    write_skill_file(&skill, "b.txt", b"same bytes", false).unwrap();
+    let snapshot = scan_skill_root(&root, &roots(&runtime).1, Seq(1)).unwrap();
+    let receipt = materialize(&runtime, &snapshot, "replace-with-link");
+    let mount = runtime
+        .root
+        .path()
+        .join("skill-mounts/replace-with-link/same-bytes");
+    make_writable(&mount).unwrap();
+    fs::remove_file(mount.join("a.txt")).unwrap();
+    common::skills::create_file_link(&mount.join("b.txt"), &mount.join("a.txt")).unwrap();
+
+    assert!(skills_after(
+        &runtime.root.path().join("skill-mounts/replace-with-link"),
+        &receipt.skills
+    )
+    .is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_s9_4_cache_internal_symlink_is_quarantined_and_rebuilt() {
+    let runtime = runtime();
+    let (root, cache_root) = roots(&runtime);
+    let skill = create_skill(&root, "cache-link").unwrap();
+    write_skill_file(&skill, "a.txt", b"same bytes", false).unwrap();
+    write_skill_file(&skill, "b.txt", b"same bytes", false).unwrap();
+    let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
+    let digest = snapshot.entries[0].digest;
+    let cache = cache_root.join(digest.to_string());
+    make_writable(&cache).unwrap();
+    fs::remove_file(cache.join("a.txt")).unwrap();
+    common::skills::create_file_link(&cache.join("b.txt"), &cache.join("a.txt")).unwrap();
+
+    let receipt = materialize(&runtime, &snapshot, "repair-link-cache");
+    assert!(receipt.all_match);
+    assert_eq!(receipt.skills, vec![("cache-link".into(), digest)]);
+    let mounted = runtime
+        .root
+        .path()
+        .join("skill-mounts/repair-link-cache/cache-link");
+    assert!(!fs::symlink_metadata(mounted.join("a.txt"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(mounted.join("a.txt")).unwrap(), b"same bytes");
+}
+
 #[test]
 fn s9_4_cache_entry_content_matches_its_digest() {
     let runtime = runtime();
@@ -360,11 +504,39 @@ fn s9_4_cache_entry_content_matches_its_digest() {
     let skill = create_skill(&root, "cache-race").unwrap();
     write_skill_file(&skill, "content.txt", b"before", false).unwrap();
     let facts = inspect_skill_directory(&skill, "cache-race");
-    let first = cache_skill_directory(&skill, &facts, &cache_root).unwrap();
-    assert!(matches!(first.validation, SkillValidation::Valid));
-    fs::write(skill.join("content.txt"), b"after before scan cached").unwrap();
-    let entry = cache_skill_directory(&skill, &facts, &cache_root).unwrap();
+    let sync = cache_root.join(".test-sync/cache-race");
+    fs::create_dir_all(&sync).unwrap();
+    let source = skill.clone();
+    let cache = cache_root.clone();
+    let facts_for_worker = facts.clone();
+    let (sender, receiver) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = cache_skill_directory(&source, &facts_for_worker, &cache);
+        sender.send(result).unwrap();
+    });
+    assert!(
+        common::poll_until(Duration::from_secs(5), || sync.join("ready").exists()),
+        "cache worker did not reach the post-scan synchronization point"
+    );
+    fs::write(skill.join("content.txt"), b"after scan before copy").unwrap();
+    fs::write(sync.join("continue"), b"copy now").unwrap();
+    let entry = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cache worker must finish within its deadline")
+        .unwrap();
+    worker.join().unwrap();
+    fs::remove_dir_all(cache_root.join(".test-sync")).unwrap();
     assert!(matches!(entry.validation, SkillValidation::Valid));
+    let cache_facts = inspect_skill_directory(
+        &cache_root.join(entry.digest.to_string()),
+        "cache-race",
+    );
+    let actual_digest = thala_domain::skill::skill_content_digest(&cache_facts.files);
+    assert_eq!(entry.digest, actual_digest);
+    assert_eq!(
+        cache_root.join(entry.digest.to_string()).file_name().unwrap(),
+        std::ffi::OsString::from(actual_digest.to_string())
+    );
     assert_eq!(
         fs::read(
             cache_root
@@ -372,11 +544,7 @@ fn s9_4_cache_entry_content_matches_its_digest() {
                 .join("content.txt")
         )
         .unwrap(),
-        b"after before scan cached"
-    );
-    assert_eq!(
-        entry.digest,
-        scan_skill_root(&root, &cache_root, Seq(2)).unwrap().entries[0].digest
+        b"after scan before copy"
     );
 
     let snapshot = scan_skill_root(&root, &cache_root, Seq(3)).unwrap();
@@ -394,11 +562,202 @@ fn s9_4_cache_entry_content_matches_its_digest() {
                 .join("skill-mounts/cache-repair/cache-race/content.txt")
         )
         .unwrap(),
-        b"after before scan cached"
+        b"after scan before copy"
     );
     assert_eq!(
         fs::read(cache_root.join(digest.to_string()).join("content.txt")).unwrap(),
-        b"after before scan cached"
+        b"after scan before copy"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s9_4_wrapper_skill_file_mutation_is_input_mutation() {
+    let runtime = runtime();
+    let (root, cache_root) = roots(&runtime);
+    create_skill(&root, "wrapper-mutation").unwrap();
+    let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
+    let mut launch = common::gate_launch(&runtime, "true");
+    let skill_mount = runtime.root.path().join("skill-mounts/wrapper-skill-mutation");
+    launch.skill_mount = skill_mount.to_string_lossy().into_owned();
+    let receipt = materialize_skills(
+        &cache_root,
+        &root,
+        &skill_mount,
+        launch.job.clone(),
+        &snapshot,
+    )
+    .unwrap();
+    launch.materialized_skills = receipt.skills;
+    let marker = skill_mount.join("wrapper-mutation/SKILL.md");
+    launch.kind = thala_domain::job::LaunchKind::Gate {
+        gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(&"mutate-skill")),
+        command: format!(
+            "chmod u+w '{}' && printf 'changed\\n' > '{}'",
+            marker.display(),
+            marker.display()
+        ),
+        required_environment: String::new(),
+        runner: None,
+    };
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("wrapper-skill-mutation");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_ne!(terminal.skills_after, launch.materialized_skills);
+    assert_eq!(
+        wrapper_outcome(&runtime_dir, &launch, &terminal),
+        JobOutcome::Failed(FailureClass::InputMutation)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s9_4_wrapper_new_pyc_is_input_mutation() {
+    let runtime = runtime();
+    let (root, cache_root) = roots(&runtime);
+    create_skill(&root, "wrapper-pyc").unwrap();
+    let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
+    let mut launch = common::gate_launch(&runtime, "true");
+    let skill_mount = runtime.root.path().join("skill-mounts/wrapper-new-pyc");
+    launch.skill_mount = skill_mount.to_string_lossy().into_owned();
+    let receipt = materialize_skills(
+        &cache_root,
+        &root,
+        &skill_mount,
+        launch.job.clone(),
+        &snapshot,
+    )
+    .unwrap();
+    launch.materialized_skills = receipt.skills;
+    let skill_dir = skill_mount.join("wrapper-pyc");
+    let pyc = skill_dir.join("__pycache__/new.pyc");
+    launch.kind = thala_domain::job::LaunchKind::Gate {
+        gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(&"new-pyc")),
+        command: format!(
+            "chmod u+w '{}' && mkdir -p '{}' && printf 'compiled' > '{}'",
+            skill_dir.display(),
+            pyc.parent().unwrap().display(),
+            pyc.display()
+        ),
+        required_environment: String::new(),
+        runner: None,
+    };
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("wrapper-new-pyc");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_ne!(terminal.skills_after, launch.materialized_skills);
+    assert_eq!(
+        wrapper_outcome(&runtime_dir, &launch, &terminal),
+        JobOutcome::Failed(FailureClass::InputMutation)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s9_4_wrapper_unchanged_exe_matches_materialized_digest() {
+    let runtime = runtime();
+    let (root, cache_root) = roots(&runtime);
+    let skill = create_skill(&root, "wrapper-exe").unwrap();
+    write_skill_file(&skill, "scripts/tool.exe", b"opaque executable fixture", false).unwrap();
+    let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
+    let mut launch = common::gate_launch(&runtime, "Write-Output wrapper-skill-check");
+    let skill_mount = runtime.root.path().join("skill-mounts/wrapper-unchanged-exe");
+    launch.skill_mount = skill_mount.to_string_lossy().into_owned();
+    let receipt = materialize_skills(
+        &cache_root,
+        &root,
+        &skill_mount,
+        launch.job.clone(),
+        &snapshot,
+    )
+    .unwrap();
+    launch.materialized_skills = receipt.skills;
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("wrapper-unchanged-exe");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.skills_after, launch.materialized_skills);
+}
+
+fn wrapper_outcome(
+    runtime_dir: &Path,
+    launch: &thala_domain::job::LaunchRecord,
+    terminal: &thala_domain::job::TerminalRecord,
+) -> JobOutcome {
+    let runtime: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    thala_domain::agent::job_result_from_terminal(
+        launch,
+        &runtime,
+        Some(terminal),
+        None,
+        &Default::default(),
+        false,
+        &[],
+        &Default::default(),
+        Seq(1),
+    )
+    .outcome
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the CI persona users"]
+fn linux_s9_4_uid_separated_owner_change_is_input_mutation() {
+    use std::os::unix::fs::MetadataExt;
+
+    let runtime = TestRuntime::new_root_mode().unwrap();
+    let (root, cache_root) = roots(&runtime);
+    create_skill(&root, "owner-check").unwrap();
+    let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
+    let skill_mount = runtime.root.path().join("skill-mounts/owner-check");
+    let job = test_job_ref(&runtime);
+    let receipt = materialize_skills(
+        &cache_root,
+        &root,
+        &skill_mount,
+        job,
+        &snapshot,
+    )
+    .unwrap();
+    let manifest = skill_mount.join("owner-check/SKILL.md");
+    let before = fs::metadata(&manifest).unwrap();
+    let bytes = fs::read(&manifest).unwrap();
+    thala_daemon::platform::unix::set_owner(
+        &manifest,
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    )
+    .unwrap();
+    let after = fs::metadata(&manifest).unwrap();
+    assert_eq!(bytes, fs::read(&manifest).unwrap());
+    assert_eq!(before.permissions(), after.permissions());
+    assert_eq!(after.uid(), common::TEST_JOB_UID);
+    assert_eq!(after.gid(), common::TEST_JOB_GID);
+
+    // SameUidOptIn and Windows intentionally compare content/path/executable bits only.
+    let mut same_uid = common::gate_launch(&runtime, "true");
+    same_uid.skill_mount = skill_mount.to_string_lossy().into_owned();
+    same_uid.materialized_skills = receipt.skills.clone();
+    same_uid.isolation = thala_domain::job::JobIsolation::SameUidOptIn;
+    let same_uid_dir = PathBuf::from(&runtime.paths.runtime_root).join("owner-check-same-uid");
+    let same_uid_path = common::write_launch(&same_uid_dir, &same_uid).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let same_uid_terminal = common::run_wrapper(&same_uid_path, &config).unwrap();
+    assert_eq!(same_uid_terminal.skills_after, same_uid.materialized_skills);
+
+    let mut separated = same_uid;
+    separated.isolation = thala_domain::job::JobIsolation::UidSeparated;
+    separated.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
+    let separated_dir = PathBuf::from(&runtime.paths.runtime_root).join("owner-check-uid-separated");
+    let separated_path = common::write_launch(&separated_dir, &separated).unwrap();
+    let terminal = common::run_wrapper(&separated_path, &config).unwrap();
+    assert_ne!(terminal.skills_after, separated.materialized_skills);
+    assert_eq!(
+        wrapper_outcome(&separated_dir, &separated, &terminal),
+        JobOutcome::Failed(FailureClass::InputMutation)
     );
 }
 

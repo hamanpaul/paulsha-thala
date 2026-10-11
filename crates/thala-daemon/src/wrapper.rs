@@ -15,7 +15,6 @@ use thala_domain::job::{
     RuntimeRecord, TerminalRecord, TrackedFileBaseline, WorkspaceCheckFacts,
 };
 use thala_domain::persona::Persona;
-use thala_domain::skill::SkillFileFacts;
 
 use crate::agents::CollectedFacts;
 use crate::config::DaemonConfig;
@@ -258,7 +257,15 @@ pub fn run_wrapper(
     } else {
         (None, None)
     };
-    let skills_after = measure_skills_after(&launch).unwrap_or_else(|_| {
+    let measured_skills = if launch.isolation == thala_domain::job::JobIsolation::UidSeparated {
+        crate::skills::skills_after_uid_separated(
+            Path::new(&launch.skill_mount),
+            &launch.materialized_skills,
+        )
+    } else {
+        crate::skills::skills_after(Path::new(&launch.skill_mount), &launch.materialized_skills)
+    };
+    let skills_after = measured_skills.unwrap_or_else(|_| {
         let sentinel = Digest::of(&"thala-skill-measurement-failed");
         launch
             .materialized_skills
@@ -1381,35 +1388,6 @@ fn baseline_mismatch_paths(
         .collect()
 }
 
-fn measure_skills_after(launch: &LaunchRecord) -> io::Result<Vec<(String, Digest)>> {
-    let root = Path::new(&launch.skill_mount);
-    let root_metadata = match fs::symlink_metadata(root) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
-        }
-        Err(error) => return Err(error),
-    };
-    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
-        return Err(invalid_data("materialized skill root is not a directory"));
-    }
-    let mut result = Vec::new();
-    for (name, _) in &launch.materialized_skills {
-        let directory = root.join(name);
-        if fs::symlink_metadata(&directory).is_err() {
-            continue;
-        }
-        let mut facts = Vec::new();
-        collect_skill_facts(&directory, &directory, &mut facts)?;
-        result.push((
-            name.clone(),
-            thala_domain::skill::skill_content_digest(&facts),
-        ));
-    }
-    result.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(result)
-}
-
 fn payload_is_unparseable(path: &Path, launch: &LaunchRecord) -> bool {
     #[cfg(not(unix))]
     let _ = launch;
@@ -1436,57 +1414,6 @@ fn payload_is_unparseable(path: &Path, launch: &LaunchRecord) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_none()
-}
-
-fn collect_skill_facts(
-    root: &Path,
-    directory: &Path,
-    facts: &mut Vec<SkillFileFacts>,
-) -> io::Result<()> {
-    let mut children = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for entry in children {
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
-            return Err(invalid_data("materialized skill contains a symlink"));
-        }
-        if metadata.is_dir() {
-            collect_skill_facts(root, &path, facts)?;
-        } else if metadata.is_file() {
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|error| invalid_data(error.to_string()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if relative
-                .split('/')
-                .any(|part| part == ".git" || part == "__pycache__")
-                || relative.ends_with(".pyc")
-                || relative.ends_with(".DS_Store")
-            {
-                continue;
-            }
-            #[cfg(unix)]
-            let executable = {
-                use std::os::unix::fs::PermissionsExt;
-                metadata.permissions().mode() & 0o111 != 0
-            };
-            #[cfg(windows)]
-            let executable = path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
-            let digest = thala_git::worktree::raw_bytes_digest(
-                &crate::envelope_io::read_limited_nofollow(&path, 64 * 1024 * 1024)?,
-            );
-            facts.push(SkillFileFacts {
-                path: relative,
-                digest,
-                executable,
-            });
-        }
-    }
-    Ok(())
 }
 
 fn write_with_crash_point<T: serde::Serialize>(

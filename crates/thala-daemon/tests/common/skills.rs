@@ -1,9 +1,15 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+static TEST_PROCESS_JOB_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn create_skill(root: &Path, name: &str) -> io::Result<PathBuf> {
     create_skill_with_manifest(
@@ -126,21 +132,136 @@ fn create_junction(target: &Path, link: &Path) -> io::Result<()> {
 
 pub fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    let process_job = {
+        let sequence = TEST_PROCESS_JOB_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("Local\\ThalaSkillTest-{}-{sequence}", std::process::id());
+        thala_daemon::platform::windows_job::create_named_job_object(&name)?
+    };
+    #[cfg(unix)]
+    let process_job = ();
     let mut child = command.spawn()?;
     let deadline = Instant::now() + timeout;
+    let stop_deadline = deadline - timeout.min(Duration::from_millis(100));
+    #[cfg(windows)]
+    if let Err(error) = thala_daemon::platform::windows_job::assign_process_id(
+        child.id(),
+        &process_job,
+    ) {
+        let _ = child.kill();
+        return Err(error);
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("test child stdout was not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("test child stderr was not piped"))?;
+    let (sender, receiver) = mpsc::channel();
+    spawn_pipe_reader(stdout, true, sender.clone());
+    spawn_pipe_reader(stderr, false, sender);
+
     loop {
-        if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+        if let Some(status) = child.try_wait()? {
+            terminate_test_process_tree(child.id(), &process_job)?;
+            let mut output = Output {
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            };
+            let mut received = 0;
+            while received < 2 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    terminate_test_process_tree(child.id(), &process_job)?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "test child output exceeded its deadline",
+                    ));
+                }
+                match receiver.recv_timeout(remaining) {
+                    Ok((is_stdout, bytes)) => {
+                        let bytes = bytes?;
+                        if is_stdout {
+                            output.stdout = bytes;
+                        } else {
+                            output.stderr = bytes;
+                        }
+                        received += 1;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = terminate_test_process_tree(child.id(), &process_job);
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "test child output exceeded its deadline",
+                        ));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "test child output reader stopped unexpectedly",
+                        ));
+                    }
+                }
+            }
+            return Ok(output);
         }
-        if Instant::now() >= deadline {
-            child.kill()?;
-            let _ = child.wait_with_output();
+        if Instant::now() >= stop_deadline {
+            let _ = terminate_test_process_tree(child.id(), &process_job);
+            let _ = child.kill();
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "test child exceeded its deadline",
             ));
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn spawn_pipe_reader<R>(mut pipe: R, is_stdout: bool, sender: mpsc::Sender<(bool, io::Result<Vec<u8>>)>)
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send((is_stdout, result));
+    });
+}
+
+#[cfg(unix)]
+fn terminate_test_process_tree(process_id: u32, _job: &()) -> io::Result<()> {
+    match thala_daemon::platform::unix::kill_test_process_group(process_id) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn terminate_test_process_tree(
+    _process_id: u32,
+    job: &std::os::windows::io::OwnedHandle,
+) -> io::Result<()> {
+    match thala_daemon::platform::windows_job::terminate_job_object(job, 1) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error().is_some_and(|code| matches!(code, 87 | 1168)) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

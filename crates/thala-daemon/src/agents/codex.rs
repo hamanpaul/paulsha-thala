@@ -1,7 +1,7 @@
 use thala_domain::agent::{DiscoveryRecord, FailureMarker, HarnessKind, LoginState};
 use thala_domain::job::LaunchRecord;
 
-use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
+use super::{AgentError, CollectedFacts, CommandOutcome, CommandRunPort, HarnessCommandTable};
 
 pub(super) fn discover(
     table: &HarnessCommandTable,
@@ -36,29 +36,18 @@ pub(super) fn collect(
     )
 }
 
-fn parse_login_status(stdout: &[u8]) -> Option<LoginState> {
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(stdout) {
-        if let Some(logged_in) = value.get("loggedIn").and_then(serde_json::Value::as_bool) {
-            return Some(if logged_in {
-                LoginState::LoggedIn
-            } else {
-                LoginState::LoggedOut
-            });
+fn parse_login_status(outcome: &CommandOutcome) -> Option<LoginState> {
+    let output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&outcome.stdout),
+        String::from_utf8_lossy(&outcome.stderr)
+    )
+    .to_ascii_lowercase();
+    match outcome.exit_code {
+        Some(0) if output.contains("logged in") && !output.contains("not logged in") => {
+            Some(LoginState::LoggedIn)
         }
-    }
-    let normalized = String::from_utf8_lossy(stdout).to_ascii_lowercase();
-    if normalized.contains("not logged in")
-        || normalized.contains("logged out")
-        || normalized.contains("\"loggedin\": false")
-        || normalized.contains("\"loggedin\":false")
-    {
-        Some(LoginState::LoggedOut)
-    } else if normalized.contains("logged in")
-        || normalized.contains("\"loggedin\": true")
-        || normalized.contains("\"loggedin\":true")
-    {
-        Some(LoginState::LoggedIn)
-    } else {
-        None
+        Some(1) if output.contains("not logged in") => Some(LoginState::LoggedOut),
+        _ => None,
     }
 }

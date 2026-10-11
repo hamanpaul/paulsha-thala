@@ -171,6 +171,12 @@ fn run() -> io::Result<i32> {
                         "inherited pipe child release file is required",
                     )
                 })?;
+            if let Some(milliseconds) = scenario
+                .get("inherited_pipe_child_delay_ms")
+                .and_then(Value::as_u64)
+            {
+                thread::sleep(Duration::from_millis(milliseconds.min(5_000)));
+            }
             let child = Command::new(std::env::current_exe()?)
                 .env("THALA_FAKE_CHILD", seconds.to_string())
                 .env("THALA_FAKE_CHILD_RELEASE_FILE", release_file)
@@ -186,7 +192,8 @@ fn run() -> io::Result<i32> {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{harness} fake 0.1.0")),
             "login" | "auth" => scenario
-                .get("login_status")
+                .get(format!("{harness}_login_status"))
+                .or_else(|| scenario.get("login_status"))
                 .and_then(Value::as_str)
                 .unwrap_or("Logged in")
                 .to_owned(),
@@ -229,8 +236,14 @@ fn run() -> io::Result<i32> {
         thread::sleep(Duration::from_secs(seconds));
     }
 
+    let exit_code_key = if matches!(command, "login" | "auth") {
+        "login_exit_code"
+    } else {
+        "exit_code"
+    };
     Ok(scenario
-        .get("exit_code")
+        .get(exit_code_key)
+        .or_else(|| scenario.get("exit_code"))
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)

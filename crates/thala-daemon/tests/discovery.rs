@@ -2,9 +2,10 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::discovery::{
@@ -71,6 +72,158 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
             "unsafe free command was accepted: {:?}",
             claude.commands.get(&HarnessCommandKind::LoginStatus)
         );
+    }
+}
+
+#[test]
+fn s11_12_free_command_allowlist_rejects_unlisted_commands() {
+    let cases = [
+        (
+            HarnessKind::Codex,
+            HarnessCommandKind::LoginStatus,
+            vec!["whoami"],
+        ),
+        (
+            HarnessKind::Claude,
+            HarnessCommandKind::LoginStatus,
+            vec!["usage"],
+        ),
+        (
+            HarnessKind::Agy,
+            HarnessCommandKind::Version,
+            vec!["models"],
+        ),
+    ];
+    for (harness, kind, argv) in cases {
+        let mut table = harness_tables()
+            .unwrap()
+            .into_iter()
+            .find(|table| table.harness == harness)
+            .unwrap();
+        table
+            .commands
+            .insert(kind, argv.into_iter().map(str::to_owned).collect());
+        assert!(
+            !harness_table_free_commands_valid(&table),
+            "unlisted free command was accepted for {harness:?}"
+        );
+    }
+}
+
+struct OutcomeSequence(Mutex<VecDeque<CommandOutcome>>);
+
+impl CommandRunPort for OutcomeSequence {
+    fn run(
+        &self,
+        _program: &str,
+        _argv: &[String],
+        _env: &BTreeMap<String, String>,
+        _timeout_secs: u64,
+    ) -> CommandOutcome {
+        self.0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                not_found: false,
+            })
+    }
+}
+
+fn command_outcome(exit_code: Option<i32>, stdout: &str, stderr: &str) -> CommandOutcome {
+    CommandOutcome {
+        exit_code,
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+        not_found: false,
+    }
+}
+
+fn discover_with_login_outcome(harness: HarnessKind, login: CommandOutcome) -> DiscoveryRecord {
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == harness)
+        .unwrap();
+    let runner = OutcomeSequence(Mutex::new(VecDeque::from([
+        command_outcome(Some(0), "cli test version", ""),
+        login,
+    ])));
+    adapter_for(harness, false, &table)
+        .unwrap()
+        .discover(&table, &runner)
+}
+
+#[test]
+fn s11_12_codex_login_status_requires_matching_exit_and_combined_output() {
+    for (exit, stdout, stderr, expected) in [
+        (Some(0), "", "Logged in using ChatGPT", LoginState::LoggedIn),
+        (Some(1), "", "Not logged in", LoginState::LoggedOut),
+        (Some(0), "", "Not logged in", LoginState::Unknown),
+        (Some(1), "", "Logged in using ChatGPT", LoginState::Unknown),
+        (Some(2), "Logged in", "", LoginState::Unknown),
+    ] {
+        let record =
+            discover_with_login_outcome(HarnessKind::Codex, command_outcome(exit, stdout, stderr));
+        assert_eq!(
+            record.login, expected,
+            "exit={exit:?} output={stdout:?}{stderr:?}"
+        );
+        assert_eq!(
+            record.signals.contains(&DiscoverySignalKind::LoginStatus),
+            expected != LoginState::Unknown
+        );
+    }
+}
+
+#[test]
+fn s11_12_claude_login_status_reads_only_json_logged_in_boolean() {
+    for (exit, output, expected) in [
+        (
+            Some(0),
+            r#"{"loggedIn":true,"email":"redacted"}"#,
+            LoginState::LoggedIn,
+        ),
+        (Some(0), r#"{"loggedIn":false}"#, LoginState::LoggedOut),
+        (Some(0), "not json", LoginState::Unknown),
+        (Some(1), r#"{"loggedIn":true}"#, LoginState::Unknown),
+    ] {
+        let record =
+            discover_with_login_outcome(HarnessKind::Claude, command_outcome(exit, output, ""));
+        assert_eq!(record.login, expected, "exit={exit:?} output={output:?}");
+    }
+}
+
+#[test]
+fn s11_12_fake_codex_login_status_reads_stderr_and_login_exit_code() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    for (scenario, expected) in [
+        (
+            json!({
+                "codex_login_status":"",
+                "stderr":"Logged in using ChatGPT"
+            }),
+            LoginState::LoggedIn,
+        ),
+        (
+            json!({
+                "codex_login_status":"",
+                "stderr":"Not logged in",
+                "login_exit_code":1
+            }),
+            LoginState::LoggedOut,
+        ),
+    ] {
+        let record = run_fake_discovery(&runtime, &scenario, 2)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.harness == HarnessKind::Codex)
+            .unwrap();
+        assert_eq!(record.login, expected);
     }
 }
 
@@ -233,8 +386,15 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
 fn s11_12_discover_reports_six_fields_per_harness() {
     let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let runtime = TestRuntime::new().unwrap();
-    let records =
-        run_fake_discovery(&runtime, &json!({"login_status":"{\"loggedIn\":true}"}), 2).unwrap();
+    let records = run_fake_discovery(
+        &runtime,
+        &json!({
+            "codex_login_status":"Logged in using ChatGPT",
+            "claude_login_status":"{\"loggedIn\":true}"
+        }),
+        2,
+    )
+    .unwrap();
     let tables = harness_tables().unwrap();
     assert_eq!(records.len(), 3);
     for record in &records {
@@ -370,6 +530,66 @@ fn c5_claude_identity_and_retry_after_come_from_native_stdout_only() {
 }
 
 #[test]
+fn c5_claude_null_parent_tool_use_id_is_a_main_loop_event() {
+    let stream = json!({
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {"model": "claude-haiku-5-5"}
+    })
+    .to_string();
+    let collected = collect_protocol_fixture(HarnessKind::Claude, &stream, "{}");
+    assert_eq!(
+        collected.observed_agent_model,
+        Some(AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        })
+    );
+}
+
+#[test]
+fn c5_fake_claude_harness_emits_null_parent_main_loop_identity() {
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = json!({
+        "stdout": json!({
+            "type":"assistant",
+            "parent_tool_use_id":null,
+            "message":{"model":"claude-haiku-5-5"}
+        }).to_string(),
+        "paid_call":false
+    });
+    let scenario_path = runtime.write_scenario(&scenario).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-fake-harness"));
+    command
+        .args([
+            "-p",
+            "--model",
+            "claude-haiku-5-5",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "fixture prompt",
+        ])
+        .env_clear()
+        .envs(runtime.fake_harness_env("claude", &scenario_path).unwrap());
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(paid_call_count(&runtime).unwrap(), 0);
+    let collected = collect_protocol_fixture(
+        HarnessKind::Claude,
+        std::str::from_utf8(&output.stdout).unwrap(),
+        "{}",
+    );
+    assert_eq!(
+        collected.observed_agent_model,
+        Some(AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        })
+    );
+}
+
+#[test]
 fn s7_6_known_failure_marker_examples_are_classified() {
     let runtime = TestRuntime::new().unwrap();
     let cases = [
@@ -454,8 +674,15 @@ fn c5_claude_subagent_and_conflicting_main_models_are_unobservable() {
 fn s17_2_logged_out_discovery_expires_and_merges_safely() {
     let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let runtime = TestRuntime::new().unwrap();
-    let logged_out_records =
-        run_fake_discovery(&runtime, &json!({"login_status":"Logged out"}), 2).unwrap();
+    let logged_out_records = run_fake_discovery(
+        &runtime,
+        &json!({
+            "codex_login_status":"Not logged in",
+            "login_exit_code":1
+        }),
+        2,
+    )
+    .unwrap();
     let logged_out = logged_out_records
         .into_iter()
         .find(|record| record.harness == HarnessKind::Codex)
@@ -835,6 +1062,7 @@ fn s17_2_unknown_login_resolved_by_real_job_result() {
 
 #[test]
 fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let missing = discovery_record(HarnessKind::Codex, LoginState::Unknown, false, 100);
     assert_eq!(
         decide_availability(&availability_inputs(&missing, "codex", "gpt-6-luna", None)),
@@ -850,6 +1078,38 @@ fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
         )),
         AvailabilityDecision::AvailableQuotaUnknown
     );
+
+    let runtime = TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let mut executables = runtime.harness_executables.clone();
+    executables.remove(&HarnessKind::Codex);
+    let receiver = thala_daemon::discovery::queue_discovery(
+        harness_tables().unwrap(),
+        executables,
+        fake_discovery_environment(
+            &runtime,
+            &json!({
+                "claude_login_status":"{\"loggedIn\":true}"
+            }),
+        )
+        .unwrap(),
+        runtime.paths.credential_source_home.clone(),
+        runtime.paths.state_dir.clone(),
+        config.toolchain_executables,
+        2,
+    );
+    let records = (0..3)
+        .map(|_| receiver.recv_timeout(Duration::from_secs(30)).unwrap())
+        .collect::<Vec<_>>();
+    let codex = records
+        .iter()
+        .find(|record| record.harness == HarnessKind::Codex)
+        .unwrap();
+    assert!(!codex.cli_present);
+    assert_eq!(codex.login, LoginState::Unknown);
+    assert!(records.iter().any(|record| {
+        record.harness == HarnessKind::Claude && record.cli_present && record.version.is_some()
+    }));
 }
 
 #[test]
@@ -887,6 +1147,16 @@ fn s17_2_unknown_quota_no_reset_recovers_after_one_hour() {
     assert_eq!(
         decide_availability(&effective_availability(&quota_after_job, 3_701)),
         AvailabilityDecision::AvailableQuotaUnknown
+    );
+    assert!(thala_daemon::discovery::rediscovery_due(
+        &[],
+        std::slice::from_ref(&quota_after_job),
+        3_699,
+    )
+    .is_empty());
+    assert_eq!(
+        thala_daemon::discovery::rediscovery_due(&[], &[quota_after_job], 3_700),
+        vec![HarnessKind::Codex]
     );
     let limited = quota(HarnessKind::Codex, 100, 130, Some(30));
     assert!(

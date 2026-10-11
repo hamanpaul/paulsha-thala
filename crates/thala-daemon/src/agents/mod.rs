@@ -198,6 +198,8 @@ fn known_free_command_argv(
     kind: HarnessCommandKind,
     argv: &[String],
 ) -> bool {
+    // This is a closed set: a newly evidenced free command must update this table and its
+    // command-table regression test together; editing JSON alone cannot authorize a spawn.
     let expected: &[&str] = match (harness, kind) {
         (_, HarnessCommandKind::Version) => &["--version"],
         (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],

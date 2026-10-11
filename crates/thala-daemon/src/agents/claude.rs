@@ -1,7 +1,7 @@
 use thala_domain::agent::{DiscoveryRecord, FailureMarker, HarnessKind, LoginState};
 use thala_domain::job::LaunchRecord;
 
-use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
+use super::{AgentError, CollectedFacts, CommandOutcome, CommandRunPort, HarnessCommandTable};
 
 pub(super) fn discover(
     table: &HarnessCommandTable,
@@ -36,8 +36,11 @@ pub(super) fn collect(
     )
 }
 
-fn parse_login_status(stdout: &[u8]) -> Option<LoginState> {
-    let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+fn parse_login_status(outcome: &CommandOutcome) -> Option<LoginState> {
+    if outcome.exit_code != Some(0) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&outcome.stdout).ok()?;
     match value.get("loggedIn")?.as_bool()? {
         true => Some(LoginState::LoggedIn),
         false => Some(LoginState::LoggedOut),

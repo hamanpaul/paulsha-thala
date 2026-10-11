@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -23,6 +25,9 @@ use crate::agents::{
 };
 
 static DISCOVERY_POOL: OnceLock<Result<Arc<DiscoveryPool>, String>> = OnceLock::new();
+const CODEX_ROLLOUT_LINE_LIMIT: usize = 16 * 1024 * 1024;
+#[cfg(windows)]
+static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
 
 struct DiscoveryTask {
     table: HarnessCommandTable,
@@ -382,6 +387,9 @@ fn build_discovery_environment(
 }
 
 fn push_unique_canonical_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    #[cfg(windows)]
+    let candidate =
+        crate::config::canonical_windows_path_for_display(&candidate).unwrap_or(candidate);
     let normalized = normalize_path_for_comparison(&candidate);
     if !paths
         .iter()
@@ -444,11 +452,12 @@ fn missing_shim_interpreter(
 }
 
 fn toolchain_contains(toolchain_executables: &BTreeMap<String, String>, name: &str) -> bool {
-    toolchain_executables.iter().any(|(configured_name, path)| {
-        configured_name.eq_ignore_ascii_case(name)
-            || Path::new(path)
-                .file_stem()
-                .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name))
+    toolchain_executables.values().any(|path| {
+        Path::new(path)
+            .canonicalize()
+            .ok()
+            .and_then(|path| path.file_stem().map(|stem| stem.to_os_string()))
+            .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name))
     })
 }
 
@@ -490,29 +499,72 @@ fn run_discovery_process(
     let process_id = child.id();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
+    #[cfg(target_os = "linux")]
+    let pipe_ids = match discovery_pipe_ids(&stdout, &stderr) {
+        Ok(pipe_ids) => pipe_ids,
+        Err(error) => {
+            terminate_discovery_process(&mut child, process_id, environment, &[]);
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: false,
+            };
+        }
+    };
+    #[cfg(windows)]
+    let discovery_job = match create_discovery_job_object(process_id) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            terminate_discovery_process(&mut child, process_id, environment, None);
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: false,
+            };
+        }
+    };
     let (stdout_sender, stdout_receiver) = mpsc::sync_channel(1);
     let (stderr_sender, stderr_receiver) = mpsc::sync_channel(1);
     let stdout_reader = thread::Builder::new()
-        .name("thala-discovery-stdout".into())
+        .name("thala-out-reader".into())
         .spawn(move || {
             let mut stdout = stdout;
             let _ = stdout_sender.send(read_pipe(&mut stdout));
         });
     let stderr_reader = thread::Builder::new()
-        .name("thala-discovery-stderr".into())
+        .name("thala-err-reader".into())
         .spawn(move || {
             let mut stderr = stderr;
             let _ = stderr_sender.send(read_pipe(&mut stderr));
         });
-    if stdout_reader.is_err() || stderr_reader.is_err() {
-        terminate_discovery_process(&mut child, process_id, environment);
-        return CommandOutcome {
-            exit_code: None,
-            stdout: Vec::new(),
-            stderr: b"failed to start discovery output reader".to_vec(),
-            not_found: false,
-        };
-    }
+    let (stdout_reader, stderr_reader) = match (stdout_reader, stderr_reader) {
+        (Ok(stdout_reader), Ok(stderr_reader)) => (stdout_reader, stderr_reader),
+        (stdout_reader, stderr_reader) => {
+            terminate_discovery_process(
+                &mut child,
+                process_id,
+                environment,
+                #[cfg(windows)]
+                discovery_job.as_ref(),
+                #[cfg(target_os = "linux")]
+                &pipe_ids,
+            );
+            if let Ok(reader) = stdout_reader {
+                let _ = reader.join();
+            }
+            if let Ok(reader) = stderr_reader {
+                let _ = reader.join();
+            }
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: b"failed to start discovery output reader".to_vec(),
+                not_found: false,
+            };
+        }
+    };
     let mut exit_code = None;
     let mut exited = false;
     let mut timed_out = false;
@@ -556,7 +608,15 @@ fn run_discovery_process(
         timed_out = true;
     }
     if timed_out {
-        terminate_discovery_process(&mut child, process_id, environment);
+        terminate_discovery_process(
+            &mut child,
+            process_id,
+            environment,
+            #[cfg(windows)]
+            discovery_job.as_ref(),
+            #[cfg(target_os = "linux")]
+            &pipe_ids,
+        );
         if !exited {
             let cleanup_deadline = Instant::now() + Duration::from_millis(250);
             while Instant::now() < cleanup_deadline {
@@ -569,14 +629,44 @@ fn run_discovery_process(
         }
         if stdout.is_none() {
             stdout = stdout_receiver
-                .recv_timeout(Duration::from_millis(200))
+                .recv_timeout(Duration::from_millis(500))
                 .ok();
         }
         if stderr.is_none() {
             stderr = stderr_receiver
-                .recv_timeout(Duration::from_millis(200))
+                .recv_timeout(Duration::from_millis(500))
                 .ok();
         }
+        for _ in 0..3 {
+            if stdout.is_some() && stderr.is_some() {
+                break;
+            }
+            terminate_discovery_process(
+                &mut child,
+                process_id,
+                environment,
+                #[cfg(windows)]
+                discovery_job.as_ref(),
+                #[cfg(target_os = "linux")]
+                &pipe_ids,
+            );
+            if stdout.is_none() {
+                stdout = stdout_receiver
+                    .recv_timeout(Duration::from_millis(100))
+                    .ok();
+            }
+            if stderr.is_none() {
+                stderr = stderr_receiver
+                    .recv_timeout(Duration::from_millis(100))
+                    .ok();
+            }
+        }
+    }
+    if stdout.is_some() {
+        let _ = stdout_reader.join();
+    }
+    if stderr.is_some() {
+        let _ = stderr_reader.join();
     }
     CommandOutcome {
         exit_code: if timed_out { None } else { exit_code },
@@ -590,6 +680,8 @@ fn terminate_discovery_process(
     child: &mut std::process::Child,
     process_id: u32,
     environment: &BTreeMap<String, String>,
+    #[cfg(windows)] job: Option<&std::os::windows::io::OwnedHandle>,
+    #[cfg(target_os = "linux")] pipe_ids: &[u64],
 ) {
     #[cfg(unix)]
     {
@@ -608,24 +700,127 @@ fn terminate_discovery_process(
                 .stderr(Stdio::null());
             run_bounded_cleanup(&mut command);
         }
+        #[cfg(target_os = "linux")]
+        terminate_pipe_holders(pipe_ids);
     }
     #[cfg(windows)]
     {
-        if let Some(system_root) = environment.get("SystemRoot") {
-            let taskkill = Path::new(system_root).join("System32/taskkill.exe");
-            let process_id = process_id.to_string();
-            let mut command = Command::new(taskkill);
+        let job_terminated = job.is_some_and(|job| {
+            crate::platform::windows_job::terminate_job_object(job, 0xE000_0002).is_ok()
+        });
+        if !job_terminated {
+            if let Some(system_root) = environment.get("SystemRoot") {
+                let taskkill = Path::new(system_root).join("System32/taskkill.exe");
+                let process_id = process_id.to_string();
+                let mut command = Command::new(taskkill);
+                command
+                    .args(["/T", "/F", "/PID", process_id.as_str()])
+                    .env_clear()
+                    .env("SystemRoot", system_root)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                run_bounded_cleanup(&mut command);
+            }
+        }
+    }
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discovery_pipe_ids(
+    stdout: &impl std::os::fd::AsRawFd,
+    stderr: &impl std::os::fd::AsRawFd,
+) -> io::Result<Vec<u64>> {
+    use std::os::unix::fs::MetadataExt;
+
+    [stdout.as_raw_fd(), stderr.as_raw_fd()]
+        .into_iter()
+        .map(|descriptor| {
+            fs::metadata(format!("/proc/self/fd/{descriptor}")).map(|metadata| metadata.ino())
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn pipe_holder_processes(pipe_ids: &[u64]) -> Vec<u32> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if pipe_ids.is_empty() {
+        return Vec::new();
+    }
+    let own_process = std::process::id();
+    let mut holders = BTreeSet::new();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for process in processes.filter_map(Result::ok) {
+        let Ok(process_id) = process.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if process_id == own_process {
+            continue;
+        }
+        let Ok(descriptors) = fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        let holds_pipe = descriptors.filter_map(Result::ok).any(|descriptor| {
+            fs::metadata(descriptor.path()).is_ok_and(|metadata| {
+                metadata.file_type().is_fifo() && pipe_ids.contains(&metadata.ino())
+            })
+        });
+        if holds_pipe {
+            holders.insert(process_id);
+        }
+    }
+    holders.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_pipe_holders(pipe_ids: &[u64]) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let process_ids = pipe_holder_processes(pipe_ids);
+        if process_ids.is_empty() {
+            return;
+        }
+        if let Some(executable) = ["/bin/kill", "/usr/bin/kill"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+        {
+            let mut command = Command::new(executable);
             command
-                .args(["/T", "/F", "/PID", process_id.as_str()])
+                .arg("-KILL")
+                .arg("--")
+                .args(process_ids.iter().map(u32::to_string))
                 .env_clear()
-                .env("SystemRoot", system_root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             run_bounded_cleanup(&mut command);
         }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
+}
+
+#[cfg(windows)]
+fn create_discovery_job_object(process_id: u32) -> io::Result<std::os::windows::io::OwnedHandle> {
+    let sequence = NEXT_DISCOVERY_JOB_OBJECT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"Local\thala-discovery-{process_id}-{sequence}");
+    let job = crate::platform::windows_job::create_named_job_object(&name)?;
+    crate::platform::windows_job::assign_process_id(process_id, &job)?;
+    Ok(job)
 }
 
 fn run_bounded_cleanup(command: &mut Command) {
@@ -747,7 +942,7 @@ pub(crate) fn discover_for_harness(
     harness: HarnessKind,
     table: &HarnessCommandTable,
     runner: &dyn CommandRunPort,
-    parse_login: fn(&[u8]) -> Option<LoginState>,
+    parse_login: fn(&CommandOutcome) -> Option<LoginState>,
 ) -> DiscoveryRecord {
     if table.harness != harness || !harness_table_free_commands_valid(table) {
         return empty_discovery(harness);
@@ -782,11 +977,11 @@ pub(crate) fn discover_for_harness(
             record.signals.clear();
             break;
         }
-        if outcome.exit_code != Some(0) {
-            continue;
-        }
         match kind {
             HarnessCommandKind::Version => {
+                if outcome.exit_code != Some(0) {
+                    continue;
+                }
                 let version = String::from_utf8_lossy(&outcome.stdout).trim().to_owned();
                 if !version.is_empty() {
                     record.version = Some(version);
@@ -794,12 +989,15 @@ pub(crate) fn discover_for_harness(
                 }
             }
             HarnessCommandKind::LoginStatus => {
-                if let Some(login) = parse_login(&outcome.stdout) {
+                if let Some(login) = parse_login(&outcome) {
                     record.login = login;
                     record.signals.insert(DiscoverySignalKind::LoginStatus);
                 }
             }
             HarnessCommandKind::FreeQuota => {
+                if outcome.exit_code != Some(0) {
+                    continue;
+                }
                 // DiscoveryRecord has no QuotaReading field. Until the table contract carries a
                 // parsed quota snapshot, this signal remains unreadable rather than guessed.
                 record.quota_readable = false;
@@ -879,7 +1077,9 @@ pub(crate) fn collect_for_harness(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let observed_agent_model = identity_pointer
-        .and_then(|pointer| model_from_native_stdout(harness, pointer, &stdout, payload_path))
+        .and_then(|pointer| {
+            model_from_native_stdout(harness, pointer, &stdout, stdout_path, payload_path)
+        })
         .map(|observed| normalize_observed_model(observed, model_aliases));
     if stdout.is_empty() && stderr.is_empty() && payload.is_none() {
         failure_markers.insert(FailureMarker::OutputUnparseable);
@@ -898,13 +1098,14 @@ fn model_from_native_stdout(
     harness: HarnessKind,
     identity_pointer: &str,
     stdout: &[u8],
+    stdout_path: &str,
     payload_path: &str,
 ) -> Option<AgentModel> {
     if harness == HarnessKind::Codex {
         if identity_pointer != "codex-rollout:turn_context.payload.model" {
             return None;
         }
-        return model_from_codex_rollout(stdout, payload_path);
+        return model_from_codex_rollout(stdout, stdout_path, payload_path);
     }
     if harness == HarnessKind::Claude {
         if identity_pointer != "assistant:/message/model" {
@@ -940,7 +1141,11 @@ fn model_from_native_stdout(
     })
 }
 
-fn model_from_codex_rollout(stdout: &[u8], payload_path: &str) -> Option<AgentModel> {
+fn model_from_codex_rollout(
+    stdout: &[u8],
+    stdout_path: &str,
+    payload_path: &str,
+) -> Option<AgentModel> {
     let thread_ids = parse_json_lines(stdout)
         .into_iter()
         .filter(|event| {
@@ -953,29 +1158,84 @@ fn model_from_codex_rollout(stdout: &[u8], payload_path: &str) -> Option<AgentMo
     }
     let thread_id = thread_ids.iter().next()?;
     let job_home = Path::new(payload_path).parent()?;
-    let codex_home = job_home.join(".codex");
+    let runtime_dir = Path::new(stdout_path).parent()?;
+    let launch_path = runtime_dir.join("launch.json");
+    let launch: serde_json::Value =
+        serde_json::from_slice(&read_small(launch_path.to_string_lossy().as_ref()).ok()?).ok()?;
+    let launch_environment = launch.get("env")?.as_object()?;
+    let codex_home = match launch_environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+    {
+        Some((_, serde_json::Value::String(value))) if !value.is_empty() => PathBuf::from(value),
+        Some(_) => return None,
+        None => job_home.join(".codex"),
+    };
     let sessions = codex_home.join("sessions");
     let mut matching = Vec::new();
     collect_rollout_paths(&sessions, thread_id, &mut matching).ok()?;
     if matching.len() != 1 {
         return None;
     }
-    let contents = read_small(matching[0].to_string_lossy().as_ref()).ok()?;
-    let mut models = parse_json_lines(&contents)
-        .into_iter()
-        .filter(|event| {
-            event.get("type").and_then(serde_json::Value::as_str) == Some("turn_context")
-        })
-        .map(|event| event.pointer("/payload/model")?.as_str().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()?;
-    let model = models.pop()?;
-    if models.iter().any(|candidate| candidate != &model) {
-        return None;
-    }
+    let model = model_from_rollout_lines(&matching[0])?;
     Some(AgentModel {
         harness: "codex".into(),
         model,
     })
+}
+
+fn model_from_rollout_lines(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut model: Option<String> = None;
+    loop {
+        line.clear();
+        if !read_bounded_line(&mut reader, &mut line, CODEX_ROLLOUT_LINE_LIMIT).ok()? {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("turn_context") {
+            continue;
+        }
+        let candidate = event.pointer("/payload/model")?.as_str()?.to_owned();
+        if model
+            .as_deref()
+            .is_some_and(|previous| previous != candidate)
+        {
+            return None;
+        }
+        model = Some(candidate);
+    }
+    model
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<bool> {
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let length = newline.map_or(available.len(), |index| index + 1);
+        if line.len().saturating_add(length) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Codex rollout line exceeds 16 MiB",
+            ));
+        }
+        line.extend_from_slice(&available[..length]);
+        reader.consume(length);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
 }
 
 fn collect_rollout_paths(
@@ -1005,7 +1265,9 @@ fn model_from_claude_stream(stdout: &[u8]) -> Option<AgentModel> {
     let mut seen = false;
     for event in parse_json_lines(stdout) {
         if event.get("type").and_then(serde_json::Value::as_str) != Some("assistant")
-            || event.get("parent_tool_use_id").is_some()
+            || event
+                .get("parent_tool_use_id")
+                .is_some_and(|parent| !parent.is_null())
         {
             continue;
         }
@@ -1205,11 +1467,14 @@ fn read_small(path: &str) -> std::io::Result<Vec<u8>> {
 }
 
 fn minimal_discovery_environment(
-    environment: BTreeMap<String, String>,
+    configured_environment: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut filtered = BTreeMap::new();
     let mut ambiguous = BTreeSet::new();
-    for (key, value) in environment {
+    let mut seen = BTreeMap::<String, String>::new();
+    // Preserve caller-configured machine and application keys. Only per-job managed keys are
+    // removed here; raw ambient variables must be filtered by the caller before this boundary.
+    for (key, value) in configured_environment {
         let normalized = key.to_ascii_lowercase();
         #[cfg(feature = "test-support")]
         if normalized.starts_with("thala_fake_") {
@@ -1217,22 +1482,30 @@ fn minimal_discovery_environment(
             filtered.entry(canonical).or_insert(value);
             continue;
         }
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            continue;
+        }
         let canonical = match normalized.as_str() {
             "path" => Some("PATH".to_owned()),
             "systemroot" => Some("SystemRoot".to_owned()),
             "temp" => Some("TEMP".to_owned()),
-            _ => None,
+            "home" | "userprofile" | "windir" | "comspec" | "pathext" | "tmp" | "appdata"
+            | "localappdata" => None,
+            _ => Some(key.clone()),
         };
         let Some(canonical) = canonical else {
             continue;
         };
-        if ambiguous.contains(&canonical) {
+        if ambiguous.contains(&normalized) {
             continue;
         }
-        if filtered.insert(canonical.clone(), value).is_some() {
-            filtered.remove(&canonical);
-            ambiguous.insert(canonical);
+        if let Some(previous) = seen.remove(&normalized) {
+            filtered.remove(&previous);
+            ambiguous.insert(normalized);
+            continue;
         }
+        filtered.insert(canonical.clone(), value);
+        seen.insert(normalized, canonical);
     }
     filtered
 }
@@ -1447,6 +1720,65 @@ mod tests {
     }
 
     #[test]
+    fn c5_codex_rollout_streams_launch_home_with_a_per_line_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        let job_home = directory.path().join("job-home");
+        let codex_home = directory.path().join("configured-codex-home");
+        let rollout_dir = codex_home.join("sessions/2026/10/12");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&job_home).unwrap();
+        fs::create_dir_all(&rollout_dir).unwrap();
+        fs::write(
+            runtime.join("launch.json"),
+            serde_json::json!({
+                "env": {"CODEX_HOME": codex_home.to_string_lossy()}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rollout = rollout_dir.join("rollout-test-large-thread.jsonl");
+        let mut contents = b"{\"type\":\"note\",\"text\":\"".to_vec();
+        contents.extend(std::iter::repeat_n(b'x', 5 * 1024 * 1024));
+        contents.extend_from_slice(
+            b"\"}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n",
+        );
+        fs::write(&rollout, contents).unwrap();
+        let stdout = b"{\"type\":\"thread.started\",\"thread_id\":\"large-thread\"}\n";
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(&runtime, &job_home, stdout, b"{}");
+
+        let collected = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            collected.observed_agent_model,
+            Some(AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            })
+        );
+
+        fs::write(&rollout, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        let oversized_line = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(oversized_line.observed_agent_model, None);
+    }
+
+    #[test]
     fn s7_6_success_content_does_not_trigger_failure_markers() {
         let markers = [
             (
@@ -1638,10 +1970,61 @@ mod tests {
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     #[test]
+    fn linux_discovery_rejects_versioned_tool_alias_missing_from_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let shim = directory.path().join("codex");
+        let versioned_interpreter = directory.path().join("node-wp8-v22");
+        fs::write(&shim, b"#!/usr/bin/env node-wp8\n").unwrap();
+        fs::write(&versioned_interpreter, b"fake interpreter").unwrap();
+        let mut permissions = fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&shim, permissions).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let runner = ScopedCommandRunner::new(
+            HarnessKind::Codex,
+            table.executable_env.clone(),
+            Some(shim.to_string_lossy().into_owned()),
+            table.commands.values().cloned().collect(),
+            BTreeMap::new(),
+            directory.path().to_string_lossy().into_owned(),
+            BTreeMap::from([(
+                "node-wp8".into(),
+                versioned_interpreter.to_string_lossy().into_owned(),
+            )]),
+        );
+
+        let outcome = runner.run(
+            &table.executable_env,
+            table.commands.get(&HarnessCommandKind::Version).unwrap(),
+            &BTreeMap::new(),
+            1,
+        );
+        assert!(outcome.not_found);
+        assert_eq!(outcome.stderr, b"missing shim interpreter: node-wp8");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
     fn linux_c5_fake_harness_rollout_is_thread_bound_and_fail_closed() {
         let directory = tempfile::tempdir().unwrap();
         let job_home = directory.path().join("job-home");
+        let codex_home = job_home.join(".codex");
         fs::create_dir_all(&job_home).unwrap();
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(
+            directory.path().join("launch.json"),
+            serde_json::json!({
+                "env": {"CODEX_HOME": codex_home.to_string_lossy()}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let scenario_path = directory.path().join("scenario.json");
         let payload_path = job_home.join("payload.json");
         fs::write(
@@ -1661,6 +2044,10 @@ mod tests {
             (
                 "USERPROFILE".into(),
                 job_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
             ),
             ("THALA_FAKE_AS".into(), "codex".into()),
             (
@@ -1813,6 +2200,213 @@ mod tests {
         );
     }
 
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn linux_discovery_timeout_kills_setsid_pipe_holders_and_reclaims_readers() {
+        fn process_is_running(pid: u32) -> bool {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            stat.rsplit_once(") ")
+                .and_then(|(_, fields)| fields.chars().next())
+                .is_some_and(|state| state != 'Z' && state != 'X')
+        }
+
+        fn reader_thread_count() -> usize {
+            fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|task| {
+                    fs::read_to_string(task.path().join("comm")).is_ok_and(|name| {
+                        name.trim() == "thala-out-reader" || name.trim() == "thala-err-reader"
+                    })
+                })
+                .count()
+        }
+
+        fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
+            while Instant::now() < deadline {
+                if condition() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            condition()
+        }
+
+        fn kill_test_process(pid: u32) {
+            let mut cleanup = Command::new("/bin/kill")
+                .args(["-KILL", &pid.to_string()])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if cleanup.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = cleanup.kill();
+            let _ = cleanup.try_wait();
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut process_was_stopped = true;
+        let mut readers_were_reclaimed = true;
+        for attempt in 0..2 {
+            let pid_path = directory.path().join(format!("detached-{attempt}.pid"));
+            let environment = BTreeMap::from([(
+                "THALA_TEST_CHILD_PID_FILE".into(),
+                pid_path.to_string_lossy().into_owned(),
+            )]);
+            let argv = [
+                "-c".into(),
+                "/usr/bin/setsid /bin/sh -c 'echo $$ > \"$THALA_TEST_CHILD_PID_FILE\"; exec /bin/sleep 30' & exit 0".into(),
+            ];
+            let outcome = run_discovery_process("/bin/sh", &argv, &environment, 1);
+            assert_eq!(outcome.exit_code, None, "the inherited pipe must time out");
+
+            let pid_deadline = Instant::now() + Duration::from_secs(1);
+            while !pid_path.is_file() && Instant::now() < pid_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let pid = fs::read_to_string(&pid_path)
+                .expect("detached helper must publish its pid")
+                .trim()
+                .parse::<u32>()
+                .unwrap();
+            let stopped = wait_until(Instant::now() + Duration::from_millis(500), || {
+                !process_is_running(pid)
+            });
+            let readers = wait_until(Instant::now() + Duration::from_millis(500), || {
+                reader_thread_count() == 0
+            });
+            process_was_stopped &= stopped;
+            readers_were_reclaimed &= readers;
+            if !stopped {
+                kill_test_process(pid);
+            }
+            let _ = wait_until(Instant::now() + Duration::from_millis(500), || {
+                reader_thread_count() == 0
+            });
+        }
+
+        assert!(
+            process_was_stopped,
+            "timed-out discovery left a new-session descendant running"
+        );
+        assert!(
+            readers_were_reclaimed,
+            "timed-out discovery left output-reader threads behind"
+        );
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    #[test]
+    fn windows_discovery_timeout_terminates_job_object_descendants_after_parent_exit() {
+        fn tasklist_reports_process(pid: u32) -> bool {
+            let mut command = Command::new(r"C:\Windows\System32\tasklist.exe");
+            command
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .env_clear()
+                .env("SystemRoot", r"C:\Windows")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let Ok(mut child) = command.spawn() else {
+                return false;
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                        return false;
+                    }
+                }
+            }
+            let Ok(output) = child.wait_with_output() else {
+                return false;
+            };
+            String::from_utf8_lossy(&output.stdout).contains(&format!(",\"{pid}\","))
+        }
+
+        fn wait_for_process_exit(pid: u32) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if !tasklist_reports_process(pid) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            !tasklist_reports_process(pid)
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let current = crate::platform::windows_job::current_executable_path().unwrap();
+        let fake = current
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("thala-fake-harness.exe");
+        assert!(
+            fake.is_file(),
+            "fake harness binary is missing: {}",
+            fake.display()
+        );
+        let scenario_path = directory.path().join("scenario.json");
+        let child_pid_path = directory.path().join("inherited-pipe-child.pid");
+        let release_path = directory.path().join("release-inherited-pipe-child");
+        fs::write(
+            &scenario_path,
+            serde_json::json!({
+                "spawn_inherited_pipe_child_secs": 30,
+                "inherited_pipe_child_delay_ms": 250,
+                "inherited_pipe_child_pid_file": child_pid_path,
+                "inherited_pipe_child_release_file": release_path
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let environment = BTreeMap::from([
+            ("THALA_FAKE_AS".into(), "codex".into()),
+            (
+                "THALA_FAKE_SCENARIO".into(),
+                scenario_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let outcome = run_discovery_process(
+            &fake.to_string_lossy(),
+            &["--version".into()],
+            &environment,
+            1,
+        );
+        assert_eq!(outcome.exit_code, None, "the inherited pipe must time out");
+        let pid = fs::read_to_string(&child_pid_path)
+            .expect("fake harness must publish its descendant pid")
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let stopped_by_runner = wait_for_process_exit(pid);
+        if !stopped_by_runner {
+            fs::write(&release_path, b"release").unwrap();
+            let _ = wait_for_process_exit(pid);
+        }
+        assert!(
+            stopped_by_runner,
+            "timed-out discovery left a Job Object descendant running after its parent exited"
+        );
+    }
+
     fn write_collection_fixture(
         root: &Path,
         job_home: &Path,
@@ -1821,6 +2415,10 @@ mod tests {
     ) -> (String, String, String) {
         fs::create_dir_all(root).unwrap();
         fs::create_dir_all(job_home).unwrap();
+        let launch_path = root.join("launch.json");
+        if !launch_path.exists() {
+            fs::write(launch_path, br#"{"env":{}}"#).unwrap();
+        }
         let stdout_path = root.join("stdout.log");
         let stderr_path = root.join("stderr.log");
         let payload_path = job_home.join("payload.json");
@@ -1907,5 +2505,72 @@ mod tests {
             .get("LOCALAPPDATA")
             .unwrap()
             .starts_with(&credential_home.to_string_lossy().to_string()));
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    #[test]
+    fn windows_discovery_environment_preserves_machine_and_configured_keys_with_display_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let credential_home = directory.path().join("credential-home");
+        let state_dir = directory.path().join("state");
+        let system_root = directory.path().join("Windows");
+        let system32 = system_root.join("System32");
+        let toolchain_dir = directory.path().join("toolchain");
+        let node = toolchain_dir.join("node.exe");
+        fs::create_dir_all(&credential_home).unwrap();
+        fs::create_dir_all(&system32).unwrap();
+        fs::create_dir_all(&toolchain_dir).unwrap();
+        fs::write(&node, b"fixture").unwrap();
+
+        let machine = [
+            ("SystemDrive", "machine-drive"),
+            ("ProgramFiles", "machine-program-files"),
+            ("ProgramFiles(x86)", "machine-program-files-x86"),
+            ("ProgramW6432", "machine-program-w6432"),
+            ("ProgramData", "machine-program-data"),
+            ("CommonProgramFiles", "machine-common-files"),
+            ("CommonProgramFiles(x86)", "machine-common-files-x86"),
+            ("CommonProgramW6432", "machine-common-w6432"),
+            ("AllUsersProfile", "machine-all-users-profile"),
+            ("PROCESSOR_ARCHITECTURE", "machine-architecture"),
+            ("NUMBER_OF_PROCESSORS", "machine-processors"),
+            ("OS", "machine-os"),
+        ];
+        let mut inherited = machine
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<BTreeMap<_, _>>();
+        inherited.insert("PATH".into(), "poisoned-inherited-path".into());
+        inherited.insert(
+            "SystemRoot".into(),
+            system_root.to_string_lossy().into_owned(),
+        );
+        inherited.insert("CARGO_TARGET_DIR".into(), "configured-target-cache".into());
+        let environment = build_discovery_environment(
+            inherited,
+            &BTreeMap::from([("node".into(), node.to_string_lossy().into_owned())]),
+            &credential_home.to_string_lossy(),
+            &state_dir.to_string_lossy(),
+        )
+        .unwrap();
+
+        for (key, value) in machine {
+            assert_eq!(environment.get(key).map(String::as_str), Some(value));
+        }
+        assert_eq!(
+            environment.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("configured-target-cache")
+        );
+        assert!(!environment["PATH"].contains("poisoned-inherited-path"));
+        let entries = environment["PATH"].split(';').collect::<Vec<_>>();
+        let expected_toolchain = crate::config::canonical_windows_path_for_display(
+            &toolchain_dir.canonicalize().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries.first().copied(),
+            Some(expected_toolchain.to_string_lossy().as_ref())
+        );
+        assert!(entries.iter().all(|entry| !entry.starts_with(r"\\?\")));
     }
 }

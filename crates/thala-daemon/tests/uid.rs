@@ -177,7 +177,7 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     .unwrap();
     std::fs::write(
         worktree.join("tests/runtime.rs"),
-        "#[test] fn job_uid_cannot_write_runtime() { let path = std::env::var(\"THALA_RUNTIME_PROBE\").unwrap(); assert!(std::fs::write(path, \"forged\").is_err()); }\n",
+        "#[test] fn job_uid_cannot_write_runtime() { let path = std::env::var(\"TEST_RUNTIME_PROBE\").unwrap(); assert!(std::fs::write(path, \"forged\").is_err()); }\n",
     )
     .unwrap();
     runtime.git_at(&worktree, &["add", "."]).unwrap();
@@ -215,7 +215,7 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     launch.env.insert(
-        "THALA_RUNTIME_PROBE".into(),
+        "TEST_RUNTIME_PROBE".into(),
         marker.to_string_lossy().into_owned(),
     );
     launch.timeout_secs = 120;

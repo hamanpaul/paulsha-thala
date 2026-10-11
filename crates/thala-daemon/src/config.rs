@@ -205,6 +205,23 @@ fn canonicalize_for_comparison(path: &Path) -> io::Result<std::path::PathBuf> {
     Ok(result)
 }
 
+/// Canonicalize a Windows path for serialized evidence and environment values.
+/// Windows APIs may return extended-length `\\\\?\\` paths; those are useful
+/// internally but differ textually from equivalent paths in Cargo output.
+#[cfg(windows)]
+pub fn canonical_windows_path_for_display(path: &Path) -> io::Result<std::path::PathBuf> {
+    let canonical = canonicalize_for_comparison(path)?;
+    let value = canonical.to_string_lossy();
+    let display = if let Some(tail) = value.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{tail}")
+    } else if let Some(tail) = value.strip_prefix(r"\\?\") {
+        tail.to_owned()
+    } else {
+        value.into_owned()
+    };
+    Ok(std::path::PathBuf::from(display))
+}
+
 #[cfg(windows)]
 fn windows_path_is_within(path: &Path, root: &Path) -> bool {
     let path = path

@@ -336,92 +336,67 @@ impl ProcessTreePort for WindowsProcessTree {
                 "wrapper is no longer an authenticated Job Object member; keep for doctor".into(),
             ));
         }
-        let descendants_deadline = Instant::now() + Duration::from_secs(grace_secs);
-        loop {
+        let initial_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+        let initial_members = loop {
             let members = windows_job::process_ids(&job)
                 .map_err(|error| LaunchError::Platform(error.to_string()))?;
             let active = windows_job::active_processes(&job)
                 .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            if members.is_empty() && active == 0 {
-                return Ok(());
+            if active as usize == members.len() {
+                break members;
             }
-            let descendants = members
-                .into_iter()
-                .filter(|process_id| *process_id != leader)
-                .collect::<Vec<_>>();
-            if descendants.is_empty() && active == 1 {
-                break;
-            }
-            if Instant::now() >= descendants_deadline {
+            if Instant::now() >= initial_deadline {
                 return Err(LaunchError::Platform(
-                    "Job Object descendants did not clear before wrapper grace; keep for doctor"
-                        .into(),
-                ));
-            }
-            for process_id in descendants {
-                windows_job::terminate_job_member(process_id, &job, 1)
-                    .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        // The wrapper gets its full grace interval to observe cancellation,
-        // collect measurements, and publish terminal.json after its children exit.
-        let wrapper_deadline = Instant::now() + Duration::from_secs(grace_secs);
-        while Instant::now() < wrapper_deadline {
-            let members = windows_job::process_ids(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            let active = windows_job::active_processes(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            if members.is_empty() && active == 0 {
-                return Ok(());
-            }
-            if members.iter().any(|process_id| *process_id != leader) {
-                return Err(LaunchError::Platform(
-                    "Job Object gained a descendant while wrapper was finishing; keep for doctor"
-                        .into(),
+                    "Job Object membership remained incomplete; keep for doctor".into(),
                 ));
             }
             thread::sleep(Duration::from_millis(20));
-        }
-
-        // Only after the wrapper's terminal-write grace expires may the exact
-        // process handle be terminated. TerminateJobObject is the final fallback.
-        if windows_job::terminate_job_member(leader, &job, 1)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?
+        };
+        for process_id in initial_members
+            .into_iter()
+            .filter(|process_id| *process_id != leader)
         {
-            let wrapper_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
-            while Instant::now() < wrapper_deadline {
-                if windows_job::active_processes(&job)
-                    .map_err(|error| LaunchError::Platform(error.to_string()))?
-                    == 0
-                {
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
+            windows_job::terminate_job_member(process_id, &job, 1)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
         }
-        if windows_job::active_processes(&job)
+
+        // During wrapper cleanup, new measurement children are allowed. Wait
+        // only for the authenticated wrapper identity during this phase.
+        let wrapper_deadline = Instant::now() + Duration::from_secs(grace_secs);
+        while windows_job::live_process_start_time(leader)
             .map_err(|error| LaunchError::Platform(error.to_string()))?
-            > 0
+            == Some(runtime.envelope.process_start_time)
+            && Instant::now() < wrapper_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if windows_job::live_process_start_time(leader)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?
+            == Some(runtime.envelope.process_start_time)
         {
             windows_job::terminate_job_object(&job, 1)
                 .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            return confirm_job_empty(&job, Duration::from_secs(5));
         }
-        let final_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
-        while Instant::now() < final_deadline {
-            if windows_job::active_processes(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?
-                == 0
-            {
+
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline {
+            let members = windows_job::process_ids(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            let active = windows_job::active_processes(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            if active == 0 && members.is_empty() {
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(20));
         }
-        Err(LaunchError::Platform(
-            "Job Object members did not exit after final TerminateJobObject; keep for doctor"
-                .into(),
-        ))
+        let residual = windows_job::process_ids(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        for process_id in residual {
+            windows_job::terminate_job_member(process_id, &job, 1)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        }
+        confirm_job_empty(&job, Duration::from_secs(5))
     }
 
     fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
@@ -430,48 +405,50 @@ impl ProcessTreePort for WindowsProcessTree {
             Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return Ok(()),
             Err(error) => return Err(LaunchError::Platform(error.to_string())),
         };
-        let members = windows_job::process_ids(&job)
+        let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+        loop {
+            let members = windows_job::process_ids(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            let active = windows_job::active_processes(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            if active == 0 && members.is_empty() {
+                return Ok(());
+            }
+            if active as usize == members.len() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(LaunchError::Platform(
+                    "nonce Job Object membership remained incomplete; keep for doctor".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        windows_job::terminate_job_object(&job, 1)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        let active = windows_job::active_processes(&job)
+        confirm_job_empty(&job, Duration::from_secs(grace_secs.max(1)))
+    }
+}
+
+fn confirm_job_empty(
+    job: &std::os::windows::io::OwnedHandle,
+    timeout: Duration,
+) -> Result<(), LaunchError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let members = windows_job::process_ids(job)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        if active == 0 {
+        let active = windows_job::active_processes(job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        if active == 0 && members.is_empty() {
             return Ok(());
         }
-        if active as usize != members.len() {
+        if Instant::now() >= deadline {
             return Err(LaunchError::Platform(
-                "Job Object membership is incomplete; keep for doctor".into(),
+                "Job Object members did not clear after termination; keep for doctor".into(),
             ));
         }
-        let deadline = Instant::now() + Duration::from_secs(grace_secs);
-        while Instant::now() < deadline {
-            if windows_job::active_processes(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?
-                == 0
-            {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        if windows_job::active_processes(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?
-            > 0
-        {
-            windows_job::terminate_job_object(&job, 1)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        }
-        let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
-        while Instant::now() < deadline {
-            if windows_job::active_processes(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?
-                == 0
-            {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Err(LaunchError::Platform(
-            "nonce Job Object members did not exit; keep for doctor".into(),
-        ))
+        thread::sleep(Duration::from_millis(20));
     }
 }
 

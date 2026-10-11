@@ -35,6 +35,8 @@ pub fn run_wrapper(
         .ok_or_else(|| invalid_input("launch path has no parent"))?;
     if !wrapper_launch_valid(&launch, launch_path, process_args)
         || config.validate_for_launch(&launch).is_err()
+        || validate_launch_environment(&launch).is_err()
+        || crate::gate_runner::validate_launch_record(&launch).is_err()
     {
         let mut failure_markers = BTreeSet::new();
         failure_markers.insert(FailureMarker::ConfigInvalid);
@@ -258,6 +260,12 @@ pub fn run_wrapper(
         build_location,
         workspace_check,
     };
+    #[cfg(windows)]
+    let terminal = {
+        let mut terminal = terminal;
+        normalize_terminal_paths(&mut terminal);
+        terminal
+    };
     write_with_crash_point(
         &runtime_dir.join("terminal.json"),
         &terminal,
@@ -334,6 +342,81 @@ fn wrapper_invocation_valid(
             .filter(|argument| argument.starts_with("--thala-nonce="))
             .count()
             == 1
+}
+
+fn validate_launch_environment(launch: &LaunchRecord) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for key in launch.env.keys() {
+            if is_windows_reserved_environment_key(key) {
+                return Err(invalid_data(format!(
+                    "launch.env cannot override reserved Windows environment key {key:?}"
+                )));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = launch;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_windows_reserved_environment_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    if key.starts_with("thala_") {
+        #[cfg(feature = "test-support")]
+        if key.starts_with("thala_fake_") {
+            return false;
+        }
+        return true;
+    }
+    matches!(
+        key.as_str(),
+        "path"
+            | "home"
+            | "userprofile"
+            | "systemroot"
+            | "windir"
+            | "comspec"
+            | "pathext"
+            | "temp"
+            | "tmp"
+            | "appdata"
+            | "localappdata"
+            | "cargo_target_dir"
+            | "pythondontwritebytecode"
+    )
+}
+
+#[cfg(windows)]
+fn normalize_terminal_paths(terminal: &mut TerminalRecord) {
+    if let Some(workspace_check) = &mut terminal.workspace_check {
+        workspace_check.worktrees_after = workspace_check
+            .worktrees_after
+            .iter()
+            .map(|path| {
+                crate::config::canonical_windows_path_for_display(Path::new(path))
+                    .ok()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone())
+            })
+            .collect();
+        let seed_digests = std::mem::take(&mut workspace_check.seed_digests_after);
+        workspace_check.seed_digests_after = seed_digests
+            .into_iter()
+            .map(|(path, digest)| {
+                let normalized = Path::new(&path)
+                    .is_absolute()
+                    .then(|| {
+                        crate::config::canonical_windows_path_for_display(Path::new(&path)).ok()
+                    })
+                    .flatten()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or(path);
+                (normalized, digest)
+            })
+            .collect();
+    }
 }
 
 #[cfg(unix)]
@@ -481,7 +564,7 @@ fn harness_shell_command(
                 "--noprofile",
                 "--norc",
                 "-c",
-                "set -euo pipefail\nexec \"$@\"",
+                "set -euo pipefail\nexport THALA_FAKE_SHELL_ZERO=\"$0\"\nexec \"$@\"",
                 &format!("thala-job-{}", launch.nonce),
                 executable,
             ]);
@@ -497,7 +580,7 @@ fn harness_shell_command(
                 "-NoProfile",
                 "-NonInteractive",
                 "-CommandWithArgs",
-                "$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; & $args[1] @($args | Select-Object -Skip 2); exit $LASTEXITCODE",
+                "$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; $env:THALA_FAKE_SHELL_ZERO=$args[0]; & $args[1] @($args | Select-Object -Skip 2); exit $LASTEXITCODE",
                 &format!("thala-job-{}", launch.nonce),
                 executable,
             ]);
@@ -541,7 +624,13 @@ fn ensure_powershell_supported(
     if !output.status.success() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "PowerShell version query failed",
+            format!(
+                "PowerShell version query failed for {} with {}; stdout: {}; stderr: {}",
+                program,
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
         ));
     }
     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -587,49 +676,117 @@ fn job_environment_values(
     config: &DaemonConfig,
     extra_environment: &[(String, String)],
 ) -> io::Result<BTreeMap<String, String>> {
-    let mut environment = launch.env.clone();
-    environment.insert("HOME".into(), launch.job_home.clone());
-    environment.insert("USERPROFILE".into(), launch.job_home.clone());
-    environment.insert(
-        "CARGO_HOME".into(),
-        Path::new(&launch.job_home)
-            .join(".cargo")
-            .to_string_lossy()
-            .into_owned(),
+    let mut environment = BTreeMap::new();
+    for (key, value) in &launch.env {
+        insert_environment_value(&mut environment, key.clone(), value.clone());
+    }
+    #[cfg(windows)]
+    {
+        let keys = environment.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            if is_windows_reserved_environment_key(&key) {
+                return Err(invalid_data(format!(
+                    "launch.env cannot override reserved Windows environment key {key:?}"
+                )));
+            }
+        }
+    }
+    let home = path_for_environment(Path::new(&launch.job_home))?;
+    insert_environment_value(&mut environment, "HOME", home.clone());
+    insert_environment_value(&mut environment, "USERPROFILE", home);
+    insert_environment_value(
+        &mut environment,
+        "CARGO_HOME",
+        path_for_environment(&Path::new(&launch.job_home).join(".cargo"))?,
     );
-    environment.insert(
-        "THALA_JOB".into(),
+    insert_environment_value(
+        &mut environment,
+        "THALA_JOB",
         format!("{}@{}", launch.job.job, launch.job.attempt),
     );
-    environment.insert("THALA_SKILLS_DIR".into(), launch.skill_mount.clone());
-    environment.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+    insert_environment_value(
+        &mut environment,
+        "THALA_SKILLS_DIR",
+        launch.skill_mount.clone(),
+    );
+    insert_environment_value(&mut environment, "PYTHONDONTWRITEBYTECODE", "1".into());
     #[cfg(windows)]
     {
         let system_root = config
             .inherited_env
-            .get("SystemRoot")
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("SystemRoot"))
+            .map(|(_, value)| value)
             .ok_or_else(|| invalid_data("SystemRoot is missing from inherited_env"))?;
         let temporary = Path::new(&launch.job_home).join("tmp");
+        let appdata = Path::new(&launch.job_home).join("AppData/Roaming");
+        let local_appdata = Path::new(&launch.job_home).join("AppData/Local");
         fs::create_dir_all(&temporary)?;
-        environment.insert("SystemRoot".into(), system_root.clone());
-        environment.insert("TEMP".into(), temporary.to_string_lossy().into_owned());
-        environment.insert("TMP".into(), temporary.to_string_lossy().into_owned());
-        environment.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+        fs::create_dir_all(&appdata)?;
+        fs::create_dir_all(&local_appdata)?;
+        for (key, value) in [
+            ("SystemRoot", path_for_environment(Path::new(system_root))?),
+            ("windir", path_for_environment(Path::new(system_root))?),
+            (
+                "COMSPEC",
+                path_for_environment(&Path::new(system_root).join("System32/cmd.exe"))?,
+            ),
+            ("TEMP", path_for_environment(&temporary)?),
+            ("TMP", path_for_environment(&temporary)?),
+            ("APPDATA", path_for_environment(&appdata)?),
+            ("LOCALAPPDATA", path_for_environment(&local_appdata)?),
+            ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        ] {
+            insert_environment_value(&mut environment, key, value);
+        }
     }
     if launch.worktree_path.is_some() {
-        environment.insert(
-            "CARGO_TARGET_DIR".into(),
-            Path::new(launch.worktree_path.as_deref().unwrap())
-                .join("target")
-                .to_string_lossy()
-                .into_owned(),
+        insert_environment_value(
+            &mut environment,
+            "CARGO_TARGET_DIR",
+            path_for_environment(
+                &Path::new(launch.worktree_path.as_deref().unwrap()).join("target"),
+            )?,
         );
     }
-    environment.insert("PATH".into(), prepare_toolchain_bin(launch, config)?);
+    insert_environment_value(
+        &mut environment,
+        "PATH",
+        prepare_toolchain_bin(launch, config)?,
+    );
     for (key, value) in extra_environment {
-        environment.insert(key.clone(), value.clone());
+        #[cfg(windows)]
+        if is_windows_reserved_environment_key(key) {
+            return Err(invalid_data(format!(
+                "runner environment cannot override reserved Windows environment key {key:?}"
+            )));
+        }
+        insert_environment_value(&mut environment, key, value.clone());
     }
     Ok(environment)
+}
+
+fn insert_environment_value(
+    environment: &mut BTreeMap<String, String>,
+    key: impl Into<String>,
+    value: String,
+) {
+    let key = key.into();
+    #[cfg(windows)]
+    environment.retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
+    environment.insert(key, value);
+}
+
+fn path_for_environment(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        crate::config::canonical_windows_path_for_display(path)
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_string_lossy().into_owned())
+    }
 }
 
 fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Result<String> {
@@ -650,14 +807,25 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
     }
     #[cfg(windows)]
     {
-        let _ = launch;
         let mut entries = Vec::<PathBuf>::new();
         let mut seen = BTreeSet::new();
+        let shell_parent = crate::config::canonical_windows_path_for_display(
+            Path::new(&launch.shell_program)
+                .parent()
+                .ok_or_else(|| invalid_data("shell executable has no parent"))?,
+        )?;
         for executable in config.toolchain_executables.values() {
-            let canonical = Path::new(executable).canonicalize()?;
+            let canonical =
+                crate::config::canonical_windows_path_for_display(Path::new(executable))?;
             let parent = canonical
                 .parent()
                 .ok_or_else(|| invalid_data("toolchain executable has no parent"))?;
+            if parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&shell_parent.to_string_lossy())
+            {
+                continue;
+            }
             let key = parent.to_string_lossy().to_ascii_lowercase();
             if seen.insert(key) {
                 entries.push(parent.to_path_buf());
@@ -665,9 +833,13 @@ fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Re
         }
         let system_root = config
             .inherited_env
-            .get("SystemRoot")
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("SystemRoot"))
+            .map(|(_, value)| value)
             .ok_or_else(|| invalid_data("SystemRoot is missing from inherited_env"))?;
-        let system32 = Path::new(system_root).join("System32").canonicalize()?;
+        let system32 = crate::config::canonical_windows_path_for_display(
+            &Path::new(system_root).join("System32"),
+        )?;
         if seen.insert(system32.to_string_lossy().to_ascii_lowercase()) {
             entries.push(system32);
         }

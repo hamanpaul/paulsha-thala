@@ -405,10 +405,9 @@ pub fn reap_test_wrapper_stragglers(
 }
 
 pub fn process_start_time(pid: u32) -> io::Result<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    parse_proc_stat(&stat)
+    read_proc_stat(pid)?
         .map(|record| record.start_time)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "process disappeared"))
 }
 
 fn current_executable_path() -> io::Result<PathBuf> {
@@ -449,13 +448,9 @@ fn parse_proc_stat(line: &str) -> Option<ProcStat> {
 }
 
 fn read_identity(pid: u32) -> io::Result<Option<ProcIdentity>> {
-    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(parsed) = read_proc_stat(pid)? else {
+        return Ok(None);
     };
-    let parsed = parse_proc_stat(&stat)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
     if parsed.zombie {
         return Ok(None);
     }
@@ -465,6 +460,35 @@ fn read_identity(pid: u32) -> io::Result<Option<ProcIdentity>> {
         pgrp: parsed.pgrp,
         session: parsed.session,
     }))
+}
+
+fn read_proc_stat(pid: u32) -> io::Result<Option<ProcStat>> {
+    let path = format!("/proc/{pid}/stat");
+    parse_proc_stat_retry(pid, &path, || fs::read_to_string(&path))
+}
+
+fn parse_proc_stat_retry(
+    pid: u32,
+    path: &str,
+    mut read_stat: impl FnMut() -> io::Result<String>,
+) -> io::Result<Option<ProcStat>> {
+    for attempt in 0..2 {
+        let stat = match read_stat() {
+            Ok(stat) => stat,
+            Err(error) if process_entry_disappeared(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if let Some(parsed) = parse_proc_stat(&stat) {
+            return Ok(Some(parsed));
+        }
+        if attempt == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("malformed {path} after retry for pid {pid}"),
+    ))
 }
 
 fn process_entry_disappeared(error: &io::Error) -> bool {
@@ -482,13 +506,9 @@ fn process_map() -> io::Result<BTreeMap<u32, ProcStat>> {
         else {
             continue;
         };
-        let stat = match fs::read_to_string(entry.path().join("stat")) {
-            Ok(stat) => stat,
-            Err(error) if process_entry_disappeared(&error) => continue,
-            Err(error) => return Err(error),
+        let Some(parsed) = read_proc_stat(pid)? else {
+            continue;
         };
-        let parsed = parse_proc_stat(&stat)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
         processes.insert(pid, parsed);
     }
     Ok(processes)
@@ -627,34 +647,6 @@ fn signal_tree(
     Ok(signalled)
 }
 
-fn signal_wrapper(
-    wrapper: ProcIdentity,
-    nonce: &str,
-    signal: i32,
-    require_nonce: bool,
-) -> io::Result<bool> {
-    if let Err(error) = wrapper_still_matches(wrapper, nonce, require_nonce) {
-        // A child can exit and make the wrapper finish naturally between tree
-        // cleanup and this final leader signal. Treat a confirmed absent PID as
-        // already stopped; any live but mismatched process remains fail-closed.
-        if read_identity(wrapper.pid)?.is_none() {
-            return Ok(false);
-        }
-        return Err(error);
-    }
-    // SAFETY: wrapper PID, start time, and nonce were revalidated immediately above.
-    if unsafe { libc::kill(wrapper.pid as i32, signal) } == -1 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(false)
-        } else {
-            Err(error)
-        }
-    } else {
-        Ok(true)
-    }
-}
-
 fn reap_adopted_children(wrapper_pid: u32) -> io::Result<()> {
     let processes = process_map()?;
     for (&pid, stat) in &processes {
@@ -681,57 +673,117 @@ fn terminate_confirmed_tree(
     require_nonce: bool,
 ) -> io::Result<BTreeSet<ProcIdentity>> {
     let mut killed = BTreeSet::new();
-    killed.extend(signal_tree(wrapper, nonce, libc::SIGTERM, require_nonce)?);
-    let term_deadline = Instant::now() + Duration::from_secs(grace_secs);
-    loop {
-        if tree_members(wrapper.pid, wrapper.session)?.is_empty() {
-            break;
-        }
-        if Instant::now() >= term_deadline {
-            killed.extend(signal_tree(wrapper, nonce, libc::SIGKILL, require_nonce)?);
-            break;
-        }
+    // Stage one is a single signal to the member snapshot taken now. The
+    // wrapper itself remains alive to observe cancellation and write terminal.
+    killed.extend(signal_session_snapshot(
+        wrapper,
+        nonce,
+        libc::SIGTERM,
+        require_nonce,
+        false,
+    )?);
+    let wrapper_deadline = Instant::now() + Duration::from_secs(grace_secs);
+    while read_identity(wrapper.pid)? == Some(wrapper) && Instant::now() < wrapper_deadline {
         thread::sleep(Duration::from_millis(20));
     }
 
-    let descendants_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
-    while !tree_members(wrapper.pid, wrapper.session)?.is_empty() {
-        if Instant::now() >= descendants_deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "descendant tree did not become empty after SIGKILL",
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    // Once descendants are gone, let the wrapper finish its cancel handling,
-    // measurement, and terminal write before signaling the wrapper itself.
-    let deadline = Instant::now() + Duration::from_secs(grace_secs);
-    while read_identity(wrapper.pid)?.is_some() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-    if read_identity(wrapper.pid)?.is_some() {
-        if signal_wrapper(wrapper, nonce, libc::SIGTERM, require_nonce)? {
-            killed.insert(wrapper);
-        }
+    if read_identity(wrapper.pid)? == Some(wrapper) {
+        // The wrapper used its full cleanup grace. Now terminate the complete
+        // current tree, wait briefly for TERM handlers, then force survivors.
+        killed.extend(signal_session_snapshot(
+            wrapper,
+            nonce,
+            libc::SIGTERM,
+            require_nonce,
+            true,
+        )?);
         let term_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
-        while read_identity(wrapper.pid)?.is_some() && Instant::now() < term_deadline {
+        while read_identity(wrapper.pid)? == Some(wrapper) && Instant::now() < term_deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        if read_identity(wrapper.pid)?.is_some()
-            && signal_wrapper(wrapper, nonce, libc::SIGKILL, require_nonce)?
-        {
-            killed.insert(wrapper);
-        }
+        killed.extend(signal_session_snapshot(
+            wrapper,
+            nonce,
+            libc::SIGKILL,
+            require_nonce,
+            true,
+        )?);
+        return confirm_unix_tree_empty(wrapper, Duration::from_secs(5), &mut killed);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    // New children started by wrapper cleanup are allowed. Once the wrapper
+    // exits, give its remaining members up to five seconds to finish naturally.
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while !tree_members(wrapper.pid, wrapper.session)?.is_empty() && Instant::now() < drain_deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !tree_members(wrapper.pid, wrapper.session)?.is_empty() {
+        killed.extend(signal_session_snapshot(
+            wrapper,
+            nonce,
+            libc::SIGKILL,
+            require_nonce,
+            false,
+        )?);
+    }
+    confirm_unix_tree_empty(wrapper, Duration::from_secs(5), &mut killed)
+}
+
+fn signal_session_snapshot(
+    wrapper: ProcIdentity,
+    nonce: &str,
+    signal: i32,
+    require_nonce: bool,
+    include_wrapper: bool,
+) -> io::Result<BTreeSet<ProcIdentity>> {
+    if include_wrapper {
+        if let Err(error) = wrapper_still_matches(wrapper, nonce, require_nonce) {
+            if read_identity(wrapper.pid)? == Some(wrapper) {
+                return Err(error);
+            }
+        }
+    }
+    let mut snapshot = tree_members(wrapper.pid, wrapper.session)?;
+    if include_wrapper && read_identity(wrapper.pid)? == Some(wrapper) {
+        snapshot.push(wrapper);
+    }
+    let mut signalled = BTreeSet::new();
+    for member in snapshot {
+        if member.session != wrapper.session {
+            continue;
+        }
+        let Some(current) = read_identity(member.pid)? else {
+            continue;
+        };
+        if current != member {
+            continue;
+        }
+        // SAFETY: this member was taken from the authenticated session tree and
+        // its PID/start-time/session identity was revalidated immediately above.
+        if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        } else {
+            signalled.insert(member);
+        }
+    }
+    Ok(signalled)
+}
+
+fn confirm_unix_tree_empty(
+    wrapper: ProcIdentity,
+    timeout: Duration,
+    killed: &mut BTreeSet<ProcIdentity>,
+) -> io::Result<BTreeSet<ProcIdentity>> {
+    let deadline = Instant::now() + timeout;
     loop {
-        if read_identity(wrapper.pid)?.is_none()
-            && tree_members(wrapper.pid, wrapper.session)?.is_empty()
-        {
-            return Ok(killed);
+        let wrapper_alive = read_identity(wrapper.pid)? == Some(wrapper);
+        let members = tree_members(wrapper.pid, wrapper.session)?;
+        if !wrapper_alive && members.is_empty() {
+            return Ok(std::mem::take(killed));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -940,8 +992,20 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod process_entry_tests {
-    use super::{nonce_scan_result, process_entry_disappeared, ProcIdentity};
+    use super::{
+        nonce_scan_result, parse_proc_stat_retry, process_entry_disappeared, ProcIdentity,
+    };
     use std::io;
+
+    fn proc_stat(pid: u32) -> String {
+        let mut fields = vec!["0".to_owned(); 20];
+        fields[0] = "S".into();
+        fields[1] = "1".into();
+        fields[2] = pid.to_string();
+        fields[3] = pid.to_string();
+        fields[19] = "12345".into();
+        format!("{pid} (fixture) {}", fields.join(" "))
+    }
 
     #[test]
     fn linux_proc_esrch_and_not_found_mean_the_process_disappeared() {
@@ -973,5 +1037,32 @@ mod process_entry_tests {
             ))),
             None
         );
+    }
+
+    #[test]
+    fn linux_proc_stat_retries_a_transient_truncated_entry() {
+        let mut reads = 0;
+        let valid = proc_stat(17);
+        let parsed = parse_proc_stat_retry(17, "/proc/17/stat", || {
+            reads += 1;
+            Ok(if reads == 1 {
+                "17 (fixture) S 1".into()
+            } else {
+                valid.clone()
+            })
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(parsed.start_time, 12345);
+    }
+
+    #[test]
+    fn linux_proc_stat_remains_fail_closed_when_repeatedly_malformed() {
+        let error = parse_proc_stat_retry(17, "/proc/17/stat", || Ok("17 (fixture) S 1".into()))
+            .err()
+            .expect("repeatedly malformed proc stat should fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("/proc/17/stat"));
     }
 }

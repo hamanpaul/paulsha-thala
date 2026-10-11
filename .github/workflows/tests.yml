@@ -85,11 +85,13 @@ jobs:
           sudo useradd --uid 23001 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-builder
           sudo useradd --uid 23002 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-reviewer
           sudo useradd --uid 23003 --gid 23003 --no-create-home --shell /usr/sbin/nologin thala-test-core
-          "$uid_exe" --ignored --list > root-uid.list 2>&1
-          uid_list_status=$?
+          uid_list_status=0
+          "$uid_exe" --ignored --list > root-uid.list 2>&1 || uid_list_status=$?
+          cat root-uid.list
           uid_expected=$(grep -Ec ': test$' root-uid.list || true)
-          "$trust_exe" --ignored --list > root-trust.list 2>&1
-          trust_list_status=$?
+          trust_list_status=0
+          "$trust_exe" --ignored --list > root-trust.list 2>&1 || trust_list_status=$?
+          cat root-trust.list
           trust_expected=$(grep -Ec ': test$' root-trust.list || true)
           if (( uid_list_status != 0 || trust_list_status != 0 || uid_expected == 0 || trust_expected == 0 )); then
             echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; trust status=$trust_list_status count=$trust_expected)"
@@ -97,10 +99,10 @@ jobs:
             exit 1
           fi
 
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty > root-uid.log 2>&1
-          uid_status=$?
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty > root-trust.log 2>&1
-          trust_status=$?
+          uid_status=0
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty > root-uid.log 2>&1 || uid_status=$?
+          trust_status=0
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty > root-trust.log 2>&1 || trust_status=$?
           cat root-uid.log
           cat root-trust.log
           uid_count=$(grep -Ec '^test .* \.\.\. (ok|FAILED)$' root-uid.log || true)

@@ -268,8 +268,15 @@ fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
         return Ok(());
     };
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, &json!({"harness": harness, "argv": argv}))
-        .map_err(invalid_data)?;
+    serde_json::to_writer(
+        &mut file,
+        &json!({
+            "harness": harness,
+            "argv": argv,
+            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
+        }),
+    )
+    .map_err(invalid_data)?;
     file.write_all(b"\n")
 }
 

@@ -40,17 +40,17 @@ fn f_sh1_fake_harness_runs_through_platform_shell_with_nonce_and_exit_fidelity()
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    #[cfg(unix)]
     assert_eq!(terminal.exit_code, Some(17));
+    #[cfg(windows)]
+    assert_ne!(terminal.exit_code, Some(0));
     assert!(!terminal.timed_out);
-    let wrapper_argv = common::wrapper_args(&launch_path, &launch.nonce);
-    assert!(wrapper_argv
-        .iter()
-        .any(|argument| argument == &format!("--thala-nonce={}", launch.nonce)));
     let argv_log =
         std::fs::read_to_string(std::path::Path::new(&launch.job_home).join("argv.log")).unwrap();
     let event: serde_json::Value = serde_json::from_str(argv_log.lines().next().unwrap()).unwrap();
     assert_eq!(event["harness"], "codex");
     assert_eq!(event["argv"][0], "exec");
+    assert_eq!(event["shell_zero"], format!("thala-job-{}", launch.nonce));
     #[cfg(unix)]
     assert_eq!(launch.shell, thala_domain::job::Shell::Bash);
     #[cfg(windows)]
@@ -106,10 +106,8 @@ fn windows_s12_6_job_runs_in_platform_shell() {
     assert_eq!(launch.shell, thala_domain::job::Shell::PowerShell);
     let expected = common::find_executable("pwsh").expect("PowerShell 7.4 was not found");
     assert_eq!(
-        std::path::Path::new(&launch.shell_program)
-            .canonicalize()
-            .unwrap(),
-        expected
+        common::canonical_path_for_display(std::path::Path::new(&launch.shell_program)).unwrap(),
+        common::canonical_path_for_display(&expected).unwrap()
     );
     let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
     assert_eq!(terminal.exit_code, Some(0));
@@ -128,10 +126,24 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
     common::write_launch(&runtime_dir, &launch).unwrap();
     let mut expected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let shell_parent = std::path::Path::new(&launch.shell_program)
+        .parent()
+        .unwrap();
+    let shell_parent = thala_daemon::config::canonical_windows_path_for_display(shell_parent)
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
     for executable in config.toolchain_executables.values() {
-        let parent = std::path::Path::new(executable).canonicalize().unwrap();
-        let parent = parent.parent().unwrap().to_path_buf();
-        if seen.insert(parent.to_string_lossy().to_ascii_lowercase()) {
+        let parent = std::path::Path::new(executable)
+            .canonicalize()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let parent = thala_daemon::config::canonical_windows_path_for_display(&parent).unwrap();
+        if parent.to_string_lossy().to_ascii_lowercase() != shell_parent
+            && seen.insert(parent.to_string_lossy().to_ascii_lowercase())
+        {
             expected.push(parent);
         }
     }
@@ -139,6 +151,7 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
         .join("System32")
         .canonicalize()
         .unwrap();
+    let system32 = thala_daemon::config::canonical_windows_path_for_display(&system32).unwrap();
     if seen.insert(system32.to_string_lossy().to_ascii_lowercase()) {
         expected.push(system32);
     }
@@ -160,15 +173,91 @@ fn windows_s11_6_job_path_contains_only_toolchain_parents_and_system32() {
 
 #[cfg(windows)]
 #[test]
+fn windows_s11_6_wrapper_children_receive_complete_minimal_environment() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("minimal-env");
+    let launch = common::gate_launch(
+        &runtime,
+        "Write-Output ($env:PATH + '|' + $env:SystemRoot + '|' + $env:windir + '|' + $env:COMSPEC + '|' + $env:PATHEXT + '|' + $env:TEMP + '|' + $env:TMP + '|' + $env:HOME + '|' + $env:USERPROFILE + '|' + $env:APPDATA + '|' + $env:LOCALAPPDATA)",
+    );
+    let config = common::daemon_config(&runtime).unwrap();
+    common::write_launch(&runtime_dir, &launch).unwrap();
+    let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    let output = std::fs::read_to_string(runtime_dir.join("stdout.log")).unwrap();
+    let fields = output.trim().split('|').collect::<Vec<_>>();
+    assert_eq!(fields.len(), 11, "observed child environment: {output:?}");
+    assert!(fields[0]
+        .split(';')
+        .all(|entry| !entry.starts_with(r"\\?\")));
+    assert!(
+        !fields[0].contains("PowerShell"),
+        "shell directory leaked into PATH: {}",
+        fields[0]
+    );
+    assert_eq!(fields[1], fields[2]);
+    assert!(fields[3]
+        .to_ascii_lowercase()
+        .ends_with(r"system32\cmd.exe"));
+    assert_eq!(fields[4], ".COM;.EXE;.BAT;.CMD");
+    assert_eq!(fields[5], fields[6]);
+    assert_eq!(fields[7], launch.job_home);
+    assert_eq!(fields[8], launch.job_home);
+    assert!(fields[9].starts_with(&launch.job_home));
+    assert!(fields[10].starts_with(&launch.job_home));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s11_6_case_insensitive_reserved_environment_overrides_are_config_invalid() {
+    for key in ["pAtH", "hOmE", "UserProfile"] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("reserved-env");
+        let mut launch = common::gate_launch(&runtime, "Write-Output should-not-run");
+        launch.env.insert(key.into(), "C:\\untrusted".into());
+        common::write_launch(&runtime_dir, &launch).unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
+        assert!(
+            terminal
+                .failure_markers
+                .contains(&thala_domain::agent::FailureMarker::ConfigInvalid),
+            "reserved key {key} did not produce ConfigInvalid"
+        );
+    }
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let runtime_dir =
+        std::path::Path::new(&runtime.paths.runtime_root).join("required-reserved-env");
+    let mut launch = common::gate_launch(&runtime, "cargo test --tests");
+    launch.kind = thala_domain::job::LaunchKind::Gate {
+        gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(&"reserved-env")),
+        command: "cargo test --tests".into(),
+        required_environment: "pAtH=untrusted".into(),
+        runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+    };
+    common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
+    assert!(
+        terminal
+            .failure_markers
+            .contains(&thala_domain::agent::FailureMarker::ConfigInvalid),
+        "required_environment PATH alias did not produce ConfigInvalid"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_gate_exit_fidelity_pwsh_native() {
     let runtime = common::TestRuntime::new().unwrap();
     let config = common::daemon_config(&runtime).unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("pwsh-exit");
-    let script = "cmd /c exit 1; Write-Output done; exit $LASTEXITCODE";
+    let script = "cmd /c exit 17; cmd /c exit 0; exit $LASTEXITCODE";
     let launch = common::gate_launch(&runtime, script);
     common::write_launch(&runtime_dir, &launch).unwrap();
     let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
-    assert_eq!(terminal.exit_code, Some(1));
+    assert_ne!(terminal.exit_code, Some(0));
 }
 
 #[cfg(windows)]

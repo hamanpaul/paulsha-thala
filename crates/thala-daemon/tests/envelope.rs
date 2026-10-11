@@ -226,9 +226,7 @@ fn s11_2_reaper_failure_does_not_write_terminal_or_measurement() {
         if case == "harness" {
             launch.argv = vec!["exec".into(), "-m".into(), "gpt-6-luna".into()];
         }
-        launch
-            .env
-            .insert("THALA_TEST_REAPER_FAILURE".into(), "1".into());
+        launch.env.insert("TEST_REAPER_FAILURE".into(), "1".into());
         let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join(case);
         let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
         let config = common::daemon_config(&runtime).unwrap();
@@ -560,7 +558,7 @@ fn logs_continue_after_launcher_kill(command_text: &str) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     launcher.kill().unwrap();
-    let _ = launcher.wait().unwrap();
+    let _ = common::wait_for_child(launcher, std::time::Duration::from_secs(2)).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(450));
     let after_kill = fs::read(&log).unwrap();
     assert!(

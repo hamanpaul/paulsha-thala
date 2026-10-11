@@ -192,16 +192,27 @@ pub(super) fn wrapper_child_command(
         .env("PATH", minimal_system_path());
     if launch
         .env
-        .get("THALA_TEST_REAPER_FAILURE")
+        .get("TEST_REAPER_FAILURE")
         .is_some_and(|value| value == "1")
     {
         command.env("THALA_TEST_REAPER_FAILURE", "1");
     }
     #[cfg(windows)]
-    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+    for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"] {
         if let Some(value) = config.inherited_env.get(key) {
             command.env(key, value);
         }
+    }
+    #[cfg(windows)]
+    {
+        let appdata = Path::new(&launch.job_home).join("AppData/Roaming");
+        let local_appdata = Path::new(&launch.job_home).join("AppData/Local");
+        fs::create_dir_all(&appdata)?;
+        fs::create_dir_all(&local_appdata)?;
+        command
+            .env("APPDATA", appdata)
+            .env("LOCALAPPDATA", local_appdata)
+            .env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     }
     #[cfg(unix)]
     thala_daemon::platform::unix::install_session_leader(&mut command);
@@ -240,10 +251,21 @@ pub(super) fn run_gate(
         .env("USERPROFILE", &launch.job_home)
         .env("PATH", minimal_system_path());
     #[cfg(windows)]
-    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+    for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"] {
         if let Some(value) = config.inherited_env.get(key) {
             command.env(key, value);
         }
+    }
+    #[cfg(windows)]
+    {
+        let appdata = Path::new(&launch.job_home).join("AppData/Roaming");
+        let local_appdata = Path::new(&launch.job_home).join("AppData/Local");
+        fs::create_dir_all(&appdata)?;
+        fs::create_dir_all(&local_appdata)?;
+        command
+            .env("APPDATA", appdata)
+            .env("LOCALAPPDATA", local_appdata)
+            .env("PATHEXT", ".COM;.EXE;.BAT;.CMD");
     }
     #[cfg(unix)]
     thala_daemon::platform::unix::install_session_leader(&mut command);
@@ -270,6 +292,50 @@ pub(super) fn run_gate(
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+pub fn gate_diagnostics(runtime_dir: &Path) -> String {
+    let mut diagnostic = format!("runtime_dir={}", runtime_dir.display());
+    let launch: Option<LaunchRecord> =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).ok();
+    for name in [
+        "gate-build.jsonl",
+        "stdout.log",
+        "stderr.log",
+        "gate-artifacts.json",
+        "terminal.json",
+    ] {
+        let path = runtime_dir.join(name);
+        let contents =
+            fs::read_to_string(&path).unwrap_or_else(|error| format!("<unavailable: {error}>"));
+        diagnostic.push_str(&format!("\n{}:\n{}", path.display(), contents));
+        if name == "gate-artifacts.json" {
+            if let (Some(launch), Ok(value)) = (
+                launch.as_ref(),
+                thala_daemon::envelope_io::read_json::<serde_json::Value>(&path),
+            ) {
+                let artifacts = value.as_array().or_else(|| {
+                    value
+                        .get("executed_artifacts")
+                        .and_then(|value| value.as_array())
+                });
+                if let (Some(worktree), Some(artifacts)) =
+                    (launch.worktree_path.as_deref(), artifacts)
+                {
+                    for artifact in artifacts {
+                        if let Some(relative) = artifact.get("path").and_then(|path| path.as_str())
+                        {
+                            diagnostic.push_str(&format!(
+                                "\nactual artifact path: {}",
+                                Path::new(worktree).join(relative).display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    diagnostic
+}
+
 pub(super) fn minimal_system_path() -> String {
     #[cfg(unix)]
     {
@@ -282,6 +348,17 @@ pub(super) fn minimal_system_path() -> String {
             .join("System32")
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+pub fn canonical_path_for_display(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        thala_daemon::config::canonical_windows_path_for_display(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::canonicalize(path)
     }
 }
 
@@ -330,7 +407,7 @@ fn ci_gate_runner_child_runs() {
         thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
         if launch
             .env
-            .get("THALA_TEST_REAPER_FAILURE")
+            .get("TEST_REAPER_FAILURE")
             .is_some_and(|value| value == "1")
         {
             thala_daemon::platform::unix::fail_next_reaper_for_test();
@@ -339,7 +416,7 @@ fn ci_gate_runner_child_runs() {
     #[cfg(windows)]
     if launch
         .env
-        .get("THALA_TEST_REAPER_FAILURE")
+        .get("TEST_REAPER_FAILURE")
         .is_some_and(|value| value == "1")
     {
         thala_daemon::platform::windows::fail_next_reaper_for_test();
@@ -718,6 +795,31 @@ pub(super) fn launch_record(
     env: BTreeMap<String, String>,
     uid_gid: Option<(u32, u32)>,
 ) -> LaunchRecord {
+    #[cfg(windows)]
+    let env = {
+        let mut env = env;
+        env.retain(|key, _| {
+            !matches!(
+                key.to_ascii_lowercase().as_str(),
+                "path"
+                    | "home"
+                    | "userprofile"
+                    | "systemroot"
+                    | "windir"
+                    | "comspec"
+                    | "pathext"
+                    | "temp"
+                    | "tmp"
+                    | "appdata"
+                    | "localappdata"
+                    | "cargo_target_dir"
+                    | "pythondontwritebytecode"
+                    | "thala_job"
+                    | "thala_skills_dir"
+            ) && !key.to_ascii_lowercase().starts_with("thala_gate_")
+        });
+        env
+    };
     let is_gate = matches!(&kind, LaunchKind::Gate { .. });
     LaunchRecord {
         format_version: 1,
@@ -1005,7 +1107,9 @@ impl RepoFixture {
     ) -> io::Result<()> {
         let git = find_executable("git")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git not found"))?;
-        let status = Command::new(git)
+        let output = Command::new(git)
+            .arg("-c")
+            .arg(format!("safe.directory={}", self.root.display()))
             .args(args)
             .current_dir(&self.root)
             .env_clear()
@@ -1023,12 +1127,16 @@ impl RepoFixture {
             .env("GIT_CONFIG_GLOBAL", global_config)
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("XDG_CONFIG_HOME", xdg_config)
-            .status()?;
-        if status.success() {
+            .output()?;
+        if output.status.success() {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "git {args:?} failed with {status}"
+                "git {args:?} failed in {} with {}\nstdout:\n{}\nstderr:\n{}",
+                self.root.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             )))
         }
     }
@@ -1056,8 +1164,8 @@ impl Supervisor {
             match child.try_wait()? {
                 Some(_) => {}
                 None => {
-                    child.kill()?;
-                    child.wait()?;
+                    let _ = child.kill();
+                    wait_for_child(child, Duration::from_secs(5))?;
                 }
             }
         }
@@ -1105,8 +1213,20 @@ pub fn wait_for_child(mut child: Child, timeout: Duration) -> io::Result<std::pr
             return Ok(status);
         }
         if started.elapsed() >= timeout {
-            child.kill()?;
-            return child.wait();
+            let _ = child.kill();
+            let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if Instant::now() >= cleanup_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "child did not exit after kill within the cleanup deadline",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
         }
         thread::sleep(Duration::from_millis(20));
     }

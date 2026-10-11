@@ -273,6 +273,47 @@ fn windows_1302_worktree_exec_evidence_pipe_round_trip() {
     worktree_exec_records_loaded_package_and_raw_entry_digest();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_c4_1302_pwsh_exe_child_is_detected_as_shell() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
+    fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let python = common::required_python();
+    config
+        .toolchain_executables
+        .insert("python3".into(), python.to_string_lossy().into_owned());
+    let pwsh = config
+        .powershell_bin
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    fs::write(
+        worktree.join("check.py"),
+        format!(
+            "import fixture_pkg, subprocess\nsubprocess.run([{pwsh:?}, '-NoProfile', '-Command', 'python -B -c pass'], check=True)\n"
+        ),
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "pwsh child fixture"])
+        .unwrap();
+    let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
+    let (launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
+    let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir)
+        .unwrap_or_else(|error| panic!("{error}\n{}", common::gate_diagnostics(&runtime_dir)));
+    assert_eq!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+    assert_eq!(
+        verified,
+        Some(false),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
+}
+
 fn worktree_exec_python_child_is_not_verified() {
     let runtime = common::TestRuntime::new().unwrap();
     let worktree = runtime.repo_dir.clone();
@@ -309,14 +350,14 @@ fn c4_1302_worktree_exec_bytes_os_spawn_and_shell_children_are_unverified() {
     let worktree = runtime.repo_dir.clone();
     fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
     fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
-    let child_path = runtime.root.path().join("child-path");
-    fs::create_dir_all(&child_path).unwrap();
-    let true_bin = common::find_executable("true").expect("true is available on Unix");
-    symlink(true_bin, child_path.join("custom-runner")).unwrap();
-    let native_child = format!(
-        "import fixture_pkg, subprocess\nsubprocess.run(['custom-runner'], cwd={}, env={{'PATH': {}}}, check=True)\n",
-        serde_json::to_string(&child_path.to_string_lossy()).unwrap(),
-        serde_json::to_string(&child_path.to_string_lossy()).unwrap()
+    let native_child =
+        "import fixture_pkg, subprocess\nsubprocess.run(['true'], cwd='/usr', env={'PATH': 'bin'}, check=True)\n";
+    let alias_dir = worktree.join("bin");
+    fs::create_dir_all(&alias_dir).unwrap();
+    symlink(common::required_python(), alias_dir.join("python-alias")).unwrap();
+    let python_alias = format!(
+        "import fixture_pkg, subprocess\nsubprocess.run(['python-alias', '-B', '-c', 'pass'], cwd={}, env={{'PATH': 'bin'}}, check=True)\n",
+        serde_json::to_string(&worktree.to_string_lossy()).unwrap()
     );
     let cases = [
         (
@@ -334,7 +375,8 @@ fn c4_1302_worktree_exec_bytes_os_spawn_and_shell_children_are_unverified() {
             "import fixture_pkg, subprocess\nsubprocess.run('true', shell=True, check=True)\n",
             false,
         ),
-        ("child-env-cwd-native", native_child.as_str(), true),
+        ("child-env-cwd-native", native_child, true),
+        ("same-name-python-alias", python_alias.as_str(), false),
     ];
     for (case, source, expected_verified) in cases {
         fs::write(worktree.join("check.py"), source).unwrap();
@@ -396,9 +438,7 @@ fn c4_1302_worktree_exec_requires_loaded_and_declared_packages() {
                     .unwrap();
             assert_eq!(
                 artifacts["observation"]["diagnostic"]["fixture_pkg"],
-                worktree
-                    .join("fixture_pkg/__init__.py")
-                    .canonicalize()
+                common::canonical_path_for_display(&worktree.join("fixture_pkg/__init__.py"))
                     .unwrap()
                     .to_string_lossy()
                     .as_ref()
@@ -425,9 +465,7 @@ fn b2_gate_runner_reap_error_does_not_publish_artifacts() {
     let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
     let (mut launch, runtime_dir, _) =
         worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
-    launch
-        .env
-        .insert("THALA_TEST_REAPER_FAILURE".into(), "1".into());
+    launch.env.insert("TEST_REAPER_FAILURE".into(), "1".into());
     let mut config = config;
     config
         .toolchain_executables
@@ -668,9 +706,7 @@ fn c4_1302_worktree_exec_installed_package_loaded_outside_is_history_only() {
         thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json")).unwrap();
     assert_eq!(
         evidence["observation"]["packages"]["fixture_pkg"],
-        external
-            .join("fixture_pkg/__init__.py")
-            .canonicalize()
+        common::canonical_path_for_display(&external.join("fixture_pkg/__init__.py"))
             .unwrap()
             .to_string_lossy()
             .as_ref()
@@ -708,10 +744,25 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
         let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
         let (launch, runtime_dir, _) =
             worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
-        let (exit, _, _, _, verified, _) =
-            common::run_gate(&launch, &config, &runtime_dir).unwrap();
-        assert_eq!(exit, Some(0), "{case}");
-        assert_eq!(verified, expected, "{case}");
+        let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{case}: {error}\n{}",
+                    common::gate_diagnostics(&runtime_dir)
+                )
+            });
+        assert_eq!(
+            exit,
+            Some(0),
+            "{case}\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        );
+        assert_eq!(
+            verified,
+            expected,
+            "{case}\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        );
         if case == "no-evidence" {
             let evidence: serde_json::Value =
                 thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json"))
@@ -1230,9 +1281,19 @@ fn c4_1302_cargo_runner_forwards_ignored_test_arguments() {
     );
     let (exit, _, artifacts, build_succeeded, verified, _) =
         common::run_gate(&launch, &config, &runtime_dir).unwrap();
-    assert_ne!(exit, Some(0));
-    assert_eq!(build_succeeded, Some(true));
-    assert_eq!(verified, Some(true));
+    assert_ne!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+    assert_eq!(
+        build_succeeded,
+        Some(true),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
+    assert_eq!(
+        verified,
+        Some(true),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1245,9 +1306,21 @@ fn c4_1302_cargo_runner_forwards_ignored_test_arguments() {
             0o640
         );
     }
-    let artifacts = artifacts.unwrap();
+    let artifacts = artifacts.unwrap_or_else(|| {
+        panic!(
+            "cargo test did not record built artifacts\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        )
+    });
     assert_eq!(artifacts.len(), 1);
-    let artifact_bytes = fs::read(worktree.join(&artifacts[0].path)).unwrap();
+    let artifact_path = worktree.join(&artifacts[0].path);
+    let artifact_bytes = fs::read(&artifact_path).unwrap_or_else(|error| {
+        panic!(
+            "could not read actual test artifact {}: {error}\n{}",
+            artifact_path.display(),
+            common::gate_diagnostics(&runtime_dir)
+        )
+    });
     assert_eq!(
         artifacts[0].digest,
         thala_git::worktree::raw_bytes_digest(&artifact_bytes)
@@ -1263,13 +1336,102 @@ fn c4_1302_cargo_runner_forwards_ignored_test_arguments() {
     }
     common::write_launch(&runtime_dir, &launch).unwrap();
     let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
-    assert_ne!(terminal.exit_code, Some(0));
+    assert_ne!(
+        terminal.exit_code,
+        Some(0),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
     let build_location = terminal.build_location.unwrap();
     assert_eq!(build_location.artifacts_verified, Some(true));
     assert!(
         thala_domain::agent::actual_build_from_location(&build_location).is_some(),
         "build location cannot bind: {build_location:#?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn c4_1302_cargo_cancel_stops_before_starting_later_artifacts() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    let git = common::find_executable("git").unwrap();
+    let (mut launch, runtime_dir, _) = worktree_exec_launch(
+        &runtime,
+        &worktree,
+        "cargo test --tests --no-fail-fast",
+        "",
+        &git,
+    );
+    launch.kind = LaunchKind::Gate {
+        gate: GateIdentity(Digest::of(&"cancel-between-artifacts")),
+        command: "cargo test --tests --no-fail-fast".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    };
+    let cancel = runtime_dir.join("cancel.json");
+    let later_marker = runtime.root.path().join("later-artifact-started");
+    let cancel_script = format!(
+        "#!/bin/sh\nprintf '%s' '{{}}' > {}\nexit 0\n",
+        cancel.display()
+    );
+    let later_script = format!(
+        "#!/bin/sh\nprintf started > {}\nexit 0\n",
+        later_marker.display()
+    );
+    let cargo = fake_cargo_emitting_artifacts(
+        &runtime,
+        &worktree,
+        &[("a_cancel", cancel_script), ("b_later", later_script)],
+    );
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .toolchain_executables
+        .insert("cargo".into(), cargo.to_string_lossy().into_owned());
+    let (exit, timed_out, artifacts, build_succeeded, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir)
+            .unwrap_or_else(|error| panic!("{error}\n{}", common::gate_diagnostics(&runtime_dir)));
+    assert_eq!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+    assert!(!timed_out);
+    assert_eq!(build_succeeded, Some(true));
+    assert_eq!(verified, Some(true));
+    assert_eq!(artifacts.unwrap().len(), 2);
+    assert!(
+        !later_marker.exists(),
+        "second artifact ran after cancel.json appeared"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn c4_1302_cargo_artifact_replaced_by_symlink_is_recorded_unverified() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    let git = common::find_executable("git").unwrap();
+    let (mut launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "cargo test --tests", "", &git);
+    launch.kind = LaunchKind::Gate {
+        gate: GateIdentity(Digest::of(&"artifact-symlink-replacement")),
+        command: "cargo test --tests".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    };
+    let mutate_script = "#!/bin/sh\nrm -f \"$0\"\nln -s /bin/true \"$0\"\nexit 0\n".to_owned();
+    let cargo = fake_cargo_emitting_artifacts(&runtime, &worktree, &[("a_mutate", mutate_script)]);
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .toolchain_executables
+        .insert("cargo".into(), cargo.to_string_lossy().into_owned());
+    let (exit, timed_out, artifacts, build_succeeded, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir)
+            .unwrap_or_else(|error| panic!("{error}\n{}", common::gate_diagnostics(&runtime_dir)));
+    assert_eq!(exit, Some(0), "{}", common::gate_diagnostics(&runtime_dir));
+    assert!(!timed_out);
+    assert_eq!(build_succeeded, Some(true));
+    assert_eq!(verified, Some(false));
+    let artifacts = artifacts.unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert!(!artifacts[0].unchanged_after_run);
 }
 
 #[test]
@@ -1291,7 +1453,7 @@ fn b3_cargo_fail_fast_rechecks_unrun_artifacts_and_keeps_build_binding() {
     .unwrap();
     fs::write(
         worktree.join("tests/b_pass.rs"),
-        "#[test] fn must_not_run() { std::fs::write(std::env::var(\"THALA_B_PASS_MARKER\").unwrap(), \"ran\").unwrap(); }\n",
+        "#[test] fn must_not_run() { std::fs::write(std::env::var(\"TEST_B_PASS_MARKER\").unwrap(), \"ran\").unwrap(); }\n",
     )
     .unwrap();
     runtime.git_fixture(&["add", "."]).unwrap();
@@ -1310,7 +1472,7 @@ fn b3_cargo_fail_fast_rechecks_unrun_artifacts_and_keeps_build_binding() {
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     let marker = runtime.root.path().join("b-pass-ran");
     launch.env.insert(
-        "THALA_B_PASS_MARKER".into(),
+        "TEST_B_PASS_MARKER".into(),
         marker.to_string_lossy().into_owned(),
     );
     launch.timeout_secs = 120;
@@ -1325,11 +1487,21 @@ fn b3_cargo_fail_fast_rechecks_unrun_artifacts_and_keeps_build_binding() {
     );
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
-    assert_ne!(terminal.exit_code, Some(0));
+    assert_ne!(
+        terminal.exit_code,
+        Some(0),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
     assert!(!marker.exists(), "default fail-fast still executed b_pass");
     let location = terminal.build_location.unwrap();
     assert_eq!(location.gate_build_succeeded, Some(true));
-    assert_eq!(location.artifacts_verified, Some(true));
+    assert_eq!(
+        location.artifacts_verified,
+        Some(true),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
     assert!(location.executed_artifacts.as_ref().unwrap().len() >= 2);
     assert!(
         thala_domain::agent::actual_build_from_location(&location).is_some(),
@@ -1351,12 +1523,12 @@ fn b3_cargo_rechecks_earlier_artifact_after_later_test_mutates_it() {
     fs::write(worktree.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
     fs::write(
         worktree.join("tests/a_record_path.rs"),
-        "#[test] fn record_path() { std::fs::write(std::env::var(\"THALA_ARTIFACT_RECORD\").unwrap(), std::env::current_exe().unwrap().to_string_lossy().as_bytes()).unwrap(); }\n",
+        "#[test] fn record_path() { std::fs::write(std::env::var(\"TEST_ARTIFACT_RECORD\").unwrap(), std::env::current_exe().unwrap().to_string_lossy().as_bytes()).unwrap(); }\n",
     )
     .unwrap();
     fs::write(
         worktree.join("tests/z_mutate_earlier.rs"),
-        "#[test] fn mutate_earlier_artifact() { let path = std::fs::read_to_string(std::env::var(\"THALA_ARTIFACT_RECORD\").unwrap()).unwrap(); std::fs::write(path, b\"mutated after earlier test\").unwrap(); }\n",
+        "#[test] fn mutate_earlier_artifact() { let path = std::fs::read_to_string(std::env::var(\"TEST_ARTIFACT_RECORD\").unwrap()).unwrap(); std::fs::write(path, b\"mutated after earlier test\").unwrap(); }\n",
     )
     .unwrap();
     runtime.git_fixture(&["add", "."]).unwrap();
@@ -1380,7 +1552,7 @@ fn b3_cargo_rechecks_earlier_artifact_after_later_test_mutates_it() {
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     let marker = runtime.root.path().join("artifact-record.txt");
     launch.env.insert(
-        "THALA_ARTIFACT_RECORD".into(),
+        "TEST_ARTIFACT_RECORD".into(),
         marker.to_string_lossy().into_owned(),
     );
     launch.timeout_secs = 120;
@@ -1395,9 +1567,19 @@ fn b3_cargo_rechecks_earlier_artifact_after_later_test_mutates_it() {
     );
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
-    assert_eq!(terminal.exit_code, Some(0));
+    assert_eq!(
+        terminal.exit_code,
+        Some(0),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
     let location = terminal.build_location.unwrap();
-    assert_eq!(location.artifacts_verified, Some(false));
+    assert_eq!(
+        location.artifacts_verified,
+        Some(false),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
     assert_eq!(
         thala_domain::agent::actual_build_from_location(&location),
         None
@@ -1426,7 +1608,7 @@ fn c4_1302_cargo_partial_artifacts_with_compile_failure_is_not_pass() {
     fs::write(worktree.join("a/src.rs"), "pub fn fixture() {}\n").unwrap();
     fs::write(
         worktree.join("a/tests/marker.rs"),
-        "#[test] fn must_not_run() { let marker = std::env::var(\"THALA_PARTIAL_BUILD_MARKER\").unwrap(); std::fs::write(marker, \"ran\").unwrap(); }\n",
+        "#[test] fn must_not_run() { let marker = std::env::var(\"TEST_PARTIAL_BUILD_MARKER\").unwrap(); std::fs::write(marker, \"ran\").unwrap(); }\n",
     )
     .unwrap();
     fs::write(
@@ -1456,7 +1638,7 @@ fn c4_1302_cargo_partial_artifacts_with_compile_failure_is_not_pass() {
     };
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     launch.env.insert(
-        "THALA_PARTIAL_BUILD_MARKER".into(),
+        "TEST_PARTIAL_BUILD_MARKER".into(),
         runtime
             .root
             .path()
@@ -1705,4 +1887,40 @@ fn worktree_exec_launch(
     launch.launch_commit = Some(launch_commit);
     launch.checkout_baseline_digest = Some(Digest::of(&baseline));
     (launch, runtime_dir, baseline)
+}
+
+#[cfg(unix)]
+fn fake_cargo_emitting_artifacts(
+    runtime: &common::TestRuntime,
+    worktree: &Path,
+    artifacts: &[(&str, String)],
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let deps = worktree.join("target/debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    let mut messages = vec![serde_json::json!({"reason":"build-finished","success":true})];
+    for (name, source) in artifacts {
+        let executable = deps.join(name);
+        fs::write(&executable, source).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        messages.push(serde_json::json!({
+            "reason":"compiler-artifact",
+            "profile":{"test":true},
+            "executable":executable.to_string_lossy(),
+        }));
+    }
+    let python = common::required_python();
+    let mut source = format!("#!{}\n", python.display());
+    for message in messages {
+        let line = serde_json::to_string(&message).unwrap();
+        source.push_str(&format!(
+            "print({})\n",
+            serde_json::to_string(&line).unwrap()
+        ));
+    }
+    let cargo = runtime.root.path().join("fake-cargo");
+    fs::write(&cargo, source).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    cargo
 }

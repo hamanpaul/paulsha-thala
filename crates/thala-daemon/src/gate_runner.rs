@@ -54,7 +54,12 @@ def _resolve(value, env, cwd):
     if os.path.dirname(value):
         path = value if os.path.isabs(value) else os.path.join(cwd or os.getcwd(), value)
     else:
-        path = shutil.which(value, path=env.get('PATH', ''))
+        child_cwd = cwd or os.getcwd()
+        path_entries = []
+        for item in env.get('PATH', '').split(os.pathsep):
+            item = item or child_cwd
+            path_entries.append(item if os.path.isabs(item) else os.path.join(child_cwd, item))
+        path = shutil.which(value, path=os.pathsep.join(path_entries))
     return os.path.realpath(path) if path else None
 def _is_python(value, env=None, cwd=None):
     value = _first(value)
@@ -88,7 +93,9 @@ def _is_shell(value, env=None, cwd=None):
         return True
     path = _resolve(value, env, cwd)
     base = os.path.basename(path or value).lower()
-    return base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'cmd.exe', 'pwsh', 'powershell')
+    if base.endswith('.exe'):
+        base = base[:-4]
+    return base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'pwsh', 'powershell')
 def _observe_spawn(executable, argv, cwd, env):
     child_env = _event_env(env)
     candidate = executable if executable is not None else argv
@@ -392,7 +399,7 @@ fn parse_required_environment(value: &str) -> io::Result<ParsedRequiredEnvironme
         } else if line.starts_with("runner-args=") {
             return Err(invalid_input("runner-args is not supported"));
         } else if let Some((key, value)) = line.split_once('=') {
-            if ["PATH", "HOME", "USERPROFILE", "CARGO_TARGET_DIR"].contains(&key) {
+            if required_environment_key_is_reserved(key) {
                 return Err(invalid_input(format!(
                     "required_environment cannot override {key}"
                 )));
@@ -408,6 +415,40 @@ fn parse_required_environment(value: &str) -> io::Result<ParsedRequiredEnvironme
         }
     }
     Ok((environment, packages))
+}
+
+pub(crate) fn validate_launch_record(launch: &LaunchRecord) -> io::Result<()> {
+    if let LaunchKind::Gate {
+        required_environment,
+        runner: Some(_),
+        ..
+    } = &launch.kind
+    {
+        parse_required_environment(required_environment)?;
+    }
+    Ok(())
+}
+
+fn required_environment_key_is_reserved(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "path"
+            | "home"
+            | "userprofile"
+            | "systemroot"
+            | "windir"
+            | "comspec"
+            | "pathext"
+            | "temp"
+            | "tmp"
+            | "appdata"
+            | "localappdata"
+            | "cargo_target_dir"
+            | "pythondontwritebytecode"
+            | "thala_job"
+            | "thala_skills_dir"
+    ) || normalized.starts_with("thala_")
 }
 
 fn run_cargo_test(
@@ -521,7 +562,23 @@ fn run_cargo_test(
     let baseline = read_baseline(runtime_dir, launch)?;
     let mut artifacts = Vec::new();
     for executable in executables {
-        let canonical = executable.canonicalize()?;
+        let canonical = match executable.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(_) => {
+                crate::envelope_io::write_json_atomic(
+                    runtime_dir.join("gate-artifacts.json"),
+                    &artifacts,
+                )?;
+                return Ok((
+                    Some(101),
+                    false,
+                    Some(artifacts),
+                    Some(true),
+                    Some(false),
+                    stragglers_killed,
+                ));
+            }
+        };
         if !canonical_path_is_within(&canonical, &target_root) {
             crate::envelope_io::write_json_atomic(
                 runtime_dir.join("gate-artifacts.json"),
@@ -551,7 +608,23 @@ fn run_cargo_test(
                 stragglers_killed,
             ));
         }
-        let bytes = crate::envelope_io::read_limited_nofollow(&canonical, 512 * 1024 * 1024)?;
+        let bytes = match crate::envelope_io::read_limited_nofollow(&canonical, 512 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                crate::envelope_io::write_json_atomic(
+                    runtime_dir.join("gate-artifacts.json"),
+                    &artifacts,
+                )?;
+                return Ok((
+                    Some(101),
+                    false,
+                    Some(artifacts),
+                    Some(true),
+                    Some(false),
+                    stragglers_killed,
+                ));
+            }
+        };
         artifacts.push(ExecutedArtifact {
             path: relative_text,
             digest: thala_git::worktree::raw_bytes_digest(&bytes),
@@ -575,7 +648,18 @@ fn run_cargo_test(
     let mut final_exit = Some(0);
     let mut final_timed_out = false;
     for artifact in &mut artifacts {
+        if runtime_dir.join("cancel.json").exists() {
+            break;
+        }
         let path = worktree.join(&artifact.path);
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+        {
+            artifact.unchanged_after_run = false;
+            final_exit = Some(101);
+            break;
+        }
         let mut test = Command::new(&path);
         test.args(&test_args).current_dir(&worktree);
         configure_command(&mut test, launch, config, required_env)?;
@@ -588,24 +672,23 @@ fn run_cargo_test(
         )?;
         stragglers_killed = stragglers_killed.saturating_add(killed);
         stdout_log.write_all(&output)?;
-        let after = crate::envelope_io::read_limited_nofollow(&path, 512 * 1024 * 1024)?;
-        artifact.unchanged_after_run =
-            thala_git::worktree::raw_bytes_digest(&after) == artifact.digest;
+        artifact.unchanged_after_run = artifact_matches_digest(&path, artifact.digest);
+        let cancelled = runtime_dir.join("cancel.json").exists();
         if timed_out || exit != Some(0) {
             if final_exit == Some(0) {
                 final_exit = exit;
             }
             final_timed_out |= timed_out;
-            if !no_fail_fast || timed_out {
+            if !no_fail_fast || timed_out || cancelled {
                 break;
             }
+        } else if cancelled {
+            break;
         }
     }
     for artifact in &mut artifacts {
         let path = worktree.join(&artifact.path);
-        let after = crate::envelope_io::read_limited_nofollow(&path, 512 * 1024 * 1024)?;
-        artifact.unchanged_after_run =
-            thala_git::worktree::raw_bytes_digest(&after) == artifact.digest;
+        artifact.unchanged_after_run = artifact_matches_digest(&path, artifact.digest);
     }
     crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
     let verified = artifacts
@@ -728,7 +811,7 @@ fn run_worktree_exec(
             stragglers_killed,
         ));
     }
-    let observation: serde_json::Value = match serde_json::from_slice(&evidence) {
+    let mut observation: serde_json::Value = match serde_json::from_slice(&evidence) {
         Ok(value) => value,
         Err(error) => {
             crate::envelope_io::write_json_atomic(
@@ -745,6 +828,7 @@ fn run_worktree_exec(
             ));
         }
     };
+    normalize_observation_paths(&mut observation);
     let loaded = observation
         .get("packages")
         .and_then(serde_json::Value::as_object);
@@ -764,9 +848,11 @@ fn run_worktree_exec(
         .get("python_child_spawned")
         .and_then(serde_json::Value::as_bool)
         == Some(false);
-    let after = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
+    let after = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024);
     let digest = thala_git::worktree::raw_bytes_digest(&bytes);
-    let unchanged = thala_git::worktree::raw_bytes_digest(&after) == digest;
+    let unchanged = after
+        .ok()
+        .is_some_and(|after| thala_git::worktree::raw_bytes_digest(&after) == digest);
     let artifact = ExecutedArtifact {
         path: relative,
         digest,
@@ -789,6 +875,36 @@ fn run_worktree_exec(
         Some(verified),
         stragglers_killed,
     ))
+}
+
+fn artifact_matches_digest(path: &Path, expected: thala_domain::digest::Digest) -> bool {
+    crate::envelope_io::read_limited_nofollow(path, 512 * 1024 * 1024)
+        .ok()
+        .is_some_and(|bytes| thala_git::worktree::raw_bytes_digest(&bytes) == expected)
+}
+
+fn normalize_observation_paths(observation: &mut serde_json::Value) {
+    #[cfg(windows)]
+    for field in ["packages", "diagnostic"] {
+        let Some(paths) = observation
+            .get_mut(field)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        for value in paths.values_mut() {
+            let Some(path) = value.as_str() else {
+                continue;
+            };
+            if let Ok(canonical) =
+                crate::config::canonical_windows_path_for_display(Path::new(path))
+            {
+                *value = serde_json::Value::String(canonical.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = observation;
 }
 
 fn configure_command(

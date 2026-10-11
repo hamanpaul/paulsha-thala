@@ -1,7 +1,10 @@
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +37,17 @@ pub enum GitCliError {
 pub struct GitCli {
     pub repo_dir: PathBuf,
     pub git_bin: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+enum OutputEvent {
+    Data(OutputStream, Vec<u8>),
+    Finished(OutputStream, Option<String>),
 }
 
 impl GitCli {
@@ -89,42 +103,125 @@ impl GitCli {
                 command: self.command_label(&args),
                 stderr: error.to_string(),
             })?;
-        let started = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    let output =
-                        child
-                            .wait_with_output()
-                            .map_err(|error| GitCliError::Command {
-                                command: self.command_label(&args),
-                                stderr: error.to_string(),
-                            })?;
-                    return if output.status.success() {
-                        Ok(output)
-                    } else {
-                        Err(self.command_error(args, &output.stderr))
-                    };
+        let (output_tx, output_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stdout_reader = spawn_output_reader(
+            child.stdout.take().ok_or_else(|| GitCliError::Command {
+                command: self.command_label(&args),
+                stderr: "git stdout pipe was not created".into(),
+            })?,
+            OutputStream::Stdout,
+            output_tx.clone(),
+            Arc::clone(&cancelled),
+        );
+        let stderr_reader = spawn_output_reader(
+            child.stderr.take().ok_or_else(|| GitCliError::Command {
+                command: self.command_label(&args),
+                stderr: "git stderr pipe was not created".into(),
+            })?,
+            OutputStream::Stderr,
+            output_tx,
+            Arc::clone(&cancelled),
+        );
+        let spawn_error = stdout_reader
+            .as_ref()
+            .err()
+            .or_else(|| stderr_reader.as_ref().err())
+            .map(ToString::to_string);
+        let (stdout_reader, stderr_reader) = match (stdout_reader, stderr_reader) {
+            (Ok(stdout_reader), Ok(stderr_reader)) => (stdout_reader, stderr_reader),
+            (stdout_result, stderr_result) => {
+                terminate_timed_child(&mut child);
+                let _ = child.wait();
+                cancelled.store(true, Ordering::Release);
+                if let Ok(reader) = stdout_result {
+                    drop(reader);
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    terminate_timed_child(&mut child);
-                    return Err(GitCliError::Command {
-                        command: self.command_label(&args),
-                        stderr: error.to_string(),
-                    });
+                if let Ok(reader) = stderr_result {
+                    drop(reader);
+                }
+                return Err(GitCliError::Command {
+                    command: self.command_label(&args),
+                    stderr: format!(
+                        "could not collect Git output: {}",
+                        spawn_error.expect("one output reader failed to start")
+                    ),
+                });
+            }
+        };
+        let started = Instant::now();
+        let mut status = None;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stdout_finished = false;
+        let mut stderr_finished = false;
+        let mut read_error = None;
+        loop {
+            loop {
+                match output_rx.try_recv() {
+                    Ok(OutputEvent::Data(OutputStream::Stdout, bytes)) => stdout.extend(bytes),
+                    Ok(OutputEvent::Data(OutputStream::Stderr, bytes)) => stderr.extend(bytes),
+                    Ok(OutputEvent::Finished(OutputStream::Stdout, error)) => {
+                        stdout_finished = true;
+                        if let Some(error) = error {
+                            read_error.get_or_insert(error);
+                        }
+                    }
+                    Ok(OutputEvent::Finished(OutputStream::Stderr, error)) => {
+                        stderr_finished = true;
+                        if let Some(error) = error {
+                            read_error.get_or_insert(error);
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if !stdout_finished || !stderr_finished {
+                            read_error
+                                .get_or_insert_with(|| "Git output reader disconnected".into());
+                            stdout_finished = true;
+                            stderr_finished = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(exit_status)) => status = Some(exit_status),
+                    Ok(None) => {}
+                    Err(error) => {
+                        terminate_timed_child(&mut child);
+                        let _ = child.wait();
+                        cancelled.store(true, Ordering::Release);
+                        drop(stdout_reader);
+                        drop(stderr_reader);
+                        return Err(GitCliError::Command {
+                            command: self.command_label(&args),
+                            stderr: error.to_string(),
+                        });
+                    }
                 }
             }
             let elapsed = started.elapsed();
             if elapsed >= timeout {
                 terminate_timed_child(&mut child);
-                let output = child
-                    .wait_with_output()
-                    .map_err(|error| GitCliError::Command {
+                if status.is_none() {
+                    child.wait().map_err(|error| GitCliError::Command {
                         command: self.command_label(&args),
                         stderr: error.to_string(),
                     })?;
-                let stderr = String::from_utf8_lossy(&output.stderr);
+                }
+                cancelled.store(true, Ordering::Release);
+                while let Ok(event) = output_rx.try_recv() {
+                    match event {
+                        OutputEvent::Data(OutputStream::Stdout, bytes) => stdout.extend(bytes),
+                        OutputEvent::Data(OutputStream::Stderr, bytes) => stderr.extend(bytes),
+                        OutputEvent::Finished(_, _) => {}
+                    }
+                }
+                drop(stdout_reader);
+                drop(stderr_reader);
+                let stderr = String::from_utf8_lossy(&stderr);
                 return Err(GitCliError::Command {
                     command: self.command_label(&args),
                     stderr: format!(
@@ -135,8 +232,59 @@ impl GitCli {
                     ),
                 });
             }
+            if let Some(exit_status) = status {
+                if stdout_finished && stderr_finished {
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    if let Some(error) = read_error {
+                        return Err(GitCliError::Command {
+                            command: self.command_label(&args),
+                            stderr: format!("could not collect Git output: {error}"),
+                        });
+                    }
+                    let output = Output {
+                        status: exit_status,
+                        stdout,
+                        stderr,
+                    };
+                    return if output.status.success() {
+                        Ok(output)
+                    } else {
+                        Err(self.command_error(args, &output.stderr))
+                    };
+                }
+            }
             thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
         }
+    }
+
+    /// Run a deadline-bounded Git command with both the main repository and a worktree
+    /// authorized through `safe.directory`.
+    pub fn run_with_timeout_in_worktree<I, S>(
+        &self,
+        worktree: &Path,
+        args: I,
+        timeout: Duration,
+    ) -> Result<Output, GitCliError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let worktree = worktree.canonicalize().map_err(|error| {
+            GitCliError::Parse(format!(
+                "cannot resolve worktree {}: {error}",
+                worktree.display()
+            ))
+        })?;
+        let worktree_path = git_path(&worktree);
+        let mut command_args = vec![
+            OsString::from("-c"),
+            OsString::from(format!("safe.directory={worktree_path}")),
+            OsString::from("-C"),
+            OsString::from(worktree_path),
+        ];
+        command_args.extend(args.into_iter().map(|arg| arg.as_ref().to_os_string()));
+        self.run_with_timeout(command_args, timeout)
     }
 
     pub(crate) fn run_raw<I, S>(&self, args: I) -> Result<Output, GitCliError>
@@ -246,6 +394,45 @@ impl GitCli {
             .join(" ");
         format!("{} {rendered}", self.git_bin.display())
     }
+}
+
+fn spawn_output_reader<R>(
+    mut reader: R,
+    stream: OutputStream,
+    sender: mpsc::Sender<OutputEvent>,
+    cancelled: Arc<AtomicBool>,
+) -> io::Result<thread::JoinHandle<()>>
+where
+    R: Read + Send + 'static,
+{
+    thread::Builder::new()
+        .name(match stream {
+            OutputStream::Stdout => "thala-git-stdout".into(),
+            OutputStream::Stderr => "thala-git-stderr".into(),
+        })
+        .spawn(move || {
+            let mut buffer = [0; 8192];
+            let mut error = None;
+            while !cancelled.load(Ordering::Acquire) {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if sender
+                            .send(OutputEvent::Data(stream, buffer[..count].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(read_error) if read_error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(read_error) => {
+                        error = Some(read_error.to_string());
+                        break;
+                    }
+                }
+            }
+            let _ = sender.send(OutputEvent::Finished(stream, error));
+        })
 }
 
 fn terminate_timed_child(child: &mut std::process::Child) {

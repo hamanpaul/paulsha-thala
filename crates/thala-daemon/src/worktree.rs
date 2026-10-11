@@ -126,40 +126,51 @@ pub fn ensure_worktree_created(
     let already_created = record.is_created();
 
     let git_record = if already_created {
-        match listed {
-            Some(record)
-                if worktree_checkout_complete(&git, &target, &record, &expected_checkout)
-                    .unwrap_or(false) =>
-            {
-                record
-            }
-            _ => {
-                report_worktree_problem(
-                    connection,
-                    job,
-                    intent,
-                    "Created worktree is missing, locked, incomplete, or does not match its detached checkout",
-                    diagnostics,
-                    doctor,
-                )?;
-                return Ok(None);
-            }
-        }
-    } else if let Some(record) = listed {
-        if !worktree_checkout_complete(&git, &target, &record, &expected_checkout).unwrap_or(false)
-        {
+        let Some(record) = listed else {
             report_worktree_problem(
                 connection,
                 job,
                 intent,
-                "existing Git worktree is locked, incomplete, or does not match the intended detached checkout",
+                "Created worktree is missing, locked, incomplete, or does not match its detached checkout",
                 diagnostics,
                 doctor,
             )?;
             return Ok(None);
+        };
+        match report_incomplete_worktree(
+            &git,
+            connection,
+            job,
+            intent,
+            &target,
+            &record,
+            &expected_checkout,
+            "Created worktree is missing, locked, incomplete, or does not match its detached checkout",
+            diagnostics,
+            doctor,
+        )? {
+            Some(record) => record,
+            None => return Ok(None),
         }
-        clear_add_failures(&intent.id.0);
-        record
+    } else if let Some(record) = listed {
+        match report_incomplete_worktree(
+            &git,
+            connection,
+            job,
+            intent,
+            &target,
+            &record,
+            &expected_checkout,
+            "existing Git worktree is locked, incomplete, or does not match the intended detached checkout",
+            diagnostics,
+            doctor,
+        )? {
+            Some(record) => {
+                clear_add_failures(&intent.id.0);
+                record
+            }
+            None => return Ok(None),
+        }
     } else {
         if add_failure_count(&intent.id.0) >= MAX_CONSECUTIVE_ADD_FAILURES {
             report_worktree_problem(
@@ -173,7 +184,7 @@ pub fn ensure_worktree_created(
             return Ok(None);
         }
         prepare_target_parent(&canonical_root, &target)?;
-        let target_argument = target.to_string_lossy().replace('\\', "/");
+        let target_argument = git_argument_path(&target)?;
         let checkout_argument = checkout_argument.to_string();
         match git.run_with_timeout(
             [
@@ -189,18 +200,22 @@ pub fn ensure_worktree_created(
                 crate::crash_point::crash_point(crate::crash_point::CrashPoint::WorktreeAfterAdd);
                 clear_add_failures(&intent.id.0);
                 match matching_git_worktree(&git, &target)? {
-                    Some(record)
-                        if worktree_checkout_complete(
-                            &git,
-                            &target,
-                            &record,
-                            &expected_checkout,
-                        )
-                        .unwrap_or(false) =>
-                    {
-                        record
-                    }
-                    _ => {
+                    Some(record) => match report_incomplete_worktree(
+                        &git,
+                        connection,
+                        job,
+                        intent,
+                        &target,
+                        &record,
+                        &expected_checkout,
+                        "git worktree add returned but the detached checkout is not complete",
+                        diagnostics,
+                        doctor,
+                    )? {
+                        Some(record) => record,
+                        None => return Ok(None),
+                    },
+                    None => {
                         report_worktree_problem(
                             connection,
                             job,
@@ -275,7 +290,13 @@ pub fn ensure_worktree_created(
             return Ok(None);
         }
     };
-    let digest = Digest::of(&baseline);
+    let baseline_bytes = serde_json::to_vec(&baseline).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot serialize checkout baseline: {error}"),
+        )
+    })?;
+    let digest = thala_git::worktree::raw_bytes_digest(&baseline_bytes);
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", intent.job.job, intent.job.attempt));
     write_baseline_atomic(
@@ -482,8 +503,16 @@ fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
+fn git_argument_path(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    let path = crate::config::canonical_windows_path_for_display(path)?;
+    #[cfg(not(windows))]
+    let path = path.to_path_buf();
+    Ok(path.to_string_lossy().replace('\\', "/"))
+}
+
 fn prepare_target_parent(root: &Path, target: &Path) -> io::Result<()> {
-    let relative = target.strip_prefix(root).map_err(|_| {
+    let relative = strip_worktree_root_prefix(target, root).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             "worktree target escaped its root",
@@ -527,6 +556,34 @@ fn prepare_target_parent(root: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn strip_worktree_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let path = crate::config::canonical_windows_path_for_display(path).ok()?;
+        let root = crate::config::canonical_windows_path_for_display(root).ok()?;
+        let mut path_components = path.components();
+        for root_component in root.components() {
+            let path_component = path_components.next()?;
+            if !path_component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_component.as_os_str().to_string_lossy())
+            {
+                return None;
+            }
+        }
+        let mut relative = PathBuf::new();
+        for component in path_components {
+            relative.push(component.as_os_str());
+        }
+        Some(relative)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+}
+
 fn matching_git_worktree(
     git: &GitCli,
     target: &Path,
@@ -537,6 +594,49 @@ fn matching_git_worktree(
         }
     }
     Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_incomplete_worktree(
+    git: &GitCli,
+    connection: &Connection,
+    job: &Job,
+    intent: &WorktreeIntent,
+    target: &Path,
+    record: &thala_git::worktree::GitWorktreeRecord,
+    checkout: &CommitId,
+    incomplete_detail: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<Option<thala_git::worktree::GitWorktreeRecord>> {
+    match worktree_checkout_complete(git, target, record, checkout) {
+        Ok(true) => Ok(Some(record.clone())),
+        Ok(false) => {
+            report_worktree_problem(
+                connection,
+                job,
+                intent,
+                &format!("{incomplete_detail}: {}", target.display()),
+                diagnostics,
+                doctor,
+            )?;
+            Ok(None)
+        }
+        Err(error) => {
+            report_worktree_problem(
+                connection,
+                job,
+                intent,
+                &format!(
+                    "{incomplete_detail}: {} (git checkout verification: {error})",
+                    target.display()
+                ),
+                diagnostics,
+                doctor,
+            )?;
+            Ok(None)
+        }
+    }
 }
 
 /// Match Git's rendered path to a filesystem path using the daemon's canonical path contract.
@@ -579,11 +679,8 @@ fn worktree_checkout_complete(
         Err(error) => return Err(GitCliError::Parse(error.to_string())),
     }
 
-    let worktree_argument = worktree.to_string_lossy().replace('\\', "/");
-    let index_tree = git.run_with_timeout(
-        ["-C", worktree_argument.as_str(), "write-tree"],
-        WORKTREE_ADD_TIMEOUT,
-    )?;
+    let index_tree =
+        git.run_with_timeout_in_worktree(worktree, ["write-tree"], WORKTREE_ADD_TIMEOUT)?;
     let index_tree = std::str::from_utf8(&index_tree.stdout)
         .map_err(|error| GitCliError::Parse(format!("index tree is not UTF-8: {error}")))?
         .trim();
@@ -594,14 +691,20 @@ fn worktree_checkout_complete(
         return Ok(false);
     }
 
-    let tracked = git.run_with_timeout(
-        [
-            "-C",
-            worktree_argument.as_str(),
-            "ls-files",
-            "--stage",
-            "-z",
-        ],
+    let symlinks = git.run_with_timeout_in_worktree(
+        worktree,
+        ["config", "--bool", "--default=true", "core.symlinks"],
+        WORKTREE_ADD_TIMEOUT,
+    )?;
+    let symlinks_enabled = std::str::from_utf8(&symlinks.stdout)
+        .map_err(|error| GitCliError::Parse(format!("core.symlinks is not UTF-8: {error}")))?
+        .trim()
+        .parse::<bool>()
+        .map_err(|error| GitCliError::Parse(format!("core.symlinks is not boolean: {error}")))?;
+
+    let tracked = git.run_with_timeout_in_worktree(
+        worktree,
+        ["ls-files", "--stage", "-z"],
         WORKTREE_ADD_TIMEOUT,
     )?;
     for entry in tracked
@@ -618,7 +721,7 @@ fn worktree_checkout_complete(
             .map_err(|error| GitCliError::Parse(format!("index metadata is not UTF-8: {error}")))?;
         let mut fields = header.split_ascii_whitespace();
         let mode = fields.next().unwrap_or_default();
-        let _object = fields
+        let object = fields
             .next()
             .ok_or_else(|| GitCliError::Parse("ls-files --stage record has no object id".into()))?;
         let stage = fields
@@ -650,9 +753,27 @@ fn worktree_checkout_complete(
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(GitCliError::Parse(error.to_string())),
         };
-        if (mode == "120000") != metadata.file_type().is_symlink()
-            || (mode != "120000" && !metadata.is_file())
-        {
+        if mode == "120000" {
+            if symlinks_enabled {
+                if !metadata.file_type().is_symlink() {
+                    return Ok(false);
+                }
+            } else {
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Ok(false);
+                }
+                let blob = git.run_with_timeout_in_worktree(
+                    worktree,
+                    ["cat-file", "blob", object],
+                    WORKTREE_ADD_TIMEOUT,
+                )?;
+                if fs::read(&full_path).map_err(|error| GitCliError::Parse(error.to_string()))?
+                    != blob.stdout
+                {
+                    return Ok(false);
+                }
+            }
+        } else if !metadata.is_file() {
             return Ok(false);
         }
     }

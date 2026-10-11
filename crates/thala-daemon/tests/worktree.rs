@@ -4,8 +4,9 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use common::worktree::{checkout, expected_build, intent, job, seed_intent, seeded_connection};
 use common::{daemon_config, TestRuntime};
@@ -30,6 +31,17 @@ fn event_kinds(
         .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+fn chown_test_tree(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        for entry in fs::read_dir(path)? {
+            chown_test_tree(&entry?.path(), uid, gid)?;
+        }
+    }
+    thala_daemon::platform::unix::set_owner(path, uid, gid)
+}
+
 fn create(
     runtime: &TestRuntime,
     connection: &rusqlite::Connection,
@@ -49,6 +61,54 @@ fn create(
         thala_domain::job::JobIsolation::SameUidOptIn,
         diagnostics,
         doctor,
+    )
+}
+
+fn worktree_diagnostic_context(
+    runtime: &TestRuntime,
+    target: &Path,
+    diagnostics: &[Diagnostic],
+    doctor: &[thala_domain::projection::DoctorEntry],
+) -> String {
+    let entries = match fs::read_dir(target) {
+        Ok(entries) => entries
+            .map(|entry| match entry {
+                Ok(entry) => format!(
+                    "{} ({:?})",
+                    entry.path().display(),
+                    entry.file_type().map(|kind| {
+                        if kind.is_dir() {
+                            "directory"
+                        } else if kind.is_symlink() {
+                            "symlink"
+                        } else {
+                            "file"
+                        }
+                    })
+                ),
+                Err(error) => format!("<directory entry error: {error}>"),
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => vec![format!("<{}>", error)],
+    };
+    let git = GitCli::open(runtime.repo_dir.clone());
+    let git_worktrees = git
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|git| git.worktree_list().map_err(|error| error.to_string()));
+    let target_git_probe = git.as_ref().map_err(ToString::to_string).and_then(|git| {
+        git.run_with_timeout_in_worktree(
+            target,
+            ["rev-parse", "--verify", "HEAD^{commit}"],
+            Duration::from_secs(3),
+        )
+        .map_err(|error| error.to_string())
+    });
+    format!(
+        "target={} canonical={:?} exists={} entries={entries:?}; git worktrees={git_worktrees:?}; target git probe={target_git_probe:?}; diagnostics={diagnostics:?}; doctor={doctor:?}",
+        target.display(),
+        target.canonicalize().ok(),
+        target.exists()
     )
 }
 
@@ -76,19 +136,32 @@ fn s17f_k1_intent_without_worktree_is_created_and_registered_once() {
         &mut diagnostics,
         &mut doctor,
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
 
     assert_eq!(digest, None);
-    assert!(target.join("README.md").is_file());
+    assert!(
+        target.join("README.md").is_file(),
+        "{}",
+        worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+    );
     let listed = GitCli::open(runtime.repo_dir.clone())
         .unwrap()
         .worktree_list()
         .unwrap();
-    assert!(listed.iter().any(|record| {
-        thala_daemon::worktree::worktree_path_matches(&record.path, &target)
-            && record.head.as_ref() == Some(&checkout)
-            && record.detached
-    }));
+    assert!(
+        listed.iter().any(|record| {
+            thala_daemon::worktree::worktree_path_matches(&record.path, &target)
+                && record.head.as_ref() == Some(&checkout)
+                && record.detached
+        }),
+        "{}",
+        worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+    );
     assert_eq!(
         event_kinds(&connection, &intent.id),
         ["intended", "created"]
@@ -103,7 +176,12 @@ fn s17f_k1_intent_without_worktree_is_created_and_registered_once() {
         &mut diagnostics,
         &mut doctor,
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "retry worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
     assert_eq!(
         event_kinds(&connection, &intent.id),
         ["intended", "created"],
@@ -187,7 +265,12 @@ fn s10_1_ship_candidate_worktree_uses_detached_temporary_ref() {
         &mut diagnostics,
         &mut doctor,
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "ShipCandidate worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
 
     let record = GitCli::open(runtime.repo_dir.clone())
         .unwrap()
@@ -195,12 +278,75 @@ fn s10_1_ship_candidate_worktree_uses_detached_temporary_ref() {
         .unwrap()
         .into_iter()
         .find(|record| thala_daemon::worktree::worktree_path_matches(&record.path, &target))
-        .expect("ShipCandidate worktree is registered with Git");
+        .unwrap_or_else(|| {
+            panic!(
+                "ShipCandidate worktree is registered with Git; {}",
+                worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+            )
+        });
     assert_eq!(record.head, Some(checkout));
     assert!(record.detached);
     assert!(record.branch.is_none());
     assert!(diagnostics.is_empty());
     assert!(doctor.is_empty());
+}
+
+#[test]
+fn git_timeout_drains_output_larger_than_pipe_capacity() {
+    let runtime = TestRuntime::new().unwrap();
+    let bulk = runtime.repo_dir.join("bulk-tracked");
+    fs::create_dir_all(&bulk).unwrap();
+    for index in 0..512 {
+        let name = format!("tracked-{index:04}-{}.txt", "long-path-component".repeat(3));
+        fs::write(bulk.join(name), b"tracked fixture\n").unwrap();
+    }
+    runtime.git_fixture(&["add", "bulk-tracked"]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "add large tracked fixture"])
+        .unwrap();
+
+    let output = GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .run_with_timeout(["ls-files", "--stage", "-z"], Duration::from_secs(5))
+        .unwrap();
+
+    assert!(output.status.success());
+    assert!(
+        output.stdout.len() > 8 * 1024,
+        "fixture must exceed the observed pipe capacity; bytes={}",
+        output.stdout.len()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_git_timeout_covers_output_pipe_held_after_git_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = TestRuntime::new().unwrap();
+    let git_bin = runtime.root.path().join("git-that-leaves-a-pipe-holder");
+    fs::write(
+        &git_bin,
+        b"#!/bin/sh\nprintf 'git stderr\\n' >&2\n(printf 'helper stderr\\n' >&2; sleep 2) &\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&git_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let git = GitCli {
+        repo_dir: runtime.repo_dir.clone(),
+        git_bin,
+    };
+    let started = Instant::now();
+
+    let result = git.run_with_timeout(["version"], Duration::from_millis(100));
+
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "pipe collection exceeded the command deadline: {:?}",
+        started.elapsed()
+    );
+    let error = result.expect_err("output pipes held after Git exits must still hit the deadline");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(error.to_string().contains("git stderr"), "{error}");
 }
 
 #[test]
@@ -380,10 +526,17 @@ fn s17f_worktree_intent_with_relative_root_creates_at_the_intended_path() {
         .tempdir_in(".")
         .unwrap();
     let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
-    let root = relative_root
-        .path()
+    let relative_root_path = relative_root.path().canonicalize().unwrap();
+    let root = relative_root_path
         .strip_prefix(&cwd)
-        .unwrap()
+        .unwrap_or_else(|error| {
+            panic!(
+                "relative fixture root must be on the current volume: root={} cwd={} error={error}; {}",
+                relative_root_path.display(),
+                cwd.display(),
+                worktree_diagnostic_context(&runtime, &relative_root_path, &[], &[])
+            )
+        })
         .join("worktrees");
     let root_text = root.to_string_lossy().into_owned();
     assert!(!Path::new(&root_text).is_absolute());
@@ -415,10 +568,19 @@ fn s17f_worktree_intent_with_relative_root_creates_at_the_intended_path() {
         &mut diagnostics,
         &mut doctor,
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "relative-root worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, Path::new(&intent.path), &diagnostics, &doctor)
+        )
+    });
 
     let target = Path::new(&intent.path);
-    assert!(target.join("README.md").is_file());
+    assert!(
+        target.join("README.md").is_file(),
+        "{}",
+        worktree_diagnostic_context(&runtime, target, &diagnostics, &doctor)
+    );
     assert!(GitCli::open(runtime.repo_dir.clone())
         .unwrap()
         .worktree_list()
@@ -700,12 +862,25 @@ fn s7_4_2_expected_build_writes_baseline_json_with_raw_bytes_digest() {
         &mut diagnostics,
         &mut doctor,
     )
-    .unwrap()
-    .expect("expected build requires a checkout baseline");
+    .unwrap_or_else(|error| {
+        panic!(
+            "baseline worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "expected build requires a checkout baseline; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
 
     let baseline: Vec<thala_domain::job::TrackedFileBaseline> =
         thala_daemon::envelope_io::read_json(runtime_dir.join("baseline.json")).unwrap();
-    assert_eq!(digest, Digest::of(&baseline));
+    assert_eq!(
+        digest,
+        thala_git::worktree::raw_bytes_digest(&serde_json::to_vec(&baseline).unwrap())
+    );
     let readme = baseline
         .iter()
         .find(|file| file.path == "README.md")
@@ -723,6 +898,84 @@ fn s7_4_2_expected_build_writes_baseline_json_with_raw_bytes_digest() {
             .mode,
         0o100755
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s17f_worktree_add_accepts_symlink_text_when_core_symlinks_is_false() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(Some(expected_build()));
+    fs::write(runtime.repo_dir.join("link-target.txt"), b"README.md").unwrap();
+    let link_blob = GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .run_with_timeout(
+            ["hash-object", "-w", "link-target.txt"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let link_blob = String::from_utf8(link_blob.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let link_entry = format!("120000,{link_blob},tracked-link");
+    runtime
+        .git_fixture(&["update-index", "--add", "--cacheinfo", &link_entry])
+        .unwrap();
+    runtime
+        .git_fixture(&["config", "core.symlinks", "false"])
+        .unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "record symbolic link"])
+        .unwrap();
+    let checkout = checkout(&runtime);
+    let target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let intent = intent(&job, &target);
+    let connection = seeded_connection(&job);
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+
+    let digest = create(
+        &runtime,
+        &connection,
+        &job,
+        &intent,
+        &checkout,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .unwrap()
+    .unwrap_or_else(|| {
+        panic!(
+            "core.symlinks=false checkout must verify as a link-text file; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    });
+
+    let link = target.join("tracked-link");
+    assert!(fs::metadata(&link).unwrap().is_file());
+    assert_eq!(fs::read(&link).unwrap(), b"README.md");
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let baseline: Vec<thala_domain::job::TrackedFileBaseline> =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("baseline.json")).unwrap();
+    let tracked_link = baseline
+        .iter()
+        .find(|file| file.path == "tracked-link")
+        .expect("link-text checkout must be represented in baseline.json");
+    assert_eq!(tracked_link.mode, 0o120000);
+    assert_eq!(
+        tracked_link.digest,
+        thala_git::worktree::raw_bytes_digest(b"README.md")
+    );
+    assert_eq!(
+        digest,
+        thala_git::worktree::raw_bytes_digest(&serde_json::to_vec(&baseline).unwrap())
+    );
+    assert!(diagnostics.is_empty());
+    assert!(doctor.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -886,6 +1139,86 @@ fn linux_s11_6_root_worktree_add_succeeds_on_job_owned_worktree() {
     );
     assert!(diagnostics.is_empty());
     assert!(doctor.is_empty());
+
+    let mut reentry_diagnostics = Vec::new();
+    let mut reentry_doctor = Vec::new();
+    thala_daemon::worktree::ensure_worktree_created(
+        &config,
+        &connection,
+        &job,
+        &intent,
+        &checkout,
+        thala_domain::job::JobIsolation::UidSeparated,
+        &mut reentry_diagnostics,
+        &mut reentry_doctor,
+    )
+    .unwrap();
+    assert_eq!(
+        event_kinds(&connection, &intent.id),
+        ["intended", "created"],
+        "K2 re-entry must not append a second Created event; {}",
+        worktree_diagnostic_context(&runtime, &target, &reentry_diagnostics, &reentry_doctor)
+    );
+    assert!(reentry_diagnostics.is_empty());
+    assert!(reentry_doctor.is_empty());
+
+    let recovered_job = common::worktree::job(None);
+    let recovered_target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(recovered_job.r#ref.job.as_ref())
+        .join(recovered_job.r#ref.attempt.to_string());
+    fs::create_dir_all(recovered_target.parent().unwrap()).unwrap();
+    let recovered_intent = common::worktree::intent(&recovered_job, &recovered_target);
+    let recovered_connection = seeded_connection(&recovered_job);
+    seed_intent(&recovered_connection, &recovered_intent);
+    let root_git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    root_git
+        .worktree_add(&recovered_target, &checkout, None)
+        .unwrap();
+    let recovered_admin = fs::read_to_string(recovered_target.join(".git"))
+        .unwrap()
+        .trim()
+        .strip_prefix("gitdir: ")
+        .unwrap()
+        .to_owned();
+    chown_test_tree(
+        &recovered_target,
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    )
+    .unwrap();
+    chown_test_tree(
+        Path::new(&recovered_admin),
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    )
+    .unwrap();
+    let mut recovery_diagnostics = Vec::new();
+    let mut recovery_doctor = Vec::new();
+    thala_daemon::worktree::ensure_worktree_created(
+        &config,
+        &recovered_connection,
+        &recovered_job,
+        &recovered_intent,
+        &checkout,
+        thala_domain::job::JobIsolation::UidSeparated,
+        &mut recovery_diagnostics,
+        &mut recovery_doctor,
+    )
+    .unwrap();
+    assert_eq!(
+        event_kinds(&recovered_connection, &recovered_intent.id),
+        ["intended", "created"],
+        "K2 recovery must verify a job-owned worktree before writing Created; {}",
+        worktree_diagnostic_context(
+            &runtime,
+            &recovered_target,
+            &recovery_diagnostics,
+            &recovery_doctor
+        )
+    );
+    assert!(recovery_diagnostics.is_empty());
+    assert!(recovery_doctor.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -990,14 +1323,26 @@ fn s9_6_baseline_fails_closed_when_tracked_tree_contains_gitlink() {
         &mut diagnostics,
         &mut doctor,
     )
-    .unwrap()
+    .unwrap_or_else(|error| {
+        panic!(
+            "gitlink worktree creation returned an error: {error}; {}",
+            worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
+        )
+    })
     .is_none());
     assert!(!runtime_dir.join("baseline.json").exists());
     assert_eq!(
         event_kinds(&connection, &intent.id),
-        ["intended", "created"]
+        ["intended", "created"],
+        "{}",
+        worktree_diagnostic_context(&runtime, &target, &diagnostics, &doctor)
     );
     assert!(doctor
         .iter()
         .any(|entry| entry.kind == DoctorKind::WorktreeAddFailed));
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeAddFailed
+            && entry.detail.contains("tracked tree 含 gitlink")
+            && entry.detail.contains("m3-wp5-r1-rulings (a)")
+    }));
 }

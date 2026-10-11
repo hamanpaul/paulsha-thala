@@ -4,7 +4,12 @@
 //! participate in a caller-owned transaction and never commit it.
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 use thala_domain::authorization::Authorization;
 use thala_domain::budget::{ledger_apply, Budget, BudgetOwner, LedgerEntry, LedgerError};
 use thala_domain::candidate::{
@@ -50,6 +55,9 @@ use thala_domain::worktree::{
 use crate::connection::StoreError;
 use crate::merge_queue;
 use crate::seq::next_seq;
+
+const IMMEDIATE_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+static BUSY_RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0x6a09_e667_f3bc_c909);
 
 /// Store outcome for atomic capacity checked dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,10 +114,124 @@ fn immediate<T>(
     connection: &rusqlite::Connection,
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    let tx = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-    let result = operation(&tx)?;
-    tx.commit()?;
-    Ok(result)
+    immediate_with_retry_timeout(connection, IMMEDIATE_RETRY_TIMEOUT, operation)
+}
+
+fn immediate_with_retry_timeout<T>(
+    connection: &rusqlite::Connection,
+    retry_timeout: Duration,
+    operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let configured_timeout_ms: i64 =
+        connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    let configured_timeout = Duration::from_millis(configured_timeout_ms.max(0) as u64);
+    let deadline = Instant::now() + retry_timeout;
+    let mut last_busy = None;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(error) = last_busy.take() {
+                connection.busy_timeout(configured_timeout)?;
+                return Err(StoreError::Sqlite(error));
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        connection.busy_timeout(configured_timeout.min(remaining))?;
+        match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
+            Ok(tx) => {
+                connection.busy_timeout(configured_timeout)?;
+                let result = operation(&tx)?;
+                tx.commit()?;
+                return Ok(result);
+            }
+            Err(error) if is_busy_or_locked(&error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    connection.busy_timeout(configured_timeout)?;
+                    return Err(StoreError::Sqlite(error));
+                }
+                last_busy = Some(error);
+                thread::sleep(busy_retry_delay().min(remaining));
+            }
+            Err(error) => {
+                connection.busy_timeout(configured_timeout)?;
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+fn is_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn busy_retry_delay() -> Duration {
+    let sequence = BUSY_RETRY_SEQUENCE.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    let mut hasher = DefaultHasher::new();
+    thread::current().id().hash(&mut hasher);
+    let mut value = sequence ^ hasher.finish();
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    Duration::from_millis(value % 8 + 1)
+}
+
+#[cfg(test)]
+mod immediate_retry_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn immediate_returns_busy_when_lock_outlasts_injected_deadline() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("busy-deadline.db");
+        drop(crate::connection::open_path(&path).expect("create state database"));
+        let holder = crate::connection::open_path(&path).expect("open lock holder");
+        let writer = crate::connection::open_path(&path).expect("open writer");
+        writer
+            .busy_timeout(Duration::from_millis(5))
+            .expect("set short SQLite busy timeout");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the SQLite write lock");
+
+        let operation_ran = std::cell::Cell::new(false);
+        let started = Instant::now();
+        let result = immediate_with_retry_timeout(&writer, Duration::from_millis(60), |_| {
+            operation_ran.set(true);
+            Ok(())
+        });
+
+        let error = result.expect_err("writer deadline should return the SQLite busy error");
+        assert!(
+            !operation_ran.get(),
+            "transaction body must not run without a lock"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(matches!(
+            error,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                    ..
+                },
+                _
+            ))
+        ));
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("release the SQLite write lock");
+    }
 }
 
 trait JsonValue {

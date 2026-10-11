@@ -14,15 +14,19 @@ fn fixture_only_entrypoints_not_called_outside_fixture_writer() {
     let mut files = Vec::new();
     collect_rust_files(&root, &mut files);
     for path in files {
-        let relative = path.strip_prefix(&root).unwrap().to_string_lossy();
+        let relative = path.strip_prefix(&root).unwrap();
         let source = fs::read_to_string(&path).unwrap();
         for entrypoint in fixture_only {
             if !source.contains(&format!("{entrypoint}(")) {
                 continue;
             }
-            let allowed = relative.ends_with("crates/thala-store/src/write.rs")
-                || relative.ends_with("crates/thala-testkit/src/fixture_writer.rs");
-            assert!(allowed, "{entrypoint} is called from {relative}");
+            let allowed = relative.ends_with(Path::new("crates/thala-store/src/write.rs"))
+                || relative.ends_with(Path::new("crates/thala-testkit/src/fixture_writer.rs"));
+            assert!(
+                allowed,
+                "{entrypoint} is called from {}",
+                relative.display()
+            );
         }
     }
 }

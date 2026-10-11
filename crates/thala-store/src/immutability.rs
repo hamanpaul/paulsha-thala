@@ -69,6 +69,7 @@ pub const IMMUTABLE_TRIGGERS: &[&str] = &[
     "isolated_snapshots_no_delete",
     "jobs_state_forward_only",
     "jobs_runtime_written_once",
+    "jobs_launch_pending_only_while_ready",
     "jobs_generation_immutable",
     "jobs_terminal_collected_requires_result",
 ];
@@ -92,4 +93,5 @@ pub const INSERT_GUARD_TRIGGERS: &[&str] = &[
     "worktree_cleanup_failures_requires_deleted",
     "decisions_origin_known",
     "git_operations_child_candidate_only_for_resync",
+    "notifications_kind_known",
 ];

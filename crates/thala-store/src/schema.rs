@@ -3,7 +3,7 @@
 //! `TABLES`／`TRIGGERS` 與 migrations 0001～0004 對應；migration 測試以名稱集合斷言兩者一致。
 //! 名稱依 SQL 檔案的出現順序排列。
 
-/// §12.1 表名（16 張）、§12.6 允許的小表（5 張）、M2 四表與 M3 八表，共 33 張。`sqlite_sequence` 不在此列。
+/// §12.1 表名（16 張）、§12.6 允許的小表（5 張）、M2 四表與 M3 九表，共 34 張。`sqlite_sequence` 不在此列。
 pub const TABLES: &[&str] = &[
     "sequence",
     "specs",
@@ -38,6 +38,7 @@ pub const TABLES: &[&str] = &[
     "launch_refusals",
     "isolated_snapshots",
     "worktree_cleanup_failures",
+    "scan_freshness",
 ];
 
 /// migrations 0001～0004 所有 `CREATE TRIGGER` 名稱（V1／V4／V5／V8／P4 守護 trigger）。
@@ -120,8 +121,10 @@ pub const TRIGGERS: &[&str] = &[
     "worktree_cleanup_failures_requires_deleted",
     "jobs_state_forward_only",
     "jobs_runtime_written_once",
+    "jobs_launch_pending_only_while_ready",
     "jobs_generation_immutable",
     "jobs_terminal_collected_requires_result",
     "decisions_origin_known",
     "git_operations_child_candidate_only_for_resync",
+    "notifications_kind_known",
 ];

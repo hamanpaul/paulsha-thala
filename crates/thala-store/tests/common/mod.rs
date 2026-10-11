@@ -10,6 +10,8 @@ use rusqlite::ffi::ErrorCode;
 use rusqlite::Connection;
 use thala_store::connection::open_in_memory;
 
+pub mod m3;
+
 pub const BASE_SEED: &str = r#"
 INSERT INTO specs(spec_id, version, content_json, content_digest, created_seq)
   VALUES ('spec-1', 1, '{}', 'd-spec', 1);

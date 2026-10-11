@@ -25,7 +25,7 @@
   "models": ["gpt-6-luna", "gpt-6-astra"],
   "model_aliases": [],
   "launch_argv": ["exec", "--json", "-m", "{model}", "--skip-git-repo-check", "{prompt}"],
-  "identity_pointer": null,
+  "identity_pointer": "codex-rollout:turn_context.payload.model",
   "skill_support": "unknown",
   "skill_usage_reporting": false,
   "credential_files": [".codex/auth.json"],

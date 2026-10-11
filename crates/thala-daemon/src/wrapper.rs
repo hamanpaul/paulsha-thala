@@ -176,7 +176,7 @@ pub fn run_wrapper(
                 "agy" => HarnessKind::Agy,
                 _ => return Err(invalid_input("launch agent model has unknown harness")),
             };
-            let _table = config
+            let table = config
                 .harness_tables
                 .iter()
                 .find(|table| table.harness == harness)
@@ -189,7 +189,7 @@ pub fn run_wrapper(
                         HarnessKind::Agy => "agy",
                     }
             });
-            let Some(adapter) = crate::agents::adapter_for(harness, fake_harness) else {
+            let Some(adapter) = crate::agents::adapter_for(harness, fake_harness, table) else {
                 let terminal = config_invalid_terminal(&launch);
                 crate::envelope_io::write_json_atomic(
                     runtime_dir.join("terminal.json"),

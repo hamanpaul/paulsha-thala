@@ -166,11 +166,6 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         return false;
     }
 
-    let forbidden: &[&str] = match table.harness {
-        HarnessKind::Codex => &["exec", "e", "review"],
-        HarnessKind::Claude => &["-p", "--print", "--prompt"],
-        HarnessKind::Agy => &["-p", "--print", "--prompt"],
-    };
     let launch_tokens = table
         .launch_argv
         .iter()
@@ -185,88 +180,102 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         let Some(argv) = table.commands.get(&kind) else {
             continue;
         };
-        if argv.is_empty() || argv.iter().any(|part| part.contains('{')) {
+        if !known_free_command_argv(table.harness, kind, argv)
+            || argv.is_empty()
+            || argv.iter().any(|part| part.contains('{'))
+        {
             return false;
         }
-        for part in argv {
-            let lower = part.to_ascii_lowercase();
-            let normalized = lower.split_once('=').map_or(lower.as_str(), |(key, _)| key);
-            if is_forbidden_flag(&lower, forbidden) || launch_tokens.contains(part) {
-                return false;
-            }
-            if forbidden.contains(&normalized) || !safe_free_argument(part) {
-                return false;
-            }
+        if argv.iter().any(|part| launch_tokens.contains(part)) {
+            return false;
         }
     }
     true
 }
 
-fn is_forbidden_flag(argument: &str, forbidden: &[&str]) -> bool {
-    forbidden.iter().any(|flag| {
-        argument == *flag
-            || (flag.starts_with('-')
-                && !flag.starts_with("--")
-                && argument.starts_with(flag)
-                && argument.len() > flag.len())
-    })
+fn known_free_command_argv(
+    harness: HarnessKind,
+    kind: HarnessCommandKind,
+    argv: &[String],
+) -> bool {
+    let expected: &[&str] = match (harness, kind) {
+        (_, HarnessCommandKind::Version) => &["--version"],
+        (HarnessKind::Codex, HarnessCommandKind::LoginStatus) => &["login", "status"],
+        (HarnessKind::Claude, HarnessCommandKind::LoginStatus) => &["auth", "status"],
+        (HarnessKind::Agy, HarnessCommandKind::LoginStatus)
+        | (_, HarnessCommandKind::FreeQuota) => return false,
+    };
+    argv.len() == expected.len()
+        && argv
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual == expected)
 }
 
-fn safe_free_argument(argument: &str) -> bool {
-    const SAFE_WORDS: [&str; 7] = [
-        "login", "status", "auth", "whoami", "usage", "limits", "version",
-    ];
-    if SAFE_WORDS.contains(&argument) {
-        return true;
-    }
-    let Some(value) = argument.strip_prefix('-') else {
-        return false;
-    };
-    if value.starts_with('-') {
-        let Some(value) = value.strip_prefix('-') else {
-            return false;
+pub(crate) fn expand_argv_templates(
+    argv: &[String],
+    replacements: &[(&str, &str)],
+) -> Result<Vec<String>, AgentError> {
+    argv.iter()
+        .map(|template| expand_argv_template(template, replacements))
+        .collect()
+}
+
+fn expand_argv_template(
+    template: &str,
+    replacements: &[(&str, &str)],
+) -> Result<String, AgentError> {
+    let mut expanded = String::with_capacity(template.len());
+    let mut remaining = template;
+    while let Some(open) = remaining.find('{') {
+        expanded.push_str(&remaining[..open]);
+        let tail = &remaining[open..];
+        let Some(close) = tail.find('}') else {
+            return Err(AgentError::UnknownPlaceholder(tail.to_owned()));
         };
-        if value.starts_with('-') {
-            return false;
-        }
-        safe_flag_body(value)
-    } else {
-        safe_flag_body(value)
+        let placeholder = &tail[..=close];
+        let Some((_, value)) = replacements
+            .iter()
+            .find(|(candidate, _)| *candidate == placeholder)
+        else {
+            return Err(AgentError::UnknownPlaceholder(placeholder.to_owned()));
+        };
+        expanded.push_str(value);
+        remaining = &tail[close + 1..];
     }
+    expanded.push_str(remaining);
+    Ok(expanded)
 }
 
-fn safe_flag_body(value: &str) -> bool {
-    let (key, setting) = value.split_once('=').unwrap_or((value, ""));
-    let Some(first) = key.chars().next() else {
-        return false;
-    };
-    first.is_ascii_alphanumeric()
-        && key
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
-        && (!value.contains('=') || !setting.is_empty())
-        && !setting.contains('=')
-        && setting.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '/' | '-')
-        })
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg(feature = "test-support")]
-struct FakeAgentAdapter(HarnessKind);
+struct FakeAgentAdapter(HarnessCommandTable);
 
-pub fn adapter_for(harness: HarnessKind, fake_harness: bool) -> Option<Box<dyn AgentPort>> {
+struct HarnessAdapter {
+    table: HarnessCommandTable,
+}
+
+pub fn adapter_for(
+    harness: HarnessKind,
+    fake_harness: bool,
+    table: &HarnessCommandTable,
+) -> Option<Box<dyn AgentPort>> {
+    if table.harness != harness || !harness_table_free_commands_valid(table) {
+        return None;
+    }
     #[cfg(feature = "test-support")]
     if fake_harness {
-        return Some(Box::new(FakeAgentAdapter(harness)));
+        return Some(Box::new(FakeAgentAdapter(table.clone())));
     }
     let _ = fake_harness;
-    Some(Box::new(harness))
+    Some(Box::new(HarnessAdapter {
+        table: table.clone(),
+    }))
 }
 
-impl AgentPort for HarnessKind {
+impl AgentPort for HarnessAdapter {
     fn harness(&self) -> HarnessKind {
-        *self
+        self.table.harness
     }
 
     fn discover(
@@ -274,7 +283,10 @@ impl AgentPort for HarnessKind {
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
     ) -> DiscoveryRecord {
-        match self {
+        if table != &self.table {
+            return crate::discovery::empty_discovery(self.table.harness);
+        }
+        match self.table.harness {
             HarnessKind::Codex => codex::discover(table, runner),
             HarnessKind::Claude => claude::discover(table, runner),
             HarnessKind::Agy => agy::discover(table, runner),
@@ -286,7 +298,7 @@ impl AgentPort for HarnessKind {
         launch: &LaunchRecord,
         prompt_file: &str,
     ) -> Result<Vec<String>, AgentError> {
-        match self {
+        match self.table.harness {
             HarnessKind::Codex => codex::launch_argv(launch, prompt_file),
             HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
             HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
@@ -294,18 +306,40 @@ impl AgentPort for HarnessKind {
     }
 
     fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
-        match self {
-            HarnessKind::Codex => codex::collect(stdout_path, stderr_path, payload_path),
-            HarnessKind::Claude => claude::collect(stdout_path, stderr_path, payload_path),
-            HarnessKind::Agy => agy::collect(stdout_path, stderr_path, payload_path),
-        }
+        let collected = match self.table.harness {
+            HarnessKind::Codex => codex::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
+            HarnessKind::Claude => claude::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
+            HarnessKind::Agy => agy::collect(
+                self.table.identity_pointer.as_deref(),
+                &self.table.markers,
+                &self.table.model_aliases,
+                stdout_path,
+                stderr_path,
+                payload_path,
+            ),
+        };
+        collected
     }
 }
 
 #[cfg(feature = "test-support")]
 impl AgentPort for FakeAgentAdapter {
     fn harness(&self) -> HarnessKind {
-        self.0
+        self.0.harness
     }
 
     fn discover(
@@ -313,6 +347,9 @@ impl AgentPort for FakeAgentAdapter {
         table: &HarnessCommandTable,
         runner: &dyn CommandRunPort,
     ) -> DiscoveryRecord {
+        if table != &self.0 {
+            return crate::discovery::empty_discovery(self.0.harness);
+        }
         let mut signals = BTreeSet::new();
         let mut version = None;
         let mut cli_present = true;
@@ -387,26 +424,7 @@ impl AgentPort for FakeAgentAdapter {
             ("{skills}", launch.skill_mount.as_str()),
             ("{payload}", "payload.json"),
         ];
-        launch
-            .argv
-            .iter()
-            .map(|argument| {
-                let mut result = argument.clone();
-                for (placeholder, value) in replacements {
-                    result = result.replace(placeholder, value);
-                }
-                if let Some(start) = result.find('{') {
-                    return Err(AgentError::UnknownPlaceholder(
-                        result[start..]
-                            .split('}')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    ));
-                }
-                Ok(result)
-            })
-            .collect()
+        expand_argv_templates(&launch.argv, &replacements)
     }
 
     fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {

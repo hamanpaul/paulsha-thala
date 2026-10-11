@@ -4,7 +4,6 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +51,27 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
         .commands
         .insert(HarnessCommandKind::LoginStatus, vec!["hello".into()]);
     assert!(!harness_table_free_commands_valid(&free_text));
+
+    let mut claude = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Claude)
+        .unwrap();
+    for argv in [
+        vec!["-cp".into(), "usage".into()],
+        vec!["-pusage".into()],
+        vec!["--print=usage".into()],
+        vec!["--output-format=json".into()],
+    ] {
+        claude
+            .commands
+            .insert(HarnessCommandKind::LoginStatus, argv);
+        assert!(
+            !harness_table_free_commands_valid(&claude),
+            "unsafe free command was accepted: {:?}",
+            claude.commands.get(&HarnessCommandKind::LoginStatus)
+        );
+    }
 }
 
 #[test]
@@ -95,13 +115,37 @@ fn s8_2_adapters_expand_prompt_file_contents_into_paid_launch_argv() {
                 .unwrap_or_else(|| "agy-model".into()),
         };
 
-        let argv = adapter_for(table.harness, false)
+        let argv = adapter_for(table.harness, false, &table)
             .unwrap()
             .launch_argv(&launch, &prompt_file)
             .unwrap();
         assert_eq!(argv.last().map(String::as_str), Some(prompt));
         assert!(!argv.iter().any(|argument| argument == &prompt_file));
     }
+}
+
+#[test]
+fn s8_2_prompt_placeholder_preserves_json_code_and_literal_home_text() {
+    let runtime = TestRuntime::new().unwrap();
+    let prompt = "Return {\"ok\":true}; keep {home} and Rust {value} literal.";
+    let prompt_path = runtime.root.path().join("prompt.json");
+    fs::write(&prompt_path, prompt).unwrap();
+    let table = harness_tables().unwrap().remove(0);
+    let mut launch = launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        table.launch_argv.clone(),
+        BTreeMap::new(),
+        None,
+    );
+    launch.argv = table.launch_argv.clone();
+
+    let argv = adapter_for(table.harness, false, &table)
+        .unwrap()
+        .launch_argv(&launch, &prompt_path.to_string_lossy())
+        .unwrap();
+
+    assert_eq!(argv.last().map(String::as_str), Some(prompt));
 }
 
 struct CountingRunner(AtomicUsize);
@@ -132,9 +176,8 @@ fn s11_12_table_outside_command_refused() {
         vec!["exec".into(), "ping".into()],
     );
     let runner = CountingRunner(AtomicUsize::new(0));
-    let adapter = adapter_for(table.harness, false).unwrap();
-    let result = adapter.discover(&table, &runner);
-    assert!(!result.cli_present);
+    let adapter = adapter_for(table.harness, false, &table);
+    assert!(adapter.is_none());
     assert_eq!(runner.0.load(Ordering::SeqCst), 0);
 }
 
@@ -191,7 +234,7 @@ fn s11_12_discover_reports_six_fields_per_harness() {
     let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let runtime = TestRuntime::new().unwrap();
     let records =
-        run_fake_discovery(&runtime, &json!({"login_status":"{\"loggedIn\":true}"}), 3).unwrap();
+        run_fake_discovery(&runtime, &json!({"login_status":"{\"loggedIn\":true}"}), 2).unwrap();
     let tables = harness_tables().unwrap();
     assert_eq!(records.len(), 3);
     for record in &records {
@@ -228,12 +271,17 @@ fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
         "discovery_gate_timeout_ms": 20_000
     });
     let tables = harness_tables().unwrap();
+    let toolchain_executables = common::daemon_config(&runtime)
+        .unwrap()
+        .toolchain_executables;
     let environment = fake_discovery_environment(&runtime, &scenario).unwrap();
     let first = thala_daemon::discovery::queue_discovery(
         tables.clone(),
         runtime.harness_executables.clone(),
         environment.clone(),
         runtime.paths.credential_source_home.clone(),
+        runtime.paths.state_dir.clone(),
+        toolchain_executables.clone(),
         2,
     );
     let second = thala_daemon::discovery::queue_discovery(
@@ -241,6 +289,8 @@ fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
         runtime.harness_executables.clone(),
         environment,
         runtime.paths.credential_source_home.clone(),
+        runtime.paths.state_dir.clone(),
+        toolchain_executables,
         2,
     );
 
@@ -286,12 +336,15 @@ fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
 
 #[test]
 fn c5_claude_identity_and_retry_after_come_from_native_stdout_only() {
-    let runtime = TestRuntime::new().unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let stream = [
+        json!({"type":"system","subtype":"init","model":"configured-model"}),
+        json!({"type":"assistant","parent_tool_use_id":"toolu_subagent","message":{"model":"claude-sonnet-4-6"}}),
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":now - 1}}),
+        json!({"type":"assistant","message":{"model":"claude-haiku-5-5"}}),
         json!({"type":"assistant","message":{"model":"claude-haiku-5-5"}}),
         json!({"type":"rate_limit_event","rate_limit_info":{"status":"blocked","resetsAt":now + 120}}),
     ]
@@ -299,38 +352,7 @@ fn c5_claude_identity_and_retry_after_come_from_native_stdout_only() {
     .map(serde_json::Value::to_string)
     .collect::<Vec<_>>()
     .join("\n");
-    let scenario = json!({
-        "stdout": stream,
-        "payload": {"observed_agent_model":{"harness":"codex","model":"payload-spoof"}}
-    });
-    let scenario_path = runtime.write_scenario(&scenario).unwrap();
-    let environment = runtime.fake_harness_env("claude", &scenario_path).unwrap();
-    let executable = &runtime.harness_executables[&HarnessKind::Claude];
-    let output = Command::new(executable)
-        .args([
-            "-p",
-            "--model",
-            "claude-haiku-5-5",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ])
-        .env_clear()
-        .envs(environment)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let stdout_path = runtime.root.path().join("native.stdout");
-    let stderr_path = runtime.root.path().join("native.stderr");
-    let payload_path = runtime.root.path().join("home/payload.json");
-    fs::write(&stdout_path, output.stdout).unwrap();
-    fs::write(&stderr_path, output.stderr).unwrap();
-    let collected = adapter_for(HarnessKind::Claude, false).unwrap().collect(
-        &stdout_path.to_string_lossy(),
-        &stderr_path.to_string_lossy(),
-        &payload_path.to_string_lossy(),
-    );
+    let collected = collect_protocol_fixture(HarnessKind::Claude, &stream, "{}");
     assert_eq!(
         collected.observed_agent_model,
         Some(AgentModel {
@@ -359,6 +381,7 @@ fn s7_6_known_failure_marker_examples_are_classified() {
         (HarnessKind::Codex, "HTTP 400", FailureMarker::ConfigInvalid),
         (HarnessKind::Agy, "HTTP 403", FailureMarker::AuthRequired),
     ];
+    let tables = harness_tables().unwrap();
     for (index, (harness, stderr, marker)) in cases.into_iter().enumerate() {
         let stdout_path = runtime.root.path().join(format!("marker-{index}.stdout"));
         let stderr_path = runtime.root.path().join(format!("marker-{index}.stderr"));
@@ -367,7 +390,11 @@ fn s7_6_known_failure_marker_examples_are_classified() {
         fs::write(&stderr_path, stderr).unwrap();
         fs::write(&payload_path, b"{}").unwrap();
 
-        let collected = adapter_for(harness, false).unwrap().collect(
+        let table = tables
+            .iter()
+            .find(|table| table.harness == harness)
+            .unwrap();
+        let collected = adapter_for(harness, false, table).unwrap().collect(
             &stdout_path.to_string_lossy(),
             &stderr_path.to_string_lossy(),
             &payload_path.to_string_lossy(),
@@ -389,19 +416,178 @@ fn c5_codex_model_is_unobservable_when_native_stdout_has_no_model_field() {
         "{\"observed_agent_model\":{\"harness\":\"codex\",\"model\":\"payload-spoof\"}}",
     )
     .unwrap();
-    let collected = adapter_for(HarnessKind::Codex, false).unwrap().collect(
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .unwrap();
+    let collected = adapter_for(HarnessKind::Codex, false, &table)
+        .unwrap()
+        .collect(
+            &stdout_path.to_string_lossy(),
+            &stderr_path.to_string_lossy(),
+            &payload_path.to_string_lossy(),
+        );
+    assert_eq!(collected.observed_agent_model, None);
+}
+
+#[test]
+fn c5_claude_subagent_and_conflicting_main_models_are_unobservable() {
+    let stream = [
+        json!({"type":"assistant","parent_tool_use_id":"toolu_subagent","message":{"model":"claude-sonnet-4-6"}}),
+        json!({"type":"assistant","message":{"model":"claude-haiku-5-5"}}),
+        json!({"type":"assistant","message":{"model":"claude-sonnet-4-6"}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    assert_eq!(
+        collect_protocol_fixture(HarnessKind::Claude, &stream, "{}").observed_agent_model,
+        None,
+        "all main-loop assistant messages must agree"
+    );
+}
+
+#[test]
+fn s17_2_logged_out_discovery_expires_and_merges_safely() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let logged_out_records =
+        run_fake_discovery(&runtime, &json!({"login_status":"Logged out"}), 2).unwrap();
+    let logged_out = logged_out_records
+        .into_iter()
+        .find(|record| record.harness == HarnessKind::Codex)
+        .unwrap();
+    assert_eq!(
+        logged_out.login_failure_valid_until_unix,
+        Some(logged_out.observed_unix + 3600)
+    );
+
+    let unknown_records = run_fake_discovery(
+        &runtime,
+        &json!({"login_status":"unparseable login output"}),
+        2,
+    )
+    .unwrap();
+    let unknown = unknown_records
+        .into_iter()
+        .find(|record| record.harness == HarnessKind::Codex)
+        .unwrap();
+    let merged = merge_discovery(Some(&logged_out), unknown, logged_out.observed_unix + 1);
+    assert_eq!(merged.login, LoginState::LoggedOut);
+    assert!(thala_daemon::discovery::rediscovery_due(
+        std::slice::from_ref(&merged),
+        &[],
+        logged_out.observed_unix + 3599,
+    )
+    .is_empty());
+    assert_eq!(
+        thala_daemon::discovery::rediscovery_due(
+            std::slice::from_ref(&merged),
+            &[],
+            logged_out.observed_unix + 3600,
+        ),
+        vec![HarnessKind::Codex]
+    );
+
+    let logged_in_records =
+        run_fake_discovery(&runtime, &json!({"login_status":"Logged in"}), 2).unwrap();
+    let logged_in = logged_in_records
+        .into_iter()
+        .find(|record| record.harness == HarnessKind::Codex)
+        .unwrap();
+    let merged = merge_discovery(Some(&merged), logged_in, merged.observed_unix + 2);
+    assert_eq!(merged.login, LoginState::LoggedIn);
+    assert_eq!(merged.login_failure_valid_until_unix, None);
+}
+
+#[test]
+fn s11_12_discovery_repeated_requests_are_coalesced_and_all_waiters_complete() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let gate = runtime.root.path().join("coalesced-discovery-gate");
+    let log_dir = runtime.root.path().join("coalesced-discovery-log");
+    let scenario = json!({
+        "discovery_gate_dir": gate.to_string_lossy(),
+        "discovery_gate_timeout_ms": 20_000,
+        "discovery_log_per_invocation": true,
+        "discovery_log_dir": log_dir.to_string_lossy()
+    });
+    let environment = fake_discovery_environment(&runtime, &scenario).unwrap();
+    let toolchain_executables = common::daemon_config(&runtime)
+        .unwrap()
+        .toolchain_executables;
+    let codex = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .unwrap();
+    let mut waiters = Vec::new();
+    for _ in 0..40 {
+        waiters.push(thala_daemon::discovery::queue_discovery(
+            vec![codex.clone()],
+            runtime.harness_executables.clone(),
+            environment.clone(),
+            runtime.paths.credential_source_home.clone(),
+            runtime.paths.state_dir.clone(),
+            toolchain_executables.clone(),
+            2,
+        ));
+    }
+    assert!(poll_until(Duration::from_secs(10), || {
+        fs::read_dir(&gate).ok().into_iter().flatten().any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().ends_with(".started"))
+        })
+    }));
+    fs::write(gate.join("release"), b"release").unwrap();
+
+    for waiter in waiters {
+        assert_eq!(
+            waiter
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .harness,
+            HarnessKind::Codex
+        );
+        assert!(
+            waiter.try_recv().is_err(),
+            "one request returned duplicate results"
+        );
+    }
+    assert_eq!(argv_log(&runtime).unwrap().len(), 2);
+}
+
+fn collect_protocol_fixture(
+    harness: HarnessKind,
+    stdout: &str,
+    payload: &str,
+) -> thala_daemon::agents::CollectedFacts {
+    let runtime = TestRuntime::new().unwrap();
+    let stdout_path = runtime.root.path().join("protocol.stdout");
+    let stderr_path = runtime.root.path().join("protocol.stderr");
+    let payload_path = runtime.root.path().join("protocol.payload");
+    fs::write(&stdout_path, stdout).unwrap();
+    fs::write(&stderr_path, b"").unwrap();
+    fs::write(&payload_path, payload).unwrap();
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == harness)
+        .unwrap();
+    adapter_for(harness, false, &table).unwrap().collect(
         &stdout_path.to_string_lossy(),
         &stderr_path.to_string_lossy(),
         &payload_path.to_string_lossy(),
-    );
-    assert_eq!(collected.observed_agent_model, None);
+    )
 }
 
 #[test]
 fn s9_1_discover_skill_support_gates_eligibility() {
     let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let runtime = TestRuntime::new().unwrap();
-    let records = run_fake_discovery(&runtime, &json!({}), 3).unwrap();
+    let records = run_fake_discovery(&runtime, &json!({}), 2).unwrap();
     let tables = harness_tables().unwrap();
     for table in &tables {
         let record = records

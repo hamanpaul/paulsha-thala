@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +21,13 @@ fn run() -> io::Result<i32> {
     if let Some(seconds) = std::env::var_os("THALA_FAKE_CHILD")
         .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
     {
+        if let Some(release_file) = std::env::var_os("THALA_FAKE_CHILD_RELEASE_FILE") {
+            let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
+            while Instant::now() < deadline && !PathBuf::from(&release_file).exists() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return Ok(0);
+        }
         let levels = std::env::var("THALA_FAKE_DESCENDANT_LEVELS")
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
@@ -61,6 +68,12 @@ fn run() -> io::Result<i32> {
     }
 
     if launch {
+        if harness == "codex" {
+            if let Some(thread_id) = scenario.get("codex_thread_id").and_then(Value::as_str) {
+                println!("{}", json!({"type":"thread.started","thread_id":thread_id}));
+                write_codex_rollout(&scenario, &home_for_fake_harness()?, thread_id)?;
+            }
+        }
         if scenario.get("payload").is_some()
             || scenario.get("model").is_some()
             || scenario.get("used_skills").is_some()
@@ -135,6 +148,36 @@ fn run() -> io::Result<i32> {
     }
 
     if !launch {
+        if let Some(seconds) = scenario
+            .get("spawn_inherited_pipe_child_secs")
+            .and_then(Value::as_u64)
+        {
+            let pid_file = scenario
+                .get("inherited_pipe_child_pid_file")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "inherited pipe child pid file is required",
+                    )
+                })?;
+            let release_file = scenario
+                .get("inherited_pipe_child_release_file")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "inherited pipe child release file is required",
+                    )
+                })?;
+            let child = Command::new(std::env::current_exe()?)
+                .env("THALA_FAKE_CHILD", seconds.to_string())
+                .env("THALA_FAKE_CHILD_RELEASE_FILE", release_file)
+                .stdin(std::process::Stdio::null())
+                .spawn()?;
+            fs::write(pid_file, child.id().to_string())?;
+        }
         wait_at_discovery_gate(&scenario, &harness, &argv)?;
         let output = match command {
             "--version" | "version" => scenario
@@ -191,6 +234,71 @@ fn run() -> io::Result<i32> {
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
+fn home_for_fake_harness() -> io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "job HOME is not set"))
+}
+
+fn write_codex_rollout(scenario: &Value, home: &Path, thread_id: &str) -> io::Result<()> {
+    if scenario
+        .get("codex_rollout_missing")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Ok(());
+    }
+    let mut safe_thread_id = thread_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if safe_thread_id.is_empty() {
+        safe_thread_id.push_str("empty");
+    }
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    let sessions = codex_home.join("sessions/2026/10/12");
+    fs::create_dir_all(&sessions)?;
+    let models = scenario
+        .get("codex_rollout_models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| {
+            vec![scenario
+                .get("model")
+                .cloned()
+                .unwrap_or_else(|| Value::String("gpt-6-luna".into()))]
+        });
+    let mut contents = Vec::new();
+    for model in models {
+        contents.push(json!({"type":"turn_context","payload":{"model":model}}).to_string());
+    }
+    let contents = contents.join("\n");
+    fs::write(
+        sessions.join(format!("rollout-fake-{safe_thread_id}.jsonl")),
+        &contents,
+    )?;
+    if scenario
+        .get("codex_rollout_duplicate")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        fs::write(
+            sessions.join(format!("rollout-copy-{safe_thread_id}.jsonl")),
+            contents,
+        )?;
+    }
+    Ok(())
 }
 
 fn wait_at_discovery_gate(scenario: &Value, harness: &str, argv: &[String]) -> io::Result<()> {

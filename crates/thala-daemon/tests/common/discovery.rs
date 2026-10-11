@@ -32,11 +32,14 @@ pub fn run_fake_discovery(
     scenario: &Value,
     concurrency: u32,
 ) -> io::Result<Vec<DiscoveryRecord>> {
+    let config = super::daemon_config(runtime)?;
     let receiver = thala_daemon::discovery::queue_discovery(
         harness_tables()?,
         runtime.harness_executables.clone(),
         fake_discovery_environment(runtime, scenario)?,
         runtime.paths.credential_source_home.clone(),
+        runtime.paths.state_dir.clone(),
+        config.toolchain_executables,
         concurrency,
     );
     let deadline = Instant::now() + Duration::from_secs(30);

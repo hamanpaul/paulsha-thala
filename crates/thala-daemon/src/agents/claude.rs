@@ -1,4 +1,4 @@
-use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+use thala_domain::agent::{DiscoveryRecord, FailureMarker, HarnessKind, LoginState};
 use thala_domain::job::LaunchRecord;
 
 use super::{AgentError, CollectedFacts, CommandRunPort, HarnessCommandTable};
@@ -17,10 +17,19 @@ pub(super) fn launch_argv(
     crate::discovery::expand_launch_argv(launch, prompt_file)
 }
 
-pub(super) fn collect(stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
+pub(super) fn collect(
+    identity_pointer: Option<&str>,
+    markers: &[(String, FailureMarker)],
+    model_aliases: &[(String, String)],
+    stdout_path: &str,
+    stderr_path: &str,
+    payload_path: &str,
+) -> CollectedFacts {
     crate::discovery::collect_for_harness(
         HarnessKind::Claude,
-        Some("assistant:/message/model"),
+        identity_pointer,
+        markers,
+        model_aliases,
         stdout_path,
         stderr_path,
         payload_path,

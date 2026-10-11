@@ -1281,7 +1281,13 @@ fn set_tree_owner_mode(
         {
             let entry =
                 entry.map_err(|error| root_mode_operation_error("read_dir entry", path, error))?;
-            set_tree_owner_mode(&entry.path(), uid, gid, directory_mode, file_mode)?;
+            // readdir 列出之後才消失的子項目（例如 git 背景維護的 lock 檔）已無需設定，略過；
+            // 其他錯誤照常回報。呼叫端指定的 path 本身仍須存在（見函式開頭的 inspect）。
+            match set_tree_owner_mode(&entry.path(), uid, gid, directory_mode, file_mode) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
@@ -1306,6 +1312,21 @@ impl RepoFixture {
             global_config,
             xdg_config,
             &["init", "--quiet", "--initial-branch=main"],
+        )?;
+        // 關閉 git 自動 gc／maintenance：否則 commit 會在背景建立又刪除
+        // .git/objects/maintenance.lock，與 root 模式的遞迴 chown 競態。設定寫入此 repo 的
+        // .git/config，不碰使用者全域設定。
+        fixture.git(
+            home,
+            global_config,
+            xdg_config,
+            &["config", "--local", "gc.auto", "0"],
+        )?;
+        fixture.git(
+            home,
+            global_config,
+            xdg_config,
+            &["config", "--local", "maintenance.auto", "false"],
         )?;
         fixture.git(
             home,

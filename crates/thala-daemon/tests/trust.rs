@@ -836,6 +836,63 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             "{case}\n{}",
             common::gate_diagnostics(&runtime_dir)
         );
+        if case == "git-native-child" || case == "python-child" {
+            let evidence: serde_json::Value =
+                thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json"))
+                    .unwrap();
+            let observation = &evidence["observation"];
+            let events = observation["child_events"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{case}: child_events missing\n{evidence:#}"));
+            let event_diagnostics = serde_json::to_string_pretty(events).unwrap();
+            if let (Some(popen), Some(create_process)) = (
+                events
+                    .iter()
+                    .find(|event| event["audit_event"] == "subprocess.Popen"),
+                events
+                    .iter()
+                    .find(|event| event["audit_event"] == "_winapi.CreateProcess"),
+            ) {
+                assert_eq!(
+                    popen["decision_id"], create_process["decision_id"],
+                    "Popen and CreateProcess for one child must share one decision: {event_diagnostics}"
+                );
+                assert_eq!(
+                    popen["aggregate_python_child"], create_process["aggregate_python_child"],
+                    "paired audit events must not overwrite the aggregate: {event_diagnostics}"
+                );
+            }
+            if case == "git-native-child" {
+                assert_eq!(
+                    observation["python_child_spawned"],
+                    false,
+                    "native git child was classified as Python; events={event_diagnostics}\n{}",
+                    common::gate_diagnostics(&runtime_dir)
+                );
+                assert!(
+                    events.iter().any(|event| {
+                        event["classification"] == "native"
+                            && event["resolved_executable"].as_str().is_some()
+                    }),
+                    "git child has no native event with a resolved executable: {event_diagnostics}\n{}",
+                    common::gate_diagnostics(&runtime_dir)
+                );
+            } else {
+                assert_eq!(
+                    observation["python_child_spawned"],
+                    true,
+                    "Python child was not classified as Python; events={event_diagnostics}\n{}",
+                    common::gate_diagnostics(&runtime_dir)
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event["classification"] == "python"),
+                    "no event explains the Python-child result: {event_diagnostics}\n{}",
+                    common::gate_diagnostics(&runtime_dir)
+                );
+            }
+        }
         if case == "no-evidence" {
             let evidence: serde_json::Value =
                 thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json"))

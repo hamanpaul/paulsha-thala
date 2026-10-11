@@ -24,12 +24,12 @@ type GateRunResult = (
 );
 type ParsedRequiredEnvironment = (Vec<(String, String)>, Vec<String>);
 const WORKTREE_BOOTSTRAP: &str = r#"
-import importlib.util, json, os, runpy, sys, traceback
+import importlib.util, json, os, re, runpy, sys, traceback
 entry = os.path.realpath(sys.argv[1])
 entry_args = sys.argv[2:]
 packages = json.loads(os.environ.get('THALA_GATE_PACKAGES', '[]'))
 worktree = os.path.realpath(os.environ['THALA_GATE_WORKTREE'])
-child = {'python': False}
+child = {'python': False, 'events': [], 'decisions': {}, 'next_decision': 0}
 diagnostic = {}
 def _first(value):
     if isinstance(value, (list, tuple)):
@@ -47,6 +47,14 @@ def _event_env(value):
         return {os.fsdecode(key): os.fsdecode(item) for key, item in value.items()}
     except Exception:
         return None
+def _safe_repr(value):
+    text = repr(value)
+    text = re.sub(
+        r'(?i)(--?(?:access[-_])?(?:token|password|secret|api[-_]?key|authorization|credential)(?:=|\s+))("[^"]*"|\'[^\']*\'|[^\s,;]+)',
+        r'\1<redacted>', text)
+    return re.sub(
+        r'(?i)(authorization\s*[:=]\s*)("[^"]*"|\'[^\']*\'|[^\s,;]+)',
+        r'\1<redacted>', text)
 def _env_value(env, key):
     if os.name == 'nt':
         for name, value in env.items():
@@ -78,29 +86,32 @@ def _resolve(value, env, cwd):
         if os.path.isfile(path) and (os.name == 'nt' or os.access(path, os.X_OK)):
             return os.path.realpath(path)
     return None
-def _is_python(value, env=None, cwd=None):
+def _classify_executable(value, env, cwd):
     value = _first(value)
     if not value:
-        return True
+        return None, 'python', 'missing executable identity; fail closed'
     base = os.path.basename(value).lower()
-    if base.startswith(('python', 'pypy')) or base == 'py.exe':
-        return True
+    if base.endswith('.exe'):
+        base = base[:-4]
+    if base.startswith(('python', 'pythonw', 'pypy')) or base == 'py':
+        return _resolve(value, env, cwd), 'python', 'executable basename identifies a Python interpreter'
+    if base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'pwsh', 'powershell'):
+        return _resolve(value, env, cwd), 'shell', 'executable basename identifies a command shell'
     path = _resolve(value, env, cwd)
     if path is None:
-        return True
+        return None, 'python', 'executable did not resolve with the event PATH; fail closed'
+    if os.path.normcase(path) == os.path.normcase(os.path.realpath(sys.executable)):
+        return path, 'python', 'resolved executable is the running Python interpreter'
     try:
-        if os.path.normcase(path) == os.path.normcase(os.path.realpath(sys.executable)):
-            return True
         if os.name == 'nt':
             resolved_base = os.path.basename(path).lower()
-            if resolved_base == 'py.exe' or (
-                resolved_base.endswith('.exe')
-                and resolved_base.startswith(('python', 'pythonw', 'pypy'))
-            ):
-                return True
+            if resolved_base.endswith('.exe'):
+                resolved_base = resolved_base[:-4]
+            if resolved_base.startswith(('python', 'pythonw', 'pypy')) or resolved_base == 'py':
+                return path, 'python', 'resolved executable basename identifies a Python interpreter'
             with open(path, 'rb') as stream:
                 if stream.read(2) == b'MZ':
-                    return False
+                    return path, 'native', 'resolved Windows PE executable is not Python by path'
         with open(path, 'rb') as stream:
             first = stream.readline(4096).decode('utf-8', 'replace').strip()
         if first.startswith('#!'):
@@ -110,48 +121,140 @@ def _is_python(value, env=None, cwd=None):
                 words = [word for word in words[1:] if word not in ('-S', '-u', '--ignore-environment')]
                 interpreter = os.path.basename(words[0]).lower() if words else ''
             if interpreter.startswith(('python', 'pypy')):
-                return True
-    except OSError:
-        return True
-    return False
-def _is_shell(value, env=None, cwd=None):
-    value = _first(value)
-    if not value:
-        return True
-    path = _resolve(value, env, cwd)
-    base = os.path.basename(path or value).lower()
-    if base.endswith('.exe'):
-        base = base[:-4]
-    return base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'pwsh', 'powershell')
-def _observe_spawn(executable, argv, cwd, env):
+                return path, 'python', 'resolved script shebang identifies a Python interpreter'
+    except OSError as error:
+        return path, 'python', 'executable could not be inspected ({})'.format(error)
+    return path, 'native', 'resolved executable is neither Python nor a shell'
+def _windows_command_line_first_token(command_line):
+    if not isinstance(command_line, str) or not command_line:
+        return None, 'CommandLineToArgvW received no string command line'
+    try:
+        import ctypes
+        argc = ctypes.c_int()
+        shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+        parse = shell32.CommandLineToArgvW
+        parse.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+        parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        argv = parse(command_line, ctypes.byref(argc))
+        if not argv:
+            return None, 'CommandLineToArgvW failed with {}'.format(ctypes.get_last_error())
+        try:
+            return (argv[0] if argc.value else None), 'CommandLineToArgvW'
+        finally:
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            local_free = kernel32.LocalFree
+            local_free.argtypes = [ctypes.c_void_p]
+            local_free.restype = ctypes.c_void_p
+            local_free(ctypes.cast(argv, ctypes.c_void_p))
+    except Exception as error:
+        return None, 'CommandLineToArgvW failed: {}'.format(error)
+def _same_spawn(left, right):
+    if not left or not right:
+        return False
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
+def _record_spawn(event, raw_arguments, raw_executable, candidate, env, cwd,
+                  parser=None, command_line_first_token=None, decision_id=None,
+                  paired_event=None):
     child_env = _event_env(env)
-    candidate = executable if executable is not None else argv
-    if _is_python(candidate, child_env, cwd) or _is_shell(candidate, child_env, cwd):
-        child['python'] = True
+    resolved, classification, reason = _classify_executable(candidate, child_env, cwd)
+    if decision_id is None:
+        child['next_decision'] += 1
+        decision_id = 'spawn-{}'.format(child['next_decision'])
+    possible_python = classification != 'native'
+    previous = child['decisions'].get(decision_id, False)
+    aggregate_python = previous or possible_python
+    child['decisions'][decision_id] = aggregate_python
+    child['python'] = child['python'] or aggregate_python
+    record = {
+        'audit_event': event,
+        'raw_arguments': _safe_repr(raw_arguments),
+        'raw_executable': _safe_repr(raw_executable),
+        'parsed_executable': _first(candidate),
+        'resolved_executable': resolved,
+        'classification': classification,
+        'reason': reason,
+        'command_line_parser': parser,
+        'command_line_first_token': command_line_first_token,
+        'decision_id': decision_id,
+        'paired_event': paired_event,
+        'aggregate_python_child': aggregate_python,
+    }
+    child['events'].append(record)
+    return record
 def _audit(event, args):
     if event in ('os.fork', 'os.forkpty', 'os.system'):
+        reason = 'fork/system audit event is treated as a possible Python or shell child'
+        child['next_decision'] += 1
+        decision_id = 'spawn-{}'.format(child['next_decision'])
+        child['decisions'][decision_id] = True
         child['python'] = True
+        child['events'].append({
+            'audit_event': event,
+            'raw_arguments': _safe_repr(args),
+            'raw_executable': None,
+            'parsed_executable': None,
+            'resolved_executable': None,
+            'classification': 'shell' if event == 'os.system' else 'python',
+            'reason': reason,
+            'command_line_parser': None,
+            'command_line_first_token': None,
+            'decision_id': decision_id,
+            'paired_event': None,
+            'aggregate_python_child': True,
+        })
     elif event == 'subprocess.Popen':
         executable = args[0] if args else None
         argv = args[1] if len(args) > 1 else None
         cwd = args[2] if len(args) > 2 else None
         env = args[3] if len(args) > 3 else None
-        _observe_spawn(executable, argv, cwd, env)
-    elif event == 'os.spawn':
-        executable = args[1] if len(args) > 1 else None
-        argv = args[2] if len(args) > 2 else None
-        env = args[3] if len(args) > 3 else None
-        _observe_spawn(executable, argv, None, env)
-    elif event == 'os.exec':
-        executable = args[0] if args else None
-        argv = args[1] if len(args) > 1 else None
-        env = args[2] if len(args) > 2 else None
-        _observe_spawn(executable, argv, None, env)
-    elif event == 'os.posix_spawn':
-        executable = args[0] if args else None
-        argv = args[1] if len(args) > 1 else None
-        env = args[2] if len(args) > 2 else None
-        _observe_spawn(executable, argv, None, env)
+        candidate = executable if executable is not None else argv
+        safe_env = _event_env(env)
+        raw_arguments = (executable, argv, cwd, ('environment keys', sorted(safe_env) if safe_env is not None else None))
+        record = _record_spawn(event, raw_arguments, executable, candidate, env, cwd)
+        child['pending_popen'] = {
+            'decision_id': record['decision_id'],
+            'resolved_executable': record['resolved_executable'],
+            'parsed_executable': record['parsed_executable'],
+            'cwd': cwd,
+            'env': env,
+        }
+    elif event == '_winapi.CreateProcess':
+        application_name = args[0] if len(args) > 0 else None
+        command_line = args[1] if len(args) > 1 else None
+        cwd = args[2] if len(args) > 2 else None
+        first_token, parser = _windows_command_line_first_token(command_line)
+        candidate = application_name if application_name is not None else first_token
+        pending = child.get('pending_popen')
+        env = pending['env'] if pending is not None else None
+        if pending is not None and pending['cwd'] == cwd:
+            api_resolved = _resolve(candidate, _event_env(env), cwd)
+            if _same_spawn(api_resolved or _first(candidate),
+                           pending['resolved_executable'] or pending['parsed_executable']):
+                decision_id = pending['decision_id']
+                paired_event = 'subprocess.Popen'
+            else:
+                decision_id = None
+                paired_event = None
+        else:
+            decision_id = None
+            paired_event = None
+        _record_spawn(event, (application_name, command_line, cwd), application_name,
+                      candidate, env, cwd, parser, first_token, decision_id, paired_event)
+        child['pending_popen'] = None
+    elif event in ('os.spawn', 'os.exec', 'os.posix_spawn'):
+        if event == 'os.spawn':
+            executable = args[1] if len(args) > 1 else None
+            argv = args[2] if len(args) > 2 else None
+            env = args[3] if len(args) > 3 else None
+        else:
+            executable = args[0] if args else None
+            argv = args[1] if len(args) > 1 else None
+            env = args[2] if len(args) > 2 else None
+        candidate = executable if executable is not None else argv
+        child_env = _event_env(env)
+        _record_spawn(event, (executable, argv), executable, candidate, env, None,
+                      parser=None,
+                      command_line_first_token=None)
 sys.addaudithook(_audit)
 sys.argv = [entry] + entry_args
 sys.path[0] = os.path.dirname(entry)
@@ -181,7 +284,8 @@ finally:
         except Exception as error:
             diagnostic[package] = str(error)
     record = {'packages': loaded, 'diagnostic': diagnostic,
-              'python_child_spawned': child['python'], 'status': status}
+              'python_child_spawned': child['python'],
+              'child_events': child['events'], 'status': status}
     evidence_written = False
     evidence_fd = None
     try:

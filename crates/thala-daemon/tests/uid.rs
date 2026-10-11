@@ -63,10 +63,56 @@ fn s11_6_linux_uid_mapping_is_applied_when_root() {
         .into_owned();
     launch.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
     launch.isolation = thala_domain::job::JobIsolation::UidSeparated;
-    launch.shell_program = "/bin/bash".into();
+    launch.shell_program = common::find_executable("bash")
+        .expect("bash is available for the Linux UID fixture")
+        .to_string_lossy()
+        .into_owned();
+    common::assert_access_as_uid(
+        Path::new(&launch.shell_program),
+        "-x",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+    common::assert_access_as_uid(
+        Path::new(&launch.job_home),
+        "-x",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
-    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap_or_else(|error| {
+        let paths = [
+            ("test executable", std::env::current_exe().ok()),
+            ("fixture root", Some(runtime.root.path().to_path_buf())),
+            ("launch", Some(launch_path.clone())),
+            ("runtime directory", Some(runtime_dir.clone())),
+            ("daemon config", Some(runtime_dir.join("daemon-config.json"))),
+            ("runtime stdout", Some(runtime_dir.join("stdout.log"))),
+            ("runtime stderr", Some(runtime_dir.join("stderr.log"))),
+            ("runtime record", Some(runtime_dir.join("runtime.json"))),
+            ("terminal record", Some(runtime_dir.join("terminal.json"))),
+            ("job home", Some(PathBuf::from(&launch.job_home))),
+            ("shell", Some(PathBuf::from(&launch.shell_program))),
+        ]
+        .into_iter()
+        .map(|(label, path)| match path {
+            Some(path) => format!(
+                "{label}: {}",
+                common::path_owner_and_mode_for_test(&path)
+            ),
+            None => format!("{label}: <current_exe unavailable>"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+        let (effective_uid, effective_gid) = thala_daemon::platform::unix::current_uid_gid();
+        panic!(
+            "root-mode UID wrapper failed: {error}; euid={effective_uid} egid={effective_gid} target_uid_gid={:?} shell={} worktree={:?}\npath owner/permission chains:\n{paths}",
+            launch.uid_gid,
+            launch.shell_program,
+            launch.worktree_path
+        )
+    });
     assert_ne!(terminal.exit_code, Some(0));
     assert_eq!(
         std::fs::read_to_string(runtime_dir.join("stdout.log")).unwrap(),
@@ -225,6 +271,9 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
         .unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
+    // This fixture initializes an independent repository. Measurement resolves
+    // launch_tree through DaemonConfig.repo_dir, so it must identify this repo.
+    config.repo_dir = worktree.to_string_lossy().into_owned();
     let (cargo, rustc) = common::direct_rust_toolchain().unwrap();
     config
         .toolchain_executables
@@ -253,12 +302,34 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
         common::path_owner_and_mode_for_test(&runtime_dir)
     );
 
-    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap_or_else(|error| {
+        panic!(
+            "CargoTest wrapper failed: {error}; worktree={} runtime_dir={} launch_build_input={:?}\n{}",
+            worktree.display(),
+            runtime_dir.display(),
+            launch.build_input,
+            common::gate_diagnostics(&runtime_dir)
+        )
+    });
     assert_eq!(terminal.exit_code, Some(0));
-    let location = terminal.build_location.unwrap();
+    let location = terminal.build_location.as_ref().unwrap_or_else(|| {
+        panic!(
+            "CargoTest returned no BuildLocationFacts; launch build_input={:?}, worktree={} runtime_dir={} terminal={terminal:#?}\n{}",
+            launch.build_input,
+            worktree.display(),
+            runtime_dir.display(),
+            common::gate_diagnostics(&runtime_dir)
+        )
+    });
     assert_eq!(location.gate_build_succeeded, Some(true));
     assert_eq!(location.artifacts_verified, Some(true));
-    assert!(thala_domain::agent::actual_build_from_location(&location).is_some());
+    let actual_build = thala_domain::agent::actual_build_from_location(location);
+    assert!(
+        actual_build.is_some(),
+        "CargoTest BuildLocationFacts did not bind: build_input={:?}, facts={location:#?}, gate build/run output:\n{}",
+        launch.build_input,
+        common::gate_diagnostics(&runtime_dir)
+    );
     assert!(!marker.exists());
 }
 

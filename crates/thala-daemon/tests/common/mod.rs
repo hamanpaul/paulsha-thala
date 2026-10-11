@@ -322,6 +322,7 @@ pub fn gate_diagnostics(runtime_dir: &Path) -> String {
         "stdout.log",
         "stderr.log",
         "gate-artifacts.json",
+        "gate-run-result.json",
         "terminal.json",
     ] {
         let path = runtime_dir.join(name);
@@ -517,7 +518,10 @@ impl TestRuntime {
     }
 
     fn build(root_mode: bool) -> io::Result<Self> {
-        let root = tempfile::tempdir()?;
+        let temp_parent = std::env::temp_dir();
+        let root = tempfile::tempdir().map_err(|error| {
+            Self::test_runtime_io_error("create temporary root", error, &[&temp_parent])
+        })?;
         let root_path = root.path();
         let home = root_path.join("home");
         let state = root_path.join("state");
@@ -546,27 +550,52 @@ impl TestRuntime {
             &fake_harness_dir,
             &xdg_config_dir,
         ] {
-            fs::create_dir_all(directory)?;
+            fs::create_dir_all(directory).map_err(|error| {
+                Self::test_runtime_io_error("create runtime directory", error, &[directory])
+            })?;
         }
         let fake_harness_binary = PathBuf::from(env!("CARGO_BIN_EXE_thala-fake-harness"));
         let fake_harness_suffix = if cfg!(windows) { ".exe" } else { "" };
         for harness in ["codex", "claude", "agy"] {
-            fs::copy(
-                &fake_harness_binary,
-                fake_harness_dir.join(format!("{harness}{fake_harness_suffix}")),
-            )?;
+            let destination = fake_harness_dir.join(format!("{harness}{fake_harness_suffix}"));
+            fs::copy(&fake_harness_binary, &destination).map_err(|error| {
+                Self::test_runtime_io_error(
+                    "copy fake harness executable",
+                    error,
+                    &[&fake_harness_binary, &destination],
+                )
+            })?;
         }
-        let harness_executables = resolve_fake_harness_executables(&fake_harness_dir)?;
+        let harness_executables =
+            resolve_fake_harness_executables(&fake_harness_dir).map_err(|error| {
+                Self::test_runtime_io_error(
+                    "resolve fake harness executables",
+                    error,
+                    &[&fake_harness_dir],
+                )
+            })?;
         for directory in [
             job_homes.join("job-test"),
             worktrees.join("job-test"),
             skill_mounts.join("job-test"),
         ] {
-            fs::create_dir_all(directory)?;
+            fs::create_dir_all(&directory).map_err(|error| {
+                Self::test_runtime_io_error("create job fixture directory", error, &[&directory])
+            })?;
         }
-        fs::write(&empty_git_config, b"")?;
+        fs::write(&empty_git_config, b"").map_err(|error| {
+            Self::test_runtime_io_error("write isolated Git config", error, &[&empty_git_config])
+        })?;
         let repo_fixture =
-            RepoFixture::initialize(&repo_dir, &home, &empty_git_config, &xdg_config_dir)?;
+            RepoFixture::initialize(&repo_dir, &home, &empty_git_config, &xdg_config_dir).map_err(
+                |error| {
+                    Self::test_runtime_io_error(
+                        "initialize repository fixture",
+                        error,
+                        &[&repo_dir, &home, &empty_git_config, &xdg_config_dir],
+                    )
+                },
+            )?;
         let _ = repo_fixture.root;
 
         let monitor_endpoint = if cfg!(windows) {
@@ -611,6 +640,26 @@ impl TestRuntime {
                 skill_cache: &skill_cache,
                 repo: &repo_dir,
                 fake_bin: &fake_harness_dir,
+            })
+            .map_err(|error| {
+                Self::test_runtime_io_error(
+                    "configure root-mode ownership and permissions",
+                    error,
+                    &[
+                        root_path,
+                        &home,
+                        &state,
+                        &runtime,
+                        &worktrees,
+                        &isolation,
+                        &job_homes,
+                        &skill_mounts,
+                        &skills,
+                        &skill_cache,
+                        &repo_dir,
+                        &fake_harness_dir,
+                    ],
+                )
             })?;
         }
 
@@ -623,6 +672,20 @@ impl TestRuntime {
             empty_git_config,
             xdg_config_dir,
         })
+    }
+
+    fn test_runtime_io_error(operation: &str, error: io::Error, paths: &[&Path]) -> io::Error {
+        let path_diagnostics = paths
+            .iter()
+            .map(|path| spawn_path_diagnostic(path))
+            .collect::<Vec<_>>()
+            .join("; ");
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{operation} failed: {error:?}; path owner/permission chains: {path_diagnostics}"
+            ),
+        )
     }
 
     pub fn write_scenario(&self, value: &serde_json::Value) -> io::Result<PathBuf> {

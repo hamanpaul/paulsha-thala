@@ -32,6 +32,8 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use super::windows_job;
 use super::{LaunchError, ProcessTreePort};
 
+const KILL_TREE_TERMINATION_EXIT_CODE: u32 = 0xE000_0001;
+
 pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -310,6 +312,7 @@ impl ProcessTreePort for WindowsProcessTree {
     }
 
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
+        let mut diagnostics = Vec::new();
         if inspect_outcome(&self.probe(runtime)) != InspectOutcome::Alive {
             return Err(LaunchError::Platform(
                 "process tree is not confirmed alive".into(),
@@ -320,83 +323,218 @@ impl ProcessTreePort for WindowsProcessTree {
                 "runtime process tree is not a Job Object".into(),
             ));
         };
-        let job = windows_job::open_named_job_object(name)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        let job = windows_job::open_named_job_object(name).map_err(|error| {
+            LaunchError::Platform(format!(
+                "kill_tree phase=open_job failed (job={name:?}, wrapper_pid={}, wrapper_start_time={}): {error}",
+                runtime.envelope.pid, runtime.envelope.process_start_time
+            ))
+        })?;
         let leader = runtime.envelope.pid as u32;
         let ids = windows_job::process_ids(&job)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        if !ids.contains(&leader)
-            || !windows_job::process_id_is_in_job(leader, &job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?
-            || windows_job::live_process_start_time(leader)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?
-                != Some(runtime.envelope.process_start_time)
-        {
+        let wrapper_start_time = windows_job::live_process_start_time(leader)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        let wrapper_is_member = ids.contains(&leader)
+            && windows_job::process_id_is_in_job(leader, &job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        if !wrapper_is_member || wrapper_start_time != Some(runtime.envelope.process_start_time) {
             return Err(LaunchError::Platform(
-                "wrapper is no longer an authenticated Job Object member; keep for doctor".into(),
+                format!(
+                    "kill_tree wrapper identity check failed; keep for doctor (runtime_pid={}, expected_start_time={}, observed_start_time={wrapper_start_time:?}, in_job={wrapper_is_member})",
+                    runtime.envelope.pid, runtime.envelope.process_start_time
+                ),
             ));
         }
+        diagnostics.push(format!(
+            "phase=identity wrapper_pid={leader} expected_start_time={} observed_start_time={wrapper_start_time:?} in_job={wrapper_is_member}",
+            runtime.envelope.process_start_time
+        ));
+        let membership_started = Instant::now();
         let initial_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
         let initial_members = loop {
-            let members = windows_job::process_ids(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            let active = windows_job::active_processes(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            let members = windows_job::process_ids(&job).map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=membership_snapshot failed: {error}"),
+                    &diagnostics,
+                )
+            })?;
+            let active = windows_job::active_processes(&job).map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=membership_snapshot active-count failed: {error}"),
+                    &diagnostics,
+                )
+            })?;
             if active as usize == members.len() {
+                diagnostics.push(format!(
+                    "phase=membership_snapshot waited_ms={} active_processes={active} process_ids={members:?}",
+                    membership_started.elapsed().as_millis()
+                ));
                 break members;
             }
             if Instant::now() >= initial_deadline {
-                return Err(LaunchError::Platform(
-                    "Job Object membership remained incomplete; keep for doctor".into(),
+                return Err(kill_tree_failure(
+                    format!(
+                        "phase=membership_snapshot timed_out=true waited_ms={} active_processes={active} process_ids={:?}; keep for doctor",
+                        membership_started.elapsed().as_millis(),
+                        members
+                    ),
+                    &diagnostics,
                 ));
             }
             thread::sleep(Duration::from_millis(20));
         };
-        for process_id in initial_members
-            .into_iter()
-            .filter(|process_id| *process_id != leader)
-        {
-            windows_job::terminate_job_member(process_id, &job, 1)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        let first_stage_started = Instant::now();
+        let mut terminated_pids = Vec::new();
+        let mut skipped_wrapper_identity = None;
+        for process_id in initial_members.iter().copied() {
+            let observed_start_time = if process_id == leader {
+                windows_job::live_process_start_time(process_id)
+                    .map_err(|error| {
+                        kill_tree_failure(
+                            format!("phase=first_stage wrapper identity read failed for pid={process_id}: {error}"),
+                            &diagnostics,
+                        )
+                    })?
+            } else {
+                None
+            };
+            let is_runtime_wrapper = process_id == leader
+                && observed_start_time == Some(runtime.envelope.process_start_time);
+            if is_runtime_wrapper {
+                skipped_wrapper_identity = Some((process_id, observed_start_time));
+                continue;
+            }
+            let terminated = windows_job::terminate_job_member(
+                process_id,
+                &job,
+                KILL_TREE_TERMINATION_EXIT_CODE,
+            )
+            .map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=first_stage terminate failed for pid={process_id}: {error}"),
+                    &diagnostics,
+                )
+            })?;
+            if terminated {
+                terminated_pids.push(process_id);
+            }
         }
+        diagnostics.push(format!(
+            "phase=first_stage elapsed_ms={} initial_process_ids={initial_members:?} wrapper_identity_skipped={skipped_wrapper_identity:?} terminated_pids={terminated_pids:?}",
+            first_stage_started.elapsed().as_millis()
+        ));
 
         // During wrapper cleanup, new measurement children are allowed. Wait
         // only for the authenticated wrapper identity during this phase.
+        let wrapper_wait_started = Instant::now();
         let wrapper_deadline = Instant::now() + Duration::from_secs(grace_secs);
-        while windows_job::live_process_start_time(leader)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?
-            == Some(runtime.envelope.process_start_time)
+        let mut observed_wrapper_start_time = windows_job::live_process_start_time(leader)
+            .map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=wrapper_grace initial identity read failed: {error}"),
+                    &diagnostics,
+                )
+            })?;
+        while observed_wrapper_start_time == Some(runtime.envelope.process_start_time)
             && Instant::now() < wrapper_deadline
         {
             thread::sleep(Duration::from_millis(20));
+            observed_wrapper_start_time =
+                windows_job::live_process_start_time(leader).map_err(|error| {
+                    kill_tree_failure(
+                        format!("phase=wrapper_grace identity read failed: {error}"),
+                        &diagnostics,
+                    )
+                })?;
         }
-        if windows_job::live_process_start_time(leader)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?
-            == Some(runtime.envelope.process_start_time)
-        {
-            windows_job::terminate_job_object(&job, 1)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            return confirm_job_empty(&job, Duration::from_secs(5));
+        let wrapper_timed_out =
+            observed_wrapper_start_time == Some(runtime.envelope.process_start_time);
+        diagnostics.push(format!(
+            "phase=wrapper_grace wrapper_pid={leader} expected_start_time={} observed_start_time={observed_wrapper_start_time:?} waited_ms={} timed_out={wrapper_timed_out}",
+            runtime.envelope.process_start_time,
+            wrapper_wait_started.elapsed().as_millis()
+        ));
+        if wrapper_timed_out {
+            let remaining_pids = windows_job::process_ids(&job).unwrap_or_default();
+            diagnostics.push(format!(
+                "phase=wrapper_timeout_termination exit_code=0x{KILL_TREE_TERMINATION_EXIT_CODE:08x} process_ids={remaining_pids:?}"
+            ));
+            emit_kill_tree_diagnostics(name, &diagnostics);
+            windows_job::terminate_job_object(&job, KILL_TREE_TERMINATION_EXIT_CODE).map_err(
+                |error| {
+                    kill_tree_failure(
+                        format!("phase=wrapper_timeout_termination failed: {error}"),
+                        &diagnostics,
+                    )
+                },
+            )?;
+            return confirm_job_empty(&job, Duration::from_secs(5)).map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=wrapper_timeout_confirmation failed: {error}"),
+                    &diagnostics,
+                )
+            });
         }
 
+        let drain_started = Instant::now();
         let drain_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < drain_deadline {
-            let members = windows_job::process_ids(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
-            let active = windows_job::active_processes(&job)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+            let members = windows_job::process_ids(&job).map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=post_wrapper_drain member listing failed: {error}"),
+                    &diagnostics,
+                )
+            })?;
+            let active = windows_job::active_processes(&job).map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=post_wrapper_drain active-count failed: {error}"),
+                    &diagnostics,
+                )
+            })?;
             if active == 0 && members.is_empty() {
+                diagnostics.push(format!(
+                    "phase=post_wrapper_drain elapsed_ms={} active_processes=0 process_ids=[] terminated_pids=[]",
+                    drain_started.elapsed().as_millis()
+                ));
+                emit_kill_tree_diagnostics(name, &diagnostics);
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let residual = windows_job::process_ids(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        for process_id in residual {
-            windows_job::terminate_job_member(process_id, &job, 1)
-                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        let residual = windows_job::process_ids(&job).map_err(|error| {
+            kill_tree_failure(
+                format!("phase=post_wrapper_drain timed_out=true member listing failed: {error}"),
+                &diagnostics,
+            )
+        })?;
+        let mut drain_terminated_pids = Vec::new();
+        for process_id in &residual {
+            let terminated = windows_job::terminate_job_member(
+                *process_id,
+                &job,
+                KILL_TREE_TERMINATION_EXIT_CODE,
+            )
+            .map_err(|error| {
+                kill_tree_failure(
+                    format!("phase=post_wrapper_termination failed for pid={process_id}: {error}"),
+                    &diagnostics,
+                )
+            })?;
+            if terminated {
+                drain_terminated_pids.push(*process_id);
+            }
         }
-        confirm_job_empty(&job, Duration::from_secs(5))
+        diagnostics.push(format!(
+            "phase=post_wrapper_termination timed_out=true elapsed_ms={} residual_pids={residual:?} terminated_pids={drain_terminated_pids:?} exit_code=0x{KILL_TREE_TERMINATION_EXIT_CODE:08x}",
+            drain_started.elapsed().as_millis()
+        ));
+        emit_kill_tree_diagnostics(name, &diagnostics);
+        confirm_job_empty(&job, Duration::from_secs(5)).map_err(|error| {
+            kill_tree_failure(
+                format!("phase=post_wrapper_confirmation failed: {error}"),
+                &diagnostics,
+            )
+        })
     }
 
     fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
@@ -424,10 +562,24 @@ impl ProcessTreePort for WindowsProcessTree {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        windows_job::terminate_job_object(&job, 1)
+        windows_job::terminate_job_object(&job, KILL_TREE_TERMINATION_EXIT_CODE)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
         confirm_job_empty(&job, Duration::from_secs(grace_secs.max(1)))
     }
+}
+
+fn kill_tree_failure(message: String, diagnostics: &[String]) -> LaunchError {
+    LaunchError::Platform(format!(
+        "{message}; kill_tree phase diagnostics: {}",
+        diagnostics.join(" | ")
+    ))
+}
+
+fn emit_kill_tree_diagnostics(job_name: &str, diagnostics: &[String]) {
+    eprintln!(
+        "windows kill_tree job={job_name:?}: {}",
+        diagnostics.join(" | ")
+    );
 }
 
 fn confirm_job_empty(

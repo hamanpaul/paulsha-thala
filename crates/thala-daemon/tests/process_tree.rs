@@ -698,7 +698,8 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
         ("rejected", CancelReason::ClaimRejected, false),
     ] {
         let runtime = common::TestRuntime::new().unwrap();
-        let config = common::daemon_config(&runtime).unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.kill_grace_secs = 10;
         let runtime_dir = Path::new(&runtime.paths.runtime_root).join(format!("kill-{case}"));
         let command = if cfg!(windows) {
             "Start-Sleep -Seconds 30"
@@ -784,13 +785,44 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
             },
         )
         .unwrap();
-        thala_daemon::platform::ProcessTreePort::kill_tree(&port, &runtime_record, 5).unwrap();
+        let kill_grace_secs = config.kill_grace_secs;
+        let kill_started = std::time::Instant::now();
+        thala_daemon::platform::ProcessTreePort::kill_tree(
+            &port,
+            &runtime_record,
+            kill_grace_secs,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "kill_tree failed after {:?} (grace={}s, wrapper_pid={}, wrapper_start_time={}): {error}\n{}",
+                kill_started.elapsed(),
+                kill_grace_secs,
+                runtime_record.envelope.pid,
+                runtime_record.envelope.process_start_time,
+                common::gate_diagnostics(&runtime_dir)
+            )
+        });
+        let kill_elapsed = kill_started.elapsed();
         let status = common::wait_for_child(child, std::time::Duration::from_secs(10)).unwrap();
         let helper_stdout = fs::read_to_string(&helper_stdout_path).unwrap_or_default();
         let helper_stderr = fs::read_to_string(&helper_stderr_path).unwrap_or_default();
+        if !status.success() {
+            assert_ne!(
+                status.code(),
+                Some(1),
+                "ambiguous helper exit code 1 after kill_tree (grace={}s, elapsed={kill_elapsed:?}, wrapper_pid={}, wrapper_start_time={}); a forced kill must use the dedicated diagnostic exit code\nhelper stdout:\n{helper_stdout}\nhelper stderr:\n{helper_stderr}\njob diagnostics:\n{}",
+                kill_grace_secs,
+                runtime_record.envelope.pid,
+                runtime_record.envelope.process_start_time,
+                common::gate_diagnostics(&runtime_dir)
+            );
+        }
         assert!(
             status.success(),
-            "wrapper helper failed with {status}\nhelper stdout:\n{helper_stdout}\nhelper stderr:\n{helper_stderr}\njob diagnostics:\n{}",
+            "wrapper helper failed with {status} after kill_tree (grace={}s, elapsed={kill_elapsed:?}, wrapper_pid={}, wrapper_start_time={})\nhelper stdout:\n{helper_stdout}\nhelper stderr:\n{helper_stderr}\njob diagnostics:\n{}",
+            kill_grace_secs,
+            runtime_record.envelope.pid,
+            runtime_record.envelope.process_start_time,
             common::gate_diagnostics(&runtime_dir)
         );
         let terminal: thala_domain::job::TerminalRecord =

@@ -9,7 +9,10 @@ use thala_daemon::config::RuntimePaths;
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::ids::{CandidateId, ClaimId, EvidenceId, JobId, Seq, ShipCandidateId};
-use thala_domain::job::{JobIsolation, JobRef, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord};
+use thala_domain::job::{
+    Job, JobIsolation, JobOutcome, JobRef, JobResult, JobResultBinding, ProcessTreeRef,
+    RuntimeEnvelope, RuntimeRecord,
+};
 use thala_domain::next_step::Question;
 use thala_domain::projection::TickStatsView;
 use thala_domain::projection::{
@@ -29,6 +32,10 @@ pub struct Fixture {
     pub claim: ClaimId,
     pub view: DerivedViewRecord,
     pub job: JobRef,
+    pub job_record: Job,
+    pub job_runtime: RuntimeRecord,
+    pub job_result: JobResult,
+    pub baseline_cursor: MonitorCursor,
     pub candidate: CandidateId,
     pub evidence: EvidenceId,
 }
@@ -36,11 +43,46 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         let runtime = TestRuntime::new().expect("create isolated test runtime");
-        let facts = ClaimFactsBuilder::new("monitor-claim")
+        let mut facts = ClaimFactsBuilder::new("monitor-claim")
             .accepted_candidate("monitor-tree", "monitor-base")
             .build();
         let claim = facts.claim.id.clone();
         let job = facts.jobs[0].r#ref.clone();
+        let selected_job = facts.jobs[0].clone();
+        let job_record = selected_job.clone();
+        let job_runtime = RuntimeRecord {
+            format_version: 1,
+            job: job.clone(),
+            envelope: RuntimeEnvelope {
+                runtime_instance_id: "monitor-historical-instance".to_owned(),
+                pid: 11,
+                process_start_time: 12,
+                process_group_id: 13,
+                nonce: "monitor-job-nonce".to_owned(),
+            },
+            resolved_agent_model: selected_job.agent_model.clone(),
+            process_tree: ProcessTreeRef::ProcessGroup { pgid: 13 },
+            isolation: JobIsolation::UidSeparated,
+            launched_unix: 1_800_000_111,
+        };
+        facts.jobs[0].last_runtime_envelope = Some(job_runtime.envelope.clone());
+        let job_result = JobResult {
+            binding: JobResultBinding {
+                job: job.clone(),
+                stage_contract_digest: selected_job.stage_contract_digest,
+                input_manifest_digest: selected_job.input.digest(),
+                runtime_instance_id: job_runtime.envelope.runtime_instance_id.clone(),
+                resolved_agent_model: selected_job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"fixture": "monitor-inspect"}),
+            },
+            used_skills: Vec::new(),
+            result_seq: facts.observed_seq,
+            terminal_exit: Some(0),
+        };
+        facts.pending_results.push(job_result.clone());
         let candidate = facts.candidates[0].id.clone();
         let evidence = facts.evidence[0].id.clone();
         let connection = open_path(runtime_db(&runtime)).expect("create fixture state database");
@@ -54,11 +96,30 @@ impl Fixture {
             .expect("read fixture facts sequence");
         let view = derived_view(claim.clone(), facts_seq as u64);
         persist_derived_view(&connection, &view).expect("persist fixture monitor view");
+        let baseline_cursor = connection
+            .query_row(
+                "SELECT coalesce(max(notification_seq), 0) FROM notifications",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read fixture notification cursor");
+        let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root)
+            .join(format!("job-{}@{}", job.job, job.attempt));
+        fs::create_dir_all(&runtime_dir).expect("create inspect runtime directory");
+        fs::write(
+            runtime_dir.join("runtime.json"),
+            serde_json::to_vec(&job_runtime).expect("serialize inspect runtime fixture"),
+        )
+        .expect("write inspect runtime fixture");
         Self {
             runtime,
             claim,
             view,
             job,
+            job_record,
+            job_runtime,
+            job_result,
+            baseline_cursor: MonitorCursor(baseline_cursor),
             candidate,
             evidence,
         }
@@ -122,6 +183,10 @@ impl Fixture {
         RunningServer::start(&self.runtime.paths)
     }
 
+    pub fn start_server_at(&self, endpoint: String) -> RunningServer {
+        RunningServer::start_at(&self.runtime.paths, endpoint)
+    }
+
     pub fn request(&self, query: MonitorQuery) -> MonitorReply {
         request(&self.runtime.paths.monitor_endpoint, query)
     }
@@ -166,7 +231,18 @@ pub struct RunningServer {
 
 impl RunningServer {
     fn start(paths: &RuntimePaths) -> Self {
-        let endpoint = paths.monitor_endpoint.clone();
+        Self::start_at(paths, paths.monitor_endpoint.clone())
+    }
+
+    fn start_at(paths: &RuntimePaths, endpoint: String) -> Self {
+        #[cfg(unix)]
+        if let Some(parent) = std::path::Path::new(&endpoint).parent() {
+            if parent.is_dir() {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .expect("make monitor fixture endpoint directory private");
+            }
+        }
         let state_db = paths.state_db.clone();
         let state_dir = paths.state_dir.clone();
         let runtime_root = paths.runtime_root.clone();
@@ -255,7 +331,8 @@ pub fn seed_runtime_status_inputs(fixture: &Fixture) -> (TickStatsView, JobIsola
         live_worktrees: 3,
         tick_unix: 1_800_000_123,
     };
-    let isolation = JobIsolation::SameUidOptIn;
+    // A historical job runtime deliberately disagrees with the daemon's current trust mode.
+    let historical_isolation = JobIsolation::UidSeparated;
     let runtime = RuntimeRecord {
         format_version: 1,
         job: JobRef {
@@ -271,7 +348,7 @@ pub fn seed_runtime_status_inputs(fixture: &Fixture) -> (TickStatsView, JobIsola
         },
         resolved_agent_model: AgentModel::local_gate(),
         process_tree: ProcessTreeRef::ProcessGroup { pgid: 1 },
-        isolation,
+        isolation: historical_isolation,
         launched_unix: tick.tick_unix,
     };
     fs::write(
@@ -279,6 +356,15 @@ pub fn seed_runtime_status_inputs(fixture: &Fixture) -> (TickStatsView, JobIsola
         serde_json::to_vec(&tick).expect("serialize monitor tick fixture"),
     )
     .expect("write monitor tick fixture");
+    fs::write(
+        std::path::Path::new(&fixture.runtime.paths.state_dir).join("daemon-ready.json"),
+        serde_json::json!({
+            "runtime_instance_id": "monitor-ready-instance",
+            "isolation": JobIsolation::SameUidOptIn,
+        })
+        .to_string(),
+    )
+    .expect("write current daemon-ready fixture");
     let runtime_dir = std::path::Path::new(&fixture.runtime.paths.runtime_root)
         .join(format!("job-{}@{}", runtime.job.job, runtime.job.attempt));
     fs::create_dir_all(&runtime_dir).expect("create runtime status fixture directory");
@@ -287,7 +373,7 @@ pub fn seed_runtime_status_inputs(fixture: &Fixture) -> (TickStatsView, JobIsola
         serde_json::to_vec(&runtime).expect("serialize monitor runtime fixture"),
     )
     .expect("write monitor runtime fixture");
-    (tick, isolation)
+    (tick, JobIsolation::SameUidOptIn)
 }
 
 pub fn wait_for_event<T>(receiver: &std::sync::mpsc::Receiver<T>, timeout: Duration) -> T {

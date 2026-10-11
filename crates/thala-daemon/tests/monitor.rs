@@ -48,14 +48,17 @@ mod linux_monitor {
             }),
             MonitorReply::WorkflowProgress(fixture.view.progress.clone())
         );
-        assert!(matches!(
+        assert_eq!(
             fixture.request(MonitorQuery::Inspect {
                 claim: fixture.claim.clone(),
                 target: InspectTarget::Job(fixture.job.clone()),
             }),
-            MonitorReply::Inspect(InspectView::Job { job, runtime: None, results })
-                if job.r#ref == fixture.job && !results.is_empty()
-        ));
+            MonitorReply::Inspect(InspectView::Job {
+                job: fixture.job_record.clone(),
+                runtime: Some(fixture.job_runtime.clone()),
+                results: vec![fixture.job_result.clone()],
+            })
+        );
         assert!(matches!(
             fixture.request(MonitorQuery::Inspect {
                 claim: fixture.claim.clone(),
@@ -82,6 +85,7 @@ mod linux_monitor {
             MonitorReply::RuntimeStatus(status)
                 if status.tick.as_ref() == Some(&expected_tick)
                     && status.isolation == Some(expected_isolation)
+                    && status.runtime_instance_id.as_deref() == Some("monitor-ready-instance")
         ));
         assert!(matches!(
             fixture.request(MonitorQuery::Doctor),
@@ -121,8 +125,18 @@ mod windows_monitor {
             }),
             MonitorReply::WorkflowProgress(fixture.view.progress.clone())
         );
+        assert_eq!(
+            fixture.request(MonitorQuery::Inspect {
+                claim: fixture.claim.clone(),
+                target: InspectTarget::Job(fixture.job.clone()),
+            }),
+            MonitorReply::Inspect(InspectView::Job {
+                job: fixture.job_record.clone(),
+                runtime: Some(fixture.job_runtime.clone()),
+                results: vec![fixture.job_result.clone()],
+            })
+        );
         for target in [
-            InspectTarget::Job(fixture.job.clone()),
             InspectTarget::Candidate(fixture.candidate.clone()),
             InspectTarget::Evidence(fixture.evidence.clone()),
         ] {
@@ -148,6 +162,7 @@ mod windows_monitor {
             MonitorReply::RuntimeStatus(status)
                 if status.tick.as_ref() == Some(&expected_tick)
                     && status.isolation == Some(expected_isolation)
+                    && status.runtime_instance_id.as_deref() == Some("monitor-ready-instance")
         ));
         assert!(matches!(
             fixture.request(MonitorQuery::Doctor),
@@ -185,6 +200,352 @@ fn s15_version_mismatch_rejected() {
 }
 
 #[test]
+fn s15_3_inspect_allows_a_job_without_result_or_runtime() {
+    use thala_domain::ids::{JobId, ReservationId};
+    use thala_domain::job::{JobRef, JobState};
+    use thala_domain::projection::{InspectTarget, InspectView};
+
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let connection = fixture.open_database();
+    let mut job = thala_store::facts::load_jobs(&connection, &fixture.claim)
+        .expect("load inspect fixture job")
+        .into_iter()
+        .find(|job| job.r#ref == fixture.job)
+        .expect("inspect fixture job exists");
+    job.r#ref = JobRef {
+        job: JobId::from("monitor-no-result-job"),
+        attempt: 1,
+    };
+    job.reservation = ReservationId::from("monitor-no-result-reservation");
+    job.state = JobState::Ready;
+    job.last_runtime_envelope = None;
+    job.current = false;
+    thala_store::write::insert_job(&connection, &job).expect("insert legal job without result");
+
+    assert_eq!(
+        fixture.request(MonitorQuery::Inspect {
+            claim: fixture.claim.clone(),
+            target: InspectTarget::Job(job.r#ref.clone()),
+        }),
+        MonitorReply::Inspect(InspectView::Job {
+            job,
+            runtime: None,
+            results: Vec::new(),
+        })
+    );
+}
+
+#[test]
+fn s15_3_runtime_status_ignores_missing_or_invalid_daemon_ready() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let ready = std::path::Path::new(&fixture.runtime.paths.state_dir).join("daemon-ready.json");
+
+    std::fs::write(&ready, b"{not json").expect("corrupt daemon-ready fixture");
+    assert!(matches!(
+        fixture.request(MonitorQuery::RuntimeStatus),
+        MonitorReply::RuntimeStatus(status)
+            if status.runtime_instance_id.is_none() && status.isolation.is_none()
+    ));
+
+    std::fs::write(
+        &ready,
+        serde_json::json!({"runtime_instance_id": "monitor-observe-instance"}).to_string(),
+    )
+    .expect("write observation-mode daemon-ready fixture");
+    assert!(matches!(
+        fixture.request(MonitorQuery::RuntimeStatus),
+        MonitorReply::RuntimeStatus(status)
+            if status.runtime_instance_id.as_deref() == Some("monitor-observe-instance")
+                && status.isolation.is_none()
+    ));
+}
+
+#[test]
+fn s15_2_events_page_caps_rows_and_serialized_bytes_without_skipping() {
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let connection = fixture.open_database();
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("begin bounded outbox fixture transaction");
+    for index in 0..1_005_u32 {
+        connection
+            .execute(
+                "INSERT INTO notifications(event_id, claim_id, kind, cursor_seq, created_at_core)
+                 VALUES (?1, ?2, 'next_step_changed', ?3, 1800000000)",
+                rusqlite::params![
+                    format!("monitor-page-{index}"),
+                    fixture.claim.as_ref(),
+                    fixture.view.facts_seq.0 as i64
+                ],
+            )
+            .expect("seed bounded monitor event");
+    }
+    connection
+        .execute_batch("COMMIT")
+        .expect("commit bounded outbox fixture transaction");
+
+    let capped = fixture.request(MonitorQuery::Events {
+        after: fixture.baseline_cursor,
+        limit: u32::MAX,
+    });
+    let MonitorReply::Events {
+        events: capped_events,
+        next: capped_next,
+    } = capped
+    else {
+        panic!("Events must return a page");
+    };
+    assert_eq!(capped_events.len(), 1_000);
+    assert_eq!(capped_next, capped_events.last().unwrap().cursor);
+
+    connection
+        .execute(
+            "UPDATE notifications SET event_id = printf('%04500d', notification_seq)
+             WHERE notification_seq > ?1",
+            [fixture.baseline_cursor.0],
+        )
+        .expect("inflate outbox event ids to exercise the response byte cap");
+    let bounded = fixture.request(MonitorQuery::Events {
+        after: fixture.baseline_cursor,
+        limit: u32::MAX,
+    });
+    let MonitorReply::Events {
+        events: bounded_events,
+        next: bounded_next,
+    } = bounded
+    else {
+        panic!("Events must return a bounded page");
+    };
+    let encoded = serde_json::to_vec(&MonitorReply::Events {
+        events: bounded_events.clone(),
+        next: bounded_next,
+    })
+    .expect("serialize bounded events page");
+    assert!(encoded.len() < 4 * 1024 * 1024);
+    assert!(bounded_events.len() < 1_000);
+    assert_eq!(bounded_next, bounded_events.last().unwrap().cursor);
+    let continued = fixture.request(MonitorQuery::Events {
+        after: bounded_next,
+        limit: u32::MAX,
+    });
+    assert!(matches!(
+        continued,
+        MonitorReply::Events { events, .. }
+            if !events.is_empty() && events[0].cursor.0 == bounded_next.0 + 1
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_monitor_client_times_out_after_a_partial_reply() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::tempdir().expect("create local client timeout fixture");
+    let endpoint = root.path().join("partial-reply.sock");
+    let listener = UnixListener::bind(&endpoint).expect("bind partial reply fixture");
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept bounded client request");
+        let mut request = Vec::new();
+        BufReader::new(&mut stream)
+            .read_until(b'\n', &mut request)
+            .expect("read client request");
+        stream
+            .write_all(b"{\"reply\":")
+            .expect("write partial reply");
+        release_rx
+            .recv_timeout(Duration::from_secs(7))
+            .expect("test releases partial-reply server");
+    });
+    let endpoint = endpoint.to_string_lossy().into_owned();
+    let (result_tx, result_rx) = mpsc::channel();
+    let client = thread::spawn(move || {
+        let result = thala_daemon::monitor::client::request(
+            &endpoint,
+            &monitor_request(MonitorQuery::Status { claim: None }, 1),
+        );
+        result_tx
+            .send(result)
+            .expect("timeout result receiver remains open");
+    });
+    let started = Instant::now();
+    let result = result_rx.recv_timeout(Duration::from_secs(6));
+    release_tx.send(()).expect("release partial-reply server");
+    client.join().expect("client request thread must not panic");
+    server
+        .join()
+        .expect("partial-reply server thread must not panic");
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(matches!(
+        result,
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_monitor_endpoint_and_socket_permissions_are_private() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fixture = Fixture::new();
+    let endpoint = fixture
+        .runtime
+        .root
+        .path()
+        .join("monitor-private/monitor.sock");
+    let _server = fixture.start_server_at(endpoint.to_string_lossy().into_owned());
+    let parent_mode = std::fs::metadata(endpoint.parent().unwrap())
+        .expect("read endpoint directory metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    let socket_metadata = std::fs::metadata(&endpoint).expect("read socket metadata");
+    assert_eq!(parent_mode, 0o700);
+    assert_eq!(socket_metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(endpoint.parent().unwrap())
+            .expect("read endpoint owner")
+            .uid(),
+        crate::common::monitor::runtime_db(&fixture.runtime)
+            .metadata()
+            .expect("read state database owner")
+            .uid()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_monitor_refuses_an_existing_broad_endpoint_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new();
+    let parent = fixture.runtime.root.path().join("monitor-public");
+    std::fs::create_dir(&parent).expect("create broad endpoint directory");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+        .expect("make endpoint directory group-readable");
+    let endpoint = parent.join("monitor.sock");
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let result = thala_daemon::monitor::server::serve(
+        &endpoint.to_string_lossy(),
+        &fixture.runtime.paths.state_db,
+        &fixture.runtime.paths.state_dir,
+        &fixture.runtime.paths.runtime_root,
+        stop,
+    );
+    assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied));
+    assert!(!endpoint.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root to create an endpoint directory owned by another user"]
+fn linux_monitor_refuses_a_foreign_endpoint_directory_owner() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new();
+    let parent = fixture.runtime.root.path().join("monitor-foreign-owner");
+    std::fs::create_dir(&parent).expect("create private endpoint directory");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .expect("make endpoint directory private before changing owner");
+    let owner = std::fs::metadata(&parent)
+        .expect("read endpoint directory owner")
+        .uid();
+    let foreign_owner = if owner == 65_534 { 65_533 } else { 65_534 };
+    chown(&parent, Some(foreign_owner), Some(foreign_owner))
+        .expect("change endpoint directory to a different owner");
+
+    let endpoint = parent.join("monitor.sock");
+    let result = thala_daemon::monitor::server::serve(
+        &endpoint.to_string_lossy(),
+        &fixture.runtime.paths.state_db,
+        &fixture.runtime.paths.state_dir,
+        &fixture.runtime.paths.runtime_root,
+        std::sync::Arc::new(AtomicBool::new(false)),
+    );
+    assert!(matches!(
+        result,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert!(!endpoint.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_monitor_connection_limit_drops_excess_clients_and_recovers_slots() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    const MAX_CONNECTIONS: usize = 32;
+    let fixture = Fixture::new();
+    let _server = fixture.start_server();
+    let request = monitor_request(
+        MonitorQuery::Events {
+            after: fixture.baseline_cursor,
+            limit: 0,
+        },
+        1,
+    );
+    let mut held = Vec::new();
+    let fill_deadline = Instant::now() + Duration::from_secs(5);
+    while held.len() < MAX_CONNECTIONS && Instant::now() < fill_deadline {
+        let Ok(mut stream) = UnixStream::connect(&fixture.runtime.paths.monitor_endpoint) else {
+            continue;
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("set bounded pool probe read");
+        serde_json::to_writer(&mut stream, &request).expect("write pool probe request");
+        stream.write_all(b"\n").expect("finish pool probe request");
+        let mut reply = String::new();
+        let read = BufReader::new(&mut stream).read_line(&mut reply);
+        if read.is_ok_and(|bytes| bytes > 0) {
+            held.push(stream);
+        }
+    }
+    assert_eq!(
+        held.len(),
+        MAX_CONNECTIONS,
+        "all connection slots must be usable"
+    );
+
+    let mut excess = UnixStream::connect(&fixture.runtime.paths.monitor_endpoint)
+        .expect("connect excess client before server closes it");
+    excess
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("bound excess connection read");
+    serde_json::to_writer(&mut excess, &request).expect("write excess request");
+    excess.write_all(b"\n").expect("finish excess request");
+    let mut reply = String::new();
+    assert_eq!(
+        BufReader::new(&mut excess)
+            .read_line(&mut reply)
+            .expect("excess connection closes without a reply"),
+        0
+    );
+
+    drop(held);
+    let recovery_deadline = Instant::now() + Duration::from_secs(5);
+    let recovered = loop {
+        if thala_daemon::monitor::client::request(&fixture.runtime.paths.monitor_endpoint, &request)
+            .is_ok()
+        {
+            break true;
+        }
+        if Instant::now() >= recovery_deadline {
+            break false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(recovered, "released connection slots allow later queries");
+}
+
+#[test]
 fn s15_2_consumer_dedupes_by_event_id_after_reconnect() {
     let fixture = Fixture::new();
     let _server = fixture.start_server();
@@ -192,11 +553,11 @@ fn s15_2_consumer_dedupes_by_event_id_after_reconnect() {
     insert_event(&fixture, "next_step_changed");
 
     let first = fixture.request(MonitorQuery::Events {
-        after: MonitorCursor(0),
+        after: fixture.baseline_cursor,
         limit: 10,
     });
     let replay = fixture.request(MonitorQuery::Events {
-        after: MonitorCursor(0),
+        after: fixture.baseline_cursor,
         limit: 10,
     });
     let (MonitorReply::Events { events: first, .. }, MonitorReply::Events { events: replay, .. }) =
@@ -223,7 +584,7 @@ fn s15_2_events_after_cursor_replay_then_live_no_gap() {
     let _server = fixture.start_server();
     insert_event(&fixture, "claim_submitted");
     let initial = fixture.request(MonitorQuery::Events {
-        after: MonitorCursor(0),
+        after: fixture.baseline_cursor,
         limit: 10,
     });
     let MonitorReply::Events { next: cursor, .. } = initial else {
@@ -327,7 +688,7 @@ fn c3_1307_monitor_status_and_subscribe_remain_responsive() {
     let (event_tx, event_rx) = mpsc::channel();
     let endpoint = fixture.runtime.paths.monitor_endpoint.clone();
     let subscriber = thread::spawn(move || {
-        thala_daemon::monitor::client::subscribe(&endpoint, MonitorCursor(0), |event| {
+        thala_daemon::monitor::client::subscribe(&endpoint, fixture.baseline_cursor, |event| {
             event_tx
                 .send(event)
                 .expect("monitor event receiver remains open");

@@ -1,14 +1,14 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use thala_domain::ids::ClaimId;
-use thala_domain::job::{JobRef, JobState, RuntimeRecord};
+use thala_domain::job::{JobIsolation, JobRef, JobState, RuntimeRecord};
 use thala_domain::projection::{
     ClaimStatusView, DoctorEntry, DoctorKind, InspectTarget, InspectView, MonitorCursor,
     MonitorError, MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
@@ -18,8 +18,12 @@ use thala_store::facts;
 
 const SUPPORTED_PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(1);
 const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const EVENT_PAGE_SIZE: u32 = 1024;
+const EVENT_PAGE_SIZE: u32 = 1000;
 
 pub(crate) trait MonitorConnection: Read + Write + Send + 'static {
     fn peer_is_open(&mut self) -> io::Result<bool>;
@@ -49,10 +53,37 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
     state_dir: String,
     runtime_root: String,
     stop: Arc<AtomicBool>,
-) {
-    thread::spawn(move || {
-        let _ = serve_connection(connection, &state_db, &state_dir, &runtime_root, stop);
-    });
+    active_connections: Arc<AtomicUsize>,
+) -> Option<thread::JoinHandle<()>> {
+    if active_connections
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            (active < MAX_CONNECTIONS).then_some(active + 1)
+        })
+        .is_err()
+    {
+        return None;
+    }
+    let worker_connections = Arc::clone(&active_connections);
+    match thread::Builder::new()
+        .name("thala-monitor-connection".to_owned())
+        .spawn(move || {
+            let _slot = ConnectionSlot(worker_connections);
+            let _ = serve_connection(connection, &state_db, &state_dir, &runtime_root, stop);
+        }) {
+        Ok(worker) => Some(worker),
+        Err(_) => {
+            active_connections.fetch_sub(1, Ordering::AcqRel);
+            None
+        }
+    }
+}
+
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn serve_connection<C: MonitorConnection>(
@@ -66,14 +97,14 @@ fn serve_connection<C: MonitorConnection>(
         thala_store::connection::open_read_only(Path::new(state_db)).map_err(store_io_error)?;
     let mut reader = BufReader::new(connection);
     loop {
-        let line = match read_json_line(&mut reader) {
+        let line = match read_json_line(&mut reader, &stop) {
             Ok(Some(line)) => line,
             Ok(None) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                write_reply(
+                let _ = write_reply(
                     reader.get_mut(),
                     &MonitorReply::Error(MonitorError::Malformed),
-                )?;
+                );
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -81,20 +112,24 @@ fn serve_connection<C: MonitorConnection>(
         let request = match serde_json::from_slice::<MonitorRequest>(&line) {
             Ok(request) => request,
             Err(_) => {
-                write_reply(
+                if !write_reply(
                     reader.get_mut(),
                     &MonitorReply::Error(MonitorError::Malformed),
-                )?;
+                )? {
+                    return Ok(());
+                }
                 continue;
             }
         };
         if request.protocol != SUPPORTED_PROTOCOL {
-            write_reply(
+            if !write_reply(
                 reader.get_mut(),
                 &MonitorReply::Error(MonitorError::ProtocolMismatch {
                     supported: SUPPORTED_PROTOCOL,
                 }),
-            )?;
+            )? {
+                return Ok(());
+            }
             continue;
         }
         if let MonitorQuery::Subscribe { after } = &request.query {
@@ -106,14 +141,46 @@ fn serve_connection<C: MonitorConnection>(
             Path::new(state_dir),
             Path::new(runtime_root),
         );
-        write_reply(reader.get_mut(), &reply)?;
+        if !write_reply(reader.get_mut(), &reply)? {
+            return Ok(());
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
     }
 }
 
-fn read_json_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+fn read_json_line(reader: &mut impl BufRead, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
+    read_json_line_with_timeout(reader, stop, REQUEST_IDLE_TIMEOUT)
+}
+
+fn read_json_line_with_timeout(
+    reader: &mut impl BufRead,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
+    let mut last_activity = Instant::now();
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                if last_activity.elapsed() >= idle_timeout {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "monitor request line idle deadline",
+                    ));
+                }
+                thread::sleep(
+                    IO_POLL_INTERVAL.min(idle_timeout.saturating_sub(last_activity.elapsed())),
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if available.is_empty() {
             return Ok((!line.is_empty()).then_some(line));
         }
@@ -131,21 +198,82 @@ fn read_json_line(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         let has_newline = available[consumed - 1] == b'\n';
         line.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
+        last_activity = Instant::now();
         if has_newline {
             return Ok(Some(line));
         }
     }
 }
 
-fn write_reply(writer: &mut impl Write, reply: &MonitorReply) -> io::Result<()> {
+fn write_reply(writer: &mut impl Write, reply: &MonitorReply) -> io::Result<bool> {
+    write_reply_until(writer, reply, Instant::now() + REPLY_WRITE_TIMEOUT)
+}
+
+fn write_reply_until(
+    writer: &mut impl Write,
+    reply: &MonitorReply,
+    deadline: Instant,
+) -> io::Result<bool> {
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
     if line.len().saturating_add(1) > MAX_JSON_LINE {
         line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
             .map_err(io::Error::other)?;
+        line.push(b'\n');
+        write_all_until_deadline(writer, &line, deadline)?;
+        return Ok(false);
     }
-    writer.write_all(&line)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+    line.push(b'\n');
+    write_all_until_deadline(writer, &line, deadline)?;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "monitor reply flush deadline",
+            ));
+        }
+        match writer.flush() {
+            Ok(()) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(IO_POLL_INTERVAL.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+fn write_all_with_timeout(
+    writer: &mut impl Write,
+    bytes: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    write_all_until_deadline(writer, bytes, Instant::now() + timeout)
+}
+
+fn write_all_until_deadline(
+    writer: &mut impl Write,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "monitor reply write deadline",
+            ));
+        }
+        match writer.write(bytes) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(written) => bytes = &bytes[written..],
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(IO_POLL_INTERVAL.min(remaining));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn subscribe<C: MonitorConnection>(
@@ -155,18 +283,20 @@ fn subscribe<C: MonitorConnection>(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     loop {
-        let (events, next) = match facts::events_after(connection, cursor, EVENT_PAGE_SIZE) {
+        let (events, next) = match events_after_snapshot(connection, cursor, EVENT_PAGE_SIZE) {
             Ok(page) => page,
             Err(error) => {
-                write_reply(reader.get_mut(), &MonitorReply::Error(monitor_error(error)))?;
+                let _ = write_reply(reader.get_mut(), &MonitorReply::Error(monitor_error(error)))?;
                 return Ok(());
             }
         };
         for event in events {
-            write_reply(reader.get_mut(), &MonitorReply::Event(event.clone()))?;
+            if !write_reply(reader.get_mut(), &MonitorReply::Event(event.clone()))? {
+                return Ok(());
+            }
             cursor = event.cursor;
         }
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::Acquire) {
             return Ok(());
         }
         if !reader.get_mut().peer_is_open()? {
@@ -178,17 +308,138 @@ fn subscribe<C: MonitorConnection>(
     }
 }
 
+fn events_after_snapshot(
+    connection: &Connection,
+    after: MonitorCursor,
+    limit: u32,
+) -> Result<
+    (
+        Vec<thala_domain::projection::NotificationRecord>,
+        MonitorCursor,
+    ),
+    MonitorError,
+> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|_| MonitorError::Malformed)?;
+    let page = bounded_events_after(&transaction, after, limit);
+    transaction.commit().map_err(|_| MonitorError::Malformed)?;
+    page
+}
+
+fn bounded_events_after(
+    connection: &Connection,
+    after: MonitorCursor,
+    limit: u32,
+) -> Result<
+    (
+        Vec<thala_domain::projection::NotificationRecord>,
+        MonitorCursor,
+    ),
+    MonitorError,
+> {
+    // Validate retention even for a zero-sized page, then fetch one event at a time so
+    // an untrusted limit cannot materialize an unbounded event vector or JSON buffer.
+    facts::events_after(connection, after, 0)?;
+    let limit = limit.min(EVENT_PAGE_SIZE);
+    let mut events = Vec::with_capacity(limit as usize);
+    let mut cursor = after;
+    let mut cursor_bytes = serde_json::to_vec(&cursor)
+        .map_err(|_| MonitorError::Malformed)?
+        .len();
+    let mut encoded_bytes = serde_json::to_vec(&MonitorReply::Events {
+        events: Vec::new(),
+        next: cursor,
+    })
+    .map_err(|_| MonitorError::Malformed)?
+    .len();
+
+    for _ in 0..limit {
+        let (mut next, _) = facts::events_after(connection, cursor, 1)?;
+        let Some(event) = next.pop() else {
+            break;
+        };
+        let event_bytes = serde_json::to_vec(&event)
+            .map_err(|_| MonitorError::Malformed)?
+            .len();
+        let next_cursor_bytes = serde_json::to_vec(&event.cursor)
+            .map_err(|_| MonitorError::Malformed)?
+            .len();
+        let candidate_bytes = encoded_bytes
+            .saturating_add(event_bytes)
+            .saturating_add(usize::from(!events.is_empty()))
+            .saturating_sub(cursor_bytes)
+            .saturating_add(next_cursor_bytes);
+        if candidate_bytes.saturating_add(1) > MAX_JSON_LINE {
+            if events.is_empty() {
+                return Err(MonitorError::Malformed);
+            }
+            break;
+        }
+        encoded_bytes = candidate_bytes;
+        cursor_bytes = next_cursor_bytes;
+        cursor = event.cursor;
+        events.push(event);
+    }
+    Ok((events, cursor))
+}
+
 fn query(
     connection: &Connection,
     request: &MonitorQuery,
     state_dir: &Path,
     runtime_root: &Path,
 ) -> MonitorReply {
-    match request {
+    query_with_snapshot_hooks(connection, request, state_dir, runtime_root, || {}, || {})
+}
+
+#[cfg(test)]
+fn query_with_after_watermark(
+    connection: &Connection,
+    request: &MonitorQuery,
+    state_dir: &Path,
+    runtime_root: &Path,
+    after_watermark: impl FnOnce(),
+) -> MonitorReply {
+    query_with_snapshot_hooks(
+        connection,
+        request,
+        state_dir,
+        runtime_root,
+        after_watermark,
+        || {},
+    )
+}
+
+fn query_with_snapshot_hooks(
+    connection: &Connection,
+    request: &MonitorQuery,
+    state_dir: &Path,
+    runtime_root: &Path,
+    after_watermark: impl FnOnce(),
+    after_snapshot: impl FnOnce(),
+) -> MonitorReply {
+    let transaction = match connection.unchecked_transaction() {
+        Ok(transaction) => transaction,
+        Err(_) => return MonitorReply::Error(MonitorError::Malformed),
+    };
+    let reply = match request {
         MonitorQuery::Status { claim } => {
-            status(connection, claim.as_ref(), state_dir, runtime_root)
+            status_after_watermark(&transaction, claim.as_ref(), after_watermark)
         }
-        MonitorQuery::Inspect { claim, target } => inspect(connection, claim, target, runtime_root),
+        _ => query_in_snapshot(&transaction, request),
+    };
+    if transaction.commit().is_err() {
+        return MonitorReply::Error(MonitorError::Malformed);
+    }
+    after_snapshot();
+    augment_runtime_files(reply, request, state_dir, runtime_root)
+}
+
+fn query_in_snapshot(connection: &Connection, request: &MonitorQuery) -> MonitorReply {
+    match request {
+        MonitorQuery::Status { claim } => status(connection, claim.as_ref()),
+        MonitorQuery::Inspect { claim, target } => inspect(connection, claim, target),
         MonitorQuery::NextStep { claim } => match load_view(connection, claim) {
             Ok(Some(view)) => MonitorReply::NextStep(view),
             Ok(None) => MonitorReply::Error(MonitorError::NotFound),
@@ -220,22 +471,25 @@ fn query(
             Err(error) => view_error(claim, error),
         },
         MonitorQuery::Events { after, limit } => {
-            match facts::events_after(connection, *after, *limit) {
+            match bounded_events_after(connection, *after, *limit) {
                 Ok((events, next)) => MonitorReply::Events { events, next },
                 Err(error) => MonitorReply::Error(monitor_error(error)),
             }
         }
         MonitorQuery::Subscribe { .. } => MonitorReply::Error(MonitorError::Malformed),
-        MonitorQuery::RuntimeStatus => runtime_status(connection, state_dir, runtime_root),
-        MonitorQuery::Doctor => doctor(connection, state_dir),
+        MonitorQuery::RuntimeStatus => runtime_status(connection),
+        MonitorQuery::Doctor => doctor(connection),
     }
 }
 
-fn status(
+fn status(connection: &Connection, requested_claim: Option<&ClaimId>) -> MonitorReply {
+    status_after_watermark(connection, requested_claim, || {})
+}
+
+fn status_after_watermark(
     connection: &Connection,
     requested_claim: Option<&ClaimId>,
-    state_dir: &Path,
-    runtime_root: &Path,
+    after_watermark: impl FnOnce(),
 ) -> MonitorReply {
     let current_seq = match connection.query_row(
         "SELECT next - 1 FROM sequence WHERE name = 'facts'",
@@ -245,6 +499,7 @@ fn status(
         Ok(value) if value >= 0 => value as u64,
         _ => return MonitorReply::Error(MonitorError::Malformed),
     };
+    after_watermark();
     let claims = if let Some(claim) = requested_claim {
         match load_view(connection, claim) {
             Ok(Some(view)) => vec![view],
@@ -274,7 +529,7 @@ fn status(
             Err(_) => return MonitorReply::Error(MonitorError::Malformed),
         }
     }
-    let runtime = match runtime_status_view(connection, state_dir, runtime_root) {
+    let runtime = match runtime_status_view(connection) {
         Ok(runtime) => runtime,
         Err(_) => return MonitorReply::Error(MonitorError::Malformed),
     };
@@ -329,12 +584,7 @@ fn claim_status(
     })
 }
 
-fn inspect(
-    connection: &Connection,
-    claim: &ClaimId,
-    target: &InspectTarget,
-    runtime_root: &Path,
-) -> MonitorReply {
+fn inspect(connection: &Connection, claim: &ClaimId, target: &InspectTarget) -> MonitorReply {
     let reply = match target {
         InspectTarget::Job(job_ref) => {
             let jobs = match facts::load_jobs(connection, claim) {
@@ -344,7 +594,6 @@ fn inspect(
             let Some(job) = jobs.into_iter().find(|job| job.r#ref == *job_ref) else {
                 return MonitorReply::Error(MonitorError::NotFound);
             };
-            let runtime = load_job_runtime(runtime_root, job_ref);
             let results = match facts::load_job_results(connection, claim) {
                 Ok(results) => results
                     .into_iter()
@@ -354,7 +603,7 @@ fn inspect(
             };
             InspectView::Job {
                 job,
-                runtime,
+                runtime: None,
                 results,
             }
         }
@@ -402,8 +651,8 @@ fn load_job_runtime(runtime_root: &Path, job: &JobRef) -> Option<RuntimeRecord> 
     (runtime.job == *job).then_some(runtime)
 }
 
-fn runtime_status(connection: &Connection, state_dir: &Path, runtime_root: &Path) -> MonitorReply {
-    match runtime_status_view(connection, state_dir, runtime_root) {
+fn runtime_status(connection: &Connection) -> MonitorReply {
+    match runtime_status_view(connection) {
         Ok(view) => MonitorReply::RuntimeStatus(view),
         Err(_) => MonitorReply::Error(MonitorError::Malformed),
     }
@@ -411,13 +660,28 @@ fn runtime_status(connection: &Connection, state_dir: &Path, runtime_root: &Path
 
 fn runtime_status_view(
     connection: &Connection,
-    state_dir: &Path,
-    runtime_root: &Path,
 ) -> Result<RuntimeStatusView, thala_store::connection::StoreError> {
-    let mut view = facts::load_runtime_status(connection, current_unix_seconds())?;
-    view.tick = read_tick_stats(state_dir);
-    view.isolation = latest_runtime_isolation(runtime_root, view.runtime_instance_id.as_deref());
-    Ok(view)
+    facts::load_runtime_status(connection, current_unix_seconds())
+}
+
+#[derive(serde::Deserialize)]
+struct DaemonReadyStatus {
+    runtime_instance_id: String,
+    #[serde(default)]
+    isolation: Option<JobIsolation>,
+}
+
+fn read_daemon_ready(state_dir: &Path) -> (Option<String>, Option<JobIsolation>) {
+    let Ok(bytes) = fs::read(state_dir.join("daemon-ready.json")) else {
+        return (None, None);
+    };
+    let Ok(ready) = serde_json::from_slice::<DaemonReadyStatus>(&bytes) else {
+        return (None, None);
+    };
+    if ready.runtime_instance_id.trim().is_empty() {
+        return (None, None);
+    }
+    (Some(ready.runtime_instance_id), ready.isolation)
 }
 
 fn read_tick_stats(state_dir: &Path) -> Option<TickStatsView> {
@@ -425,56 +689,76 @@ fn read_tick_stats(state_dir: &Path) -> Option<TickStatsView> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn latest_runtime_isolation(
+fn augment_runtime_files(
+    mut reply: MonitorReply,
+    request: &MonitorQuery,
+    state_dir: &Path,
     runtime_root: &Path,
-    instance: Option<&str>,
-) -> Option<thala_domain::job::JobIsolation> {
-    let mut latest: Option<RuntimeRecord> = None;
-    for entry in fs::read_dir(runtime_root).ok()?.flatten() {
-        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
-            continue;
+) -> MonitorReply {
+    match (&mut reply, request) {
+        (MonitorReply::Status(status), MonitorQuery::Status { .. }) => {
+            augment_runtime_status(&mut status.runtime, state_dir);
         }
-        let Ok(bytes) = fs::read(entry.path().join("runtime.json")) else {
-            continue;
-        };
-        let Ok(runtime) = serde_json::from_slice::<RuntimeRecord>(&bytes) else {
-            continue;
-        };
-        if instance.is_some_and(|instance| runtime.envelope.runtime_instance_id != instance) {
-            continue;
+        (MonitorReply::RuntimeStatus(status), MonitorQuery::RuntimeStatus) => {
+            augment_runtime_status(status, state_dir);
         }
-        let is_newer = match latest.as_ref() {
-            None => true,
-            Some(previous) => runtime.launched_unix > previous.launched_unix,
-        };
-        if is_newer {
-            latest = Some(runtime);
+        (
+            MonitorReply::Inspect(InspectView::Job { job, runtime, .. }),
+            MonitorQuery::Inspect {
+                target: InspectTarget::Job(job_ref),
+                ..
+            },
+        ) if job.r#ref == *job_ref => {
+            *runtime = load_job_runtime(runtime_root, job_ref);
         }
+        (MonitorReply::Doctor(view), MonitorQuery::Doctor)
+            if read_tick_stats(state_dir).is_some_and(|tick| tick.last_tick_ms > 5_000) =>
+        {
+            view.entries.push(DoctorEntry {
+                kind: DoctorKind::TickSlow,
+                claim: None,
+                job: None,
+                detail: "最近一次 tick 超過 5 秒".to_owned(),
+            });
+        }
+        (MonitorReply::Doctor(_), MonitorQuery::Doctor) => {}
+        _ => {}
     }
-    latest.map(|runtime| runtime.isolation)
+    reply
 }
 
-fn doctor(connection: &Connection, state_dir: &Path) -> MonitorReply {
-    let mut view = match facts::load_doctor_facts(connection) {
-        Ok(view) => view,
-        Err(_) => return MonitorReply::Error(MonitorError::Malformed),
-    };
-    if read_tick_stats(state_dir).is_some_and(|tick| tick.last_tick_ms > 5_000) {
-        view.entries.push(DoctorEntry {
-            kind: DoctorKind::TickSlow,
-            claim: None,
-            job: None,
-            detail: "最近一次 tick 超過 5 秒".to_owned(),
-        });
+fn augment_runtime_status(view: &mut RuntimeStatusView, state_dir: &Path) {
+    view.tick = read_tick_stats(state_dir);
+    let (runtime_instance_id, isolation) = read_daemon_ready(state_dir);
+    view.runtime_instance_id = runtime_instance_id;
+    view.isolation = isolation;
+}
+
+fn doctor(connection: &Connection) -> MonitorReply {
+    match facts::load_doctor_facts(connection) {
+        Ok(view) => MonitorReply::Doctor(view),
+        Err(_) => MonitorReply::Error(MonitorError::Malformed),
     }
-    MonitorReply::Doctor(view)
 }
 
 fn view_claims(connection: &Connection) -> rusqlite::Result<Vec<ClaimId>> {
     let mut statement =
         connection.prepare("SELECT claim_id FROM derived_views ORDER BY claim_id")?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-    rows.map(|row| row.map(ClaimId::from)).collect()
+    let rows = statement.query_map([], |row| {
+        let claim = match row.get_ref(0)? {
+            rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
+            _ => None,
+        };
+        Ok(claim
+            .filter(|claim| !claim.is_empty())
+            .map(|claim| ClaimId::from(claim.to_owned())))
+    })?;
+    rows.filter_map(|row| match row {
+        Ok(Some(claim)) => Some(Ok(claim)),
+        Ok(None) => None,
+        Err(error) => Some(Err(error)),
+    })
+    .collect()
 }
 
 fn load_view(
@@ -490,6 +774,10 @@ fn is_corrupt_view(error: &thala_store::connection::StoreError) -> bool {
         error,
         thala_store::connection::StoreError::Json(_)
             | thala_store::connection::StoreError::InvalidData(_)
+            | thala_store::connection::StoreError::Sqlite(
+                rusqlite::Error::InvalidColumnType(..)
+                    | rusqlite::Error::FromSqlConversionFailure(..)
+            )
     )
 }
 
@@ -516,4 +804,279 @@ fn current_unix_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bounded_events_after, query, query_with_after_watermark, query_with_snapshot_hooks,
+        read_json_line_with_timeout, write_all_with_timeout, write_reply_until, MAX_JSON_LINE,
+    };
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
+    use thala_domain::ids::{ClaimId, Seq, ShipCandidateId};
+    use thala_domain::next_step::Question;
+    use thala_domain::projection::{
+        DerivedViewRecord, MonitorCursor, MonitorQuery, MonitorReply, NextStepView,
+        WorkflowProgress,
+    };
+    use thala_store::connection::{open_path, open_read_only, Connection};
+    use thala_store::write::persist_derived_view;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    fn fixture() -> (tempfile::TempDir, Connection, ClaimId, DerivedViewRecord) {
+        let root = tempfile::tempdir().expect("create monitor test state root");
+        let database =
+            open_path(&root.path().join("state.sqlite")).expect("create monitor test database");
+        let facts = ClaimFactsBuilder::new("monitor-server-unit").build();
+        let claim = facts.claim.id.clone();
+        write_claim_facts_fixture(&database, &facts).expect("write monitor store fixture");
+        let facts_seq = database
+            .query_row(
+                "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("read fixture facts sequence");
+        let view = DerivedViewRecord {
+            claim: claim.clone(),
+            facts_seq: Seq(facts_seq as u64),
+            rendered: NextStepView {
+                actions: vec!["已保存的下一步".to_owned()],
+            },
+            questions: Vec::new(),
+            progress: WorkflowProgress::Criteria {
+                satisfied: 0,
+                total: 1,
+            },
+            closed: false,
+            derived_unix: 1_800_000_000,
+        };
+        persist_derived_view(&database, &view).expect("persist monitor view fixture");
+        (root, database, claim, view)
+    }
+
+    #[test]
+    fn s15_1_status_fields_share_one_sqlite_read_snapshot() {
+        let (root, _setup, claim, view) = fixture();
+        let database_path = root.path().join("state.sqlite");
+        let reader = open_read_only(&database_path).expect("open monitor read-only connection");
+        let writer = open_path(&database_path).expect("open concurrent answer writer");
+        let request = MonitorQuery::Status {
+            claim: Some(claim.clone()),
+        };
+        let reply = query_with_after_watermark(
+            &reader,
+            &request,
+            Path::new("/missing-monitor-state"),
+            Path::new("/missing-monitor-runtime"),
+            || {
+                thala_store::write::request_answer(
+                    &writer,
+                    &AnswerRequest {
+                        claim: claim.clone(),
+                        question: Question::FinalApproval(ShipCandidateId::from("unit-ship")),
+                        answer: AnswerRecord::Approve,
+                        origin: DecisionOrigin::MainAgentCli,
+                    },
+                )
+                .expect("commit answer request while monitor holds its read snapshot");
+            },
+        );
+        assert!(matches!(
+            reply,
+            MonitorReply::Status(status)
+                if status.claims.len() == 1
+                    && status.claims[0].facts_seq == view.facts_seq
+                    && !status.claims[0].view_stale
+                    && status.claims[0].pending_answers == 0
+        ));
+        assert!(matches!(
+            query(
+                &reader,
+                &request,
+                Path::new("/missing-monitor-state"),
+                Path::new("/missing-monitor-runtime"),
+            ),
+            MonitorReply::Status(status)
+                if !status.claims[0].view_stale
+                    && status.claims[0].pending_answers == 1
+        ));
+    }
+
+    #[test]
+    fn s15_1_runtime_files_are_read_after_database_snapshot() {
+        let (root, _setup, _claim, _view) = fixture();
+        let database_path = root.path().join("state.sqlite");
+        let reader = open_read_only(&database_path).expect("open monitor read-only connection");
+        let tick = thala_domain::projection::TickStatsView {
+            last_tick_ms: 12,
+            slowest_claim_ms: 9,
+            open_claims: 1,
+            live_jobs: 2,
+            live_worktrees: 3,
+            tick_unix: 1_800_000_000,
+        };
+        fs::write(
+            root.path().join("core-tick.json"),
+            serde_json::to_vec(&tick).expect("serialize tick fixture"),
+        )
+        .expect("write tick fixture");
+        let reply = query_with_snapshot_hooks(
+            &reader,
+            &MonitorQuery::RuntimeStatus,
+            root.path(),
+            Path::new("/missing-monitor-runtime"),
+            || {},
+            || {
+                assert!(
+                    reader.is_autocommit(),
+                    "runtime files must be read after commit"
+                )
+            },
+        );
+        assert!(matches!(reply, MonitorReply::RuntimeStatus(status) if status.tick == Some(tick)));
+    }
+
+    #[test]
+    fn s15_2_event_page_bounds_rows_and_json_bytes() {
+        let (_root, database, claim, view) = fixture();
+        let baseline: i64 = database
+            .query_row(
+                "SELECT coalesce(max(notification_seq), 0) FROM notifications",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read outbox baseline cursor");
+        database
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("begin outbox event fixture transaction");
+        for index in 0..1_005_u32 {
+            database
+                .execute(
+                    "INSERT INTO notifications(event_id, claim_id, kind, cursor_seq, created_at_core)
+                     VALUES (?1, ?2, 'next_step_changed', ?3, 1800000000)",
+                    rusqlite::params![
+                        format!("unit-event-{index}"),
+                        claim.as_ref(),
+                        view.facts_seq.0 as i64
+                    ],
+                )
+                .expect("insert bounded event fixture");
+        }
+        database
+            .execute_batch("COMMIT")
+            .expect("commit outbox event fixture");
+        let (events, next) = bounded_events_after(&database, MonitorCursor(baseline), u32::MAX)
+            .expect("read bounded event page");
+        assert_eq!(events.len(), 1_000);
+        assert_eq!(next, events.last().expect("page has events").cursor);
+
+        database
+            .execute(
+                "UPDATE notifications SET event_id = printf('%04500d', notification_seq)
+                 WHERE notification_seq > ?1",
+                [baseline],
+            )
+            .expect("grow event fixture to exceed response byte cap");
+        let (events, next) = bounded_events_after(&database, MonitorCursor(baseline), u32::MAX)
+            .expect("truncate event page at response byte cap");
+        let encoded = serde_json::to_vec(&MonitorReply::Events {
+            events: events.clone(),
+            next,
+        })
+        .expect("serialize bounded event reply");
+        assert!(encoded.len() < MAX_JSON_LINE);
+        assert!(events.len() < 1_000);
+        assert_eq!(next, events.last().expect("bounded page has events").cursor);
+        let (remaining, _) = bounded_events_after(&database, next, 1000)
+            .expect("read from the last delivered cursor");
+        assert!(!remaining.is_empty());
+        assert_eq!(remaining[0].cursor.0, next.0 + 1);
+    }
+
+    struct WouldBlockWriter;
+
+    impl io::Write for WouldBlockWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WouldBlockReader;
+
+    impl io::Read for WouldBlockReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl io::BufRead for WouldBlockReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+
+        fn consume(&mut self, _amount: usize) {}
+    }
+
+    struct FlushWouldBlockWriter;
+
+    impl io::Write for FlushWouldBlockWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+    }
+
+    #[test]
+    fn s15_3_idle_request_reader_times_out_and_returns() {
+        let mut reader = WouldBlockReader;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = Instant::now();
+        let result = read_json_line_with_timeout(&mut reader, &stop, Duration::from_millis(25));
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn s15_3_blocked_reply_writer_times_out_and_returns() {
+        let mut writer = WouldBlockWriter;
+        let started = Instant::now();
+        let result = write_all_with_timeout(&mut writer, b"reply", Duration::from_millis(25));
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn s15_3_reply_flush_uses_the_same_write_deadline() {
+        let mut writer = FlushWouldBlockWriter;
+        let started = Instant::now();
+        let result = write_reply_until(
+            &mut writer,
+            &MonitorReply::Error(thala_domain::projection::MonitorError::Malformed),
+            started + Duration::from_millis(25),
+        );
+        assert!(matches!(
+            result,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }

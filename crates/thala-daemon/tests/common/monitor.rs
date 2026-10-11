@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -225,10 +225,34 @@ pub fn runtime_db(runtime: &TestRuntime) -> &std::path::Path {
     std::path::Path::new(&runtime.paths.state_db)
 }
 
+pub fn seed_large_replay(fixture: &Fixture, count: u32, event_id_bytes: usize) {
+    let connection = fixture.open_database();
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("begin large monitor replay fixture transaction");
+    let event_id_prefix = "x".repeat(event_id_bytes);
+    for index in 0..count {
+        connection
+            .execute(
+                "INSERT INTO notifications(event_id, claim_id, kind, cursor_seq, created_at_core)
+                 VALUES (?1, ?2, 'next_step_changed', ?3, 1800000000)",
+                rusqlite::params![
+                    format!("{event_id_prefix}-{index}"),
+                    fixture.claim.as_ref(),
+                    fixture.view.facts_seq.0 as i64
+                ],
+            )
+            .expect("insert large monitor replay fixture event");
+    }
+    connection
+        .execute_batch("COMMIT")
+        .expect("commit large monitor replay fixture transaction");
+}
+
 pub struct RunningServer {
-    endpoint: String,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
+    finished: mpsc::Receiver<()>,
 }
 
 impl RunningServer {
@@ -251,14 +275,17 @@ impl RunningServer {
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
         let server_endpoint = endpoint.clone();
+        let (finished_tx, finished) = mpsc::channel();
         let thread = thread::spawn(move || {
-            thala_daemon::monitor::server::serve(
+            let result = thala_daemon::monitor::server::serve(
                 &server_endpoint,
                 &state_db,
                 &state_dir,
                 &runtime_root,
                 server_stop,
-            )
+            );
+            let _ = finished_tx.send(());
+            result
         });
 
         let startup_deadline = Instant::now() + Duration::from_secs(5);
@@ -290,31 +317,31 @@ impl RunningServer {
         }
 
         Self {
-            endpoint,
             stop,
             thread: Some(thread),
+            finished,
         }
+    }
+
+    pub fn stop_with_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.stop.store(true, Ordering::Release);
+        if self.thread.is_none() {
+            return Ok(());
+        }
+        self.finished
+            .recv_timeout(timeout)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "monitor shutdown deadline"))?;
+        let thread = self.thread.take().expect("listener thread checked above");
+        thread
+            .join()
+            .map_err(|_| io::Error::other("monitor listener thread panicked"))?
     }
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        if let Some(thread) = self.thread.as_ref() {
-            while !thread.is_finished() {
-                let _ = thala_daemon::monitor::client::wake(&self.endpoint);
-                assert!(
-                    Instant::now() < deadline,
-                    "monitor server shutdown deadline"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-        if let Some(thread) = self.thread.take() {
-            let result = thread.join().expect("monitor server thread must not panic");
-            result.expect("monitor server must stop cleanly");
-        }
+        self.stop_with_timeout(Duration::from_secs(5))
+            .expect("monitor server must stop cleanly within five seconds");
     }
 }
 

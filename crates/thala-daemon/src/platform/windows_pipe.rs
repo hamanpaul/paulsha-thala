@@ -8,7 +8,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY,
@@ -224,7 +224,30 @@ pub fn is_pipe_listening(error: &io::Error) -> bool {
 /// Open the client end of a local Named Pipe as a standard file handle.
 pub fn open_client_pipe(name: &str) -> io::Result<File> {
     let name = wide(name);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: name is NUL-terminated; the other null handles request default
+    // security and no template file.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    let handle = own_handle(handle)?;
+    Ok(File::from(handle))
+}
+
+/// Open a monitor client handle in pollable mode until its shared connect deadline.
+pub fn open_monitor_client_pipe_until(name: &str, deadline: Instant) -> io::Result<File> {
+    open_client_pipe_until(name, deadline)
+}
+
+fn open_client_pipe_until(name: &str, deadline: Instant) -> io::Result<File> {
+    let name = wide(name);
     loop {
         // SAFETY: name is NUL-terminated; the other null handles request default
         // security and no template file.
@@ -276,11 +299,10 @@ pub fn open_client_pipe(name: &str) -> io::Result<File> {
     }
 }
 
-/// Check whether a connected local pipe client remains attached without consuming bytes.
-pub fn named_pipe_client_connected(file: &File) -> io::Result<bool> {
+/// Return bytes currently queued for a monitor client without consuming the reply.
+pub fn monitor_pipe_available_bytes(file: &File) -> io::Result<u32> {
     let mut available = 0_u32;
-    // SAFETY: the file owns a live Named Pipe handle; output storage is writable and
-    // the zero-length peek does not write through a data buffer.
+    // SAFETY: the file owns a live Named Pipe handle and `available` is writable.
     let peeked = unsafe {
         PeekNamedPipe(
             file.as_raw_handle(),
@@ -291,14 +313,18 @@ pub fn named_pipe_client_connected(file: &File) -> io::Result<bool> {
             null_mut(),
         )
     };
-    if peeked != 0 {
-        return Ok(true);
-    }
-    // SAFETY: GetLastError reads this thread's Win32 status from PeekNamedPipe.
-    let error = unsafe { GetLastError() };
-    if error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED {
-        Ok(false)
+    if peeked == 0 {
+        Err(io::Error::last_os_error())
     } else {
-        Err(io::Error::from_raw_os_error(error as i32))
+        Ok(available)
+    }
+}
+
+/// Check whether a connected local pipe client remains attached without consuming bytes.
+pub fn named_pipe_client_connected(file: &File) -> io::Result<bool> {
+    match monitor_pipe_available_bytes(file) {
+        Ok(_) => Ok(true),
+        Err(error) if is_client_disconnected(&error) => Ok(false),
+        Err(error) => Err(error),
     }
 }

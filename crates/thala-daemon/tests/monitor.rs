@@ -7,13 +7,61 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::monitor::{
-    insert_event, monitor_request, seed_runtime_status_inputs, wait_for_event, Fixture,
+    insert_event, monitor_request, seed_large_replay, seed_runtime_status_inputs, wait_for_event,
+    Fixture,
 };
-use thala_domain::projection::{MonitorCursor, MonitorError, MonitorQuery, MonitorReply};
+use thala_domain::projection::{
+    DoctorKind, MonitorCursor, MonitorError, MonitorQuery, MonitorReply,
+};
 
 #[cfg(unix)]
 mod linux_monitor {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use thala_domain::ids::Seq;
+    use thala_domain::projection::{
+        MonitorProtocolVersion, MonitorRequest, NotificationKind, NotificationRecord,
+    };
+
+    fn accept_retry_connection(listener: &UnixListener) -> UnixStream {
+        listener
+            .set_nonblocking(true)
+            .expect("make retry fixture listener pollable");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("bound retry fixture request reads");
+                    return stream;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::yield_now();
+                }
+                Err(error) => panic!("accept monitor retry connection: {error}"),
+            }
+        }
+    }
+
+    fn receive_retry_request(stream: &mut UnixStream) -> MonitorRequest {
+        let mut line = Vec::new();
+        BufReader::new(stream)
+            .read_until(b'\n', &mut line)
+            .expect("read monitor retry request");
+        serde_json::from_slice(&line).expect("decode monitor retry request")
+    }
+
+    fn send_retry_reply(stream: &mut UnixStream, reply: &MonitorReply) {
+        serde_json::to_writer(&mut *stream, reply).expect("encode monitor retry reply");
+        stream
+            .write_all(b"\n")
+            .expect("terminate monitor retry reply");
+    }
 
     #[test]
     fn s15_3_unix_socket_query_round_trip() {
@@ -92,6 +140,120 @@ mod linux_monitor {
             MonitorReply::Doctor(_)
         ));
     }
+
+    #[test]
+    fn linux_monitor_request_retries_disconnect_before_reply() {
+        let root = tempfile::tempdir().expect("create request retry endpoint root");
+        let endpoint = root.path().join("monitor.sock");
+        let listener = UnixListener::bind(&endpoint).expect("bind request retry endpoint");
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let first = accept_retry_connection(&listener);
+            drop(first);
+            closed_tx.send(()).expect("notify first disconnect");
+
+            let mut second = accept_retry_connection(&listener);
+            let request = receive_retry_request(&mut second);
+            send_retry_reply(&mut second, &MonitorReply::Error(MonitorError::Malformed));
+            request
+        });
+
+        let request_payload = MonitorRequest {
+            protocol: MonitorProtocolVersion(1),
+            query: MonitorQuery::Events {
+                after: MonitorCursor(7),
+                limit: 3,
+            },
+        };
+        let endpoint = endpoint.to_string_lossy().into_owned();
+        let client_request = request_payload.clone();
+        let client = thread::spawn(move || {
+            thala_daemon::monitor::client::request(&endpoint, &client_request)
+        });
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("client reached first closed connection");
+        assert_eq!(
+            client
+                .join()
+                .expect("request client must not panic")
+                .expect("retry receives a complete reply"),
+            MonitorReply::Error(MonitorError::Malformed)
+        );
+        assert_eq!(
+            server.join().expect("retry server must not panic"),
+            request_payload
+        );
+    }
+
+    #[test]
+    fn linux_monitor_subscribe_reconnects_from_last_delivered_cursor() {
+        let root = tempfile::tempdir().expect("create subscribe retry endpoint root");
+        let endpoint = root.path().join("monitor.sock");
+        let listener = UnixListener::bind(&endpoint).expect("bind subscribe retry endpoint");
+        let server = thread::spawn(move || {
+            let mut first = accept_retry_connection(&listener);
+            let initial = receive_retry_request(&mut first);
+            drop(first);
+
+            let mut retry = accept_retry_connection(&listener);
+            let retried = receive_retry_request(&mut retry);
+            let event = NotificationRecord {
+                cursor: MonitorCursor(41),
+                event_id: "retry-event-41".to_owned(),
+                claim: None,
+                kind: NotificationKind::ClaimSubmitted,
+                facts_seq: Seq(9),
+                created_at_core: Some(1_800_000_000),
+            };
+            send_retry_reply(&mut retry, &MonitorReply::Event(event.clone()));
+            drop(retry);
+
+            let mut resumed = accept_retry_connection(&listener);
+            let resumed_request = receive_retry_request(&mut resumed);
+            let next_event = NotificationRecord {
+                cursor: MonitorCursor(42),
+                event_id: "retry-event-42".to_owned(),
+                ..event
+            };
+            send_retry_reply(&mut resumed, &MonitorReply::Event(next_event));
+            (initial, retried, resumed_request)
+        });
+
+        let endpoint = endpoint.to_string_lossy().into_owned();
+        let mut received = Vec::new();
+        thala_daemon::monitor::client::subscribe(&endpoint, MonitorCursor(40), |event| {
+            received.push(event);
+            received.len() < 2
+        })
+        .expect("subscription reconnects and delivers the next event");
+        let (initial, retried, resumed) = server.join().expect("subscribe server must not panic");
+        assert!(matches!(
+            initial.query,
+            MonitorQuery::Subscribe {
+                after: MonitorCursor(40)
+            }
+        ));
+        assert!(matches!(
+            retried.query,
+            MonitorQuery::Subscribe {
+                after: MonitorCursor(40)
+            }
+        ));
+        assert!(matches!(
+            resumed.query,
+            MonitorQuery::Subscribe {
+                after: MonitorCursor(41)
+            }
+        ));
+        assert_eq!(
+            received
+                .iter()
+                .map(|event| event.cursor)
+                .collect::<Vec<_>>(),
+            [MonitorCursor(41), MonitorCursor(42)]
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -168,6 +330,91 @@ mod windows_monitor {
             fixture.request(MonitorQuery::Doctor),
             MonitorReply::Doctor(_)
         ));
+    }
+
+    #[test]
+    fn windows_monitor_large_events_reply_survives_pipe_backpressure() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let fixture = Fixture::new();
+        seed_large_replay(&fixture, 1_000, 512);
+        let _server = fixture.start_server();
+        let mut client = thala_daemon::platform::windows_pipe::open_client_pipe(
+            &fixture.runtime.paths.monitor_endpoint,
+        )
+        .expect("open blocking monitor test client");
+        let request = monitor_request(
+            MonitorQuery::Events {
+                after: fixture.baseline_cursor,
+                limit: 1_000,
+            },
+            1,
+        );
+        serde_json::to_writer(&mut client, &request).expect("write large Events request");
+        client
+            .write_all(b"\n")
+            .expect("terminate large Events request");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let available =
+                thala_daemon::platform::windows_pipe::monitor_pipe_available_bytes(&client)
+                    .expect("peek delayed monitor reply without consuming it");
+            if available >= 60 * 1024 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "monitor reply must fill the 64 KiB pipe before the client starts reading"
+            );
+            thread::yield_now();
+        }
+
+        let mut line = Vec::new();
+        BufReader::new(client)
+            .read_until(b'\n', &mut line)
+            .expect("read full monitor reply after pipe backpressure");
+        let reply: MonitorReply =
+            serde_json::from_slice(&line).expect("decode full backpressured reply");
+        assert!(matches!(
+            reply,
+            MonitorReply::Events { events, next }
+                if events.len() == 1_000 && events.last().is_some_and(|event| event.cursor == next)
+        ));
+    }
+
+    #[test]
+    fn windows_monitor_shutdown_cancels_large_subscribe_replay() {
+        let fixture = Fixture::new();
+        seed_large_replay(&fixture, 1_000, 512);
+        let mut server = fixture.start_server();
+        let endpoint = fixture.runtime.paths.monitor_endpoint.clone();
+        let cursor = fixture.baseline_cursor;
+        let (event_tx, event_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let subscriber = thread::spawn(move || {
+            thala_daemon::monitor::client::subscribe(&endpoint, cursor, |_event| {
+                event_tx.send(()).expect("test observes first replay event");
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("test releases slow replay consumer");
+                false
+            })
+        });
+        event_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive first event before shutdown");
+
+        let started = Instant::now();
+        server
+            .stop_with_timeout(Duration::from_secs(5))
+            .expect("shutdown cancels the pipe replay before the five-second bound");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        resume_tx.send(()).expect("release blocked client callback");
+        assert!(subscriber
+            .join()
+            .expect("monitor subscriber must not panic")
+            .is_ok());
     }
 }
 
@@ -259,6 +506,26 @@ fn s15_3_runtime_status_ignores_missing_or_invalid_daemon_ready() {
         MonitorReply::RuntimeStatus(status)
             if status.runtime_instance_id.as_deref() == Some("monitor-observe-instance")
                 && status.isolation.is_none()
+    ));
+}
+
+#[test]
+fn s15_3_doctor_reports_uid_separation_unavailable_in_observe_mode() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        std::path::Path::new(&fixture.runtime.paths.state_dir).join("daemon-ready.json"),
+        serde_json::json!({"runtime_instance_id": "monitor-observe-instance"}).to_string(),
+    )
+    .expect("write observe-mode daemon-ready fixture");
+    let _server = fixture.start_server();
+
+    assert!(matches!(
+        fixture.request(MonitorQuery::Doctor),
+        MonitorReply::Doctor(view)
+            if view.entries.iter().any(|entry|
+                entry.kind == DoctorKind::UidSeparationUnavailable
+                    && entry.claim.is_none()
+                    && entry.job.is_none())
     ));
 }
 
@@ -559,6 +826,50 @@ fn linux_monitor_connection_limit_drops_excess_clients_and_recovers_slots() {
         thread::sleep(Duration::from_millis(10));
     };
     assert!(recovered, "released connection slots allow later queries");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_monitor_shutdown_cancels_large_subscribe_replay() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    seed_large_replay(&fixture, 1_000, 3_072);
+    let mut server = fixture.start_server();
+    let mut reader = BufReader::new(
+        UnixStream::connect(&fixture.runtime.paths.monitor_endpoint)
+            .expect("connect slow replay consumer"),
+    );
+    let request = monitor_request(
+        MonitorQuery::Subscribe {
+            after: fixture.baseline_cursor,
+        },
+        1,
+    );
+    serde_json::to_writer(reader.get_mut(), &request).expect("write subscribe request");
+    reader
+        .get_mut()
+        .write_all(b"\n")
+        .expect("terminate subscribe request");
+    let mut first_event = Vec::new();
+    reader
+        .read_until(b'\n', &mut first_event)
+        .expect("receive the first replay event");
+    assert!(matches!(
+        serde_json::from_slice::<MonitorReply>(&first_event),
+        Ok(MonitorReply::Event(_))
+    ));
+
+    let started = Instant::now();
+    server
+        .stop_with_timeout(Duration::from_secs(5))
+        .expect("shutdown cancels the in-progress page before the five-second bound");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let mut remaining_replay = Vec::new();
+    reader
+        .read_to_end(&mut remaining_replay)
+        .expect("shutdown closes the replay connection");
 }
 
 #[test]

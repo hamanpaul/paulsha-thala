@@ -104,6 +104,7 @@ fn serve_connection<C: MonitorConnection>(
                 let _ = write_reply(
                     reader.get_mut(),
                     &MonitorReply::Error(MonitorError::Malformed),
+                    &stop,
                 );
                 return Ok(());
             }
@@ -115,18 +116,23 @@ fn serve_connection<C: MonitorConnection>(
                 if !write_reply(
                     reader.get_mut(),
                     &MonitorReply::Error(MonitorError::Malformed),
+                    &stop,
                 )? {
                     return Ok(());
                 }
                 continue;
             }
         };
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if request.protocol != SUPPORTED_PROTOCOL {
             if !write_reply(
                 reader.get_mut(),
                 &MonitorReply::Error(MonitorError::ProtocolMismatch {
                     supported: SUPPORTED_PROTOCOL,
                 }),
+                &stop,
             )? {
                 return Ok(());
             }
@@ -141,7 +147,7 @@ fn serve_connection<C: MonitorConnection>(
             Path::new(state_dir),
             Path::new(runtime_root),
         );
-        if !write_reply(reader.get_mut(), &reply)? {
+        if !write_reply(reader.get_mut(), &reply, &stop)? {
             return Ok(());
         }
         if stop.load(Ordering::Acquire) {
@@ -205,26 +211,55 @@ fn read_json_line_with_timeout(
     }
 }
 
-fn write_reply(writer: &mut impl Write, reply: &MonitorReply) -> io::Result<bool> {
-    write_reply_until(writer, reply, Instant::now() + REPLY_WRITE_TIMEOUT)
+fn write_reply(
+    writer: &mut impl Write,
+    reply: &MonitorReply,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
+    write_reply_until_with_stop(
+        writer,
+        reply,
+        Instant::now() + REPLY_WRITE_TIMEOUT,
+        Some(stop),
+    )
 }
 
+#[cfg(test)]
 fn write_reply_until(
     writer: &mut impl Write,
     reply: &MonitorReply,
     deadline: Instant,
 ) -> io::Result<bool> {
+    write_reply_until_with_stop(writer, reply, deadline, None)
+}
+
+fn write_reply_until_with_stop(
+    writer: &mut impl Write,
+    reply: &MonitorReply,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<bool> {
+    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
     if line.len().saturating_add(1) > MAX_JSON_LINE {
         line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
             .map_err(io::Error::other)?;
         line.push(b'\n');
-        write_all_until_deadline(writer, &line, deadline)?;
+        if !write_all_until_deadline(writer, &line, deadline, stop)? {
+            return Ok(false);
+        }
         return Ok(false);
     }
     line.push(b'\n');
-    write_all_until_deadline(writer, &line, deadline)?;
+    if !write_all_until_deadline(writer, &line, deadline, stop)? {
+        return Ok(false);
+    }
     loop {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -248,15 +283,19 @@ fn write_all_with_timeout(
     bytes: &[u8],
     timeout: Duration,
 ) -> io::Result<()> {
-    write_all_until_deadline(writer, bytes, Instant::now() + timeout)
+    write_all_until_deadline(writer, bytes, Instant::now() + timeout, None).map(|_| ())
 }
 
 fn write_all_until_deadline(
     writer: &mut impl Write,
     mut bytes: &[u8],
     deadline: Instant,
-) -> io::Result<()> {
+    stop: Option<&AtomicBool>,
+) -> io::Result<bool> {
     while !bytes.is_empty() {
+        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::Error::new(
@@ -273,7 +312,7 @@ fn write_all_until_deadline(
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn subscribe<C: MonitorConnection>(
@@ -283,21 +322,29 @@ fn subscribe<C: MonitorConnection>(
     stop: &AtomicBool,
 ) -> io::Result<()> {
     loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (events, next) = match events_after_snapshot(connection, cursor, EVENT_PAGE_SIZE) {
             Ok(page) => page,
             Err(error) => {
-                let _ = write_reply(reader.get_mut(), &MonitorReply::Error(monitor_error(error)))?;
+                let _ = write_reply(
+                    reader.get_mut(),
+                    &MonitorReply::Error(monitor_error(error)),
+                    stop,
+                )?;
                 return Ok(());
             }
         };
         for event in events {
-            if !write_reply(reader.get_mut(), &MonitorReply::Event(event.clone()))? {
+            if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            cursor = event.cursor;
-        }
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
+            let event_cursor = event.cursor;
+            if !write_reply(reader.get_mut(), &MonitorReply::Event(event), stop)? {
+                return Ok(());
+            }
+            cursor = event_cursor;
         }
         if !reader.get_mut().peer_is_open()? {
             return Ok(());
@@ -711,17 +758,31 @@ fn augment_runtime_files(
         ) if job.r#ref == *job_ref => {
             *runtime = load_job_runtime(runtime_root, job_ref);
         }
-        (MonitorReply::Doctor(view), MonitorQuery::Doctor)
-            if read_tick_stats(state_dir).is_some_and(|tick| tick.last_tick_ms > 5_000) =>
-        {
-            view.entries.push(DoctorEntry {
-                kind: DoctorKind::TickSlow,
-                claim: None,
-                job: None,
-                detail: "最近一次 tick 超過 5 秒".to_owned(),
-            });
+        (MonitorReply::Doctor(view), MonitorQuery::Doctor) => {
+            if read_tick_stats(state_dir).is_some_and(|tick| tick.last_tick_ms > 5_000) {
+                view.entries.push(DoctorEntry {
+                    kind: DoctorKind::TickSlow,
+                    claim: None,
+                    job: None,
+                    detail: "最近一次 tick 超過 5 秒".to_owned(),
+                });
+            }
+            let (runtime_instance_id, isolation) = read_daemon_ready(state_dir);
+            if runtime_instance_id.is_some()
+                && isolation.is_none()
+                && !view
+                    .entries
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::UidSeparationUnavailable)
+            {
+                view.entries.push(DoctorEntry {
+                    kind: DoctorKind::UidSeparationUnavailable,
+                    claim: None,
+                    job: None,
+                    detail: "daemon 以觀察模式執行，無 UID 分離".to_owned(),
+                });
+            }
         }
-        (MonitorReply::Doctor(_), MonitorQuery::Doctor) => {}
         _ => {}
     }
     reply

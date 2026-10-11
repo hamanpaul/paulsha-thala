@@ -11,11 +11,59 @@ const PROTOCOL: MonitorProtocolVersion = MonitorProtocolVersion(1);
 const MAX_JSON_LINE: usize = 4 * 1024 * 1024;
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Send one versioned monitor request and receive its single reply.
 pub fn request(endpoint: &str, request: &MonitorRequest) -> io::Result<MonitorReply> {
     let deadline = Instant::now() + CLIENT_REQUEST_TIMEOUT;
-    let mut stream = connect(endpoint)?;
+    loop {
+        match request_once(endpoint, request, deadline) {
+            Err(error) if is_transient_disconnect(&error) && Instant::now() < deadline => {
+                wait_before_retry(deadline)?;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Replay a cursor and then receive live events until the callback returns false.
+pub fn subscribe(
+    endpoint: &str,
+    after: MonitorCursor,
+    mut on_event: impl FnMut(NotificationRecord) -> bool,
+) -> io::Result<()> {
+    let mut cursor = after;
+    let mut retry_deadline = Instant::now() + CLIENT_REQUEST_TIMEOUT;
+    loop {
+        match subscribe_once(endpoint, cursor, &mut on_event, retry_deadline) {
+            Ok(None) => return Ok(()),
+            Ok(Some((next_cursor, delivered_event, connection_duration))) => {
+                cursor = next_cursor;
+                if delivered_event || connection_duration >= CLIENT_REQUEST_TIMEOUT {
+                    retry_deadline = Instant::now() + CLIENT_REQUEST_TIMEOUT;
+                }
+                if Instant::now() >= retry_deadline {
+                    return Err(request_deadline_error());
+                }
+                wait_before_retry(retry_deadline)?;
+            }
+            Err(error) if is_transient_disconnect(&error) => {
+                if Instant::now() >= retry_deadline {
+                    return Err(request_deadline_error());
+                }
+                wait_before_retry(retry_deadline)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn request_once(
+    endpoint: &str,
+    request: &MonitorRequest,
+    deadline: Instant,
+) -> io::Result<MonitorReply> {
+    let mut stream = connect_until(endpoint, deadline)?;
     write_request(&mut stream, request, deadline)?;
     let mut reader = BufReader::new(stream);
     read_reply_until(&mut reader, Some(deadline))?.ok_or_else(|| {
@@ -26,29 +74,42 @@ pub fn request(endpoint: &str, request: &MonitorRequest) -> io::Result<MonitorRe
     })
 }
 
-/// Replay a cursor and then receive live events until the callback returns false.
-pub fn subscribe(
+fn subscribe_once(
     endpoint: &str,
-    after: MonitorCursor,
-    mut on_event: impl FnMut(NotificationRecord) -> bool,
-) -> io::Result<()> {
-    let mut stream = connect(endpoint)?;
-    let deadline = Instant::now() + CLIENT_REQUEST_TIMEOUT;
+    cursor: MonitorCursor,
+    on_event: &mut impl FnMut(NotificationRecord) -> bool,
+    deadline: Instant,
+) -> io::Result<Option<(MonitorCursor, bool, Duration)>> {
+    let mut stream = connect_until(endpoint, deadline)?;
     write_request(
         &mut stream,
         &MonitorRequest {
             protocol: PROTOCOL,
-            query: MonitorQuery::Subscribe { after },
+            query: MonitorQuery::Subscribe { after: cursor },
         },
         deadline,
     )?;
     let mut reader = BufReader::new(stream);
-    while let Some(reply) = read_reply_until(&mut reader, None)? {
+    let mut cursor = cursor;
+    let connected_at = Instant::now();
+    let mut delivered_event = false;
+    loop {
+        let reply = match read_reply_until(&mut reader, None) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return Ok(Some((cursor, delivered_event, connected_at.elapsed()))),
+            Err(error) if is_transient_disconnect(&error) => {
+                return Ok(Some((cursor, delivered_event, connected_at.elapsed())))
+            }
+            Err(error) => return Err(error),
+        };
         match reply {
             MonitorReply::Event(event) => {
+                let delivered_cursor = event.cursor;
                 if !on_event(event) {
-                    return Ok(());
+                    return Ok(None);
                 }
+                cursor = delivered_cursor;
+                delivered_event = true;
             }
             MonitorReply::Error(error) => {
                 return Err(io::Error::other(format!("monitor error: {error:?}")))
@@ -61,7 +122,6 @@ pub fn subscribe(
             }
         }
     }
-    Ok(())
 }
 
 /// Open and close the endpoint to wake a blocking listener during shutdown.
@@ -110,13 +170,48 @@ fn write_all_until(stream: &mut impl Write, mut bytes: &[u8], deadline: Instant)
 fn wait_until(deadline: Instant) -> io::Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "monitor client request deadline",
-        ));
+        return Err(request_deadline_error());
     }
     thread::sleep(IO_POLL_INTERVAL.min(remaining));
     Ok(())
+}
+
+fn wait_before_retry(deadline: Instant) -> io::Result<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(request_deadline_error());
+    }
+    thread::sleep(RETRY_INTERVAL.min(remaining));
+    if Instant::now() >= deadline {
+        Err(request_deadline_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn request_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "monitor client request deadline")
+}
+
+fn is_transient_disconnect(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::windows_pipe::is_client_disconnected(error)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn read_reply_until(
@@ -141,9 +236,10 @@ fn read_reply_until(
             return if line.is_empty() {
                 Ok(None)
             } else {
-                serde_json::from_slice(&line)
-                    .map(Some)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "monitor closed during a reply line",
+                ))
             };
         }
         let consumed = available
@@ -175,4 +271,17 @@ fn connect(endpoint: &str) -> io::Result<std::os::unix::net::UnixStream> {
 #[cfg(windows)]
 fn connect(endpoint: &str) -> io::Result<crate::monitor::windows::PipeStream> {
     crate::monitor::windows::connect(endpoint)
+}
+
+#[cfg(unix)]
+fn connect_until(endpoint: &str, _deadline: Instant) -> io::Result<std::os::unix::net::UnixStream> {
+    connect(endpoint)
+}
+
+#[cfg(windows)]
+fn connect_until(
+    endpoint: &str,
+    deadline: Instant,
+) -> io::Result<crate::monitor::windows::PipeStream> {
+    crate::monitor::windows::connect_until(endpoint, deadline)
 }

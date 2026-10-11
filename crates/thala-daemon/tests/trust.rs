@@ -461,6 +461,84 @@ fn c4_1302_worktree_exec_bytes_os_spawn_and_shell_children_are_unverified() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_c4_1302_worktree_exec_shell_alias_child_is_treated_as_python_capable() {
+    use std::os::unix::fs::symlink;
+
+    // The alias name is not a shell name, so only the resolved target identifies bash.
+    let bash = common::find_executable("bash")
+        .expect("bash is required for the shell-alias fixture but was not found on PATH");
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
+    fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
+    let alias = runtime.root.path().join("thala-shell-alias");
+    symlink(&bash, &alias).unwrap();
+    let python = common::required_python();
+    let alias_source = format!(
+        "import fixture_pkg, subprocess\nsubprocess.run([{}, '-c', {}], check=True)\n",
+        serde_json::to_string(&alias.to_string_lossy()).unwrap(),
+        serde_json::to_string(&format!("'{}' -B -c pass", python.display())).unwrap(),
+    );
+    let cases = [
+        (
+            "shell-alias-launches-python",
+            alias_source,
+            true,
+            Some(false),
+        ),
+        (
+            "git-native-control",
+            "import fixture_pkg, subprocess\nsubprocess.run(['git', '--version'], check=True)\n"
+                .to_owned(),
+            false,
+            Some(true),
+        ),
+    ];
+    for (case, source, expected_python_child, expected_verified) in cases {
+        fs::write(worktree.join("check.py"), source).unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "--quiet", "-m", case])
+            .unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config
+            .toolchain_executables
+            .insert("python3".into(), python.to_string_lossy().into_owned());
+        let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
+        let (launch, runtime_dir, _) =
+            worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
+        let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{case}: {error}\n{}",
+                    common::gate_diagnostics(&runtime_dir)
+                )
+            });
+        assert_eq!(
+            exit,
+            Some(0),
+            "{case}\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        );
+        assert_eq!(
+            verified,
+            expected_verified,
+            "{case}\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        );
+        let evidence: serde_json::Value =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json")).unwrap();
+        assert_eq!(
+            evidence["observation"]["python_child_spawned"],
+            expected_python_child,
+            "{case}\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn c4_1302_worktree_exec_python_child_is_not_verified() {
@@ -1645,6 +1723,98 @@ fn c4_1302_cargo_cancel_stops_before_starting_later_artifacts() {
     assert!(
         !later_marker.exists(),
         "second artifact ran after cancel.json appeared"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_c4_1302_cargo_cancel_before_first_artifact_starts_no_artifact() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    let git = thala_git::cli::GitCli {
+        repo_dir: worktree.clone(),
+        git_bin: common::find_executable("git").unwrap(),
+    };
+    let baseline = git.tracked_file_baseline(&worktree).unwrap();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("gate-job");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+        .unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Gate {
+            gate: GateIdentity(Digest::of(&"cancel-before-first-artifact")),
+            command: "cargo test --tests --no-fail-fast".into(),
+            required_environment: String::new(),
+            runner: Some(GateRunnerKind::CargoTest),
+        },
+        Vec::new(),
+        BTreeMap::new(),
+        None,
+    );
+    launch.persona = Persona::Reviewer;
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.launch_commit = Some(git.head_commit(&worktree).unwrap().unwrap());
+    launch.checkout_baseline_digest = Some(Digest::of(&baseline));
+
+    let marker = runtime.root.path().join("first-artifact-started");
+    let deps = worktree.join("target/debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    let executable = deps.join("a_first");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nprintf started > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let cancel = runtime_dir.join("cancel.json");
+    let messages = [
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "profile": {"test": true},
+            "executable": executable.to_string_lossy(),
+        }),
+        serde_json::json!({"reason": "build-finished", "success": true}),
+    ];
+    let mut source = format!("#!{}\n", common::required_python().display());
+    for message in messages {
+        source.push_str(&format!(
+            "print({})\n",
+            serde_json::to_string(&serde_json::to_string(&message).unwrap()).unwrap()
+        ));
+    }
+    // cancel.json appears after the build finishes and before any artifact is started.
+    source.push_str(&format!(
+        "with open({}, 'w') as stream:\n    stream.write('{{}}')\n",
+        serde_json::to_string(&cancel.to_string_lossy()).unwrap()
+    ));
+    let cargo = runtime.root.path().join("fake-cargo");
+    fs::write(&cargo, source).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .toolchain_executables
+        .insert("cargo".into(), cargo.to_string_lossy().into_owned());
+    let (exit, timed_out, artifacts, build_succeeded, _verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir)
+            .unwrap_or_else(|error| panic!("{error}\n{}", common::gate_diagnostics(&runtime_dir)));
+    assert_eq!(
+        build_succeeded,
+        Some(true),
+        "{}",
+        common::gate_diagnostics(&runtime_dir)
+    );
+    assert!(!timed_out);
+    assert_eq!(artifacts.map(|items| items.len()), Some(1));
+    assert_eq!(exit, Some(0));
+    assert!(
+        !marker.exists(),
+        "artifact started although cancel.json already existed"
     );
 }
 

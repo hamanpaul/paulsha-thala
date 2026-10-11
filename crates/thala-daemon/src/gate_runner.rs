@@ -89,22 +89,29 @@ def _resolve(value, env, cwd):
         if os.path.isfile(path) and (os.name == 'nt' or os.access(path, os.X_OK)):
             return os.path.realpath(path)
     return None
+_SHELL_NAMES = ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'pwsh', 'powershell')
+def _executable_name(value):
+    base = os.path.basename(value).lower()
+    if base.endswith('.exe'):
+        base = base[:-4]
+    return base
 def _classify_executable(value, env, cwd):
     value = _first(value)
     if not value:
         return None, 'python', 'missing executable identity; fail closed'
-    base = os.path.basename(value).lower()
-    if base.endswith('.exe'):
-        base = base[:-4]
+    base = _executable_name(value)
     if base.startswith(('python', 'pythonw', 'pypy')) or base == 'py':
         return _resolve(value, env, cwd), 'python', 'executable basename identifies a Python interpreter'
-    if base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'pwsh', 'powershell'):
+    if base in _SHELL_NAMES:
         return _resolve(value, env, cwd), 'shell', 'executable basename identifies a command shell'
     path = _resolve(value, env, cwd)
     if path is None:
         return None, 'python', 'executable did not resolve with the event PATH; fail closed'
     if os.path.normcase(path) == os.path.normcase(os.path.realpath(sys.executable)):
         return path, 'python', 'resolved executable is the running Python interpreter'
+    # A shell reached through a differently named symlink is still a shell.
+    if _executable_name(path) in _SHELL_NAMES:
+        return path, 'shell', 'resolved executable basename identifies a command shell'
     try:
         if os.name == 'nt':
             resolved_base = os.path.basename(path).lower()

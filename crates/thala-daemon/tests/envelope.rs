@@ -134,6 +134,33 @@ fn c4_fake_harness_argv_zero_is_compared_after_path_canonicalization() {
         .contains(&thala_domain::agent::FailureMarker::ConfigInvalid));
 }
 
+#[cfg(unix)]
+#[test]
+fn linux_c4_argv_zero_mismatch_writes_config_invalid_without_running_job() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    launch.argv[0] = "/bin/true".into();
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("argv-mismatch");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(terminal
+        .failure_markers
+        .contains(&thala_domain::agent::FailureMarker::ConfigInvalid));
+    assert!(!runtime_dir.join("runtime.json").exists());
+}
+
 #[test]
 fn c4_harness_executable_environment_key_is_rejected_case_insensitively() {
     let runtime = common::TestRuntime::new().unwrap();
@@ -164,6 +191,24 @@ fn c4_harness_executable_environment_key_is_rejected_case_insensitively() {
     assert!(!std::path::Path::new(&launch.job_home)
         .join("argv.log")
         .exists());
+}
+
+#[test]
+fn c4_relative_harness_executable_config_is_rejected() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .harness_executables
+        .insert(thala_domain::agent::HarnessKind::Codex, "codex".into());
+    let error = config
+        .validate()
+        .expect_err("a relative harness executable must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("harness executable must have an absolute path"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -686,6 +686,193 @@ fn linux_s11_2_wrapper_reaper_waits_then_kills_setsid_stragglers() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s11_2_kill_tree_does_not_treat_slow_wrapper_git_child_as_straggler() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::job::{CancelIntent, CancelReason};
+
+    for (case, reason, expected_timeout) in [
+        ("timeout", CancelReason::Timeout, true),
+        ("rejected", CancelReason::ClaimRejected, false),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config.kill_grace_secs = 10;
+        // The wrapper's git children finish slowly; kill_tree must not count them as stragglers.
+        let real_git = config.toolchain_executables.get("git").unwrap().clone();
+        let slow = runtime.root.path().join("slow-git");
+        fs::write(
+            &slow,
+            format!("#!/bin/sh\nsleep 0.4\nexec '{real_git}' \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        config
+            .toolchain_executables
+            .insert("git".into(), slow.to_string_lossy().into_owned());
+        let runtime_dir = Path::new(&runtime.paths.runtime_root).join(format!("kill-{case}"));
+        let mut launch = common::gate_launch(&runtime, "printf 'THALA_JOB_READY\\n'; sleep 30");
+        launch.timeout_secs = 120;
+        launch.worktree_path = Some(runtime.repo_dir.to_string_lossy().into_owned());
+        let git = thala_git::cli::GitCli {
+            repo_dir: runtime.repo_dir.clone(),
+            git_bin: PathBuf::from(config.toolchain_executables.get("git").unwrap()),
+        };
+        let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+        launch.launch_commit = Some(git.head_commit(&runtime.repo_dir).unwrap().unwrap());
+        launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+        common::write_launch(&runtime_dir, &launch).unwrap();
+        thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+            .unwrap();
+        let config_path = runtime_dir.join("daemon-config.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
+        let launch_path = runtime_dir.join("launch.json");
+        let helper_stdout_path = runtime_dir.join("wrapper-helper.stdout.log");
+        let helper_stderr_path = runtime_dir.join("wrapper-helper.stderr.log");
+        let mut helper_command =
+            common::wrapper_child_command(&launch_path, &launch, &config, &config_path).unwrap();
+        helper_command
+            .stdout(fs::File::create(&helper_stdout_path).unwrap())
+            .stderr(fs::File::create(&helper_stderr_path).unwrap());
+        let mut child = helper_command.spawn().unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let runtime_record = loop {
+            if let Ok(record) = thala_daemon::envelope_io::read_json::<
+                thala_domain::job::RuntimeRecord,
+            >(runtime_dir.join("runtime.json"))
+            {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wrapper did not write runtime.json; child status={:?}; stderr={}",
+                child.try_wait().unwrap(),
+                fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stdout = fs::read_to_string(runtime_dir.join("stdout.log")).unwrap_or_default();
+            if stdout.lines().any(|line| line.trim() == "THALA_JOB_READY") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "job command did not reach its ready marker; child status={:?}; stdout={stdout:?}; stderr={}",
+                child.try_wait().unwrap(),
+                fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let port = thala_daemon::platform::unix::process_tree_port();
+        let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+        while facts.tree_member_count.is_some_and(|count| count == 0)
+            && !runtime_dir.join("terminal.json").exists()
+            && std::time::Instant::now() < probe_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+        }
+        let observation = serde_json::to_string(&facts).unwrap();
+        assert!(
+            facts.tree_member_count.is_some_and(|count| count > 0),
+            "observation={observation}\n{}",
+            common::gate_diagnostics(&runtime_dir)
+        );
+        assert!(!runtime_dir.join("terminal.json").exists());
+        thala_daemon::envelope_io::write_json_atomic(
+            runtime_dir.join("cancel.json"),
+            &CancelIntent {
+                job: launch.job.clone(),
+                reason,
+                detail: NonEmptyString::new("kill_tree slow wrapper git fixture").unwrap(),
+                origin: thala_domain::decision::DecisionOrigin::Core,
+            },
+        )
+        .unwrap();
+        let kill_grace_secs = config.kill_grace_secs;
+        let kill_started = std::time::Instant::now();
+        thala_daemon::platform::ProcessTreePort::kill_tree(&port, &runtime_record, kill_grace_secs)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "kill_tree failed after {:?} (grace={}s, wrapper_pid={}, wrapper_start_time={}): {error}\n{}",
+                    kill_started.elapsed(),
+                    kill_grace_secs,
+                    runtime_record.envelope.pid,
+                    runtime_record.envelope.process_start_time,
+                    common::gate_diagnostics(&runtime_dir)
+                )
+            });
+        let kill_elapsed = kill_started.elapsed();
+        let status = common::wait_for_child(child, std::time::Duration::from_secs(10)).unwrap();
+        let helper_stdout = fs::read_to_string(&helper_stdout_path).unwrap_or_default();
+        let helper_stderr = fs::read_to_string(&helper_stderr_path).unwrap_or_default();
+        if !status.success() {
+            assert_ne!(
+                status.code(),
+                Some(1),
+                "ambiguous helper exit code 1 after kill_tree (grace={}s, elapsed={kill_elapsed:?}, wrapper_pid={}, wrapper_start_time={}); a forced kill must use the dedicated diagnostic exit code\nhelper stdout:\n{helper_stdout}\nhelper stderr:\n{helper_stderr}\njob diagnostics:\n{}",
+                kill_grace_secs,
+                runtime_record.envelope.pid,
+                runtime_record.envelope.process_start_time,
+                common::gate_diagnostics(&runtime_dir)
+            );
+        }
+        assert!(
+            status.success(),
+            "wrapper helper failed with {status} after kill_tree (grace={}s, elapsed={kill_elapsed:?}, wrapper_pid={}, wrapper_start_time={})\nhelper stdout:\n{helper_stdout}\nhelper stderr:\n{helper_stderr}\njob diagnostics:\n{}",
+            kill_grace_secs,
+            runtime_record.envelope.pid,
+            runtime_record.envelope.process_start_time,
+            common::gate_diagnostics(&runtime_dir)
+        );
+        let terminal: thala_domain::job::TerminalRecord =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+        assert_eq!(terminal.timed_out, expected_timeout, "{case}");
+        assert!(runtime_dir.join("terminal.json").is_file(), "{case}");
+        assert!(
+            terminal.build_location.is_some(),
+            "measurement missing: {case}"
+        );
+        let workspace_check = terminal.workspace_check.expect("workspace check missing");
+        assert!(
+            workspace_check.head_descends_from_launch,
+            "{case}: {workspace_check:?}"
+        );
+        assert!(
+            workspace_check.head_branch.is_some(),
+            "{case}: {workspace_check:?}"
+        );
+        assert!(
+            workspace_check.head_commit.is_some(),
+            "{case}: {workspace_check:?}"
+        );
+        assert!(
+            workspace_check.registered_branch.is_none(),
+            "{case}: {workspace_check:?}"
+        );
+        assert!(
+            workspace_check.worktrees_after.iter().any(|path| {
+                common::canonical_path_for_display(Path::new(path)).ok()
+                    == common::canonical_path_for_display(&runtime.repo_dir).ok()
+            }),
+            "measured worktree path missing: {case}: {workspace_check:?}"
+        );
+        assert_eq!(
+            workspace_check.seed_digests_after.len(),
+            launch.seed_digests.len()
+        );
+    }
+}
+
 #[test]
 fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
     use std::fs;

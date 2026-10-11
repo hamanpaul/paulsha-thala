@@ -330,6 +330,42 @@ fn windows_s11_6_case_insensitive_reserved_environment_overrides_are_config_inva
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn linux_s12_6_required_environment_reserved_keys_are_config_invalid() {
+    for (key, value) in [
+        ("PATH", "/usr/local/bin"),
+        ("path", "/usr/local/bin"),
+        ("HOME", "/root"),
+        ("CARGO_TARGET_DIR", "/tmp/shared"),
+        ("THALA_JOB", "x"),
+        ("Thala_Skills_Dir", "x"),
+        ("thala_anything", "x"),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let runtime_dir =
+            std::path::Path::new(&runtime.paths.runtime_root).join("required-reserved");
+        let mut launch = common::gate_launch(&runtime, "cargo test --tests");
+        launch.kind = thala_domain::job::LaunchKind::Gate {
+            gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(
+                &"required-reserved-env",
+            )),
+            command: "cargo test --tests".into(),
+            required_environment: format!("{key}={value}"),
+            runner: Some(thala_domain::agent::GateRunnerKind::CargoTest),
+        };
+        common::write_launch(&runtime_dir, &launch).unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
+        assert!(
+            terminal
+                .failure_markers
+                .contains(&thala_domain::agent::FailureMarker::ConfigInvalid),
+            "required_environment key {key} was not rejected"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_gate_exit_fidelity_pwsh_native() {

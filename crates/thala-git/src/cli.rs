@@ -1,12 +1,19 @@
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use thiserror::Error;
 
+#[cfg(unix)]
+const ETXTBSY_RAW_OS_ERROR: i32 = 26;
+const SPAWN_ATTEMPTS: usize = 5;
+
 #[path = "git_env.rs"]
 mod git_env;
+pub(crate) use git_env::git_path;
 pub(crate) use git_env::isolated_git_command;
 
 #[derive(Debug, Error)]
@@ -15,6 +22,8 @@ pub enum GitCliError {
     Command { command: String, stderr: String },
     #[error("git 輸出無法解析：{0}")]
     Parse(String),
+    #[error("git merge-tree 發生合併衝突：{0}")]
+    Conflict(String),
     #[error("commit 不存在或 history 被截斷：{0}")]
     Unavailable(String),
     #[error("git 版本不足：需要 ≥ 2.38，實際 {0}")]
@@ -89,15 +98,17 @@ impl GitCli {
     {
         let args = collect_args(args);
         let (mut command, _global_config) = self.command(&args, extra_env)?;
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| GitCliError::Command {
-                command: self.command_label(&args),
-                stderr: error.to_string(),
-            })?;
+        let mut child = with_etxtbsy_retry(|| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .map_err(|error| GitCliError::Command {
+            command: self.command_label(&args),
+            stderr: error.to_string(),
+        })?;
         child
             .stdin
             .take()
@@ -126,7 +137,7 @@ impl GitCli {
     {
         let args = collect_args(args);
         let (mut command, _global_config) = self.command(&args, extra_env)?;
-        command.output().map_err(|error| GitCliError::Command {
+        with_etxtbsy_retry(|| command.output()).map_err(|error| GitCliError::Command {
             command: self.command_label(&args),
             stderr: error.to_string(),
         })
@@ -143,7 +154,7 @@ impl GitCli {
             args.iter().cloned(),
             extra_env,
         )
-        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的空 git global config：{error}")))
+        .map_err(|error| GitCliError::Parse(format!("無法建立隔離的 git 環境：{error}")))
     }
 
     pub(crate) fn command_error<I, S>(&self, args: I, stderr: &[u8]) -> GitCliError
@@ -166,6 +177,30 @@ impl GitCli {
             .join(" ");
         format!("{} {rendered}", self.git_bin.display())
     }
+}
+
+fn with_etxtbsy_retry<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for attempt in 1..=SPAWN_ATTEMPTS {
+        match spawn() {
+            Err(error) if is_etxtbsy(&error) && attempt < SPAWN_ATTEMPTS => {
+                // A concurrent fork can briefly retain a script's write fd before exec,
+                // making Linux reject this spawn with ETXTBSY. Retry only that race.
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the final spawn attempt returns its result")
+}
+
+#[cfg(unix)]
+fn is_etxtbsy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ETXTBSY_RAW_OS_ERROR)
+}
+
+#[cfg(not(unix))]
+fn is_etxtbsy(_error: &io::Error) -> bool {
+    false
 }
 
 fn collect_args<I, S>(args: I) -> Vec<OsString>
@@ -199,7 +234,36 @@ fn version_is_supported(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::version_is_supported;
+    use std::cell::Cell;
+    use std::io;
+
+    #[cfg(unix)]
+    use super::SPAWN_ATTEMPTS;
+    use super::{version_is_supported, with_etxtbsy_retry};
+
+    #[test]
+    fn spawn_retry_only_retries_etxtbsy_and_is_bounded() {
+        let attempts = Cell::new(0);
+        let error = with_etxtbsy_retry(|| {
+            attempts.set(attempts.get() + 1);
+            Err::<(), _>(io::Error::from_raw_os_error(26))
+        })
+        .expect_err("repeated ETXTBSY should eventually be returned");
+        assert_eq!(error.raw_os_error(), Some(26));
+        #[cfg(unix)]
+        assert_eq!(attempts.get(), SPAWN_ATTEMPTS);
+        #[cfg(not(unix))]
+        assert_eq!(attempts.get(), 1);
+
+        let attempts = Cell::new(0);
+        let error = with_etxtbsy_retry(|| {
+            attempts.set(attempts.get() + 1);
+            Err::<(), _>(io::Error::from_raw_os_error(2))
+        })
+        .expect_err("non-ETXTBSY errors should be returned immediately");
+        assert_eq!(error.raw_os_error(), Some(2));
+        assert_eq!(attempts.get(), 1);
+    }
 
     #[test]
     fn git_version_gate_accepts_238_and_newer() {

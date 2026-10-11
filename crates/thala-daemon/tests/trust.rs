@@ -789,20 +789,41 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             Some(false),
         ),
     ];
+    let cases = cases.into_iter().chain([
+        (
+            "synthetic-createprocess-pair",
+            "import fixture_pkg, sys\nsys.audit('subprocess.Popen', 'git', ['git', '--version'], None, None)\nsys.audit('os.listdir', '.')\nsys.audit('_winapi.CreateProcess', None, '\\x02', None)\n",
+            Some(true),
+        ),
+        (
+            "synthetic-createprocess-unpaired",
+            "import fixture_pkg, sys\nsys.audit('_winapi.CreateProcess', None, '\\x02', None)\n",
+            Some(false),
+        ),
+    ]);
     #[cfg(windows)]
-    let cases = cases.into_iter().chain([(
-        "python-child",
-        "import fixture_pkg, subprocess\nsubprocess.run(['python', '-c', 'pass'], check=True)\n",
-        Some(false),
-    ), (
-        "string-git-native-child",
-        "import fixture_pkg, subprocess\nsubprocess.run('git --version', check=True)\n",
-        Some(true),
-    ), (
-        "string-python-child",
-        "import fixture_pkg, subprocess\nsubprocess.run('python -c pass', check=True)\n",
-        Some(false),
-    )]);
+    let cases = cases.chain([
+        (
+            "python-child",
+            "import fixture_pkg, subprocess\nsubprocess.run(['python', '-c', 'pass'], check=True)\n",
+            Some(false),
+        ),
+        (
+            "string-git-native-child",
+            "import fixture_pkg, subprocess\nsubprocess.run('git --version', check=True)\n",
+            Some(true),
+        ),
+        (
+            "string-python-child",
+            "import fixture_pkg, subprocess\nsubprocess.run('python -c pass', check=True)\n",
+            Some(false),
+        ),
+        (
+            "direct-createprocess",
+            "import _winapi, fixture_pkg, subprocess, sys\nstartup = subprocess.STARTUPINFO()\nprocess, thread, _, _ = _winapi.CreateProcess(None, subprocess.list2cmdline([sys.executable, '-c', 'pass']), None, None, False, 0, None, None, startup)\n_winapi.CloseHandle(thread)\ntry:\n    _winapi.WaitForSingleObject(process, _winapi.INFINITE)\nfinally:\n    _winapi.CloseHandle(process)\n",
+            Some(false),
+        ),
+    ]);
     for (case, source, expected) in cases {
         let runtime = common::TestRuntime::new().unwrap();
         let worktree = runtime.repo_dir.clone();
@@ -848,6 +869,9 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             || case == "python-child"
             || case == "string-git-native-child"
             || case == "string-python-child"
+            || case == "synthetic-createprocess-pair"
+            || case == "synthetic-createprocess-unpaired"
+            || case == "direct-createprocess"
         {
             let evidence: serde_json::Value =
                 thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json"))
@@ -909,7 +933,32 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
                     );
                 }
             }
-            if case == "git-native-child" || case == "string-git-native-child" {
+            if case == "synthetic-createprocess-unpaired" || case == "direct-createprocess" {
+                let create_process = events
+                    .iter()
+                    .find(|event| event["audit_event"] == "_winapi.CreateProcess")
+                    .unwrap_or_else(|| {
+                        panic!("{case}: CreateProcess audit event missing: {event_diagnostics}")
+                    });
+                assert_eq!(
+                    create_process["paired_event"],
+                    serde_json::Value::Null,
+                    "standalone CreateProcess must not inherit an unrelated Popen decision: {event_diagnostics}"
+                );
+                assert_eq!(
+                    create_process["classification"], "python",
+                    "standalone CreateProcess must fail closed: {event_diagnostics}"
+                );
+                assert_eq!(
+                    observation["python_child_spawned"],
+                    true,
+                    "standalone CreateProcess must make artifact verification fail closed: {event_diagnostics}"
+                );
+            }
+            if case == "git-native-child"
+                || case == "string-git-native-child"
+                || case == "synthetic-createprocess-pair"
+            {
                 assert_eq!(
                     observation["python_child_spawned"],
                     false,

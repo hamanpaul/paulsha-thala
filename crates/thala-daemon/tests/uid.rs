@@ -30,6 +30,67 @@ fn test_runtime_never_points_at_real_home() {
 
 #[cfg(unix)]
 #[test]
+fn s11_6_wrapper_records_worktree_measurement_failure_reason() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let worktree = runtime.repo_dir.clone();
+    let git = common::find_executable("git").expect("git is available for TestRuntime");
+    let git_cli = thala_git::cli::GitCli {
+        repo_dir: worktree.clone(),
+        git_bin: git,
+    };
+    let baseline = git_cli.tracked_file_baseline(&worktree).unwrap();
+    let launch_commit = git_cli.head_commit(&worktree).unwrap().unwrap();
+    let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("measurement-diagnostic");
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.iter().cloned().collect(),
+        None,
+    );
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.launch_commit = Some(launch_commit);
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+        .unwrap();
+
+    let failing_git = runtime.fake_harness_dir.join("failing-git");
+    std::fs::write(
+        &failing_git,
+        "#!/bin/sh\necho 'injected Git measurement failure' >&2\nexit 42\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&failing_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .toolchain_executables
+        .insert("git".into(), failing_git.to_string_lossy().into_owned());
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    let diagnostics = std::fs::read_to_string(runtime_dir.join("stderr.log")).unwrap();
+    let location = terminal
+        .build_location
+        .expect("launch baseline requests build facts");
+    assert!(!location.worktree_fresh_at_launch, "{diagnostics}");
+    assert!(!location.tracked_matches_baseline, "{diagnostics}");
+    assert!(
+        diagnostics.contains("launch worktree cleanliness measurement failed"),
+        "missing launch measurement failure reason: {diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("injected Git measurement failure"),
+        "missing underlying Git error: {diagnostics}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 #[ignore = "requires root and the CI persona users"]
 fn s11_4_runtime_dir_not_writable_by_job_uid() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
@@ -235,9 +296,28 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
             &["commit", "--quiet", "-m", "runtime write probe"],
         )
         .unwrap();
-    thala_daemon::platform::unix::set_owner(&worktree, common::TEST_CORE_UID, common::TEST_JOB_GID)
-        .unwrap();
-    std::fs::set_permissions(&worktree, std::fs::Permissions::from_mode(0o2770)).unwrap();
+    fn set_job_owned_core_readable_tree(path: &Path) {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        if metadata.file_type().is_symlink() {
+            return;
+        }
+        thala_daemon::platform::unix::set_owner(path, common::TEST_JOB_UID, common::TEST_CORE_GID)
+            .unwrap();
+        let mode = if metadata.is_dir() {
+            0o2750
+        } else if metadata.permissions().mode() & 0o111 != 0 {
+            0o750
+        } else {
+            0o640
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                set_job_owned_core_readable_tree(&entry.unwrap().path());
+            }
+        }
+    }
+    set_job_owned_core_readable_tree(&worktree);
 
     let git = common::find_executable("git").expect("git is available for TestRuntime");
     let git_cli = thala_git::cli::GitCli {
@@ -246,6 +326,20 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     };
     let launch_untracked_or_ignored = git_cli.worktree_untracked_or_ignored(&worktree).unwrap();
     let baseline = git_cli.tracked_file_baseline(&worktree).unwrap();
+    common::assert_access_as_uid(
+        &worktree,
+        "-x",
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+    );
+    for tracked in &baseline {
+        common::assert_access_as_uid(
+            &worktree.join(&tracked.path),
+            "-r",
+            common::TEST_CORE_UID,
+            common::TEST_CORE_GID,
+        );
+    }
     let launch_commit = git_cli.head_commit(&worktree).unwrap().unwrap();
     let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("cargo-uid-job");
     let marker = runtime_dir.join("forged-runtime-write");
@@ -312,7 +406,12 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
             common::gate_diagnostics(&runtime_dir)
         )
     });
-    assert_eq!(terminal.exit_code, Some(0));
+    let measurement_diagnostics = common::gate_diagnostics(&runtime_dir);
+    assert_eq!(
+        terminal.exit_code,
+        Some(0),
+        "CargoTest exit mismatch; {measurement_diagnostics}"
+    );
     let location = terminal.build_location.as_ref().unwrap_or_else(|| {
         panic!(
             "CargoTest returned no BuildLocationFacts; launch build_input={:?}, worktree={} runtime_dir={} terminal={terminal:#?}\n{}",
@@ -369,20 +468,28 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     );
     assert!(
         location.worktree_fresh_at_launch,
-        "CargoTest worktree was not fresh at launch: {diagnostics}; facts={location:#?}"
+        "CargoTest worktree was not fresh at launch: {diagnostics}; facts={location:#?}\n{measurement_diagnostics}"
     );
     assert!(
         location.tracked_matches_baseline,
-        "CargoTest tracked files did not match the launch baseline: {diagnostics}; facts={location:#?}"
+        "CargoTest tracked files did not match the launch baseline: {diagnostics}; facts={location:#?}\n{measurement_diagnostics}"
     );
-    assert_eq!(location.gate_build_succeeded, Some(true));
-    assert_eq!(location.artifacts_verified, Some(true));
+    assert_eq!(
+        location.gate_build_succeeded,
+        Some(true),
+        "CargoTest build failed; {measurement_diagnostics}"
+    );
+    assert_eq!(
+        location.artifacts_verified,
+        Some(true),
+        "CargoTest artifacts were not verified; {measurement_diagnostics}"
+    );
     let actual_build = thala_domain::agent::actual_build_from_location(location);
     assert!(
         actual_build.is_some(),
         "CargoTest BuildLocationFacts did not bind: build_input={:?}, facts={location:#?}, gate build/run output:\n{}",
         launch.build_input,
-        common::gate_diagnostics(&runtime_dir)
+        measurement_diagnostics
     );
     assert!(!marker.exists());
 }
@@ -402,6 +509,18 @@ fn test_runtime_root_mode_paths_traversable_by_job_uid() {
     let worktree = PathBuf::from(&runtime.paths.worktree_root).join("job-test");
     common::assert_access_as_uid(&home, "-r", common::TEST_JOB_UID, common::TEST_JOB_GID);
     common::assert_access_as_uid(&worktree, "-w", common::TEST_JOB_UID, common::TEST_JOB_GID);
+    common::assert_access_as_uid(
+        &worktree,
+        "-r",
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+    );
+    common::assert_access_as_uid(
+        &worktree,
+        "-x",
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+    );
 }
 
 #[cfg(unix)]

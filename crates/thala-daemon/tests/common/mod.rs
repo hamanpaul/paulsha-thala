@@ -1224,11 +1224,7 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
         }
     }
 
-    for path in [
-        job_homes.join("job-test"),
-        worktrees.join("job-test"),
-        skill_mounts.join("job-test"),
-    ] {
+    for path in [job_homes.join("job-test"), skill_mounts.join("job-test")] {
         fs::create_dir_all(&path)
             .map_err(|error| root_mode_operation_error("create_dir_all", &path, error))?;
         thala_daemon::platform::unix::set_owner(&path, TEST_JOB_UID, TEST_JOB_GID)
@@ -1236,6 +1232,13 @@ fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
             .map_err(|error| root_mode_operation_error("chmod", &path, error))?;
     }
+    let worktree = worktrees.join("job-test");
+    fs::create_dir_all(&worktree)
+        .map_err(|error| root_mode_operation_error("create_dir_all", &worktree, error))?;
+    thala_daemon::platform::unix::set_owner(&worktree, TEST_JOB_UID, TEST_CORE_GID)
+        .map_err(|error| root_mode_operation_error("chown", &worktree, error))?;
+    fs::set_permissions(&worktree, fs::Permissions::from_mode(0o2750))
+        .map_err(|error| root_mode_operation_error("chmod", &worktree, error))?;
     Ok(())
 }
 

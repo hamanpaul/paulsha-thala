@@ -24,12 +24,13 @@ type GateRunResult = (
 );
 type ParsedRequiredEnvironment = (Vec<(String, String)>, Vec<String>);
 const WORKTREE_BOOTSTRAP: &str = r#"
-import importlib.util, json, os, re, runpy, sys, traceback
+import importlib.util, json, os, re, runpy, sys, threading, traceback
 entry = os.path.realpath(sys.argv[1])
 entry_args = sys.argv[2:]
 packages = json.loads(os.environ.get('THALA_GATE_PACKAGES', '[]'))
 worktree = os.path.realpath(os.environ['THALA_GATE_WORKTREE'])
-child = {'python': False, 'events': [], 'decisions': {}, 'next_decision': 0}
+child = {'python': False, 'events': [], 'decisions': {}, 'next_decision': 0,
+         'pending_popens': {}}
 diagnostic = {}
 def _first(value):
     if isinstance(value, (list, tuple)):
@@ -188,8 +189,10 @@ def _record_spawn(event, raw_arguments, raw_executable, candidate, env, cwd,
     child['events'].append(record)
     return record
 def _audit(event, args):
-    if event not in ('subprocess.Popen', '_winapi.CreateProcess'):
-        child['pending_popen'] = None
+    current_thread = threading.current_thread()
+    for pending_thread in list(child['pending_popens']):
+        if not pending_thread.is_alive():
+            child['pending_popens'].pop(pending_thread, None)
     if event in ('os.fork', 'os.forkpty', 'os.system'):
         reason = 'fork/system audit event is treated as a possible Python or shell child'
         child['next_decision'] += 1
@@ -228,7 +231,7 @@ def _audit(event, args):
         raw_arguments = (executable, argv, cwd, ('environment keys', sorted(safe_env) if safe_env is not None else None))
         record = _record_spawn(event, raw_arguments, executable, candidate, env, cwd,
                                parser, command_line_first_token)
-        child['pending_popen'] = {
+        child['pending_popens'][current_thread] = {
             'decision_id': record['decision_id'],
             'resolved_executable': record['resolved_executable'],
             'parsed_executable': record['parsed_executable'],
@@ -241,9 +244,13 @@ def _audit(event, args):
         application_name = args[0] if len(args) > 0 else None
         command_line = args[1] if len(args) > 1 else None
         cwd = args[2] if len(args) > 2 else None
-        first_token, parser = _windows_command_line_first_token(command_line)
-        candidate = application_name if application_name is not None else first_token
-        pending = child.pop('pending_popen', None)
+        # CPython 3.12 emits this audit event with an opaque `uuu` command-line
+        # object on Windows. Pair by per-thread event order and never trust or
+        # parse that value to decide which executable was launched.
+        pending = child['pending_popens'].pop(current_thread, None)
+        first_token = None
+        parser = 'paired by same-thread event order' if pending is not None else 'unpaired CreateProcess fails closed'
+        candidate = pending['parsed_executable'] if pending is not None else None
         env = pending['env'] if pending is not None else None
         decision_id = pending['decision_id'] if pending is not None else None
         paired_event = 'subprocess.Popen' if pending is not None else None

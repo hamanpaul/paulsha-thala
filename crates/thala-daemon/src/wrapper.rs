@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -21,6 +21,12 @@ use crate::agents::CollectedFacts;
 use crate::config::DaemonConfig;
 
 type GateRunnerFacts = (Option<Vec<ExecutedArtifact>>, Option<bool>, Option<bool>);
+type WorktreeMeasurement = (
+    Option<BuildLocationFacts>,
+    Option<WorkspaceCheckFacts>,
+    BTreeSet<FailureMarker>,
+    Vec<String>,
+);
 
 #[cfg(windows)]
 const WINDOWS_MACHINE_ENVIRONMENT_KEYS: [&str; 12] = [
@@ -115,12 +121,15 @@ pub fn run_wrapper(
         config,
     )?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::WrapperAfterRuntimeJson);
-    let worktree_fresh_at_launch = measure_worktree_fresh_at_launch(&launch, config);
-
     let stdout_path = runtime_dir.join("stdout.log");
     let stderr_path = runtime_dir.join("stderr.log");
     let mut stdout_log = crate::envelope_io::append_log(&stdout_path)?;
     let mut stderr_log = crate::envelope_io::append_log(&stderr_path)?;
+    let (worktree_fresh_at_launch, launch_measurement_diagnostic) =
+        measure_worktree_fresh_at_launch(&launch, config);
+    if let Some(diagnostic) = launch_measurement_diagnostic {
+        write_measurement_diagnostics(&mut stderr_log, &[diagnostic])?;
+    }
     let mut build_runner = None;
     let mut collected = empty_collected_facts();
 
@@ -230,11 +239,16 @@ pub fn run_wrapper(
             build_runner,
             worktree_fresh_at_launch,
         ) {
-            Ok((build_location, workspace_check, failures)) => {
+            Ok((build_location, workspace_check, failures, diagnostics)) => {
                 collected.failure_markers.extend(failures);
+                write_measurement_diagnostics(&mut stderr_log, &diagnostics)?;
                 (build_location, workspace_check)
             }
-            Err(_) => {
+            Err(error) => {
+                write_measurement_diagnostics(
+                    &mut stderr_log,
+                    &[format!("worktree measurement failed: {error}")],
+                )?;
                 collected
                     .failure_markers
                     .insert(FailureMarker::OutputUnparseable);
@@ -974,11 +988,7 @@ fn measure_worktree(
     runtime_dir: &Path,
     gate_result: Option<GateRunnerFacts>,
     worktree_fresh_at_launch: Option<bool>,
-) -> io::Result<(
-    Option<BuildLocationFacts>,
-    Option<WorkspaceCheckFacts>,
-    BTreeSet<FailureMarker>,
-)> {
+) -> io::Result<WorktreeMeasurement> {
     run_measurement_as_core(launch, config, || {
         measure_worktree_as_current_uid(
             launch,
@@ -996,11 +1006,8 @@ fn measure_worktree_as_current_uid(
     runtime_dir: &Path,
     gate_result: Option<GateRunnerFacts>,
     worktree_fresh_at_launch: Option<bool>,
-) -> io::Result<(
-    Option<BuildLocationFacts>,
-    Option<WorkspaceCheckFacts>,
-    BTreeSet<FailureMarker>,
-)> {
+) -> io::Result<WorktreeMeasurement> {
+    let mut diagnostics = Vec::new();
     let worktree = PathBuf::from(launch.worktree_path.as_deref().unwrap_or_default());
     let repo = PathBuf::from(&config.repo_dir);
     let git_bin = config
@@ -1012,27 +1019,93 @@ fn measure_worktree_as_current_uid(
         repo_dir: repo,
         git_bin,
     };
-    let baseline: Option<Vec<TrackedFileBaseline>> =
-        crate::envelope_io::read_json(runtime_dir.join("baseline.json")).ok();
+    let baseline: Option<Vec<TrackedFileBaseline>> = if launch.checkout_baseline_digest.is_some() {
+        match crate::envelope_io::read_json(runtime_dir.join("baseline.json")) {
+            Ok(baseline) => Some(baseline),
+            Err(error) => {
+                diagnostics.push(format!(
+                    "baseline.json read failed at {}: {error}",
+                    runtime_dir.join("baseline.json").display()
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let baseline_matches_launch = baseline.as_ref().is_some_and(|baseline| {
         launch
             .checkout_baseline_digest
             .is_some_and(|digest| Digest::of(baseline) == digest)
     });
-    let current = git.tracked_file_baseline(&worktree);
-    let head_tree = git.head_tree(&worktree).ok().flatten();
-    let launch_tree = launch.launch_commit.as_ref().and_then(|commit| {
-        match git
-            .candidate_identity_of(&launch.claim, commit, commit)
-            .ok()?
-        {
-            thala_domain::candidate::CandidateIdentity::Git { tree, .. } => Some(tree),
-            thala_domain::candidate::CandidateIdentity::Blob { .. } => None,
+    if launch.checkout_baseline_digest.is_some() && !baseline_matches_launch {
+        diagnostics.push("baseline.json digest does not match checkout_baseline_digest".into());
+    }
+    let current = match git.tracked_file_baseline(&worktree) {
+        Ok(current) => Some(current),
+        Err(error) => {
+            diagnostics.push(format!(
+                "tracked file baseline measurement failed for {}: {error}",
+                worktree.display()
+            ));
+            None
         }
-    });
-    let tracked_matches_baseline = match (baseline.as_ref(), current) {
-        (Some(before), Ok(after)) => {
-            baselines_equal(before, &after) && head_tree.is_some() && head_tree == launch_tree
+    };
+    let head_tree = match git.head_tree(&worktree) {
+        Ok(Some(tree)) => Some(tree),
+        Ok(None) => {
+            if launch.checkout_baseline_digest.is_some() {
+                diagnostics.push(format!(
+                    "HEAD tree measurement returned no tree for {}",
+                    worktree.display()
+                ));
+            }
+            None
+        }
+        Err(error) => {
+            diagnostics.push(format!(
+                "HEAD tree measurement failed for {}: {error}",
+                worktree.display()
+            ));
+            None
+        }
+    };
+    let launch_tree = match launch.launch_commit.as_ref() {
+        Some(commit) => match git.candidate_identity_of(&launch.claim, commit, commit) {
+            Ok(thala_domain::candidate::CandidateIdentity::Git { tree, .. }) => Some(tree),
+            Ok(thala_domain::candidate::CandidateIdentity::Blob { .. }) => None,
+            Err(error) => {
+                diagnostics.push(format!(
+                    "launch tree measurement failed for commit {commit}: {error}"
+                ));
+                None
+            }
+        },
+        None if launch.checkout_baseline_digest.is_some() => {
+            diagnostics.push("launch_commit is missing for a measured build".into());
+            None
+        }
+        None => None,
+    };
+    let tracked_matches_baseline = match (baseline.as_ref(), current.as_ref()) {
+        (Some(before), Some(after)) => {
+            let mismatches = baseline_mismatch_paths(before, after);
+            if !mismatches.is_empty() {
+                diagnostics.push(format!(
+                    "tracked file baseline differs at paths: {:?}{}",
+                    mismatches.iter().take(16).collect::<Vec<_>>(),
+                    if mismatches.len() > 16 {
+                        " (additional paths omitted)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let trees_match = head_tree.is_some() && head_tree == launch_tree;
+            if !trees_match && launch.checkout_baseline_digest.is_some() {
+                diagnostics.push("current HEAD tree does not match launch tree".into());
+            }
+            mismatches.is_empty() && trees_match
         }
         _ => false,
     };
@@ -1043,19 +1116,29 @@ fn measure_worktree_as_current_uid(
     };
     let (executed_artifacts, gate_build_succeeded, artifacts_verified) =
         gate_result.unwrap_or((None, None, None));
+    let cwd_in_worktree = match worktree.canonicalize() {
+        Ok(_) => true,
+        Err(error) => {
+            diagnostics.push(format!(
+                "worktree path canonicalization failed for {}: {error}",
+                worktree.display()
+            ));
+            false
+        }
+    };
+    let worktree_fresh_at_launch =
+        worktree_fresh_at_launch.is_some_and(|fresh| fresh && baseline_matches_launch);
+    if launch.checkout_baseline_digest.is_some() && !worktree_fresh_at_launch {
+        diagnostics.push("worktree freshness or launch baseline could not be confirmed".into());
+    }
     let build_location = if launch.checkout_baseline_digest.is_some() {
         Some(BuildLocationFacts {
             input: launch.build_input.unwrap_or(BuildInputKind::NoCandidate),
             gate_job,
             mutating_job: !gate_job && launch.persona == Persona::Builder,
             measured_with_isolated_git: head_tree.is_some() && launch_tree.is_some(),
-            cwd_in_worktree: launch
-                .worktree_path
-                .as_deref()
-                .and_then(|path| Path::new(path).canonicalize().ok())
-                .is_some(),
-            worktree_fresh_at_launch: worktree_fresh_at_launch
-                .is_some_and(|fresh| fresh && baseline_matches_launch),
+            cwd_in_worktree,
+            worktree_fresh_at_launch,
             tracked_matches_baseline,
             runner,
             executed_artifacts,
@@ -1070,16 +1153,23 @@ fn measure_worktree_as_current_uid(
     let mut failures = BTreeSet::new();
     let workspace_check = match measure_workspace_check(launch, &git, &worktree, runtime_dir) {
         Ok(check) => Some(check),
-        Err(_) => {
+        Err(error) => {
+            diagnostics.push(format!("workspace check measurement failed: {error}"));
             failures.insert(FailureMarker::OutputUnparseable);
             None
         }
     };
-    Ok((build_location, workspace_check, failures))
+    Ok((build_location, workspace_check, failures, diagnostics))
 }
 
-fn measure_worktree_fresh_at_launch(launch: &LaunchRecord, config: &DaemonConfig) -> Option<bool> {
-    run_measurement_as_core(launch, config, || {
+fn measure_worktree_fresh_at_launch(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+) -> (Option<bool>, Option<String>) {
+    if launch.worktree_path.is_none() {
+        return (None, None);
+    }
+    let result = run_measurement_as_core(launch, config, || {
         let worktree = PathBuf::from(
             launch
                 .worktree_path
@@ -1095,10 +1185,31 @@ fn measure_worktree_fresh_at_launch(launch: &LaunchRecord, config: &DaemonConfig
                 .unwrap_or_else(|| PathBuf::from("git")),
         };
         git.worktree_untracked_or_ignored(&worktree)
-            .map(|paths| paths.is_empty())
             .map_err(|error| invalid_data(error.to_string()))
-    })
-    .ok()
+    });
+    match result {
+        Ok(paths) if paths.is_empty() => (Some(true), None),
+        Ok(paths) => (
+            Some(false),
+            Some(format!(
+                "launch worktree contains untracked or ignored paths: {:?}",
+                paths.iter().take(16).collect::<Vec<_>>()
+            )),
+        ),
+        Err(error) => (
+            None,
+            Some(format!(
+                "launch worktree cleanliness measurement failed: {error}"
+            )),
+        ),
+    }
+}
+
+fn write_measurement_diagnostics(stderr_log: &mut File, diagnostics: &[String]) -> io::Result<()> {
+    for diagnostic in diagnostics {
+        writeln!(stderr_log, "[thala measurement] {diagnostic}")?;
+    }
+    stderr_log.flush()
 }
 
 fn run_measurement_as_core<T>(
@@ -1249,14 +1360,25 @@ fn collect_tree_facts(
     Ok(())
 }
 
-fn baselines_equal(left: &[TrackedFileBaseline], right: &[TrackedFileBaseline]) -> bool {
+fn baseline_mismatch_paths(
+    left: &[TrackedFileBaseline],
+    right: &[TrackedFileBaseline],
+) -> Vec<String> {
     let as_map = |items: &[TrackedFileBaseline]| {
         items
             .iter()
             .map(|item| (item.path.clone(), (item.mode, item.digest)))
             .collect::<BTreeMap<_, _>>()
     };
-    as_map(left) == as_map(right)
+    let left = as_map(left);
+    let right = as_map(right);
+    left.keys()
+        .chain(right.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| left.get(path) != right.get(path))
+        .collect()
 }
 
 fn measure_skills_after(launch: &LaunchRecord) -> io::Result<Vec<(String, Digest)>> {

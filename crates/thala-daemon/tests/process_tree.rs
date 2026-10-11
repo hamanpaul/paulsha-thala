@@ -605,12 +605,14 @@ fn linux_c8_reused_leader_with_old_tree_port_stays_alive_and_is_never_signalled(
 #[cfg(unix)]
 #[test]
 fn linux_s11_2_setpgid_child_keeps_tree_alive_and_is_killed() {
+    let nonce = format!("setpgid-child-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
     let child = thala_daemon::platform::unix::spawn_in_new_session(
         "sh",
         &[
             "-c",
             "python3 -c 'import os,time; os.setpgid(0, 0); time.sleep(30)' & wait",
-            "--thala-nonce=test-nonce",
+            &nonce_argument,
         ],
     )
     .unwrap();
@@ -622,7 +624,7 @@ fn linux_s11_2_setpgid_child_keeps_tree_alive_and_is_killed() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() >= 1);
-    thala_daemon::platform::unix::kill_session(pid, "test-nonce", 1).unwrap();
+    thala_daemon::platform::unix::kill_session(pid, &nonce, 1).unwrap();
     let _ = common::wait_for_child(child, std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(
         thala_daemon::platform::unix::session_member_count(pid).unwrap(),
@@ -1212,13 +1214,11 @@ fn linux_s11_2_daemon_pty_death_does_not_hup_detached_job() {
 #[cfg(unix)]
 #[test]
 fn c8_harvest_never_while_tree_alive() {
+    let nonce = format!("c8-harvest-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
     let child = thala_daemon::platform::unix::spawn_in_new_session(
         "sh",
-        &[
-            "-c",
-            "sleep 30 & child=$!; exit 0",
-            "--thala-nonce=test-nonce",
-        ],
+        &["-c", "sleep 30 & child=$!; exit 0", &nonce_argument],
     )
     .unwrap();
     let pid = child.id();

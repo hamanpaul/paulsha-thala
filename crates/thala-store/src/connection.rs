@@ -4,7 +4,7 @@
 //! 1. `PRAGMA foreign_keys = ON`（per-connection，不持久化，交易內無效）
 //! 2. `PRAGMA recursive_triggers = ON`（讓 REPLACE 的隱含 DELETE 觸發歷史保護）
 //! 3. 檔案時 `PRAGMA journal_mode = WAL`（用 `pragma_update_and_check`，它會回傳一列）
-//! 4. `PRAGMA busy_timeout = 5000`
+//! 4. `PRAGMA busy_timeout = 5000`（Windows 雙寫者遇到飢餓時由 BEGIN 重試延長等待）
 //! 5. 斷言 `foreign_keys=1`、`recursive_triggers=1`、`legacy_alter_table=0`
 //! 6. 套用 migration（migration 交易外暫關 FK，結束後恢復為 1）
 //! 7. 再斷言 migration 後 `foreign_keys=1`
@@ -19,7 +19,7 @@ pub use rusqlite::Connection;
 
 use crate::migrate::migrate;
 
-/// `PRAGMA busy_timeout`（毫秒）。
+/// `PRAGMA busy_timeout`（毫秒）；Windows 的排程粒度會放大雙寫入者飢餓，由 BEGIN 重試處理。
 pub const BUSY_TIMEOUT_MS: u32 = 5000;
 
 /// store 層錯誤。

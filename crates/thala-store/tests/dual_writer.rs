@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use thala_domain::job::RuntimeInstanceSource;
@@ -44,10 +42,8 @@ fn s15_2_cursor_replay_has_no_gap_under_concurrent_writes() {
     let core = open_path(&path).expect("open Core connection");
     let daemon = open_path(&path).expect("open daemon connection");
     let consumer_connection = open_path(&path).expect("open consumer connection");
-    let finished = Arc::new(AtomicBool::new(false));
-    let reader_finished = Arc::clone(&finished);
     let reader = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut idle_deadline = Instant::now() + Duration::from_secs(30);
         let mut cursor = MonitorCursor(0);
         let mut events = Vec::with_capacity(2_000);
         while events.len() < 2_000 {
@@ -55,17 +51,16 @@ fn s15_2_cursor_replay_has_no_gap_under_concurrent_writes() {
                 events_after(&consumer_connection, cursor, 73).expect("replay event page");
             assert!(events_page_is_gapless(cursor, &page));
             if !page.is_empty() {
+                idle_deadline = Instant::now() + Duration::from_secs(30);
                 cursor = next;
                 events.extend(page);
                 continue;
             }
             assert!(
-                Instant::now() < deadline,
+                Instant::now() < idle_deadline,
                 "consumer timed out before replaying all committed notifications"
             );
-            if reader_finished.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
+            thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(cursor, MonitorCursor(2_000));
         events
@@ -75,7 +70,6 @@ fn s15_2_cursor_replay_has_no_gap_under_concurrent_writes() {
     let daemon_writer = thread::spawn(move || write_daemon_instances(daemon));
     core_writer.join().expect("Core writer thread");
     daemon_writer.join().expect("daemon writer thread");
-    finished.store(true, Ordering::Release);
     let events = reader.join().expect("consumer thread");
     assert_eq!(events.len(), 2_000);
     assert_eq!(events.first().unwrap().cursor, MonitorCursor(1));

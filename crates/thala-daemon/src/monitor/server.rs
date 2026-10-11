@@ -55,13 +55,20 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
     stop: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
 ) -> Option<thread::JoinHandle<()>> {
-    if active_connections
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-            (active < MAX_CONNECTIONS).then_some(active + 1)
-        })
-        .is_err()
-    {
-        return None;
+    let mut active = active_connections.load(Ordering::Acquire);
+    loop {
+        if active >= MAX_CONNECTIONS {
+            return None;
+        }
+        match active_connections.compare_exchange_weak(
+            active,
+            active + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(current) => active = current,
+        }
     }
     let worker_connections = Arc::clone(&active_connections);
     match thread::Builder::new()

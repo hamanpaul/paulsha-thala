@@ -340,6 +340,26 @@ mod tests {
         );
     }
 
+    /// Connect the active client once the listener has created its first pipe instance.
+    ///
+    /// Until the listener thread runs `CreateNamedPipeW`, `CreateFileW` fails with
+    /// `ERROR_FILE_NOT_FOUND`; only that error is retried, within a bounded deadline.
+    fn connect_active_client(endpoint: &str) -> io::Result<std::fs::File> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match crate::platform::windows_pipe::open_client_pipe(endpoint) {
+                Err(error)
+                    if error.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
     fn windows_monitor_listener_pipe_failure_reaps_workers(fail_on_create: bool) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::{mpsc, Mutex};
@@ -434,8 +454,7 @@ mod tests {
             result
         });
 
-        let mut client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
-            .expect("connect active monitor client");
+        let mut client = connect_active_client(&endpoint).expect("connect active monitor client");
         let request = thala_domain::projection::MonitorRequest {
             protocol: thala_domain::projection::MonitorProtocolVersion(1),
             query: thala_domain::projection::MonitorQuery::Events {

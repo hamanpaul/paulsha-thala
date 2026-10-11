@@ -14,6 +14,15 @@ use thala_domain::projection::{
     DoctorKind, MonitorCursor, MonitorError, MonitorQuery, MonitorReply,
 };
 
+#[test]
+fn monitor_startup_probe_error_reports_os_code_and_message() {
+    let error = std::io::Error::from_raw_os_error(232);
+    let details = common::monitor::format_probe_error(&error);
+
+    assert!(details.contains("232"));
+    assert!(details.contains(&error.to_string()));
+}
+
 #[cfg(unix)]
 mod linux_monitor {
     use super::*;

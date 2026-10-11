@@ -15,7 +15,7 @@ pub(crate) fn connect(endpoint: &str) -> io::Result<PipeStream> {
 
 pub(crate) fn connect_until(endpoint: &str, deadline: Instant) -> io::Result<PipeStream> {
     crate::platform::windows_pipe::open_monitor_client_pipe_until(endpoint, deadline)
-        .map(PipeStream)
+        .map(PipeStream::client)
 }
 
 pub(crate) fn serve(
@@ -64,7 +64,7 @@ fn serve_with_pipe_ops(
         match wait_for_pipe_connection(&pipe, &stop) {
             Ok(true) if stop.load(Ordering::Acquire) => break Ok(()),
             Ok(true) => {
-                let connection = PipeStream(File::from(pipe));
+                let connection = PipeStream::server(File::from(pipe));
                 if let Some(worker) = server::spawn_connection(
                     connection,
                     state_db.to_owned(),
@@ -119,26 +119,85 @@ fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
     }
 }
 
-pub(crate) struct PipeStream(File);
+#[derive(Clone, Copy)]
+enum PipeEnd {
+    Client,
+    Server,
+}
+
+pub(crate) struct PipeStream {
+    file: File,
+    end: PipeEnd,
+}
+
+impl PipeStream {
+    fn client(file: File) -> Self {
+        Self {
+            file,
+            end: PipeEnd::Client,
+        }
+    }
+
+    fn server(file: File) -> Self {
+        Self {
+            file,
+            end: PipeEnd::Server,
+        }
+    }
+}
 
 impl Read for PipeStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let result = self.0.read(buffer);
-        normalize_pipe_io(&self.0, result)
+        let result = self.file.read(buffer);
+        match self.end {
+            PipeEnd::Client => normalize_monitor_client_read(result),
+            PipeEnd::Server => normalize_pipe_io(&self.file, result),
+        }
     }
 }
 
 impl Write for PipeStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let result = normalize_pipe_write(self.0.write(buffer), !buffer.is_empty());
-        normalize_pipe_io(&self.0, result)
+        let result = normalize_pipe_write(self.file.write(buffer), !buffer.is_empty());
+        match self.end {
+            PipeEnd::Client => normalize_monitor_client_write(result),
+            PipeEnd::Server => normalize_pipe_io(&self.file, result),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self.0.flush() {
-            Err(error) if is_pipe_no_data(&error) => Err(normalize_pipe_error(&self.0, error)),
-            result => result,
+        let result = self.file.flush();
+        match self.end {
+            PipeEnd::Client => result.map_err(normalize_monitor_client_write_error),
+            PipeEnd::Server => match result {
+                Err(error) if is_pipe_no_data(&error) => {
+                    Err(normalize_pipe_error(&self.file, error))
+                }
+                result => result,
+            },
         }
+    }
+}
+
+fn normalize_monitor_client_read(result: io::Result<usize>) -> io::Result<usize> {
+    match result {
+        Err(error) if is_pipe_no_data(&error) => Err(would_block()),
+        Err(error) if is_pipe_peer_closed(&error) => Ok(0),
+        result => result,
+    }
+}
+
+fn normalize_monitor_client_write(result: io::Result<usize>) -> io::Result<usize> {
+    result.map_err(normalize_monitor_client_write_error)
+}
+
+fn normalize_monitor_client_write_error(error: io::Error) -> io::Error {
+    if is_pipe_no_data(&error) {
+        would_block()
+    } else if is_pipe_peer_closed(&error) {
+        broken_pipe()
+    } else {
+        error
     }
 }
 
@@ -174,6 +233,13 @@ fn is_pipe_no_data(error: &io::Error) -> bool {
     error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32)
 }
 
+fn is_pipe_peer_closed(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        code == windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE as i32
+            || code == windows_sys::Win32::Foundation::ERROR_PIPE_NOT_CONNECTED as i32
+    })
+}
+
 fn would_block() -> io::Error {
     io::Error::from(io::ErrorKind::WouldBlock)
 }
@@ -184,7 +250,7 @@ fn broken_pipe() -> io::Error {
 
 impl MonitorConnection for PipeStream {
     fn peer_is_open(&mut self) -> io::Result<bool> {
-        crate::platform::windows_pipe::named_pipe_client_connected(&self.0)
+        crate::platform::windows_pipe::named_pipe_client_connected(&self.file)
     }
 }
 
@@ -297,6 +363,39 @@ mod tests {
             .expect("create second pipe instance");
         assert!(started.elapsed() < Duration::from_secs(5));
         drop((first, first_client, second, second_client));
+    }
+
+    #[test]
+    fn windows_monitor_client_treats_no_data_as_retryable_and_disconnect_as_eof() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
+        };
+
+        assert_eq!(
+            super::normalize_monitor_client_read(Err(io::Error::from_raw_os_error(
+                ERROR_NO_DATA as i32,
+            )))
+            .expect_err("an empty nonblocking client pipe must be retried")
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        for code in [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED] {
+            assert_eq!(
+                super::normalize_monitor_client_read(Err(io::Error::from_raw_os_error(
+                    code as i32,
+                )))
+                .expect("a disconnected client pipe is EOF"),
+                0
+            );
+        }
+        assert_eq!(
+            super::normalize_monitor_client_write(Err(io::Error::from_raw_os_error(
+                ERROR_NO_DATA as i32,
+            )))
+            .expect_err("a full nonblocking client pipe must be retried")
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

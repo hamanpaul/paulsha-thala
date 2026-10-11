@@ -255,6 +255,10 @@ pub struct RunningServer {
     finished: mpsc::Receiver<()>,
 }
 
+pub(crate) fn format_probe_error(error: &io::Error) -> String {
+    format!("OS error code {:?}: {error}", error.raw_os_error())
+}
+
 impl RunningServer {
     fn start(paths: &RuntimePaths) -> Self {
         Self::start_at(paths, paths.monitor_endpoint.clone())
@@ -289,13 +293,17 @@ impl RunningServer {
         });
 
         let startup_deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_probe_error = None;
         loop {
             if thread.is_finished() {
-                let result = thread.join().expect("monitor server thread must not panic");
-                panic!("monitor server exited before becoming ready: {result:?}");
+                let result = thread.join();
+                panic!(
+                    "monitor server exited before becoming ready: {result:?}; last connect/request error: {}",
+                    last_probe_error.as_deref().unwrap_or("no probe attempted")
+                );
             }
-            if (std::path::Path::new(&endpoint).exists() || cfg!(windows))
-                && thala_daemon::monitor::client::request(
+            if std::path::Path::new(&endpoint).exists() || cfg!(windows) {
+                match thala_daemon::monitor::client::request(
                     &endpoint,
                     &MonitorRequest {
                         protocol: MonitorProtocolVersion(1),
@@ -304,15 +312,17 @@ impl RunningServer {
                             limit: 0,
                         },
                     },
-                )
-                .is_ok()
-            {
-                break;
+                ) {
+                    Ok(_) => break,
+                    Err(error) => last_probe_error = Some(format_probe_error(&error)),
+                }
             }
-            assert!(
-                Instant::now() < startup_deadline,
-                "monitor server did not start"
-            );
+            if Instant::now() >= startup_deadline {
+                panic!(
+                    "monitor server did not start; last connect/request error: {}",
+                    last_probe_error.as_deref().unwrap_or("no probe attempted")
+                );
+            }
             thread::sleep(Duration::from_millis(10));
         }
 

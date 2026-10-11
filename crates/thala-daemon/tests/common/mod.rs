@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod worktree;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;

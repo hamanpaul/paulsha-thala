@@ -6,6 +6,23 @@ mod common;
 use std::path::Path;
 use std::path::PathBuf;
 
+/// Root-mode fixtures write `baseline.json` as root, but the measurement that
+/// reads it runs as the Core UID (`run_as_uid(core_uid, core_gid)`). Apply the
+/// runtime-file contract the wrapper uses for its own outputs (owner root,
+/// group Core GID, mode 0640) so Core can read it while the job UID cannot.
+#[cfg(unix)]
+fn write_root_mode_baseline<T: serde::Serialize>(
+    runtime_dir: &Path,
+    baseline: &T,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = runtime_dir.join("baseline.json");
+    thala_daemon::envelope_io::write_json_atomic(&path, baseline)?;
+    thala_daemon::platform::unix::set_owner(&path, 0, common::TEST_CORE_GID)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+}
+
 #[test]
 fn test_runtime_never_points_at_real_home() {
     let runtime = common::TestRuntime::new().unwrap();
@@ -246,8 +263,7 @@ fn s11_6_root_git_measurement_runs_as_core_uid() {
     launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
     let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join("core-measurement");
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
-    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
-        .unwrap();
+    write_root_mode_baseline(&runtime_dir, &baseline).unwrap();
 
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
     assert_eq!(terminal.exit_code, Some(0));
@@ -363,8 +379,7 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     );
     launch.timeout_secs = 120;
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
-    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
-        .unwrap();
+    write_root_mode_baseline(&runtime_dir, &baseline).unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
     // This fixture initializes an independent repository. Measurement resolves
     // launch_tree through DaemonConfig.repo_dir, so it must identify this repo.
@@ -622,8 +637,7 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
     launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     launch.timeout_secs = 120;
-    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
-        .unwrap();
+    write_root_mode_baseline(&runtime_dir, &baseline).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
     if !config.toolchain_executables.contains_key("python3") {
         eprintln!("skipping UID WorktreeExec fixture: Python executable not found");

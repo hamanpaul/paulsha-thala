@@ -883,18 +883,38 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             let event_diagnostics = serde_json::to_string_pretty(events).unwrap();
             #[cfg(windows)]
             {
-                assert!(
-                    events
-                        .iter()
-                        .any(|event| event["audit_event"] == "subprocess.Popen"),
-                    "Windows child did not produce a Popen audit event: {event_diagnostics}"
+                // Only children started through subprocess.Popen emit a Popen audit
+                // event. direct-createprocess and synthetic-createprocess-unpaired call
+                // _winapi.CreateProcess without one; their CreateProcess event is
+                // unpaired and must fail closed (see the unpaired assertions below).
+                let started_via_popen = matches!(
+                    case,
+                    "git-native-child"
+                        | "python-child"
+                        | "string-git-native-child"
+                        | "string-python-child"
+                        | "synthetic-createprocess-pair"
                 );
-                assert!(
-                    events
-                        .iter()
-                        .any(|event| event["audit_event"] == "_winapi.CreateProcess"),
-                    "Windows Popen did not produce a CreateProcess audit event: {event_diagnostics}"
-                );
+                let has_popen = events
+                    .iter()
+                    .any(|event| event["audit_event"] == "subprocess.Popen");
+                if started_via_popen {
+                    assert!(
+                        has_popen,
+                        "{case}: Windows child did not produce a Popen audit event: {event_diagnostics}"
+                    );
+                    assert!(
+                        events
+                            .iter()
+                            .any(|event| event["audit_event"] == "_winapi.CreateProcess"),
+                        "{case}: Windows Popen did not produce a CreateProcess audit event: {event_diagnostics}"
+                    );
+                } else {
+                    assert!(
+                        !has_popen,
+                        "{case}: standalone CreateProcess must not pair with a Popen audit event: {event_diagnostics}"
+                    );
+                }
             }
             if let (Some(popen), Some(create_process)) = (
                 events

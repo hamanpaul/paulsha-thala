@@ -1536,11 +1536,12 @@ fn seeded_resync_operation() -> (
     OperationId,
     thala_domain::ids::CommitId,
 ) {
-    seeded_resync_operation_with_child(None)
+    seeded_resync_operation_with_child(None, None)
 }
 
 fn seeded_resync_operation_with_child(
     child_candidate: Option<CandidateId>,
+    expected_result: Option<ExpectedResult>,
 ) -> (
     thala_store::connection::Connection,
     thala_domain::facts::ClaimFacts,
@@ -1603,7 +1604,7 @@ fn seeded_resync_operation_with_child(
             commit: thala_domain::ids::CommitId::from("resync-target-T1"),
         }),
         strategy: None,
-        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("resynced-tree"))),
+        expected_result,
         ship_candidate: None,
         candidate: None,
         child_candidate,
@@ -1639,6 +1640,10 @@ fn expected_resync_child_id() -> CandidateId {
         None,
     )
     .id
+}
+
+fn expected_resync_result() -> ExpectedResult {
+    ExpectedResult::ResultTree(TreeId::from("resynced-tree"))
 }
 
 #[test]
@@ -1719,7 +1724,8 @@ fn resync_result_creates_resync_candidate_accepted_by_operation() {
 #[test]
 fn resync_child_candidate_round_trips_and_writes_candidate_ref_atomically() {
     let child = expected_resync_child_id();
-    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    let (connection, facts, operation, _) =
+        seeded_resync_operation_with_child(Some(child.clone()), Some(expected_resync_result()));
     assert_eq!(
         load_git_operations(&connection, &facts.claim.id)
             .unwrap()
@@ -1766,8 +1772,10 @@ fn resync_child_candidate_round_trips_and_writes_candidate_ref_atomically() {
 
 #[test]
 fn resync_child_id_mismatch_rolls_back_candidate_and_operation_result() {
-    let (connection, facts, operation, _) =
-        seeded_resync_operation_with_child(Some(CandidateId::from("wrong-child-id")));
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(
+        Some(CandidateId::from("wrong-child-id")),
+        Some(expected_resync_result()),
+    );
     let source = &facts.candidates[0];
     let work_diff = match &source.identity {
         CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
@@ -1937,9 +1945,15 @@ fn finish_child_resync(
 }
 
 #[test]
-fn insert_candidate_ref_rejects_incomplete_resync() {
+fn insert_candidate_ref_rejects_completed_resync_without_child_candidate() {
     let child = expected_resync_child_id();
     let (connection, facts, operation, _) = seeded_resync_operation();
+    let operation_record = load_git_operations(&connection, &facts.claim.id)
+        .unwrap()
+        .into_iter()
+        .find(|value| value.id == operation)
+        .unwrap();
+    assert_eq!(operation_record.expected_result, None);
     finish_child_resync(&connection, &facts, &operation);
     let ref_count: i64 = connection
         .query_row(
@@ -1964,7 +1978,8 @@ fn insert_candidate_ref_rejects_incomplete_resync() {
 #[test]
 fn insert_candidate_ref_rejects_resync_child_id_mismatch() {
     let child = expected_resync_child_id();
-    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    let (connection, facts, operation, _) =
+        seeded_resync_operation_with_child(Some(child.clone()), Some(expected_resync_result()));
     finish_child_resync(&connection, &facts, &operation);
     connection
         .execute_batch(
@@ -2013,7 +2028,8 @@ fn insert_candidate_ref_rejects_non_resync_operation() {
 #[test]
 fn insert_candidate_ref_rejects_result_candidate_mismatch() {
     let child = expected_resync_child_id();
-    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    let (connection, facts, operation, _) =
+        seeded_resync_operation_with_child(Some(child.clone()), Some(expected_resync_result()));
     finish_child_resync(&connection, &facts, &operation);
     connection
         .execute_batch(
@@ -2040,7 +2056,8 @@ fn insert_candidate_ref_rejects_result_candidate_mismatch() {
 #[test]
 fn insert_candidate_ref_accepts_matching_successful_resync() {
     let child = expected_resync_child_id();
-    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    let (connection, facts, operation, _) =
+        seeded_resync_operation_with_child(Some(child.clone()), Some(expected_resync_result()));
     finish_child_resync(&connection, &facts, &operation);
     connection
         .execute_batch(
@@ -2067,7 +2084,7 @@ fn insert_candidate_ref_accepts_matching_successful_resync() {
 fn resync_created_ref_is_a_source_for_later_archive_and_resync() {
     let child = expected_resync_child_id();
     let (connection, facts, first_resync, _source_commit) =
-        seeded_resync_operation_with_child(Some(child.clone()));
+        seeded_resync_operation_with_child(Some(child.clone()), Some(expected_resync_result()));
     finish_child_resync(&connection, &facts, &first_resync);
     let first_loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
     assert!(first_loaded

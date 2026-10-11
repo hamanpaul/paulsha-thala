@@ -738,10 +738,11 @@ fn quota_snapshot_identity_includes_agent_model() {
         }],
         discovered: Vec::new(),
     };
+    let capability_digest = thala_domain::digest::Digest::of(&capability).to_string();
     assert!(insert_snapshot_if_changed(
         &connection,
         SnapshotKind::AgentCapability,
-        capability,
+        capability.clone(),
         102,
     )
     .unwrap());
@@ -769,7 +770,14 @@ fn quota_snapshot_identity_includes_agent_model() {
         }],
         scanned_seq: Seq(1),
     });
-    assert!(insert_snapshot_if_changed(&connection, SnapshotKind::SkillList, skills, 103).unwrap());
+    let skills_digest = match &skills {
+        SnapshotBody::SkillList(list) => list.list_digest().to_string(),
+        _ => unreachable!(),
+    };
+    assert!(
+        insert_snapshot_if_changed(&connection, SnapshotKind::SkillList, skills.clone(), 103)
+            .unwrap()
+    );
     let skill_id: String = connection
         .query_row(
             "SELECT snapshot_id FROM snapshots WHERE kind = 'skill_list'
@@ -784,16 +792,75 @@ fn quota_snapshot_identity_includes_agent_model() {
         "isolated skill-list dedup fixture",
     )
     .unwrap();
+    assert!(insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        capability,
+        104,
+    )
+    .unwrap());
+    assert!(
+        insert_snapshot_if_changed(&connection, SnapshotKind::SkillList, skills, 105,).unwrap()
+    );
     assert!(!insert_snapshot_if_changed(&connection, SnapshotKind::Quota, a, 104).unwrap());
 
-    let count: i64 = connection
+    let counts: (i64, i64, i64) = connection
         .query_row(
-            "SELECT count(*) FROM snapshots WHERE kind = 'quota'",
-            [],
-            |row| row.get(0),
+            "SELECT (SELECT count(*) FROM snapshots WHERE kind = 'quota'),
+                    (SELECT count(*) FROM snapshots WHERE kind = 'agent_capability' AND body_digest = ?1),
+                    (SELECT count(*) FROM snapshots WHERE kind = 'skill_list' AND body_digest = ?2)",
+            rusqlite::params![capability_digest, skills_digest],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(counts, (2, 2, 2));
+}
+
+#[test]
+fn quota_snapshot_dedup_keeps_different_subscriptions_for_the_same_model() {
+    let (connection, facts, _) = seeded_m3(2);
+    let quota = |subscription: &str, observed| {
+        SnapshotBody::Quota(SubscriptionAvailability {
+            subscription: subscription.into(),
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(observed),
+            valid_until_unix: Some(500),
+        })
+    };
+    let primary = quota("codex-primary", 100);
+    assert!(
+        insert_snapshot_if_changed(&connection, SnapshotKind::Quota, primary.clone(), 100,)
+            .unwrap()
+    );
+    assert!(!insert_snapshot_if_changed(&connection, SnapshotKind::Quota, primary, 101,).unwrap());
+    assert!(insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::Quota,
+        quota("codex-secondary", 102),
+        102,
+    )
+    .unwrap());
+
+    let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+    let matching = loaded
+        .resources
+        .subscriptions
+        .iter()
+        .filter(|value| value.agent_model.model == "gpt-6-luna")
+        .map(|value| value.subscription.as_str())
+        .collect::<BTreeSet<_>>();
+    assert!(matching.contains("codex-primary"));
+    assert!(matching.contains("codex-secondary"));
 }
 
 #[test]

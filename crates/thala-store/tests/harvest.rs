@@ -13,8 +13,8 @@ use thala_domain::evidence::{
     Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
 };
 use thala_domain::ids::{
-    BuildId, CommitId, DecisionId, LedgerEntryId, NonEmptyString, OperationId, ReservationId, Seq,
-    ShipCandidateId, TreeId, WorkDiffId,
+    BuildId, CommitId, DecisionId, JobId, LedgerEntryId, NonEmptyString, OperationId,
+    ReservationId, Seq, ShipCandidateId, TreeId, WorkDiffId,
 };
 use thala_domain::job::{
     CancelIntent, CancelReason, JobIsolation, JobOutcome, JobResult, JobResultBinding,
@@ -304,6 +304,57 @@ fn harvest_job_result_is_idempotent() {
 }
 
 #[test]
+fn harvest_result_binding_job_mismatch_rolls_back_the_entire_harvest() {
+    let (connection, _facts, mut record) = launched_job();
+    record.result.binding.job.job = JobId::from("different-result-job");
+    let before: (i64, i64, i64, i64, String, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM candidates),
+                    (SELECT count(*) FROM evidence), (SELECT count(*) FROM budget_ledger),
+                    state, terminal_collected
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    let error = harvest_job_result(&connection, &record, 20).unwrap_err();
+    assert!(matches!(
+        error,
+        thala_store::connection::StoreError::InvalidData(message)
+            if message == "harvest result binding 與 job 不一致"
+    ));
+    let after: (i64, i64, i64, i64, String, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM candidates),
+                    (SELECT count(*) FROM evidence), (SELECT count(*) FROM budget_ledger),
+                    state, terminal_collected
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
 fn harvest_settle_release_contract_errors_roll_back_all_harvest_rows() {
     for failure in [
         "settle_job",
@@ -500,6 +551,60 @@ fn harvest_evidence_database_error_rolls_back_instead_of_becoming_admission_refu
         !thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
             .unwrap()
             .candidates
+            .iter()
+            .any(|value| value.id == candidate.id)
+    );
+}
+
+#[test]
+fn harvest_admission_read_error_rolls_back_instead_of_becoming_admission_refusal() {
+    let (connection, facts, record, candidate) = launched_reviewer_with_candidate(true);
+    let before: (i64, i64, i64, i64, String, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM candidates),
+                    (SELECT count(*) FROM evidence), (SELECT count(*) FROM budget_ledger),
+                    state, terminal_collected
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    connection.execute("DROP TABLE gates", []).unwrap();
+
+    let error = harvest_job_result(&connection, &record, 20).unwrap_err();
+    assert!(error.to_string().contains("no such table: gates"));
+    let after: (i64, i64, i64, i64, String, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM candidates),
+                    (SELECT count(*) FROM evidence), (SELECT count(*) FROM budget_ledger),
+                    state, terminal_collected
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(after, before);
+    assert!(
+        !thala_store::facts::load_candidates(&connection, &facts.claim.id)
+            .unwrap()
             .iter()
             .any(|value| value.id == candidate.id)
     );

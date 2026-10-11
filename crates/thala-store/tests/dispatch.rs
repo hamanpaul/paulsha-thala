@@ -840,6 +840,19 @@ fn load_slot_usage_counts_ready_and_uncollected_launched() {
     assert_eq!(noncurrent.pending_ready_global, 0);
     assert!(noncurrent.pending_ready_per_subscription.is_empty());
     assert_eq!(noncurrent.reserved_worktrees, 0);
+
+    connection
+        .execute(
+            "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![launched.job.r#ref.job.as_ref(), launched.job.r#ref.attempt],
+        )
+        .unwrap();
+    let noncurrent_launched = load_slot_usage(&connection).unwrap();
+    assert_eq!(noncurrent_launched.launched_global, 1);
+    assert_eq!(
+        noncurrent_launched.launched_per_subscription.get("codex"),
+        Some(&1)
+    );
 }
 
 #[test]

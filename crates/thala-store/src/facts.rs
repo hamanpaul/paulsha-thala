@@ -526,8 +526,12 @@ pub fn load_skill_list_by_digest(
 ) -> Result<Option<SkillListSnapshot>, StoreError> {
     let snapshot_id: Option<String> = connection
         .query_row(
-            "SELECT snapshot_id FROM snapshots WHERE kind = 'skill_list' AND body_digest = ?1
-             ORDER BY observed_seq DESC, snapshot_id LIMIT 1",
+            "SELECT s.snapshot_id FROM snapshots s
+             WHERE s.kind = 'skill_list' AND s.body_digest = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+               )
+             ORDER BY s.observed_seq DESC, s.snapshot_id LIMIT 1",
             [wanted.to_string()],
             |row| row.get(0),
         )
@@ -535,15 +539,20 @@ pub fn load_skill_list_by_digest(
     let Some(snapshot_id) = snapshot_id else {
         return Ok(None);
     };
-    let snapshot = load_snapshot(connection, &SnapshotId::from(snapshot_id))?;
+    let snapshot =
+        load_snapshot(connection, &SnapshotId::from(snapshot_id.clone())).map_err(|error| {
+            StoreError::InvalidData(format!(
+                "skill_list snapshot {snapshot_id} 載入失敗：{error}"
+            ))
+        })?;
     match snapshot.body {
         SnapshotBody::SkillList(list) if list.list_digest() == *wanted => Ok(Some(list)),
-        SnapshotBody::SkillList(_) => Err(StoreError::InvalidData(
-            "skill_list snapshot digest 不一致".into(),
-        )),
-        _ => Err(StoreError::InvalidData(
-            "skill_list snapshot kind 與 body 不一致".into(),
-        )),
+        SnapshotBody::SkillList(_) => Err(StoreError::InvalidData(format!(
+            "skill_list snapshot {snapshot_id} digest 不一致"
+        ))),
+        _ => Err(StoreError::InvalidData(format!(
+            "skill_list snapshot {snapshot_id} kind 與 body 不一致"
+        ))),
     }
 }
 

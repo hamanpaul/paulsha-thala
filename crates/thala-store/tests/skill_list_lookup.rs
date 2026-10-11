@@ -1,5 +1,5 @@
 use thala_domain::digest::Digest;
-use thala_domain::ids::{JobId, ReservationId};
+use thala_domain::ids::{JobId, ReservationId, SnapshotId};
 use thala_domain::job::JobState;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::connection::{open_in_memory, StoreError};
@@ -77,5 +77,56 @@ fn skill_list_history_readable_after_new_scan() {
     assert_eq!(
         thala_store::facts::load_skill_list_by_digest(&connection, &old.list_digest()).unwrap(),
         Some(old)
+    );
+}
+
+#[test]
+fn adopted_skill_digest_skips_isolated_newer_snapshot_and_returns_none_when_all_isolated() {
+    let facts = ClaimFactsBuilder::t0();
+    let connection = open_in_memory().unwrap();
+    let facts = write_claim_facts_fixture(&connection, &facts).unwrap();
+    let old = match &facts.snapshots[&SnapshotKind::SkillList].body {
+        SnapshotBody::SkillList(value) => value.clone(),
+        _ => unreachable!(),
+    };
+    let digest = old.list_digest();
+    let old_snapshot_id: String = connection
+        .query_row(
+            "SELECT snapshot_id FROM snapshots WHERE kind = 'skill_list' AND body_digest = ?1",
+            [digest.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO snapshots(snapshot_id, kind, observed_seq, freshness_class, body_json, body_digest)
+             VALUES ('broken-newer-skill-list', 'skill_list', 900, 'correctness', 'not-json', ?1)",
+            [digest.to_string()],
+        )
+        .unwrap();
+
+    let error = thala_store::facts::load_skill_list_by_digest(&connection, &digest).unwrap_err();
+    assert!(error.to_string().contains("broken-newer-skill-list"));
+
+    thala_store::write::isolate_snapshot(
+        &connection,
+        &SnapshotId::from("broken-newer-skill-list"),
+        "malformed adopted snapshot",
+    )
+    .unwrap();
+    assert_eq!(
+        thala_store::facts::load_skill_list_by_digest(&connection, &digest).unwrap(),
+        Some(old)
+    );
+
+    thala_store::write::isolate_snapshot(
+        &connection,
+        &SnapshotId::from(old_snapshot_id),
+        "all adopted snapshots isolated",
+    )
+    .unwrap();
+    assert_eq!(
+        thala_store::facts::load_skill_list_by_digest(&connection, &digest).unwrap(),
+        None
     );
 }

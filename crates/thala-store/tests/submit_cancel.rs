@@ -6,6 +6,7 @@ use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
 use thala_domain::ids::{BudgetId, ClaimId};
 use thala_domain::job::{CancelIntent, CancelReason, JobIsolation, RuntimeEnvelope};
 use thala_domain::projection::SubmitRecord;
+use thala_store::connection::StoreError;
 use thala_store::write::{
     begin_launch, cancel_claim, launch_job, request_job_cancel, submit_claim,
 };
@@ -66,15 +67,16 @@ fn submit_claim_runs_domain_validation_before_any_writes() {
     let connection = thala_store::connection::open_in_memory().unwrap();
     let facts = ClaimFactsBuilder::new("invalid-submit").build();
     let workflow = facts.workflow.clone();
+    let invalid_claim = ClaimId::from("../invalid");
     let budget = Budget::new(
         BudgetId::from("invalid-submit-budget"),
         BudgetScope::Claim,
-        BudgetOwner::Claim(facts.claim.id.clone()),
+        BudgetOwner::Claim(invalid_claim.clone()),
         Units(50),
     )
     .unwrap();
     let record = SubmitRecord {
-        claim: ClaimId::from("../invalid"),
+        claim: invalid_claim,
         issue: None,
         repo: facts.claim.repo.to_string(),
         target_branch: facts.claim.target_branch.to_string(),
@@ -83,7 +85,10 @@ fn submit_claim_runs_domain_validation_before_any_writes() {
         budget,
         workflow: workflow.kind,
     };
-    assert!(submit_claim(&connection, &record, &workflow).is_err());
+    assert!(matches!(
+        submit_claim(&connection, &record, &workflow),
+        Err(StoreError::InvalidData(message)) if message == "必要文字不可為空"
+    ));
     let rows: (i64, i64, i64, i64) = connection
         .query_row(
             "SELECT (SELECT count(*) FROM claims), (SELECT count(*) FROM specs),
@@ -304,15 +309,15 @@ fn request_job_cancel_keeps_first_reason_but_applies_later_invalidation() {
         ),
         (
             "cancel-claim-rejected",
-            None,
+            Some(CancelReason::Timeout),
             CancelReason::ClaimRejected,
-            "claim_rejected",
+            "timeout",
         ),
         (
             "cancel-stale-attempt",
-            None,
+            Some(CancelReason::Timeout),
             CancelReason::StaleAttempt,
-            "stale_attempt",
+            "timeout",
         ),
     ] {
         let (connection, facts, budget) = seeded_m3(3);

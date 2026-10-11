@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod skills;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;

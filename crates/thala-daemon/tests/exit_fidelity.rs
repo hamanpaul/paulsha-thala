@@ -229,6 +229,22 @@ fn windows_s11_6_wrapper_children_receive_complete_minimal_environment() {
     let launch = common::gate_launch(&runtime, &command);
     common::write_launch(&runtime_dir, &launch).unwrap();
     let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
+    let expected_home = common::canonical_path_for_display(std::path::Path::new(&launch.job_home))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let expected_appdata = common::canonical_path_for_display(
+        &std::path::Path::new(&launch.job_home).join("AppData/Roaming"),
+    )
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
+    let expected_local_appdata = common::canonical_path_for_display(
+        &std::path::Path::new(&launch.job_home).join("AppData/Local"),
+    )
+    .unwrap()
+    .to_string_lossy()
+    .into_owned();
     assert_eq!(terminal.exit_code, Some(0));
     let output = std::fs::read_to_string(runtime_dir.join("stdout.log")).unwrap();
     let fields = output.trim().split('|').collect::<Vec<_>>();
@@ -255,10 +271,10 @@ fn windows_s11_6_wrapper_children_receive_complete_minimal_environment() {
         pathext = fields[4]
     );
     assert_eq!(fields[5], fields[6]);
-    assert_eq!(fields[7], launch.job_home);
-    assert_eq!(fields[8], launch.job_home);
-    assert!(fields[9].starts_with(&launch.job_home));
-    assert!(fields[10].starts_with(&launch.job_home));
+    assert_eq!(fields[7], expected_home);
+    assert_eq!(fields[8], expected_home);
+    assert_eq!(fields[9], expected_appdata);
+    assert_eq!(fields[10], expected_local_appdata);
     for (index, key) in machine_keys.iter().enumerate() {
         let expected = config
             .inherited_env

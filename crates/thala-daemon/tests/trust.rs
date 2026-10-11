@@ -777,9 +777,9 @@ fn c4_1302_worktree_exec_installed_package_loaded_outside_is_history_only() {
 
 #[test]
 fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified() {
-    for (case, source, expected) in [
+    let cases = [
         (
-            "git-child",
+            "git-native-child",
             "import fixture_pkg, subprocess\nsubprocess.run(['git', '--version'], check=True)\n",
             Some(true),
         ),
@@ -788,7 +788,14 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             "import fixture_pkg, os\nos._exit(0)\n",
             Some(false),
         ),
-    ] {
+    ];
+    #[cfg(windows)]
+    let cases = cases.into_iter().chain([(
+        "python-child",
+        "import fixture_pkg, subprocess\nsubprocess.run(['python', '-c', 'pass'], check=True)\n",
+        Some(false),
+    )]);
+    for (case, source, expected) in cases {
         let runtime = common::TestRuntime::new().unwrap();
         let worktree = runtime.repo_dir.clone();
         fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
@@ -803,6 +810,10 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
         config
             .toolchain_executables
             .insert("python3".into(), python.to_string_lossy().into_owned());
+        #[cfg(windows)]
+        config
+            .toolchain_executables
+            .insert("python".into(), python.to_string_lossy().into_owned());
         let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
         let (launch, runtime_dir, _) =
             worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);

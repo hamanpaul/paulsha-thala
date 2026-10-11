@@ -99,6 +99,9 @@ jobs:
             exit 1
           fi
 
+          # Root-mode jobs execute Cargo from the runner's rustup toolchain.
+          # Let the isolated persona UID traverse /home/runner to reach it.
+          sudo chmod o+x "$HOME"
           uid_status=0
           sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty > root-uid.log 2>&1 || uid_status=$?
           trust_status=0

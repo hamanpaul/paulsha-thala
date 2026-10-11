@@ -403,17 +403,8 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
         common::TEST_JOB_UID,
         common::TEST_JOB_GID,
     );
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-
-    let gate_result = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    );
-    let (exit, _, artifacts, _, verified, _) = gate_result.unwrap_or_else(|error| {
+    let (exit, _, artifacts, _, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir).unwrap_or_else(|error| {
         panic!(
             "UID WorktreeExec failed: {error}; worktree {}; entry {}; python {}; runtime {}; baseline {}; artifacts {}; HOME {}",
             common::path_owner_and_mode_for_test(&worktree),

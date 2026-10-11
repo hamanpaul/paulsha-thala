@@ -729,10 +729,14 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
         #[cfg(unix)]
         thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
         let launch_path = runtime_dir.join("launch.json");
-        let mut child = common::wrapper_child_command(&launch_path, &launch, &config, &config_path)
-            .unwrap()
-            .spawn()
-            .unwrap();
+        let helper_stdout_path = runtime_dir.join("wrapper-helper.stdout.log");
+        let helper_stderr_path = runtime_dir.join("wrapper-helper.stderr.log");
+        let mut helper_command =
+            common::wrapper_child_command(&launch_path, &launch, &config, &config_path).unwrap();
+        helper_command
+            .stdout(fs::File::create(&helper_stdout_path).unwrap())
+            .stderr(fs::File::create(&helper_stderr_path).unwrap());
+        let mut child = helper_command.spawn().unwrap();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let runtime_record = loop {
@@ -782,9 +786,11 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
         .unwrap();
         thala_daemon::platform::ProcessTreePort::kill_tree(&port, &runtime_record, 5).unwrap();
         let status = common::wait_for_child(child, std::time::Duration::from_secs(10)).unwrap();
+        let helper_stdout = fs::read_to_string(&helper_stdout_path).unwrap_or_default();
+        let helper_stderr = fs::read_to_string(&helper_stderr_path).unwrap_or_default();
         assert!(
             status.success(),
-            "wrapper helper failed with {status}\n{}",
+            "wrapper helper failed with {status}\nhelper stdout:\n{helper_stdout}\nhelper stderr:\n{helper_stderr}\njob diagnostics:\n{}",
             common::gate_diagnostics(&runtime_dir)
         );
         let terminal: thala_domain::job::TerminalRecord =
@@ -1055,7 +1061,7 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         "THALA_CHILD_PID_FILE".into(),
         pid_file.to_string_lossy().into_owned(),
     );
-    let script = "$ErrorActionPreference='Stop'; Start-Sleep -Milliseconds 500; $child=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -PassThru; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value $child.Id; Start-Sleep -Seconds 30";
+    let script = "$ErrorActionPreference='Stop'; Start-Sleep -Milliseconds 500; $grandchild=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -PassThru; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString()); Start-Sleep -Seconds 30";
     let child = std::process::Command::new(&config.powershell_bin)
         .args([
             "-NoLogo",
@@ -1077,10 +1083,34 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(pid_file.is_file(), "PowerShell did not start its child");
-    let grandchild: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
-    let members = thala_daemon::platform::windows_job::process_ids(&job).unwrap();
-    assert!(members.contains(&child.id()));
-    assert!(members.contains(&grandchild));
+    let pid_record = std::fs::read_to_string(&pid_file).unwrap();
+    let (grandchild, grandchild_parent) = pid_record
+        .split_once('|')
+        .unwrap_or_else(|| panic!("invalid child PID record: {pid_record:?}"));
+    let grandchild: u32 = grandchild.parse().unwrap();
+    let grandchild_parent: u32 = grandchild_parent.parse().unwrap();
+    assert_eq!(
+        grandchild_parent,
+        child.id(),
+        "Start-Process child parent mismatch; job={name}; grandchild_pid={grandchild}; parent_pid={}",
+        child.id()
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let members = loop {
+        let members = thala_daemon::platform::windows_job::process_ids(&job).unwrap();
+        if members.contains(&grandchild) {
+            break members;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "grandchild did not appear in JobObjectBasicProcessIdList; members={members:?}; grandchild_pid={grandchild}; parent_pid={grandchild_parent}; job={name}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(
+        members.contains(&child.id()),
+        "parent missing from JobObjectBasicProcessIdList; members={members:?}; grandchild_pid={grandchild}; parent_pid={grandchild_parent}; job={name}"
+    );
     assert!(members.len() >= 2);
 
     thala_daemon::platform::windows_job::terminate_job_object(&job, 1).unwrap();

@@ -24,7 +24,7 @@ type GateRunResult = (
 );
 type ParsedRequiredEnvironment = (Vec<(String, String)>, Vec<String>);
 const WORKTREE_BOOTSTRAP: &str = r#"
-import importlib.util, json, os, runpy, shutil, sys, traceback
+import importlib.util, json, os, runpy, sys, traceback
 entry = os.path.realpath(sys.argv[1])
 entry_args = sys.argv[2:]
 packages = json.loads(os.environ.get('THALA_GATE_PACKAGES', '[]'))
@@ -47,33 +47,60 @@ def _event_env(value):
         return {os.fsdecode(key): os.fsdecode(item) for key, item in value.items()}
     except Exception:
         return None
+def _env_value(env, key):
+    if os.name == 'nt':
+        for name, value in env.items():
+            if name.casefold() == key.casefold():
+                return value
+        return None
+    return env.get(key)
 def _resolve(value, env, cwd):
     value = _first(value)
     if not value or env is None:
         return None
     if os.path.dirname(value):
-        path = value if os.path.isabs(value) else os.path.join(cwd or os.getcwd(), value)
+        candidates = [value if os.path.isabs(value) else os.path.join(cwd or os.getcwd(), value)]
     else:
         child_cwd = os.path.abspath(cwd or os.getcwd())
         path_entries = []
-        for item in env.get('PATH', '').split(os.pathsep):
+        for item in (_env_value(env, 'PATH') or '').split(os.pathsep):
             item = item or child_cwd
             path_entries.append(item if os.path.isabs(item) else os.path.join(child_cwd, item))
-        path = shutil.which(value, path=os.pathsep.join(path_entries))
-    return os.path.realpath(path) if path else None
+        if os.name == 'nt' and not os.path.splitext(value)[1]:
+            extensions = _env_value(env, 'PATHEXT') or '.COM;.EXE;.BAT;.CMD'
+            suffixes = [suffix.strip() for suffix in extensions.split(';') if suffix.strip()]
+            suffixes = [suffix if suffix.startswith('.') else '.' + suffix for suffix in suffixes]
+            names = [value + suffix for suffix in suffixes]
+        else:
+            names = [value]
+        candidates = [os.path.join(directory, name) for directory in path_entries for name in names]
+    for path in candidates:
+        if os.path.isfile(path) and (os.name == 'nt' or os.access(path, os.X_OK)):
+            return os.path.realpath(path)
+    return None
 def _is_python(value, env=None, cwd=None):
     value = _first(value)
     if not value:
         return True
     base = os.path.basename(value).lower()
-    if base.startswith(('python', 'pypy')):
+    if base.startswith(('python', 'pypy')) or base == 'py.exe':
         return True
     path = _resolve(value, env, cwd)
     if path is None:
         return True
     try:
-        if path == os.path.realpath(sys.executable):
+        if os.path.normcase(path) == os.path.normcase(os.path.realpath(sys.executable)):
             return True
+        if os.name == 'nt':
+            resolved_base = os.path.basename(path).lower()
+            if resolved_base == 'py.exe' or (
+                resolved_base.endswith('.exe')
+                and resolved_base.startswith(('python', 'pythonw', 'pypy'))
+            ):
+                return True
+            with open(path, 'rb') as stream:
+                if stream.read(2) == b'MZ':
+                    return False
         with open(path, 'rb') as stream:
             first = stream.readline(4096).decode('utf-8', 'replace').strip()
         if first.startswith('#!'):

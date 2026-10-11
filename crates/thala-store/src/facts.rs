@@ -1327,8 +1327,7 @@ fn load_launch_pending_jobs(
 ) -> Result<BTreeSet<JobRef>, StoreError> {
     let mut statement = connection.prepare(
         "SELECT job_id, attempt FROM jobs
-         WHERE claim_id = ?1 AND state = 'ready' AND is_current = 1
-           AND launch_pending_seq IS NOT NULL
+         WHERE claim_id = ?1 AND state = 'ready' AND launch_pending_seq IS NOT NULL
          ORDER BY job_id, attempt",
     )?;
     let rows = statement.query_map([claim.as_ref()], |row| {

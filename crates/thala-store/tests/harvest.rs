@@ -307,6 +307,7 @@ fn harvest_job_result_is_idempotent() {
 fn harvest_settle_release_contract_errors_roll_back_all_harvest_rows() {
     for failure in [
         "settle_job",
+        "settlement_key",
         "release_reservation",
         "missing_settle",
         "closed_extra",
@@ -317,6 +318,9 @@ fn harvest_settle_release_contract_errors_roll_back_all_harvest_rows() {
                 job: "different-job".into(),
                 attempt: 1,
             });
+        } else if failure == "settlement_key" {
+            record.settle.as_mut().unwrap().settlement_key =
+                Some(SettlementKey::new("wrong:attempt:settlement"));
         } else if failure == "release_reservation" {
             record.release.as_mut().unwrap().reservation =
                 ReservationId::from("different-reservation");
@@ -377,7 +381,13 @@ fn harvest_applied_accepts_candidate_and_reviewer_evidence() {
         .iter()
         .find(|value| value.id == candidate.id)
         .unwrap();
-    assert!(stored_candidate.accepted.as_ref().unwrap().seq.0 > 0);
+    let result_seq: i64 = connection
+        .query_row(
+            "SELECT result_seq FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
     let stored_evidence = loaded
         .evidence
         .iter()
@@ -391,27 +401,108 @@ fn harvest_applied_accepts_candidate_and_reviewer_evidence() {
             |row| row.get(0),
         )
         .unwrap();
+    assert_eq!(accepted_seq, result_seq + 2);
     assert_eq!(
-        accepted_seq as u64,
-        stored_candidate.accepted.as_ref().unwrap().seq.0
+        stored_candidate.accepted.as_ref().unwrap().seq.0,
+        (result_seq + 2) as u64
     );
 }
 
 #[test]
 fn harvest_candidate_with_failed_check_is_not_accepted() {
-    let (connection, _facts, record, candidate) = launched_reviewer_with_candidate(false);
-    assert_eq!(
-        harvest_job_result(&connection, &record, 20).unwrap(),
-        HarvestOutcome::Collected(ResultAcceptance::Applied)
-    );
-    let accepted: Option<i64> = connection
+    for failed_check in [
+        "commit_exists",
+        "lineage_ok",
+        "within_allowed_scope",
+        "branch_rules_ok",
+        "terminal_collected",
+    ] {
+        let (connection, _facts, mut record, candidate) = launched_reviewer_with_candidate(true);
+        let checks = &mut record
+            .candidate
+            .as_mut()
+            .unwrap()
+            .accepted
+            .as_mut()
+            .unwrap()
+            .checks;
+        match failed_check {
+            "commit_exists" => checks.commit_exists = false,
+            "lineage_ok" => checks.lineage_ok = false,
+            "within_allowed_scope" => checks.within_allowed_scope = false,
+            "branch_rules_ok" => checks.branch_rules_ok = false,
+            "terminal_collected" => checks.terminal_collected = false,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            harvest_job_result(&connection, &record, 20).unwrap(),
+            HarvestOutcome::Collected(ResultAcceptance::Applied),
+            "{failed_check} must independently prevent acceptance"
+        );
+        let accepted: Option<i64> = connection
+            .query_row(
+                "SELECT accepted_seq FROM candidates WHERE candidate_id = ?1",
+                [candidate.id.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(accepted, None, "{failed_check}");
+    }
+}
+
+#[test]
+fn harvest_evidence_database_error_rolls_back_instead_of_becoming_admission_refusal() {
+    let (connection, facts, record, candidate) = launched_reviewer_with_candidate(true);
+    let before: (i64, i64, i64, i64, i64) = connection
         .query_row(
-            "SELECT accepted_seq FROM candidates WHERE candidate_id = ?1",
-            [candidate.id.as_ref()],
-            |row| row.get(0),
+            "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM candidates),
+                    (SELECT count(*) FROM evidence), (SELECT count(*) FROM budget_ledger),
+                    (SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .unwrap();
-    assert_eq!(accepted, None);
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_harvest_evidence BEFORE INSERT ON evidence
+             BEGIN SELECT RAISE(ABORT, 'forced evidence write failure'); END;",
+        )
+        .unwrap();
+    let error = harvest_job_result(&connection, &record, 20).unwrap_err();
+    assert!(error.to_string().contains("forced evidence write failure"));
+    let after: (i64, i64, i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM job_results), (SELECT count(*) FROM candidates),
+                    (SELECT count(*) FROM evidence), (SELECT count(*) FROM budget_ledger),
+                    (SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+            params![record.job.job.as_ref(), record.job.attempt],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(after, before);
+    assert!(
+        !thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+            .unwrap()
+            .candidates
+            .iter()
+            .any(|value| value.id == candidate.id)
+    );
 }
 
 #[test]
@@ -473,6 +564,119 @@ fn harvest_rejects_evidence_not_representable_by_frozen_schema_without_writes() 
             )
             .unwrap();
         assert_eq!(after, (before.0, before.1, before.2, 0));
+    }
+}
+
+#[test]
+fn evidence_representability_matches_frozen_schema_cases() {
+    let a = thala_domain::ids::CandidateId::from("candidate-a");
+    let b = thala_domain::ids::CandidateId::from("candidate-b");
+    let c = thala_domain::ids::CandidateId::from("candidate-c");
+    let ship = ShipCandidateId::from("ship-a");
+    let cases = [
+        (
+            EvidenceSubject::Candidate(a.clone()),
+            EvidenceVerdict::Pass,
+            true,
+        ),
+        (
+            EvidenceSubject::Candidate(a.clone()),
+            EvidenceVerdict::Preferred { winner: a.clone() },
+            false,
+        ),
+        (
+            EvidenceSubject::CandidatePair {
+                left: a.clone(),
+                right: b.clone(),
+            },
+            EvidenceVerdict::Preferred { winner: a.clone() },
+            true,
+        ),
+        (
+            EvidenceSubject::CandidatePair {
+                left: a.clone(),
+                right: b.clone(),
+            },
+            EvidenceVerdict::Preferred { winner: b.clone() },
+            true,
+        ),
+        (
+            EvidenceSubject::CandidatePair {
+                left: a.clone(),
+                right: b.clone(),
+            },
+            EvidenceVerdict::Preferred { winner: c },
+            false,
+        ),
+        (
+            EvidenceSubject::CandidatePair {
+                left: b.clone(),
+                right: a.clone(),
+            },
+            EvidenceVerdict::Preferred { winner: a.clone() },
+            false,
+        ),
+        (
+            EvidenceSubject::CandidatePair {
+                left: a.clone(),
+                right: a.clone(),
+            },
+            EvidenceVerdict::Preferred { winner: a.clone() },
+            false,
+        ),
+        (
+            EvidenceSubject::CandidatePair {
+                left: a.clone(),
+                right: b.clone(),
+            },
+            EvidenceVerdict::Pass,
+            false,
+        ),
+        (
+            EvidenceSubject::ShipCandidate(ship),
+            EvidenceVerdict::Preferred { winner: a },
+            false,
+        ),
+    ];
+    let (connection, facts, record) = launched_job();
+    for (index, (subject, verdict, expected)) in cases.into_iter().enumerate() {
+        let evidence = Evidence {
+            id: thala_domain::ids::EvidenceId::from(format!("representable-{index}")),
+            claim: facts.claim.id.clone(),
+            subject,
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::new(),
+            verdict,
+            origin: record.job.clone(),
+            provenance: Provenance {
+                agent_model: record.result.binding.resolved_agent_model.clone(),
+                persona: thala_domain::persona::Persona::Reviewer,
+                workflow_kind: facts.workflow.kind,
+                candidate_origin: None,
+            },
+            freshness: None,
+            accepted: false,
+        };
+        assert_eq!(
+            thala_store::write::evidence_representable(&evidence),
+            expected,
+            "case {index}"
+        );
+        if !expected && index == 1 {
+            let before: i64 = connection
+                .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+                .unwrap();
+            let error = thala_store::write::insert_evidence(&connection, &evidence).unwrap_err();
+            assert!(
+                matches!(error, thala_store::connection::StoreError::InvalidData(message)
+                if message == "evidence 無法由 M2 schema 表示")
+            );
+            let after: i64 = connection
+                .query_row("SELECT count(*) FROM evidence", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(after, before, "public writer must reject before insertion");
+        }
     }
 }
 

@@ -1,7 +1,11 @@
 mod common;
 
 use common::m3::{dispatch_record, seeded_m3, seeded_m3_with_planner};
-use thala_domain::job::{JobIsolation, RuntimeEnvelope};
+use thala_domain::job::{
+    reconcile_pending_ready, stage_dispatch_holds, DispatchHoldReason, JobIsolation,
+    RuntimeEnvelope,
+};
+use thala_domain::next_step::{NextAction, ReadyJob};
 use thala_domain::persona::Persona;
 use thala_store::facts::{load_ledger, load_slot_usage};
 use thala_store::write::{
@@ -441,10 +445,7 @@ fn dispatch_stage_occupancy_rechecks_pending_currentity_and_exit_evidence() {
             10,
         )
         .unwrap();
-        assert_eq!(
-            loaded.launch_pending_jobs.contains(&first.job.r#ref),
-            !make_noncurrent
-        );
+        assert!(loaded.launch_pending_jobs.contains(&first.job.r#ref));
         let second = dispatch_record(&facts, &budget, &format!("contender-{suffix}"), 1);
         let before = write_counts(&connection);
         assert_eq!(
@@ -488,6 +489,81 @@ fn dispatch_stage_occupancy_rechecks_pending_currentity_and_exit_evidence() {
     assert_eq!(
         dispatch_job(&connection, &second, 8, 13).unwrap(),
         DispatchOutcome::Dispatched
+    );
+}
+
+#[test]
+fn launch_pending_survives_supersede_until_cleared() {
+    let (connection, facts, budget) = seeded_m3(3);
+    let first = dispatch_record(&facts, &budget, "pending-superseded", 1);
+    assert_eq!(
+        dispatch_job(&connection, &first, 8, 10).unwrap(),
+        DispatchOutcome::Dispatched
+    );
+    assert!(begin_launch(&connection, &first.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    supersede_ready_job(&connection, &first.job.r#ref, 11).unwrap();
+
+    let loaded = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &facts.claim.id,
+        "runtime-pending-superseded",
+        12,
+    )
+    .unwrap();
+    assert!(loaded.launch_pending_jobs.contains(&first.job.r#ref));
+    assert_eq!(
+        stage_dispatch_holds(&loaded).get(&first.job.stage),
+        Some(&DispatchHoldReason::ExitUnconfirmed(
+            first.job.r#ref.clone()
+        ))
+    );
+
+    let contender = dispatch_record(&facts, &budget, "pending-contender", 1);
+    assert_eq!(
+        dispatch_job(&connection, &contender, 8, 13).unwrap(),
+        DispatchOutcome::StageOccupied
+    );
+    let ready_action = ReadyJob {
+        stage: contender.job.stage.clone(),
+        persona: contender.job.persona,
+        attempt: contender.job.r#ref.attempt,
+        agent_model: contender.job.agent_model.clone(),
+        input: contender.job.input.clone(),
+        stage_contract_digest: contender.job.stage_contract_digest,
+        estimated_units: contender.estimate.amount,
+    };
+    let action = NextAction::ReadyJob(ready_action.clone());
+    let outcome = reconcile_pending_ready(
+        &loaded,
+        std::slice::from_ref(&action),
+        std::slice::from_ref(&action),
+    );
+    assert!(outcome.dispatch.is_empty());
+    assert_eq!(
+        outcome.held,
+        vec![(
+            first.job.stage.clone(),
+            DispatchHoldReason::ExitUnconfirmed(first.job.r#ref.clone())
+        )]
+    );
+
+    clear_launch_pending(&connection, &first.job.r#ref).unwrap();
+    let cleared = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &facts.claim.id,
+        "runtime-pending-superseded",
+        14,
+    )
+    .unwrap();
+    assert!(stage_dispatch_holds(&cleared).is_empty());
+    assert_eq!(
+        reconcile_pending_ready(
+            &cleared,
+            std::slice::from_ref(&action),
+            std::slice::from_ref(&action),
+        )
+        .dispatch,
+        vec![ready_action]
     );
 }
 
@@ -668,6 +744,58 @@ fn supersede_ready_job_releases_once() {
 }
 
 #[test]
+fn supersede_ready_job_rejects_launched_jobs_without_mutation() {
+    let (connection, facts, budget) = seeded_m3(2);
+    let record = dispatch_record(&facts, &budget, "supersede-launched", 1);
+    dispatch_job(&connection, &record, 8, 10).unwrap();
+    assert!(begin_launch(&connection, &record.job.r#ref, JobIsolation::UidSeparated).unwrap());
+    launch_job(
+        &connection,
+        &record.job.r#ref,
+        &RuntimeEnvelope {
+            runtime_instance_id: "supersede-launched-runtime".into(),
+            pid: 111,
+            process_start_time: 112,
+            process_group_id: 113,
+            nonce: "supersede-launched-nonce".into(),
+        },
+        12,
+    )
+    .unwrap();
+    let before: (String, i64, i64) = connection
+        .query_row(
+            "SELECT state, is_current,
+                    (SELECT count(*) FROM budget_ledger WHERE reservation_id = ?3)
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                record.job.r#ref.job.as_ref(),
+                record.job.r#ref.attempt,
+                record.job.reservation.as_ref()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let error = supersede_ready_job(&connection, &record.job.r#ref, 13).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("supersede_ready_job 只接受 Ready job"));
+    let after: (String, i64, i64) = connection
+        .query_row(
+            "SELECT state, is_current,
+                    (SELECT count(*) FROM budget_ledger WHERE reservation_id = ?3)
+             FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                record.job.r#ref.job.as_ref(),
+                record.job.r#ref.attempt,
+                record.job.reservation.as_ref()
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
 fn load_slot_usage_counts_ready_and_uncollected_launched() {
     let (connection, facts, budget) = seeded_m3(2);
     let launched = dispatch_record(&facts, &budget, "slot-launched", 1);
@@ -707,6 +835,8 @@ fn load_slot_usage_counts_ready_and_uncollected_launched() {
         )
         .unwrap();
     let noncurrent = load_slot_usage(&connection).unwrap();
+    assert_eq!(noncurrent.launched_global, 1);
+    assert_eq!(noncurrent.launched_per_subscription.get("codex"), Some(&1));
     assert_eq!(noncurrent.pending_ready_global, 0);
     assert!(noncurrent.pending_ready_per_subscription.is_empty());
     assert_eq!(noncurrent.reserved_worktrees, 0);

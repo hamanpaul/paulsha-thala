@@ -2,13 +2,14 @@ mod common;
 
 use common::m3::{dispatch_record, seeded_m3};
 use common::seeded;
-use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
-use thala_domain::ids::{ClaimId, JobId, Seq, ShipCandidateId};
+use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionKind, DecisionOrigin};
+use thala_domain::ids::{ClaimId, JobId, Seq, ShipCandidateId, TreeId};
 use thala_domain::job::{JobRef, LaunchRefusal};
 use thala_domain::next_step::{DerivationTrace, NextAction, NextStep, Question, ReconcileSummary};
 use thala_domain::projection::{
     DerivedViewRecord, MonitorCursor, NextStepView, NotificationKind, WorkflowProgress,
 };
+use thala_domain::ship_candidate::MergeStrategy;
 use thala_store::facts::{
     events_after, load_derived_view, load_derived_views, load_doctor_facts, load_launch_refusals,
     load_pending_answer_requests, load_runtime_status,
@@ -272,6 +273,86 @@ fn answer_requests_outcome_written_once() {
     assert_ne!(different_id, new_id);
     let pending = load_pending_answer_requests(&connection, &request.claim).unwrap();
     assert_eq!(pending, vec![(new_id, request), (different_id, different)]);
+}
+
+#[test]
+fn apply_answer_request_persists_approved_final_approval_and_sequence() {
+    let (connection, facts, _) = seeded_m3(2);
+    let source = thala_domain::candidate::Candidate::new(
+        facts.claim.id.clone(),
+        thala_domain::candidate::CandidateIdentity::Git {
+            tree: TreeId::from("approval-source-tree"),
+            base: thala_domain::ids::CommitId::from("approval-source-base"),
+            work_diff: thala_domain::ids::WorkDiffId::from("approval-source-diff"),
+        },
+        facts.spec.version,
+        thala_domain::candidate::Lineage {
+            parent: None,
+            origin: thala_domain::candidate::CandidateOrigin::Imported,
+        },
+        None,
+    );
+    thala_store::write::insert_candidate(&connection, &source).unwrap();
+    let target = thala_domain::ship_candidate::TargetTip {
+        repo: facts.claim.repo.clone(),
+        branch: facts.claim.target_branch.clone(),
+        commit: thala_domain::ids::CommitId::from("T0"),
+    };
+    let ship = thala_domain::ship_candidate::ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        target,
+        MergeStrategy::MergeCommit,
+        TreeId::from("approval-result-tree"),
+        None,
+        Seq(10_000),
+    );
+    thala_store::write::insert_ship_candidate(&connection, &ship).unwrap();
+    let request = AnswerRequest {
+        claim: facts.claim.id.clone(),
+        question: Question::FinalApproval(ship.id.clone()),
+        answer: AnswerRecord::Approve,
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let request_id = request_answer(&connection, &request).unwrap();
+    apply_answer_request(
+        &connection,
+        &request_id,
+        &step_asking(request.question.clone()),
+    )
+    .unwrap();
+
+    let decision_id = thala_domain::ids::DecisionId::from(format!("answer-{request_id}"));
+    let stored: (String, String, i64, String) = connection
+        .query_row(
+            "SELECT d.kind, d.content_json, d.created_seq, a.outcome
+             FROM decisions d JOIN answer_requests a ON a.request_id = ?2
+             WHERE d.decision_id = ?1",
+            rusqlite::params![decision_id.as_ref(), request_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let (processed_seq,): (i64,) = connection
+        .query_row(
+            "SELECT processed_seq FROM answer_requests WHERE request_id = ?1",
+            [&request_id],
+            |row| Ok((row.get(0)?,)),
+        )
+        .unwrap();
+    let kind: DecisionKind = serde_json::from_str(&stored.1).unwrap();
+    let DecisionKind::FinalApproval(content) = kind else {
+        panic!("Approve must persist FinalApproval")
+    };
+    let work_diff = match &source.identity {
+        thala_domain::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        thala_domain::candidate::CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    assert_eq!(stored.0, "final_approval");
+    assert_eq!(stored.2, processed_seq);
+    assert_eq!(stored.3, "applied");
+    assert_eq!(content.work_diff, work_diff);
+    assert_eq!(content.spec_version, facts.spec.version);
+    assert_eq!(content.source_candidate, source.id);
 }
 
 #[test]

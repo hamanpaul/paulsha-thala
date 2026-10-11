@@ -1603,7 +1603,7 @@ fn seeded_resync_operation_with_child(
             commit: thala_domain::ids::CommitId::from("resync-target-T1"),
         }),
         strategy: None,
-        expected_result: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("resynced-tree"))),
         ship_candidate: None,
         candidate: None,
         child_candidate,
@@ -1694,10 +1694,6 @@ fn resync_result_creates_resync_candidate_accepted_by_operation() {
     assert_eq!(operation_row.0, candidate.id.as_ref());
     assert_eq!(operation_row.1, "resynced-tree");
     assert_eq!(operation_row.2, source_work_diff.to_string());
-    assert!(!loaded
-        .candidate_refs
-        .iter()
-        .any(|reference| reference.created_by == operation));
     assert_eq!(
         loaded
             .git_operations
@@ -1870,6 +1866,31 @@ fn archive_operation(
     operation
 }
 
+fn archive_operation_with_tree(
+    connection: &thala_store::connection::Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    source_commit: thala_domain::ids::CommitId,
+    operation_id: &str,
+    expected_tree: TreeId,
+) -> GitOperation {
+    let operation = GitOperation {
+        id: OperationId::from(operation_id),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::Archive,
+        expected_source: Some(source_commit),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(expected_tree)),
+        ship_candidate: None,
+        candidate: None,
+        child_candidate: None,
+        requested_seq: Seq(711),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(connection, &operation).unwrap();
+    operation
+}
+
 fn candidate_ref_record(
     claim: &ClaimId,
     candidate: CandidateId,
@@ -1918,43 +1939,75 @@ fn finish_child_resync(
 #[test]
 fn insert_candidate_ref_rejects_incomplete_resync() {
     let child = expected_resync_child_id();
-    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    let (connection, facts, operation, _) = seeded_resync_operation();
+    finish_child_resync(&connection, &facts, &operation);
+    let ref_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM candidate_refs WHERE created_by = ?1",
+            [operation.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ref_count, 0,
+        "a Resync without child_candidate writes no ref"
+    );
     let error = thala_store::write::insert_candidate_ref(
         &connection,
         &candidate_ref_record(&facts.claim.id, child, operation),
     )
     .unwrap_err();
-    assert!(matches!(error, StoreError::InvalidData(_)));
+    assert!(matches!(error, StoreError::InvalidData(message)
+        if message == "git operation candidate 與 CandidateRefRecord 不一致"));
 }
 
 #[test]
 fn insert_candidate_ref_rejects_resync_child_id_mismatch() {
     let child = expected_resync_child_id();
-    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child));
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
     finish_child_resync(&connection, &facts, &operation);
+    connection
+        .execute_batch(
+            "DROP TRIGGER candidate_refs_no_delete;
+             DELETE FROM candidate_refs WHERE created_by = 'resync-source-candidate';
+             DROP TRIGGER git_operations_result_immutable;
+             DROP TRIGGER git_operations_request_immutable;",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE git_operations SET child_candidate_id = 'wrong-child-id'
+             WHERE operation_id = ?1",
+            [operation.as_ref()],
+        )
+        .unwrap();
     let error = thala_store::write::insert_candidate_ref(
         &connection,
-        &candidate_ref_record(
-            &facts.claim.id,
-            CandidateId::from("different-child-candidate"),
-            operation,
-        ),
+        &candidate_ref_record(&facts.claim.id, child, operation),
     )
     .unwrap_err();
-    assert!(matches!(error, StoreError::InvalidData(_)));
+    assert!(matches!(error, StoreError::InvalidData(message)
+        if message == "git operation candidate 與 CandidateRefRecord 不一致"));
 }
 
 #[test]
 fn insert_candidate_ref_rejects_non_resync_operation() {
     let (connection, facts, _, source_commit) = seeded_resync_operation();
-    let archive = archive_operation(&connection, &facts, source_commit, "archive-ref-not-resync");
+    let archive = archive_operation_with_tree(
+        &connection,
+        &facts,
+        source_commit,
+        "archive-ref-not-resync",
+        TreeId::from("tree-1"),
+    );
     let source = facts.candidates[0].clone();
     let error = thala_store::write::insert_candidate_ref(
         &connection,
         &candidate_ref_record(&facts.claim.id, source.id, archive.id),
     )
     .unwrap_err();
-    assert!(matches!(error, StoreError::InvalidData(_)));
+    assert!(matches!(error, StoreError::InvalidData(message)
+        if message == "git operation candidate 與 CandidateRefRecord 不一致"));
 }
 
 #[test]
@@ -1980,7 +2033,136 @@ fn insert_candidate_ref_rejects_result_candidate_mismatch() {
         &candidate_ref_record(&facts.claim.id, child, operation),
     )
     .unwrap_err();
-    assert!(matches!(error, StoreError::InvalidData(_)));
+    assert!(matches!(error, StoreError::InvalidData(message)
+        if message == "git operation candidate 與 CandidateRefRecord 不一致"));
+}
+
+#[test]
+fn insert_candidate_ref_accepts_matching_successful_resync() {
+    let child = expected_resync_child_id();
+    let (connection, facts, operation, _) = seeded_resync_operation_with_child(Some(child.clone()));
+    finish_child_resync(&connection, &facts, &operation);
+    connection
+        .execute_batch(
+            "DROP TRIGGER candidate_refs_no_delete;
+             DELETE FROM candidate_refs WHERE created_by = 'resync-source-candidate';",
+        )
+        .unwrap();
+    thala_store::write::insert_candidate_ref(
+        &connection,
+        &candidate_ref_record(&facts.claim.id, child.clone(), operation.clone()),
+    )
+    .unwrap();
+    let created_by: String = connection
+        .query_row(
+            "SELECT created_by FROM candidate_refs WHERE candidate_id = ?1",
+            [child.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created_by, operation.as_ref());
+}
+
+#[test]
+fn resync_created_ref_is_a_source_for_later_archive_and_resync() {
+    let child = expected_resync_child_id();
+    let (connection, facts, first_resync, _source_commit) =
+        seeded_resync_operation_with_child(Some(child.clone()));
+    finish_child_resync(&connection, &facts, &first_resync);
+    let first_loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert!(first_loaded
+        .candidate_refs
+        .iter()
+        .any(|reference| { reference.candidate == child && reference.created_by == first_resync }));
+
+    let archive_tree = TreeId::from("archive-from-resync-tree");
+    let archive = archive_operation_with_tree(
+        &connection,
+        &facts,
+        CommitId::from("resynced-source-commit"),
+        "archive-from-resync-ref",
+        archive_tree.clone(),
+    );
+    let work_diff = match &facts.candidates[0].identity {
+        CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
+        CandidateIdentity::Blob { .. } => unreachable!(),
+    };
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &archive.id,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: Some(thala_domain::git_operation::ArchiveReceipt {
+                commit: CommitId::from("archive-from-resync-commit"),
+                tree: archive_tree,
+                work_diff: work_diff.clone(),
+                touched_paths: BTreeSet::from(["src/archive-resync.rs".into()]),
+            }),
+            completed_seq: Seq(10_100),
+        },
+    )
+    .unwrap();
+
+    let second = GitOperation {
+        id: OperationId::from("resync-from-resync-ref"),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::Resync,
+        expected_source: Some(CommitId::from("resynced-source-commit")),
+        expected_target: Some(TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: CommitId::from("resync-target-T2"),
+        }),
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(TreeId::from("resynced-tree-T2"))),
+        ship_candidate: None,
+        candidate: None,
+        child_candidate: None,
+        requested_seq: Seq(10_101),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(&connection, &second).unwrap();
+    thala_store::write::record_git_operation_result(
+        &connection,
+        &second.id,
+        &GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: Some(ResyncReceipt {
+                commit: CommitId::from("resync-from-resync-commit"),
+                tree: TreeId::from("resynced-tree-T2"),
+                work_diff,
+                touched_paths: BTreeSet::from(["src/resync-again.rs".into()]),
+            }),
+            archive: None,
+            completed_seq: Seq(10_102),
+        },
+    )
+    .unwrap();
+    let loaded = load_claim_facts(&connection, &facts.claim.id).unwrap();
+    assert!(loaded
+        .git_operations
+        .iter()
+        .any(|operation| operation.id == archive.id));
+    assert!(loaded
+        .git_operations
+        .iter()
+        .any(|operation| operation.id == second.id));
+    assert!(loaded.candidates.iter().any(|candidate| {
+        candidate
+            .accepted
+            .as_ref()
+            .is_some_and(|accepted| accepted.by_operation.as_ref() == Some(&second.id))
+            && matches!(
+                &candidate.lineage.origin,
+                CandidateOrigin::Resync { new_base, .. }
+                    if new_base == &CommitId::from("resync-target-T2")
+            )
+    }));
 }
 
 #[test]
@@ -2562,6 +2744,37 @@ fn s15_4_every_writer_entry_emits_hint_in_same_transaction() {
                             &connection,
                             &claim,
                             version,
+                            &authorization,
+                        )
+                    },
+                    || {
+                        connection
+                            .query_row(
+                                "SELECT count(*) FROM authorization WHERE claim_id = ?1 AND version = ?2",
+                                rusqlite::params![claim.as_ref(), version],
+                                |row| row.get(0),
+                            )
+                            .unwrap()
+                    },
+                );
+            }),
+        ),
+        (
+            "insert_authorization",
+            Box::new(|| {
+                let (connection, facts) = seeded_facts();
+                let mut authorization = facts.authorization.clone();
+                authorization.version += 1;
+                let version = authorization.version;
+                let claim = facts.claim.id.clone();
+                assert_hint_failure_rolls_back(
+                    &connection,
+                    "next_step_changed",
+                    "next_step_changed",
+                    || {
+                        thala_store::write::insert_authorization(
+                            &connection,
+                            &claim,
                             &authorization,
                         )
                     },

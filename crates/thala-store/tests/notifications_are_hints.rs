@@ -1,5 +1,12 @@
+use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::ids::{Seq, WorktreeId};
+use thala_domain::job::LaunchRefusal;
+mod common;
+
 use thala_domain::next_step::derive_next_step;
+use thala_domain::next_step::Question;
 use thala_domain::ports::DeterministicFallback;
+use thala_domain::projection::{DerivedViewRecord, NextStepView, WorkflowProgress};
 use thala_store::connection::open_in_memory;
 use thala_store::facts::{
     load_claim_facts, load_claim_facts_with_runtime, load_derived_views, load_launch_refusals,
@@ -35,9 +42,64 @@ fn deleting_notifications_does_not_change_derived_next_step() {
 
 #[test]
 fn v7_delete_notifications_leaves_query_unchanged_m3() {
-    let connection = open_in_memory().unwrap();
-    let source = ClaimFactsBuilder::development_m3().build();
-    let facts = write_claim_facts_fixture(&connection, &source).unwrap();
+    let (connection, facts, budget) = common::m3::seeded_m3(2);
+    let dispatch = common::m3::dispatch_record(&facts, &budget, "hint-loader-job", 1);
+    thala_store::write::dispatch_job(&connection, &dispatch, 8, 99).unwrap();
+    let job = dispatch.job.r#ref.clone();
+    thala_store::write::request_answer(
+        &connection,
+        &AnswerRequest {
+            claim: facts.claim.id.clone(),
+            question: Question::FinalApproval("hint-fixture-ship".into()),
+            answer: AnswerRecord::Reject {
+                reason: thala_domain::ids::NonEmptyString::new("fixture").unwrap(),
+            },
+            origin: DecisionOrigin::MainAgentCli,
+        },
+    )
+    .unwrap();
+    thala_store::write::record_launch_refusals(&connection, &job, &[LaunchRefusal::JobNotCurrent])
+        .unwrap();
+    let intent = thala_domain::worktree::WorktreeIntent {
+        id: WorktreeId("wp4-live-loader-fact@1".into()),
+        job,
+        claim: facts.claim.id.clone(),
+        path: "/tmp/wp4-live-loader-fact".into(),
+        branch: None,
+        temp_ref: None,
+    };
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    thala_store::write::persist_derived_view(
+        &connection,
+        &DerivedViewRecord {
+            claim: facts.claim.id.clone(),
+            facts_seq: Seq(1),
+            rendered: NextStepView {
+                actions: vec!["loader fixture".into()],
+            },
+            questions: Vec::new(),
+            progress: WorkflowProgress::Criteria {
+                satisfied: 0,
+                total: 1,
+            },
+            closed: false,
+            derived_unix: 100,
+        },
+    )
+    .unwrap();
+    thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "hint-loader-runtime",
+        100,
+    )
+    .unwrap();
     thala_store::write::insert_notification(
         &connection,
         Some(&facts.claim.id),
@@ -51,6 +113,17 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
         load_pending_answer_requests(&connection, &facts.claim.id).unwrap(),
         load_launch_refusals(&connection, &facts.claim.id).unwrap(),
         load_derived_views(&connection).unwrap(),
+    );
+    assert!(!before.3.is_empty(), "answer request loader is populated");
+    assert!(!before.4.is_empty(), "launch refusal loader is populated");
+    assert!(!before.5.is_empty(), "derived view loader is populated");
+    assert!(
+        before.1.live_worktrees > 0,
+        "live worktree is loaded separately"
+    );
+    assert!(
+        before.2.runtime_instance_id.is_some(),
+        "runtime status loader is populated"
     );
     connection.execute("DELETE FROM notifications", []).unwrap();
     let after = (

@@ -216,6 +216,32 @@ fn process_tree_exits_rejects_null_reason_foreign_instance_and_manual_origin() {
 }
 
 #[test]
+fn scan_freshness_enforces_kind_check_and_observed_not_null() {
+    let conn = seeded();
+    conn.execute(
+        "INSERT INTO scan_freshness(kind, observed_unix) VALUES ('skill_list', 42)",
+        [],
+    )
+    .expect("declared scan kind and timestamp are accepted");
+
+    let bad_kind = conn
+        .execute(
+            "INSERT INTO scan_freshness(kind, observed_unix) VALUES ('quota', 43)",
+            [],
+        )
+        .expect_err("unknown scan kind must be rejected");
+    assert_constraint(&bad_kind, "CHECK constraint failed");
+
+    let missing_observed = conn
+        .execute(
+            "INSERT INTO scan_freshness(kind, observed_unix) VALUES ('skill_list', NULL)",
+            [],
+        )
+        .expect_err("scan freshness requires an observation time");
+    assert_constraint(&missing_observed, "NOT NULL constraint failed");
+}
+
+#[test]
 fn runtime_instances_source_check_accepts_only_declared_values() {
     let conn = seeded();
     let err = conn

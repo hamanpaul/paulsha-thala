@@ -192,10 +192,11 @@ fn direct_job_loaders_follow_state_and_claim_closure() {
         .unwrap();
     assert!(load_launchable_jobs(&connection).unwrap().is_empty());
     assert!(
-        !load_claim_facts_with_runtime(&connection, &facts.claim.id, "pending-runtime", 10)
+        load_claim_facts_with_runtime(&connection, &facts.claim.id, "pending-runtime", 10)
             .unwrap()
             .launch_pending_jobs
-            .contains(&dispatch.job.r#ref)
+            .contains(&dispatch.job.r#ref),
+        "non-current Ready jobs remain launch-pending until cleared"
     );
     connection
         .execute(
@@ -211,6 +212,23 @@ fn direct_job_loaders_follow_state_and_claim_closure() {
         nonce: "direct-loader-nonce".into(),
     };
     launch_job(&connection, &dispatch.job.r#ref, &envelope, 11).unwrap();
+    let launch_pending_seq: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![dispatch.job.r#ref.job.as_ref(), dispatch.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        launch_pending_seq.is_some(),
+        "launch keeps the registration fact"
+    );
+    assert!(
+        !load_claim_facts_with_runtime(&connection, &facts.claim.id, "pending-runtime", 11,)
+            .unwrap()
+            .launch_pending_jobs
+            .contains(&dispatch.job.r#ref)
+    );
     record_process_tree_exit(
         &connection,
         &dispatch.job.r#ref,
@@ -331,6 +349,36 @@ fn record_runtime_instance_refuses_while_previous_instance_jobs_unconfirmed() {
     assert!(error
         .to_string()
         .contains("前一 runtime instance 仍有未確認退出的 job"));
+
+    record_process_tree_exit(
+        &connection,
+        &dispatch.job.r#ref,
+        "old-instance",
+        "tree_exited",
+    )
+    .unwrap();
+    let current = record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "new-instance",
+        14,
+    )
+    .unwrap();
+    assert_ne!(current.runtime_instance_id, "old-instance");
+    assert_eq!(
+        load_runtime_instance(&connection).unwrap(),
+        Some(current),
+        "exit evidence permits replacing the previous runtime instance"
+    );
+}
+
+#[test]
+fn load_claim_facts_with_runtime_rejects_empty_instance() {
+    let (connection, facts, _) = seeded_m3(2);
+    let error = load_claim_facts_with_runtime(&connection, &facts.claim.id, "", 10).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("current runtime instance 不可為空"));
 }
 
 #[test]
@@ -660,8 +708,8 @@ fn f_a13_expired_login_quota_moves_from_waiting_to_unknown_after_reload() {
 #[test]
 fn quota_snapshot_identity_includes_agent_model() {
     let (connection, _facts, _) = seeded_m3(2);
-    for (model, observed) in [("gpt-6-luna", 100), ("gpt-6-astra", 101)] {
-        let quota = SubscriptionAvailability {
+    let quota = |model: &str, observed| {
+        SnapshotBody::Quota(SubscriptionAvailability {
             subscription: "codex".into(),
             agent_model: AgentModel {
                 harness: "codex".into(),
@@ -676,15 +724,68 @@ fn quota_snapshot_identity_includes_agent_model() {
             five_hour_reset_unix: None,
             observed_unix: Some(observed),
             valid_until_unix: Some(500),
-        };
-        assert!(insert_snapshot_if_changed(
-            &connection,
-            SnapshotKind::Quota,
-            SnapshotBody::Quota(quota),
-            observed,
+        })
+    };
+    let a = quota("gpt-6-luna", 100);
+    let b = quota("gpt-6-astra", 101);
+    assert!(insert_snapshot_if_changed(&connection, SnapshotKind::Quota, a.clone(), 100).unwrap());
+    assert!(insert_snapshot_if_changed(&connection, SnapshotKind::Quota, b, 101).unwrap());
+
+    let capability = SnapshotBody::AgentCapability {
+        available: vec![AgentModel {
+            harness: "isolated-harness".into(),
+            model: "isolated-model".into(),
+        }],
+        discovered: Vec::new(),
+    };
+    assert!(insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        capability,
+        102,
+    )
+    .unwrap());
+    let capability_id: String = connection
+        .query_row(
+            "SELECT snapshot_id FROM snapshots WHERE kind = 'agent_capability'
+             ORDER BY observed_seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
         )
-        .unwrap());
-    }
+        .unwrap();
+    isolate_snapshot(
+        &connection,
+        &thala_domain::ids::SnapshotId::from(capability_id),
+        "isolated capability dedup fixture",
+    )
+    .unwrap();
+
+    let skills = SnapshotBody::SkillList(SkillListSnapshot {
+        entries: vec![SkillListEntry {
+            name: "isolated-skill".into(),
+            description: "fixture".into(),
+            digest: thala_domain::digest::Digest::of("isolated-skill"),
+            validation: SkillValidation::Valid,
+        }],
+        scanned_seq: Seq(1),
+    });
+    assert!(insert_snapshot_if_changed(&connection, SnapshotKind::SkillList, skills, 103).unwrap());
+    let skill_id: String = connection
+        .query_row(
+            "SELECT snapshot_id FROM snapshots WHERE kind = 'skill_list'
+             ORDER BY observed_seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    isolate_snapshot(
+        &connection,
+        &thala_domain::ids::SnapshotId::from(skill_id),
+        "isolated skill-list dedup fixture",
+    )
+    .unwrap();
+    assert!(!insert_snapshot_if_changed(&connection, SnapshotKind::Quota, a, 104).unwrap());
+
     let count: i64 = connection
         .query_row(
             "SELECT count(*) FROM snapshots WHERE kind = 'quota'",
@@ -701,8 +802,8 @@ fn isolated_quota_snapshot_does_not_block_same_value_rescan_or_advance_skill_fre
     let quota = SubscriptionAvailability {
         subscription: "codex".into(),
         agent_model: AgentModel {
-            harness: "codex".into(),
-            model: "gpt-6-luna".into(),
+            harness: "wp4-isolated".into(),
+            model: "wp4-isolated-model".into(),
         },
         weekly_remaining_pct: Some(50),
         five_hour_exhausted: false,
@@ -731,6 +832,11 @@ fn isolated_quota_snapshot_does_not_block_same_value_rescan_or_advance_skill_fre
         "malformed quota fixture",
     )
     .unwrap();
+    assert!(!load_runtime_status(&connection, 101)
+        .unwrap()
+        .agents
+        .iter()
+        .any(|agent| agent.agent_model.model == "wp4-isolated-model"));
     assert!(insert_snapshot_if_changed(&connection, SnapshotKind::Quota, body, 101).unwrap());
     let rows: (i64, i64) = connection
         .query_row(

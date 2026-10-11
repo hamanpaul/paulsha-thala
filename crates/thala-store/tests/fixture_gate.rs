@@ -31,7 +31,13 @@ fn collect_rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            if path.file_name().is_some_and(|name| name == "tests") {
+            let is_crate_root_tests = path.file_name().is_some_and(|name| name == "tests")
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name == "crates");
+            if is_crate_root_tests {
                 continue;
             }
             collect_rust_files(&path, files);

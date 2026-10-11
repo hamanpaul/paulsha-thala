@@ -2037,22 +2037,23 @@ pub fn request_job_cancel(
             thala_domain::job::CancelReason::StaleAttempt => "stale_attempt",
         };
         let origin = enum_tag(&intent.origin)?;
-        if !insert_cancel_request_tx(tx, &intent.job, reason, intent.detail.as_str(), &origin)? {
-            return Ok(());
-        }
+        let inserted =
+            insert_cancel_request_tx(tx, &intent.job, reason, intent.detail.as_str(), &origin)?;
         if intent.reason != thala_domain::job::CancelReason::Timeout {
             tx.execute(
                 "UPDATE jobs SET is_current = 0 WHERE job_id = ?1 AND attempt = ?2",
                 params![intent.job.job.as_ref(), intent.job.attempt],
             )?;
         }
-        insert_notification_tx(
-            tx,
-            Some(&ClaimId::from(claim)),
-            NotificationKind::JobCancelRequested,
-            current_facts_seq(tx)?,
-            current_unix_seconds(),
-        )?;
+        if inserted {
+            insert_notification_tx(
+                tx,
+                Some(&ClaimId::from(claim)),
+                NotificationKind::JobCancelRequested,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+        }
         Ok(())
     })
 }
@@ -2685,14 +2686,6 @@ pub(crate) fn record_git_operation_result_tx(
                         .map_err(|error| StoreError::InvalidData(error.to_string()))?,
                     ),
                 );
-                if child_candidate
-                    .as_ref()
-                    .is_some_and(|requested| requested != &candidate.id)
-                {
-                    return Err(StoreError::InvalidData(
-                        "Resync 子代 candidate id 與請求不一致".into(),
-                    ));
-                }
                 insert_candidate_with_touched_paths_tx(
                     tx,
                     &candidate,
@@ -2875,12 +2868,7 @@ pub(crate) fn record_git_operation_result_tx(
         )));
     }
     if operation_kind == "resync" {
-        if let (Some(candidate), Some(child_candidate)) = (result_candidate, child_candidate) {
-            if candidate != child_candidate.as_ref() {
-                return Err(StoreError::InvalidData(
-                    "Resync result candidate 與請求的 child_candidate 不一致".into(),
-                ));
-            }
+        if let (Some(_), Some(child_candidate)) = (result_candidate, child_candidate) {
             let ref_name = format!("refs/thala/candidates/{claim}/{child_candidate}");
             tx.execute(
                 "INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by, recycled_by, retain_until_unix)

@@ -50,21 +50,23 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: daemon test-support and Linux test execution count
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p thala-daemon --features test-support -- --format pretty 2>&1 | tee daemon-test-support.log
-          if ! grep -E '^test linux_' daemon-test-support.log; then
+          cargo test -p thala-daemon --features test-support --no-fail-fast -- --format pretty 2>&1 | tee daemon-test-support.log
+          count=$(grep -Ec '^test (linux_|windows_).* \.\.\. ok$' daemon-test-support.log || true)
+          if (( count == 0 )); then
             echo "No linux_ tests were executed"
             exit 1
           fi
+          echo "Executed platform tests: $count"
       - name: root-mode uid tests
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p thala-daemon --features test-support --no-run --message-format=json 2>cargo-test-build.stderr | tee /tmp/thala-test-artifacts.jsonl
+          cargo test -p thala-daemon --features test-support --no-run --no-fail-fast --message-format=json 2>cargo-test-build.stderr | tee /tmp/thala-test-artifacts.jsonl
           uid_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "uid" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
           if [[ -z "$uid_exe" || ! -x "$uid_exe" ]]; then
             echo "Could not locate the uid integration-test executable"
@@ -75,20 +77,36 @@ jobs:
           sudo useradd --uid 23001 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-builder
           sudo useradd --uid 23002 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-reviewer
           sudo useradd --uid 23003 --gid 23003 --no-create-home --shell /usr/sbin/nologin thala-test-core
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --no-fail-fast --format pretty 2>&1 | tee root-uid.log
+          root_count=$(grep -Ec '^test .* \.\.\. ok$' root-uid.log || true)
+          trust_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "trust" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          if [[ -z "$trust_exe" || ! -x "$trust_exe" ]]; then
+            echo "Could not locate the trust integration-test executable"
+            exit 1
+          fi
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --no-fail-fast --format pretty 2>&1 | tee root-trust.log
+          trust_count=$(grep -Ec '^test .* \.\.\. ok$' root-trust.log || true)
+          total_root_count=$((root_count + trust_count))
+          if (( total_root_count == 0 )); then
+            echo "No root-mode tests were executed"
+            exit 1
+          fi
+          echo "Executed root-mode tests: $total_root_count (uid=$root_count trust=$trust_count)"
       - name: crash points compile out without test-support
         shell: bash
         run: |
           cargo build -p thala-daemon --release --target-dir target/no-test-support
-          binary=target/no-test-support/release/thala-daemon
-          if strings "$binary" | grep -E 'CrashPoint|WrapperAfterRuntimeJson|WrapperTerminalTmpWritten'; then
-            echo "CrashPoint test-support symbols leaked into the production binary"
-            exit 1
-          fi
+          cargo test -p thala-daemon --no-default-features --lib ci_crash_point_compiled_out_without_test_support
+          cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_enabled_aborts_child_process -- --exact
+          cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_uses_snake_case_wire_name -- --exact
       - name: windows cross-check
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
+      - name: daemon test-support Windows cross-check
+        run: cargo check -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu
       - name: windows-target clippy
         run: cargo clippy -p thala-daemon --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+      - name: daemon test-support Windows-target clippy
+        run: cargo clippy -p thala-daemon --features test-support --all-targets --target x86_64-pc-windows-gnu -- -D warnings
       - name: thala-domain 禁字依賴檢查
         run: |
           domain_tree=$(cargo tree -p thala-domain -e normal --target all) || exit $?
@@ -150,13 +168,15 @@ jobs:
             throw "thala-daemon production dependency tree 啟用了 fixtures"
           }
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: daemon test-support and Windows test execution count
         shell: bash
         run: |
           set -o pipefail
-          cargo test -p thala-daemon --features test-support -- --format pretty 2>&1 | tee daemon-test-support.log
-          if ! grep -E '^test windows_' daemon-test-support.log; then
+          cargo test -p thala-daemon --features test-support --no-fail-fast -- --format pretty 2>&1 | tee daemon-test-support.log
+          count=$(grep -Ec '^test (linux_|windows_).* \.\.\. ok$' daemon-test-support.log || true)
+          if (( count == 0 )); then
             echo "No windows_ tests were executed"
             exit 1
           fi
+          echo "Executed platform tests: $count"

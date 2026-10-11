@@ -27,12 +27,15 @@ pub fn write_json_temporary(path: impl AsRef<Path>, value: &impl Serialize) -> i
     fs::create_dir_all(parent)?;
     let temporary = temporary_path(path);
     let bytes = serde_json::to_vec(value).map_err(invalid_data)?;
+    remove_stale_temporary_file(&temporary)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o640);
+        options
+            .mode(0o640)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
     let mut file = options.open(&temporary)?;
     file.write_all(&bytes)?;
@@ -42,14 +45,45 @@ pub fn write_json_temporary(path: impl AsRef<Path>, value: &impl Serialize) -> i
 
 pub fn rename_json_temporary(temporary: &Path, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
-    crate::platform::windows::replace_file_atomic(temporary, target)?;
-    #[cfg(not(windows))]
-    fs::rename(temporary, target)?;
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()
+    {
+        crate::platform::windows::replace_file_atomic(temporary, target)?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        fs::rename(temporary, target)?;
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(temporary, target)?;
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()
+    }
+}
+
+fn remove_stale_temporary_file(path: &Path) -> io::Result<()> {
+    match open_nofollow(path) {
+        Ok(file) => {
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "temporary runtime output is not a regular file",
+                ));
+            }
+            drop(file);
+            fs::remove_file(path)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> io::Result<T> {

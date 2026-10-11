@@ -9,7 +9,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, SetLastError, ERROR_ALREADY_EXISTS, FALSE,
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -21,8 +21,8 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE,
+    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 const BOOT_ID_KEY: &str =
@@ -114,6 +114,29 @@ pub fn assign_current_process(job: &OwnedHandle) -> io::Result<()> {
     }
 }
 
+pub fn assign_process_id(process_id: u32, job: &OwnedHandle) -> io::Result<()> {
+    let process = own_handle(
+        // SAFETY: OpenProcess requests the two rights required for Job Object assignment.
+        unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, process_id) },
+    )?;
+    // SAFETY: process and job are open handles and process has assignment rights.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn current_process_is_in_job(job: &OwnedHandle) -> io::Result<bool> {
+    let mut is_member = FALSE;
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle and `is_member` is writable.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), job.as_raw_handle(), &mut is_member) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(is_member != FALSE)
+    }
+}
+
 /// Mark the open Job Object handle inheritable by processes spawned from this process.
 ///
 /// On Windows, `std::process::Command` creates child processes with handle inheritance
@@ -129,6 +152,16 @@ pub fn make_job_object_handle_inheritable(job: &OwnedHandle) -> io::Result<()> {
             HANDLE_FLAG_INHERIT,
         )
     };
+    if updated == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn make_job_object_handle_noninheritable(job: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: job is an open Job Object handle; this clears only its inherit bit.
+    let updated = unsafe { SetHandleInformation(job.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
     if updated == 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -244,6 +277,50 @@ pub fn process_start_time(process_id: u32) -> io::Result<u64> {
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
+/// Read process creation time only while the process handle is still active.
+pub fn live_process_start_time(process_id: u32) -> io::Result<Option<u64>> {
+    let process = match own_handle(
+        // SAFETY: OpenProcess receives a process ID and requests query and wait access.
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                FALSE,
+                process_id,
+            )
+        },
+    ) {
+        Ok(process) => process,
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 87)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // SAFETY: process is a valid waitable process handle; zero polls without blocking.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+        WAIT_OBJECT_0 => return Ok(None),
+        WAIT_TIMEOUT => {}
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let mut created = windows_sys::Win32::Foundation::FILETIME::default();
+    let mut exited = windows_sys::Win32::Foundation::FILETIME::default();
+    let mut kernel = windows_sys::Win32::Foundation::FILETIME::default();
+    let mut user = windows_sys::Win32::Foundation::FILETIME::default();
+    // SAFETY: process is open for query and each FILETIME output is writable.
+    if unsafe {
+        windows_sys::Win32::System::Threading::GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+    ))
+}
+
 /// Terminate a process by ID and wait until Windows has completed its exit.
 pub fn terminate_process_id(process_id: u32, exit_code: u32) -> io::Result<()> {
     // SAFETY: OpenProcess receives a process ID and requests only termination and wait access.
@@ -263,6 +340,51 @@ pub fn terminate_process_id(process_id: u32, exit_code: u32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Terminate a process only after verifying the same open handle belongs to the supplied job.
+pub fn terminate_job_member(
+    process_id: u32,
+    job: &OwnedHandle,
+    exit_code: u32,
+) -> io::Result<bool> {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    let process = match own_handle(
+        // SAFETY: OpenProcess receives a process ID and requests query, terminate and wait access.
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                FALSE,
+                process_id,
+            )
+        },
+    ) {
+        Ok(process) => process,
+        Err(error) if matches!(error.raw_os_error(), Some(2 | 87)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut is_member = FALSE;
+    // SAFETY: both handles are open and the output bool is writable.
+    if unsafe { IsProcessInJob(process.as_raw_handle(), job.as_raw_handle(), &mut is_member) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if is_member == FALSE {
+        return Ok(false);
+    }
+    // SAFETY: process is the same open handle just proven to belong to job.
+    if unsafe { TerminateProcess(process.as_raw_handle(), exit_code) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(87) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    // SAFETY: process is a valid waitable handle and termination was requested above.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 /// Terminate every process associated with a Job Object.

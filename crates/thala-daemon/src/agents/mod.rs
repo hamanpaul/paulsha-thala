@@ -185,12 +185,13 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         if argv.is_empty() || argv.iter().any(|part| part.contains('{')) {
             return false;
         }
-        for (index, part) in argv.iter().enumerate() {
+        for part in argv {
             let lower = part.to_ascii_lowercase();
+            let normalized = lower.split_once('=').map_or(lower.as_str(), |(key, _)| key);
             if forbidden.contains(&lower.as_str()) || launch_tokens.contains(part) {
                 return false;
             }
-            if index > 0 && !safe_free_argument(part) {
+            if forbidden.contains(&normalized) || !safe_free_argument(part) {
                 return false;
             }
         }
@@ -208,12 +209,30 @@ fn safe_free_argument(argument: &str) -> bool {
     let Some(value) = argument.strip_prefix('-') else {
         return false;
     };
-    let value = value.strip_prefix('-').unwrap_or(value);
+    if value.starts_with('-') {
+        let Some(value) = value.strip_prefix('-') else {
+            return false;
+        };
+        if value.starts_with('-') {
+            return false;
+        }
+        safe_flag_body(value)
+    } else {
+        safe_flag_body(value)
+    }
+}
+
+fn safe_flag_body(value: &str) -> bool {
     let (key, setting) = value.split_once('=').unwrap_or((value, ""));
-    !key.is_empty()
+    let Some(first) = key.chars().next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
         && key
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        && (!value.contains('=') || !setting.is_empty())
+        && !setting.contains('=')
         && setting.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '/' | '-')
         })
@@ -380,8 +399,14 @@ impl AgentPort for FakeAgentAdapter {
             .and_then(|value| value.get("skill_usage_reported"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let observed_agent_model = payload.as_ref().and_then(|value| {
+            value
+                .get("observed_agent_model")
+                .cloned()
+                .and_then(|model| serde_json::from_value::<AgentModel>(model).ok())
+        });
         CollectedFacts {
-            observed_agent_model: None,
+            observed_agent_model,
             payload,
             failure_markers,
             used_skills,

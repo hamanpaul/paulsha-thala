@@ -87,7 +87,9 @@ pub fn job_object_name(launch: &LaunchRecord) -> String {
 /// inheritable handle alive for descendants (the WP3-selected fallback).
 pub fn attach_current_wrapper_to_job(name: &str) -> io::Result<std::os::windows::io::OwnedHandle> {
     let job = windows_job::open_named_job_object(name)?;
-    windows_job::assign_current_process(&job)?;
+    if !windows_job::current_process_is_in_job(&job)? {
+        windows_job::assign_current_process(&job)?;
+    }
     windows_job::make_job_object_handle_inheritable(&job)?;
     Ok(job)
 }
@@ -144,22 +146,36 @@ pub fn reap_job_stragglers(name: &str, grace_secs: u64) -> io::Result<u32> {
         }
         if Instant::now() >= deadline {
             for pid in children {
-                killed.insert(pid);
-                windows_job::terminate_process_id(pid, 1)?;
+                if windows_job::terminate_job_member(pid, &job, 1)? {
+                    killed.insert(pid);
+                }
             }
-            return Ok(killed.len() as u32);
-        }
-        for pid in children {
-            if killed.insert(pid) {
-                windows_job::terminate_process_id(pid, 1)?;
+            let kill_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+            while Instant::now() < kill_deadline {
+                if windows_job::process_ids(&job)?
+                    .into_iter()
+                    .all(|pid| pid == current)
+                {
+                    return Ok(killed.len() as u32);
+                }
+                thread::sleep(Duration::from_millis(20));
             }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Job Object stragglers did not exit after termination",
+            ));
         }
         thread::sleep(Duration::from_millis(20));
     }
 }
 
 impl ProcessTreePort for WindowsProcessTree {
-    fn spawn_wrapper(&self, launch_path: &str, launch: &LaunchRecord) -> Result<u64, LaunchError> {
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        launch: &LaunchRecord,
+    ) -> Result<std::process::Child, LaunchError> {
         let name = job_object_name(launch);
         let job = windows_job::create_named_job_object(&name)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
@@ -174,6 +190,8 @@ impl ProcessTreePort for WindowsProcessTree {
                 "job-wrapper",
                 "--launch",
                 launch_path,
+                "--config",
+                config_path,
                 &format!("--thala-nonce={}", launch.nonce),
             ])
             .env_clear()
@@ -181,41 +199,13 @@ impl ProcessTreePort for WindowsProcessTree {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let mut child = child
+        let child = child
             .spawn()
             .map_err(|error| LaunchError::Spawn(error.to_string()))?;
-        let pid = child.id();
-        let runtime_path = Path::new(launch_path)
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("runtime.json");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Ok(runtime) = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path) {
-                if runtime.envelope.nonce == launch.nonce
-                    && runtime.process_tree == (ProcessTreeRef::JobObject { name: name.clone() })
-                {
-                    drop(job);
-                    return Ok(u64::from(pid));
-                }
-                let _ = windows_job::terminate_job_object(&job, 1);
-                return Err(LaunchError::Platform(
-                    "wrapper runtime record does not match the launched Job Object".into(),
-                ));
-            }
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|error| LaunchError::Platform(error.to_string()))?
-            {
-                return Err(LaunchError::Spawn(format!(
-                    "wrapper exited before runtime.json was written: {status}"
-                )));
-            }
-            if Instant::now() >= deadline {
-                return Err(LaunchError::RuntimeRecordTimeout);
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        windows_job::make_job_object_handle_noninheritable(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        drop(job);
+        Ok(child)
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
@@ -225,42 +215,60 @@ impl ProcessTreePort for WindowsProcessTree {
         let job = match windows_job::open_named_job_object(name) {
             Ok(job) => job,
             Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => {
-                return ProcessFacts {
-                    readable: true,
-                    leader_present: false,
-                    leader_start_time_matches: None,
-                    nonce_matches: None,
-                    tree_member_count: Some(0),
-                }
+                return match windows_job::live_process_start_time(runtime.envelope.pid as u32) {
+                    Ok(Some(start_time)) => ProcessFacts {
+                        readable: true,
+                        leader_present: true,
+                        leader_start_time_matches: Some(
+                            start_time == runtime.envelope.process_start_time,
+                        ),
+                        nonce_matches: Some(false),
+                        tree_member_count: Some(0),
+                    },
+                    Ok(None) => ProcessFacts {
+                        readable: true,
+                        leader_present: false,
+                        leader_start_time_matches: None,
+                        nonce_matches: None,
+                        tree_member_count: Some(0),
+                    },
+                    Err(_) => unreadable_facts(),
+                };
             }
             Err(_) => return unreadable_facts(),
         };
-        let count = windows_job::active_processes(&job).ok();
-        let member = windows_job::process_id_is_in_job(runtime.envelope.pid as u32, &job).ok();
-        let start_time = windows_job::process_start_time(runtime.envelope.pid as u32).ok();
-        if count == Some(0) {
-            drop(job);
-            return match windows_job::open_named_job_object(name) {
-                Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => ProcessFacts {
-                    readable: true,
-                    leader_present: false,
-                    leader_start_time_matches: None,
-                    nonce_matches: None,
-                    tree_member_count: Some(0),
-                },
-                Ok(reopened) if windows_job::active_processes(&reopened).ok() == Some(0) => {
-                    unreadable_facts()
-                }
-                Ok(_) | Err(_) => unreadable_facts(),
-            };
+        let ids = match windows_job::process_ids(&job) {
+            Ok(ids) => ids,
+            Err(_) => return unreadable_facts(),
+        };
+        let active = match windows_job::active_processes(&job) {
+            Ok(active) if active as usize == ids.len() => active,
+            _ => return unreadable_facts(),
+        };
+        let pid = runtime.envelope.pid as u32;
+        let member = ids.contains(&pid);
+        if member && windows_job::process_id_is_in_job(pid, &job).ok() != Some(true) {
+            return unreadable_facts();
         }
+        let start_time = match windows_job::live_process_start_time(pid) {
+            Ok(start_time) => start_time,
+            Err(_) => return unreadable_facts(),
+        };
+        let Some(start_time) = start_time else {
+            return ProcessFacts {
+                readable: true,
+                leader_present: false,
+                leader_start_time_matches: None,
+                nonce_matches: None,
+                tree_member_count: Some(active.saturating_sub(u32::from(member))),
+            };
+        };
         ProcessFacts {
-            readable: count.is_some() && member.is_some(),
-            leader_present: member == Some(true),
-            leader_start_time_matches: start_time
-                .map(|time| time == runtime.envelope.process_start_time),
-            nonce_matches: Some(name.contains(&runtime.envelope.nonce)),
-            tree_member_count: count,
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: Some(start_time == runtime.envelope.process_start_time),
+            nonce_matches: Some(member),
+            tree_member_count: Some(active.saturating_sub(u32::from(member))),
         }
     }
 
@@ -302,12 +310,19 @@ impl ProcessTreePort for WindowsProcessTree {
         };
         let job = windows_job::open_named_job_object(name)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        for pid in windows_job::process_ids(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?
+        let leader = runtime.envelope.pid as u32;
+        let ids = windows_job::process_ids(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        if !ids.contains(&leader)
+            || !windows_job::process_id_is_in_job(leader, &job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?
+            || windows_job::live_process_start_time(leader)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?
+                != Some(runtime.envelope.process_start_time)
         {
-            if pid != runtime.envelope.pid as u32 {
-                let _ = windows_job::terminate_process_id(pid, 1);
-            }
+            return Err(LaunchError::Platform(
+                "wrapper is no longer an authenticated Job Object member; keep for doctor".into(),
+            ));
         }
         let deadline = Instant::now() + Duration::from_secs(grace_secs);
         while Instant::now() < deadline {
@@ -319,18 +334,77 @@ impl ProcessTreePort for WindowsProcessTree {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        windows_job::terminate_job_object(&job, 1)
-            .map_err(|error| LaunchError::Platform(error.to_string()))
+        if windows_job::active_processes(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?
+            > 0
+        {
+            windows_job::terminate_job_object(&job, 1)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+        while Instant::now() < deadline {
+            if windows_job::active_processes(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?
+                == 0
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(LaunchError::Platform(
+            "Job Object members did not exit after termination; keep for doctor".into(),
+        ))
     }
 
-    fn kill_by_nonce(&self, launch: &LaunchRecord, _grace_secs: u64) -> Result<(), LaunchError> {
+    fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
         let job = match windows_job::open_named_job_object(&job_object_name(launch)) {
             Ok(job) => job,
-            Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => return Ok(()),
+            Err(error) if matches!(error.raw_os_error(), Some(2 | 3)) => {
+                return Err(LaunchError::Platform(
+                    "nonce Job Object is absent; keep for doctor".into(),
+                ));
+            }
             Err(error) => return Err(LaunchError::Platform(error.to_string())),
         };
-        windows_job::terminate_job_object(&job, 1)
-            .map_err(|error| LaunchError::Platform(error.to_string()))
+        let members = windows_job::process_ids(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        let active = windows_job::active_processes(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        if active as usize != members.len() {
+            return Err(LaunchError::Platform(
+                "Job Object membership is incomplete; keep for doctor".into(),
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(grace_secs);
+        while Instant::now() < deadline {
+            if windows_job::active_processes(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?
+                == 0
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        if windows_job::active_processes(&job)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?
+            > 0
+        {
+            windows_job::terminate_job_object(&job, 1)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+        while Instant::now() < deadline {
+            if windows_job::active_processes(&job)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?
+                == 0
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Err(LaunchError::Platform(
+            "nonce Job Object members did not exit; keep for doctor".into(),
+        ))
     }
 }
 

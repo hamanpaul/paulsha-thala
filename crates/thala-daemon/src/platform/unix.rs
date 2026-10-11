@@ -1,7 +1,7 @@
 #![cfg(unix)]
 #![allow(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -9,6 +9,123 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "test-support")]
+static TEST_WRAPPER_NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(feature = "test-support")]
+pub fn authorize_test_wrapper_reaper(nonce: &str) {
+    let _ = TEST_WRAPPER_NONCE.set(nonce.to_owned());
+}
+
+/// Run a serializable measurement as the Core UID and return only a complete JSON result.
+pub fn run_as_uid<T>(uid: u32, gid: u32, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let mut descriptors = [-1_i32; 2];
+    // SAFETY: descriptors points to two writable integers for pipe output.
+    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fork has no pointer preconditions; the two descriptors are valid.
+    let child = unsafe { libc::fork() };
+    if child == -1 {
+        let error = io::Error::last_os_error();
+        // SAFETY: both pipe descriptors are owned by this process on fork failure.
+        unsafe {
+            libc::close(descriptors[0]);
+            libc::close(descriptors[1]);
+        }
+        return Err(error);
+    }
+    if child == 0 {
+        // SAFETY: the child closes its unused reader descriptor.
+        unsafe { libc::close(descriptors[0]) };
+        let result = (|| {
+            // SAFETY: setgroups, setgid, and setuid change only this forked child.
+            if unsafe { libc::setgroups(0, std::ptr::null()) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the scalar group ID is supplied by validated daemon configuration.
+            if unsafe { libc::setgid(gid) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the scalar user ID is supplied by validated daemon configuration.
+            if unsafe { libc::setuid(uid) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            operation()
+        })()
+        .map_err(|error| error.to_string());
+        let bytes = serde_json::to_vec(&result).unwrap_or_default();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            // SAFETY: the remaining byte slice is readable and the descriptor is
+            // the valid pipe writer created immediately before fork.
+            let written = unsafe {
+                libc::write(
+                    descriptors[1],
+                    bytes[offset..].as_ptr().cast(),
+                    bytes.len() - offset,
+                )
+            };
+            if written <= 0 {
+                break;
+            }
+            offset += written as usize;
+        }
+        // SAFETY: the child owns its writer descriptor.
+        unsafe {
+            libc::close(descriptors[1]);
+            libc::_exit(0);
+        }
+    }
+
+    // SAFETY: the parent closes its unused writer descriptor.
+    unsafe { libc::close(descriptors[1]) };
+    // SAFETY: the reader descriptor is uniquely owned by this parent.
+    let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+    let mut file = std::fs::File::from(reader);
+    let mut bytes = Vec::new();
+    if let Err(error) = file
+        .by_ref()
+        .take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+    {
+        // SAFETY: this is the exact child returned by fork and may still be blocked writing.
+        unsafe { libc::kill(child as i32, libc::SIGKILL) };
+        let mut status = 0;
+        // SAFETY: waitpid waits for the exact child returned by fork.
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        return Err(error);
+    }
+    if bytes.len() > 64 * 1024 * 1024 {
+        // SAFETY: this is the exact child returned by fork and may still be blocked writing.
+        unsafe { libc::kill(child as i32, libc::SIGKILL) };
+        let mut status = 0;
+        // SAFETY: waitpid waits for the exact child returned by fork.
+        unsafe { libc::waitpid(child, &mut status, 0) };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Core-UID measurement result exceeds 64 MiB",
+        ));
+    }
+    let mut status = 0;
+    // SAFETY: waitpid waits for the exact child returned by fork.
+    if unsafe { libc::waitpid(child, &mut status, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        return Err(io::Error::other("Core-UID measurement process failed"));
+    }
+    let result: Result<T, String> = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    result.map_err(io::Error::other)
+}
 
 use thala_domain::job::{
     inspect_outcome, InspectOutcome, LaunchRecord, ProcessFacts, ProcessTreeRef, RuntimeRecord,
@@ -80,27 +197,184 @@ pub fn install_session_leader(command: &mut Command) {
     }
 }
 
+#[cfg(feature = "test-support")]
 pub fn session_member_count(session_id: u32) -> io::Result<usize> {
-    Ok(session_members(session_id)?.len())
+    Ok(tree_members(session_id, session_id)?.len())
 }
 
-pub fn kill_session(session_id: u32, grace_secs: u64) -> io::Result<()> {
-    terminate_session_members(session_id, None, grace_secs)
+#[cfg(feature = "test-support")]
+pub fn kill_session(session_id: u32, nonce: &str, grace_secs: u64) -> io::Result<()> {
+    let identity = read_identity(session_id)?
+        .filter(|identity| identity.session == session_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session leader is absent"))?;
+    if !process_has_nonce(session_id, nonce)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "session leader nonce does not match",
+        ));
+    }
+    terminate_confirmed_tree(identity, nonce, grace_secs, true)?;
+    Ok(())
 }
 
-pub fn reap_current_session_stragglers(grace_secs: u64) -> io::Result<u32> {
+#[cfg(feature = "test-support")]
+pub fn kill_test_process_group(group_id: u32) -> io::Result<()> {
+    // SAFETY: this test-only helper receives the isolated process group created
+    // by spawn_in_new_session and signals the group, never an individual PID.
+    if unsafe { libc::kill(-(group_id as i32), libc::SIGKILL) } == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn kill_test_session(session_id: u32, grace_secs: u64) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    loop {
+        for member in tree_members(session_id, session_id)? {
+            let Some(current) = read_identity(member.pid)? else {
+                continue;
+            };
+            if current != member || member.session != session_id {
+                continue;
+            }
+            // SAFETY: PID/start time/session were revalidated for this isolated test session.
+            if unsafe { libc::kill(member.pid as i32, libc::SIGKILL) } == -1 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+        }
+        if tree_members(session_id, session_id)?.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "test process session did not become empty",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn reap_current_session_stragglers(launch: &LaunchRecord, grace_secs: u64) -> io::Result<u32> {
     // SAFETY: getpid has no preconditions.
     let current = unsafe { libc::getpid() as u32 };
-    let count = session_members(current)?
-        .into_iter()
-        .filter(|(pid, _)| *pid != current)
-        .count() as u32;
-    terminate_session_members(current, Some(current), grace_secs)?;
-    for pid in session_zombie_children(current)? {
-        // SAFETY: waitpid names only this session's zombie child adopted by the wrapper.
-        let _ = unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) };
+    let wrapper_identity = read_identity(current)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "wrapper identity is absent"))?;
+    let invocation_matches = process_is_wrapper(current, &launch.nonce)?;
+    #[cfg(feature = "test-support")]
+    // A child integration-test process cannot carry production wrapper argv;
+    // require an exact nonce marker and fresh session-leader identity instead.
+    let test_wrapper_matches = TEST_WRAPPER_NONCE
+        .get()
+        .is_some_and(|nonce| nonce == &launch.nonce);
+    #[cfg(not(feature = "test-support"))]
+    let test_wrapper_matches = false;
+    if !invocation_matches && !test_wrapper_matches {
+        return Ok(0);
     }
-    Ok(count)
+    if wrapper_identity.session != current || wrapper_identity.pgrp != current {
+        return Ok(0);
+    }
+    let grace_deadline = Instant::now() + Duration::from_secs(grace_secs);
+    loop {
+        reap_adopted_children(current)?;
+        if tree_members(current, current)?.is_empty() {
+            return Ok(0);
+        }
+        if Instant::now() >= grace_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let identity = read_identity(current)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "wrapper identity is absent"))?;
+    let nonce_matches = process_has_nonce(current, &launch.nonce)?;
+    #[cfg(not(feature = "test-support"))]
+    if !nonce_matches {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "wrapper nonce does not match launch record",
+        ));
+    }
+    #[cfg(feature = "test-support")]
+    if !nonce_matches && identity.session == current && !test_wrapper_matches {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "session leader nonce does not match launch record",
+        ));
+    }
+    reap_session_descendants(current, identity, &launch.nonce, grace_secs, nonce_matches)
+}
+
+fn reap_session_descendants(
+    wrapper_pid: u32,
+    identity: ProcIdentity,
+    nonce: &str,
+    grace_secs: u64,
+    require_nonce: bool,
+) -> io::Result<u32> {
+    let mut killed = BTreeSet::new();
+    killed.extend(signal_tree(identity, nonce, libc::SIGTERM, require_nonce)?);
+    let term_deadline = Instant::now() + Duration::from_secs(grace_secs);
+    while Instant::now() < term_deadline {
+        reap_adopted_children(wrapper_pid)?;
+        if tree_members(wrapper_pid, identity.session)?.is_empty() {
+            return Ok(killed.len() as u32);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    killed.extend(signal_tree(identity, nonce, libc::SIGKILL, require_nonce)?);
+    let kill_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    loop {
+        reap_adopted_children(wrapper_pid)?;
+        if tree_members(wrapper_pid, identity.session)?.is_empty() {
+            return Ok(killed.len() as u32);
+        }
+        if Instant::now() >= kill_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "straggler process tree did not become empty after SIGKILL",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn reap_test_wrapper_stragglers(
+    wrapper_pid: u32,
+    nonce: &str,
+    grace_secs: u64,
+) -> io::Result<u32> {
+    let identity = read_identity(wrapper_pid)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "test wrapper is absent"))?;
+    if identity.session != wrapper_pid
+        || identity.pgrp != wrapper_pid
+        || !process_is_wrapper(wrapper_pid, nonce)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "test process is not the named session wrapper",
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(grace_secs);
+    loop {
+        reap_adopted_children(wrapper_pid)?;
+        if tree_members(wrapper_pid, wrapper_pid)?.is_empty() {
+            return Ok(0);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    reap_session_descendants(wrapper_pid, identity, nonce, grace_secs, true)
 }
 
 pub fn process_start_time(pid: u32) -> io::Result<u64> {
@@ -123,6 +397,14 @@ struct ProcStat {
     zombie: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ProcIdentity {
+    pid: u32,
+    start_time: u64,
+    pgrp: u32,
+    session: u32,
+}
+
 fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     let close = line.rfind(')')?;
     let fields = line
@@ -139,10 +421,27 @@ fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     })
 }
 
-fn session_zombie_children(session_id: u32) -> io::Result<Vec<u32>> {
-    // SAFETY: getpid has no preconditions.
-    let current = unsafe { libc::getpid() as u32 };
-    let mut children = Vec::new();
+fn read_identity(pid: u32) -> io::Result<Option<ProcIdentity>> {
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let parsed = parse_proc_stat(&stat)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
+    if parsed.zombie {
+        return Ok(None);
+    }
+    Ok(Some(ProcIdentity {
+        pid,
+        start_time: parsed.start_time,
+        pgrp: parsed.pgrp,
+        session: parsed.session,
+    }))
+}
+
+fn process_map() -> io::Result<BTreeMap<u32, ProcStat>> {
+    let mut processes = BTreeMap::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry
@@ -152,92 +451,177 @@ fn session_zombie_children(session_id: u32) -> io::Result<Vec<u32>> {
         else {
             continue;
         };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        if parse_proc_stat(&stat).is_some_and(|record| {
-            record.session == session_id && record.parent_pid == current && record.zombie
-        }) {
-            children.push(pid);
-        }
-    }
-    Ok(children)
-}
-
-fn session_members(session_id: u32) -> io::Result<Vec<(u32, u32)>> {
-    let mut members = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
         let stat = match fs::read_to_string(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
             Err(error) => return Err(error),
         };
-        if let Some(parsed) = parse_proc_stat(&stat) {
-            if parsed.session == session_id && !parsed.zombie {
-                members.push((pid, parsed.pgrp));
-            }
-        }
+        let parsed = parse_proc_stat(&stat)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
+        processes.insert(pid, parsed);
     }
-    Ok(members)
+    Ok(processes)
 }
 
-fn terminate_session_members(
-    session_id: u32,
-    keep_pid: Option<u32>,
-    grace_secs: u64,
-) -> io::Result<()> {
-    signal_session_members(session_id, keep_pid, libc::SIGTERM)?;
-    let deadline = Instant::now() + Duration::from_secs(grace_secs);
+/// Live members are session members plus every descendant adopted by the wrapper,
+/// even after that descendant creates a new session. The wrapper itself is excluded.
+fn tree_members(wrapper_pid: u32, session_id: u32) -> io::Result<Vec<ProcIdentity>> {
+    let processes = process_map()?;
+    let mut descendants = BTreeSet::from([wrapper_pid]);
     loop {
-        let remaining = session_members(session_id)?
-            .into_iter()
-            .filter(|(pid, _)| Some(*pid) != keep_pid)
-            .collect::<Vec<_>>();
-        if remaining.is_empty() || Instant::now() >= deadline {
-            if !remaining.is_empty() {
-                signal_session_members(session_id, keep_pid, libc::SIGKILL)?;
+        let before = descendants.len();
+        for (&pid, stat) in &processes {
+            if descendants.contains(&stat.parent_pid) {
+                descendants.insert(pid);
             }
-            return Ok(());
         }
-        thread::sleep(Duration::from_millis(20));
+        if before == descendants.len() {
+            break;
+        }
     }
+    Ok(processes
+        .into_iter()
+        .filter(|(pid, stat)| {
+            *pid != wrapper_pid
+                && !stat.zombie
+                && (stat.session == session_id || descendants.contains(pid))
+        })
+        .map(|(pid, stat)| ProcIdentity {
+            pid,
+            start_time: stat.start_time,
+            pgrp: stat.pgrp,
+            session: stat.session,
+        })
+        .collect())
 }
 
-fn signal_session_members(session_id: u32, keep_pid: Option<u32>, signal: i32) -> io::Result<()> {
-    let members = session_members(session_id)?;
-    let mut groups = BTreeSet::new();
-    for (pid, pgrp) in members {
-        if Some(pid) == keep_pid {
+fn process_has_nonce(pid: u32, nonce: &str) -> io::Result<bool> {
+    let bytes = match fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(bytes.split(|byte| *byte == 0).any(|argument| {
+        argument
+            .strip_prefix(b"--thala-nonce=")
+            .is_some_and(|value| value == nonce.as_bytes())
+    }))
+}
+
+fn find_nonce_process(nonce: &str) -> io::Result<Option<ProcIdentity>> {
+    let processes = process_map()?;
+    let mut found = None;
+    for (&pid, stat) in &processes {
+        if stat.zombie || !process_has_nonce(pid, nonce)? {
             continue;
         }
-        if keep_pid == Some(pgrp) {
-            // The wrapper and ordinary children share a process group. Signal
-            // those children by PID so TERM/KILL cannot take the wrapper down
-            // before it writes terminal.json.
-            // SAFETY: PID was just observed as a live member of the target session.
-            if unsafe { libc::kill(pid as i32, signal) } == -1 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error);
-                }
-            }
-        } else {
-            groups.insert(pgrp);
+        let identity = ProcIdentity {
+            pid,
+            start_time: stat.start_time,
+            pgrp: stat.pgrp,
+            session: stat.session,
+        };
+        if found.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nonce matched more than one process",
+            ));
         }
+        found = Some(identity);
     }
-    for group in groups {
-        // SAFETY: this process group was observed in the target session.
-        if unsafe { libc::kill(-(group as i32), signal) } == -1 {
+    Ok(found)
+}
+
+fn wrapper_still_matches(
+    identity: ProcIdentity,
+    nonce: &str,
+    require_nonce: bool,
+) -> io::Result<()> {
+    let current = read_identity(identity.pid)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "wrapper process is absent"))?;
+    if current != identity || (require_nonce && !process_has_nonce(identity.pid, nonce)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "wrapper identity no longer matches launch record",
+        ));
+    }
+    Ok(())
+}
+
+fn signal_tree(
+    wrapper: ProcIdentity,
+    nonce: &str,
+    signal: i32,
+    require_nonce: bool,
+) -> io::Result<BTreeSet<ProcIdentity>> {
+    wrapper_still_matches(wrapper, nonce, require_nonce)?;
+    let snapshot = tree_members(wrapper.pid, wrapper.session)?;
+    let mut signalled = BTreeSet::new();
+    for member in snapshot {
+        // The wrapper may exit naturally when its last child receives SIGTERM.
+        // Authenticate the wrapper before taking this snapshot, then validate
+        // each exact PID/start-time/session tuple before signalling it. This
+        // avoids both requiring a still-live leader and chasing new members.
+        let Some(current) = read_identity(member.pid)? else {
+            continue;
+        };
+        if current != member {
+            continue;
+        }
+        // SAFETY: the wrapper authenticated this exact tree snapshot and the
+        // target PID/start time/session still match the captured identity.
+        if unsafe { libc::kill(member.pid as i32, signal) } == -1 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        } else {
+            signalled.insert(member);
+        }
+    }
+    Ok(signalled)
+}
+
+fn signal_wrapper(
+    wrapper: ProcIdentity,
+    nonce: &str,
+    signal: i32,
+    require_nonce: bool,
+) -> io::Result<bool> {
+    if let Err(error) = wrapper_still_matches(wrapper, nonce, require_nonce) {
+        // A child can exit and make the wrapper finish naturally between tree
+        // cleanup and this final leader signal. Treat a confirmed absent PID as
+        // already stopped; any live but mismatched process remains fail-closed.
+        if read_identity(wrapper.pid)?.is_none() {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    // SAFETY: wrapper PID, start time, and nonce were revalidated immediately above.
+    if unsafe { libc::kill(wrapper.pid as i32, signal) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(true)
+    }
+}
+
+fn reap_adopted_children(wrapper_pid: u32) -> io::Result<()> {
+    let processes = process_map()?;
+    for (&pid, stat) in &processes {
+        if stat.parent_pid != wrapper_pid || !stat.zombie {
+            continue;
+        }
+        let mut status = 0;
+        // SAFETY: this PID is a zombie direct child adopted by this wrapper.
+        let waited = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+        if waited == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ECHILD) {
                 return Err(error);
             }
         }
@@ -245,26 +629,85 @@ fn signal_session_members(session_id: u32, keep_pid: Option<u32>, signal: i32) -
     Ok(())
 }
 
-fn process_has_nonce(pid: u32, nonce: &str) -> Option<bool> {
-    let bytes = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    Some(bytes.split(|byte| *byte == 0).any(|argument| {
-        argument == nonce.as_bytes()
-            || argument
-                .strip_prefix(b"--thala-nonce=")
-                .is_some_and(|value| value == nonce.as_bytes())
-    }))
+fn terminate_confirmed_tree(
+    wrapper: ProcIdentity,
+    nonce: &str,
+    grace_secs: u64,
+    require_nonce: bool,
+) -> io::Result<BTreeSet<ProcIdentity>> {
+    let mut killed = BTreeSet::new();
+    killed.extend(signal_tree(wrapper, nonce, libc::SIGTERM, require_nonce)?);
+    let term_deadline = Instant::now() + Duration::from_secs(grace_secs);
+    loop {
+        if tree_members(wrapper.pid, wrapper.session)?.is_empty() {
+            break;
+        }
+        if Instant::now() >= term_deadline {
+            killed.extend(signal_tree(wrapper, nonce, libc::SIGKILL, require_nonce)?);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let descendants_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    while !tree_members(wrapper.pid, wrapper.session)?.is_empty() {
+        if Instant::now() >= descendants_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "descendant tree did not become empty after SIGKILL",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Signal the verified leader only after its descendants are gone.
+    if signal_wrapper(wrapper, nonce, libc::SIGTERM, require_nonce)? {
+        killed.insert(wrapper);
+    }
+    let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    while read_identity(wrapper.pid)?.is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if read_identity(wrapper.pid)?.is_some()
+        && signal_wrapper(wrapper, nonce, libc::SIGKILL, require_nonce)?
+    {
+        killed.insert(wrapper);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    loop {
+        if read_identity(wrapper.pid)?.is_none()
+            && tree_members(wrapper.pid, wrapper.session)?.is_empty()
+        {
+            return Ok(killed);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process tree did not become empty after termination",
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
-fn find_nonce_process(nonce: &str) -> Option<(u32, u32)> {
-    fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
-        let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
-        if process_has_nonce(pid, nonce) != Some(true) {
-            return None;
-        }
-        let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
-        let parsed = parse_proc_stat(&stat)?;
-        Some((pid, parsed.session))
-    })
+fn process_is_wrapper(pid: u32, nonce: &str) -> io::Result<bool> {
+    let bytes = match fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let arguments = bytes
+        .split(|byte| *byte == 0)
+        .filter(|argument| !argument.is_empty())
+        .collect::<Vec<_>>();
+    Ok(arguments.iter().any(|argument| *argument == b"job-wrapper")
+        && arguments.iter().any(|argument| *argument == b"--launch")
+        && arguments.iter().any(|argument| {
+            argument
+                .strip_prefix(b"--thala-nonce=")
+                .is_some_and(|value| value == nonce.as_bytes())
+        }))
 }
 
 struct UnixProcessTree;
@@ -274,7 +717,12 @@ pub fn process_tree_port() -> impl ProcessTreePort {
 }
 
 impl ProcessTreePort for UnixProcessTree {
-    fn spawn_wrapper(&self, launch_path: &str, launch: &LaunchRecord) -> Result<u64, LaunchError> {
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        launch: &LaunchRecord,
+    ) -> Result<Child, LaunchError> {
         let executable =
             current_executable_path().map_err(|error| LaunchError::Platform(error.to_string()))?;
         let mut command = Command::new(executable);
@@ -283,6 +731,8 @@ impl ProcessTreePort for UnixProcessTree {
                 "job-wrapper",
                 "--launch",
                 launch_path,
+                "--config",
+                config_path,
                 &format!("--thala-nonce={}", launch.nonce),
             ])
             .env_clear()
@@ -291,10 +741,9 @@ impl ProcessTreePort for UnixProcessTree {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         install_session_leader(&mut command);
-        let child = command
+        command
             .spawn()
-            .map_err(|error| LaunchError::Spawn(error.to_string()))?;
-        Ok(child.id() as u64)
+            .map_err(|error| LaunchError::Spawn(error.to_string()))
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
@@ -302,28 +751,35 @@ impl ProcessTreePort for UnixProcessTree {
             return unreadable_facts();
         };
         let pid = runtime.envelope.pid as u32;
-        let leader = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| parse_proc_stat(&stat));
-        let count = session_member_count(pgid as u32)
-            .ok()
-            .map(|count| count as u32);
+        let count = match tree_members(pid, pgid as u32) {
+            Ok(members) => Some(members.len() as u32),
+            Err(_) => return unreadable_facts(),
+        };
+        let leader = match read_identity(pid) {
+            Ok(leader) => leader,
+            Err(_) => return unreadable_facts(),
+        };
         let Some(leader) = leader else {
             return ProcessFacts {
-                readable: count.is_some(),
+                readable: true,
                 leader_present: false,
                 leader_start_time_matches: None,
                 nonce_matches: None,
                 tree_member_count: count,
             };
         };
+        let nonce_matches = match process_has_nonce(pid, &runtime.envelope.nonce) {
+            Ok(matches) => Some(matches),
+            Err(_) => return unreadable_facts(),
+        };
         ProcessFacts {
-            readable: count.is_some(),
+            readable: true,
             leader_present: true,
             leader_start_time_matches: Some(
-                leader.start_time == runtime.envelope.process_start_time,
+                leader.start_time == runtime.envelope.process_start_time
+                    && leader.session == pgid as u32,
             ),
-            nonce_matches: process_has_nonce(pid, &runtime.envelope.nonce),
+            nonce_matches,
             tree_member_count: count,
         }
     }
@@ -332,7 +788,9 @@ impl ProcessTreePort for UnixProcessTree {
         if nonce != launch.nonce {
             return Some(false);
         }
-        Some(find_nonce_process(nonce).is_some())
+        find_nonce_process(nonce)
+            .ok()
+            .map(|identity| identity.is_some())
     }
 
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
@@ -341,58 +799,58 @@ impl ProcessTreePort for UnixProcessTree {
                 "process tree is not confirmed alive".into(),
             ));
         }
+        let pid = runtime.envelope.pid as u32;
         let ProcessTreeRef::ProcessGroup { pgid } = runtime.process_tree else {
             return Err(LaunchError::Platform(
                 "runtime process tree is not a process group".into(),
             ));
         };
-        terminate_session_members(pgid as u32, Some(runtime.envelope.pid as u32), grace_secs)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        let leader = runtime.envelope.pid as i32;
-        let deadline = Instant::now() + Duration::from_secs(grace_secs);
-        while Instant::now() < deadline {
-            if !session_members(pgid as u32)
+        if pid != pgid as u32 {
+            return Err(LaunchError::Platform(
+                "wrapper PID and process group do not match".into(),
+            ));
+        }
+        let identity = read_identity(pid)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?
+            .ok_or_else(|| {
+                LaunchError::Platform("wrapper leader is absent; keep for doctor".into())
+            })?;
+        if identity.start_time != runtime.envelope.process_start_time
+            || identity.pgrp != pid
+            || identity.session != pid
+            || !process_is_wrapper(pid, &runtime.envelope.nonce)
                 .map_err(|error| LaunchError::Platform(error.to_string()))?
-                .iter()
-                .any(|(pid, _)| *pid == leader as u32)
-            {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(20));
+        {
+            return Err(LaunchError::Platform(
+                "wrapper identity is not confirmed; keep for doctor".into(),
+            ));
         }
-        // SAFETY: the process start time is checked again to avoid signalling a reused PID.
-        if process_start_time(leader as u32).ok() == Some(runtime.envelope.process_start_time) {
-            // SAFETY: PID identity was revalidated immediately above.
-            if unsafe { libc::kill(leader, libc::SIGTERM) } == -1 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(LaunchError::Platform(error.to_string()));
-                }
-            }
-            let deadline = Instant::now() + Duration::from_millis(200);
-            while Instant::now() < deadline {
-                if !session_members(pgid as u32)
-                    .map_err(|error| LaunchError::Platform(error.to_string()))?
-                    .iter()
-                    .any(|(pid, _)| *pid == leader as u32)
-                {
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            if process_start_time(leader as u32).ok() == Some(runtime.envelope.process_start_time) {
-                // SAFETY: identity was rechecked immediately before the signal.
-                let _ = unsafe { libc::kill(leader, libc::SIGKILL) };
-            }
-        }
+        terminate_confirmed_tree(identity, &runtime.envelope.nonce, grace_secs, true)
+            .map_err(|error| LaunchError::Platform(error.to_string()))?;
         Ok(())
     }
 
     fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
-        let Some((_, session)) = find_nonce_process(&launch.nonce) else {
-            return Ok(());
+        let identity = find_nonce_process(&launch.nonce).map_err(|error| {
+            LaunchError::Platform(format!(
+                "nonce scan is unreadable; keep for doctor: {error}"
+            ))
+        })?;
+        let Some(identity) = identity else {
+            return Err(LaunchError::Platform(
+                "nonce wrapper is absent or unprovable; keep for doctor".into(),
+            ));
         };
-        terminate_session_members(session, None, grace_secs)
+        if identity.pgrp != identity.pid
+            || identity.session != identity.pid
+            || !process_is_wrapper(identity.pid, &launch.nonce)
+                .map_err(|error| LaunchError::Platform(error.to_string()))?
+        {
+            return Err(LaunchError::Platform(
+                "nonce process is not a confirmed wrapper; keep for doctor".into(),
+            ));
+        }
+        terminate_confirmed_tree(identity, &launch.nonce, grace_secs, true)
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
         Ok(())
     }

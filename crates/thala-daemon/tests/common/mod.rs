@@ -19,8 +19,8 @@ use thala_domain::skill::SkillFileFacts;
 
 pub(super) const TEST_JOB_UID: u32 = 23_001;
 pub(super) const TEST_JOB_GID: u32 = 23_004;
-const TEST_CORE_UID: u32 = 23_003;
-const TEST_CORE_GID: u32 = 23_003;
+pub(super) const TEST_CORE_UID: u32 = 23_003;
+pub(super) const TEST_CORE_GID: u32 = 23_003;
 
 pub struct TestRuntime {
     pub root: TempDir,
@@ -29,6 +29,91 @@ pub struct TestRuntime {
     pub fake_harness_dir: PathBuf,
     pub empty_git_config: PathBuf,
     pub xdg_config_dir: PathBuf,
+}
+
+pub(super) fn find_executable(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let suffixes = if cfg!(windows) {
+        let path_ext = std::env::var_os("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+        let mut values = vec![String::new()];
+        values.extend(
+            path_ext
+                .to_string_lossy()
+                .split(';')
+                .filter(|suffix| !suffix.is_empty())
+                .map(str::to_owned),
+        );
+        values
+    } else {
+        vec![String::new()]
+    };
+    for directory in std::env::split_paths(&path) {
+        for suffix in &suffixes {
+            let candidate = directory.join(format!("{name}{suffix}"));
+            let Ok(metadata) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn wrapper_args(launch_path: &Path, nonce: &str) -> Vec<String> {
+    vec![
+        "job-wrapper".into(),
+        "--launch".into(),
+        launch_path.to_string_lossy().into_owned(),
+        "--config".into(),
+        "test-daemon-config.json".into(),
+        format!("--thala-nonce={nonce}"),
+    ]
+}
+
+pub fn run_wrapper(
+    launch_path: impl AsRef<Path>,
+    config: &thala_daemon::config::DaemonConfig,
+) -> io::Result<thala_domain::job::TerminalRecord> {
+    let launch_path = launch_path.as_ref();
+    let launch: LaunchRecord = thala_daemon::envelope_io::read_json(launch_path)?;
+    let args = wrapper_args(launch_path, &launch.nonce);
+    #[cfg(windows)]
+    let job = {
+        let job = thala_daemon::platform::windows_job::create_named_job_object(
+            &thala_daemon::platform::windows::job_object_name(&launch),
+        )?;
+        thala_daemon::platform::windows_job::assign_current_process(&job)?;
+        job
+    };
+    let result = thala_daemon::wrapper::run_wrapper(launch_path, config, &args);
+    #[cfg(windows)]
+    drop(job);
+    result
+}
+
+fn minimal_system_path() -> String {
+    #[cfg(unix)]
+    {
+        "/usr/bin:/bin".into()
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        Path::new(&root)
+            .join("System32")
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 impl TestRuntime {
@@ -173,19 +258,20 @@ impl TestRuntime {
                 destination,
             ));
         }
-        let separator = if cfg!(windows) { ";" } else { ":" };
-        let system_path = if cfg!(windows) {
-            std::env::var("SystemRoot")
-                .map(|root| {
-                    Path::new(&root)
-                        .join("System32")
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .unwrap_or_else(|_| r"C:\Windows\System32".into())
-        } else {
-            "/usr/bin:/bin".into()
-        };
+        let mut path_entries = vec![self.fake_harness_dir.clone()];
+        for name in ["git", "python3", "python"] {
+            if let Some(path) = find_executable(name) {
+                if let Some(parent) = path.parent() {
+                    path_entries.push(parent.to_path_buf());
+                }
+            }
+        }
+        path_entries.extend(std::env::split_paths(&minimal_system_path()));
+        path_entries.dedup();
+        let isolated_path = std::env::join_paths(path_entries)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+            .to_string_lossy()
+            .into_owned();
         let mut env = vec![
             ("THALA_FAKE_AS".into(), harness.into()),
             (
@@ -196,7 +282,7 @@ impl TestRuntime {
                 "THALA_FAKE_ARGV_LOG".into(),
                 self.root
                     .path()
-                    .join("argv.log")
+                    .join("job-homes/job-test/argv.log")
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -204,7 +290,7 @@ impl TestRuntime {
                 "THALA_FAKE_PAID_COUNT".into(),
                 self.root
                     .path()
-                    .join("paid.count")
+                    .join("job-homes/job-test/paid.count")
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -212,7 +298,7 @@ impl TestRuntime {
                 "THALA_FAKE_EXEC_COUNT".into(),
                 self.root
                     .path()
-                    .join("exec.count")
+                    .join("job-homes/job-test/exec.count")
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -224,13 +310,7 @@ impl TestRuntime {
                 "USERPROFILE".into(),
                 self.root.path().join("home").to_string_lossy().into_owned(),
             ),
-            (
-                "PATH".into(),
-                format!(
-                    "{}{separator}{system_path}",
-                    self.fake_harness_dir.to_string_lossy()
-                ),
-            ),
+            ("PATH".into(), isolated_path),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             (
                 "GIT_CONFIG_GLOBAL".into(),
@@ -247,6 +327,12 @@ impl TestRuntime {
                 .drain(..)
                 .map(|(key, path)| (key, path.to_string_lossy().into_owned())),
         );
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
+            if let Some(value) = std::env::var_os(key) {
+                env.push((key.into(), value.to_string_lossy().into_owned()));
+            }
+        }
         Ok(env)
     }
 
@@ -262,6 +348,18 @@ impl TestRuntime {
     pub fn git_fixture(&self, args: &[&str]) -> io::Result<()> {
         RepoFixture {
             root: self.repo_dir.clone(),
+        }
+        .git(
+            &self.root.path().join("home"),
+            &self.empty_git_config,
+            &self.xdg_config_dir,
+            args,
+        )
+    }
+
+    pub fn git_at(&self, repo: &Path, args: &[&str]) -> io::Result<()> {
+        RepoFixture {
+            root: repo.to_path_buf(),
         }
         .git(
             &self.root.path().join("home"),
@@ -304,31 +402,77 @@ pub(super) fn daemon_config(
         tick_interval_ms: 100,
         worktree_capacity: 2,
         job_git_identity: ("Test Agent".into(), "agent@example.invalid".into()),
-        powershell_bin: "pwsh".into(),
-        inherited_env: {
-            let mut environment = BTreeMap::from([(
-                "PATH".into(),
-                std::env::var("PATH").unwrap_or_else(|_| {
-                    if cfg!(windows) {
-                        r"C:\Windows\System32".into()
-                    } else {
-                        "/usr/bin:/bin".into()
-                    }
-                }),
-            )]);
-            if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME").or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".rustup").into_os_string())
-            }) {
-                environment.insert(
-                    "RUSTUP_HOME".into(),
-                    rustup_home.to_string_lossy().into_owned(),
-                );
+        powershell_bin: find_executable("pwsh")
+            .unwrap_or_else(|| PathBuf::from("pwsh"))
+            .to_string_lossy()
+            .into_owned(),
+        inherited_env: inherited_environment(),
+        toolchain_executables: {
+            let cargo = PathBuf::from(env!("CARGO"));
+            let rustc = find_executable("rustc")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "rustc not found"))?;
+            let sysroot = Command::new(&rustc)
+                .arg("--print")
+                .arg("sysroot")
+                .output()?;
+            if !sysroot.status.success() {
+                return Err(io::Error::other("rustc --print sysroot failed"));
             }
-            environment
+            let rustc_in_sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim())
+                .join("bin")
+                .join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+            let git = find_executable("git")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git not found"))?;
+            let mut tools = BTreeMap::from([
+                ("cargo".into(), cargo.to_string_lossy().into_owned()),
+                (
+                    "rustc".into(),
+                    rustc_in_sysroot.to_string_lossy().into_owned(),
+                ),
+                ("git".into(), git.to_string_lossy().into_owned()),
+            ]);
+            if let Some(python) = find_executable("python3").or_else(|| find_executable("python")) {
+                tools.insert("python3".into(), python.to_string_lossy().into_owned());
+            }
+            tools
         },
-        toolchain_executables: BTreeMap::new(),
     })
+}
+
+pub(super) fn runtime_shell_environment(runtime: &TestRuntime) -> BTreeMap<String, String> {
+    let environment = BTreeMap::from([
+        ("HOME".into(), runtime.paths.credential_source_home.clone()),
+        (
+            "USERPROFILE".into(),
+            runtime.paths.credential_source_home.clone(),
+        ),
+        ("PATH".into(), minimal_system_path()),
+    ]);
+    add_windows_system_environment(environment)
+}
+
+fn inherited_environment() -> BTreeMap<String, String> {
+    let environment = BTreeMap::from([("PATH".into(), minimal_system_path())]);
+    add_windows_system_environment(environment)
+}
+
+#[cfg(windows)]
+fn add_windows_system_environment(
+    mut environment: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
+        if let Some(value) = std::env::var_os(key) {
+            environment.insert(key.into(), value.to_string_lossy().into_owned());
+        }
+    }
+    environment
+}
+
+#[cfg(not(windows))]
+fn add_windows_system_environment(
+    environment: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    environment
 }
 
 pub(super) fn launch_record(
@@ -363,7 +507,10 @@ pub(super) fn launch_record(
             Shell::Bash
         },
         shell_program: if cfg!(windows) {
-            "pwsh".into()
+            find_executable("pwsh")
+                .unwrap_or_else(|| PathBuf::from("pwsh"))
+                .to_string_lossy()
+                .into_owned()
         } else {
             "bash".into()
         },
@@ -399,6 +546,7 @@ pub(super) fn launch_record(
         worktrees_before: BTreeSet::new(),
         seed_digests: BTreeMap::new(),
         checkout_baseline_digest: None,
+        build_input: None,
     }
 }
 
@@ -458,12 +606,31 @@ fn configure_root_mode(
         (skill_mounts, 0, 0, 0o711),
         (skills, TEST_CORE_UID, TEST_CORE_GID, 0o750),
         (skill_cache, TEST_CORE_UID, TEST_CORE_GID, 0o700),
-        (repo, TEST_CORE_UID, TEST_CORE_GID, 0o750),
-        (fake_bin, TEST_CORE_UID, TEST_CORE_GID, 0o750),
+        (repo, TEST_CORE_UID, TEST_CORE_GID, 0o755),
+        (fake_bin, TEST_CORE_UID, TEST_JOB_GID, 0o750),
     ];
     for (path, uid, gid, mode) in owners_and_modes {
         thala_daemon::platform::unix::set_owner(path, uid, gid)?;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+
+    let git_dir = repo.join(".git");
+    set_tree_owner_mode(&git_dir, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o711))?;
+    let objects = git_dir.join("objects");
+    set_tree_owner_mode(&objects, TEST_CORE_UID, TEST_JOB_GID, 0o2770, 0o660)?;
+    for protected in ["config", "packed-refs"] {
+        let path = git_dir.join(protected);
+        if path.exists() {
+            thala_daemon::platform::unix::set_owner(&path, TEST_CORE_UID, TEST_CORE_GID)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        }
+    }
+    for protected in ["hooks", "info", "refs", "logs", "worktrees"] {
+        let path = git_dir.join(protected);
+        if path.exists() {
+            set_tree_owner_mode(&path, TEST_CORE_UID, TEST_CORE_GID, 0o750, 0o640)?;
+        }
     }
 
     for path in [
@@ -478,12 +645,42 @@ fn configure_root_mode(
     Ok(())
 }
 
+#[cfg(unix)]
+fn set_tree_owner_mode(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    directory_mode: u32,
+    file_mode: u32,
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    thala_daemon::platform::unix::set_owner(path, uid, gid)?;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if metadata.is_dir() {
+            directory_mode
+        } else {
+            file_mode
+        }),
+    )?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            set_tree_owner_mode(&entry?.path(), uid, gid, directory_mode, file_mode)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct RepoFixture {
     pub root: PathBuf,
 }
 
 impl RepoFixture {
-    fn initialize(
+    pub(super) fn initialize(
         root: &Path,
         home: &Path,
         global_config: &Path,
@@ -528,7 +725,9 @@ impl RepoFixture {
         xdg_config: &Path,
         args: &[&str],
     ) -> io::Result<()> {
-        let status = Command::new("git")
+        let git = find_executable("git")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git not found"))?;
+        let status = Command::new(git)
             .args(args)
             .current_dir(&self.root)
             .env_clear()
@@ -598,6 +797,7 @@ impl Drop for Supervisor {
     }
 }
 
+#[cfg(unix)]
 pub fn access_as_uid(path: &Path, access: &str, uid: u32, gid: u32) -> bool {
     use std::os::unix::process::CommandExt;
     Command::new("/usr/bin/test")

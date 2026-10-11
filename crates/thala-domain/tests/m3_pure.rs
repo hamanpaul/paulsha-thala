@@ -153,6 +153,7 @@ fn launch(kind: LaunchKind) -> LaunchRecord {
         worktrees_before: BTreeSet::new(),
         seed_digests: BTreeMap::new(),
         checkout_baseline_digest: None,
+        build_input: None,
     }
 }
 

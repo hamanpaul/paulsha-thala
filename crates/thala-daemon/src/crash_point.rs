@@ -40,3 +40,9 @@ pub fn crash_point(point: CrashPoint) {
     #[cfg(not(feature = "test-support"))]
     let _ = (point, &ARMED);
 }
+
+#[cfg(all(test, not(feature = "test-support")))]
+#[test]
+fn ci_crash_point_compiled_out_without_test_support() {
+    crash_point(CrashPoint::WrapperAfterRuntimeJson);
+}

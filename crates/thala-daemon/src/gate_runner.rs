@@ -16,6 +16,7 @@ const MAX_CAPTURE_BYTES: usize = 512 * 1024 * 1024;
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 type GateRunResult = (
     Option<i32>,
+    bool,
     Option<Vec<ExecutedArtifact>>,
     Option<bool>,
     Option<bool>,
@@ -56,22 +57,38 @@ def _is_python(value):
     except Exception:
         pass
     return False
+def _is_shell(value):
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    if not isinstance(value, str) or not value:
+        return False
+    base = os.path.basename(value).lower()
+    return base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'cmd.exe', 'pwsh', 'powershell')
 def _audit(event, args):
     if event in ('os.fork', 'os.forkpty', 'os.system'):
         child['python'] = True
     elif event == 'subprocess.Popen':
         executable = args[0] if args else None
         argv = args[1] if len(args) > 1 else None
-        if _is_python(executable or argv):
+        if _is_python(executable or argv) or _is_shell(executable or argv):
             child['python'] = True
-    elif event in ('os.exec', 'os.posix_spawn', 'os.spawn'):
-        if args and _is_python(args[0]):
+    elif event == 'os.spawn':
+        executable = args[1] if len(args) > 1 else None
+        argv = args[2] if len(args) > 2 else None
+        if _is_python(executable or argv) or _is_shell(executable or argv):
+            child['python'] = True
+    elif event in ('os.exec', 'os.posix_spawn'):
+        executable = args[0] if args else None
+        argv = args[1] if len(args) > 1 else None
+        if _is_python(executable or argv) or _is_shell(executable or argv):
             child['python'] = True
 sys.addaudithook(_audit)
 sys.argv = [entry] + entry_args
 sys.path[0] = os.path.dirname(entry)
 status = 0
 try:
+    if sys.version_info < (3, 8):
+        raise RuntimeError('Python 3.8 or newer is required')
     runpy.run_path(entry, run_name='__main__')
 except SystemExit as error:
     if isinstance(error.code, int):
@@ -95,20 +112,31 @@ finally:
             diagnostic[package] = str(error)
     record = {'packages': loaded, 'diagnostic': diagnostic,
               'python_child_spawned': child['python'], 'status': status}
+    evidence_written = False
+    evidence_fd = None
     try:
         handle = int(os.environ['THALA_GATE_EVIDENCE_FD'])
-        os.set_inheritable(handle, False)
         if os.name == 'nt':
             import msvcrt
-            handle = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+            evidence_fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
+        else:
+            evidence_fd = handle
+        os.set_inheritable(evidence_fd, False)
         data = json.dumps(record, separators=(',', ':')).encode('utf-8')
         if len(data) > 1048576:
             raise ValueError('evidence exceeds one MiB')
-        os.write(handle, data)
-        if os.name == 'nt':
-            os.close(handle)
+        offset = 0
+        while offset < len(data):
+            offset += os.write(evidence_fd, data[offset:])
+        evidence_written = True
     except Exception:
-        pass
+        traceback.print_exc()
+        status = 1
+    finally:
+        if evidence_fd is not None:
+            os.close(evidence_fd)
+    if not evidence_written:
+        status = 1
 sys.exit(status)
 "#;
 
@@ -170,6 +198,11 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
                 .ok_or_else(|| format!("missing value for {word}"))?;
             if value.starts_with('-') || value.is_empty() {
                 return Err(format!("invalid value for {word}"));
+            }
+            if matches!(word.as_str(), "-j" | "--jobs")
+                && value.parse::<u32>().ok().filter(|jobs| *jobs > 0).is_none()
+            {
+                return Err(format!("invalid positive job count for {word}"));
             }
             build.extend([word.clone(), value.clone()]);
             index += 1;
@@ -264,8 +297,8 @@ pub fn split_cargo_test_args(command: &str) -> Result<(Vec<String>, Vec<String>)
     Ok((build, test))
 }
 
-/// Run the trusted runner portion of a gate. The returned tuple is exit code,
-/// executed artifacts, build success, and artifact verification.
+/// Run the trusted runner portion of a gate. The result keeps timeout status
+/// separate from a process that exited due to a signal.
 pub fn run_gate(
     launch: &LaunchRecord,
     config: &DaemonConfig,
@@ -352,13 +385,13 @@ fn run_cargo_test(
 ) -> io::Result<GateRunResult> {
     let (build_args, test_args) = match split_cargo_test_args(command_text) {
         Ok(parts) => parts,
-        Err(_) => return Ok((Some(101), None, None, Some(false), 0)),
+        Err(_) => return Ok((Some(101), false, None, None, Some(false), 0)),
     };
     let Some(cargo) = config.toolchain_executables.get("cargo") else {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     };
     if !Path::new(cargo).is_absolute() {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let worktree = launch
         .worktree_path
@@ -366,20 +399,22 @@ fn run_cargo_test(
         .ok_or_else(|| invalid_input("CargoTest requires worktree_path"))?;
     let worktree = PathBuf::from(worktree);
     let target = worktree.join("target");
-    fs::create_dir_all(&target)?;
     let build_log_path = runtime_dir.join("gate-build.jsonl");
-    let mut build_log = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&build_log_path)?;
+    let mut build_options = OpenOptions::new();
+    build_options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        build_options.mode(0o640);
+    }
+    let mut build_log = build_options.open(&build_log_path)?;
     let mut build = Command::new(cargo);
     build
         .args(["test", "--no-run", "--message-format=json", "--target-dir"])
         .arg(&target)
         .args(&build_args)
         .current_dir(&worktree);
-    configure_command(&mut build, launch, config, required_env);
+    configure_command(&mut build, launch, config, required_env)?;
     let (build_exit, timed_out, output, mut stragglers_killed) = run_capture(
         build,
         launch,
@@ -425,12 +460,16 @@ fn run_cargo_test(
             runtime_dir.join("gate-artifacts.json"),
             &Vec::<ExecutedArtifact>::new(),
         )?;
+        let exit = if timed_out {
+            None
+        } else if build_exit == Some(0) {
+            Some(101)
+        } else {
+            build_exit
+        };
         return Ok((
-            if timed_out {
-                None
-            } else {
-                build_exit.or(Some(101))
-            },
+            exit,
+            timed_out,
             Some(Vec::new()),
             Some(false),
             Some(true),
@@ -447,14 +486,28 @@ fn run_cargo_test(
                 runtime_dir.join("gate-artifacts.json"),
                 &artifacts,
             )?;
-            return Ok((Some(101), None, Some(true), Some(false), stragglers_killed));
+            return Ok((
+                Some(101),
+                false,
+                None,
+                Some(true),
+                Some(false),
+                stragglers_killed,
+            ));
         }
         let relative = canonical
             .strip_prefix(&worktree.canonicalize()?)
             .map_err(|_| invalid_input("artifact escaped worktree"))?;
         let relative_text = relative.to_string_lossy().replace('\\', "/");
         if baseline.iter().any(|entry| entry.path == relative_text) {
-            return Ok((Some(101), None, Some(true), Some(false), stragglers_killed));
+            return Ok((
+                Some(101),
+                false,
+                None,
+                Some(true),
+                Some(false),
+                stragglers_killed,
+            ));
         }
         let bytes = crate::envelope_io::read_limited_nofollow(&canonical, 512 * 1024 * 1024)?;
         artifacts.push(ExecutedArtifact {
@@ -467,18 +520,23 @@ fn run_cargo_test(
         crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
         return Ok((
             Some(101),
+            false,
             Some(artifacts),
             Some(true),
             Some(false),
             stragglers_killed,
         ));
     }
+    let no_fail_fast = build_args
+        .iter()
+        .any(|argument| argument == "--no-fail-fast");
     let mut final_exit = Some(0);
+    let mut final_timed_out = false;
     for artifact in &mut artifacts {
         let path = worktree.join(&artifact.path);
         let mut test = Command::new(&path);
         test.args(&test_args).current_dir(&worktree);
-        configure_command(&mut test, launch, config, required_env);
+        configure_command(&mut test, launch, config, required_env)?;
         let (exit, timed_out, output, killed) = run_capture(
             test,
             launch,
@@ -488,17 +546,18 @@ fn run_cargo_test(
         )?;
         stragglers_killed = stragglers_killed.saturating_add(killed);
         stdout_log.write_all(&output)?;
-        if timed_out {
-            final_exit = None;
-            break;
-        }
-        if exit != Some(0) {
-            final_exit = exit;
-            break;
-        }
         let after = crate::envelope_io::read_limited_nofollow(&path, 512 * 1024 * 1024)?;
         artifact.unchanged_after_run =
             thala_git::worktree::raw_bytes_digest(&after) == artifact.digest;
+        if timed_out || exit != Some(0) {
+            if final_exit == Some(0) {
+                final_exit = if timed_out { None } else { exit };
+                final_timed_out = timed_out;
+            }
+            if !no_fail_fast || timed_out {
+                break;
+            }
+        }
     }
     crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
     let verified = artifacts
@@ -506,6 +565,7 @@ fn run_cargo_test(
         .all(|artifact| artifact.unchanged_after_run);
     Ok((
         final_exit,
+        final_timed_out,
         Some(artifacts),
         Some(true),
         Some(verified),
@@ -538,7 +598,7 @@ fn run_worktree_exec(
             })
         })
     {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let worktree = launch
         .worktree_path
@@ -547,11 +607,11 @@ fn run_worktree_exec(
     let root = PathBuf::from(worktree).canonicalize()?;
     let entry = PathBuf::from(&argv[0]);
     if entry.is_absolute() {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let entry_path = root.join(&entry).canonicalize()?;
     if !entry_path.starts_with(&root) || !entry_path.is_file() {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let baseline = read_baseline(runtime_dir, launch)?;
     let relative = entry_path
@@ -560,16 +620,16 @@ fn run_worktree_exec(
         .to_string_lossy()
         .replace('\\', "/");
     let Some(baseline_entry) = baseline.iter().find(|item| item.path == relative) else {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     };
     let bytes = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
     if thala_git::worktree::raw_bytes_digest(&bytes) != baseline_entry.digest || packages.is_empty()
     {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     }
     argv.remove(0);
     let Some(python) = config.toolchain_executables.get("python3") else {
-        return Ok((Some(101), None, None, Some(false), 0));
+        return Ok((Some(101), false, None, None, Some(false), 0));
     };
     let (evidence_read, evidence_write, evidence_handle) = crate::platform::create_evidence_pipe()?;
     let reader = thread::spawn(move || {
@@ -581,7 +641,7 @@ fn run_worktree_exec(
         bytes
     });
     let mut command = Command::new(python);
-    configure_command(&mut command, launch, config, required_env);
+    configure_command(&mut command, launch, config, required_env)?;
     command
         .arg("-B")
         .arg("-c")
@@ -612,6 +672,7 @@ fn run_worktree_exec(
         )?;
         return Ok((
             if timed_out { None } else { exit },
+            timed_out,
             None,
             None,
             Some(false),
@@ -627,6 +688,7 @@ fn run_worktree_exec(
             )?;
             return Ok((
                 if timed_out { None } else { exit },
+                timed_out,
                 None,
                 None,
                 Some(false),
@@ -668,6 +730,7 @@ fn run_worktree_exec(
     )?;
     Ok((
         if timed_out { None } else { exit },
+        timed_out,
         Some(vec![artifact]),
         None,
         Some(verified),
@@ -680,26 +743,8 @@ fn configure_command(
     launch: &LaunchRecord,
     config: &DaemonConfig,
     required_env: &[(String, String)],
-) {
-    command
-        .env_clear()
-        .envs(&config.inherited_env)
-        .envs(&launch.env)
-        .env("HOME", &launch.job_home)
-        .env("USERPROFILE", &launch.job_home)
-        .env("CARGO_HOME", Path::new(&launch.job_home).join(".cargo"));
-    for (key, value) in required_env {
-        command.env(key, value);
-    }
-    if let Some(uid_gid) = launch.uid_gid {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.uid(uid_gid.0).gid(uid_gid.1);
-        }
-        #[cfg(not(unix))]
-        let _ = uid_gid;
-    }
+) -> io::Result<()> {
+    crate::wrapper::configure_job_environment(command, launch, config, required_env)
 }
 
 fn read_baseline(

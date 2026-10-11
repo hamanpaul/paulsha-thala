@@ -5,6 +5,7 @@ pub mod windows_pipe;
 
 use std::fs::File;
 use std::io;
+use std::process::Child;
 
 use thala_domain::job::{LaunchRecord, ProcessFacts, RuntimeRecord};
 
@@ -23,7 +24,12 @@ pub enum LaunchError {
 
 /// Platform process-tree operations used by launch, inspect, and cancel.
 pub trait ProcessTreePort {
-    fn spawn_wrapper(&self, launch_path: &str, launch: &LaunchRecord) -> Result<u64, LaunchError>;
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        launch: &LaunchRecord,
+    ) -> Result<Child, LaunchError>;
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts;
     fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool>;
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError>;
@@ -41,8 +47,8 @@ pub fn create_evidence_pipe() -> io::Result<(File, File, String)> {
 }
 
 #[cfg(unix)]
-pub fn reap_current_tree_stragglers(_launch: &LaunchRecord, grace_secs: u64) -> io::Result<u32> {
-    unix::reap_current_session_stragglers(grace_secs)
+pub fn reap_current_tree_stragglers(launch: &LaunchRecord, grace_secs: u64) -> io::Result<u32> {
+    unix::reap_current_session_stragglers(launch, grace_secs)
 }
 
 #[cfg(windows)]

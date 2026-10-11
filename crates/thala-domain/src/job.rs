@@ -1,3 +1,4 @@
+use crate::agent::BuildInputKind;
 use crate::authorization::AgentModel;
 use crate::digest::Digest;
 use crate::ids::CandidateId;
@@ -515,6 +516,8 @@ pub struct LaunchRecord {
     pub worktrees_before: BTreeSet<String>,
     pub seed_digests: BTreeMap<String, Digest>,
     pub checkout_baseline_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_input: Option<BuildInputKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

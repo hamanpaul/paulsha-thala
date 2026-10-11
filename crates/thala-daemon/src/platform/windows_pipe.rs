@@ -10,7 +10,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Foundation::{FALSE, GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{
@@ -24,8 +25,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -142,6 +143,11 @@ fn current_user_security_descriptor() -> io::Result<LocalAllocation> {
 
 /// Create a local byte-mode duplex pipe restricted to the current user's SID.
 pub fn create_server_pipe(name: &str) -> io::Result<OwnedHandle> {
+    create_server_pipe_instance(name, true)
+}
+
+/// Create a local server instance; only the first instance claims the name atomically.
+pub fn create_server_pipe_instance(name: &str, first_instance: bool) -> io::Result<OwnedHandle> {
     let name = wide(name);
     let descriptor = current_user_security_descriptor()?;
     let security = SECURITY_ATTRIBUTES {
@@ -149,12 +155,17 @@ pub fn create_server_pipe(name: &str) -> io::Result<OwnedHandle> {
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: FALSE,
     };
+    let first_instance_flag = if first_instance {
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        0
+    };
     // SAFETY: name is NUL-terminated, security remains alive for the call, and
     // the mode explicitly rejects remote clients while using byte framing.
     let handle = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | first_instance_flag,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
@@ -198,4 +209,31 @@ pub fn open_client_pipe(name: &str) -> io::Result<File> {
     };
     let handle = own_handle(handle)?;
     Ok(File::from(handle))
+}
+
+/// Check whether a connected local pipe client remains attached without consuming bytes.
+pub fn named_pipe_client_connected(file: &File) -> io::Result<bool> {
+    let mut available = 0_u32;
+    // SAFETY: the file owns a live Named Pipe handle; output storage is writable and
+    // the zero-length peek does not write through a data buffer.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    };
+    if peeked != 0 {
+        return Ok(true);
+    }
+    // SAFETY: GetLastError reads this thread's Win32 status from PeekNamedPipe.
+    let error = unsafe { GetLastError() };
+    if error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED {
+        Ok(false)
+    } else {
+        Err(io::Error::from_raw_os_error(error as i32))
+    }
 }

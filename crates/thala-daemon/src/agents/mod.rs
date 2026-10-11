@@ -260,8 +260,46 @@ pub fn adapter_for(harness: HarnessKind, fake_harness: bool) -> Option<Box<dyn A
     if fake_harness {
         return Some(Box::new(FakeAgentAdapter(harness)));
     }
-    let _ = (harness, fake_harness);
-    None
+    let _ = fake_harness;
+    Some(Box::new(harness))
+}
+
+impl AgentPort for HarnessKind {
+    fn harness(&self) -> HarnessKind {
+        *self
+    }
+
+    fn discover(
+        &self,
+        table: &HarnessCommandTable,
+        runner: &dyn CommandRunPort,
+    ) -> DiscoveryRecord {
+        match self {
+            HarnessKind::Codex => codex::discover(table, runner),
+            HarnessKind::Claude => claude::discover(table, runner),
+            HarnessKind::Agy => agy::discover(table, runner),
+        }
+    }
+
+    fn launch_argv(
+        &self,
+        launch: &LaunchRecord,
+        prompt_file: &str,
+    ) -> Result<Vec<String>, AgentError> {
+        match self {
+            HarnessKind::Codex => codex::launch_argv(launch, prompt_file),
+            HarnessKind::Claude => claude::launch_argv(launch, prompt_file),
+            HarnessKind::Agy => agy::launch_argv(launch, prompt_file),
+        }
+    }
+
+    fn collect(&self, stdout_path: &str, stderr_path: &str, payload_path: &str) -> CollectedFacts {
+        match self {
+            HarnessKind::Codex => codex::collect(stdout_path, stderr_path, payload_path),
+            HarnessKind::Claude => claude::collect(stdout_path, stderr_path, payload_path),
+            HarnessKind::Agy => agy::collect(stdout_path, stderr_path, payload_path),
+        }
+    }
 }
 
 #[cfg(feature = "test-support")]

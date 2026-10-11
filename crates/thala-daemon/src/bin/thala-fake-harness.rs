@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -41,7 +41,15 @@ fn run() -> io::Result<i32> {
     let harness = std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into());
     let scenario = read_scenario()?;
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
-    append_argv_log(&argv, &harness)?;
+    if scenario
+        .get("discovery_log_per_invocation")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        append_discovery_argv_log(&argv, &harness, &scenario)?;
+    } else {
+        append_argv_log(&argv, &harness)?;
+    }
 
     let command = argv.first().map(String::as_str).unwrap_or_default();
     let launch = is_launch_invocation(&harness, &argv);
@@ -127,6 +135,7 @@ fn run() -> io::Result<i32> {
     }
 
     if !launch {
+        wait_at_discovery_gate(&scenario, &harness, &argv)?;
         let output = match command {
             "--version" | "version" => scenario
                 .get("version")
@@ -182,6 +191,53 @@ fn run() -> io::Result<i32> {
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+}
+
+fn wait_at_discovery_gate(scenario: &Value, harness: &str, argv: &[String]) -> io::Result<()> {
+    let Some(directory) = scenario
+        .get("discovery_gate_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+    else {
+        return Ok(());
+    };
+    fs::create_dir_all(&directory)?;
+    let command = argv
+        .first()
+        .map(|value| {
+            value
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() {
+                        character
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "empty".into());
+    let marker = directory.join(format!(
+        "{harness}-{command}-{}.started",
+        std::process::id()
+    ));
+    fs::write(marker, b"started")?;
+    let release = directory.join("release");
+    let timeout_ms = scenario
+        .get("discovery_gate_timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(20_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while !release.exists() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "discovery gate was not released before its deadline",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 fn run_git_actions(scenario: &Value) -> io::Result<()> {
@@ -281,6 +337,34 @@ fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {
     )
     .map_err(invalid_data)?;
     file.write_all(b"\n")
+}
+
+fn append_discovery_argv_log(argv: &[String], harness: &str, scenario: &Value) -> io::Result<()> {
+    let directory = scenario
+        .get("discovery_log_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "discovery_log_dir is required when per-invocation logging is enabled",
+            )
+        })?;
+    fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{harness}-{}.json", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer(
+        &mut file,
+        &json!({
+            "harness": harness,
+            "executable": std::env::current_exe()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned()),
+            "argv": argv,
+            "shell_zero": std::env::var("THALA_FAKE_SHELL_ZERO").unwrap_or_default(),
+        }),
+    )
+    .map_err(invalid_data)
 }
 
 fn increment_counter(environment: &str) -> io::Result<()> {

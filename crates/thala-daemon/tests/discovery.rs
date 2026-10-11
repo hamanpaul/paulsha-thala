@@ -1,0 +1,988 @@
+#![cfg(feature = "test-support")]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use common::discovery::{
+    argv_log, fake_discovery_environment, harness_tables, paid_call_count, run_fake_discovery,
+};
+use common::poll_until;
+use common::{launch_record, TestRuntime};
+use serde_json::json;
+use thala_daemon::agents::{
+    adapter_for, harness_table_free_commands_valid, CommandOutcome, CommandRunPort,
+};
+use thala_domain::agent::{
+    availability_inputs, effective_availability, merge_discovery, merge_quota_observation,
+    quota_after_job, DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind,
+    HarnessKind, LoginState, QuotaReading, SkillSupport,
+};
+use thala_domain::authorization::AgentModel;
+use thala_domain::job::{FailureClass, JobOutcome};
+use thala_domain::resource::{decide_availability, AvailabilityDecision, SubscriptionAvailability};
+use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_store::facts::load_runtime_status;
+use thala_store::write::insert_snapshot_if_changed;
+
+#[test]
+fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
+    let tables = harness_tables().unwrap();
+    assert_eq!(tables.len(), 3);
+    assert!(tables.iter().all(harness_table_free_commands_valid));
+
+    for (index, mut table) in tables.into_iter().enumerate() {
+        let bad_login = match index {
+            0 => vec!["exec".into(), "ping".into()],
+            1 => vec!["-p".into(), "hi".into()],
+            _ => vec!["--model".into(), "{prompt}".into()],
+        };
+        table
+            .commands
+            .insert(HarnessCommandKind::LoginStatus, bad_login);
+        assert!(!harness_table_free_commands_valid(&table));
+    }
+
+    let mut free_text = harness_tables().unwrap().remove(0);
+    free_text
+        .commands
+        .insert(HarnessCommandKind::LoginStatus, vec!["hello".into()]);
+    assert!(!harness_table_free_commands_valid(&free_text));
+}
+
+#[test]
+fn c5_unknown_launch_placeholder_refused() {
+    for table in harness_tables().unwrap() {
+        let mut missing_model = table.clone();
+        missing_model
+            .launch_argv
+            .retain(|argument| !argument.contains("{model}"));
+        assert!(!harness_table_free_commands_valid(&missing_model));
+
+        let mut unknown_placeholder = table;
+        unknown_placeholder.launch_argv.push("{unknown}".into());
+        assert!(!harness_table_free_commands_valid(&unknown_placeholder));
+    }
+}
+
+#[test]
+fn s8_2_adapters_expand_prompt_file_contents_into_paid_launch_argv() {
+    let runtime = TestRuntime::new().unwrap();
+    let prompt_path = runtime.root.path().join("prompt.md");
+    let prompt = "Use only the supplied fixture.\n";
+    let prompt_file = prompt_path.to_string_lossy().into_owned();
+    fs::write(&prompt_path, prompt).unwrap();
+
+    for table in harness_tables().unwrap() {
+        let mut launch = launch_record(
+            &runtime,
+            thala_domain::job::LaunchKind::Harness,
+            table.launch_argv.clone(),
+            BTreeMap::new(),
+            None,
+        );
+        launch.argv = table.launch_argv.clone();
+        launch.agent_model = AgentModel {
+            harness: harness_name(table.harness).into(),
+            model: table
+                .models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "agy-model".into()),
+        };
+
+        let argv = adapter_for(table.harness, false)
+            .unwrap()
+            .launch_argv(&launch, &prompt_file)
+            .unwrap();
+        assert_eq!(argv.last().map(String::as_str), Some(prompt));
+        assert!(!argv.iter().any(|argument| argument == &prompt_file));
+    }
+}
+
+struct CountingRunner(AtomicUsize);
+
+impl CommandRunPort for CountingRunner {
+    fn run(
+        &self,
+        _program: &str,
+        _argv: &[String],
+        _env: &BTreeMap<String, String>,
+        _timeout_secs: u64,
+    ) -> CommandOutcome {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        CommandOutcome {
+            exit_code: Some(0),
+            stdout: b"unexpected spawn".to_vec(),
+            stderr: Vec::new(),
+            not_found: false,
+        }
+    }
+}
+
+#[test]
+fn s11_12_table_outside_command_refused() {
+    let mut table = harness_tables().unwrap().remove(0);
+    table.commands.insert(
+        HarnessCommandKind::LoginStatus,
+        vec!["exec".into(), "ping".into()],
+    );
+    let runner = CountingRunner(AtomicUsize::new(0));
+    let adapter = adapter_for(table.harness, false).unwrap();
+    let result = adapter.discover(&table, &runner);
+    assert!(!result.cli_present);
+    assert_eq!(runner.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let tables = harness_tables().unwrap();
+    let discovery_log = runtime.root.path().join("discovery-argv");
+    let scenario = json!({
+        "login_status":"{\"loggedIn\":true}",
+        "discovery_log_per_invocation":true,
+        "discovery_log_dir":discovery_log.to_string_lossy()
+    });
+    let mut logs = Vec::new();
+    for _ in 0..13 {
+        logs = run_fake_discovery(&runtime, &scenario, 2).unwrap();
+    }
+    assert_eq!(logs.len(), 3);
+
+    let tables_by_harness = tables
+        .iter()
+        .map(|table| (table.harness, table))
+        .collect::<BTreeMap<_, _>>();
+    let argv = argv_log(&runtime).unwrap();
+    assert!(!argv.is_empty());
+    for entry in &argv {
+        let harness = match entry["harness"].as_str().unwrap() {
+            "codex" => HarnessKind::Codex,
+            "claude" => HarnessKind::Claude,
+            "agy" => HarnessKind::Agy,
+            other => panic!("unexpected harness {other}"),
+        };
+        let expected = tables_by_harness[&harness]
+            .commands
+            .values()
+            .collect::<Vec<_>>();
+        let actual = entry["argv"].as_array().unwrap();
+        assert!(expected.iter().any(|candidate| {
+            candidate.len() == actual.len()
+                && candidate
+                    .iter()
+                    .zip(actual)
+                    .all(|(expected, actual)| actual.as_str() == Some(expected))
+        }));
+    }
+    assert_eq!(paid_call_count(&runtime).unwrap(), 0);
+    let before_status = argv.len();
+    assert_eq!(argv_log(&runtime).unwrap().len(), before_status);
+}
+
+#[test]
+fn s11_12_discover_reports_six_fields_per_harness() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let records =
+        run_fake_discovery(&runtime, &json!({"login_status":"{\"loggedIn\":true}"}), 3).unwrap();
+    let tables = harness_tables().unwrap();
+    assert_eq!(records.len(), 3);
+    for record in &records {
+        let table = tables
+            .iter()
+            .find(|table| table.harness == record.harness)
+            .unwrap();
+        assert!(record.cli_present);
+        assert!(record
+            .version
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()));
+        assert_eq!(record.available_models, table.models);
+        assert_eq!(record.skill_support, table.skill_support);
+        assert!(!record.quota_readable);
+        assert!(record.signals.contains(&DiscoverySignalKind::CliVersion));
+        match record.harness {
+            HarnessKind::Codex | HarnessKind::Claude => {
+                assert_eq!(record.login, LoginState::LoggedIn);
+                assert!(record.signals.contains(&DiscoverySignalKind::LoginStatus));
+            }
+            HarnessKind::Agy => assert_eq!(record.login, LoginState::Unknown),
+        }
+    }
+}
+
+#[test]
+fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let gate = runtime.root.path().join("discovery-gate");
+    let scenario = json!({
+        "discovery_gate_dir": gate.to_string_lossy(),
+        "discovery_gate_timeout_ms": 20_000
+    });
+    let tables = harness_tables().unwrap();
+    let environment = fake_discovery_environment(&runtime, &scenario).unwrap();
+    let first = thala_daemon::discovery::queue_discovery(
+        tables.clone(),
+        runtime.harness_executables.clone(),
+        environment.clone(),
+        runtime.paths.credential_source_home.clone(),
+        2,
+    );
+    let second = thala_daemon::discovery::queue_discovery(
+        vec![tables[0].clone()],
+        runtime.harness_executables.clone(),
+        environment,
+        runtime.paths.credential_source_home.clone(),
+        2,
+    );
+
+    assert!(poll_until(Duration::from_secs(10), || {
+        fs::read_dir(&gate)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".started"))
+            .count()
+            >= 2
+    }));
+    let started = fs::read_dir(&gate)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".started"))
+        .collect::<Vec<_>>();
+    assert_eq!(started.len(), 2, "only two discovery workers may run");
+    assert_eq!(
+        started
+            .iter()
+            .filter(|name| name.starts_with("codex-"))
+            .count(),
+        1,
+        "overlapping requests must not run the same harness concurrently"
+    );
+
+    fs::write(gate.join("release"), b"release").unwrap();
+    let collect = |receiver: std::sync::mpsc::Receiver<DiscoveryRecord>, expected| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut records = Vec::new();
+        while records.len() < expected {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            records.push(receiver.recv_timeout(remaining).unwrap());
+        }
+        records
+    };
+    assert_eq!(collect(first, 3).len(), 3);
+    assert_eq!(collect(second, 1).len(), 1);
+}
+
+#[test]
+fn c5_claude_identity_and_retry_after_come_from_native_stdout_only() {
+    let runtime = TestRuntime::new().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let stream = [
+        json!({"type":"assistant","message":{"model":"claude-haiku-5-5"}}),
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"blocked","resetsAt":now + 120}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let scenario = json!({
+        "stdout": stream,
+        "payload": {"observed_agent_model":{"harness":"codex","model":"payload-spoof"}}
+    });
+    let scenario_path = runtime.write_scenario(&scenario).unwrap();
+    let environment = runtime.fake_harness_env("claude", &scenario_path).unwrap();
+    let executable = &runtime.harness_executables[&HarnessKind::Claude];
+    let output = Command::new(executable)
+        .args([
+            "-p",
+            "--model",
+            "claude-haiku-5-5",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout_path = runtime.root.path().join("native.stdout");
+    let stderr_path = runtime.root.path().join("native.stderr");
+    let payload_path = runtime.root.path().join("home/payload.json");
+    fs::write(&stdout_path, output.stdout).unwrap();
+    fs::write(&stderr_path, output.stderr).unwrap();
+    let collected = adapter_for(HarnessKind::Claude, false).unwrap().collect(
+        &stdout_path.to_string_lossy(),
+        &stderr_path.to_string_lossy(),
+        &payload_path.to_string_lossy(),
+    );
+    assert_eq!(
+        collected.observed_agent_model,
+        Some(AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        })
+    );
+    assert!(collected
+        .failure_markers
+        .contains(&FailureMarker::RateLimited));
+    assert!(matches!(
+        collected.rate_limit_retry_after_secs,
+        Some(119..=120)
+    ));
+}
+
+#[test]
+fn s7_6_known_failure_marker_examples_are_classified() {
+    let runtime = TestRuntime::new().unwrap();
+    let cases = [
+        (
+            HarnessKind::Codex,
+            "sandbox panic",
+            FailureMarker::SandboxDenied,
+        ),
+        (HarnessKind::Codex, "HTTP 400", FailureMarker::ConfigInvalid),
+        (HarnessKind::Agy, "HTTP 403", FailureMarker::AuthRequired),
+    ];
+    for (index, (harness, stderr, marker)) in cases.into_iter().enumerate() {
+        let stdout_path = runtime.root.path().join(format!("marker-{index}.stdout"));
+        let stderr_path = runtime.root.path().join(format!("marker-{index}.stderr"));
+        let payload_path = runtime.root.path().join(format!("marker-{index}.payload"));
+        fs::write(&stdout_path, b"").unwrap();
+        fs::write(&stderr_path, stderr).unwrap();
+        fs::write(&payload_path, b"{}").unwrap();
+
+        let collected = adapter_for(harness, false).unwrap().collect(
+            &stdout_path.to_string_lossy(),
+            &stderr_path.to_string_lossy(),
+            &payload_path.to_string_lossy(),
+        );
+        assert!(collected.failure_markers.contains(&marker));
+    }
+}
+
+#[test]
+fn c5_codex_model_is_unobservable_when_native_stdout_has_no_model_field() {
+    let runtime = TestRuntime::new().unwrap();
+    let stdout_path = runtime.root.path().join("codex.stdout");
+    let stderr_path = runtime.root.path().join("codex.stderr");
+    let payload_path = runtime.root.path().join("codex.payload");
+    fs::write(&stdout_path, "{\"type\":\"agent_model\",\"agent_model\":{\"harness\":\"codex\",\"model\":\"gpt-6-luna\"}}\n").unwrap();
+    fs::write(&stderr_path, b"").unwrap();
+    fs::write(
+        &payload_path,
+        "{\"observed_agent_model\":{\"harness\":\"codex\",\"model\":\"payload-spoof\"}}",
+    )
+    .unwrap();
+    let collected = adapter_for(HarnessKind::Codex, false).unwrap().collect(
+        &stdout_path.to_string_lossy(),
+        &stderr_path.to_string_lossy(),
+        &payload_path.to_string_lossy(),
+    );
+    assert_eq!(collected.observed_agent_model, None);
+}
+
+#[test]
+fn s9_1_discover_skill_support_gates_eligibility() {
+    let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
+    let runtime = TestRuntime::new().unwrap();
+    let records = run_fake_discovery(&runtime, &json!({}), 3).unwrap();
+    let tables = harness_tables().unwrap();
+    for table in &tables {
+        let record = records
+            .iter()
+            .find(|record| record.harness == table.harness)
+            .unwrap();
+        assert!(!thala_daemon::discovery::agent_model_eligible(
+            table, record, true, false
+        ));
+        assert_eq!(
+            thala_daemon::discovery::agent_model_eligible(table, record, false, false),
+            table.dispatch_enabled
+        );
+    }
+}
+
+#[test]
+fn s11_12_status_agents_equal_availability_table() {
+    let cases = [
+        (
+            "available",
+            LoginState::LoggedIn,
+            Some(42),
+            false,
+            None,
+            AvailabilityDecision::Available,
+        ),
+        (
+            "weekly-low",
+            LoginState::LoggedIn,
+            Some(9),
+            false,
+            None,
+            AvailabilityDecision::SkipToNext,
+        ),
+        (
+            "unknown",
+            LoginState::LoggedIn,
+            None,
+            false,
+            None,
+            AvailabilityDecision::AvailableQuotaUnknown,
+        ),
+        (
+            "five-hour",
+            LoginState::LoggedIn,
+            None,
+            true,
+            None,
+            AvailabilityDecision::TemporarilyUnavailable,
+        ),
+        (
+            "rate-limited",
+            LoginState::LoggedIn,
+            None,
+            false,
+            Some(30),
+            AvailabilityDecision::WaitingOnly {
+                retry_after_secs: Some(30),
+            },
+        ),
+        (
+            "logged-out",
+            LoginState::LoggedOut,
+            None,
+            false,
+            None,
+            AvailabilityDecision::UnavailableDoctor,
+        ),
+        (
+            "missing-cli",
+            LoginState::Unknown,
+            None,
+            false,
+            None,
+            AvailabilityDecision::UnavailableDoctor,
+        ),
+    ];
+    for (name, login, weekly, five_hour, retry, expected) in cases {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let discovered = [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy]
+            .into_iter()
+            .map(|harness| {
+                discovery_record(
+                    harness,
+                    login,
+                    name != "missing-cli" || harness != HarnessKind::Codex,
+                    100,
+                )
+            })
+            .collect::<Vec<_>>();
+        let available = discovered
+            .iter()
+            .map(|record| model(record.harness))
+            .collect::<Vec<_>>();
+        insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::AgentCapability,
+            SnapshotBody::AgentCapability {
+                available,
+                discovered: discovered.clone(),
+            },
+            100,
+        )
+        .unwrap();
+        for record in &discovered {
+            let mut value = quota(record.harness, 100, 200, retry);
+            value.weekly_remaining_pct = weekly;
+            value.five_hour_exhausted = five_hour;
+            if name == "missing-cli" && record.harness == HarnessKind::Codex {
+                value.cli_present = false;
+                value.credential_ok = false;
+            }
+            insert_snapshot_if_changed(
+                &connection,
+                SnapshotKind::Quota,
+                SnapshotBody::Quota(value),
+                100,
+            )
+            .unwrap();
+        }
+        let status = load_runtime_status(&connection, 100).unwrap();
+        assert_eq!(status.agents.len(), 3, "case {name}");
+        for agent in status.agents {
+            let expected = if name == "missing-cli" && agent.subscription == "codex" {
+                AvailabilityDecision::UnavailableDoctor
+            } else if name == "missing-cli" {
+                AvailabilityDecision::AvailableQuotaUnknown
+            } else {
+                expected.clone()
+            };
+            assert_eq!(
+                agent.decision, expected,
+                "case {name}, {}",
+                agent.subscription
+            );
+        }
+    }
+}
+
+#[test]
+fn s17_2_weekly_known_ge_10_available() {
+    assert_case(
+        LoginState::LoggedIn,
+        true,
+        Some(42),
+        false,
+        None,
+        AvailabilityDecision::Available,
+    );
+}
+
+#[test]
+fn s17_2_weekly_lt_10_skips_to_next_subscription() {
+    assert_case(
+        LoginState::LoggedIn,
+        true,
+        Some(9),
+        false,
+        None,
+        AvailabilityDecision::SkipToNext,
+    );
+}
+
+#[test]
+fn s17_2_unknown_quota_is_available_quota_unknown() {
+    assert_case(
+        LoginState::LoggedIn,
+        true,
+        None,
+        false,
+        None,
+        AvailabilityDecision::AvailableQuotaUnknown,
+    );
+}
+
+#[test]
+fn s17_2_five_hour_exhausted_temporarily_unavailable() {
+    assert_case(
+        LoginState::LoggedIn,
+        true,
+        None,
+        true,
+        None,
+        AvailabilityDecision::TemporarilyUnavailable,
+    );
+}
+
+#[test]
+fn s17_2_rpm_limit_only_waits() {
+    assert_case(
+        LoginState::LoggedIn,
+        true,
+        None,
+        false,
+        Some(30),
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: Some(30),
+        },
+    );
+}
+
+#[test]
+fn s17_2_logged_out_unavailable_doctor() {
+    assert_case(
+        LoginState::LoggedOut,
+        true,
+        None,
+        false,
+        None,
+        AvailabilityDecision::UnavailableDoctor,
+    );
+}
+
+#[test]
+fn s17_2_unknown_login_resolved_by_real_job_result() {
+    let previous = discovery_record(HarnessKind::Codex, LoginState::Unknown, true, 100);
+    let unknown = availability_inputs(&previous, "codex", "gpt-6-luna", None);
+    assert_eq!(
+        decide_availability(&unknown),
+        AvailabilityDecision::AvailableQuotaUnknown
+    );
+
+    let mut auth_failure = discovery_record(HarnessKind::Codex, LoginState::LoggedOut, true, 101);
+    auth_failure.login_failure_valid_until_unix = Some(3_701);
+    let merged = merge_discovery(Some(&previous), auth_failure, 101);
+    assert_eq!(merged.login, LoginState::LoggedOut);
+    assert_eq!(
+        decide_availability(&availability_inputs(&merged, "codex", "gpt-6-luna", None)),
+        AvailabilityDecision::UnavailableDoctor
+    );
+
+    let mut success = discovery_record(HarnessKind::Codex, LoginState::Unknown, true, 102);
+    success.signals.insert(DiscoverySignalKind::RealJobResult);
+    let success = merge_discovery(Some(&previous), success, 102);
+    assert_eq!(success.login, LoginState::Unknown);
+    assert!(success
+        .signals
+        .contains(&DiscoverySignalKind::RealJobResult));
+    assert_eq!(
+        decide_availability(&availability_inputs(&success, "codex", "gpt-6-luna", None)),
+        AvailabilityDecision::AvailableQuotaUnknown
+    );
+}
+
+#[test]
+fn s17_2_missing_cli_unavailable_doctor_other_harness_continues() {
+    let missing = discovery_record(HarnessKind::Codex, LoginState::Unknown, false, 100);
+    assert_eq!(
+        decide_availability(&availability_inputs(&missing, "codex", "gpt-6-luna", None)),
+        AvailabilityDecision::UnavailableDoctor
+    );
+    let other = discovery_record(HarnessKind::Claude, LoginState::LoggedIn, true, 100);
+    assert_eq!(
+        decide_availability(&availability_inputs(
+            &other,
+            "claude",
+            "claude-haiku-5-5",
+            None
+        )),
+        AvailabilityDecision::AvailableQuotaUnknown
+    );
+}
+
+#[test]
+fn s17_2_empty_set_blocks_without_pi_in_m3() {
+    for harness in [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy] {
+        let record = discovery_record(harness, LoginState::LoggedOut, false, 100);
+        assert_eq!(
+            decide_availability(&availability_inputs(
+                &record,
+                harness_name(harness),
+                "model",
+                None
+            )),
+            AvailabilityDecision::UnavailableDoctor
+        );
+    }
+}
+
+#[test]
+fn s17_2_unknown_quota_no_reset_recovers_after_one_hour() {
+    let base = quota(HarnessKind::Codex, 100, 4_000, None);
+    let quota_after_job = quota_after_job(
+        &base,
+        &JobOutcome::Failed(FailureClass::WeeklyQuotaExhausted),
+        &BTreeSet::from([FailureMarker::WeeklyQuotaExhausted]),
+        100,
+        None,
+    )
+    .unwrap();
+    assert_eq!(quota_after_job.valid_until_unix, Some(3_700));
+    assert_eq!(
+        decide_availability(&effective_availability(&quota_after_job, 3_699)),
+        AvailabilityDecision::SkipToNext
+    );
+    assert_eq!(
+        decide_availability(&effective_availability(&quota_after_job, 3_701)),
+        AvailabilityDecision::AvailableQuotaUnknown
+    );
+    let limited = quota(HarnessKind::Codex, 100, 130, Some(30));
+    assert!(
+        thala_daemon::discovery::rediscovery_due(&[], std::slice::from_ref(&limited), 129)
+            .is_empty()
+    );
+    assert_eq!(
+        thala_daemon::discovery::rediscovery_due(&[], &[limited], 130),
+        vec![HarnessKind::Codex]
+    );
+}
+
+#[test]
+fn s17_2_unknown_discovery_does_not_erase_valid_failure_observation() {
+    let mut logged_out = discovery_record(HarnessKind::Codex, LoginState::LoggedOut, true, 100);
+    logged_out.login_failure_valid_until_unix = Some(300);
+    let unavailable = discovery_record(HarnessKind::Codex, LoginState::Unknown, true, 150);
+    let merged = merge_discovery(Some(&logged_out), unavailable, 150);
+    assert_eq!(merged.login, LoginState::LoggedOut);
+    assert_eq!(merged.login_failure_valid_until_unix, Some(300));
+    let recovered = merge_discovery(
+        Some(&logged_out),
+        discovery_record(HarnessKind::Codex, LoginState::Unknown, true, 301),
+        301,
+    );
+    assert_eq!(recovered.login, LoginState::Unknown);
+    let fresh_login = discovery_record(HarnessKind::Codex, LoginState::LoggedIn, true, 160);
+    assert_eq!(
+        merge_discovery(Some(&logged_out), fresh_login, 160).login,
+        LoginState::LoggedIn
+    );
+
+    let previous_quota = quota(HarnessKind::Codex, 100, 300, Some(300));
+    let fresh_quota = SubscriptionAvailability {
+        rate_limited_retry_after_secs: None,
+        valid_until_unix: None,
+        ..previous_quota.clone()
+    };
+    let preserved =
+        merge_quota_observation(Some(&previous_quota), Some(fresh_quota), &logged_out, 150)
+            .unwrap();
+    assert_eq!(preserved.rate_limited_retry_after_secs, Some(300));
+    assert!(!preserved.credential_ok);
+}
+
+#[test]
+fn s17_2_valid_rate_limit_survives_unreadable_quota_through_persisted_snapshot() {
+    let connection = thala_store::connection::open_in_memory().unwrap();
+    let record = discovery_record(HarnessKind::Codex, LoginState::LoggedIn, true, 100);
+    write_discovery_snapshot(&connection, record.clone(), 100);
+    let previous = quota(HarnessKind::Codex, 100, 400, Some(300));
+    insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::Quota,
+        SnapshotBody::Quota(previous.clone()),
+        100,
+    )
+    .unwrap();
+
+    let merged = merge_quota_observation(Some(&previous), None, &record, 150).unwrap();
+    insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::Quota,
+        SnapshotBody::Quota(merged),
+        150,
+    )
+    .unwrap();
+    let status = load_runtime_status(&connection, 150).unwrap();
+    assert_eq!(
+        status.agents[0].decision,
+        AvailabilityDecision::WaitingOnly {
+            retry_after_secs: Some(300)
+        }
+    );
+    assert_eq!(status.agents[0].observed_unix, Some(100));
+
+    let expired_status = load_runtime_status(&connection, 401).unwrap();
+    assert_eq!(
+        expired_status.agents[0].decision,
+        AvailabilityDecision::AvailableQuotaUnknown
+    );
+    assert_eq!(
+        thala_daemon::discovery::rediscovery_due(&[record], &[previous], 400),
+        vec![HarnessKind::Codex]
+    );
+}
+
+#[test]
+fn s17_2_valid_rate_limit_with_new_logged_out_or_missing_cli_is_unavailable_doctor() {
+    for missing_cli in [false, true] {
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        let previous_discovery =
+            discovery_record(HarnessKind::Codex, LoginState::LoggedIn, true, 100);
+        write_discovery_snapshot(&connection, previous_discovery.clone(), 100);
+        let previous_quota = quota(HarnessKind::Codex, 100, 400, Some(300));
+        insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(previous_quota.clone()),
+            100,
+        )
+        .unwrap();
+
+        let fresh = discovery_record(
+            HarnessKind::Codex,
+            if missing_cli {
+                LoginState::Unknown
+            } else {
+                LoginState::LoggedOut
+            },
+            !missing_cli,
+            150,
+        );
+        let merged_discovery = merge_discovery(Some(&previous_discovery), fresh, 150);
+        write_discovery_snapshot(&connection, merged_discovery.clone(), 150);
+        let merged_quota =
+            merge_quota_observation(Some(&previous_quota), None, &merged_discovery, 150).unwrap();
+        insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(merged_quota.clone()),
+            150,
+        )
+        .unwrap();
+
+        assert!(!merged_quota.credential_ok);
+        assert_eq!(merged_quota.cli_present, !missing_cli);
+        assert_eq!(merged_quota.rate_limited_retry_after_secs, Some(300));
+        let status = load_runtime_status(&connection, 150).unwrap();
+        assert_eq!(
+            status.agents[0].decision,
+            AvailabilityDecision::UnavailableDoctor
+        );
+    }
+}
+
+#[test]
+fn discovery_expiry_and_launch_reread_use_freshness_boundaries() {
+    let record = DiscoveryRecord {
+        login_failure_valid_until_unix: Some(200),
+        ..discovery_record(HarnessKind::Codex, LoginState::LoggedOut, true, 100)
+    };
+    let quota = quota(HarnessKind::Claude, 100, 200, Some(30));
+    assert!(thala_daemon::discovery::rediscovery_due(
+        std::slice::from_ref(&record),
+        std::slice::from_ref(&quota),
+        199
+    )
+    .is_empty());
+    assert_eq!(
+        thala_daemon::discovery::rediscovery_due(
+            std::slice::from_ref(&record),
+            std::slice::from_ref(&quota),
+            200
+        ),
+        vec![HarnessKind::Codex, HarnessKind::Claude]
+    );
+    assert!(!thala_daemon::discovery::launch_reread_required(
+        Some(&quota),
+        109,
+        10
+    ));
+    assert!(thala_daemon::discovery::launch_reread_required(
+        Some(&quota),
+        110,
+        10
+    ));
+    assert!(thala_daemon::discovery::launch_reread_required(
+        None, 110, 10
+    ));
+}
+
+fn assert_case(
+    login: LoginState,
+    cli_present: bool,
+    weekly: Option<u8>,
+    five_hour: bool,
+    retry_after: Option<u64>,
+    expected: AvailabilityDecision,
+) {
+    let record = discovery_record(HarnessKind::Codex, login, cli_present, 100);
+    let mut value = SubscriptionAvailability {
+        weekly_remaining_pct: weekly,
+        five_hour_exhausted: five_hour,
+        rate_limited_retry_after_secs: retry_after,
+        ..quota(HarnessKind::Codex, 100, 200, retry_after)
+    };
+    value.cli_present = cli_present;
+    value.credential_ok = cli_present && login != LoginState::LoggedOut;
+    assert_eq!(decide_availability(&value), expected);
+    let inputs = availability_inputs(
+        &record,
+        "codex",
+        "gpt-6-luna",
+        Some(&QuotaReading {
+            weekly_remaining_pct: weekly,
+            five_hour_exhausted: five_hour,
+            rate_limited_retry_after_secs: retry_after,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+        }),
+    );
+    assert_eq!(decide_availability(&inputs), expected);
+}
+
+fn discovery_record(
+    harness: HarnessKind,
+    login: LoginState,
+    cli_present: bool,
+    observed_unix: u64,
+) -> DiscoveryRecord {
+    DiscoveryRecord {
+        harness,
+        cli_present,
+        version: Some("fixture version".into()),
+        available_models: vec!["fixture-model".into()],
+        login,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::from([DiscoverySignalKind::CliVersion]),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    }
+}
+
+fn model(harness: HarnessKind) -> AgentModel {
+    AgentModel {
+        harness: harness_name(harness).into(),
+        model: "fixture-model".into(),
+    }
+}
+
+fn quota(
+    harness: HarnessKind,
+    observed_unix: u64,
+    valid_until_unix: u64,
+    retry_after: Option<u64>,
+) -> SubscriptionAvailability {
+    SubscriptionAvailability {
+        subscription: harness_name(harness).into(),
+        agent_model: model(harness),
+        weekly_remaining_pct: None,
+        five_hour_exhausted: false,
+        rate_limited_retry_after_secs: retry_after,
+        credential_ok: true,
+        cli_present: true,
+        weekly_reset_unix: None,
+        five_hour_reset_unix: None,
+        observed_unix: Some(observed_unix),
+        valid_until_unix: Some(valid_until_unix),
+    }
+}
+
+fn write_discovery_snapshot(
+    connection: &rusqlite::Connection,
+    discovery: DiscoveryRecord,
+    now_unix: u64,
+) {
+    let available = discovery
+        .available_models
+        .iter()
+        .map(|name| AgentModel {
+            harness: harness_name(discovery.harness).into(),
+            model: name.clone(),
+        })
+        .collect();
+    insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered: vec![discovery],
+        },
+        now_unix,
+    )
+    .unwrap();
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+    }
+}

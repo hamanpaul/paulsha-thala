@@ -11,11 +11,30 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "test-support")]
-static TEST_WRAPPER_NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static TEST_WRAPPER_NONCES: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+    std::sync::OnceLock::new();
+#[cfg(feature = "test-support")]
+static FAIL_NEXT_REAPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "test-support")]
 pub fn authorize_test_wrapper_reaper(nonce: &str) {
-    let _ = TEST_WRAPPER_NONCE.set(nonce.to_owned());
+    TEST_WRAPPER_NONCES
+        .get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
+        .lock()
+        .expect("test wrapper nonce set is not poisoned")
+        .insert(nonce.to_owned());
+}
+
+#[cfg(feature = "test-support")]
+fn test_wrapper_nonce_authorized(nonce: &str) -> bool {
+    TEST_WRAPPER_NONCES
+        .get()
+        .is_some_and(|nonces| nonces.lock().is_ok_and(|nonces| nonces.contains(nonce)))
+}
+
+#[cfg(feature = "test-support")]
+pub fn fail_next_reaper_for_test() {
+    FAIL_NEXT_REAPER.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Run a serializable measurement as the Core UID and return only a complete JSON result.
@@ -261,6 +280,10 @@ pub fn kill_test_session(session_id: u32, grace_secs: u64) -> io::Result<()> {
 }
 
 pub fn reap_current_session_stragglers(launch: &LaunchRecord, grace_secs: u64) -> io::Result<u32> {
+    #[cfg(feature = "test-support")]
+    if FAIL_NEXT_REAPER.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(io::Error::other("injected process-tree reap failure"));
+    }
     // SAFETY: getpid has no preconditions.
     let current = unsafe { libc::getpid() as u32 };
     let wrapper_identity = read_identity(current)?
@@ -269,16 +292,20 @@ pub fn reap_current_session_stragglers(launch: &LaunchRecord, grace_secs: u64) -
     #[cfg(feature = "test-support")]
     // A child integration-test process cannot carry production wrapper argv;
     // require an exact nonce marker and fresh session-leader identity instead.
-    let test_wrapper_matches = TEST_WRAPPER_NONCE
-        .get()
-        .is_some_and(|nonce| nonce == &launch.nonce);
+    let test_wrapper_matches = test_wrapper_nonce_authorized(&launch.nonce);
     #[cfg(not(feature = "test-support"))]
     let test_wrapper_matches = false;
     if !invocation_matches && !test_wrapper_matches {
-        return Ok(0);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "straggler cleanup caller is not the authenticated wrapper",
+        ));
     }
     if wrapper_identity.session != current || wrapper_identity.pgrp != current {
-        return Ok(0);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "straggler cleanup caller is not a session leader",
+        ));
     }
     let grace_deadline = Instant::now() + Duration::from_secs(grace_secs);
     loop {
@@ -440,6 +467,10 @@ fn read_identity(pid: u32) -> io::Result<Option<ProcIdentity>> {
     }))
 }
 
+fn process_entry_disappeared(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 fn process_map() -> io::Result<BTreeMap<u32, ProcStat>> {
     let mut processes = BTreeMap::new();
     for entry in fs::read_dir("/proc")? {
@@ -453,7 +484,7 @@ fn process_map() -> io::Result<BTreeMap<u32, ProcStat>> {
         };
         let stat = match fs::read_to_string(entry.path().join("stat")) {
             Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if process_entry_disappeared(&error) => continue,
             Err(error) => return Err(error),
         };
         let parsed = parse_proc_stat(&stat)
@@ -498,14 +529,24 @@ fn tree_members(wrapper_pid: u32, session_id: u32) -> io::Result<Vec<ProcIdentit
 fn process_has_nonce(pid: u32, nonce: &str) -> io::Result<bool> {
     let bytes = match fs::read(format!("/proc/{pid}/cmdline")) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if process_entry_disappeared(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    Ok(bytes.split(|byte| *byte == 0).any(|argument| {
+    let argv_matches = bytes.split(|byte| *byte == 0).any(|argument| {
         argument
             .strip_prefix(b"--thala-nonce=")
             .is_some_and(|value| value == nonce.as_bytes())
-    }))
+    });
+    if argv_matches {
+        return Ok(true);
+    }
+    #[cfg(feature = "test-support")]
+    if test_wrapper_nonce_authorized(nonce) {
+        return Ok(read_identity(pid)?.is_some_and(|identity| {
+            identity.pid == identity.pgrp && identity.pid == identity.session
+        }));
+    }
+    Ok(false)
 }
 
 fn find_nonce_process(nonce: &str) -> io::Result<Option<ProcIdentity>> {
@@ -530,6 +571,10 @@ fn find_nonce_process(nonce: &str) -> io::Result<Option<ProcIdentity>> {
         found = Some(identity);
     }
     Ok(found)
+}
+
+fn nonce_scan_result(scan: io::Result<Option<ProcIdentity>>) -> Option<bool> {
+    scan.ok().map(|identity| identity.is_some())
 }
 
 fn wrapper_still_matches(
@@ -660,18 +705,25 @@ fn terminate_confirmed_tree(
         thread::sleep(Duration::from_millis(20));
     }
 
-    // Signal the verified leader only after its descendants are gone.
-    if signal_wrapper(wrapper, nonce, libc::SIGTERM, require_nonce)? {
-        killed.insert(wrapper);
-    }
-    let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+    // Once descendants are gone, let the wrapper finish its cancel handling,
+    // measurement, and terminal write before signaling the wrapper itself.
+    let deadline = Instant::now() + Duration::from_secs(grace_secs);
     while read_identity(wrapper.pid)?.is_some() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
-    if read_identity(wrapper.pid)?.is_some()
-        && signal_wrapper(wrapper, nonce, libc::SIGKILL, require_nonce)?
-    {
-        killed.insert(wrapper);
+    if read_identity(wrapper.pid)?.is_some() {
+        if signal_wrapper(wrapper, nonce, libc::SIGTERM, require_nonce)? {
+            killed.insert(wrapper);
+        }
+        let term_deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
+        while read_identity(wrapper.pid)?.is_some() && Instant::now() < term_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if read_identity(wrapper.pid)?.is_some()
+            && signal_wrapper(wrapper, nonce, libc::SIGKILL, require_nonce)?
+        {
+            killed.insert(wrapper);
+        }
     }
 
     let deadline = Instant::now() + Duration::from_secs(grace_secs.max(1));
@@ -701,13 +753,23 @@ fn process_is_wrapper(pid: u32, nonce: &str) -> io::Result<bool> {
         .split(|byte| *byte == 0)
         .filter(|argument| !argument.is_empty())
         .collect::<Vec<_>>();
-    Ok(arguments.iter().any(|argument| *argument == b"job-wrapper")
+    let argv_matches = arguments.iter().any(|argument| *argument == b"job-wrapper")
         && arguments.iter().any(|argument| *argument == b"--launch")
         && arguments.iter().any(|argument| {
             argument
                 .strip_prefix(b"--thala-nonce=")
                 .is_some_and(|value| value == nonce.as_bytes())
-        }))
+        });
+    if argv_matches {
+        return Ok(true);
+    }
+    #[cfg(feature = "test-support")]
+    if test_wrapper_nonce_authorized(nonce) {
+        return Ok(read_identity(pid)?.is_some_and(|identity| {
+            identity.pid == identity.pgrp && identity.pid == identity.session
+        }));
+    }
+    Ok(false)
 }
 
 struct UnixProcessTree;
@@ -788,9 +850,7 @@ impl ProcessTreePort for UnixProcessTree {
         if nonce != launch.nonce {
             return Some(false);
         }
-        find_nonce_process(nonce)
-            .ok()
-            .map(|identity| identity.is_some())
+        nonce_scan_result(find_nonce_process(nonce))
     }
 
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
@@ -875,5 +935,43 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod process_entry_tests {
+    use super::{nonce_scan_result, process_entry_disappeared, ProcIdentity};
+    use std::io;
+
+    #[test]
+    fn linux_proc_esrch_and_not_found_mean_the_process_disappeared() {
+        assert!(process_entry_disappeared(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(process_entry_disappeared(&io::Error::from_raw_os_error(
+            libc::ESRCH
+        )));
+        assert!(!process_entry_disappeared(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn linux_s11_2_nonce_scan_distinguishes_found_absent_and_unreadable() {
+        let identity = ProcIdentity {
+            pid: 17,
+            start_time: 23,
+            pgrp: 17,
+            session: 17,
+        };
+        assert_eq!(nonce_scan_result(Ok(Some(identity))), Some(true));
+        assert_eq!(nonce_scan_result(Ok(None)), Some(false));
+        assert_eq!(
+            nonce_scan_result(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected unreadable process scan",
+            ))),
+            None
+        );
     }
 }

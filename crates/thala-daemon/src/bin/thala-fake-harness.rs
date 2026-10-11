@@ -103,13 +103,24 @@ fn run() -> io::Result<i32> {
                 .and_then(Value::as_u64)
                 .unwrap_or(1);
             let executable = std::env::current_exe()?;
-            Command::new(executable)
+            let detach = cfg!(unix) && std::env::var_os("THALA_FAKE_CHILD_SETSID").is_some();
+            let mut descendant = if detach {
+                let mut command = Command::new("setsid");
+                command.arg(executable);
+                command
+            } else {
+                Command::new(executable)
+            };
+            let child = descendant
                 .env("THALA_FAKE_CHILD", seconds.to_string())
                 .env("THALA_FAKE_DESCENDANT_LEVELS", levels.to_string())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()?;
+            if let Some(ready_path) = std::env::var_os("THALA_FAKE_DESCENDANT_READY") {
+                fs::write(ready_path, child.id().to_string())?;
+            }
         }
         run_git_actions(&scenario)?;
         rewrite_skill_mount(&scenario)?;
@@ -137,11 +148,22 @@ fn run() -> io::Result<i32> {
         if !output.is_empty() {
             println!("{output}");
         }
-    } else if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
-        print!("{output}");
-        io::stdout().flush()?;
     } else {
-        println!("{}", json!({"fake_harness": harness, "argv": argv}));
+        if let Some(model) = scenario.get("model").and_then(Value::as_str) {
+            println!(
+                "{}",
+                json!({
+                    "type": "agent_model",
+                    "agent_model": {"harness": harness, "model": model}
+                })
+            );
+        }
+        if let Some(output) = scenario.get("stdout").and_then(Value::as_str) {
+            print!("{output}");
+            io::stdout().flush()?;
+        } else {
+            println!("{}", json!({"fake_harness": harness, "argv": argv}));
+        }
     }
 
     if let Some(output) = scenario.get("stderr").and_then(Value::as_str) {

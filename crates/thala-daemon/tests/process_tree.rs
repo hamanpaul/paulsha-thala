@@ -131,13 +131,184 @@ fn linux_s11_2_kill_by_nonce_uses_authenticated_wrapper_tree() {
     {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() > 0);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "target ended before kill_by_nonce"
+    );
     thala_daemon::platform::ProcessTreePort::kill_by_nonce(
         &thala_daemon::platform::unix::process_tree_port(),
         &launch,
         1,
     )
     .unwrap();
-    let _ = child.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "kill_by_nonce left the wrapper alive"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let _ = status;
+    assert_eq!(
+        thala_daemon::platform::unix::session_member_count(pid).unwrap(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_s11_2_nonce_on_non_session_leader_is_not_killed() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+        None,
+    );
+    let mut parent = std::process::Command::new("sh");
+    parent
+        .args([
+            "-c",
+            "sh -c 'sleep 30' child --thala-nonce=\"$NONCE\" & wait",
+        ])
+        .env("NONCE", &launch.nonce)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    thala_daemon::platform::unix::install_session_leader(&mut parent);
+    let mut child = parent.spawn().unwrap();
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let members = loop {
+        let members = thala_daemon::platform::unix::session_member_count(pid).unwrap();
+        if members > 0 {
+            break members;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nonce child did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(members > 0);
+    let result = thala_daemon::platform::ProcessTreePort::kill_by_nonce(
+        &thala_daemon::platform::unix::process_tree_port(),
+        &launch,
+        1,
+    );
+    assert!(result.is_err(), "non-session leader nonce was accepted");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "non-session leader was killed"
+    );
+    thala_daemon::platform::unix::kill_test_session(pid, 1).unwrap();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_s11_2_straggler_exiting_within_grace_is_not_killed() {
+    let nonce = format!("reaper-grace-{}", std::process::id());
+    let nonce_argument = format!("--thala-nonce={nonce}");
+    let mut child = thala_daemon::platform::unix::spawn_in_new_session(
+        "sh",
+        &[
+            "-c",
+            "sleep 0.1 & wait",
+            "job-wrapper",
+            "--launch",
+            "fixture-launch.json",
+            "--config",
+            "fixture-daemon.json",
+            &nonce_argument,
+        ],
+    )
+    .unwrap();
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while thala_daemon::platform::unix::session_member_count(pid).unwrap() == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() > 0);
+    let killed =
+        thala_daemon::platform::unix::reap_test_wrapper_stragglers(pid, &nonce, 2).unwrap();
+    assert_eq!(killed, 0);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        thala_daemon::platform::unix::session_member_count(pid).unwrap(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_s11_2_wrapper_ignoring_term_is_killed_after_grace() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+        None,
+    );
+    let nonce = launch.nonce.clone();
+    let nonce_argument = format!("--thala-nonce={nonce}");
+    let mut child = thala_daemon::platform::unix::spawn_in_new_session(
+        "bash",
+        &[
+            "--noprofile",
+            "--norc",
+            "-c",
+            "trap '' TERM; sleep 30 & wait; while :; do read -t 0.1 || :; done",
+            "job-wrapper",
+            "--launch",
+            "fixture-launch.json",
+            "--config",
+            "fixture-daemon.json",
+            &nonce_argument,
+        ],
+    )
+    .unwrap();
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while thala_daemon::platform::unix::session_member_count(pid).unwrap() == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() > 0);
+
+    let result = thala_daemon::platform::ProcessTreePort::kill_by_nonce(
+        &thala_daemon::platform::unix::process_tree_port(),
+        &launch,
+        1,
+    );
+    if let Err(error) = result {
+        let _ = thala_daemon::platform::unix::kill_test_session(pid, 1);
+        let _ = child.wait();
+        panic!("kill_by_nonce failed: {error}");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = thala_daemon::platform::unix::kill_test_session(pid, 1);
+            let _ = child.wait();
+            panic!("TERM-ignoring wrapper was not killed after its grace period");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!status.success());
     assert_eq!(
         thala_daemon::platform::unix::session_member_count(pid).unwrap(),
         0
@@ -323,6 +494,187 @@ fn linux_s11_2_wrapper_reaper_waits_then_kills_setsid_stragglers() {
             "{label}"
         );
     }
+}
+
+#[test]
+fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::job::{CancelIntent, CancelReason};
+
+    for (case, reason, expected_timeout) in [
+        ("timeout", CancelReason::Timeout, true),
+        ("rejected", CancelReason::ClaimRejected, false),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        let runtime_dir = Path::new(&runtime.paths.runtime_root).join(format!("kill-{case}"));
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let mut launch = common::gate_launch(&runtime, command);
+        launch.timeout_secs = 120;
+        launch.worktree_path = Some(runtime.repo_dir.to_string_lossy().into_owned());
+        let git = thala_git::cli::GitCli {
+            repo_dir: runtime.repo_dir.clone(),
+            git_bin: PathBuf::from(config.toolchain_executables.get("git").unwrap()),
+        };
+        let baseline = git.tracked_file_baseline(&runtime.repo_dir).unwrap();
+        launch.launch_commit = Some(git.head_commit(&runtime.repo_dir).unwrap().unwrap());
+        launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+        common::write_launch(&runtime_dir, &launch).unwrap();
+        thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+            .unwrap();
+        let config_path = runtime_dir.join("daemon-config.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+        #[cfg(windows)]
+        let _job = thala_daemon::platform::windows_job::create_named_job_object(
+            &thala_daemon::platform::windows::job_object_name(&launch),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
+        let launch_path = runtime_dir.join("launch.json");
+        let mut child = common::wrapper_child_command(&launch_path, &launch, &config, &config_path)
+            .unwrap()
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let runtime_record = loop {
+            if let Ok(record) = thala_daemon::envelope_io::read_json::<
+                thala_domain::job::RuntimeRecord,
+            >(runtime_dir.join("runtime.json"))
+            {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wrapper did not write runtime.json; child status={:?}; stderr={}",
+                child.try_wait().unwrap(),
+                fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        #[cfg(unix)]
+        let port = thala_daemon::platform::unix::process_tree_port();
+        #[cfg(windows)]
+        let port = thala_daemon::platform::windows::process_tree_port();
+        let facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+        assert!(
+            facts.tree_member_count.is_some_and(|count| count > 0),
+            "{facts:?}"
+        );
+        assert!(!runtime_dir.join("terminal.json").exists());
+        thala_daemon::envelope_io::write_json_atomic(
+            runtime_dir.join("cancel.json"),
+            &CancelIntent {
+                job: launch.job.clone(),
+                reason,
+                detail: NonEmptyString::new("WP6 cancellation fixture").unwrap(),
+                origin: thala_domain::decision::DecisionOrigin::Core,
+            },
+        )
+        .unwrap();
+        thala_daemon::platform::ProcessTreePort::kill_tree(&port, &runtime_record, 5).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "wrapper helper failed with {status}");
+        let terminal: thala_domain::job::TerminalRecord =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+        assert_eq!(terminal.timed_out, expected_timeout, "{case}");
+        assert!(
+            terminal.build_location.is_some(),
+            "measurement missing: {case}"
+        );
+        assert!(
+            terminal.workspace_check.is_some(),
+            "workspace check missing: {case}"
+        );
+    }
+}
+
+#[test]
+fn c4_harness_spawn_descendant_is_reaped_before_terminal() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"spawn_descendant_secs": 30}))
+        .unwrap();
+    let ready_path = runtime.root.path().join("harness-descendant.ready");
+    let mut environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    environment.push((
+        "THALA_FAKE_DESCENDANT_READY".into(),
+        ready_path.to_string_lossy().into_owned(),
+    ));
+    #[cfg(unix)]
+    environment.push(("THALA_FAKE_CHILD_SETSID".into(), "1".into()));
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    launch.timeout_secs = 60;
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("harness-straggler");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.straggler_grace_secs = 3;
+    let config_path = runtime_dir.join("daemon-config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    #[cfg(windows)]
+    let _job = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )
+    .unwrap();
+    let mut wrapper = common::wrapper_child_command(&launch_path, &launch, &config, &config_path)
+        .unwrap()
+        .spawn()
+        .unwrap();
+    #[cfg(unix)]
+    let port = thala_daemon::platform::unix::process_tree_port();
+    #[cfg(windows)]
+    let port = thala_daemon::platform::windows::process_tree_port();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_path.exists() {
+        if std::time::Instant::now() >= deadline {
+            let _ = thala_daemon::platform::ProcessTreePort::kill_by_nonce(&port, &launch, 1);
+            let _ = wrapper.wait();
+            panic!(
+                "fake harness descendant did not reach its ready point; stderr={}",
+                std::fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(ready_path.is_file());
+    assert!(
+        !runtime_dir.join("terminal.json").exists(),
+        "wrapper published terminal while its detached descendant was alive"
+    );
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    let facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
+    assert!(
+        facts.tree_member_count.is_some_and(|count| count > 0),
+        "{facts:?}"
+    );
+
+    let status = wrapper.wait().unwrap();
+    assert!(
+        status.success(),
+        "wrapper child failed with {status}; stderr={}",
+        std::fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default()
+    );
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    assert_eq!(terminal.stragglers_killed, 1);
+    assert!(runtime_dir.join("terminal.json").is_file());
 }
 
 #[cfg(unix)]
@@ -515,4 +867,73 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         "TerminateJobObject left a child in the process tree"
     );
     let _ = child.wait();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s11_2_kill_by_nonce_uses_exact_job_object_and_confirms_absence() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+        None,
+    );
+    let port = thala_daemon::platform::windows::process_tree_port();
+    assert_eq!(
+        thala_daemon::platform::ProcessTreePort::nonce_process_exists(
+            &port,
+            &launch.nonce,
+            &launch,
+        ),
+        Some(false)
+    );
+    thala_daemon::platform::ProcessTreePort::kill_by_nonce(&port, &launch, 5).unwrap();
+
+    let name = thala_daemon::platform::windows::job_object_name(&launch);
+    let job = thala_daemon::platform::windows_job::create_named_job_object(&name).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let mut child = std::process::Command::new(&config.powershell_bin)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ])
+        .env_clear()
+        .envs(common::runtime_shell_environment(&runtime))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    thala_daemon::platform::windows_job::assign_process_id(child.id(), &job).unwrap();
+    assert!(thala_daemon::platform::windows_job::process_ids(&job)
+        .unwrap()
+        .contains(&child.id()));
+    assert_eq!(
+        thala_daemon::platform::ProcessTreePort::nonce_process_exists(
+            &port,
+            &launch.nonce,
+            &launch,
+        ),
+        Some(true)
+    );
+
+    thala_daemon::platform::ProcessTreePort::kill_by_nonce(&port, &launch, 5).unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(
+        thala_daemon::platform::windows_job::active_processes(&job).unwrap(),
+        0
+    );
+    assert_eq!(
+        thala_daemon::platform::ProcessTreePort::nonce_process_exists(
+            &port,
+            &launch.nonce,
+            &launch,
+        ),
+        Some(false)
+    );
 }

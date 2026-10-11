@@ -49,6 +49,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: daemon test-support clippy
+        run: cargo clippy -p thala-daemon --features test-support --all-targets -- -D warnings
       - name: test
         run: cargo test --workspace --no-fail-fast
       - name: daemon test-support and Linux test execution count
@@ -65,11 +67,17 @@ jobs:
       - name: root-mode uid tests
         shell: bash
         run: |
-          set -o pipefail
-          cargo test -p thala-daemon --features test-support --no-run --no-fail-fast --message-format=json 2>cargo-test-build.stderr | tee /tmp/thala-test-artifacts.jsonl
+          set -uo pipefail
+          if ! cargo test -p thala-daemon --features test-support --no-run --message-format=json 2>cargo-test-build.stderr > /tmp/thala-test-artifacts.jsonl; then
+            cat cargo-test-build.stderr
+            cat /tmp/thala-test-artifacts.jsonl
+            exit 1
+          fi
           uid_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "uid" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
-          if [[ -z "$uid_exe" || ! -x "$uid_exe" ]]; then
-            echo "Could not locate the uid integration-test executable"
+          trust_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "trust" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$trust_exe" || ! -x "$trust_exe" ]]; then
+            echo "Could not locate both root-mode integration-test executables (uid and trust)"
+            cat cargo-test-build.stderr
             exit 1
           fi
           sudo groupadd --gid 23003 thala-test-core
@@ -77,26 +85,40 @@ jobs:
           sudo useradd --uid 23001 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-builder
           sudo useradd --uid 23002 --gid 23004 --no-create-home --shell /usr/sbin/nologin thala-test-reviewer
           sudo useradd --uid 23003 --gid 23003 --no-create-home --shell /usr/sbin/nologin thala-test-core
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --no-fail-fast --format pretty 2>&1 | tee root-uid.log
-          root_count=$(grep -Ec '^test .* \.\.\. ok$' root-uid.log || true)
-          trust_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "trust" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
-          if [[ -z "$trust_exe" || ! -x "$trust_exe" ]]; then
-            echo "Could not locate the trust integration-test executable"
+          "$uid_exe" --ignored --list > root-uid.list 2>&1
+          uid_list_status=$?
+          uid_expected=$(grep -Ec ': test$' root-uid.list || true)
+          "$trust_exe" --ignored --list > root-trust.list 2>&1
+          trust_list_status=$?
+          trust_expected=$(grep -Ec ': test$' root-trust.list || true)
+          if (( uid_list_status != 0 || trust_list_status != 0 || uid_expected == 0 || trust_expected == 0 )); then
+            echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; trust status=$trust_list_status count=$trust_expected)"
+            cat root-uid.list root-trust.list
             exit 1
           fi
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --no-fail-fast --format pretty 2>&1 | tee root-trust.log
-          trust_count=$(grep -Ec '^test .* \.\.\. ok$' root-trust.log || true)
-          total_root_count=$((root_count + trust_count))
-          if (( total_root_count == 0 )); then
-            echo "No root-mode tests were executed"
+
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty > root-uid.log 2>&1
+          uid_status=$?
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty > root-trust.log 2>&1
+          trust_status=$?
+          cat root-uid.log
+          cat root-trust.log
+          uid_count=$(grep -Ec '^test .* \.\.\. (ok|FAILED)$' root-uid.log || true)
+          trust_count=$(grep -Ec '^test .* \.\.\. (ok|FAILED)$' root-trust.log || true)
+          if (( uid_count != uid_expected || trust_count != trust_expected )); then
+            echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, trust $trust_count/$trust_expected"
             exit 1
           fi
-          echo "Executed root-mode tests: $total_root_count (uid=$root_count trust=$trust_count)"
+          if (( uid_status != 0 || trust_status != 0 )); then
+            echo "Root-mode tests failed: uid exit=$uid_status, trust exit=$trust_status"
+            exit 1
+          fi
+          echo "Executed root-mode tests: $uid_count+$trust_count=$((uid_count + trust_count)) (matches --ignored --list)"
       - name: crash points compile out without test-support
         shell: bash
         run: |
           cargo build -p thala-daemon --release --target-dir target/no-test-support
-          cargo test -p thala-daemon --no-default-features --lib ci_crash_point_compiled_out_without_test_support
+          cargo test -p thala-daemon --release --no-default-features --lib crash_point::ci_crash_point_compiled_out_without_test_support -- --exact
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_enabled_aborts_child_process -- --exact
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_uses_snake_case_wire_name -- --exact
       - name: windows cross-check

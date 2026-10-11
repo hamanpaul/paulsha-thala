@@ -8,13 +8,16 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(feature = "test-support")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thala_domain::agent::{
-    DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind, HarnessKind,
-    LoginState, SkillSupport,
+    DiscoveryRecord, FailureMarker, HarnessCommandKind, HarnessKind, SkillSupport,
 };
+#[cfg(feature = "test-support")]
+use thala_domain::agent::{DiscoverySignalKind, LoginState};
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::job::LaunchRecord;
@@ -188,7 +191,7 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         for part in argv {
             let lower = part.to_ascii_lowercase();
             let normalized = lower.split_once('=').map_or(lower.as_str(), |(key, _)| key);
-            if forbidden.contains(&lower.as_str()) || launch_tokens.contains(part) {
+            if is_forbidden_flag(&lower, forbidden) || launch_tokens.contains(part) {
                 return false;
             }
             if forbidden.contains(&normalized) || !safe_free_argument(part) {
@@ -197,6 +200,16 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
         }
     }
     true
+}
+
+fn is_forbidden_flag(argument: &str, forbidden: &[&str]) -> bool {
+    forbidden.iter().any(|flag| {
+        argument == *flag
+            || (flag.starts_with('-')
+                && !flag.starts_with("--")
+                && argument.starts_with(flag)
+                && argument.len() > flag.len())
+    })
 }
 
 fn safe_free_argument(argument: &str) -> bool {
@@ -239,12 +252,19 @@ fn safe_flag_body(value: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "test-support")]
 struct FakeAgentAdapter(HarnessKind);
 
-pub fn fake_agent(harness: HarnessKind) -> impl AgentPort {
-    FakeAgentAdapter(harness)
+pub fn adapter_for(harness: HarnessKind, fake_harness: bool) -> Option<Box<dyn AgentPort>> {
+    #[cfg(feature = "test-support")]
+    if fake_harness {
+        return Some(Box::new(FakeAgentAdapter(harness)));
+    }
+    let _ = (harness, fake_harness);
+    None
 }
 
+#[cfg(feature = "test-support")]
 impl AgentPort for FakeAgentAdapter {
     fn harness(&self) -> HarnessKind {
         self.0
@@ -399,12 +419,14 @@ impl AgentPort for FakeAgentAdapter {
             .and_then(|value| value.get("skill_usage_reported"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let observed_agent_model = payload.as_ref().and_then(|value| {
-            value
-                .get("observed_agent_model")
-                .cloned()
-                .and_then(|model| serde_json::from_value::<AgentModel>(model).ok())
-        });
+        let observed_agent_model = stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .find(|event| {
+                event.get("type").and_then(serde_json::Value::as_str) == Some("agent_model")
+            })
+            .and_then(|event| event.get("agent_model").cloned())
+            .and_then(|model| serde_json::from_value::<AgentModel>(model).ok());
         CollectedFacts {
             observed_agent_model,
             payload,
@@ -474,6 +496,7 @@ fn read_pipe(reader: &mut impl Read) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "test-support")]
 fn read_small(path: &str) -> io::Result<Vec<u8>> {
     crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
 }

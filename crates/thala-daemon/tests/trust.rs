@@ -33,11 +33,133 @@ fn c4_1302_split_cargo_test_args_rejects_unfaithful_commands() {
         "cargo test --tests; echo bad",
         "RUST_LOG=1 cargo test --tests",
         "cargo test --tests -- --format json",
+        "cargo test --tests -j 0",
+        "cargo test --tests --jobs 0",
+        "cargo test --tests --jobs nope",
     ] {
         assert!(
             thala_daemon::gate_runner::split_cargo_test_args(command).is_err(),
             "unexpectedly accepted {command:?}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn c4_cargo_zero_exit_with_failed_build_finished_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    let git = common::find_executable("git").expect("git is available for TestRuntime");
+    let (mut launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "cargo test --tests", "", &git);
+    launch.kind = LaunchKind::Gate {
+        gate: GateIdentity(Digest::of(&"failed-build-finished")),
+        command: "cargo test --tests".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    };
+    let python = common::required_python();
+    let fake_cargo = runtime.root.path().join("fake-cargo");
+    fs::write(
+        &fake_cargo,
+        format!(
+            "#!{}\nimport json\nprint(json.dumps({{'reason':'build-finished','success':False}}))\n",
+            python.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config
+        .toolchain_executables
+        .insert("cargo".into(), fake_cargo.to_string_lossy().into_owned());
+
+    let (exit, timed_out, artifacts, build_succeeded, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir).unwrap();
+    assert_eq!(exit, Some(101));
+    assert!(!timed_out);
+    assert_eq!(artifacts, Some(Vec::new()));
+    assert_eq!(build_succeeded, Some(false));
+    assert_eq!(verified, Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn b4_cargo_no_fail_fast_keeps_failure_exit_and_accumulates_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (case, scripts, expected_exit, expected_timeout) in [
+        (
+            "failure-before-timeout",
+            vec!["#!/bin/sh\nexit 1\n", "#!/bin/sh\nsleep 30\n"],
+            Some(1),
+            true,
+        ),
+        (
+            "signal-is-not-timeout",
+            vec!["#!/bin/sh\nkill -TERM $$\n"],
+            None,
+            false,
+        ),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let worktree = runtime.repo_dir.clone();
+        let git = common::find_executable("git").expect("git is available for TestRuntime");
+        let command = if case == "failure-before-timeout" {
+            "cargo test --tests --no-fail-fast"
+        } else {
+            "cargo test --tests"
+        };
+        let (mut launch, runtime_dir, _) =
+            worktree_exec_launch(&runtime, &worktree, command, "", &git);
+        launch.kind = LaunchKind::Gate {
+            gate: GateIdentity(Digest::of(&case)),
+            command: command.into(),
+            required_environment: String::new(),
+            runner: Some(GateRunnerKind::CargoTest),
+        };
+        launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+        let artifacts = scripts
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                worktree
+                    .join("target/debug/deps")
+                    .join(format!("{index}-fixture"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        let python = common::required_python();
+        let fake_cargo = runtime.root.path().join("fake-cargo");
+        let paths_json = serde_json::to_string(&artifacts).unwrap();
+        let paths_literal = serde_json::to_string(&paths_json).unwrap();
+        let scripts_json = serde_json::to_string(&scripts).unwrap();
+        let scripts_literal = serde_json::to_string(&scripts_json).unwrap();
+        let source = format!(
+            "#!{}\nimport json, os\npaths=json.loads({paths_literal})\nscripts=json.loads({scripts_literal})\nfor path, script in zip(paths, scripts):\n os.makedirs(os.path.dirname(path), exist_ok=True)\n with open(path, 'w') as output: output.write(script)\n os.chmod(path, 0o755)\n print(json.dumps({{'reason':'compiler-artifact','profile':{{'test':True}},'executable':path}}))\nprint(json.dumps({{'reason':'build-finished','success':True}}))\n",
+            python.display()
+        );
+        fs::write(&fake_cargo, source).unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config
+            .toolchain_executables
+            .insert("cargo".into(), fake_cargo.to_string_lossy().into_owned());
+        config.gate_timeout_secs = if case == "failure-before-timeout" {
+            1
+        } else {
+            5
+        };
+
+        let (exit, timed_out, _, build_succeeded, verified, _) =
+            common::run_gate(&launch, &config, &runtime_dir).unwrap();
+        assert_eq!(build_succeeded, Some(true), "{case}");
+        assert_eq!(exit, expected_exit, "{case}");
+        assert_eq!(timed_out, expected_timeout, "{case}");
+        assert_eq!(verified, Some(true), "{case}");
     }
 }
 
@@ -65,6 +187,8 @@ fn s8_2_every_free_command_argument_is_checked_and_paid_flags_are_normalized() {
         "hi",
         "ping",
         "--print=hi",
+        "-phi",
+        "-p=hi",
         "--version=",
         "---version",
         "--_x",
@@ -115,28 +239,15 @@ fn worktree_exec_records_loaded_package_and_raw_entry_digest() {
         .git_fixture(&["commit", "--quiet", "-m", "worktree exec fixture"])
         .unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
-    let Some(python) =
-        common::find_executable("python3").or_else(|| common::find_executable("python"))
-    else {
-        eprintln!("skipping WorktreeExec fixture: Python executable not found");
-        return;
-    };
+    let python = common::required_python();
     config
         .toolchain_executables
         .insert("python3".into(), python.to_string_lossy().into_owned());
     let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
     let (launch, runtime_dir, baseline) =
         worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-    let (exit, _, artifacts, _, verified, _) = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    let (exit, _, artifacts, _, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_eq!(exit, Some(0));
     assert_eq!(verified, Some(true));
     let artifact = artifacts.unwrap().pop().unwrap();
@@ -177,30 +288,73 @@ fn worktree_exec_python_child_is_not_verified() {
         .git_fixture(&["commit", "--quiet", "-m", "python child fixture"])
         .unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
-    let Some(python) =
-        common::find_executable("python3").or_else(|| common::find_executable("python"))
-    else {
-        eprintln!("skipping WorktreeExec child fixture: Python executable not found");
-        return;
-    };
+    let python = common::required_python();
     config
         .toolchain_executables
         .insert("python3".into(), python.to_string_lossy().into_owned());
     let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
     let (launch, runtime_dir, _) =
         worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-    let (exit, _, _, _, verified, _) = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_eq!(exit, Some(0));
     assert_eq!(verified, Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn c4_1302_worktree_exec_bytes_os_spawn_and_shell_children_are_unverified() {
+    use std::os::unix::fs::symlink;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
+    fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
+    let child_path = runtime.root.path().join("child-path");
+    fs::create_dir_all(&child_path).unwrap();
+    let true_bin = common::find_executable("true").expect("true is available on Unix");
+    symlink(true_bin, child_path.join("custom-runner")).unwrap();
+    let native_child = format!(
+        "import fixture_pkg, subprocess\nsubprocess.run(['custom-runner'], cwd={}, env={{'PATH': {}}}, check=True)\n",
+        serde_json::to_string(&child_path.to_string_lossy()).unwrap(),
+        serde_json::to_string(&child_path.to_string_lossy()).unwrap()
+    );
+    let cases = [
+        (
+            "bytes-executable",
+            "import fixture_pkg, os, subprocess, sys\nsubprocess.run([os.fsencode(sys.executable), b'-B', b'-c', b'pass'], check=True)\n",
+            false,
+        ),
+        (
+            "os-spawn-python",
+            "import fixture_pkg, os, sys\nos.spawnv(os.P_WAIT, sys.executable, [sys.executable, '-B', '-c', 'pass'])\n",
+            false,
+        ),
+        (
+            "shell-true",
+            "import fixture_pkg, subprocess\nsubprocess.run('true', shell=True, check=True)\n",
+            false,
+        ),
+        ("child-env-cwd-native", native_child.as_str(), true),
+    ];
+    for (case, source, expected_verified) in cases {
+        fs::write(worktree.join("check.py"), source).unwrap();
+        runtime.git_fixture(&["add", "."]).unwrap();
+        runtime
+            .git_fixture(&["commit", "--quiet", "-m", case])
+            .unwrap();
+        let mut config = common::daemon_config(&runtime).unwrap();
+        let python = common::required_python();
+        config
+            .toolchain_executables
+            .insert("python3".into(), python.to_string_lossy().into_owned());
+        let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
+        let (launch, runtime_dir, _) =
+            worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
+        let (exit, _, _, _, verified, _) =
+            common::run_gate(&launch, &config, &runtime_dir).unwrap();
+        assert_eq!(exit, Some(0), "{case}");
+        assert_eq!(verified, Some(expected_verified), "{case}");
+    }
 }
 
 #[cfg(unix)]
@@ -225,30 +379,15 @@ fn c4_1302_worktree_exec_requires_loaded_and_declared_packages() {
             .git_fixture(&["commit", "--quiet", "-m", "package declaration fixture"])
             .unwrap();
         let mut config = common::daemon_config(&runtime).unwrap();
-        let Some(python) =
-            common::find_executable("python3").or_else(|| common::find_executable("python"))
-        else {
-            eprintln!("skipping WorktreeExec package fixture: Python executable not found");
-            return;
-        };
+        let python = common::required_python();
         config
             .toolchain_executables
             .insert("python3".into(), python.to_string_lossy().into_owned());
         let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
         let (launch, runtime_dir, _) =
             worktree_exec_launch(&runtime, &worktree, "check.py", required_environment, &git);
-        let mut stdout =
-            thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-        let mut stderr =
-            thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-        let (exit, _, _, _, verified, _) = thala_daemon::gate_runner::run_gate(
-            &launch,
-            &config,
-            &runtime_dir,
-            &mut stdout,
-            &mut stderr,
-        )
-        .unwrap();
+        let (exit, _, _, _, verified, _) =
+            common::run_gate(&launch, &config, &runtime_dir).unwrap();
         assert_eq!(verified, Some(false), "{case}");
         if case == "not-loaded" {
             assert_eq!(exit, Some(0));
@@ -259,6 +398,8 @@ fn c4_1302_worktree_exec_requires_loaded_and_declared_packages() {
                 artifacts["observation"]["diagnostic"]["fixture_pkg"],
                 worktree
                     .join("fixture_pkg/__init__.py")
+                    .canonicalize()
+                    .unwrap()
                     .to_string_lossy()
                     .as_ref()
             );
@@ -266,6 +407,36 @@ fn c4_1302_worktree_exec_requires_loaded_and_declared_packages() {
             assert_eq!(exit, Some(101));
         }
     }
+}
+
+#[test]
+fn b2_gate_runner_reap_error_does_not_publish_artifacts() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("fixture_pkg")).unwrap();
+    fs::write(worktree.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
+    fs::write(worktree.join("check.py"), "import fixture_pkg\n").unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "reaper failure fixture"])
+        .unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let python = common::required_python();
+    let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
+    let (mut launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
+    launch
+        .env
+        .insert("THALA_TEST_REAPER_FAILURE".into(), "1".into());
+    let mut config = config;
+    config
+        .toolchain_executables
+        .insert("python3".into(), python.to_string_lossy().into_owned());
+    let error = common::run_gate(&launch, &config, &runtime_dir).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("injected process-tree reap failure"));
+    assert!(!runtime_dir.join("gate-artifacts.json").exists());
 }
 
 #[cfg(unix)]
@@ -290,16 +461,7 @@ fn c4_1302_worktree_exec_rejects_external_symlink_entry() {
     let (launch, runtime_dir, _) =
         worktree_exec_launch(&runtime, &worktree, "target/debug/thala", "", &git);
     let config = common::daemon_config(&runtime).unwrap();
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-    let (exit, _, _, _, verified, _) = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_eq!(exit, Some(101));
     assert_eq!(verified, Some(false));
     assert!(!marker.exists(), "external symlink target was executed");
@@ -334,16 +496,7 @@ fn c4_1302_uid_worktree_exec_rejects_external_symlink_entry() {
     launch.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     let config = common::daemon_config(&runtime).unwrap();
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-    let (exit, _, _, _, verified, _) = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    let (exit, _, _, _, verified, _) = common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_eq!(exit, Some(101));
     assert_eq!(verified, Some(false));
     assert!(
@@ -368,7 +521,7 @@ fn c4_1302_cargo_test_rejects_external_compiler_artifact() {
     )
     .unwrap();
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
-    let python = common::find_executable("python3").expect("Python is available for fake cargo");
+    let python = common::find_python().expect("Python 3 was not found on the runner PATH");
     let fake_cargo = runtime.root.path().join("fake-cargo");
     fs::write(
         &fake_cargo,
@@ -395,20 +548,83 @@ fn c4_1302_cargo_test_rejects_external_compiler_artifact() {
     config
         .toolchain_executables
         .insert("cargo".into(), fake_cargo.to_string_lossy().into_owned());
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-    let (exit, _, _, build_succeeded, verified, _) = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    let (exit, _, _, build_succeeded, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_eq!(exit, Some(101));
     assert_eq!(build_succeeded, Some(true));
     assert_eq!(verified, Some(false));
     assert!(!marker.exists(), "outside Cargo artifact was executed");
+}
+
+#[cfg(unix)]
+#[test]
+fn c2_cargo_artifact_outside_target_or_in_baseline_cannot_bind() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for case in ["outside-target", "in-baseline"] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let worktree = runtime.repo_dir.clone();
+        let artifact = if case == "outside-target" {
+            worktree.join("tracked-artifact")
+        } else {
+            worktree.join("target/debug/deps/baseline-artifact")
+        };
+        let marker = runtime.root.path().join("artifact-executed");
+        fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        fs::write(
+            &artifact,
+            format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o755)).unwrap();
+        runtime
+            .git_fixture(&[
+                "add",
+                "-f",
+                artifact.strip_prefix(&worktree).unwrap().to_str().unwrap(),
+            ])
+            .unwrap();
+        runtime
+            .git_fixture(&["commit", "--quiet", "-m", case])
+            .unwrap();
+        let python = common::required_python();
+        let fake_cargo = runtime.root.path().join("fake-cargo");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!{}\nimport json, os\nos.makedirs('target', exist_ok=True)\nprint(json.dumps({{'reason':'compiler-artifact','profile':{{'test':True}},'executable':{}}}))\nprint(json.dumps({{'reason':'build-finished','success':True}}))\n",
+                python.display(),
+                serde_json::to_string(&artifact.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let git = common::find_executable("git").expect("git is available for TestRuntime");
+        let (mut launch, runtime_dir, _) =
+            worktree_exec_launch(&runtime, &worktree, "cargo test --tests", "", &git);
+        launch.kind = LaunchKind::Gate {
+            gate: GateIdentity(Digest::of(&case)),
+            command: "cargo test --tests".into(),
+            required_environment: String::new(),
+            runner: Some(GateRunnerKind::CargoTest),
+        };
+        launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+        let mut config = common::daemon_config(&runtime).unwrap();
+        config
+            .toolchain_executables
+            .insert("cargo".into(), fake_cargo.to_string_lossy().into_owned());
+        let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+        let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+        assert_eq!(terminal.exit_code, Some(101), "{case}");
+        assert!(!marker.exists(), "rejected artifact executed: {case}");
+        let location = terminal.build_location.unwrap();
+        assert_eq!(location.artifacts_verified, Some(false), "{case}");
+        assert_eq!(
+            thala_domain::agent::actual_build_from_location(&location),
+            None,
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -428,12 +644,7 @@ fn c4_1302_worktree_exec_installed_package_loaded_outside_is_history_only() {
     fs::create_dir_all(external.join("fixture_pkg")).unwrap();
     fs::write(external.join("fixture_pkg/__init__.py"), "VALUE = 17\n").unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
-    let Some(python) =
-        common::find_executable("python3").or_else(|| common::find_executable("python"))
-    else {
-        eprintln!("skipping installed package fixture: Python executable not found");
-        return;
-    };
+    let python = common::required_python();
     config
         .toolchain_executables
         .insert("python3".into(), python.to_string_lossy().into_owned());
@@ -490,30 +701,15 @@ fn c4_1302_worktree_exec_git_child_is_observed_and_unloaded_exit_is_unverified()
             .git_fixture(&["commit", "--quiet", "-m", case])
             .unwrap();
         let mut config = common::daemon_config(&runtime).unwrap();
-        let Some(python) =
-            common::find_executable("python3").or_else(|| common::find_executable("python"))
-        else {
-            eprintln!("skipping WorktreeExec child fixture: Python executable not found");
-            return;
-        };
+        let python = common::required_python();
         config
             .toolchain_executables
             .insert("python3".into(), python.to_string_lossy().into_owned());
         let git = PathBuf::from(config.toolchain_executables.get("git").unwrap());
         let (launch, runtime_dir, _) =
             worktree_exec_launch(&runtime, &worktree, "check.py", "package=fixture_pkg", &git);
-        let mut stdout =
-            thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-        let mut stderr =
-            thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-        let (exit, _, _, _, verified, _) = thala_daemon::gate_runner::run_gate(
-            &launch,
-            &config,
-            &runtime_dir,
-            &mut stdout,
-            &mut stderr,
-        )
-        .unwrap();
+        let (exit, _, _, _, verified, _) =
+            common::run_gate(&launch, &config, &runtime_dir).unwrap();
         assert_eq!(exit, Some(0), "{case}");
         assert_eq!(verified, expected, "{case}");
         if case == "no-evidence" {
@@ -832,6 +1028,154 @@ fn s11_6_builder_head_descends_from_launch_is_measured() {
     let check = terminal.workspace_check.unwrap();
     assert!(check.head_descends_from_launch);
     assert_ne!(check.head_commit, launch.launch_commit);
+    let build_location = terminal.build_location.unwrap();
+    assert!(!build_location.tracked_matches_baseline);
+}
+
+#[test]
+fn c2_harness_tracked_file_mutation_is_not_bindable() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::write(worktree.join("tracked.txt"), "launch bytes\n").unwrap();
+    runtime.git_fixture(&["add", "tracked.txt"]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "tracked mutation baseline"])
+        .unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let git = thala_git::cli::GitCli {
+        repo_dir: worktree.clone(),
+        git_bin: PathBuf::from(config.toolchain_executables.get("git").unwrap()),
+    };
+    let baseline = git.tracked_file_baseline(&worktree).unwrap();
+    let launch_commit = git.head_commit(&worktree).unwrap().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "write_file": worktree.join("tracked.txt").to_string_lossy(),
+            "write_content": "changed by harness\n"
+        }))
+        .unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    launch.persona = Persona::Reviewer;
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.launch_commit = Some(launch_commit);
+    launch.checkout_baseline_digest = Some(Digest::of(&baseline));
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("harness-tracked-mutation");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+        .unwrap();
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    let location = terminal.build_location.unwrap();
+    assert!(!location.tracked_matches_baseline);
+    assert_eq!(
+        thala_domain::agent::actual_build_from_location(&location),
+        None
+    );
+}
+
+#[test]
+fn c2_builder_head_on_unrelated_commit_is_measured() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::write(worktree.join("tracked.txt"), "launch state\n").unwrap();
+    runtime.git_fixture(&["add", "tracked.txt"]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "launch ancestry root"])
+        .unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let git = thala_git::cli::GitCli {
+        repo_dir: worktree.clone(),
+        git_bin: PathBuf::from(config.toolchain_executables.get("git").unwrap()),
+    };
+    let baseline = git.tracked_file_baseline(&worktree).unwrap();
+    let launch_commit = git.head_commit(&worktree).unwrap().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "git_actions": [
+                ["checkout", "--orphan", "unrelated-wp6-test"],
+                ["add", "--all"],
+                ["commit", "--quiet", "-m", "unrelated root"]
+            ]
+        }))
+        .unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    launch.persona = Persona::Builder;
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.launch_commit = Some(launch_commit);
+    launch.checkout_baseline_digest = Some(Digest::of(&baseline));
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("builder-unrelated-head");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+        .unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    let check = terminal.workspace_check.unwrap();
+    assert!(!check.head_descends_from_launch);
+    let build_location = terminal.build_location.unwrap();
+    assert!(build_location.measured_with_isolated_git);
+}
+
+#[test]
+fn c2_worktree_with_preseeded_ignored_output_is_not_fresh_or_bindable() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::write(worktree.join(".gitignore"), "ignored-output.bin\n").unwrap();
+    fs::write(worktree.join("tracked.txt"), "tracked\n").unwrap();
+    runtime
+        .git_fixture(&["add", ".gitignore", "tracked.txt"])
+        .unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "ignored output fixture"])
+        .unwrap();
+    fs::write(worktree.join("ignored-output.bin"), "preseeded\n").unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let git = thala_git::cli::GitCli {
+        repo_dir: worktree.clone(),
+        git_bin: PathBuf::from(config.toolchain_executables.get("git").unwrap()),
+    };
+    let baseline = git.tracked_file_baseline(&worktree).unwrap();
+    let launch_commit = git.head_commit(&worktree).unwrap().unwrap();
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    launch.persona = Persona::Builder;
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.launch_commit = Some(launch_commit);
+    launch.checkout_baseline_digest = Some(Digest::of(&baseline));
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("builder-preseeded-output");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
+        .unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    let build_location = terminal.build_location.unwrap();
+    assert!(!build_location.worktree_fresh_at_launch);
+    assert_eq!(
+        thala_domain::agent::actual_build_from_location(&build_location),
+        None
+    );
 }
 
 #[cfg(windows)]
@@ -876,23 +1220,38 @@ fn c4_1302_cargo_runner_forwards_ignored_test_arguments() {
     launch.timeout_secs = 120;
     launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
     let mut config = common::daemon_config(&runtime).unwrap();
-    config
-        .toolchain_executables
-        .insert("cargo".into(), env!("CARGO").to_owned());
-    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
-    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
-    let (exit, _, artifacts, build_succeeded, verified, _) = thala_daemon::gate_runner::run_gate(
-        &launch,
-        &config,
-        &runtime_dir,
-        &mut stdout,
-        &mut stderr,
-    )
-    .unwrap();
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        common::direct_rust_toolchain()
+            .unwrap()
+            .0
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let (exit, _, artifacts, build_succeeded, verified, _) =
+        common::run_gate(&launch, &config, &runtime_dir).unwrap();
     assert_ne!(exit, Some(0));
     assert_eq!(build_succeeded, Some(true));
     assert_eq!(verified, Some(true));
-    assert_eq!(artifacts.unwrap().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(runtime_dir.join("gate-build.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+    }
+    let artifacts = artifacts.unwrap();
+    assert_eq!(artifacts.len(), 1);
+    let artifact_bytes = fs::read(worktree.join(&artifacts[0].path)).unwrap();
+    assert_eq!(
+        artifacts[0].digest,
+        thala_git::worktree::raw_bytes_digest(&artifact_bytes)
+    );
     let output = fs::read_to_string(runtime_dir.join("stdout.log")).unwrap();
     assert!(output.contains("ignored_failure"));
     assert!(output.contains("test result: FAILED"));
@@ -911,6 +1270,141 @@ fn c4_1302_cargo_runner_forwards_ignored_test_arguments() {
         thala_domain::agent::actual_build_from_location(&build_location).is_some(),
         "build location cannot bind: {build_location:#?}"
     );
+}
+
+#[test]
+fn b3_cargo_fail_fast_rechecks_unrun_artifacts_and_keeps_build_binding() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("src")).unwrap();
+    fs::create_dir_all(worktree.join("tests")).unwrap();
+    fs::write(
+        worktree.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(worktree.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    fs::write(
+        worktree.join("tests/a_fail.rs"),
+        "#[test] fn fail_first() { panic!(\"expected fail-fast\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        worktree.join("tests/b_pass.rs"),
+        "#[test] fn must_not_run() { std::fs::write(std::env::var(\"THALA_B_PASS_MARKER\").unwrap(), \"ran\").unwrap(); }\n",
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&["commit", "--quiet", "-m", "multiple cargo artifacts"])
+        .unwrap();
+    let git = common::find_executable("git").expect("git is available for TestRuntime");
+    let (mut launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "cargo test --tests", "", &git);
+    launch.kind = LaunchKind::Gate {
+        gate: GateIdentity(Digest::of(&"cargo-fail-fast-artifacts")),
+        command: "cargo test --tests".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    };
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    let marker = runtime.root.path().join("b-pass-ran");
+    launch.env.insert(
+        "THALA_B_PASS_MARKER".into(),
+        marker.to_string_lossy().into_owned(),
+    );
+    launch.timeout_secs = 120;
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        common::direct_rust_toolchain()
+            .unwrap()
+            .0
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_ne!(terminal.exit_code, Some(0));
+    assert!(!marker.exists(), "default fail-fast still executed b_pass");
+    let location = terminal.build_location.unwrap();
+    assert_eq!(location.gate_build_succeeded, Some(true));
+    assert_eq!(location.artifacts_verified, Some(true));
+    assert!(location.executed_artifacts.as_ref().unwrap().len() >= 2);
+    assert!(
+        thala_domain::agent::actual_build_from_location(&location).is_some(),
+        "unchanged, unrun Cargo artifacts should retain build binding: {location:#?}"
+    );
+}
+
+#[test]
+fn b3_cargo_rechecks_earlier_artifact_after_later_test_mutates_it() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    fs::create_dir_all(worktree.join("src")).unwrap();
+    fs::create_dir_all(worktree.join("tests")).unwrap();
+    fs::write(
+        worktree.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(worktree.join("src/lib.rs"), "pub fn fixture() {}\n").unwrap();
+    fs::write(
+        worktree.join("tests/a_record_path.rs"),
+        "#[test] fn record_path() { std::fs::write(std::env::var(\"THALA_ARTIFACT_RECORD\").unwrap(), std::env::current_exe().unwrap().to_string_lossy().as_bytes()).unwrap(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        worktree.join("tests/z_mutate_earlier.rs"),
+        "#[test] fn mutate_earlier_artifact() { let path = std::fs::read_to_string(std::env::var(\"THALA_ARTIFACT_RECORD\").unwrap()).unwrap(); std::fs::write(path, b\"mutated after earlier test\").unwrap(); }\n",
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&[
+            "commit",
+            "--quiet",
+            "-m",
+            "later test mutates earlier artifact",
+        ])
+        .unwrap();
+    let git = common::find_executable("git").expect("git is available for TestRuntime");
+    let (mut launch, runtime_dir, _) =
+        worktree_exec_launch(&runtime, &worktree, "cargo test --tests", "", &git);
+    launch.kind = LaunchKind::Gate {
+        gate: GateIdentity(Digest::of(&"cargo-mutated-earlier-artifact")),
+        command: "cargo test --tests".into(),
+        required_environment: String::new(),
+        runner: Some(GateRunnerKind::CargoTest),
+    };
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    let marker = runtime.root.path().join("artifact-record.txt");
+    launch.env.insert(
+        "THALA_ARTIFACT_RECORD".into(),
+        marker.to_string_lossy().into_owned(),
+    );
+    launch.timeout_secs = 120;
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        common::direct_rust_toolchain()
+            .unwrap()
+            .0
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    let location = terminal.build_location.unwrap();
+    assert_eq!(location.artifacts_verified, Some(false));
+    assert_eq!(
+        thala_domain::agent::actual_build_from_location(&location),
+        None
+    );
+    let artifacts = location.executed_artifacts.unwrap();
+    assert!(artifacts.len() >= 2);
+    assert!(!artifacts[0].unchanged_after_run);
 }
 
 #[test]
@@ -972,9 +1466,14 @@ fn c4_1302_cargo_partial_artifacts_with_compile_failure_is_not_pass() {
     );
     launch.timeout_secs = 120;
     let mut config = common::daemon_config(&runtime).unwrap();
-    config
-        .toolchain_executables
-        .insert("cargo".into(), env!("CARGO").to_owned());
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        common::direct_rust_toolchain()
+            .unwrap()
+            .0
+            .to_string_lossy()
+            .into_owned(),
+    );
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
 
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
@@ -1070,7 +1569,7 @@ fn cargo_straggler_fixture(runtime: &common::TestRuntime, root_mode: bool) {
         launch.isolation = thala_domain::job::JobIsolation::UidSeparated;
         launch.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
     }
-    let python = common::find_executable("python3").expect("Python is available for fake cargo");
+    let python = common::find_python().expect("Python 3 was not found on the runner PATH");
     let sleep = common::find_executable("sleep").expect("sleep is available on Linux");
     let fake_cargo = runtime.fake_harness_dir.join("cargo-straggler-fixture");
     let artifacts_path = runtime_dir.join("gate-artifacts.json");

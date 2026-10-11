@@ -2,7 +2,6 @@
 
 mod common;
 
-#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -55,6 +54,194 @@ fn s11_3_envelope_five_files_written_durably() {
 }
 
 #[test]
+fn c4_fake_harness_native_model_skills_and_quota_scenarios_are_observed() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let skill_digest = thala_domain::digest::Digest::of(&"used-skill");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "model": "gpt-6-luna",
+            "used_skills": [{"name": "fixture-skill", "digest": skill_digest}],
+            "skill_usage_reported": true,
+            "quota_output": "quota-limit-fixture"
+        }))
+        .unwrap();
+    let env = runtime
+        .fake_harness_env("codex", &scenario)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        env,
+        None,
+    );
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("agent-facts");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    assert_eq!(
+        terminal.observed_agent_model,
+        Some(thala_domain::authorization::AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        })
+    );
+    assert_eq!(
+        terminal.used_skills,
+        vec![("fixture-skill".into(), skill_digest)]
+    );
+    assert!(terminal.skill_usage_reported);
+
+    let output = common::spawn_fake_harness(&runtime, &["usage"], &scenario)
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "quota-limit-fixture"
+    );
+}
+
+#[test]
+fn c4_materialized_skill_mutation_is_measured_after_harness_exit() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let skill_root = runtime
+        .root
+        .path()
+        .join("skill-mounts/job-test/fixture-skill");
+    fs::create_dir_all(&skill_root).unwrap();
+    let initial = b"# original fixture skill\n";
+    fs::write(skill_root.join("SKILL.md"), initial).unwrap();
+    let expected_digest =
+        thala_domain::skill::skill_content_digest(&[thala_domain::skill::SkillFileFacts {
+            path: "SKILL.md".into(),
+            digest: thala_git::worktree::raw_bytes_digest(initial),
+            executable: false,
+        }]);
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"rewrite_skill_mount": "fixture-skill"}))
+        .unwrap();
+    let env = runtime
+        .fake_harness_env("codex", &scenario)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        env,
+        None,
+    );
+    launch.materialized_skills = vec![("fixture-skill".into(), expected_digest)];
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("mutated-skill");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    assert_ne!(terminal.skills_after, launch.materialized_skills);
+    assert_ne!(terminal.skills_after[0].1, expected_digest);
+}
+
+#[cfg(unix)]
+#[test]
+fn c4_materialized_skill_root_symlink_does_not_reuse_launch_digest() {
+    use std::os::unix::fs::symlink;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let skill_root = std::path::PathBuf::from(&runtime.paths.skill_mount_root).join("job-test");
+    let outside = runtime.root.path().join("outside-skills/fixture-skill");
+    fs::create_dir_all(&outside).unwrap();
+    let contents = b"# external skill\n";
+    fs::write(outside.join("SKILL.md"), contents).unwrap();
+    let digest =
+        thala_domain::skill::skill_content_digest(&[thala_domain::skill::SkillFileFacts {
+            path: "SKILL.md".into(),
+            digest: thala_git::worktree::raw_bytes_digest(contents),
+            executable: false,
+        }]);
+    fs::remove_dir_all(&skill_root).unwrap();
+    symlink(runtime.root.path().join("outside-skills"), &skill_root).unwrap();
+
+    let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+    let environment = runtime.fake_harness_env("codex", &scenario).unwrap();
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Harness,
+        vec!["exec".into(), "-m".into(), "gpt-6-luna".into()],
+        environment.into_iter().collect(),
+        None,
+    );
+    launch.materialized_skills = vec![("fixture-skill".into(), digest)];
+    let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("skill-root-symlink");
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    assert_ne!(terminal.skills_after, launch.materialized_skills);
+    assert_ne!(terminal.skills_after[0].1, digest);
+}
+
+#[test]
+fn s11_2_reaper_failure_does_not_write_terminal_or_measurement() {
+    for (case, kind, env) in [
+        (
+            "gate-shell",
+            thala_domain::job::LaunchKind::Gate {
+                gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(
+                    &"reaper-error-shell",
+                )),
+                command: if cfg!(windows) {
+                    "Start-Sleep -Milliseconds 100".into()
+                } else {
+                    "sleep 0.1".into()
+                },
+                required_environment: String::new(),
+                runner: None,
+            },
+            BTreeMap::new(),
+        ),
+        (
+            "harness",
+            thala_domain::job::LaunchKind::Harness,
+            BTreeMap::new(),
+        ),
+    ] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let environment = if case == "harness" {
+            let scenario = runtime.write_scenario(&serde_json::json!({})).unwrap();
+            runtime
+                .fake_harness_env("codex", &scenario)
+                .unwrap()
+                .into_iter()
+                .collect()
+        } else {
+            env
+        };
+        let mut launch = common::launch_record(&runtime, kind, Vec::new(), environment, None);
+        if case == "harness" {
+            launch.argv = vec!["exec".into(), "-m".into(), "gpt-6-luna".into()];
+        }
+        launch
+            .env
+            .insert("THALA_TEST_REAPER_FAILURE".into(), "1".into());
+        let runtime_dir = PathBuf::from(&runtime.paths.runtime_root).join(case);
+        let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+        let config = common::daemon_config(&runtime).unwrap();
+        let error = common::run_wrapper(&launch_path, &config).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("injected process-tree reap failure"));
+        assert!(!runtime_dir.join("terminal.json").exists(), "{case}");
+        assert!(!runtime_dir.join("gate-artifacts.json").exists(), "{case}");
+    }
+}
+
+#[test]
 fn s11_5_terminal_json_half_write_is_never_read() {
     let runtime = common::TestRuntime::new().unwrap();
     let target = runtime.root.path().join("terminal.json");
@@ -94,8 +281,13 @@ fn ci_crash_point_child_invokes_hook() {
             serde_json::from_str(&point.to_string_lossy()).unwrap();
         thala_daemon::crash_point::arm(Some(point));
         let config = thala_daemon::config::load_config(config).unwrap();
-        let _ = common::run_wrapper(launch, &config);
-        panic!("armed crash point did not abort");
+        let launch_path = PathBuf::from(launch);
+        let launch_record: LaunchRecord = read_json(&launch_path).unwrap();
+        #[cfg(unix)]
+        thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch_record.nonce);
+        let args = common::wrapper_args(&launch_path, &launch_record.nonce);
+        let result = thala_daemon::wrapper::run_wrapper(&launch_path, &config, &args);
+        panic!("armed crash point did not abort; wrapper returned {result:?}");
     }
 }
 
@@ -118,8 +310,18 @@ fn ci_crash_point_enabled_aborts_child_process() {
         let config = common::daemon_config(&runtime).unwrap();
         let config_path = runtime.root.path().join("daemon-config.json");
         fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
+        #[cfg(windows)]
+        let _job = thala_daemon::platform::windows_job::create_named_job_object(
+            &thala_daemon::platform::windows::job_object_name(&launch),
+        )
+        .unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", "ci_crash_point_child_invokes_hook"])
+            .env_clear()
+            .env("HOME", runtime.root.path().join("home"))
+            .env("USERPROFILE", runtime.root.path().join("home"))
+            .env("PATH", common::minimal_system_path())
             .env(
                 "THALA_CRASH_POINT_LAUNCH",
                 launch_path.to_string_lossy().as_ref(),
@@ -128,9 +330,16 @@ fn ci_crash_point_enabled_aborts_child_process() {
                 "THALA_CRASH_POINT_CONFIG",
                 config_path.to_string_lossy().as_ref(),
             )
-            .env("THALA_CRASH_POINT", serde_json::to_string(&point).unwrap())
-            .status()
-            .unwrap();
+            .env("THALA_CRASH_POINT", serde_json::to_string(&point).unwrap());
+        #[cfg(windows)]
+        for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+            if let Some(value) = config.inherited_env.get(key) {
+                command.env(key, value);
+            }
+        }
+        #[cfg(unix)]
+        thala_daemon::platform::unix::install_session_leader(&mut command);
+        let status = command.status().unwrap();
         assert!(!status.success(), "armed crash point returned successfully");
         let target = runtime_dir.join(format!("{name}.json"));
         assert!(!target.exists(), "crashed .tmp was visible as {name}.json");

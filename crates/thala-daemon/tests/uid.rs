@@ -223,9 +223,14 @@ fn s11_6_cargo_test_uid_cannot_write_runtime_directory() {
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("baseline.json"), &baseline)
         .unwrap();
     let mut config = common::daemon_config(&runtime).unwrap();
-    config
-        .toolchain_executables
-        .insert("cargo".into(), env!("CARGO").to_owned());
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        common::direct_rust_toolchain()
+            .unwrap()
+            .0
+            .to_string_lossy()
+            .into_owned(),
+    );
 
     let terminal = common::run_wrapper(&launch_path, &config).unwrap();
     assert_eq!(terminal.exit_code, Some(0));

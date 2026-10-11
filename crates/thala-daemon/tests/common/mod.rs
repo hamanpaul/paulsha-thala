@@ -63,10 +63,71 @@ pub(super) fn find_executable(name: &str) -> Option<PathBuf> {
                     continue;
                 }
             }
-            return Some(candidate);
+            return candidate.canonicalize().ok();
         }
     }
     None
+}
+
+pub(super) fn find_python() -> Option<PathBuf> {
+    find_executable("python3").or_else(|| find_executable("python"))
+}
+
+pub(super) fn required_python() -> PathBuf {
+    find_python().unwrap_or_else(|| {
+        panic!("Python executable not found: tried python3 then python on the test PATH")
+    })
+}
+
+pub(super) fn direct_rust_toolchain() -> io::Result<(PathBuf, PathBuf)> {
+    let cargo = PathBuf::from(env!("CARGO"));
+    let canonical_cargo = fs::canonicalize(&cargo).unwrap_or_else(|_| cargo.clone());
+    let is_rustup_proxy = canonical_cargo
+        .file_stem()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("rustup"))
+        || cargo
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("bin"))
+            && cargo
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(".cargo"));
+    let bin = if is_rustup_proxy {
+        let proxy_bin = cargo
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CARGO has no parent"))?;
+        let rustc_proxy = proxy_bin.join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+        let output = Command::new(&rustc_proxy)
+            .arg("--print")
+            .arg("sysroot")
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "rustc --print sysroot failed with {}",
+                output.status
+            )));
+        }
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).join("bin")
+    } else {
+        canonical_cargo
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "CARGO has no parent"))?
+            .to_path_buf()
+    };
+    let cargo = bin.join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
+    let rustc = bin.join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+    if !cargo.is_file() || !rustc.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "direct Rust toolchain executables are missing in {}",
+                bin.display()
+            ),
+        ));
+    }
+    Ok((fs::canonicalize(cargo)?, fs::canonicalize(rustc)?))
 }
 
 pub fn wrapper_args(launch_path: &Path, nonce: &str) -> Vec<String> {
@@ -86,22 +147,130 @@ pub fn run_wrapper(
 ) -> io::Result<thala_domain::job::TerminalRecord> {
     let launch_path = launch_path.as_ref();
     let launch: LaunchRecord = thala_daemon::envelope_io::read_json(launch_path)?;
-    let args = wrapper_args(launch_path, &launch.nonce);
+    let runtime_dir = launch_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launch path has no parent"))?;
+    let config_path = runtime_dir.join("daemon-config.json");
+    fs::write(&config_path, serde_json::to_vec(config)?)?;
     #[cfg(windows)]
-    let job = {
-        let job = thala_daemon::platform::windows_job::create_named_job_object(
-            &thala_daemon::platform::windows::job_object_name(&launch),
-        )?;
-        thala_daemon::platform::windows_job::assign_current_process(&job)?;
-        job
-    };
-    let result = thala_daemon::wrapper::run_wrapper(launch_path, config, &args);
-    #[cfg(windows)]
-    drop(job);
-    result
+    let _job = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )?;
+    let mut command = wrapper_child_command(launch_path, &launch, config, &config_path)?;
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
 }
 
-fn minimal_system_path() -> String {
+pub(super) fn wrapper_child_command(
+    launch_path: &Path,
+    launch: &LaunchRecord,
+    config: &thala_daemon::config::DaemonConfig,
+    config_path: &Path,
+) -> io::Result<Command> {
+    #[cfg(not(windows))]
+    let _ = config;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "--exact",
+            "common::ci_wrapper_child_runs_wrapper",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("THALA_WRAPPER_CHILD_LAUNCH", launch_path)
+        .env("THALA_WRAPPER_CHILD_CONFIG", config_path)
+        .env("HOME", &launch.job_home)
+        .env("USERPROFILE", &launch.job_home)
+        .env("PATH", minimal_system_path());
+    if launch
+        .env
+        .get("THALA_TEST_REAPER_FAILURE")
+        .is_some_and(|value| value == "1")
+    {
+        command.env("THALA_TEST_REAPER_FAILURE", "1");
+    }
+    #[cfg(windows)]
+    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+        if let Some(value) = config.inherited_env.get(key) {
+            command.env(key, value);
+        }
+    }
+    #[cfg(unix)]
+    thala_daemon::platform::unix::install_session_leader(&mut command);
+    Ok(command)
+}
+
+type GateRunOutput = (
+    Option<i32>,
+    bool,
+    Option<Vec<thala_domain::agent::ExecutedArtifact>>,
+    Option<bool>,
+    Option<bool>,
+    u32,
+);
+
+pub(super) fn run_gate(
+    launch: &LaunchRecord,
+    config: &thala_daemon::config::DaemonConfig,
+    runtime_dir: &Path,
+) -> io::Result<GateRunOutput> {
+    fs::create_dir_all(runtime_dir)?;
+    let launch_path = write_launch(runtime_dir, launch)?;
+    let config_path = runtime_dir.join("daemon-config.json");
+    fs::write(&config_path, serde_json::to_vec(config)?)?;
+    #[cfg(windows)]
+    let _job = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(launch),
+    )?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", "common::ci_gate_runner_child_runs"])
+        .env_clear()
+        .env("THALA_GATE_CHILD_LAUNCH", &launch_path)
+        .env("THALA_GATE_CHILD_CONFIG", &config_path)
+        .env("HOME", &launch.job_home)
+        .env("USERPROFILE", &launch.job_home)
+        .env("PATH", minimal_system_path());
+    #[cfg(windows)]
+    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+        if let Some(value) = config.inherited_env.get(key) {
+            command.env(key, value);
+        }
+    }
+    #[cfg(unix)]
+    thala_daemon::platform::unix::install_session_leader(&mut command);
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "gate runner child failed with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let result: serde_json::Value =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("gate-run-result.json"))?;
+    if let Some(error) = result.get("error").and_then(serde_json::Value::as_str) {
+        return Err(io::Error::other(error.to_owned()));
+    }
+    serde_json::from_value(
+        result
+            .get("result")
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "gate result is missing"))?,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+pub(super) fn minimal_system_path() -> String {
     #[cfg(unix)]
     {
         "/usr/bin:/bin".into()
@@ -114,6 +283,88 @@ fn minimal_system_path() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+#[test]
+fn ci_wrapper_child_runs_wrapper() {
+    let (Some(launch_path), Some(config_path)) = (
+        std::env::var_os("THALA_WRAPPER_CHILD_LAUNCH"),
+        std::env::var_os("THALA_WRAPPER_CHILD_CONFIG"),
+    ) else {
+        return;
+    };
+    let launch_path = PathBuf::from(launch_path);
+    let launch: LaunchRecord = thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+    #[cfg(unix)]
+    thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
+    #[cfg(unix)]
+    if std::env::var_os("THALA_TEST_REAPER_FAILURE").is_some() {
+        thala_daemon::platform::unix::fail_next_reaper_for_test();
+    }
+    #[cfg(windows)]
+    if launch
+        .env
+        .get("THALA_TEST_REAPER_FAILURE")
+        .is_some_and(|value| value == "1")
+    {
+        thala_daemon::platform::windows::fail_next_reaper_for_test();
+    }
+    let config = thala_daemon::config::load_config(config_path).unwrap();
+    let args = wrapper_args(&launch_path, &launch.nonce);
+    thala_daemon::wrapper::run_wrapper(&launch_path, &config, &args).unwrap();
+}
+
+#[test]
+fn ci_gate_runner_child_runs() {
+    let (Some(launch_path), Some(config_path)) = (
+        std::env::var_os("THALA_GATE_CHILD_LAUNCH"),
+        std::env::var_os("THALA_GATE_CHILD_CONFIG"),
+    ) else {
+        return;
+    };
+    let launch_path = PathBuf::from(launch_path);
+    let launch: LaunchRecord = thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+    let config = thala_daemon::config::load_config(config_path).unwrap();
+    #[cfg(unix)]
+    {
+        thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
+        if launch
+            .env
+            .get("THALA_TEST_REAPER_FAILURE")
+            .is_some_and(|value| value == "1")
+        {
+            thala_daemon::platform::unix::fail_next_reaper_for_test();
+        }
+    }
+    #[cfg(windows)]
+    if launch
+        .env
+        .get("THALA_TEST_REAPER_FAILURE")
+        .is_some_and(|value| value == "1")
+    {
+        thala_daemon::platform::windows::fail_next_reaper_for_test();
+    }
+    #[cfg(windows)]
+    let _job = thala_daemon::platform::windows::attach_current_wrapper_to_job(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )
+    .unwrap();
+    let runtime_dir = launch_path.parent().unwrap();
+    let mut stdout = thala_daemon::envelope_io::append_log(runtime_dir.join("stdout.log")).unwrap();
+    let mut stderr = thala_daemon::envelope_io::append_log(runtime_dir.join("stderr.log")).unwrap();
+    let result = thala_daemon::gate_runner::run_gate(
+        &launch,
+        &config,
+        runtime_dir,
+        &mut stdout,
+        &mut stderr,
+    );
+    let value = match result {
+        Ok(result) => serde_json::json!({"result": result}),
+        Err(error) => serde_json::json!({"error": error.to_string()}),
+    };
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("gate-run-result.json"), &value)
+        .unwrap();
 }
 
 impl TestRuntime {
@@ -207,20 +458,20 @@ impl TestRuntime {
 
         if root_mode {
             #[cfg(unix)]
-            configure_root_mode(
-                root_path,
-                &home,
-                &state,
-                &runtime,
-                &worktrees,
-                &isolation,
-                &job_homes,
-                &skill_mounts,
-                &skills,
-                &skill_cache,
-                &repo_dir,
-                &fake_harness_dir,
-            )?;
+            configure_root_mode(RootModeLayout {
+                root: root_path,
+                home: &home,
+                state: &state,
+                runtime: &runtime,
+                worktrees: &worktrees,
+                isolation: &isolation,
+                job_homes: &job_homes,
+                skill_mounts: &skill_mounts,
+                skills: &skills,
+                skill_cache: &skill_cache,
+                repo: &repo_dir,
+                fake_bin: &fake_harness_dir,
+            })?;
         }
 
         Ok(Self {
@@ -408,30 +659,15 @@ pub(super) fn daemon_config(
             .into_owned(),
         inherited_env: inherited_environment(),
         toolchain_executables: {
-            let cargo = PathBuf::from(env!("CARGO"));
-            let rustc = find_executable("rustc")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "rustc not found"))?;
-            let sysroot = Command::new(&rustc)
-                .arg("--print")
-                .arg("sysroot")
-                .output()?;
-            if !sysroot.status.success() {
-                return Err(io::Error::other("rustc --print sysroot failed"));
-            }
-            let rustc_in_sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim())
-                .join("bin")
-                .join(if cfg!(windows) { "rustc.exe" } else { "rustc" });
+            let (cargo, rustc) = direct_rust_toolchain()?;
             let git = find_executable("git")
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git not found"))?;
             let mut tools = BTreeMap::from([
                 ("cargo".into(), cargo.to_string_lossy().into_owned()),
-                (
-                    "rustc".into(),
-                    rustc_in_sysroot.to_string_lossy().into_owned(),
-                ),
+                ("rustc".into(), rustc.to_string_lossy().into_owned()),
                 ("git".into(), git.to_string_lossy().into_owned()),
             ]);
-            if let Some(python) = find_executable("python3").or_else(|| find_executable("python")) {
+            if let Some(python) = find_python() {
                 tools.insert("python3".into(), python.to_string_lossy().into_owned());
             }
             tools
@@ -486,7 +722,15 @@ pub(super) fn launch_record(
     LaunchRecord {
         format_version: 1,
         job: JobRef {
-            job: JobId::from("job-test"),
+            job: JobId::from(format!(
+                "job-{}",
+                runtime
+                    .root
+                    .path()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            )),
             attempt: 1,
         },
         claim: ClaimId::from("claim-test"),
@@ -524,8 +768,24 @@ pub(super) fn launch_record(
             .join("skill-mounts/job-test")
             .to_string_lossy()
             .into_owned(),
-        runtime_instance_id: "test-instance".into(),
-        nonce: "test-nonce".into(),
+        runtime_instance_id: format!(
+            "instance-{}",
+            runtime
+                .root
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
+        nonce: format!(
+            "nonce-{}",
+            runtime
+                .root
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
         isolation: if uid_gid.is_some() {
             JobIsolation::UidSeparated
         } else {
@@ -573,21 +833,39 @@ pub(super) fn write_launch(runtime_dir: &Path, launch: &LaunchRecord) -> io::Res
 }
 
 #[cfg(unix)]
-fn configure_root_mode(
-    root: &Path,
-    home: &Path,
-    state: &Path,
-    runtime: &Path,
-    worktrees: &Path,
-    isolation: &Path,
-    job_homes: &Path,
-    skill_mounts: &Path,
-    skills: &Path,
-    skill_cache: &Path,
-    repo: &Path,
-    fake_bin: &Path,
-) -> io::Result<()> {
+struct RootModeLayout<'a> {
+    root: &'a Path,
+    home: &'a Path,
+    state: &'a Path,
+    runtime: &'a Path,
+    worktrees: &'a Path,
+    isolation: &'a Path,
+    job_homes: &'a Path,
+    skill_mounts: &'a Path,
+    skills: &'a Path,
+    skill_cache: &'a Path,
+    repo: &'a Path,
+    fake_bin: &'a Path,
+}
+
+#[cfg(unix)]
+fn configure_root_mode(layout: RootModeLayout<'_>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+
+    let RootModeLayout {
+        root,
+        home,
+        state,
+        runtime,
+        worktrees,
+        isolation,
+        job_homes,
+        skill_mounts,
+        skills,
+        skill_cache,
+        repo,
+        fake_bin,
+    } = layout;
 
     if !thala_daemon::platform::unix::is_root() {
         return Err(io::Error::new(

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::agents::HarnessCommandTable;
 use serde::{Deserialize, Serialize};
+use thala_domain::job::LaunchRecord;
 use thala_domain::persona::Persona;
 
 /// All daemon paths are supplied by the caller; library code never consults HOME.
@@ -91,6 +92,57 @@ impl DaemonConfig {
                 )));
             }
         }
+        #[cfg(windows)]
+        self.validate_windows_toolchain_paths(&[])?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_for_launch(&self, launch: &LaunchRecord) -> io::Result<()> {
+        self.validate()?;
+        #[cfg(windows)]
+        {
+            let mut forbidden = vec![launch.job_home.as_str(), launch.skill_mount.as_str()];
+            if let Some(worktree) = launch.worktree_path.as_deref() {
+                forbidden.push(worktree);
+            }
+            self.validate_windows_toolchain_paths(&forbidden)?;
+        }
+        #[cfg(not(windows))]
+        let _ = launch;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn validate_windows_toolchain_paths(&self, extra_forbidden: &[&str]) -> io::Result<()> {
+        let mut forbidden = vec![
+            self.paths.job_home_root.as_str(),
+            self.paths.worktree_root.as_str(),
+            self.paths.skill_mount_root.as_str(),
+            self.paths.skills_root.as_str(),
+        ];
+        forbidden.extend(extra_forbidden.iter().copied());
+        let forbidden = forbidden
+            .into_iter()
+            .map(|path| canonicalize_for_comparison(Path::new(path)))
+            .collect::<io::Result<Vec<_>>>()?;
+
+        for (name, executable) in &self.toolchain_executables {
+            let executable = canonicalize_for_comparison(Path::new(executable))?;
+            let directory = executable.parent().ok_or_else(|| {
+                invalid_config(format!(
+                    "toolchain executable {name:?} has no parent directory"
+                ))
+            })?;
+            if has_cargo_bin_component(directory)
+                || forbidden
+                    .iter()
+                    .any(|root| windows_path_is_within(directory, root))
+            {
+                return Err(invalid_config(format!(
+                    "toolchain executable {name:?} resolves inside a forbidden job, worktree, skill, or .cargo\\bin directory"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -129,4 +181,55 @@ pub fn runtime_paths_from(home: &Path, data_root: &Path) -> RuntimePaths {
 
 fn invalid_config(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(windows)]
+fn canonicalize_for_comparison(path: &Path) -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+
+    let mut current = path;
+    let mut missing = Vec::<OsString>::new();
+    while !current.exists() {
+        let component = current.file_name().ok_or_else(|| {
+            invalid_config(format!("path cannot be canonicalized: {}", path.display()))
+        })?;
+        missing.push(component.to_owned());
+        current = current.parent().ok_or_else(|| {
+            invalid_config(format!("path cannot be canonicalized: {}", path.display()))
+        })?;
+    }
+    let mut result = current.canonicalize()?;
+    for component in missing.iter().rev() {
+        result.push(component);
+    }
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn windows_path_is_within(path: &Path, root: &Path) -> bool {
+    let path = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let root = root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|tail| tail.starts_with('\\'))
+}
+
+#[cfg(windows)]
+fn has_cargo_bin_component(path: &Path) -> bool {
+    let parts = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    parts
+        .windows(2)
+        .any(|pair| pair[0] == ".cargo" && pair[1] == "bin")
 }

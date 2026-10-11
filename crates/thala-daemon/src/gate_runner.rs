@@ -31,57 +31,93 @@ packages = json.loads(os.environ.get('THALA_GATE_PACKAGES', '[]'))
 worktree = os.path.realpath(os.environ['THALA_GATE_WORKTREE'])
 child = {'python': False}
 diagnostic = {}
-def _is_python(value):
+def _first(value):
     if isinstance(value, (list, tuple)):
         value = value[0] if value else None
-    if not isinstance(value, str) or not value:
-        return False
-    path = shutil.which(value) or value
-    base = os.path.basename(path).lower()
     try:
-        if os.path.realpath(path) == os.path.realpath(sys.executable):
-            return True
+        return os.fsdecode(value) if value else None
+    except (TypeError, ValueError):
+        return None
+def _event_env(value):
+    if value is None:
+        return os.environ
+    if not isinstance(value, dict):
+        return None
+    try:
+        return {os.fsdecode(key): os.fsdecode(item) for key, item in value.items()}
     except Exception:
-        pass
+        return None
+def _resolve(value, env, cwd):
+    value = _first(value)
+    if not value or env is None:
+        return None
+    if os.path.dirname(value):
+        path = value if os.path.isabs(value) else os.path.join(cwd or os.getcwd(), value)
+    else:
+        path = shutil.which(value, path=env.get('PATH', ''))
+    return os.path.realpath(path) if path else None
+def _is_python(value, env=None, cwd=None):
+    value = _first(value)
+    if not value:
+        return True
+    base = os.path.basename(value).lower()
     if base.startswith(('python', 'pypy')):
         return True
+    path = _resolve(value, env, cwd)
+    if path is None:
+        return True
     try:
+        if path == os.path.realpath(sys.executable):
+            return True
         with open(path, 'rb') as stream:
             first = stream.readline(4096).decode('utf-8', 'replace').strip()
         if first.startswith('#!'):
-            line = first[2:].strip().split()
-            if line and (os.path.basename(line[0]).lower().startswith(('python', 'pypy'))
-                         or (os.path.basename(line[0]) == 'env' and len(line) > 1
-                             and os.path.basename(line[1]).lower().startswith(('python', 'pypy')))):
+            words = first[2:].strip().split()
+            interpreter = os.path.basename(words[0]).lower() if words else ''
+            if interpreter == 'env':
+                words = [word for word in words[1:] if word not in ('-S', '-u', '--ignore-environment')]
+                interpreter = os.path.basename(words[0]).lower() if words else ''
+            if interpreter.startswith(('python', 'pypy')):
                 return True
-    except Exception:
-        pass
+    except OSError:
+        return True
     return False
-def _is_shell(value):
-    if isinstance(value, (list, tuple)):
-        value = value[0] if value else None
-    if not isinstance(value, str) or not value:
-        return False
-    base = os.path.basename(value).lower()
+def _is_shell(value, env=None, cwd=None):
+    value = _first(value)
+    if not value:
+        return True
+    path = _resolve(value, env, cwd)
+    base = os.path.basename(path or value).lower()
     return base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'cmd', 'cmd.exe', 'pwsh', 'powershell')
+def _observe_spawn(executable, argv, cwd, env):
+    child_env = _event_env(env)
+    candidate = executable if executable is not None else argv
+    if _is_python(candidate, child_env, cwd) or _is_shell(candidate, child_env, cwd):
+        child['python'] = True
 def _audit(event, args):
     if event in ('os.fork', 'os.forkpty', 'os.system'):
         child['python'] = True
     elif event == 'subprocess.Popen':
         executable = args[0] if args else None
         argv = args[1] if len(args) > 1 else None
-        if _is_python(executable or argv) or _is_shell(executable or argv):
-            child['python'] = True
+        cwd = args[2] if len(args) > 2 else None
+        env = args[3] if len(args) > 3 else None
+        _observe_spawn(executable, argv, cwd, env)
     elif event == 'os.spawn':
         executable = args[1] if len(args) > 1 else None
         argv = args[2] if len(args) > 2 else None
-        if _is_python(executable or argv) or _is_shell(executable or argv):
-            child['python'] = True
-    elif event in ('os.exec', 'os.posix_spawn'):
+        env = args[3] if len(args) > 3 else None
+        _observe_spawn(executable, argv, None, env)
+    elif event == 'os.exec':
         executable = args[0] if args else None
         argv = args[1] if len(args) > 1 else None
-        if _is_python(executable or argv) or _is_shell(executable or argv):
-            child['python'] = True
+        env = args[2] if len(args) > 2 else None
+        _observe_spawn(executable, argv, None, env)
+    elif event == 'os.posix_spawn':
+        executable = args[0] if args else None
+        argv = args[1] if len(args) > 1 else None
+        env = args[2] if len(args) > 2 else None
+        _observe_spawn(executable, argv, None, env)
 sys.addaudithook(_audit)
 sys.argv = [entry] + entry_args
 sys.path[0] = os.path.dirname(entry)
@@ -476,12 +512,17 @@ fn run_cargo_test(
             stragglers_killed,
         ));
     }
+    executables.sort_by_key(|path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    let worktree_root = worktree.canonicalize()?;
     let target_root = target.canonicalize()?;
     let baseline = read_baseline(runtime_dir, launch)?;
     let mut artifacts = Vec::new();
     for executable in executables {
         let canonical = executable.canonicalize()?;
-        if !canonical.starts_with(&target_root) {
+        if !canonical_path_is_within(&canonical, &target_root) {
             crate::envelope_io::write_json_atomic(
                 runtime_dir.join("gate-artifacts.json"),
                 &artifacts,
@@ -495,11 +536,12 @@ fn run_cargo_test(
                 stragglers_killed,
             ));
         }
-        let relative = canonical
-            .strip_prefix(&worktree.canonicalize()?)
-            .map_err(|_| invalid_input("artifact escaped worktree"))?;
-        let relative_text = relative.to_string_lossy().replace('\\', "/");
-        if baseline.iter().any(|entry| entry.path == relative_text) {
+        let relative_text = canonical_relative_path(&canonical, &worktree_root)
+            .ok_or_else(|| invalid_input("artifact escaped worktree"))?;
+        if baseline
+            .iter()
+            .any(|entry| same_relative_path(&entry.path, &relative_text))
+        {
             return Ok((
                 Some(101),
                 false,
@@ -551,13 +593,19 @@ fn run_cargo_test(
             thala_git::worktree::raw_bytes_digest(&after) == artifact.digest;
         if timed_out || exit != Some(0) {
             if final_exit == Some(0) {
-                final_exit = if timed_out { None } else { exit };
-                final_timed_out = timed_out;
+                final_exit = exit;
             }
+            final_timed_out |= timed_out;
             if !no_fail_fast || timed_out {
                 break;
             }
         }
+    }
+    for artifact in &mut artifacts {
+        let path = worktree.join(&artifact.path);
+        let after = crate::envelope_io::read_limited_nofollow(&path, 512 * 1024 * 1024)?;
+        artifact.unchanged_after_run =
+            thala_git::worktree::raw_bytes_digest(&after) == artifact.digest;
     }
     crate::envelope_io::write_json_atomic(runtime_dir.join("gate-artifacts.json"), &artifacts)?;
     let verified = artifacts
@@ -610,16 +658,17 @@ fn run_worktree_exec(
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let entry_path = root.join(&entry).canonicalize()?;
-    if !entry_path.starts_with(&root) || !entry_path.is_file() {
+    if !canonical_path_is_within(&entry_path, &root) || !entry_path.is_file() {
         return Ok((Some(101), false, None, None, Some(false), 0));
     }
     let baseline = read_baseline(runtime_dir, launch)?;
-    let relative = entry_path
-        .strip_prefix(&root)
-        .map_err(|_| invalid_input("entry escaped worktree"))?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let Some(baseline_entry) = baseline.iter().find(|item| item.path == relative) else {
+    let Some(relative) = canonical_relative_path(&entry_path, &root) else {
+        return Ok((Some(101), false, None, None, Some(false), 0));
+    };
+    let Some(baseline_entry) = baseline
+        .iter()
+        .find(|item| same_relative_path(&item.path, &relative))
+    else {
         return Ok((Some(101), false, None, None, Some(false), 0));
     };
     let bytes = crate::envelope_io::read_limited_nofollow(&entry_path, 64 * 1024 * 1024)?;
@@ -704,7 +753,11 @@ fn run_worktree_exec(
             loaded
                 .get(package)
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|path| Path::new(path).starts_with(root.as_path()))
+                .is_some_and(|path| {
+                    Path::new(path)
+                        .canonicalize()
+                        .is_ok_and(|path| canonical_path_is_within(&path, &root))
+                })
         })
     });
     let no_python_child = observation
@@ -837,4 +890,63 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+fn canonical_path_is_within(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let path = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        let root = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        path == root
+            || path
+                .strip_prefix(&root)
+                .is_some_and(|tail| tail.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
+    }
+}
+
+fn canonical_relative_path(path: &Path, root: &Path) -> Option<String> {
+    if !canonical_path_is_within(path, root) || path == root {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let path_text = path.to_string_lossy().replace('/', "\\");
+        let root_text = root
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_owned();
+        let tail = path_text.get(root_text.len()..)?.trim_start_matches('\\');
+        Some(tail.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(root)
+            .ok()
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+fn same_relative_path(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.replace('\\', "/")
+            .eq_ignore_ascii_case(&right.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }

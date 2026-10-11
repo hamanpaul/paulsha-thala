@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ use thala_domain::job::{
 use thala_domain::persona::Persona;
 use thala_domain::skill::SkillFileFacts;
 
-use crate::agents::{AgentPort, CollectedFacts};
+use crate::agents::CollectedFacts;
 use crate::config::DaemonConfig;
 
 type GateRunnerFacts = (Option<Vec<ExecutedArtifact>>, Option<bool>, Option<bool>);
@@ -28,13 +28,14 @@ pub fn run_wrapper(
     config: &DaemonConfig,
     process_args: &[String],
 ) -> io::Result<TerminalRecord> {
-    config.validate()?;
     let launch_path = launch_path.as_ref();
     let launch: LaunchRecord = crate::envelope_io::read_json(launch_path)?;
     let runtime_dir = launch_path
         .parent()
         .ok_or_else(|| invalid_input("launch path has no parent"))?;
-    if !wrapper_launch_valid(&launch, process_args) {
+    if !wrapper_launch_valid(&launch, launch_path, process_args)
+        || config.validate_for_launch(&launch).is_err()
+    {
         let mut failure_markers = BTreeSet::new();
         failure_markers.insert(FailureMarker::ConfigInvalid);
         let terminal = TerminalRecord {
@@ -108,33 +109,24 @@ pub fn run_wrapper(
         LaunchKind::Gate {
             runner: Some(_), ..
         } => {
-            match crate::gate_runner::run_gate(
-                &launch,
-                config,
-                runtime_dir,
-                &mut stdout_log,
-                &mut stderr_log,
-            ) {
-                Ok((exit, timed_out, artifacts, build_succeeded, artifacts_verified, count)) => {
-                    build_runner = Some((artifacts, build_succeeded, artifacts_verified));
-                    (exit, timed_out, count)
-                }
-                Err(error) => {
-                    collected
-                        .failure_markers
-                        .insert(FailureMarker::ConfigInvalid);
-                    let _ = writeln!(stderr_log, "{error}");
-                    (Some(101), false, 0)
-                }
-            }
+            let (exit, timed_out, artifacts, build_succeeded, artifacts_verified, count) =
+                crate::gate_runner::run_gate(
+                    &launch,
+                    config,
+                    runtime_dir,
+                    &mut stdout_log,
+                    &mut stderr_log,
+                )?;
+            build_runner = Some((artifacts, build_succeeded, artifacts_verified));
+            (exit, timed_out, count)
         }
         LaunchKind::Gate {
             command,
             runner: None,
             ..
         } => {
-            let script = shell_contract(&launch, command)?;
-            let mut child = job_shell_command(&launch, &script)?;
+            let script = shell_contract(&launch, config, command)?;
+            let mut child = job_shell_command(&launch, config, &script)?;
             configure_child(&mut child, &launch, config, runtime_dir)?;
             let (exit, timed_out) = run_child(
                 &mut child,
@@ -160,6 +152,23 @@ pub fn run_wrapper(
                 .iter()
                 .find(|table| table.harness == harness)
                 .ok_or_else(|| invalid_input("harness command table is not loaded"))?;
+            let fake_harness = launch.env.get("THALA_FAKE_AS").is_some_and(|value| {
+                value
+                    == match harness {
+                        HarnessKind::Codex => "codex",
+                        HarnessKind::Claude => "claude",
+                        HarnessKind::Agy => "agy",
+                    }
+            });
+            let Some(adapter) = crate::agents::adapter_for(harness, fake_harness) else {
+                let terminal = config_invalid_terminal(&launch);
+                crate::envelope_io::write_json_atomic(
+                    runtime_dir.join("terminal.json"),
+                    &terminal,
+                )?;
+                set_terminal_permissions(&runtime_dir.join("terminal.json"), &launch, config)?;
+                return Ok(terminal);
+            };
             let executable = launch
                 .env
                 .get(&table.executable_env)
@@ -169,7 +178,7 @@ pub fn run_wrapper(
                     HarnessKind::Claude => "claude",
                     HarnessKind::Agy => "agy",
                 });
-            let mut command = harness_shell_command(&launch, executable)?;
+            let mut command = harness_shell_command(&launch, config, executable)?;
             configure_child(&mut command, &launch, config, runtime_dir)?;
             let (exit, timed_out) = run_child(
                 &mut command,
@@ -181,7 +190,6 @@ pub fn run_wrapper(
                 &launch,
                 config.straggler_grace_secs,
             )?;
-            let adapter = crate::agents::fake_agent(harness);
             collected = adapter.collect(
                 &stdout_path.to_string_lossy(),
                 &stderr_path.to_string_lossy(),
@@ -259,28 +267,73 @@ pub fn run_wrapper(
     Ok(terminal)
 }
 
-fn wrapper_launch_valid(launch: &LaunchRecord, process_args: &[String]) -> bool {
-    wrapper_invocation_valid(launch.format_version, &launch.nonce, process_args)
+fn wrapper_launch_valid(
+    launch: &LaunchRecord,
+    launch_path: &Path,
+    process_args: &[String],
+) -> bool {
+    wrapper_invocation_valid(
+        launch.format_version,
+        &launch.nonce,
+        launch_path,
+        process_args,
+    )
 }
 
-fn wrapper_invocation_valid(format_version: u32, nonce: &str, process_args: &[String]) -> bool {
+fn config_invalid_terminal(launch: &LaunchRecord) -> TerminalRecord {
+    TerminalRecord {
+        format_version: launch.format_version,
+        job: launch.job.clone(),
+        runtime_instance_id: launch.runtime_instance_id.clone(),
+        nonce: launch.nonce.clone(),
+        exit_code: Some(101),
+        timed_out: false,
+        stragglers_killed: 0,
+        rate_limit_retry_after_secs: None,
+        observed_agent_model: None,
+        payload: None,
+        failure_markers: BTreeSet::from([FailureMarker::ConfigInvalid]),
+        used_skills: Vec::new(),
+        skill_usage_reported: false,
+        skills_after: Vec::new(),
+        build_location: None,
+        workspace_check: None,
+    }
+}
+
+fn wrapper_invocation_valid(
+    format_version: u32,
+    nonce: &str,
+    launch_path: &Path,
+    process_args: &[String],
+) -> bool {
     if format_version != 1 {
         return false;
     }
-    if process_args
-        .first()
-        .is_some_and(|argument| argument == "job-wrapper")
-    {
-        let expected = format!("--thala-nonce={nonce}");
+    let process_args = if process_args.first().is_some_and(|argument| {
+        Path::new(argument).file_name().is_some_and(|name| {
+            name.to_string_lossy().eq_ignore_ascii_case("thala-daemon")
+                || name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("thala-daemon.exe")
+        })
+    }) {
+        &process_args[1..]
+    } else {
         process_args
+    };
+    process_args.len() == 6
+        && process_args[0] == "job-wrapper"
+        && process_args[1] == "--launch"
+        && process_args[2] == launch_path.to_string_lossy()
+        && process_args[3] == "--config"
+        && !process_args[4].trim().is_empty()
+        && process_args[5] == format!("--thala-nonce={nonce}")
+        && process_args
             .iter()
             .filter(|argument| argument.starts_with("--thala-nonce="))
             .count()
             == 1
-            && process_args.iter().any(|argument| argument == &expected)
-    } else {
-        true
-    }
 }
 
 #[cfg(unix)]
@@ -342,28 +395,6 @@ fn set_terminal_permissions(
     Ok(())
 }
 
-pub fn run_shell_script(
-    program: &str,
-    script: &str,
-    env: Option<&BTreeMap<String, String>>,
-) -> io::Result<ExitStatus> {
-    let is_powershell = program.to_ascii_lowercase().contains("pwsh")
-        || program.to_ascii_lowercase().contains("powershell");
-    let mut command = if is_powershell {
-        powershell_command(program, script)?
-    } else {
-        shell_command(
-            program,
-            &thala_domain::job::Shell::Bash,
-            &format!("set -euo pipefail\n{script}"),
-        )?
-    };
-    if let Some(env) = env {
-        command.env_clear().envs(env);
-    }
-    command.status()
-}
-
 pub fn powershell_gate_supported(version: &str) -> Result<(), String> {
     let mut parts = version.trim().split('.');
     let major = parts
@@ -397,11 +428,16 @@ fn process_tree_ref(launch: &LaunchRecord) -> ProcessTreeRef {
     }
 }
 
-fn shell_contract(launch: &LaunchRecord, command: &str) -> io::Result<String> {
+fn shell_contract(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    command: &str,
+) -> io::Result<String> {
     match launch.shell {
         thala_domain::job::Shell::Bash => Ok(format!("set -euo pipefail\n{command}")),
         thala_domain::job::Shell::PowerShell => {
-            ensure_powershell_supported(&launch.shell_program)?;
+            let environment = job_environment_values(launch, config, &[])?;
+            ensure_powershell_supported(&launch.shell_program, &environment)?;
             Ok(format!(
                 "$ErrorActionPreference='Stop'; $PSNativeCommandUseErrorActionPreference=$true; {command}; exit $LASTEXITCODE"
             ))
@@ -409,22 +445,11 @@ fn shell_contract(launch: &LaunchRecord, command: &str) -> io::Result<String> {
     }
 }
 
-fn shell_command(
-    program: &str,
-    shell: &thala_domain::job::Shell,
+fn job_shell_command(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
     script: &str,
 ) -> io::Result<Command> {
-    match shell {
-        thala_domain::job::Shell::Bash => {
-            let mut command = Command::new(program);
-            command.args(["-c", script]);
-            Ok(command)
-        }
-        thala_domain::job::Shell::PowerShell => powershell_command(program, script),
-    }
-}
-
-fn job_shell_command(launch: &LaunchRecord, script: &str) -> io::Result<Command> {
     match launch.shell {
         thala_domain::job::Shell::Bash => {
             let mut command = Command::new(&launch.shell_program);
@@ -437,11 +462,18 @@ fn job_shell_command(launch: &LaunchRecord, script: &str) -> io::Result<Command>
             ]);
             Ok(command)
         }
-        thala_domain::job::Shell::PowerShell => powershell_command(&launch.shell_program, script),
+        thala_domain::job::Shell::PowerShell => {
+            let environment = job_environment_values(launch, config, &[])?;
+            powershell_command(&launch.shell_program, script, &environment)
+        }
     }
 }
 
-fn harness_shell_command(launch: &LaunchRecord, executable: &str) -> io::Result<Command> {
+fn harness_shell_command(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    executable: &str,
+) -> io::Result<Command> {
     match launch.shell {
         thala_domain::job::Shell::Bash => {
             let mut command = Command::new(&launch.shell_program);
@@ -457,7 +489,8 @@ fn harness_shell_command(launch: &LaunchRecord, executable: &str) -> io::Result<
             Ok(command)
         }
         thala_domain::job::Shell::PowerShell => {
-            ensure_powershell_supported(&launch.shell_program)?;
+            let environment = job_environment_values(launch, config, &[])?;
+            ensure_powershell_supported(&launch.shell_program, &environment)?;
             let mut command = Command::new(&launch.shell_program);
             command.args([
                 "-NoLogo",
@@ -474,8 +507,12 @@ fn harness_shell_command(launch: &LaunchRecord, executable: &str) -> io::Result<
     }
 }
 
-fn powershell_command(program: &str, script: &str) -> io::Result<Command> {
-    ensure_powershell_supported(program)?;
+fn powershell_command(
+    program: &str,
+    script: &str,
+    environment: &BTreeMap<String, String>,
+) -> io::Result<Command> {
+    ensure_powershell_supported(program, environment)?;
     let mut command = Command::new(program);
     command.args([
         "-NoLogo",
@@ -487,7 +524,10 @@ fn powershell_command(program: &str, script: &str) -> io::Result<Command> {
     Ok(command)
 }
 
-fn ensure_powershell_supported(program: &str) -> io::Result<()> {
+fn ensure_powershell_supported(
+    program: &str,
+    environment: &BTreeMap<String, String>,
+) -> io::Result<()> {
     let output = Command::new(program)
         .args([
             "-NoProfile",
@@ -495,6 +535,8 @@ fn ensure_powershell_supported(program: &str) -> io::Result<()> {
             "-Command",
             "$PSVersionTable.PSVersion.ToString()",
         ])
+        .env_clear()
+        .envs(environment)
         .output()?;
     if !output.status.success() {
         return Err(io::Error::new(
@@ -526,34 +568,8 @@ pub(crate) fn configure_job_environment(
     config: &DaemonConfig,
     extra_environment: &[(String, String)],
 ) -> io::Result<()> {
-    command
-        .env_clear()
-        .envs(&launch.env)
-        .env("HOME", &launch.job_home)
-        .env("USERPROFILE", &launch.job_home)
-        .env("CARGO_HOME", Path::new(&launch.job_home).join(".cargo"))
-        .env(
-            "THALA_JOB",
-            format!("{}@{}", launch.job.job, launch.job.attempt),
-        )
-        .env("THALA_SKILLS_DIR", &launch.skill_mount)
-        .env("PYTHONDONTWRITEBYTECODE", "1");
-    #[cfg(windows)]
-    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "COMSPEC"] {
-        if let Some(value) = config.inherited_env.get(key) {
-            command.env(key, value);
-        }
-    }
-    if launch.worktree_path.is_some() {
-        command.env(
-            "CARGO_TARGET_DIR",
-            Path::new(launch.worktree_path.as_deref().unwrap()).join("target"),
-        );
-    }
-    command.env("PATH", prepare_toolchain_bin(launch, config)?);
-    for (key, value) in extra_environment {
-        command.env(key, value);
-    }
+    let environment = job_environment_values(launch, config, extra_environment)?;
+    command.env_clear().envs(environment);
     if let Some((uid, gid)) = launch.uid_gid {
         #[cfg(unix)]
         {
@@ -566,38 +582,99 @@ pub(crate) fn configure_job_environment(
     Ok(())
 }
 
-fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Result<String> {
-    let bin_dir = Path::new(&launch.job_home).join(".thala-bin");
-    fs::create_dir_all(&bin_dir)?;
-    for (name, executable) in &config.toolchain_executables {
-        let destination = bin_dir.join(name);
-        if destination.exists() {
-            continue;
-        }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(executable, &destination)?;
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_file(executable, &destination).is_err() {
-            fs::copy(executable, &destination)?;
-        }
-    }
-    let mut entries = vec![bin_dir.to_string_lossy().into_owned()];
-    #[cfg(unix)]
-    entries.push("/usr/bin:/bin".into());
+fn job_environment_values(
+    launch: &LaunchRecord,
+    config: &DaemonConfig,
+    extra_environment: &[(String, String)],
+) -> io::Result<BTreeMap<String, String>> {
+    let mut environment = launch.env.clone();
+    environment.insert("HOME".into(), launch.job_home.clone());
+    environment.insert("USERPROFILE".into(), launch.job_home.clone());
+    environment.insert(
+        "CARGO_HOME".into(),
+        Path::new(&launch.job_home)
+            .join(".cargo")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    environment.insert(
+        "THALA_JOB".into(),
+        format!("{}@{}", launch.job.job, launch.job.attempt),
+    );
+    environment.insert("THALA_SKILLS_DIR".into(), launch.skill_mount.clone());
+    environment.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
     #[cfg(windows)]
-    entries.push(
-        config
+    {
+        let system_root = config
             .inherited_env
             .get("SystemRoot")
-            .map(|root| {
-                Path::new(root)
-                    .join("System32")
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_else(|| r"C:\Windows\System32".into()),
-    );
-    Ok(entries.join(if cfg!(windows) { ";" } else { ":" }))
+            .ok_or_else(|| invalid_data("SystemRoot is missing from inherited_env"))?;
+        let temporary = Path::new(&launch.job_home).join("tmp");
+        fs::create_dir_all(&temporary)?;
+        environment.insert("SystemRoot".into(), system_root.clone());
+        environment.insert("TEMP".into(), temporary.to_string_lossy().into_owned());
+        environment.insert("TMP".into(), temporary.to_string_lossy().into_owned());
+        environment.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+    }
+    if launch.worktree_path.is_some() {
+        environment.insert(
+            "CARGO_TARGET_DIR".into(),
+            Path::new(launch.worktree_path.as_deref().unwrap())
+                .join("target")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    environment.insert("PATH".into(), prepare_toolchain_bin(launch, config)?);
+    for (key, value) in extra_environment {
+        environment.insert(key.clone(), value.clone());
+    }
+    Ok(environment)
+}
+
+fn prepare_toolchain_bin(launch: &LaunchRecord, config: &DaemonConfig) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        let bin_dir = Path::new(&launch.job_home).join(".thala-bin");
+        fs::create_dir_all(&bin_dir)?;
+        for (name, executable) in &config.toolchain_executables {
+            let destination = bin_dir.join(name);
+            if destination.exists() {
+                continue;
+            }
+            std::os::unix::fs::symlink(executable, &destination)?;
+        }
+        let mut entries = vec![bin_dir.to_string_lossy().into_owned()];
+        entries.push("/usr/bin:/bin".into());
+        Ok(entries.join(":"))
+    }
+    #[cfg(windows)]
+    {
+        let _ = launch;
+        let mut entries = Vec::<PathBuf>::new();
+        let mut seen = BTreeSet::new();
+        for executable in config.toolchain_executables.values() {
+            let canonical = Path::new(executable).canonicalize()?;
+            let parent = canonical
+                .parent()
+                .ok_or_else(|| invalid_data("toolchain executable has no parent"))?;
+            let key = parent.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                entries.push(parent.to_path_buf());
+            }
+        }
+        let system_root = config
+            .inherited_env
+            .get("SystemRoot")
+            .ok_or_else(|| invalid_data("SystemRoot is missing from inherited_env"))?;
+        let system32 = Path::new(system_root).join("System32").canonicalize()?;
+        if seen.insert(system32.to_string_lossy().to_ascii_lowercase()) {
+            entries.push(system32);
+        }
+        std::env::join_paths(entries)
+            .map(|value| value.to_string_lossy().into_owned())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
 }
 
 fn run_child(
@@ -1070,24 +1147,37 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod launch_validation_tests {
     use super::wrapper_invocation_valid;
+    use std::path::Path;
 
     #[test]
     fn wrapper_invocation_requires_known_version_and_matching_unique_nonce() {
         let valid = vec![
             "job-wrapper".to_owned(),
             "--launch".to_owned(),
-            "launch.json".to_owned(),
+            "C:\\runtime\\launch.json".to_owned(),
             "--config".to_owned(),
             "daemon.json".to_owned(),
             "--thala-nonce=nonce-1".to_owned(),
         ];
-        assert!(wrapper_invocation_valid(1, "nonce-1", &valid));
-        assert!(!wrapper_invocation_valid(2, "nonce-1", &valid));
+        let launch = Path::new("C:\\runtime\\launch.json");
+        assert!(wrapper_invocation_valid(1, "nonce-1", launch, &valid));
+        assert!(!wrapper_invocation_valid(2, "nonce-1", launch, &valid));
         let mut mismatch = valid.clone();
         *mismatch.last_mut().unwrap() = "--thala-nonce=nonce-2".to_owned();
-        assert!(!wrapper_invocation_valid(1, "nonce-1", &mismatch));
-        let mut duplicate = valid;
+        assert!(!wrapper_invocation_valid(1, "nonce-1", launch, &mismatch));
+        let mut duplicate = valid.clone();
         duplicate.push("--thala-nonce=nonce-1".to_owned());
-        assert!(!wrapper_invocation_valid(1, "nonce-1", &duplicate));
+        assert!(!wrapper_invocation_valid(1, "nonce-1", launch, &duplicate));
+        assert!(!wrapper_invocation_valid(1, "nonce-1", launch, &[]));
+        let full = [
+            "thala-daemon.exe".to_owned(),
+            "job-wrapper".to_owned(),
+            "--launch".to_owned(),
+            "C:\\runtime\\launch.json".to_owned(),
+            "--config".to_owned(),
+            "C:\\runtime\\daemon-config.json".to_owned(),
+            "--thala-nonce=nonce-1".to_owned(),
+        ];
+        assert!(wrapper_invocation_valid(1, "nonce-1", launch, &full));
     }
 }

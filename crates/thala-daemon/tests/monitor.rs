@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::monitor::{
     insert_event, monitor_request, seed_large_replay, seed_runtime_status_inputs, wait_for_event,
-    Fixture,
+    Fixture, RawMonitorClient,
 };
 use thala_domain::projection::{
     DoctorKind, MonitorCursor, MonitorError, MonitorQuery, MonitorReply,
@@ -414,11 +414,14 @@ mod windows_monitor {
             .recv_timeout(Duration::from_secs(5))
             .expect("receive first event before shutdown");
 
+        // Keep the callback blocked so the server's bounded pipe buffer fills before shutdown.
+        thread::sleep(Duration::from_millis(1_500));
+
         let started = Instant::now();
         server
-            .stop_with_timeout(Duration::from_secs(5))
-            .expect("shutdown cancels the pipe replay before the five-second bound");
-        assert!(started.elapsed() < Duration::from_secs(5));
+            .stop_with_timeout(Duration::from_secs(2))
+            .expect("shutdown cancels the blocked pipe write before the two-second bound");
+        assert!(started.elapsed() < Duration::from_secs(2));
         resume_tx.send(()).expect("release blocked client callback");
         assert!(subscriber
             .join()
@@ -536,6 +539,242 @@ fn s15_3_doctor_reports_uid_separation_unavailable_in_observe_mode() {
                     && entry.claim.is_none()
                     && entry.job.is_none())
     ));
+}
+
+#[test]
+fn s15_3_daemon_ready_read_round_trips_wp12_wire_fields() {
+    use thala_domain::job::JobIsolation;
+
+    let fixture = Fixture::new();
+    let ready = std::path::Path::new(&fixture.runtime.paths.state_dir).join("daemon-ready.json");
+    std::fs::write(
+        &ready,
+        serde_json::json!({
+            "runtime_instance_id": "monitor-roundtrip-instance",
+            "daemon_pid": 1234,
+            "daemon_start_unix": 1_800_000_000,
+            "monitor_endpoint": fixture.runtime.paths.monitor_endpoint,
+            "isolation": null
+        })
+        .to_string(),
+    )
+    .expect("write observe-mode daemon-ready fixture using WP12 field names");
+    let _server = fixture.start_server();
+
+    assert!(matches!(
+        fixture.request(MonitorQuery::RuntimeStatus),
+        MonitorReply::RuntimeStatus(status)
+            if status.runtime_instance_id.as_deref() == Some("monitor-roundtrip-instance")
+                && status.isolation.is_none()
+    ));
+    assert!(matches!(
+        fixture.request(MonitorQuery::Doctor),
+        MonitorReply::Doctor(view)
+            if view.entries.iter().any(|entry|
+                entry.kind == DoctorKind::UidSeparationUnavailable)
+    ));
+
+    std::fs::write(
+        &ready,
+        serde_json::json!({
+            "runtime_instance_id": "monitor-separated-instance",
+            "daemon_pid": 1234,
+            "daemon_start_unix": 1_800_000_001,
+            "monitor_endpoint": fixture.runtime.paths.monitor_endpoint,
+            "isolation": "uid_separated"
+        })
+        .to_string(),
+    )
+    .expect("write UID-separated daemon-ready fixture");
+    assert!(matches!(
+        fixture.request(MonitorQuery::RuntimeStatus),
+        MonitorReply::RuntimeStatus(status)
+            if status.runtime_instance_id.as_deref() == Some("monitor-separated-instance")
+                && status.isolation == Some(JobIsolation::UidSeparated)
+    ));
+}
+
+#[test]
+fn s15_4_doctor_requires_three_consecutive_slow_ticks() {
+    let fixture = Fixture::new();
+    let tick_path = std::path::Path::new(&fixture.runtime.paths.state_dir).join("core-tick.json");
+    let _server = fixture.start_server();
+
+    for (streak, expected) in [(2, false), (3, true), (0, false)] {
+        let tick = serde_json::json!({
+            "last_tick_ms": 6001,
+            "slowest_claim_ms": 6000,
+            "open_claims": 1,
+            "live_jobs": 0,
+            "live_worktrees": 0,
+            "tick_unix": 1_800_000_000,
+            "slow_tick_streak": streak
+        });
+        std::fs::write(&tick_path, tick.to_string()).expect("write tick streak fixture");
+        assert!(
+            matches!(
+                fixture.request(MonitorQuery::Doctor),
+                MonitorReply::Doctor(view)
+                    if view.entries.iter().any(|entry| entry.kind == DoctorKind::TickSlow) == expected
+            ),
+            "slow_tick_streak={streak} must produce TickSlow={expected}"
+        );
+    }
+
+    std::fs::write(
+        &tick_path,
+        r#"{"last_tick_ms":6001,"slowest_claim_ms":6000,"open_claims":1,"live_jobs":0,"live_worktrees":0,"tick_unix":1800000000}"#,
+    )
+    .expect("write legacy tick fixture without slow_tick_streak");
+    assert!(matches!(
+        fixture.request(MonitorQuery::Doctor),
+        MonitorReply::Doctor(view)
+            if !view.entries.iter().any(|entry| entry.kind == DoctorKind::TickSlow)
+    ));
+}
+
+#[test]
+fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
+    use std::io;
+
+    let fixture = Fixture::new();
+    seed_large_replay(&fixture, 1_000, 3_072);
+    let _server =
+        fixture.start_server_with_limits(Duration::from_millis(250), Duration::from_millis(350));
+
+    let mut idle = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
+        .expect("connect idle raw client");
+    idle.write_all(br#"{"protocol":1"#)
+        .expect("send incomplete request without a newline");
+    idle.wait_closed(Duration::from_secs(2))
+        .expect("idle request connection closes at the injected read deadline");
+    assert!(
+        matches!(
+            fixture.request(MonitorQuery::NextStep {
+                claim: fixture.claim.clone()
+            }),
+            MonitorReply::NextStep(_)
+        ),
+        "an idle connection must not block another query"
+    );
+
+    let mut malformed = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
+        .expect("connect malformed framing client");
+    for invalid_request in [b"not-json\n".as_slice(), b"null\n".as_slice()] {
+        malformed
+            .write_all(invalid_request)
+            .expect("write complete malformed request line");
+        assert!(matches!(
+            serde_json::from_slice::<MonitorReply>(
+                &malformed
+                    .read_line(Duration::from_secs(2))
+                    .expect("read malformed request reply")
+            ),
+            Ok(MonitorReply::Error(MonitorError::Malformed))
+        ));
+    }
+    let valid = monitor_request(
+        MonitorQuery::Events {
+            after: fixture.baseline_cursor,
+            limit: 0,
+        },
+        1,
+    );
+    let mut valid_line = serde_json::to_vec(&valid).expect("serialize next valid request");
+    valid_line.push(b'\n');
+    malformed
+        .write_all(&valid_line)
+        .expect("reuse connection after malformed JSON lines");
+    assert!(matches!(
+        serde_json::from_slice::<MonitorReply>(
+            &malformed
+                .read_line(Duration::from_secs(2))
+                .expect("read valid request reply after malformed lines")
+        ),
+        Ok(MonitorReply::Events { .. })
+    ));
+
+    let mut oversized = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
+        .expect("connect oversized framing client");
+    let mut oversized_line = vec![b'x'; 4 * 1024 * 1024 + 1];
+    oversized_line.push(b'\n');
+    let mut oversized_writer = oversized
+        .try_clone()
+        .expect("clone oversized request writer so response can be read concurrently");
+    let oversized_sender = thread::spawn(move || oversized_writer.write_all(&oversized_line));
+    assert!(matches!(
+        serde_json::from_slice::<MonitorReply>(
+            &oversized
+                .read_line(Duration::from_secs(2))
+                .expect("read oversized request error before close")
+        ),
+        Ok(MonitorReply::Error(MonitorError::Malformed))
+    ));
+    if let Err(error) = oversized_sender
+        .join()
+        .expect("oversized request sender must not panic")
+    {
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "oversized request write only fails if server already closed it: {error}"
+        );
+    }
+    oversized
+        .wait_closed(Duration::from_secs(2))
+        .expect("oversized framing error closes only that connection");
+
+    let mut slow_subscriber = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
+        .expect("connect slow replay subscriber");
+    let mut subscribe = serde_json::to_vec(&monitor_request(
+        MonitorQuery::Subscribe {
+            after: fixture.baseline_cursor,
+        },
+        1,
+    ))
+    .expect("serialize Subscribe request");
+    subscribe.push(b'\n');
+    slow_subscriber
+        .write_all(&subscribe)
+        .expect("send Subscribe request without reading replay");
+    assert!(
+        matches!(
+            fixture.request(MonitorQuery::NextStep {
+                claim: fixture.claim.clone()
+            }),
+            MonitorReply::NextStep(_)
+        ),
+        "a blocked replay write must not prevent other connections from querying"
+    );
+    slow_subscriber
+        .wait_closed(Duration::from_secs(3))
+        .expect("Subscribe client that does not read is closed at the injected write deadline");
+}
+
+#[test]
+fn s15_2_subscribe_replay_multiple_pages_is_not_throttled() {
+    const EVENT_COUNT: usize = 2_001;
+    let fixture = Fixture::new();
+    seed_large_replay(&fixture, EVENT_COUNT as u32, 32);
+    let _server = fixture.start_server();
+    let started = Instant::now();
+    let mut received = 0;
+    thala_daemon::monitor::client::subscribe(
+        &fixture.runtime.paths.monitor_endpoint,
+        fixture.baseline_cursor,
+        |_| {
+            received += 1;
+            received < EVENT_COUNT
+        },
+    )
+    .expect("finish three-page subscription replay");
+    assert_eq!(received, EVENT_COUNT);
+    assert!(
+        started.elapsed() < Duration::from_millis(550),
+        "three replay pages must not each incur the 200 ms empty-page poll"
+    );
 }
 
 #[test]
@@ -705,12 +944,13 @@ fn linux_monitor_refuses_an_existing_broad_endpoint_directory() {
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
         .expect("make endpoint directory group-readable");
     let endpoint = parent.join("monitor.sock");
-    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop = std::sync::Arc::new(AtomicBool::new(true));
     let result = thala_daemon::monitor::server::serve(
         &endpoint.to_string_lossy(),
         &fixture.runtime.paths.state_db,
         &fixture.runtime.paths.state_dir,
         &fixture.runtime.paths.runtime_root,
+        None,
         stop,
     );
     assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied));
@@ -742,7 +982,100 @@ fn linux_monitor_refuses_a_foreign_endpoint_directory_owner() {
         &fixture.runtime.paths.state_db,
         &fixture.runtime.paths.state_dir,
         &fixture.runtime.paths.runtime_root,
-        std::sync::Arc::new(AtomicBool::new(false)),
+        None,
+        std::sync::Arc::new(AtomicBool::new(true)),
+    );
+    assert!(matches!(
+        result,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert!(!endpoint.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the test job UID created by CI"]
+fn linux_monitor_root_mode_uses_core_uid_for_endpoint_directory_and_socket() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = Fixture::new_root_mode();
+    let parent = fixture.runtime.root.path().join("monitor-core-owned");
+    std::fs::create_dir(&parent).expect("create endpoint directory before assigning Core UID");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .expect("make endpoint directory private");
+    chown(
+        &parent,
+        Some(common::TEST_CORE_UID),
+        Some(common::TEST_CORE_GID),
+    )
+    .expect("assign endpoint directory to Core UID");
+
+    let endpoint = parent.join("monitor.sock");
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let server_stop = std::sync::Arc::clone(&stop);
+    let state_db = fixture.runtime.paths.state_db.clone();
+    let state_dir = fixture.runtime.paths.state_dir.clone();
+    let runtime_root = fixture.runtime.paths.runtime_root.clone();
+    let endpoint_for_thread = endpoint.to_string_lossy().into_owned();
+    let server = thread::spawn(move || {
+        thala_daemon::monitor::server::serve(
+            &endpoint_for_thread,
+            &state_db,
+            &state_dir,
+            &runtime_root,
+            Some((common::TEST_CORE_UID, common::TEST_CORE_GID)),
+            server_stop,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let socket_metadata = loop {
+        if let Ok(metadata) = std::fs::symlink_metadata(&endpoint) {
+            break Some(metadata);
+        }
+        if server.is_finished() || Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    stop.store(true, Ordering::Release);
+    let result = server.join().expect("monitor server thread must not panic");
+    assert!(
+        result.is_ok(),
+        "Core-owned endpoint directory is accepted: {result:?}"
+    );
+    let socket_metadata = socket_metadata.expect("monitor socket was created");
+    assert_eq!(socket_metadata.uid(), common::TEST_CORE_UID);
+    assert_eq!(socket_metadata.permissions().mode() & 0o777, 0o600);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the test job UID created by CI"]
+fn linux_monitor_root_mode_refuses_endpoint_directory_not_owned_by_core_uid() {
+    use std::os::unix::fs::{chown, PermissionsExt};
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new_root_mode();
+    let parent = fixture.runtime.root.path().join("monitor-wrong-owner");
+    std::fs::create_dir(&parent).expect("create endpoint directory");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .expect("make endpoint directory private");
+    chown(
+        &parent,
+        Some(common::TEST_JOB_UID),
+        Some(common::TEST_JOB_GID),
+    )
+    .expect("assign endpoint directory to an owner other than Core UID");
+
+    let endpoint = parent.join("monitor.sock");
+    let result = thala_daemon::monitor::server::serve(
+        &endpoint.to_string_lossy(),
+        &fixture.runtime.paths.state_db,
+        &fixture.runtime.paths.state_dir,
+        &fixture.runtime.paths.runtime_root,
+        Some((common::TEST_CORE_UID, common::TEST_CORE_GID)),
+        std::sync::Arc::new(AtomicBool::new(true)),
     );
     assert!(matches!(
         result,
@@ -870,11 +1203,14 @@ fn linux_monitor_shutdown_cancels_large_subscribe_replay() {
         Ok(MonitorReply::Event(_))
     ));
 
+    // Stop reading so the bounded socket buffer fills and the server worker blocks on a write.
+    thread::sleep(Duration::from_millis(1_500));
+
     let started = Instant::now();
     server
-        .stop_with_timeout(Duration::from_secs(5))
-        .expect("shutdown cancels the in-progress page before the five-second bound");
-    assert!(started.elapsed() < Duration::from_secs(5));
+        .stop_with_timeout(Duration::from_secs(2))
+        .expect("shutdown cancels the in-progress write before the two-second bound");
+    assert!(started.elapsed() < Duration::from_secs(2));
     let mut remaining_replay = Vec::new();
     reader
         .read_to_end(&mut remaining_replay)

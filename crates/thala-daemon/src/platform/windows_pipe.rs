@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE,
-    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
-    ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    ERROR_SEM_TIMEOUT, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Foundation::{FALSE, GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{
@@ -27,9 +27,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, SetNamedPipeHandleState, WaitNamedPipeW,
-    PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThread;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -260,19 +259,6 @@ pub fn named_pipe_mode(handle: &impl AsRawHandle) -> io::Result<u32> {
     }
 }
 
-/// Switch a connected local pipe instance to pollable I/O for bounded monitor reads and writes.
-pub fn set_pipe_nonblocking(handle: &OwnedHandle) -> io::Result<()> {
-    let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
-    // SAFETY: handle is an open Named Pipe handle and `mode` is writable for the call.
-    let changed =
-        unsafe { SetNamedPipeHandleState(handle.as_raw_handle(), &mode, null_mut(), null_mut()) };
-    if changed == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 /// Identify errors caused by a client that connected and closed before server acceptance.
 pub fn is_client_disconnected(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(|code| {
@@ -280,11 +266,6 @@ pub fn is_client_disconnected(error: &io::Error) -> bool {
             || code == ERROR_BROKEN_PIPE as i32
             || code == ERROR_PIPE_NOT_CONNECTED as i32
     })
-}
-
-/// Return whether ConnectNamedPipe is still waiting for a client in nonblocking mode.
-pub fn is_pipe_listening(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(ERROR_PIPE_LISTENING as i32)
 }
 
 /// Open the client end of a local Named Pipe as a standard file handle.

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{chown, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use super::server::{self, MonitorConnection};
+use super::server::{self, MonitorConnection, ServeLimits};
 
 pub(crate) fn connect(endpoint: &str) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(endpoint)?;
@@ -23,7 +23,9 @@ pub(crate) fn serve(
     state_db: &str,
     state_dir: &str,
     runtime_root: &str,
+    core_uid: Option<(u32, u32)>,
     stop: Arc<AtomicBool>,
+    limits: ServeLimits,
 ) -> io::Result<()> {
     let endpoint_path = Path::new(endpoint);
     let parent = endpoint_path.parent().ok_or_else(|| {
@@ -32,7 +34,9 @@ pub(crate) fn serve(
             "monitor Unix socket must have a parent directory",
         )
     })?;
-    prepare_endpoint_directory(parent)?;
+    let (daemon_uid, _) = crate::platform::unix::current_uid_gid();
+    let expected_uid = expected_endpoint_uid(daemon_uid, core_uid);
+    prepare_endpoint_directory(parent, daemon_uid, expected_uid, core_uid)?;
     match fs::symlink_metadata(endpoint_path) {
         Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(endpoint_path)?,
         Ok(_) => {
@@ -53,6 +57,17 @@ pub(crate) fn serve(
             ),
         )
     })?;
+    if daemon_uid == 0 {
+        if let Some((uid, gid)) = core_uid {
+            if let Err(error) = chown(endpoint_path, Some(uid), Some(gid)) {
+                let _ = fs::remove_file(endpoint_path);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("set monitor Unix socket owner to Core UID: {error}"),
+                ));
+            }
+        }
+    }
     fs::set_permissions(endpoint_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
         let _ = fs::remove_file(endpoint_path);
         io::Error::new(
@@ -85,6 +100,7 @@ pub(crate) fn serve(
                     runtime_root.to_owned(),
                     Arc::clone(&stop),
                     Arc::clone(&active_connections),
+                    limits,
                 ) {
                     workers.push(worker);
                 }
@@ -104,28 +120,50 @@ pub(crate) fn serve(
     result
 }
 
-fn prepare_endpoint_directory(parent: &Path) -> io::Result<()> {
+fn expected_endpoint_uid(daemon_uid: u32, core_uid: Option<(u32, u32)>) -> u32 {
+    if daemon_uid == 0 {
+        core_uid.map_or(daemon_uid, |(uid, _)| uid)
+    } else {
+        daemon_uid
+    }
+}
+
+fn prepare_endpoint_directory(
+    parent: &Path,
+    daemon_uid: u32,
+    expected_uid: u32,
+    core_uid: Option<(u32, u32)>,
+) -> io::Result<()> {
     match fs::symlink_metadata(parent) {
-        Ok(metadata) => validate_endpoint_directory(parent, &metadata)?,
+        Ok(metadata) => validate_endpoint_directory(parent, &metadata, expected_uid)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700).create(parent)?;
+            if daemon_uid == 0 {
+                if let Some((uid, gid)) = core_uid {
+                    chown(parent, Some(uid), Some(gid))?;
+                }
+            }
             let metadata = fs::symlink_metadata(parent)?;
-            validate_endpoint_directory(parent, &metadata)?;
+            validate_endpoint_directory(parent, &metadata, expected_uid)?;
         }
         Err(error) => return Err(error),
     }
     Ok(())
 }
 
-fn validate_endpoint_directory(parent: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+fn validate_endpoint_directory(
+    parent: &Path,
+    metadata: &fs::Metadata,
+    expected_uid: u32,
+) -> io::Result<()> {
     if !metadata.file_type().is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "monitor endpoint parent must be a real directory",
         ));
     }
-    if metadata.uid() != crate::platform::unix::current_uid_gid().0 {
+    if metadata.uid() != expected_uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "monitor endpoint directory owner does not match daemon user",
@@ -169,5 +207,17 @@ impl MonitorConnection for UnixStream {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expected_endpoint_uid;
+
+    #[test]
+    fn s15_3_expected_endpoint_owner_selects_core_uid_only_for_root() {
+        assert_eq!(expected_endpoint_uid(0, Some((23_001, 23_004))), 23_001);
+        assert_eq!(expected_endpoint_uid(0, None), 0);
+        assert_eq!(expected_endpoint_uid(1_002, Some((23_001, 23_004))), 1_002);
     }
 }

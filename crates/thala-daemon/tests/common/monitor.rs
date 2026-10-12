@@ -1,5 +1,5 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -43,6 +43,16 @@ pub struct Fixture {
 impl Fixture {
     pub fn new() -> Self {
         let runtime = TestRuntime::new().expect("create isolated test runtime");
+        Self::with_runtime(runtime)
+    }
+
+    #[cfg(unix)]
+    pub fn new_root_mode() -> Self {
+        let runtime = TestRuntime::new_root_mode().expect("create isolated root-mode runtime");
+        Self::with_runtime(runtime)
+    }
+
+    fn with_runtime(runtime: TestRuntime) -> Self {
         let mut facts = ClaimFactsBuilder::new("monitor-claim")
             .accepted_candidate("monitor-tree", "monitor-base")
             .build();
@@ -189,6 +199,22 @@ impl Fixture {
         RunningServer::start_at(&self.runtime.paths, endpoint)
     }
 
+    pub fn start_server_with_limits(
+        &self,
+        request_idle_timeout: Duration,
+        reply_write_timeout: Duration,
+    ) -> RunningServer {
+        RunningServer::start_at_with_limits(
+            &self.runtime.paths,
+            self.runtime.paths.monitor_endpoint.clone(),
+            None,
+            32,
+            request_idle_timeout,
+            reply_write_timeout,
+            4 * 1024 * 1024,
+        )
+    }
+
     pub fn request(&self, query: MonitorQuery) -> MonitorReply {
         request(&self.runtime.paths.monitor_endpoint, query)
     }
@@ -265,6 +291,26 @@ impl RunningServer {
     }
 
     fn start_at(paths: &RuntimePaths, endpoint: String) -> Self {
+        Self::start_at_with_limits(
+            paths,
+            endpoint,
+            None,
+            32,
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            4 * 1024 * 1024,
+        )
+    }
+
+    fn start_at_with_limits(
+        paths: &RuntimePaths,
+        endpoint: String,
+        expected_owner: Option<(u32, u32)>,
+        max_connections: usize,
+        request_idle_timeout: Duration,
+        reply_write_timeout: Duration,
+        max_json_line: usize,
+    ) -> Self {
         #[cfg(unix)]
         if let Some(parent) = std::path::Path::new(&endpoint).parent() {
             if parent.is_dir() {
@@ -281,12 +327,19 @@ impl RunningServer {
         let server_endpoint = endpoint.clone();
         let (finished_tx, finished) = mpsc::channel();
         let thread = thread::spawn(move || {
-            let result = thala_daemon::monitor::server::serve(
+            let result = thala_daemon::monitor::server::serve_with_limits(
                 &server_endpoint,
                 &state_db,
                 &state_dir,
                 &runtime_root,
+                expected_owner,
                 server_stop,
+                (
+                    max_connections,
+                    request_idle_timeout,
+                    reply_write_timeout,
+                    max_json_line,
+                ),
             );
             let _ = finished_tx.send(());
             result
@@ -350,6 +403,169 @@ impl RunningServer {
     }
 }
 
+pub struct RawMonitorClient {
+    #[cfg(unix)]
+    stream: std::os::unix::net::UnixStream,
+    #[cfg(windows)]
+    stream: fs::File,
+}
+
+impl RawMonitorClient {
+    pub fn connect(endpoint: &str) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let stream = std::os::unix::net::UnixStream::connect(endpoint)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            Ok(Self { stream })
+        }
+        #[cfg(windows)]
+        {
+            let stream = thala_daemon::platform::windows_pipe::open_monitor_client_pipe_until(
+                endpoint,
+                Instant::now() + Duration::from_secs(5),
+            )?;
+            Ok(Self { stream })
+        }
+    }
+
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes)
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+        })
+    }
+
+    pub fn read_line(&mut self, timeout: Duration) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let mut line = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            #[cfg(unix)]
+            let read = self.stream.read(&mut byte)?;
+            #[cfg(windows)]
+            let read = {
+                loop {
+                    match thala_daemon::platform::windows_pipe::monitor_pipe_available_bytes(
+                        &self.stream,
+                    ) {
+                        Ok(available) if available > 0 => break self.stream.read(&mut byte)?,
+                        Ok(_) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error)
+                            if thala_daemon::platform::windows_pipe::is_client_disconnected(
+                                &error,
+                            ) =>
+                        {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "monitor raw read deadline",
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                return Ok(line);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "monitor raw line deadline",
+                ));
+            }
+        }
+    }
+
+    pub fn wait_closed(&mut self, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        #[cfg(unix)]
+        {
+            self.stream.set_read_timeout(Some(timeout))?;
+            let mut buffer = [0_u8; 8192];
+            loop {
+                match self.stream.read(&mut buffer) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) if Instant::now() < deadline => {}
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "monitor connection close deadline",
+                        ));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) && Instant::now() < deadline =>
+                    {
+                        thread::yield_now()
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            loop {
+                match thala_daemon::platform::windows_pipe::monitor_pipe_available_bytes(
+                    &self.stream,
+                ) {
+                    Ok(available) if available > 0 => {
+                        let mut buffer = [0_u8; 8192];
+                        let length = available.min(8192) as usize;
+                        if self.stream.read(&mut buffer[..length])? == 0 {
+                            return Ok(());
+                        }
+                    }
+                    Ok(_) => {
+                        match thala_daemon::platform::windows_pipe::named_pipe_client_connected(
+                            &self.stream,
+                        ) {
+                            Ok(false) => return Ok(()),
+                            Ok(true) if Instant::now() < deadline => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Ok(true) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "monitor connection close deadline",
+                                ));
+                            }
+                            Err(error)
+                                if thala_daemon::platform::windows_pipe::is_client_disconnected(
+                                    &error,
+                                ) =>
+                            {
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error)
+                        if thala_daemon::platform::windows_pipe::is_client_disconnected(&error) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+}
+
 impl Drop for RunningServer {
     fn drop(&mut self) {
         if thread::panicking() {
@@ -392,6 +608,7 @@ pub fn seed_runtime_status_inputs(fixture: &Fixture) -> (TickStatsView, JobIsola
         live_jobs: 2,
         live_worktrees: 3,
         tick_unix: 1_800_000_123,
+        slow_tick_streak: 0,
     };
     // A historical job runtime deliberately disagrees with the daemon's current trust mode.
     let historical_isolation = JobIsolation::UidSeparated;

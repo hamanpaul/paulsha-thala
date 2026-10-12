@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::server::{self, MonitorConnection};
+use super::server::{self, MonitorConnection, ServeLimits};
 
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CANCEL_NONE: u8 = 0;
@@ -66,25 +66,32 @@ pub(crate) fn serve(
     state_db: &str,
     state_dir: &str,
     runtime_root: &str,
+    _core_uid: Option<(u32, u32)>,
     stop: Arc<AtomicBool>,
+    limits: ServeLimits,
 ) -> io::Result<()> {
     serve_with_pipe_ops(
         endpoint,
         state_db,
         state_dir,
         runtime_root,
+        _core_uid,
         stop,
+        limits,
         crate::platform::windows_pipe::create_server_pipe_instance,
         crate::platform::windows_pipe::connect_named_pipe,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_with_pipe_ops(
     endpoint: &str,
     state_db: &str,
     state_dir: &str,
     runtime_root: &str,
+    _core_uid: Option<(u32, u32)>,
     stop: Arc<AtomicBool>,
+    limits: ServeLimits,
     mut create_pipe: impl FnMut(&str, bool) -> io::Result<std::os::windows::io::OwnedHandle>,
     mut connect_pipe: impl FnMut(&std::os::windows::io::OwnedHandle) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -124,6 +131,7 @@ fn serve_with_pipe_ops(
                     runtime_root.to_owned(),
                     Arc::clone(&stop),
                     Arc::clone(&active_connections),
+                    limits,
                 ) {
                     workers.push(worker);
                 }
@@ -540,6 +548,7 @@ impl MonitorConnection for PipeStream {
 
 #[cfg(test)]
 mod tests {
+    use super::super::server::ServeLimits;
     use super::{wait_for_pipe_connection, MonitorConnection};
     use std::io::{self, Read};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -869,7 +878,9 @@ mod tests {
                 &service_database,
                 &service_state_dir,
                 &service_runtime_root,
+                None,
                 service_stop,
+                ServeLimits::default(),
                 create_pipe,
                 connect_pipe,
             );

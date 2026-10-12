@@ -25,6 +25,27 @@ const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const EVENT_PAGE_SIZE: u32 = 1000;
 
+#[derive(Clone, Copy)]
+pub(crate) struct ServeLimits {
+    pub(crate) max_connections: usize,
+    pub(crate) request_idle_timeout: Duration,
+    pub(crate) reply_write_timeout: Duration,
+    pub(crate) max_json_line: usize,
+}
+
+const DEFAULT_SERVE_LIMITS: ServeLimits = ServeLimits {
+    max_connections: MAX_CONNECTIONS,
+    request_idle_timeout: REQUEST_IDLE_TIMEOUT,
+    reply_write_timeout: REPLY_WRITE_TIMEOUT,
+    max_json_line: MAX_JSON_LINE,
+};
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        DEFAULT_SERVE_LIMITS
+    }
+}
+
 pub(crate) trait MonitorConnection: Read + Write + Send + 'static {
     fn peer_is_open(&mut self) -> io::Result<bool>;
 
@@ -39,15 +60,78 @@ pub fn serve(
     state_db: &str,
     state_dir: &str,
     runtime_root: &str,
+    expected_owner: Option<(u32, u32)>,
     stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    serve_inner(
+        endpoint,
+        state_db,
+        state_dir,
+        runtime_root,
+        expected_owner,
+        stop,
+        DEFAULT_SERVE_LIMITS,
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub fn serve_with_limits(
+    endpoint: &str,
+    state_db: &str,
+    state_dir: &str,
+    runtime_root: &str,
+    expected_owner: Option<(u32, u32)>,
+    stop: Arc<AtomicBool>,
+    limits: (usize, Duration, Duration, usize),
+) -> io::Result<()> {
+    serve_inner(
+        endpoint,
+        state_db,
+        state_dir,
+        runtime_root,
+        expected_owner,
+        stop,
+        ServeLimits {
+            max_connections: limits.0,
+            request_idle_timeout: limits.1,
+            reply_write_timeout: limits.2,
+            max_json_line: limits.3,
+        },
+    )
+}
+
+fn serve_inner(
+    endpoint: &str,
+    state_db: &str,
+    state_dir: &str,
+    runtime_root: &str,
+    expected_owner: Option<(u32, u32)>,
+    stop: Arc<AtomicBool>,
+    limits: ServeLimits,
 ) -> io::Result<()> {
     #[cfg(unix)]
     {
-        crate::monitor::unix::serve(endpoint, state_db, state_dir, runtime_root, stop)
+        crate::monitor::unix::serve(
+            endpoint,
+            state_db,
+            state_dir,
+            runtime_root,
+            expected_owner,
+            stop,
+            limits,
+        )
     }
     #[cfg(windows)]
     {
-        crate::monitor::windows::serve(endpoint, state_db, state_dir, runtime_root, stop)
+        crate::monitor::windows::serve(
+            endpoint,
+            state_db,
+            state_dir,
+            runtime_root,
+            expected_owner,
+            stop,
+            limits,
+        )
     }
 }
 
@@ -58,10 +142,11 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
     runtime_root: String,
     stop: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
+    limits: ServeLimits,
 ) -> Option<thread::JoinHandle<()>> {
     let mut active = active_connections.load(Ordering::Acquire);
     loop {
-        if active >= MAX_CONNECTIONS {
+        if active >= limits.max_connections {
             return None;
         }
         match active_connections.compare_exchange_weak(
@@ -79,7 +164,14 @@ pub(crate) fn spawn_connection<C: MonitorConnection>(
         .name("thala-monitor-connection".to_owned())
         .spawn(move || {
             let _slot = ConnectionSlot(worker_connections);
-            let _ = serve_connection(connection, &state_db, &state_dir, &runtime_root, stop);
+            let _ = serve_connection(
+                connection,
+                &state_db,
+                &state_dir,
+                &runtime_root,
+                stop,
+                limits,
+            );
         }) {
         Ok(worker) => Some(worker),
         Err(_) => {
@@ -103,12 +195,13 @@ fn serve_connection<C: MonitorConnection>(
     state_dir: &str,
     runtime_root: &str,
     stop: Arc<AtomicBool>,
+    limits: ServeLimits,
 ) -> io::Result<()> {
     let database =
         thala_store::connection::open_read_only(Path::new(state_db)).map_err(store_io_error)?;
     let mut reader = BufReader::new(connection);
     loop {
-        let line = match read_json_line(&mut reader, &stop) {
+        let line = match read_json_line(&mut reader, &stop, limits) {
             Ok(Some(line)) => line,
             Ok(None) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -116,6 +209,7 @@ fn serve_connection<C: MonitorConnection>(
                     reader.get_mut(),
                     &MonitorReply::Error(MonitorError::Malformed),
                     &stop,
+                    limits,
                 );
                 return Ok(());
             }
@@ -128,6 +222,7 @@ fn serve_connection<C: MonitorConnection>(
                     reader.get_mut(),
                     &MonitorReply::Error(MonitorError::Malformed),
                     &stop,
+                    limits,
                 )? {
                     return Ok(());
                 }
@@ -144,13 +239,14 @@ fn serve_connection<C: MonitorConnection>(
                     supported: SUPPORTED_PROTOCOL,
                 }),
                 &stop,
+                limits,
             )? {
                 return Ok(());
             }
             continue;
         }
         if let MonitorQuery::Subscribe { after } = &request.query {
-            return subscribe(&database, &mut reader, *after, &stop);
+            return subscribe(&database, &mut reader, *after, &stop, limits);
         }
         let reply = query(
             &database,
@@ -158,7 +254,7 @@ fn serve_connection<C: MonitorConnection>(
             Path::new(state_dir),
             Path::new(runtime_root),
         );
-        if !write_reply(reader.get_mut(), &reply, &stop)? {
+        if !write_reply(reader.get_mut(), &reply, &stop, limits)? {
             return Ok(());
         }
         if stop.load(Ordering::Acquire) {
@@ -170,10 +266,15 @@ fn serve_connection<C: MonitorConnection>(
 fn read_json_line<C: MonitorConnection>(
     reader: &mut BufReader<C>,
     stop: &AtomicBool,
+    limits: ServeLimits,
 ) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout_hook(reader, stop, REQUEST_IDLE_TIMEOUT, |reader, deadline| {
-        reader.get_mut().set_read_deadline(deadline)
-    })
+    read_json_line_with_timeout_hook(
+        reader,
+        stop,
+        limits.request_idle_timeout,
+        limits.max_json_line,
+        |reader, deadline| reader.get_mut().set_read_deadline(deadline),
+    )
 }
 
 #[cfg(test)]
@@ -182,13 +283,14 @@ fn read_json_line_with_timeout(
     stop: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout_hook(reader, stop, idle_timeout, |_, _| {})
+    read_json_line_with_timeout_hook(reader, stop, idle_timeout, MAX_JSON_LINE, |_, _| {})
 }
 
 fn read_json_line_with_timeout_hook<R: BufRead>(
     reader: &mut R,
     stop: &AtomicBool,
     idle_timeout: Duration,
+    max_json_line: usize,
     mut set_deadline: impl FnMut(&mut R, Instant),
 ) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
@@ -221,7 +323,7 @@ fn read_json_line_with_timeout_hook<R: BufRead>(
             .iter()
             .position(|byte| *byte == b'\n')
             .map_or(available.len(), |index| index + 1);
-        if line.len().saturating_add(consumed) > MAX_JSON_LINE {
+        if line.len().saturating_add(consumed) > max_json_line {
             reader.consume(consumed);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -242,12 +344,14 @@ fn write_reply<C: MonitorConnection>(
     writer: &mut C,
     reply: &MonitorReply,
     stop: &AtomicBool,
+    limits: ServeLimits,
 ) -> io::Result<bool> {
     write_reply_until_with_stop_and_hook(
         writer,
         reply,
-        Instant::now() + REPLY_WRITE_TIMEOUT,
+        Instant::now() + limits.reply_write_timeout,
         Some(stop),
+        limits.max_json_line,
         |writer, deadline| writer.set_write_deadline(deadline),
     )
 }
@@ -268,7 +372,7 @@ fn write_reply_until_with_stop(
     deadline: Instant,
     stop: Option<&AtomicBool>,
 ) -> io::Result<bool> {
-    write_reply_until_with_stop_and_hook(writer, reply, deadline, stop, |_, _| {})
+    write_reply_until_with_stop_and_hook(writer, reply, deadline, stop, MAX_JSON_LINE, |_, _| {})
 }
 
 fn write_reply_until_with_stop_and_hook<W: Write>(
@@ -276,13 +380,14 @@ fn write_reply_until_with_stop_and_hook<W: Write>(
     reply: &MonitorReply,
     deadline: Instant,
     stop: Option<&AtomicBool>,
+    max_json_line: usize,
     mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
     if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
         return Ok(false);
     }
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
-    if line.len().saturating_add(1) > MAX_JSON_LINE {
+    if line.len().saturating_add(1) > max_json_line {
         line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
             .map_err(io::Error::other)?;
         line.push(b'\n');
@@ -372,28 +477,31 @@ fn subscribe<C: MonitorConnection>(
     reader: &mut BufReader<C>,
     mut cursor: MonitorCursor,
     stop: &AtomicBool,
+    limits: ServeLimits,
 ) -> io::Result<()> {
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let (events, next) = match events_after_snapshot(connection, cursor, EVENT_PAGE_SIZE) {
+        let (events, _) = match events_after_snapshot(connection, cursor, EVENT_PAGE_SIZE) {
             Ok(page) => page,
             Err(error) => {
                 let _ = write_reply(
                     reader.get_mut(),
                     &MonitorReply::Error(monitor_error(error)),
                     stop,
+                    limits,
                 )?;
                 return Ok(());
             }
         };
+        let page_is_empty = events.is_empty();
         for event in events {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
             let event_cursor = event.cursor;
-            if !write_reply(reader.get_mut(), &MonitorReply::Event(event), stop)? {
+            if !write_reply(reader.get_mut(), &MonitorReply::Event(event), stop, limits)? {
                 return Ok(());
             }
             cursor = event_cursor;
@@ -401,7 +509,7 @@ fn subscribe<C: MonitorConnection>(
         if !reader.get_mut().peer_is_open()? {
             return Ok(());
         }
-        if next == cursor {
+        if page_is_empty {
             thread::sleep(SUBSCRIBE_POLL_INTERVAL);
         }
     }
@@ -811,12 +919,12 @@ fn augment_runtime_files(
             *runtime = load_job_runtime(runtime_root, job_ref);
         }
         (MonitorReply::Doctor(view), MonitorQuery::Doctor) => {
-            if read_tick_stats(state_dir).is_some_and(|tick| tick.last_tick_ms > 5_000) {
+            if read_tick_stats(state_dir).is_some_and(|tick| tick.slow_tick_streak >= 3) {
                 view.entries.push(DoctorEntry {
                     kind: DoctorKind::TickSlow,
                     claim: None,
                     job: None,
-                    detail: "最近一次 tick 超過 5 秒".to_owned(),
+                    detail: "連續 3 次 tick 超過 5 秒".to_owned(),
                 });
             }
             let (runtime_instance_id, isolation) = read_daemon_ready(state_dir);
@@ -923,11 +1031,15 @@ fn current_unix_seconds() -> u64 {
 mod tests {
     use super::{
         bounded_events_after, query, query_with_after_watermark, query_with_snapshot_hooks,
-        read_json_line_with_timeout, write_all_with_timeout, write_reply_until, MAX_JSON_LINE,
+        read_json_line_with_timeout, write_all_with_timeout, write_reply, write_reply_until,
+        ServeLimits, DEFAULT_SERVE_LIMITS, MAX_JSON_LINE,
     };
     use std::fs;
     use std::io;
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use thala_domain::decision::{AnswerRecord, AnswerRequest, DecisionOrigin};
@@ -971,6 +1083,21 @@ mod tests {
         };
         persist_derived_view(&database, &view).expect("persist monitor view fixture");
         (root, database, claim, view)
+    }
+
+    #[test]
+    fn s15_3_default_transport_limits_are_fixed_by_the_spec() {
+        assert_eq!(DEFAULT_SERVE_LIMITS.max_connections, 32);
+        assert_eq!(
+            DEFAULT_SERVE_LIMITS.request_idle_timeout,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            DEFAULT_SERVE_LIMITS.reply_write_timeout,
+            Duration::from_secs(10)
+        );
+        assert_eq!(DEFAULT_SERVE_LIMITS.max_json_line, 4 * 1024 * 1024);
+        assert_eq!(MAX_JSON_LINE, 4 * 1024 * 1024);
     }
 
     #[test]
@@ -1033,6 +1160,7 @@ mod tests {
             live_jobs: 2,
             live_worktrees: 3,
             tick_unix: 1_800_000_000,
+            slow_tick_streak: 0,
         };
         fs::write(
             root.path().join("core-tick.json"),
@@ -1124,6 +1252,39 @@ mod tests {
         }
     }
 
+    struct StopProbeWriter {
+        entered_write: mpsc::Sender<()>,
+        reported: bool,
+    }
+
+    impl io::Read for StopProbeWriter {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl io::Write for StopProbeWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            if !self.reported {
+                self.reported = true;
+                self.entered_write
+                    .send(())
+                    .map_err(|_| io::Error::other("test receiver closed"))?;
+            }
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl super::super::server::MonitorConnection for StopProbeWriter {
+        fn peer_is_open(&mut self) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
     struct WouldBlockReader;
 
     impl io::Read for WouldBlockReader {
@@ -1175,6 +1336,43 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::TimedOut
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn s15_3_reply_writer_cancels_blocked_write_when_shutdown_is_requested() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let writer = StopProbeWriter {
+            entered_write: entered_tx,
+            reported: false,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let limits = ServeLimits {
+            max_connections: 32,
+            request_idle_timeout: Duration::from_secs(30),
+            reply_write_timeout: Duration::from_millis(500),
+            max_json_line: MAX_JSON_LINE,
+        };
+        let worker = thread::spawn(move || {
+            let mut writer = writer;
+            write_reply(
+                &mut writer,
+                &MonitorReply::Error(thala_domain::projection::MonitorError::Malformed),
+                &writer_stop,
+                limits,
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker reaches the blocked reply write before shutdown");
+
+        let started = Instant::now();
+        stop.store(true, Ordering::Release);
+        assert!(matches!(
+            worker.join().expect("reply worker must not panic"),
+            Ok(false)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 
     #[test]

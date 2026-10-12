@@ -594,6 +594,11 @@ fn current_facts_seq(connection: &Connection) -> io::Result<Seq> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "facts sequence 超出範圍"))
 }
 
+fn core_generated_job_id(identity: &Digest) -> JobId {
+    let identity = identity.to_string();
+    JobId::from(format!("j-{}", &identity[..16]))
+}
+
 fn dispatch_ready(
     connection: &Connection,
     config: &DaemonConfig,
@@ -606,9 +611,8 @@ fn dispatch_ready(
         .as_ref()
         .and_then(|plan| plan.stages.iter().find(|stage| stage.id == ready.stage))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ReadyJob stage 不存在"))?;
-    let identity =
-        Digest::of(&(&facts.claim.id, &ready.stage, ready.stage_contract_digest)).to_string();
-    let job_id = JobId::from(format!("j-{}", &identity[..16]));
+    let identity = Digest::of(&(&facts.claim.id, &ready.stage, ready.stage_contract_digest));
+    let job_id = core_generated_job_id(&identity);
     let job_ref = JobRef {
         job: job_id.clone(),
         attempt: ready.attempt,
@@ -825,7 +829,10 @@ fn preview_resync_candidate(
         .resync_preview(source_commit, &new_base.commit)
         .map_err(|error| io::Error::other(error.to_string()))?;
     if &merge_base != source_base {
-        eprintln!("merge base 與 candidate base 不符：{merge_base} != {source_base}");
+        eprintln!(
+            "{}",
+            resync_base_mismatch_diagnostic(&merge_base, source_base)
+        );
         return Ok(None);
     }
     let child = Candidate::new(
@@ -846,6 +853,13 @@ fn preview_resync_candidate(
         None,
     );
     Ok(Some((child, tree)))
+}
+
+fn resync_base_mismatch_diagnostic(
+    merge_base: &thala_domain::ids::CommitId,
+    candidate_base: &thala_domain::ids::CommitId,
+) -> String {
+    format!("merge base 與 candidate base 不符：{merge_base} != {candidate_base}")
 }
 
 fn bootstrap_gates(
@@ -1103,6 +1117,17 @@ mod tests {
     }
 
     #[test]
+    fn m3_wp7_r9_core_generated_job_id_is_a_safe_path_component() {
+        let id = core_generated_job_id(&Digest::of(&"core-job-identity"));
+        let value = id.as_ref();
+        assert!((1..=128).contains(&value.len()));
+        assert!(!value.starts_with('.'));
+        assert!(value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)));
+    }
+
+    #[test]
     fn m3_wp5_resync_preview_requires_candidate_base_and_populates_child_candidate() {
         let repository = tempfile::tempdir().expect("temporary git repository");
         git_output(repository.path(), &["init", "--quiet"]);
@@ -1185,6 +1210,10 @@ mod tests {
         )
         .expect("preview succeeds")
         .is_none());
+        assert_eq!(
+            resync_base_mismatch_diagnostic(&base, &target_commit),
+            format!("merge base 與 candidate base 不符：{base} != {target_commit}")
+        );
     }
 
     fn git_output(directory: &std::path::Path, arguments: &[&str]) -> String {

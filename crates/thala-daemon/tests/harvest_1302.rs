@@ -1,5 +1,7 @@
 #![cfg(feature = "test-support")]
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use thala_domain::agent::{
@@ -338,4 +340,347 @@ fn c4_1302_repair_builder_build_id_from_launch_tree() {
         harvest_acceptance(&job, &result),
         thala_domain::job::ResultAcceptance::Applied
     );
+}
+
+#[test]
+fn c4_1302_live_target_dir_inside_worktree_gives_build_id() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-live-target",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+    assert!(fixture.evidence().is_some_and(|evidence| evidence.accepted));
+}
+
+#[test]
+fn c4_1302_live_shared_target_dir_is_history_only() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-shared-target",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.update_terminal(|terminal| {
+        terminal
+            .build_location
+            .as_mut()
+            .unwrap()
+            .executed_artifacts
+            .as_mut()
+            .unwrap()[0]
+            .path = "../shared-target/debug/deps/fixture-test".into();
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(fixture.result().binding.actual_build, None);
+    let (acceptance, mismatch) = persisted_acceptance(&fixture);
+    assert_eq!(acceptance, "history_only");
+    assert!(mismatch.unwrap().contains("build_id"));
+    assert!(!fixture.evidence().is_some_and(|evidence| evidence.accepted));
+}
+
+#[test]
+fn c4_1302_live_ship_candidate_uses_temp_ref_integration_tree() {
+    let fixture =
+        common::harvest::CoreHarvestFixture::ship_candidate_gate("c4-1302-ship-integration");
+    fixture.collect_with_real_core();
+
+    assert_eq!(
+        fixture.result().binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+    let evidence = fixture.evidence().expect("ship gate evidence is persisted");
+    assert_eq!(
+        evidence.subject,
+        thala_domain::evidence::EvidenceSubject::ShipCandidate(
+            fixture
+                .job
+                .input
+                .ship_candidate_input
+                .clone()
+                .expect("ship candidate input")
+        )
+    );
+    assert!(evidence.accepted);
+}
+
+#[test]
+fn c4_1302_preseeded_ignored_artifact_is_history_only() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-preseeded-artifact",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.update_terminal(|terminal| {
+        terminal
+            .build_location
+            .as_mut()
+            .unwrap()
+            .worktree_fresh_at_launch = false;
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(fixture.result().binding.actual_build, None);
+    assert_eq!(persisted_acceptance(&fixture).0, "history_only");
+}
+
+#[test]
+fn c4_1302_tracked_change_during_run_is_history_only() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-tracked-change",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.update_terminal(|terminal| {
+        terminal
+            .build_location
+            .as_mut()
+            .unwrap()
+            .tracked_matches_baseline = false;
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(fixture.result().binding.actual_build, None);
+    assert_eq!(persisted_acceptance(&fixture).0, "history_only");
+}
+
+#[test]
+fn c4_1302_cargo_config_target_dir_overridden_by_env() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-target-dir-env",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.update_terminal(|terminal| {
+        terminal
+            .build_location
+            .as_mut()
+            .unwrap()
+            .executed_artifacts
+            .as_mut()
+            .unwrap()[0]
+            .path = "target/debug/deps/fixture-test".into();
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(
+        fixture.result().binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+}
+
+#[test]
+fn c4_1302_measured_with_isolated_git_env() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-isolated-git",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.update_terminal(|terminal| {
+        terminal
+            .build_location
+            .as_mut()
+            .unwrap()
+            .measured_with_isolated_git = true;
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(
+        fixture.result().binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+}
+
+#[test]
+fn c4_1302_reviewer_result_measured_and_applied() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("c4-1302-reviewer-measured");
+    fixture.collect_with_real_core();
+
+    assert_eq!(
+        fixture.result().binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+    assert!(fixture.evidence().is_some_and(|evidence| evidence.accepted));
+}
+
+#[test]
+fn c4_1302_live_installed_binary_on_path_is_history_only() {
+    let fixture = common::harvest::CoreHarvestFixture::unmeasured_gate("c4-1302-installed-binary");
+    fixture.collect_with_real_core();
+
+    assert_eq!(fixture.result().binding.actual_build, None);
+    assert_eq!(persisted_acceptance(&fixture).0, "history_only");
+}
+
+#[test]
+fn c4_1302_non_current_harvest_does_not_raise() {
+    let fixture = common::harvest::CoreHarvestFixture::non_current_reviewer("c4-1302-non-current");
+    fixture.update_terminal(|terminal| {
+        terminal
+            .build_location
+            .as_mut()
+            .unwrap()
+            .tracked_matches_baseline = false;
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(persisted_acceptance(&fixture).0, "history_only");
+    let collected: bool = fixture
+        .connection
+        .query_row(
+            "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read terminal collection state");
+    assert!(collected, "non-current result was committed and collected");
+}
+
+#[test]
+fn c4_1302_crlf_checkout_unmodified_is_not_flagged() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-crlf-baseline",
+        GateRunnerKind::CargoTest,
+    );
+    fixture.update_terminal(|terminal| {
+        let location = terminal.build_location.as_mut().unwrap();
+        location.tracked_matches_baseline = true;
+        location.worktree_fresh_at_launch = true;
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(
+        fixture.result().binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+}
+
+#[test]
+fn c4_1302_cargo_partial_artifacts_with_compile_failure_is_not_pass() {
+    let failed_build = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-partial-build-exit-101",
+        GateRunnerKind::CargoTest,
+    );
+    failed_build.update_terminal(|terminal| {
+        terminal.exit_code = Some(101);
+        let location = terminal.build_location.as_mut().unwrap();
+        location.gate_build_succeeded = Some(false);
+        location.executed_artifacts = Some(Vec::new());
+    });
+    failed_build.collect_with_real_core();
+
+    assert_eq!(
+        failed_build.result().binding.actual_build,
+        failed_build.job.input.expected_build
+    );
+    let evidence = failed_build
+        .evidence()
+        .expect("failed compile produces gate evidence");
+    assert!(matches!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Fail { .. }
+    ));
+    assert!(evidence.accepted);
+
+    let false_success = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-partial-build-exit-zero",
+        GateRunnerKind::CargoTest,
+    );
+    false_success.update_terminal(|terminal| {
+        terminal.exit_code = Some(0);
+        let location = terminal.build_location.as_mut().unwrap();
+        location.gate_build_succeeded = Some(false);
+        location.executed_artifacts = Some(Vec::new());
+    });
+    false_success.collect_with_real_core();
+
+    assert_eq!(
+        false_success.result().outcome,
+        JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid)
+    );
+    assert!(false_success.evidence().is_none());
+}
+
+#[test]
+fn c4_1302_worktree_exec_tracked_script_with_package_in_worktree_binds_build() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-worktree-exec-local",
+        GateRunnerKind::WorktreeExec,
+    );
+    fixture.collect_with_real_core();
+
+    assert_eq!(
+        fixture.result().binding.actual_build,
+        fixture.job.input.expected_build
+    );
+    assert_eq!(persisted_acceptance(&fixture).0, "applied");
+}
+
+#[test]
+fn c4_1302_worktree_exec_installed_package_loaded_outside_worktree_is_history_only() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "c4-1302-worktree-exec-installed",
+        GateRunnerKind::WorktreeExec,
+    );
+    fixture.update_terminal(|terminal| {
+        let location = terminal.build_location.as_mut().unwrap();
+        location.artifacts_verified = Some(false);
+    });
+    fixture.collect_with_real_core();
+
+    assert_eq!(fixture.result().binding.actual_build, None);
+    assert_eq!(persisted_acceptance(&fixture).0, "history_only");
+}
+
+#[test]
+fn c4_1302_worktree_exec_unloaded_or_child_process_package_is_history_only() {
+    for (suffix, verified) in [
+        ("unloaded", false),
+        ("python-child", false),
+        ("git-child", true),
+        ("missing-pipe-record", false),
+    ] {
+        let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+            &format!("c4-1302-worktree-exec-{suffix}"),
+            GateRunnerKind::WorktreeExec,
+        );
+        if !verified {
+            fixture.update_terminal(|terminal| {
+                terminal.build_location.as_mut().unwrap().artifacts_verified = Some(false);
+            });
+        }
+        fixture.collect_with_real_core();
+        if verified {
+            assert_eq!(
+                fixture.result().binding.actual_build,
+                fixture.job.input.expected_build
+            );
+            assert_eq!(persisted_acceptance(&fixture).0, "applied");
+            assert!(fixture.evidence().is_some_and(|evidence| evidence.accepted));
+        } else {
+            assert_eq!(fixture.result().binding.actual_build, None, "{suffix}");
+            assert_eq!(persisted_acceptance(&fixture).0, "history_only", "{suffix}");
+            assert!(
+                !fixture.evidence().is_some_and(|evidence| evidence.accepted),
+                "{suffix}"
+            );
+        }
+    }
+}
+
+fn persisted_acceptance(fixture: &common::harvest::CoreHarvestFixture) -> (String, Option<String>) {
+    fixture
+        .connection
+        .query_row(
+            "SELECT acceptance, mismatch_json FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("harvest transaction persisted a result")
 }

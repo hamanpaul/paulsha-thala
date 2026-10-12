@@ -3,6 +3,7 @@
 pub mod core_loop;
 pub mod daemon;
 pub mod discovery;
+pub mod harvest;
 pub mod launch;
 pub mod launch_recovery;
 pub mod monitor;

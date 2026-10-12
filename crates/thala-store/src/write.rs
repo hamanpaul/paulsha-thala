@@ -131,6 +131,15 @@ fn immediate_with_retry_timeout<T>(
     retry_timeout: Duration,
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
+    immediate_with_retry_timeout_and_busy_hook(connection, retry_timeout, || {}, operation)
+}
+
+fn immediate_with_retry_timeout_and_busy_hook<T>(
+    connection: &rusqlite::Connection,
+    retry_timeout: Duration,
+    mut on_busy: impl FnMut(),
+    operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
     let configured_timeout_ms: i64 =
         connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     let configured_timeout = Duration::from_millis(configured_timeout_ms.max(0) as u64);
@@ -162,6 +171,7 @@ fn immediate_with_retry_timeout<T>(
                     return Err(StoreError::Sqlite(error));
                 }
                 last_busy = Some(error);
+                on_busy();
                 thread::sleep(busy_retry_delay().min(remaining));
             }
             Err(error) => {
@@ -267,6 +277,51 @@ mod immediate_retry_tests {
             let delay = busy_retry_delay();
             assert!((Duration::from_millis(1)..=Duration::from_millis(8)).contains(&delay));
         }
+    }
+
+    #[test]
+    fn immediate_retry_reacquires_after_injected_lock_contention() {
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("busy-released.db");
+        drop(crate::connection::open_path(&path).expect("create state database"));
+        let holder = crate::connection::open_path(&path).expect("open lock holder");
+        let writer = crate::connection::open_path(&path).expect("open writer");
+        writer
+            .busy_timeout(Duration::ZERO)
+            .expect("disable SQLite's internal busy wait");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the SQLite write lock");
+
+        let (busy_sender, busy_receiver) = mpsc::sync_channel(1);
+        let (release_sender, release_receiver) = mpsc::channel();
+        let writer_thread = thread::spawn(move || {
+            immediate_with_retry_timeout_and_busy_hook(
+                &writer,
+                Duration::from_secs(10),
+                || {
+                    busy_sender.send(()).expect("notify first BUSY retry");
+                    release_receiver
+                        .recv()
+                        .expect("wait until test releases SQLite lock");
+                },
+                |_| Ok(()),
+            )
+        });
+
+        busy_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer encountered injected lock contention");
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("release the SQLite write lock");
+        release_sender.send(()).expect("resume the retry loop");
+        writer_thread
+            .join()
+            .expect("writer thread completes")
+            .expect("transaction retries and acquires released lock");
     }
 
     #[test]

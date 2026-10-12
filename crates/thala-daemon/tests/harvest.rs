@@ -174,3 +174,230 @@ fn s11_4_llm_payload_without_hashes_is_applied() {
     assert!(payload.get("binding").is_none());
     assert!(payload.get("input_manifest_digest").is_none());
 }
+
+#[test]
+fn c4_379_harvest_payload_verdict_is_ignored() {
+    let fixture = common::harvest::CoreHarvestFixture::gate("c4-379-gate-fail");
+    fixture.update_terminal(|terminal| {
+        terminal.exit_code = Some(1);
+        terminal.payload = Some(serde_json::json!({"verdict": "pass"}));
+    });
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert!(matches!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Completed { .. }
+    ));
+    assert_eq!(result.terminal_exit, Some(1));
+    let evidence = fixture.evidence().expect("gate evidence is persisted");
+    assert!(matches!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Fail { ref findings } if findings.is_empty()
+    ));
+    assert!(evidence.accepted);
+}
+
+#[test]
+fn c4_379_harvest_exit_zero_with_fail_payload_is_pass() {
+    let fixture = common::harvest::CoreHarvestFixture::gate("c4-379-gate-pass");
+    fixture.update_terminal(|terminal| {
+        terminal.exit_code = Some(0);
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "fail",
+            "findings": [{"id": "payload-must-be-ignored"}]
+        }));
+    });
+
+    fixture.collect_with_real_core();
+
+    let evidence = fixture.evidence().expect("gate evidence is persisted");
+    assert_eq!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Pass
+    );
+    assert!(evidence.accepted);
+}
+
+#[test]
+fn c4_379_review_verdict_from_findings_not_payload_field() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("c4-379-review-findings");
+    fixture.update_terminal(|terminal| {
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "pass",
+            "findings": [{"id": "review-finding", "disposition": "repair"}]
+        }));
+    });
+
+    fixture.collect_with_real_core();
+
+    let evidence = fixture
+        .evidence()
+        .unwrap_or_else(|| panic!("review evidence missing for {:?}", fixture.result()));
+    assert!(matches!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Fail { ref findings }
+            if findings.len() == 1 && findings[0].id == "review-finding"
+    ));
+    assert!(evidence.accepted);
+}
+
+#[test]
+fn v4_harvest_evidence_subject_and_provenance_from_job() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("v4-evidence-origin-binding");
+    fixture.update_terminal(|terminal| {
+        terminal.payload = Some(serde_json::json!({
+            "verdict": "pass",
+            "findings": [],
+            "subject": {"candidate": "candidate-from-payload"},
+            "agent_model": {"harness": "codex", "model": "payload-model"},
+            "persona": "builder"
+        }));
+    });
+
+    fixture.collect_with_real_core();
+
+    let evidence = fixture.evidence().expect("review evidence is persisted");
+    assert_eq!(
+        evidence.subject,
+        thala_domain::evidence::EvidenceSubject::Candidate(
+            fixture
+                .job
+                .input
+                .candidate_input
+                .clone()
+                .expect("candidate input")
+        )
+    );
+    assert_eq!(evidence.origin, fixture.job.r#ref);
+    assert_eq!(evidence.provenance.agent_model, fixture.job.agent_model);
+    assert_eq!(evidence.provenance.persona, fixture.job.persona);
+}
+
+#[test]
+fn v4_stale_terminal_from_previous_attempt_refused() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("v4-stale-terminal");
+    fixture.update_terminal(|terminal| {
+        terminal.job.attempt = fixture.job.r#ref.attempt + 1;
+        terminal.payload = Some(serde_json::json!({"findings": []}));
+    });
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::OutputInvalid)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
+fn s9_4_skill_mutated_during_job_is_input_mutation() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("s9-skill-mutation");
+    assert!(!fixture.job.input.required_skill_digests.is_empty());
+    fixture.update_terminal(|terminal| {
+        terminal.skills_after.clear();
+    });
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::InputMutation)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
+fn s9_6_required_skill_omitted_is_contract_violation() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("s9-required-skill-omitted");
+    assert!(!fixture.job.input.required_skill_digests.is_empty());
+    fixture.update_terminal(|terminal| {
+        terminal.skill_usage_reported = true;
+        terminal.used_skills.clear();
+    });
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ContractViolation)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
+fn e7_unregistered_worktree_isolated_before_harvest_still_branch_mutation() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("e7-unregistered-worktree");
+    fixture.update_terminal(|terminal| {
+        terminal.workspace_check = Some(thala_domain::job::WorkspaceCheckFacts {
+            head_branch: None,
+            head_commit: None,
+            head_descends_from_launch: false,
+            registered_branch: None,
+            worktrees_after: Default::default(),
+            seed_digests_after: Default::default(),
+        });
+    });
+    let runtime_dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    fs::write(
+        runtime_dir.join("unregistered-worktrees.json"),
+        br#"{"paths":["../x"]}"#,
+    )
+    .expect("persist worktree observation from daemon reconciliation");
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
+fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
+    let ordinary = common::harvest::CoreHarvestFixture::measured_gate(
+        "u10-ordinary-gate",
+        thala_domain::agent::GateRunnerKind::CargoTest,
+    );
+    ordinary.collect_with_real_core();
+    let ordinary_evidence = ordinary.evidence().expect("ordinary gate evidence");
+    assert!(ordinary_evidence.accepted);
+
+    let ship_required = common::harvest::CoreHarvestFixture::ship_required_gate("u10-ship-gate");
+    ship_required.collect_with_real_core();
+    let result = ship_required.result();
+    assert!(matches!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Completed { .. }
+    ));
+    assert_eq!(
+        result.binding.actual_build,
+        ship_required.job.input.expected_build
+    );
+    let evidence = ship_required
+        .evidence()
+        .expect("ship-required gate evidence is preserved as history");
+    assert!(!evidence.accepted);
+    let isolation: String = ship_required
+        .connection
+        .query_row(
+            "SELECT isolation FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                ship_required.job.r#ref.job.as_ref(),
+                ship_required.job.r#ref.attempt
+            ],
+            |row| row.get(0),
+        )
+        .expect("same-UID isolation is persisted");
+    assert_eq!(isolation, "same_uid_opt_in");
+}

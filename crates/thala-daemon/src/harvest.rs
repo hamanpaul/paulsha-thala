@@ -142,6 +142,19 @@ fn harvest_job(
     };
 
     let mut evidence = build_evidence(&facts, job, &launch, &result);
+    if runtime.isolation == thala_domain::job::JobIsolation::SameUidOptIn
+        && matches!(
+            &launch.kind,
+            thala_domain::job::LaunchKind::Gate { gate, .. }
+                if facts.gates.iter().any(|definition| {
+                    definition.identity() == *gate && definition.ship_required
+                })
+        )
+    {
+        if let Some(evidence) = evidence.as_mut() {
+            evidence.accepted = false;
+        }
+    }
     (result, evidence) = prepare_harvest_evidence(result, evidence);
     let (candidate, candidate_touched_paths) =
         builder_candidate_at_harvest(git, &facts, job, &launch, terminal.as_ref(), &mut result)?;

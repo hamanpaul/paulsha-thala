@@ -292,7 +292,7 @@ fn s9_2_manifest_block_yaml_strings_follow_chomping_and_comment_rules() {
 }
 
 #[test]
-fn s9_2_manifest_rejects_anchors_aliases_tags_and_multiple_documents() {
+fn s9_2_manifest_rejects_anchors_aliases_tags_and_ignores_body_document() {
     let runtime = runtime();
     let (root, _) = roots(&runtime);
     let fixtures = [
@@ -300,17 +300,10 @@ fn s9_2_manifest_rejects_anchors_aliases_tags_and_multiple_documents() {
             "anchor",
             "---\nname: anchor\ndescription: &text anchored text\n---\n",
         ),
-        (
-            "alias",
-            "---\nname: alias\ndescription: *text\n---\n",
-        ),
+        ("alias", "---\nname: alias\ndescription: *text\n---\n"),
         (
             "tag",
             "---\nname: tagged\ndescription: !custom tagged text\n---\n",
-        ),
-        (
-            "multi-document",
-            "---\nname: multi-document\ndescription: first document\n---\n\n---\nname: second\ndescription: second document\n---\n",
         ),
     ];
 
@@ -325,6 +318,21 @@ fn s9_2_manifest_rejects_anchors_aliases_tags_and_multiple_documents() {
             "{directory} must not be treated as a string scalar"
         );
     }
+
+    let body_document = create_skill_with_manifest(
+        &root,
+        "body-document",
+        "---\nname: body-document\ndescription: first document\n---\n\n---\nname: second\ndescription: second document\n---\n",
+    )
+    .unwrap();
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+            &body_document,
+            "body-document"
+        ))
+        .validation,
+        SkillValidation::Valid
+    );
 }
 
 #[test]
@@ -340,6 +348,109 @@ fn s9_2_manifest_markdown_horizontal_rule_after_frontmatter_is_body() {
     let facts = inspect_skill_directory(&skill, "horizontal-rule");
     assert_eq!(
         thala_domain::skill::validate_skill_directory(&facts).validation,
+        SkillValidation::Valid
+    );
+}
+
+#[test]
+fn s9_2_frontmatter_uses_exact_delimiter_and_ignores_body_yaml() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let block_delimiter = create_skill_with_manifest(
+        &root,
+        "block-delimiter",
+        "---\nname: block-delimiter\ndescription: |-\n  ---\n  useful\n---\n",
+    )
+    .unwrap();
+    let body_yaml = create_skill_with_manifest(
+        &root,
+        "body-yaml",
+        "---\nname: body-yaml\ndescription: useful\n---\n\nExample:\n\n---\nname: example\ndescription: this is markdown body\n",
+    )
+    .unwrap();
+
+    let block_facts = inspect_skill_directory(&block_delimiter, "block-delimiter");
+    assert_eq!(
+        block_facts.frontmatter_description.as_deref(),
+        Some("---\nuseful")
+    );
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&block_facts).validation,
+        SkillValidation::Valid
+    );
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+            &body_yaml,
+            "body-yaml"
+        ))
+        .validation,
+        SkillValidation::Valid
+    );
+}
+
+#[test]
+fn s9_2_plain_scalars_reject_yaml_12_invalid_forms() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let trailing_colon = create_skill_with_manifest(
+        &root,
+        "trailing-colon",
+        "---\nname: trailing-colon\ndescription: useful:\n---\n",
+    )
+    .unwrap();
+    let missing_separator = create_skill_with_manifest(
+        &root,
+        "missing-separator",
+        "---\nname:missing-separator\ndescription: useful\n---\n",
+    )
+    .unwrap();
+
+    for (skill, name) in [
+        (&trailing_colon, "trailing-colon"),
+        (&missing_separator, "missing-separator"),
+    ] {
+        assert!(matches!(
+            thala_domain::skill::validate_skill_directory(&inspect_skill_directory(skill, name))
+                .validation,
+            SkillValidation::Invalid { .. }
+        ));
+    }
+
+    for (index, value) in [
+        "-plain", "?plain", ":plain", ",plain", "[plain", "]plain", "{plain", "}plain", "#plain",
+        "&plain", "*plain", "!plain", "|plain", ">plain", "'plain", "\"plain", "%plain", "@plain",
+        "`plain",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("indicator-{index}");
+        let manifest = format!("---\nname: {name}\ndescription: {value}\n---\n");
+        let skill = create_skill_with_manifest(&root, &name, &manifest).unwrap();
+        assert!(
+            matches!(
+                thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+                    &skill, &name
+                ))
+                .validation,
+                SkillValidation::Invalid { .. }
+            ),
+            "YAML indicator must not begin a plain scalar: {value:?}"
+        );
+    }
+
+    let yaml_12_string = create_skill_with_manifest(
+        &root,
+        "yaml-12-string",
+        "---\nname: yaml-12-string\ndescription: yes\n---\n",
+    )
+    .unwrap();
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+            &yaml_12_string,
+            "yaml-12-string"
+        ))
+        .validation,
         SkillValidation::Valid
     );
 }
@@ -1038,15 +1149,22 @@ fn linux_s9_4_uid_separated_owner_change_is_input_mutation() {
     let job = test_job_ref(&runtime);
     let receipt = materialize_skills(&cache_root, &root, &skill_mount, job, &snapshot).unwrap();
     let manifest = skill_mount.join("owner-check/SKILL.md");
+    let skill_directory = skill_mount.join("owner-check");
     let before = fs::metadata(&manifest).unwrap();
     let bytes = fs::read(&manifest).unwrap();
-    thala_daemon::platform::unix::set_owner(&manifest, common::TEST_JOB_UID, common::TEST_JOB_GID)
-        .unwrap();
+    for path in [&skill_mount, &skill_directory, &manifest] {
+        thala_daemon::platform::unix::set_owner(path, common::TEST_JOB_UID, common::TEST_JOB_GID)
+            .unwrap();
+    }
     let after = fs::metadata(&manifest).unwrap();
     assert_eq!(bytes, fs::read(&manifest).unwrap());
     assert_eq!(
         before.permissions().mode() & 0o777,
         after.permissions().mode() & 0o777
+    );
+    assert_eq!(
+        fs::metadata(&skill_mount).unwrap().uid(),
+        common::TEST_JOB_UID
     );
     assert_eq!(after.uid(), common::TEST_JOB_UID);
     assert_eq!(after.gid(), common::TEST_JOB_GID);

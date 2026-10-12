@@ -367,24 +367,13 @@ pub fn skills_after(
     skills_after_inner(skill_mount, materialized_skills, None)
 }
 
-/// Recompute a UID-separated Linux mount and compare every file owner with
-/// the mount directory owner recorded by `materialize_skills` on creation.
+/// Recompute a UID-separated Linux mount and require each file to remain root-owned.
 pub fn skills_after_uid_separated(
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
 ) -> io::Result<Vec<(String, Digest)>> {
     #[cfg(target_os = "linux")]
-    let expected_owner = match fs::symlink_metadata(skill_mount) {
-        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {
-            use std::os::unix::fs::MetadataExt;
-            Some((metadata.uid(), metadata.gid()))
-        }
-        Ok(_) => return Err(invalid_data("materialized skill root is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return skills_after_inner(skill_mount, materialized_skills, None);
-        }
-        Err(error) => return Err(error),
-    };
+    let expected_owner = Some(0);
     #[cfg(not(target_os = "linux"))]
     let expected_owner = None;
     skills_after_inner(skill_mount, materialized_skills, expected_owner)
@@ -393,7 +382,7 @@ pub fn skills_after_uid_separated(
 fn skills_after_inner(
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
-    expected_owner: Option<(u32, u32)>,
+    expected_owner: Option<u32>,
 ) -> io::Result<Vec<(String, Digest)>> {
     if path_exists(skill_mount) {
         let metadata = fs::symlink_metadata(skill_mount)?;
@@ -744,7 +733,7 @@ fn collect_materialized_files(
 fn collect_materialized_files_with_owner(
     directory: &Path,
     apply_exclusions: bool,
-    expected_owner: Option<(u32, u32)>,
+    expected_owner: Option<u32>,
 ) -> io::Result<Vec<SkillFileFacts>> {
     let metadata = fs::symlink_metadata(directory)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -769,7 +758,7 @@ fn collect_materialized_path(
     path: &Path,
     relative: &str,
     apply_exclusions: bool,
-    expected_owner: Option<(u32, u32)>,
+    expected_owner: Option<u32>,
     files: &mut Vec<SkillFileFacts>,
 ) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -827,9 +816,9 @@ fn collect_materialized_path(
     }
     let (bytes, opened_metadata) = read_file_nofollow(path)?;
     #[cfg(target_os = "linux")]
-    if let Some((expected_uid, expected_gid)) = expected_owner {
+    if let Some(expected_uid) = expected_owner {
         use std::os::unix::fs::MetadataExt;
-        if (opened_metadata.uid(), opened_metadata.gid()) != (expected_uid, expected_gid) {
+        if opened_metadata.uid() != expected_uid {
             return Err(invalid_data("materialized skill file owner changed"));
         }
     }
@@ -970,6 +959,8 @@ fn empty_facts(dir_name: String) -> SkillDirectoryFacts {
     }
 }
 
+// Parse only the bounded frontmatter section. The first exact delimiter ends it;
+// Markdown after that line is never interpreted as YAML.
 fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let lines = text.lines().collect::<Vec<_>>();
@@ -980,62 +971,52 @@ fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
         .iter()
         .enumerate()
         .skip(1)
-        .find_map(|(index, line)| (line.trim() == "---").then_some(index))
+        .find_map(|(index, line)| (*line == "---").then_some(index))
     else {
         return Ok((None, None));
     };
-    if has_multiple_manifest_documents(&lines, end) {
-        return Err(());
-    }
     let mut name = None;
     let mut description = None;
-    let mut saw_name = false;
-    let mut saw_description = false;
+    let mut keys = BTreeSet::new();
     let mut index = 1;
     while index < end {
         let line = lines[index];
-        if let Some(value) = line.strip_prefix("name:") {
-            if saw_name {
-                return Err(());
-            }
-            saw_name = true;
-            let (parsed, next) = parse_yaml_manifest_value(&lines, index, value, end)?;
-            name = parsed;
-            index = next;
-        } else if let Some(value) = line.strip_prefix("description:") {
-            if saw_description {
-                return Err(());
-            }
-            saw_description = true;
-            let (parsed, next) = parse_yaml_manifest_value(&lines, index, value, end)?;
-            description = parsed;
-            index = next;
-        } else {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             index += 1;
+            continue;
         }
+        if line.starts_with(char::is_whitespace) {
+            return Err(());
+        }
+        let (key, value) = parse_yaml_mapping_entry(line)?;
+        if !keys.insert(key.to_owned()) {
+            return Err(());
+        }
+        let (parsed, next) = parse_yaml_manifest_value(&lines, index, value, end)?;
+        match key {
+            "name" => {
+                name = parsed;
+            }
+            "description" => {
+                description = parsed;
+            }
+            _ => {}
+        }
+        if next <= index {
+            return Err(());
+        }
+        index = next;
     }
     Ok((name, description))
 }
 
-fn has_multiple_manifest_documents(lines: &[&str], first_end: usize) -> bool {
-    let mut marker = first_end + 1;
-    while marker < lines.len() {
-        if lines[marker].trim() != "---" {
-            marker += 1;
-            continue;
-        }
-        let mut document_end = marker + 1;
-        while document_end < lines.len() && lines[document_end].trim() != "---" {
-            document_end += 1;
-        }
-        if lines[marker + 1..document_end].iter().any(|line| {
-            line.strip_prefix("name:").is_some() || line.strip_prefix("description:").is_some()
-        }) {
-            return true;
-        }
-        marker = document_end.saturating_add(1);
+fn parse_yaml_mapping_entry(line: &str) -> Result<(&str, &str), ()> {
+    let (key, value) = line.split_once(':').ok_or(())?;
+    let key = key.trim_end();
+    if key.trim().is_empty() || (!value.is_empty() && !value.starts_with(' ')) {
+        return Err(());
     }
-    false
+    Ok((key.trim(), value))
 }
 
 fn parse_yaml_manifest_value(
@@ -1274,12 +1255,11 @@ fn parse_yaml_plain_string(value: &str) -> Option<String> {
     let value = value[..end].trim_end();
     if value.is_empty()
         || value.starts_with([
-            '[', '{', ']', '}', ',', '#', '&', '*', '!', '|', '>', '%', '@', '`', '\'', '"',
+            '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%',
+            '@', '`',
         ])
-        || value.starts_with("- ")
-        || value.starts_with("? ")
-        || value.starts_with(": ")
         || value.contains(": ")
+        || value.ends_with(':')
         || yaml_plain_scalar_is_non_string(value)
     {
         return None;
@@ -1291,17 +1271,7 @@ fn yaml_plain_scalar_is_non_string(value: &str) -> bool {
     let normalized = value.to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "~" | "null"
-            | "true"
-            | "false"
-            | "yes"
-            | "no"
-            | "on"
-            | "off"
-            | ".nan"
-            | ".inf"
-            | "+.inf"
-            | "-.inf"
+        "~" | "null" | "true" | "false" | ".nan" | ".inf" | "+.inf" | "-.inf"
     ) {
         return true;
     }

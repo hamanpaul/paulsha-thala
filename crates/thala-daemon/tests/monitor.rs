@@ -542,7 +542,7 @@ fn s15_3_doctor_reports_uid_separation_unavailable_in_observe_mode() {
 }
 
 #[test]
-fn s15_3_daemon_ready_read_round_trips_wp12_wire_fields() {
+fn s15_3_daemon_ready_read_round_trips_writer_wire_fields() {
     use thala_domain::job::JobIsolation;
 
     let fixture = Fixture::new();
@@ -558,7 +558,7 @@ fn s15_3_daemon_ready_read_round_trips_wp12_wire_fields() {
         })
         .to_string(),
     )
-    .expect("write observe-mode daemon-ready fixture using WP12 field names");
+    .expect("write observe-mode daemon-ready fixture using the pinned writer field names");
     let _server = fixture.start_server();
 
     assert!(matches!(
@@ -639,8 +639,8 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
 
     let fixture = Fixture::new();
     seed_large_replay(&fixture, 1_000, 3_072);
-    let _server =
-        fixture.start_server_with_limits(Duration::from_millis(250), Duration::from_millis(350));
+    let reply_write_timeout = Duration::from_millis(350);
+    let _server = fixture.start_server_with_limits(Duration::from_millis(250), reply_write_timeout);
 
     let mut idle = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
         .expect("connect idle raw client");
@@ -748,6 +748,10 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
         ),
         "a blocked replay write must not prevent other connections from querying"
     );
+    // 不得在寫入期限前消化緩衝：wait_closed 會讀取並丟棄伺服端已排入的 replay。若先讀取，
+    // 阻塞中的寫入會持續推進，伺服端就永遠不會因寫入期限而關閉。因此先睡到明顯超過期限
+    // （3 倍，約 1 秒），讓伺服端先因期限關閉，之後才排空緩衝並確認 EOF。
+    thread::sleep(reply_write_timeout * 3);
     slow_subscriber
         .wait_closed(Duration::from_secs(3))
         .expect("Subscribe client that does not read is closed at the injected write deadline");

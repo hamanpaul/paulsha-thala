@@ -1143,6 +1143,27 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     }
 }
 
+/// Change the owner and mode of a file that is already open, through its descriptor. The inode and
+/// any OS lock held on it stay the same, so a lock file is re-owned rather than deleted and recreated.
+pub fn set_open_file_owner_and_mode(
+    file: &std::fs::File,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let descriptor = file.as_raw_fd();
+    // SAFETY: descriptor belongs to `file`, which outlives this call; uid and gid are scalar IDs.
+    if unsafe { libc::fchown(descriptor, uid, gid) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: descriptor belongs to `file`, which outlives this call; mode is a scalar permission value.
+    if unsafe { libc::fchmod(descriptor, mode as libc::mode_t) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod process_entry_tests {
     use super::{

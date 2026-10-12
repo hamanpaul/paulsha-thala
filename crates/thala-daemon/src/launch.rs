@@ -445,6 +445,17 @@ pub fn rediscover_ready_jobs(
                 )
                 .map_err(store_io)?;
             }
+            // m3-wp7-r11-rulings (a): table 6-2 #12 applies only to a preparation without runtime.json.
+            // A runtime.json that does not validate here is kept for Doctor, never abandoned.
+            RediscoverOutcome::AbandonUnlaunched if runtime_path.exists() => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Ready launch has a runtime.json that cannot be adopted; not abandoned"
+                        .to_owned(),
+                });
+            }
             RediscoverOutcome::AbandonUnlaunched => {
                 if let Err(error) = isolate_unlaunched_preparation(config, &job) {
                     doctor_entries.push(DoctorEntry {

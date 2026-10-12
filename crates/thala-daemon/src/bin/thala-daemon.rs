@@ -438,7 +438,7 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         if core.is_some() {
-            reconcile_core_identity(&config, &mut core_lock_observation)?;
+            reconcile_core_identity(&config, trust_mode, &mut core_lock_observation)?;
         }
         if core.is_none()
             && !core_restarts_exhausted
@@ -512,8 +512,8 @@ fn run_daemon() -> io::Result<()> {
     #[cfg(feature = "test-support")]
     wait_for_test_main_shutdown_barrier()?;
     stop.store(true, Ordering::Release);
-    notify_core_shutdown(&config, core.as_mut())?;
-    let _ = fs::remove_file(ready_path);
+    let _ = fs::remove_file(&ready_path);
+    notify_core_shutdown(&config, trust_mode, core.as_mut(), deadlines.loop_interval)?;
     if let Some(child) = core.as_mut() {
         let _ = child.wait();
     }
@@ -551,29 +551,56 @@ fn wait_for_test_main_shutdown_barrier() -> io::Result<()> {
     Ok(())
 }
 
+/// Linux shutdown (m3-wp7-r6-rulings, applied by m3-wp7-r11-rulings (c)): the Core is signalled once
+/// its identity is known, and shutdown returns only after core.lock is released. A Core that holds
+/// the lock without a readable identity is retried on every poll; a second signal still exits at once
+/// through the handler installed by `install_daemon_shutdown_handlers`.
+#[cfg(unix)]
 fn notify_core_shutdown(
     config: &DaemonConfig,
+    trust: TrustMode,
     core: Option<&mut std::process::Child>,
+    poll: Duration,
 ) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-        let pid = core.as_ref().map(|child| child.id()).or_else(|| {
-            thala_daemon::envelope_io::read_json::<ProcessIdentity>(&runtime_path)
-                .ok()
-                .filter(process_identity_alive)
-                .map(|identity| identity.pid)
-        });
-        if let Some(pid) = pid {
-            thala_daemon::platform::unix::send_sigterm(pid)?;
+    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    let mut signalled = None;
+    if let Some(child) = core {
+        thala_daemon::platform::unix::send_sigterm(child.id())?;
+        signalled = Some(child.id());
+    }
+    let mut announced = false;
+    loop {
+        let probe = open_core_lock_file(config, trust)?;
+        if try_lock(&probe)? {
+            return Ok(());
         }
+        drop(probe);
+        if !announced {
+            eprintln!(
+                "{} info Core lock held at shutdown; waiting for the Core to release it",
+                unix_now()
+            );
+            announced = true;
+        }
+        if let Ok(identity) = read_process_identity(&runtime_path) {
+            if process_identity_alive(&identity) && signalled != Some(identity.pid) {
+                thala_daemon::platform::unix::send_sigterm(identity.pid)?;
+                signalled = Some(identity.pid);
+            }
+        }
+        thread::sleep(poll);
     }
-    #[cfg(windows)]
-    {
-        let _ = core;
-        thala_daemon::platform::windows::write_core_stop_flag(Path::new(&config.paths.state_dir))?;
-    }
-    Ok(())
+}
+
+#[cfg(windows)]
+fn notify_core_shutdown(
+    config: &DaemonConfig,
+    _trust: TrustMode,
+    core: Option<&mut std::process::Child>,
+    _poll: Duration,
+) -> io::Result<()> {
+    let _ = core;
+    thala_daemon::platform::windows::write_core_stop_flag(Path::new(&config.paths.state_dir))
 }
 
 #[cfg(unix)]
@@ -672,6 +699,25 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)
+}
+
+/// Opens core.lock for the daemon's probes and Core spawns. In UID-separated mode the daemon, as root,
+/// creates the file, so the same descriptor is re-owned to the Core UID with mode 0600 before any lock
+/// attempt (m3-wp7-r11-rulings (b)). The file is never deleted or recreated, and daemon.lock stays
+/// daemon-owned.
+fn open_core_lock_file(config: &DaemonConfig, trust: TrustMode) -> io::Result<File> {
+    let path = Path::new(&config.paths.state_dir).join("core.lock");
+    let file = open_lock_file(&path)?;
+    #[cfg(unix)]
+    if trust == TrustMode::UidSeparated {
+        let (uid, gid) = config
+            .core_uid
+            .ok_or_else(|| invalid_data("core_uid is required in UID-separated mode"))?;
+        thala_daemon::platform::unix::set_open_file_owner_and_mode(&file, uid, gid, 0o600)?;
+    }
+    #[cfg(not(unix))]
+    let _ = trust;
+    Ok(file)
 }
 
 // WP7 ruling m3-wp7-r5 (a) requires File::try_lock, stabilized in Rust 1.89;
@@ -873,6 +919,22 @@ fn old_instance_jobs_exited(
         .map_err(store_io)?
         .map(|record| record.runtime_instance_id)
         .unwrap_or_default();
+    // m3-wp7-r11-rulings (a): before a new runtime instance is written, the Ready rows are reconciled
+    // under the previous instance. A row whose runtime.json names that instance is adopted (table 6-2
+    // #8) instead of being abandoned as unlaunched (#12) once the epoch has changed.
+    #[cfg(unix)]
+    let adoption_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let adoption_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    thala_daemon::launch::rediscover_ready_jobs(
+        config,
+        connection,
+        &current,
+        doctor_entries,
+        &adoption_tree,
+    )?;
     let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
     for job in jobs {
         let JobState::Launched(envelope) = &job.state else {
@@ -1388,8 +1450,7 @@ fn ensure_core(
     instance: &str,
     observation: &mut Option<CoreLockObservation>,
 ) -> io::Result<Option<std::process::Child>> {
-    let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
-    let core_lock = open_lock_file(&core_lock_path)?;
+    let core_lock = open_core_lock_file(config, trust)?;
     if !try_lock(&core_lock)? {
         log_locked_core_identity(config, observation);
         // The OS lock is authoritative. An absent or invalid runtime identity
@@ -1403,10 +1464,10 @@ fn ensure_core(
 
 fn reconcile_core_identity(
     config: &DaemonConfig,
+    trust: TrustMode,
     observation: &mut Option<CoreLockObservation>,
 ) -> io::Result<()> {
-    let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
-    let probe = open_lock_file(&core_lock_path)?;
+    let probe = open_core_lock_file(config, trust)?;
     if try_lock(&probe)? {
         note_core_lock_available(observation);
         return Ok(());

@@ -140,6 +140,246 @@ fn s11_6_daemon_refuses_root_mode_when_db_owner_mismatch() {
         .exists());
 }
 
+/// Core stand-in for the root-mode test below. The daemon starts this test executable as the Core UID
+/// with `--exact c8_core_lock_stub_process_child`. Each start is counted before core.lock is opened,
+/// so a Core that fails to lock still shows up in the count.
+#[test]
+#[allow(clippy::incompatible_msrv)]
+fn c8_core_lock_stub_process_child() {
+    let Some(lock_path) = std::env::var_os("THALA_TEST_CORE_LOCK_PATH") else {
+        return;
+    };
+    if let Some(count) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(count)
+            .unwrap();
+        file.write_all(b"spawn\n").unwrap();
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .unwrap();
+    // The daemon takes core.lock briefly, right after spawning this Core, to reconcile it. A busy lock
+    // is therefore retried; any other failure is still fatal.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("Core stub could not take core.lock: {error:?}"),
+        }
+    }
+    let identity = serde_json::json!({
+        "pid": std::process::id(),
+        "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
+    });
+    let runtime_path =
+        std::path::PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
+    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
+    let stop =
+        std::path::PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !stop.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_ready_of(daemon: &mut std::process::Child, runtime: &common::TestRuntime) {
+    let path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // A SIGKILLed daemon leaves its ready file behind; only this child's file proves readiness.
+        let ready = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if ready.is_some_and(|ready| ready["daemon_pid"] == daemon.id()) {
+            return;
+        }
+        if let Some(status) = daemon.try_wait().expect("daemon wait failed") {
+            panic!(
+                "daemon exited before ready ({status}): {}",
+                common::daemon::stderr_text(daemon)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "root daemon did not become ready"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The pid of the Core identity the stub publishes in core-runtime.json.
+#[cfg(target_os = "linux")]
+fn wait_for_core_identity(state: &Path) -> u64 {
+    let path = state.join("core-runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pid = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|identity| identity["pid"].as_u64());
+        if let Some(pid) = pid {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Core never published its identity"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_count(path: &Path) -> usize {
+    fs::read_to_string(path).unwrap_or_default().lines().count()
+}
+
+/// Writes the stop file when dropped, so a Core stub the test started exits on every path.
+#[cfg(target_os = "linux")]
+struct StopFileGuard(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for StopFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, b"stop");
+    }
+}
+
+/// m3-wp7-r11-rulings (b). The daemon, running as root, creates core.lock. In UID-separated mode the
+/// file must come out owned by the Core UID with mode 0600, so a Core started as that UID can open it
+/// read-write and take the lock. The daemon is then killed without stopping its Core, and the restarted
+/// daemon reuses that Core without spawning another. A graceful stop signals the Core and returns once
+/// core.lock is released.
+#[test]
+#[cfg(target_os = "linux")]
+#[allow(clippy::incompatible_msrv)]
+#[ignore = "requires root and CI core persona UID 23003"]
+fn m3_wp7_r11_core_lock_owned_by_core_uid_and_reused_after_daemon_restart() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let state = Path::new(&runtime.paths.state_dir).to_path_buf();
+    let database = Path::new(&runtime.paths.state_db).to_path_buf();
+    thala_daemon::platform::unix::run_as_uid(
+        common::TEST_CORE_UID,
+        common::TEST_CORE_GID,
+        move || {
+            thala_store::connection::open_path(&database)
+                .map(|_| ())
+                .map_err(|error| io::Error::other(error.to_string()))
+        },
+    )
+    .expect("Core UID must initialize its state database");
+
+    let stop = state.join("wp7-r11-core-stop");
+    let spawns = state.join("wp7-r11-core-spawns");
+    let _stop_guard = StopFileGuard(stop.clone());
+    let executable = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let stop_text = stop.to_string_lossy().into_owned();
+    let spawns_text = spawns.to_string_lossy().into_owned();
+    let stub_env = [
+        ("THALA_TEST_CORE_STUB_EXECUTABLE", executable.as_str()),
+        ("THALA_TEST_CORE_STUB_STOP_PATH", stop_text.as_str()),
+        (
+            "THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH",
+            spawns_text.as_str(),
+        ),
+    ];
+    let core_lock = state.join("core.lock");
+    assert!(
+        !core_lock.exists(),
+        "the daemon must create core.lock itself"
+    );
+
+    let mut first =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
+    wait_for_ready_of(&mut first.0, &runtime);
+    let core_pid = wait_for_core_identity(&state);
+    let metadata = fs::symlink_metadata(&core_lock).unwrap();
+    assert_eq!(
+        metadata.uid(),
+        common::TEST_CORE_UID,
+        "core.lock must be owned by the Core UID"
+    );
+    assert_eq!(
+        metadata.gid(),
+        common::TEST_CORE_GID,
+        "core.lock must carry the Core GID"
+    );
+    assert_eq!(metadata.mode() & 0o777, 0o600, "core.lock mode");
+    assert_eq!(spawn_count(&spawns), 1, "the first daemon starts one Core");
+
+    // The daemon dies without stopping its Core, which keeps holding core.lock.
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+
+    let mut second =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
+    wait_for_ready_of(&mut second.0, &runtime);
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        second.0.try_wait().unwrap().is_none(),
+        "the restarted daemon must stay alive"
+    );
+    assert_eq!(
+        spawn_count(&spawns),
+        1,
+        "the restarted daemon must reuse the live Core instead of spawning another"
+    );
+    assert_eq!(wait_for_core_identity(&state), core_pid);
+    let stderr = common::daemon::stderr_text(&second.0);
+    assert!(
+        stderr.contains(&format!("Core lock held by pid={core_pid}")),
+        "stderr: {stderr}"
+    );
+
+    // Graceful stop: the daemon signals the live Core and exits once core.lock is released.
+    thala_daemon::platform::unix::send_sigterm(second.0.id()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = second.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not exit after signalling its Core; stderr: {}",
+            common::daemon::stderr_text(&second.0)
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "daemon shutdown status: {status}");
+    assert_eq!(
+        status.signal(),
+        None,
+        "shutdown must be a normal exit, not a signal"
+    );
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&core_lock)
+        .unwrap();
+    assert!(
+        probe.try_lock().is_ok(),
+        "core.lock must be free once the daemon has exited"
+    );
+}
+
 #[test]
 fn s11_6_same_uid_without_opt_in_launches_nothing() {
     use std::time::Instant;

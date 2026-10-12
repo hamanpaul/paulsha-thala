@@ -210,6 +210,18 @@ pub fn crash_launch_subprocess(
     discovery: &DiscoveryRecord,
     point: thala_daemon::crash_point::CrashPoint,
 ) -> io::Result<std::process::ExitStatus> {
+    crash_launch_subprocess_under_instance(runtime, config, discovery, point, "ri-wp7-launch-crash")
+}
+
+/// [`crash_launch_subprocess`] with the launch recorded under `runtime_instance_id`, so a test can
+/// crash a launch under the runtime instance a daemon recorded before it restarts under a new epoch.
+pub fn crash_launch_subprocess_under_instance(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    discovery: &DiscoveryRecord,
+    point: thala_daemon::crash_point::CrashPoint,
+    runtime_instance_id: &str,
+) -> io::Result<std::process::ExitStatus> {
     let input_path = runtime.root.path().join("wp7-launch-crash-input.json");
     fs::write(
         &input_path,
@@ -217,7 +229,7 @@ pub fn crash_launch_subprocess(
             "config": config,
             "crash_point": point,
             "discovery": discovery,
-            "runtime_instance_id": "ri-wp7-launch-crash",
+            "runtime_instance_id": runtime_instance_id,
         }))?,
     )?;
     run_launch_crash_subprocess(runtime, config, &input_path, false)

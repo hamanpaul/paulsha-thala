@@ -161,6 +161,7 @@ pub fn run_wrapper(
                 runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
+                None,
             )?;
             let count = crate::platform::reap_current_tree_stragglers(
                 &launch,
@@ -199,12 +200,14 @@ pub fn run_wrapper(
             };
             let mut command = harness_shell_command(&launch, config)?;
             configure_child(&mut command, &launch, config, runtime_dir)?;
+            let prompt = open_prompt(&runtime_dir.join("prompt.md"))?;
             let (exit, timed_out) = run_child(
                 &mut command,
                 launch.timeout_secs,
                 runtime_dir,
                 &mut stdout_log,
                 &mut stderr_log,
+                Some(prompt),
             )?;
             let count = crate::platform::reap_current_tree_stragglers(
                 &launch,
@@ -967,11 +970,12 @@ fn run_child(
     runtime_dir: &Path,
     stdout_log: &mut File,
     stderr_log: &mut File,
+    stdin: Option<File>,
 ) -> io::Result<(Option<i32>, bool)> {
     command
         .stdout(Stdio::from(stdout_log.try_clone()?))
-        .stderr(Stdio::from(stderr_log.try_clone()?))
-        .stdin(Stdio::null());
+        .stderr(Stdio::from(stderr_log.try_clone()?));
+    command.stdin(stdin.map_or_else(Stdio::null, Stdio::from));
     let mut child = command
         .spawn()
         .map_err(|error| crate::platform::command_spawn_error(command, runtime_dir, error))?;
@@ -987,6 +991,29 @@ fn run_child(
         }
     };
     Ok((status.and_then(|status| status.code()), timed_out))
+}
+
+fn open_prompt(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(invalid_data("prompt file is a reparse point"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    options.open(path)
 }
 
 fn measure_worktree(

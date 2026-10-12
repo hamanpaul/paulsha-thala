@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod daemon;
 pub mod discovery;
 pub mod monitor;
 pub mod skills;

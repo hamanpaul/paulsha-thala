@@ -1,1 +1,51 @@
+use std::io;
+use std::path::Path;
 
+use thala_domain::agent::HarnessKind;
+use thala_domain::job::{inspect_outcome, CancelIntent, InspectOutcome, RuntimeRecord};
+
+use crate::agents::{adapter_for, HarnessCommandTable};
+use crate::platform::{LaunchError, ProcessTreePort};
+
+/// Persist a cancellation before asking the adapter to stop gently and probing the process tree.
+/// The process tree is killed only after a readable `Alive` observation.
+pub fn cancel_runtime(
+    runtime_dir: &Path,
+    runtime: &RuntimeRecord,
+    intent: &CancelIntent,
+    table: &HarnessCommandTable,
+    fake_harness: bool,
+    process_tree: &dyn ProcessTreePort,
+    grace_secs: u64,
+) -> Result<bool, LaunchError> {
+    let expected_harness = match table.harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+    };
+    if intent.job != runtime.job || expected_harness != runtime.resolved_agent_model.harness {
+        return Err(LaunchError::Platform(
+            "cancel intent, runtime, and command table identities differ".into(),
+        ));
+    }
+    crate::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), intent)
+        .map_err(platform_error)?;
+    let harness = match runtime.resolved_agent_model.harness.as_str() {
+        "codex" => HarnessKind::Codex,
+        "claude" => HarnessKind::Claude,
+        "agy" => HarnessKind::Agy,
+        _ => return Err(LaunchError::Platform("runtime harness is unknown".into())),
+    };
+    let adapter = adapter_for(harness, fake_harness, table)
+        .ok_or_else(|| LaunchError::Platform("harness command table is invalid".into()))?;
+    adapter.cancel(&runtime_dir.to_string_lossy());
+    if inspect_outcome(&process_tree.probe(runtime)) != InspectOutcome::Alive {
+        return Ok(false);
+    }
+    process_tree.kill_tree(runtime, grace_secs)?;
+    Ok(true)
+}
+
+fn platform_error(error: io::Error) -> LaunchError {
+    LaunchError::Platform(format!("could not persist cancel.json: {error}"))
+}

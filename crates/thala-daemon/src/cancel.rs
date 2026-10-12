@@ -25,22 +25,56 @@ pub fn cancel_runtime(
         HarnessKind::Claude => "claude",
         HarnessKind::Agy => "agy",
     };
-    if intent.job != runtime.job || expected_harness != runtime.resolved_agent_model.harness {
+    if expected_harness != runtime.resolved_agent_model.harness {
         return Err(LaunchError::Platform(
             "cancel intent, runtime, and command table identities differ".into(),
         ));
     }
+    cancel_process_tree(
+        runtime_dir,
+        runtime,
+        intent,
+        Some(table),
+        fake_harness,
+        process_tree,
+        grace_secs,
+    )
+}
+
+/// Persist and execute cancellation for any launched job, including local gate jobs.
+/// Process-tree termination is independent of adapters; a table is optional for a gentle stop.
+pub fn cancel_process_tree(
+    runtime_dir: &Path,
+    runtime: &RuntimeRecord,
+    intent: &CancelIntent,
+    table: Option<&HarnessCommandTable>,
+    fake_harness: bool,
+    process_tree: &dyn ProcessTreePort,
+    grace_secs: u64,
+) -> Result<bool, LaunchError> {
+    if intent.job != runtime.job {
+        return Err(LaunchError::Platform(
+            "cancel intent and runtime identities differ".into(),
+        ));
+    }
+    let harness = match runtime.resolved_agent_model.harness.as_str() {
+        "codex" => Some(HarnessKind::Codex),
+        "claude" => Some(HarnessKind::Claude),
+        "agy" => Some(HarnessKind::Agy),
+        _ => None,
+    };
+    if table.is_some_and(|table| Some(table.harness) != harness) {
+        return Err(LaunchError::Platform(
+            "cancel runtime and command table identities differ".into(),
+        ));
+    }
     crate::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), intent)
         .map_err(platform_error)?;
-    let harness = match runtime.resolved_agent_model.harness.as_str() {
-        "codex" => HarnessKind::Codex,
-        "claude" => HarnessKind::Claude,
-        "agy" => HarnessKind::Agy,
-        _ => return Err(LaunchError::Platform("runtime harness is unknown".into())),
-    };
-    let adapter = adapter_for(harness, fake_harness, table)
-        .ok_or_else(|| LaunchError::Platform("harness command table is invalid".into()))?;
-    adapter.cancel(&runtime_dir.to_string_lossy());
+    if let (Some(harness), Some(table)) = (harness, table) {
+        let adapter = adapter_for(harness, fake_harness, table)
+            .ok_or_else(|| LaunchError::Platform("harness command table is invalid".into()))?;
+        adapter.cancel(&runtime_dir.to_string_lossy());
+    }
     if inspect_outcome(&process_tree.probe(runtime)) != InspectOutcome::Alive {
         return Ok(false);
     }

@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ use super::windows_job;
 use super::{LaunchError, ProcessTreePort};
 
 static DAEMON_SHUTDOWN_SIGNALS: AtomicU8 = AtomicU8::new(0);
+static DAEMON_READY_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 unsafe extern "system" fn daemon_shutdown_control_handler(control_type: u32) -> i32 {
     use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
@@ -42,17 +43,23 @@ unsafe extern "system" fn daemon_shutdown_control_handler(control_type: u32) -> 
         return 0;
     }
     if DAEMON_SHUTDOWN_SIGNALS.fetch_add(1, Ordering::Relaxed) > 0 {
+        if let Some(path) = DAEMON_READY_PATH.get() {
+            let _ = std::fs::remove_file(path);
+        }
         // SAFETY: ExitProcess is the required immediate second-signal path; it
-        // does not address or terminate any job process tree.
+        // removes stale readiness first and does not terminate any job tree.
         unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
     }
     1
 }
 
 /// Register Ctrl+C and Ctrl+Break for cooperative daemon shutdown.
-pub fn install_daemon_shutdown_handler() -> io::Result<()> {
+pub fn install_daemon_shutdown_handler(ready_path: &Path) -> io::Result<()> {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     DAEMON_SHUTDOWN_SIGNALS.store(0, Ordering::Relaxed);
+    DAEMON_READY_PATH
+        .set(ready_path.to_owned())
+        .map_err(|_| io::Error::other("daemon ready path was already registered"))?;
     // SAFETY: the callback is static and remains valid for the process lifetime.
     if unsafe { SetConsoleCtrlHandler(Some(daemon_shutdown_control_handler), 1) } == 0 {
         Err(io::Error::last_os_error())

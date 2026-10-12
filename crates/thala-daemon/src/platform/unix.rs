@@ -2,12 +2,12 @@
 #![allow(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -154,17 +154,28 @@ use thala_domain::job::{
 use super::{LaunchError, ProcessTreePort};
 
 static DAEMON_SHUTDOWN_SIGNALS: AtomicU8 = AtomicU8::new(0);
+static DAEMON_READY_PATH: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
 
 extern "C" fn daemon_shutdown_signal_handler(_signal: libc::c_int) {
     if DAEMON_SHUTDOWN_SIGNALS.fetch_add(1, Ordering::Relaxed) > 0 {
+        let path = DAEMON_READY_PATH.load(Ordering::Relaxed);
+        if !path.is_null() {
+            // SAFETY: the CString is leaked before handler installation and
+            // unlink is async-signal-safe; no job process is touched here.
+            unsafe { libc::unlink(path) };
+        }
         // SAFETY: _exit is async-signal-safe and the second signal must bypass
-        // the ordinary shutdown path without touching any job process.
+        // ordinary shutdown after removing the stale readiness marker.
         unsafe { libc::_exit(0) };
     }
 }
 
 /// Register the daemon's first-signal shutdown request and second-signal fast exit.
-pub fn install_daemon_shutdown_handlers() -> io::Result<()> {
+pub fn install_daemon_shutdown_handlers(ready_path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let ready_path = CString::new(ready_path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ready path contains NUL"))?;
+    DAEMON_READY_PATH.store(ready_path.into_raw(), Ordering::Release);
     DAEMON_SHUTDOWN_SIGNALS.store(0, Ordering::Relaxed);
     // SAFETY: sigaction is a plain C struct; zero initializes its optional fields
     // before the mask, flags, and handler are assigned below.

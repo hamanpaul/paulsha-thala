@@ -285,12 +285,24 @@ pub fn rediscover_ready_jobs(
             && !launch_path.is_file()
             && (job_home_present || skill_mount_present)
         {
-            isolate_unlaunched(config, &job, &[&job_home, &skill_mount])?;
+            if let Err(error) = isolate_unlaunched(config, &job, &[&job_home, &skill_mount]) {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("launch preparation recovery isolation failed: {error}"),
+                });
+                eprintln!(
+                    "launch preparation recovery isolation failed for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+                continue;
+            }
             thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
             continue;
         }
         let launch = crate::envelope_io::read_json::<LaunchRecord>(&launch_path).ok();
-        let runtime = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
+        let mut runtime = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
             .ok()
             .filter(|record| {
                 launch.as_ref().is_some_and(|launch| {
@@ -300,9 +312,10 @@ pub fn rediscover_ready_jobs(
                 }) && record.job == job.r#ref
                     && record.resolved_agent_model == job.agent_model
             });
-        let inspect = runtime
+        let mut inspect = runtime
             .as_ref()
             .map(|record| crate::rediscover::inspect_runtime(process_tree, record));
+        let terminal_path = runtime_dir.join("terminal.json");
         let mut nonce_process_found = if runtime.is_none() {
             launch
                 .as_ref()
@@ -354,7 +367,38 @@ pub fn rediscover_ready_jobs(
                 }
             }
         }
-        let terminal_path = runtime_dir.join("terminal.json");
+        let mut terminal_only_after_absence = false;
+        if runtime.is_none() && nonce_process_found == Some(false) {
+            let late_runtime = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
+                .ok()
+                .filter(|record| {
+                    launch.as_ref().is_some_and(|launch| {
+                        launch.job == job.r#ref
+                            && launch.runtime_instance_id == record.envelope.runtime_instance_id
+                            && validate_runtime_identity(launch, record).is_ok()
+                    }) && record.job == job.r#ref
+                        && record.resolved_agent_model == job.agent_model
+                });
+            if let Some(record) = late_runtime {
+                inspect = Some(crate::rediscover::inspect_runtime(process_tree, &record));
+                runtime = Some(record);
+                nonce_process_found = None;
+            } else {
+                let terminal = crate::envelope_io::read_json::<TerminalRecord>(&terminal_path).ok();
+                terminal_only_after_absence = terminal.as_ref().is_some_and(|terminal| {
+                    launch.as_ref().is_some_and(|launch| {
+                        terminal.job == job.r#ref
+                            && terminal.nonce == launch.nonce
+                            && terminal.runtime_instance_id == launch.runtime_instance_id
+                    })
+                });
+                if terminal_only_after_absence {
+                    // A terminal without its runtime envelope cannot be adopted, but it must
+                    // never authorize rerunning this attempt. Keep the durable preparation for Doctor.
+                    nonce_process_found = None;
+                }
+            }
+        }
         let terminal_present = terminal_path.is_file();
         let terminal_parseable = crate::envelope_io::read_json::<TerminalRecord>(&terminal_path)
             .ok()
@@ -379,7 +423,11 @@ pub fn rediscover_ready_jobs(
             current_runtime_instance_id: current_instance.to_owned(),
             cancel_requested: runtime_dir.join("cancel.json").is_file(),
         };
-        match rediscover_decision(&facts) {
+        match if terminal_only_after_absence {
+            RediscoverOutcome::KeepForDoctor
+        } else {
+            rediscover_decision(&facts)
+        } {
             RediscoverOutcome::Adopt(envelope) => {
                 let runtime = facts
                     .runtime
@@ -394,7 +442,19 @@ pub fn rediscover_ready_jobs(
                 .map_err(store_io)?;
             }
             RediscoverOutcome::AbandonUnlaunched => {
-                isolate_unlaunched_preparation(config, &job)?;
+                if let Err(error) = isolate_unlaunched_preparation(config, &job) {
+                    doctor_entries.push(DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                        claim: Some(job.claim.clone()),
+                        job: Some(job.r#ref.clone()),
+                        detail: format!("launch recovery isolation failed: {error}"),
+                    });
+                    eprintln!(
+                        "launch recovery isolation failed for {}@{}: {error}",
+                        job.r#ref.job, job.r#ref.attempt
+                    );
+                    continue;
+                }
                 thala_store::write::clear_launch_pending(connection, &job.r#ref)
                     .map_err(store_io)?;
             }
@@ -475,8 +535,23 @@ fn launch_one(
         runtime_record_timeout,
     );
     if result.is_err() && !runtime_dir.join("launch.json").exists() {
-        let _ = isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount]);
-        let _ = thala_store::write::clear_launch_pending(connection, &job.r#ref);
+        match isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount]) {
+            Ok(()) => {
+                let _ = thala_store::write::clear_launch_pending(connection, &job.r#ref);
+            }
+            Err(error) => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("launch recovery isolation failed: {error}"),
+                });
+                eprintln!(
+                    "launch recovery isolation failed for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+            }
+        }
     }
     result
 }
@@ -667,7 +742,8 @@ fn launch_one_inner(
     let nonce = random_nonce()?;
     let prompt_path = runtime_dir.join("prompt.md");
     if !gate_job {
-        let prompt = build_prompt(initial_facts, stage);
+        let payload_path = absolute_path(&job_home)?.join("payload.json");
+        let prompt = build_prompt(initial_facts, stage, &payload_path);
         write_private_file(&prompt_path, prompt.as_bytes(), runtime_owner)?;
     }
     let shell_program = shell_program(config, job.shell)?;
@@ -841,9 +917,63 @@ fn launch_one_inner(
         Err(error) if error.kind() == io::ErrorKind::TimedOut => {
             match process_tree.nonce_process_exists(&launch.nonce, &launch) {
                 Some(false) => {
-                    isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
-                    thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                    let late_runtime = crate::envelope_io::read_json::<RuntimeRecord>(
+                        runtime_dir.join("runtime.json"),
+                    )
+                    .ok()
+                    .filter(|record| {
+                        record.job == job.r#ref
+                            && record.resolved_agent_model == job.agent_model
+                            && validate_runtime_identity(&launch, record).is_ok()
+                    });
+                    if let Some(runtime) = late_runtime {
+                        thala_store::write::launch_job(
+                            connection,
+                            &job.r#ref,
+                            &runtime.envelope,
+                            runtime.launched_unix,
+                        )
                         .map_err(store_io)?;
+                    } else {
+                        let terminal = crate::envelope_io::read_json::<TerminalRecord>(
+                            runtime_dir.join("terminal.json"),
+                        )
+                        .ok()
+                        .is_some_and(|terminal| {
+                            terminal.job == launch.job
+                                && terminal.nonce == launch.nonce
+                                && terminal.runtime_instance_id == launch.runtime_instance_id
+                        });
+                        if terminal {
+                            doctor_entries.push(DoctorEntry {
+                                kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                                claim: Some(job.claim.clone()),
+                                job: Some(job.r#ref.clone()),
+                                detail: "terminal appeared without a matching runtime record after timeout"
+                                    .to_owned(),
+                            });
+                        } else if let Err(isolation_error) = isolate_unlaunched(
+                            config,
+                            job,
+                            &[&runtime_dir, &job_home, &skill_mount],
+                        ) {
+                            doctor_entries.push(DoctorEntry {
+                                kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                                claim: Some(job.claim.clone()),
+                                job: Some(job.r#ref.clone()),
+                                detail: format!(
+                                    "launch timeout recovery isolation failed: {isolation_error}"
+                                ),
+                            });
+                            eprintln!(
+                                "launch timeout recovery isolation failed for {}@{}: {isolation_error}",
+                                job.r#ref.job, job.r#ref.attempt
+                            );
+                        } else {
+                            thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                                .map_err(store_io)?;
+                        }
+                    }
                 }
                 Some(true) | None => {
                     eprintln!(
@@ -952,7 +1082,7 @@ fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {
         .is_some_and(|entry| entry.kind == LedgerKind::Reserve)
 }
 
-fn build_prompt(facts: &ClaimFacts, stage: &Stage) -> String {
+fn build_prompt(facts: &ClaimFacts, stage: &Stage, payload_path: &Path) -> String {
     let mut prompt = String::from("# Required skills\n");
     if stage.required_skill_names.is_empty() {
         prompt.push_str("無\n");
@@ -1001,8 +1131,22 @@ fn build_prompt(facts: &ClaimFacts, stage: &Stage) -> String {
     prompt.push_str("\nstage: ");
     prompt.push_str(stage.id.as_ref());
 
-    prompt.push_str("\n\n# Output\n請將結果寫入 `payload.json`。\n");
+    prompt.push_str("\n\n# Output\n請將結果寫入 `");
+    prompt.push_str(&payload_path.to_string_lossy());
+    prompt.push_str("`。\n");
     prompt
+}
+
+fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "payload path has no file name")
+        })?;
+        Ok(parent.canonicalize()?.join(file_name))
+    }
 }
 
 fn shell_program(
@@ -1173,12 +1317,13 @@ fn isolate_unlaunched(
     paths: &[&Path],
 ) -> io::Result<()> {
     fs::create_dir_all(&config.paths.isolation_root)?;
+    let nonce = random_nonce()?;
     for (index, path) in paths.iter().enumerate() {
         if !path_exists_without_following(path)? {
             continue;
         }
         let destination = Path::new(&config.paths.isolation_root).join(format!(
-            "launch-abandoned-{}@{}-{index}-{}",
+            "launch-abandoned-{}@{}-{index}-{}-{nonce}",
             job.r#ref.job,
             job.r#ref.attempt,
             std::process::id()
@@ -1298,7 +1443,8 @@ mod prompt_contract_tests {
             BTreeSet::from(["openspec-workflow".to_owned(), "preflight-ci".to_owned()]);
         let stage = stage.clone();
 
-        let prompt = build_prompt(&facts, &stage);
+        let payload_path = std::path::Path::new("/tmp/job-home/payload.json");
+        let prompt = build_prompt(&facts, &stage, payload_path);
         let headings = prompt
             .lines()
             .filter(|line| line.starts_with("# "))
@@ -1343,11 +1489,12 @@ mod prompt_contract_tests {
             assert!(prompt.contains(&criterion.statement));
         }
         assert!(prompt.contains(stage.id.as_ref()));
-        assert!(prompt.contains("請將結果寫入 `payload.json`"));
+        assert!(prompt.contains(&payload_path.to_string_lossy().to_string()));
+        assert!(!prompt.contains("請將結果寫入 `payload.json`"));
 
         let mut no_required_skills = stage.clone();
         no_required_skills.required_skill_names.clear();
-        let prompt_without_skills = build_prompt(&facts, &no_required_skills);
+        let prompt_without_skills = build_prompt(&facts, &no_required_skills, payload_path);
         let required_skills = prompt_without_skills
             .split("# Required skills\n")
             .nth(1)

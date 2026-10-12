@@ -161,6 +161,36 @@ fn s11_cancel_does_not_kill_a_tree_that_is_not_alive() {
 }
 
 #[test]
+fn m3_wp7_local_gate_cancel_uses_process_tree_without_harness_adapter() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let (directory, mut record, intent, _table) = runtime_record(&runtime);
+    record.resolved_agent_model.harness = "local_gate".to_owned();
+    let killed = Arc::new(AtomicBool::new(false));
+    let port = ProcessPort {
+        facts: ProcessFacts {
+            readable: true,
+            leader_present: true,
+            leader_start_time_matches: Some(true),
+            nonce_matches: Some(true),
+            tree_member_count: Some(1),
+        },
+        killed: Arc::clone(&killed),
+        cancel_path: directory.join("cancel.json"),
+    };
+
+    let sent = thala_daemon::cancel::cancel_process_tree(
+        &directory, &record, &intent, None, false, &port, 1,
+    )
+    .unwrap();
+
+    assert!(sent);
+    assert!(killed.load(Ordering::SeqCst));
+    let stored: CancelIntent =
+        thala_daemon::envelope_io::read_json(directory.join("cancel.json")).unwrap();
+    assert_eq!(stored, intent);
+}
+
+#[test]
 fn c8_pid_reuse_start_time_mismatch_is_foreign_and_never_signalled() {
     let runtime = common::TestRuntime::new().unwrap();
     let (directory, record, intent, table) = runtime_record(&runtime);

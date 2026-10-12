@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 use thala_daemon::platform::ProcessTreePort;
@@ -335,13 +335,14 @@ fn s11_2_second_daemon_refuses_to_start() {
     let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     let _ready = wait_for_ready(&mut first.0, &runtime);
 
-    let mut second = common::daemon::spawn_daemon(&runtime, &config).unwrap();
-    let (status, stderr) = wait_for_exit(&mut second);
-    assert!(!status.success());
-    assert!(
-        stderr.contains("daemon.lock owner is alive"),
-        "stderr: {stderr}"
-    );
+    let lock_path = Path::new(&runtime.paths.state_dir).join("daemon.lock");
+    for lock_contents in [b"".as_slice(), b"{ half-written".as_slice()] {
+        fs::write(&lock_path, lock_contents).unwrap();
+        let mut second = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+        let (status, stderr) = wait_for_exit(&mut second);
+        assert!(!status.success());
+        assert!(stderr.contains("daemon.lock is held"), "stderr: {stderr}");
+    }
 }
 
 #[test]
@@ -368,6 +369,115 @@ fn s17c_8_runtime_instance_reused_across_daemon_restart() {
         })
         .unwrap();
     assert_eq!(rows, 1, "same-epoch daemon restarts reuse one runtime row");
+}
+
+#[test]
+fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart() {
+    use thala_domain::projection::DoctorKind;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    configure_harness_sleep(&config, 1_500);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    let previous_instance = prepare_test_runtime_instance(&connection);
+    let wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &previous_instance,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    let epoch_file = runtime.root.path().join("runtime-epoch.txt");
+    fs::write(&epoch_file, b"ri-wp7-test").unwrap();
+    let epoch_path = epoch_file.to_string_lossy().into_owned();
+    let daemon_env = [
+        ("THALA_TEST_RUNTIME_EPOCH_FILE", epoch_path.as_str()),
+        common::daemon::FAST_CORE_RESTART_ENV[0],
+        common::daemon::FAST_CORE_RESTART_ENV[1],
+    ];
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env).unwrap(),
+    );
+    let ready_before = wait_for_ready(&mut daemon.0, &runtime);
+    assert_eq!(ready_before["runtime_instance_id"], previous_instance);
+    fs::write(&epoch_file, b"ri-wp7-next").unwrap();
+
+    let doctor_request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::Doctor,
+    };
+    let doctor_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let report =
+            thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
+                .expect("monitor remains live while the epoch gate is closed");
+        if matches!(report, MonitorReply::Doctor(ref doctor)
+            if doctor.entries.iter().any(|entry| entry.kind == DoctorKind::JobUndetermined && entry.job.as_ref() == Some(&job.r#ref)))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < doctor_deadline,
+            "epoch gate did not retain its Doctor entry"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let while_alive: serde_json::Value = serde_json::from_slice(
+        &fs::read(Path::new(&runtime.paths.state_dir).join("daemon-ready.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(while_alive["runtime_instance_id"], previous_instance);
+    let job_runtime: thala_domain::job::RuntimeRecord = thala_daemon::envelope_io::read_json(
+        Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+            .join("runtime.json"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    let alive = thala_daemon::platform::unix::process_tree_port().probe(&job_runtime);
+    #[cfg(windows)]
+    let alive = thala_daemon::platform::windows::process_tree_port().probe(&job_runtime);
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&alive),
+        thala_domain::job::InspectOutcome::Alive,
+        "the epoch change must not kill the live job"
+    );
+
+    let expected_epoch = "ri-wp7-next";
+    let ready_deadline = Instant::now() + Duration::from_secs(8);
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let updated = loop {
+        let ready: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ready_path).unwrap()).unwrap();
+        if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
+            break ready;
+        }
+        assert!(
+            Instant::now() < ready_deadline,
+            "daemon did not reopen the epoch gate after job exit"
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon must stay alive through epoch recovery"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    assert_eq!(instance.epoch, expected_epoch);
+    assert_eq!(updated["runtime_instance_id"], instance.runtime_instance_id);
+    let latest_doctor =
+        thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
+            .unwrap();
+    assert!(matches!(latest_doctor, MonitorReply::Doctor(ref doctor)
+        if doctor.entries.iter().all(|entry| entry.job.as_ref() != Some(&job.r#ref))));
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    drop(wrappers);
 }
 
 #[test]
@@ -806,7 +916,6 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
         origin: DecisionOrigin::MainAgentCli,
     };
     thala_store::write::request_job_cancel(&connection, &intent).unwrap();
-    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
     first.0.kill().unwrap();
     first.0.wait().unwrap();
     #[cfg(unix)]
@@ -823,6 +932,15 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
         .unwrap(),
     );
     wait_for_ready(&mut restarted.0, &runtime);
+    let cancel_path = runtime_dir.join("cancel.json");
+    let cancel_deadline = Instant::now() + Duration::from_secs(3);
+    while !cancel_path.is_file() {
+        assert!(
+            Instant::now() < cancel_deadline,
+            "daemon did not materialize the SQLite cancel request"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     wrappers.0.remove(0).wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -877,6 +995,200 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
     restarted.0.wait().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_m3_wp7_daemon_cancels_running_local_gate_from_sqlite_without_harness_table() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+    use thala_domain::decision::DecisionOrigin;
+    use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, NonEmptyString, ReservationId, Seq};
+    use thala_domain::job::RuntimeInstanceSource;
+    use thala_domain::job::{
+        CancelIntent, CancelReason, InputManifest, Job, JobRef, JobState, Shell,
+    };
+    use thala_domain::persona::Persona;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = daemon_config(&runtime);
+    config.same_uid_execution_enabled = true;
+    config.tick_interval_ms = 10;
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
+        .accepted_candidate("tree-local-gate", "T0")
+        .build();
+    let stage = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id.as_ref() == "unit-gate")
+        .unwrap()
+        .clone();
+    let job_ref = JobRef {
+        job: JobId::from("job-local-gate-cancel"),
+        attempt: 1,
+    };
+    let reservation = ReservationId::from("reservation-local-gate-cancel");
+    let job = Job {
+        r#ref: job_ref.clone(),
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: thala_domain::authorization::AgentModel::local_gate(),
+        shell: if cfg!(windows) {
+            Shell::PowerShell
+        } else {
+            Shell::Bash
+        },
+        stage_contract_digest: stage.contract_digest(),
+        input: InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(facts.candidates[0].id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: reservation.clone(),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let budget = Budget::new(
+        BudgetId::from("budget-local-gate-cancel"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(10),
+    )
+    .unwrap();
+    facts.budgets.push(budget.clone());
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("estimate-local-gate-cancel"),
+            budget: budget.id.clone(),
+            reservation: reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("reserve-local-gate-cancel"),
+            budget: budget.id,
+            reservation,
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 2),
+        },
+    ]);
+    facts.jobs.push(job.clone());
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp7-test",
+        1_800_000_000,
+    )
+    .unwrap();
+
+    let command = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let mut launch = common::gate_launch(&runtime, command);
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.persona = job.persona;
+    launch.agent_model = job.agent_model.clone();
+    launch.stage_contract_digest = job.stage_contract_digest;
+    launch.input_manifest_digest = job.input.digest();
+    launch.skill_list_digest = job.input.skill_list_digest;
+    launch.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+    launch.isolation = thala_domain::job::JobIsolation::SameUidOptIn;
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&launch.job_home).unwrap();
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config_path = runtime.root.path().join("daemon-local-gate-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let mut wrapper = process_tree
+        .spawn_wrapper(
+            &launch_path.to_string_lossy(),
+            &config_path.to_string_lossy(),
+            &launch,
+        )
+        .unwrap();
+    let runtime_path = runtime_dir.join("runtime.json");
+    let terminal_path = runtime_dir.join("terminal.json");
+    let runtime_deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime_path.is_file() {
+        if terminal_path.is_file() {
+            let terminal: thala_domain::job::TerminalRecord =
+                thala_daemon::envelope_io::read_json(&terminal_path).unwrap();
+            panic!("local_gate wrapper rejected launch before runtime: {terminal:?}");
+        }
+        assert!(
+            Instant::now() < runtime_deadline,
+            "local_gate wrapper did not write runtime.json"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::launch_job(
+        &connection,
+        &job.r#ref,
+        &runtime_record.envelope,
+        runtime_record.launched_unix,
+    )
+    .unwrap();
+    let intent = CancelIntent {
+        job: job.r#ref.clone(),
+        reason: CancelReason::StaleAttempt,
+        detail: NonEmptyString::new("cancel running local gate").unwrap(),
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    thala_store::write::request_job_cancel(&connection, &intent).unwrap();
+
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
+    wait_for_ready(&mut daemon.0, &runtime);
+    let cancel_path = runtime_dir.join("cancel.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cancel_path.is_file()
+        || thala_domain::job::inspect_outcome(&process_tree.probe(&runtime_record))
+            != thala_domain::job::InspectOutcome::Exited
+    {
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not cancel the running local gate"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let persisted: CancelIntent = thala_daemon::envelope_io::read_json(&cancel_path).unwrap();
+    assert_eq!(persisted, intent);
+    let status = daemon.0.kill();
+    assert!(status.is_ok());
+    daemon.0.wait().unwrap();
+    let _ = wrapper.wait();
+}
+
 #[test]
 fn c8_core_singleton_after_daemon_restart() {
     let runtime = common::TestRuntime::new().unwrap();
@@ -891,13 +1203,20 @@ fn c8_core_singleton_after_daemon_restart() {
     });
     let core_runtime = Path::new(&runtime.paths.state_dir).join("core-runtime.json");
     let core_lock = Path::new(&runtime.paths.state_dir).join("core.lock");
+    let mut lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&core_lock)
+        .unwrap();
+    lock_file.try_lock().unwrap();
     thala_daemon::envelope_io::write_json_atomic(&core_runtime, &identity).unwrap();
-    fs::write(&core_lock, serde_json::to_vec(&identity).unwrap()).unwrap();
+    fs::write(&core_lock, b"").unwrap();
 
     let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready(&mut first.0, &runtime);
     let runtime_before = fs::read(&core_runtime).unwrap();
-    let lock_before = fs::read(&core_lock).unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&runtime_before).unwrap()["pid"],
         core.0.id()
@@ -907,16 +1226,134 @@ fn c8_core_singleton_after_daemon_restart() {
     first.0.wait().unwrap();
     #[cfg(unix)]
     fs::remove_file(&config.paths.monitor_endpoint).unwrap();
+    fs::write(&core_lock, b"{ half-written").unwrap();
+    let partial_lock_before = fs::read(&core_lock).unwrap();
 
     let mut second = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready(&mut second.0, &runtime);
     assert_eq!(fs::read(&core_runtime).unwrap(), runtime_before);
-    assert_eq!(fs::read(&core_lock).unwrap(), lock_before);
+    assert_eq!(fs::read(&core_lock).unwrap(), partial_lock_before);
     assert_eq!(
         thala_daemon::platform::process_start_time(core.0.id()).unwrap(),
         start_time,
         "the same Core remains alive and owned after daemon restart"
     );
+
+    use std::io::{Seek, SeekFrom, Write};
+    lock_file.set_len(0).unwrap();
+    lock_file.seek(SeekFrom::Start(0)).unwrap();
+    lock_file
+        .write_all(&serde_json::to_vec(&identity).unwrap())
+        .unwrap();
+    lock_file.sync_all().unwrap();
+    let identity_lock = fs::read(&core_lock).unwrap();
+    fs::remove_file(&core_runtime).unwrap();
+    second.0.kill().unwrap();
+    second.0.wait().unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&config.paths.monitor_endpoint).unwrap();
+
+    let mut recovered = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut recovered.0, &runtime);
+    let recovered_identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&core_runtime).unwrap()).unwrap();
+    assert_eq!(recovered_identity["pid"], core.0.id());
+    assert_eq!(recovered_identity["process_start_time"], start_time);
+    assert_eq!(fs::read(&core_lock).unwrap(), identity_lock);
+}
+
+#[test]
+fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = daemon_config(&runtime);
+    let test_executable = std::env::current_exe().unwrap();
+    let marker = runtime.root.path().join("core-lock-acquired");
+    let release = runtime.root.path().join("release-core-lock-barrier");
+    let stop = runtime.root.path().join("stop-core-lock-stub");
+    let spawns = runtime.root.path().join("core-stub-spawns");
+    let _stop_guard = CoreLockStubStopGuard(stop.clone());
+    let test_executable = test_executable.to_string_lossy().into_owned();
+    let marker = marker.to_string_lossy().into_owned();
+    let release = release.to_string_lossy().into_owned();
+    let stop = stop.to_string_lossy().into_owned();
+    let spawns = spawns.to_string_lossy().into_owned();
+    let first_env = [
+        ("THALA_TEST_CORE_STUB_EXECUTABLE", test_executable.as_str()),
+        ("THALA_TEST_CORE_LOCKED_MARKER", marker.as_str()),
+        ("THALA_TEST_CORE_LOCK_RELEASE", release.as_str()),
+        ("THALA_TEST_CORE_STUB_STOP_PATH", stop.as_str()),
+        ("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH", spawns.as_str()),
+    ];
+
+    let mut first = common::daemon::spawn_daemon_with_env(&runtime, &config, &first_env).unwrap();
+    let marker_path = Path::new(&marker);
+    let marker_deadline = Instant::now() + Duration::from_secs(5);
+    while !marker_path.exists() {
+        if let Some(status) = first.try_wait().unwrap() {
+            panic!("daemon exited before Core lock handshake: {status}");
+        }
+        assert!(
+            Instant::now() < marker_deadline,
+            "Core lock handshake timed out"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let core_runtime = Path::new(&runtime.paths.state_dir).join("core-runtime.json");
+    assert!(
+        !core_runtime.exists(),
+        "daemon has not published Core identity before the injected crash point"
+    );
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    let restart_env = [
+        ("THALA_TEST_CORE_STUB_EXECUTABLE", test_executable.as_str()),
+        ("THALA_TEST_CORE_STUB_STOP_PATH", stop.as_str()),
+        ("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH", spawns.as_str()),
+    ];
+    let mut restarted =
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &restart_env).unwrap();
+    let recovery_deadline = Instant::now() + Duration::from_secs(5);
+    while !core_runtime.is_file() {
+        assert!(
+            Instant::now() < recovery_deadline,
+            "restarted daemon did not reconcile the locked Core identity"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&fs::read(&core_runtime).unwrap()).unwrap();
+    let locked: serde_json::Value = serde_json::from_slice(
+        &fs::read(Path::new(&runtime.paths.state_dir).join("core.lock")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered, locked, "restart adopts the lock holder identity");
+    assert_eq!(
+        fs::read_to_string(&spawns).unwrap().lines().count(),
+        1,
+        "restart does not spawn a second Core"
+    );
+
+    let _ = restarted.kill();
+    let _ = restarted.wait();
+    fs::write(&stop, b"stop").unwrap();
+    let core_pid = locked["pid"].as_u64().unwrap() as u32;
+    let core_exit_deadline = Instant::now() + Duration::from_secs(3);
+    while thala_daemon::platform::process_start_time(core_pid).is_ok() {
+        assert!(
+            Instant::now() < core_exit_deadline,
+            "stub Core did not stop"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct CoreLockStubStopGuard(PathBuf);
+
+impl Drop for CoreLockStubStopGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, b"stop");
+    }
 }
 
 struct RunningFakeCore(std::process::Child);
@@ -959,26 +1396,64 @@ fn c8_fake_core_process_child() {
 }
 
 #[test]
+#[allow(clippy::incompatible_msrv)]
+fn c8_core_lock_stub_process_child() {
+    let Some(lock_path) = std::env::var_os("THALA_TEST_CORE_LOCK_PATH") else {
+        return;
+    };
+    use std::io::{Seek, SeekFrom, Write};
+    let mut lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+    let identity = serde_json::json!({
+        "pid": std::process::id(),
+        "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
+        "process_group_id": null,
+    });
+    lock.set_len(0).unwrap();
+    lock.seek(SeekFrom::Start(0)).unwrap();
+    lock.write_all(&serde_json::to_vec(&identity).unwrap())
+        .unwrap();
+    lock.sync_all().unwrap();
+    if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
+        use std::io::Write;
+        let mut spawns = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spawn_path)
+            .unwrap();
+        spawns.write_all(b"spawn\n").unwrap();
+    }
+    let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !stop.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     use thala_domain::projection::DoctorKind;
 
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = daemon_config(&runtime);
     config.same_uid_execution_enabled = false;
-    config
-        .inherited_env
-        .insert("THALA_TEST_CORE_RESTART_WINDOW_MS".into(), "5000".into());
-    config.inherited_env.insert(
-        "THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS".into(),
-        "1".into(),
+    let test_deadlines = [
+        ("THALA_TEST_CORE_RESTART_WINDOW_MS", "300"),
+        ("THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS", "10"),
+        ("THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS", "600"),
+        ("THALA_TEST_DAEMON_TICK_INTERVAL_MS", "10"),
+    ];
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &test_deadlines).unwrap(),
     );
-    config
-        .inherited_env
-        .insert("THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS".into(), "1".into());
-    config
-        .inherited_env
-        .insert("THALA_TEST_DAEMON_TICK_INTERVAL_MS".into(), "10".into());
-    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready(&mut daemon.0, &runtime);
 
     let doctor_request = MonitorRequest {
@@ -1207,11 +1682,55 @@ fn windows_s11_2_second_ctrl_break_exits_immediately() {
 }
 
 fn s11_2_second_shutdown_signal_exits_immediately() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let config = daemon_config(&runtime);
-    let mut daemon = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    configure_harness_sleep(&config, 5_000);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    let runtime_instance_id = prepare_test_runtime_instance(&connection);
+    let wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &runtime_instance_id,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    let hold_path = runtime.root.path().join("hold-main-shutdown");
+    let marker_path = runtime.root.path().join("main-shutdown-entered");
+    let hold_value = hold_path.to_string_lossy().into_owned();
+    let marker_value = marker_path.to_string_lossy().into_owned();
+    let mut daemon = RunningDaemon(
+        spawn_daemon_for_shutdown_with_env(
+            &runtime,
+            &config,
+            &[
+                ("THALA_TEST_HOLD_MAIN_SHUTDOWN", hold_value.as_str()),
+                ("THALA_TEST_MAIN_SHUTDOWN_MARKER", marker_value.as_str()),
+            ],
+        )
+        .unwrap(),
+    );
     wait_for_ready(&mut daemon.0, &runtime);
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
     send_shutdown_signal(&daemon.0).unwrap();
+    let barrier_deadline = Instant::now() + Duration::from_secs(3);
+    while !marker_path.is_file() {
+        assert!(
+            Instant::now() < barrier_deadline,
+            "daemon did not reach shutdown barrier"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready_path.is_file(),
+        "main-loop cleanup is held behind the barrier"
+    );
     let second_signal_at = Instant::now();
     send_shutdown_signal(&daemon.0).unwrap();
     let (status, stderr) = wait_for_exit(&mut daemon.0);
@@ -1220,6 +1739,20 @@ fn s11_2_second_shutdown_signal_exits_immediately() {
         second_signal_at.elapsed() < Duration::from_secs(2),
         "second shutdown signal did not exit immediately"
     );
+    assert!(
+        !ready_path.exists(),
+        "second signal removes readiness before fast exit"
+    );
+    #[cfg(unix)]
+    let facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime_record);
+    #[cfg(windows)]
+    let facts = thala_daemon::platform::windows::process_tree_port().probe(&runtime_record);
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&facts),
+        thala_domain::job::InspectOutcome::Alive,
+        "second signal leaves the job process tree running"
+    );
+    drop(wrappers);
 }
 
 fn s11_2_daemon_shutdown_leaves_jobs_running() {
@@ -1361,9 +1894,17 @@ fn spawn_daemon_for_shutdown(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
 ) -> std::io::Result<std::process::Child> {
+    spawn_daemon_for_shutdown_with_env(runtime, config, &[])
+}
+
+fn spawn_daemon_for_shutdown_with_env(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    daemon_env: &[(&str, &str)],
+) -> std::io::Result<std::process::Child> {
     #[cfg(unix)]
     {
-        common::daemon::spawn_daemon(runtime, config)
+        common::daemon::spawn_daemon_with_env(runtime, config, daemon_env)
     }
     #[cfg(windows)]
     {
@@ -1378,6 +1919,7 @@ fn spawn_daemon_for_shutdown(
             .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP)
             .env_clear()
             .envs(&config.inherited_env)
+            .envs(daemon_env.iter().copied())
             .env("THALA_RUNTIME_INSTANCE_ID", "ri-wp7-test")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

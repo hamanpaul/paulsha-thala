@@ -1171,13 +1171,17 @@ pub(crate) fn expand_launch_argv(
     } else {
         String::new()
     };
+    let payload = Path::new(&launch.job_home)
+        .join("payload.json")
+        .to_string_lossy()
+        .into_owned();
     let replacements = [
         ("{model}", model),
         ("{prompt}", prompt.as_str()),
         ("{home}", launch.job_home.as_str()),
         ("{worktree}", worktree),
         ("{skills}", launch.skill_mount.as_str()),
-        ("{payload}", "payload.json"),
+        ("{payload}", payload.as_str()),
     ];
     crate::agents::expand_argv_templates(&launch.argv, &replacements)
 }

@@ -76,8 +76,9 @@ jobs:
           uid_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "uid" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
           trust_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "trust" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
           worktree_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "worktree" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
-          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" ]]; then
-            echo "Could not locate all root-mode integration-test executables (uid, trust, and worktree)"
+          skills_exe="$(jq -rs '[.[] | select(.reason == "compiler-artifact" and .target.name == "skills" and (.target.kind | index("test"))) | .executable] | first // empty' /tmp/thala-test-artifacts.jsonl)"
+          if [[ -z "$uid_exe" || ! -x "$uid_exe" || -z "$trust_exe" || ! -x "$trust_exe" || -z "$worktree_exe" || ! -x "$worktree_exe" || -z "$skills_exe" || ! -x "$skills_exe" ]]; then
+            echo "Could not locate all root-mode integration-test executables (uid, trust, worktree, and skills)"
             cat cargo-test-build.stderr
             exit 1
           fi
@@ -98,9 +99,13 @@ jobs:
           "$worktree_exe" --ignored --list > root-worktree.list 2>&1 || worktree_list_status=$?
           cat root-worktree.list
           worktree_expected=$(grep -Ec ': test$' root-worktree.list || true)
-          if (( uid_list_status != 0 || trust_list_status != 0 || worktree_list_status != 0 || uid_expected == 0 || trust_expected == 0 || worktree_expected == 0 )); then
-            echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; trust status=$trust_list_status count=$trust_expected; worktree status=$worktree_list_status count=$worktree_expected)"
-            cat root-uid.list root-trust.list root-worktree.list
+          skills_list_status=0
+          "$skills_exe" --ignored --list > root-skills.list 2>&1 || skills_list_status=$?
+          cat root-skills.list
+          skills_expected=$(grep -Ec ': test$' root-skills.list || true)
+          if (( uid_list_status != 0 || trust_list_status != 0 || worktree_list_status != 0 || skills_list_status != 0 || uid_expected == 0 || trust_expected == 0 || worktree_expected == 0 || skills_expected == 0 )); then
+            echo "Could not enumerate ignored root-mode tests (uid status=$uid_list_status count=$uid_expected; trust status=$trust_list_status count=$trust_expected; worktree status=$worktree_list_status count=$worktree_expected; skills status=$skills_list_status count=$skills_expected)"
+            cat root-uid.list root-trust.list root-worktree.list root-skills.list
             exit 1
           fi
 
@@ -113,9 +118,12 @@ jobs:
           sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty > root-trust.log 2>&1 || trust_status=$?
           worktree_status=0
           sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$worktree_exe" --ignored --format pretty > root-worktree.log 2>&1 || worktree_status=$?
+          skills_status=0
+          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$skills_exe" --ignored --format pretty > root-skills.log 2>&1 || skills_status=$?
           cat root-uid.log
           cat root-trust.log
           cat root-worktree.log
+          cat root-skills.log
           count_listed_results() {
             local list_file="$1"
             local log_file="$2"
@@ -132,15 +140,16 @@ jobs:
           uid_count=$(count_listed_results root-uid.list root-uid.log)
           trust_count=$(count_listed_results root-trust.list root-trust.log)
           worktree_count=$(count_listed_results root-worktree.list root-worktree.log)
-          if (( uid_count != uid_expected || trust_count != trust_expected || worktree_count != worktree_expected )); then
-            echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, trust $trust_count/$trust_expected, worktree $worktree_count/$worktree_expected"
+          skills_count=$(count_listed_results root-skills.list root-skills.log)
+          if (( uid_count != uid_expected || trust_count != trust_expected || worktree_count != worktree_expected || skills_count != skills_expected )); then
+            echo "Root-mode execution count mismatch: uid $uid_count/$uid_expected, trust $trust_count/$trust_expected, worktree $worktree_count/$worktree_expected, skills $skills_count/$skills_expected"
             exit 1
           fi
-          if (( uid_status != 0 || trust_status != 0 || worktree_status != 0 )); then
-            echo "Root-mode tests failed: uid exit=$uid_status, trust exit=$trust_status, worktree exit=$worktree_status"
+          if (( uid_status != 0 || trust_status != 0 || worktree_status != 0 || skills_status != 0 )); then
+            echo "Root-mode tests failed: uid exit=$uid_status, trust exit=$trust_status, worktree exit=$worktree_status, skills exit=$skills_status"
             exit 1
           fi
-          echo "Executed root-mode tests: $uid_count+$trust_count+$worktree_count=$((uid_count + trust_count + worktree_count)) (matches --ignored --list)"
+          echo "Executed root-mode tests: $uid_count+$trust_count+$worktree_count+$skills_count=$((uid_count + trust_count + worktree_count + skills_count)) (matches --ignored --list)"
       - name: crash points compile out without test-support
         shell: bash
         run: |

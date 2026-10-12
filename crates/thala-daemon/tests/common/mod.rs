@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
 pub mod discovery;
+pub mod skills;
 pub mod worktree;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;

@@ -221,6 +221,126 @@ fn c4_379_harvest_exit_zero_with_fail_payload_is_pass() {
 }
 
 #[test]
+fn s8_2_gate_job_runs_command_without_harness() {
+    let fixture = common::harvest::CoreHarvestFixture::gate("wp10-gate-command-no-harness");
+    let runtime_dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let launch_path = runtime_dir.join("launch.json");
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).expect("read gate launch");
+    assert!(matches!(
+        launch.kind,
+        thala_domain::job::LaunchKind::Gate { runner: None, .. }
+    ));
+    fixture.remove_terminal();
+
+    let terminal = common::run_wrapper(&launch_path, &fixture.config)
+        .expect("run gate command through wrapper without a harness");
+    assert_eq!(terminal.exit_code, Some(0));
+    assert!(terminal.observed_agent_model.is_none());
+    assert!(terminal.payload.is_none());
+    let stdout = fs::read_to_string(runtime_dir.join("stdout.log")).expect("read gate output");
+    assert!(stdout.contains("gate"), "gate command output: {stdout:?}");
+
+    fixture.collect_with_real_core();
+    let result = fixture.result();
+    assert_eq!(result.terminal_exit, Some(0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn s12_6_gate_exit_fidelity_bash_sequence_and_pipeline() {
+    for (suffix, command) in [
+        ("sequence", "false; echo done"),
+        ("pipeline", "false | cat"),
+        ("explicit-exit", "exit 3"),
+    ] {
+        let fixture = common::harvest::CoreHarvestFixture::gate(&format!("x1-{suffix}"));
+        let runtime_dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+            "job-{}@{}",
+            fixture.job.r#ref.job, fixture.job.r#ref.attempt
+        ));
+        let launch_path = runtime_dir.join("launch.json");
+        let mut launch: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(&launch_path).expect("read gate launch");
+        let thala_domain::job::LaunchKind::Gate {
+            command: launch_command,
+            runner: None,
+            ..
+        } = &mut launch.kind
+        else {
+            panic!("fixture must be a shell-run gate without a runner");
+        };
+        *launch_command = command.to_owned();
+        thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch)
+            .expect("update isolated gate command");
+        fixture.remove_terminal();
+
+        let terminal = common::run_wrapper(&launch_path, &fixture.config)
+            .expect("execute Bash gate command through wrapper");
+        assert_ne!(terminal.exit_code, Some(0), "command: {command}");
+        fixture.collect_with_real_core();
+
+        let result = fixture.result();
+        assert!(matches!(
+            result.outcome,
+            thala_domain::job::JobOutcome::Completed { .. }
+        ));
+        assert_ne!(result.terminal_exit, Some(0), "command: {command}");
+        let evidence = fixture.evidence().expect("Core persists gate evidence");
+        assert!(matches!(
+            evidence.verdict,
+            thala_domain::evidence::EvidenceVerdict::Fail { .. }
+        ));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s12_6_gate_exit_fidelity_pwsh_native_core_half() {
+    let fixture = common::harvest::CoreHarvestFixture::gate("x2-pwsh-native-exit");
+    let runtime_dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let launch_path = runtime_dir.join("launch.json");
+    let mut launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).expect("read gate launch");
+    let thala_domain::job::LaunchKind::Gate {
+        command,
+        runner: None,
+        ..
+    } = &mut launch.kind
+    else {
+        panic!("fixture must be a shell-run gate without a runner");
+    };
+    *command = "cmd /c exit 17; cmd /c exit 0; exit $LASTEXITCODE".to_owned();
+    thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch)
+        .expect("update isolated PowerShell gate command");
+    fixture.remove_terminal();
+
+    let terminal = common::run_wrapper(&launch_path, &fixture.config)
+        .expect("execute PowerShell native-command gate through wrapper");
+    assert_ne!(terminal.exit_code, Some(0));
+    fixture.collect_with_real_core();
+
+    assert!(matches!(
+        fixture.result().outcome,
+        thala_domain::job::JobOutcome::Completed { .. }
+    ));
+    assert_ne!(fixture.result().terminal_exit, Some(0));
+    assert!(matches!(
+        fixture
+            .evidence()
+            .expect("Core persists gate evidence")
+            .verdict,
+        thala_domain::evidence::EvidenceVerdict::Fail { .. }
+    ));
+}
+
+#[test]
 fn c4_379_review_verdict_from_findings_not_payload_field() {
     let fixture = common::harvest::CoreHarvestFixture::reviewer("c4-379-review-findings");
     fixture.update_terminal(|terminal| {
@@ -374,7 +494,7 @@ fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
     assert!(ordinary_evidence.accepted);
 
     let ship_required = common::harvest::CoreHarvestFixture::ship_required_gate("u10-ship-gate");
-    ship_required.collect_with_real_core();
+    let diagnostics = ship_required.collect_with_real_core_capturing_stderr();
     let result = ship_required.result();
     assert!(matches!(
         result.outcome,
@@ -388,6 +508,9 @@ fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
         .evidence()
         .expect("ship-required gate evidence is preserved as history");
     assert!(!evidence.accepted);
+    assert!(diagnostics.contains("NonApplicableEvidence"));
+    assert!(diagnostics.contains(evidence.id.as_ref()));
+    assert!(diagnostics.contains("NotAccepted"));
     let isolation: String = ship_required
         .connection
         .query_row(
@@ -400,4 +523,286 @@ fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
         )
         .expect("same-UID isolation is persisted");
     assert_eq!(isolation, "same_uid_opt_in");
+}
+
+#[test]
+fn c8_unreadable_job_has_no_manual_release_and_exits_only_mechanically_core_half() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("c8-unconfirmed-core");
+    fixture.remove_terminal();
+    let runtime_instance_id = "ri-harvest-c8-unconfirmed-core";
+    let mut core =
+        common::core_loop::spawn_core(&fixture.runtime, &fixture.config, runtime_instance_id)
+            .expect("spawn Core without daemon");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    let tick_path = Path::new(&fixture.config.paths.state_dir).join("core-tick.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tick_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "Core did not finish its first tick"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let collected: bool = fixture
+        .connection
+        .query_row(
+            "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read Core collection state");
+    assert!(
+        !collected,
+        "Core must not synthesize exit without mechanical evidence"
+    );
+    assert_eq!(
+        thala_store::facts::load_slot_usage(&fixture.connection)
+            .expect("load held slot usage")
+            .launched_global,
+        1,
+        "an unconfirmed process keeps its launch slot"
+    );
+    let facts = thala_store::facts::load_claim_facts_with_runtime(
+        &fixture.connection,
+        &fixture.job.claim,
+        runtime_instance_id,
+        1_800_000_001,
+    )
+    .expect("load Core facts with the current runtime identity");
+    assert!(matches!(
+        thala_domain::job::stage_dispatch_holds(&facts).get(&fixture.job.stage),
+        Some(thala_domain::job::DispatchHoldReason::ExitUnconfirmed(job)) if job == &fixture.job.r#ref
+    ));
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+#[test]
+fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_core_half() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("c8-confirm4-core");
+    assert!(fixture.job.input.expected_build.is_some());
+    fixture.remove_terminal();
+    let runtime_instance_id = "ri-harvest-c8-confirm4-core";
+    let mut config = fixture.config.clone();
+    config.tick_interval_ms = 5;
+    let next_seq: i64 = fixture
+        .connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read decision sequence");
+    thala_store::write::insert_decision(
+        &fixture.connection,
+        &thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("c8-confirm4-blocked-resolved"),
+            claim: Some(fixture.job.claim.clone()),
+            kind: thala_domain::decision::DecisionKind::BlockedResolved {
+                reason_resolved: "Core fixture decision must not release the stage hold".into(),
+            },
+            seq: thala_domain::ids::Seq(
+                u64::try_from(next_seq).expect("facts sequence is non-negative"),
+            ),
+        },
+    )
+    .expect("persist BlockedResolved fixture decision");
+    let mut core = common::core_loop::spawn_core(&fixture.runtime, &config, runtime_instance_id)
+        .expect("spawn Core without daemon");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    let tick_path = Path::new(&fixture.config.paths.state_dir).join("core-tick.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tick_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "Core did not finish its first tick"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut observed_tick = fs::metadata(&tick_path)
+        .and_then(|metadata| metadata.modified())
+        .expect("read first Core tick time");
+    for _ in 0..5 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let current_tick = fs::metadata(&tick_path)
+                .and_then(|metadata| metadata.modified())
+                .expect("read Core tick time");
+            if current_tick > observed_tick {
+                observed_tick = current_tick;
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Core did not complete another tick"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let jobs = thala_store::facts::load_jobs(&fixture.connection, &fixture.job.claim)
+            .expect("load jobs after Core reconciliation");
+        let same_stage = jobs
+            .iter()
+            .filter(|job| job.stage == fixture.job.stage)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            same_stage.len(),
+            1,
+            "Core must not create a replacement attempt while exit is unconfirmed"
+        );
+        assert_eq!(same_stage[0].r#ref, fixture.job.r#ref);
+        let facts = thala_store::facts::load_claim_facts_with_runtime(
+            &fixture.connection,
+            &fixture.job.claim,
+            runtime_instance_id,
+            1_800_000_001,
+        )
+        .expect("load Core facts with the current runtime identity");
+        assert!(matches!(
+            thala_domain::job::stage_dispatch_holds(&facts).get(&fixture.job.stage),
+            Some(thala_domain::job::DispatchHoldReason::ExitUnconfirmed(job)) if job == &fixture.job.r#ref
+        ));
+    }
+
+    thala_store::write::record_process_tree_exit(
+        &fixture.connection,
+        &fixture.job.r#ref,
+        runtime_instance_id,
+        "tree_exited",
+    )
+    .expect("record mechanical confirmation that the process exited");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read collection after mechanical confirmation");
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect after mechanical exit confirmation"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ProcessCrash)
+    );
+    let acceptance: String = fixture
+        .connection
+        .query_row(
+            "SELECT acceptance FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read post-confirmation result acceptance");
+    assert_eq!(acceptance, "history_only");
+}
+
+#[test]
+fn wp9_gap_05_timeout_is_harvested_as_failed_timeout_core_half() {
+    let fixture =
+        common::harvest::CoreHarvestFixture::reviewer_without_expected_build("cli4c-timeout-core");
+    fixture.update_terminal(|terminal| {
+        terminal.timed_out = true;
+        terminal.exit_code = None;
+        terminal.failure_markers.clear();
+    });
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::Timeout)
+    );
+    let acceptance: String = fixture
+        .connection
+        .query_row(
+            "SELECT acceptance FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read Core result acceptance");
+    assert_eq!(acceptance, "applied");
+}
+
+#[test]
+fn wp9_gap_05_stale_attempt_cancelled() {
+    let fixture = common::harvest::CoreHarvestFixture::non_current_reviewer("cli4d-stale-core");
+    fixture.collect_with_real_core();
+
+    let current: bool = fixture
+        .connection
+        .query_row(
+            "SELECT is_current FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read stale attempt flag");
+    assert!(!current);
+    let acceptance: String = fixture
+        .connection
+        .query_row(
+            "SELECT acceptance FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read Core result acceptance");
+    assert_eq!(acceptance, "history_only");
+}
+
+#[test]
+fn wp9_gap_05_launch_racing_cancel_core_collects_closed_claim_as_history_only() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("cli4g-closed-claim-core");
+    thala_store::write::cancel_claim(
+        &fixture.connection,
+        &fixture.job.claim,
+        "cancelled while launch was racing",
+        1_800_000_001,
+        0,
+    )
+    .expect("close claim and persist its cancellation request");
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    let acceptance: String = fixture
+        .connection
+        .query_row(
+            "SELECT acceptance FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("closed-claim job is durably harvested");
+    assert_eq!(acceptance, "history_only");
+    let (current, collected): (bool, bool) = fixture
+        .connection
+        .query_row(
+            "SELECT is_current, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read closed-claim job state after Core collection");
+    assert!(!current);
+    assert!(collected);
+    assert!(matches!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Completed { .. } | thala_domain::job::JobOutcome::Failed(_)
+    ));
 }

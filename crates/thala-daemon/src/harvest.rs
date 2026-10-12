@@ -152,6 +152,11 @@ fn harvest_job(
         )
     {
         if let Some(evidence) = evidence.as_mut() {
+            let diagnostic = thala_domain::next_step::Diagnostic::NonApplicableEvidence {
+                evidence: evidence.id.clone(),
+                reason: thala_domain::evidence::NotApplicableReason::NotAccepted,
+            };
+            eprintln!("Core diagnostic: {diagnostic:?}");
             evidence.accepted = false;
         }
     }

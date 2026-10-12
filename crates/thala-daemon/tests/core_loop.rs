@@ -838,6 +838,474 @@ fn c8_c_confirmed_absent_job_is_harvested_and_next_attempt_generation_plus_one()
 }
 
 #[test]
+fn c8_no_expected_build_job_collects_confirmed_exit_without_recovery_block() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake harness scenario");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open fixture repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let mut initial_facts =
+        thala_testkit::builders::ClaimFactsBuilder::new("claim-wp10-kconfirm5").build();
+    initial_facts.authorization.same_uid_opt_in = true;
+    initial_facts
+        .plan
+        .as_mut()
+        .expect("builder fixture has a plan")
+        .spec_version = initial_facts.spec.version;
+    initial_facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = initial_facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("builder fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time is after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut initial_facts,
+        head,
+        discovery,
+        None,
+    )
+    .expect("install builder with no expected build");
+    assert!(job.input.expected_build.is_none());
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .expect("load builder claim facts");
+    let plan = facts.plan.as_ref().expect("builder fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let adoption = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from("wp10-kconfirm5-plan-adoption"),
+        claim: Some(job.claim.clone()),
+        kind: thala_domain::decision::DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+    };
+    thala_store::write::insert_decision(&connection, &adoption)
+        .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption.id, &|_| {
+        true
+    })
+    .expect("adopt the builder plan for Core dispatch");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time is after Unix epoch")
+        .as_secs();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-kconfirm5",
+        now,
+    )
+    .expect("record Core runtime instance");
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture has a fake harness scenario");
+    let mut launch = common::daemon::prompt_launch(&runtime, Path::new(scenario_path))
+        .expect("build persisted launch record");
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.persona = job.persona;
+    launch.agent_model = job.agent_model.clone();
+    launch.stage_contract_digest = job.stage_contract_digest;
+    launch.input_manifest_digest = job.input.digest();
+    launch.skill_list_digest = job.input.skill_list_digest;
+    launch.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+    launch.nonce = "nonce-wp10-kconfirm5".into();
+    launch.timeout_secs = 3600;
+    let envelope = thala_domain::job::RuntimeEnvelope {
+        runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
+        pid: 41,
+        process_start_time: 42,
+        process_group_id: 41,
+        nonce: launch.nonce.clone(),
+    };
+    let process_tree = if cfg!(windows) {
+        thala_domain::job::ProcessTreeRef::JobObject {
+            name: "thala-test-kconfirm5".into(),
+        }
+    } else {
+        thala_domain::job::ProcessTreeRef::ProcessGroup { pgid: 41 }
+    };
+    let runtime_record = thala_domain::job::RuntimeRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        envelope: envelope.clone(),
+        resolved_agent_model: job.agent_model.clone(),
+        process_tree,
+        isolation: JobIsolation::SameUidOptIn,
+        launched_unix: now,
+    };
+    thala_store::write::launch_job(&connection, &job.r#ref, &envelope, now)
+        .expect("persist launched job");
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&runtime_dir).expect("create isolated runtime directory");
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("launch.json"), &launch)
+        .expect("persist launch record");
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("runtime.json"), &runtime_record)
+        .expect("persist runtime record");
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_instance.runtime_instance_id,
+        "tree_exited",
+    )
+    .expect("record mechanical process-tree exit");
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to harvest confirmed exit");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read Core collection state");
+        if collected {
+            break;
+        }
+        let jobs = thala_store::facts::load_jobs(&connection, &job.claim)
+            .expect("load builder jobs after Core tick");
+        assert!(jobs.iter().any(|candidate| candidate.r#ref == job.r#ref));
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect confirmed exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let result = thala_store::facts::load_job_results(&connection, &job.claim)
+        .expect("load harvested result")
+        .into_iter()
+        .find(|result| result.binding.job == job.r#ref)
+        .expect("confirmed exit produces a durable result");
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ProcessCrash)
+    );
+    let facts = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &job.claim,
+        &runtime_instance.runtime_instance_id,
+        now.saturating_add(1),
+    )
+    .expect("load Core facts after harvest");
+    let step = match thala_domain::next_step::derive_next_step(
+        &facts,
+        &thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture Git"),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(closure) => {
+            panic!("open claim unexpectedly closed: {closure:?}")
+        }
+    };
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::Blocked {
+            reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(_)
+        }
+    )));
+}
+
+#[test]
+fn m2_adv_08_resync_child_ref_written_in_same_operation() {
+    use std::process::Command;
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
+        CandidateRefRecord, Lineage,
+    };
+    use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationKind};
+    use thala_domain::ids::{CommitId, OperationId, Seq};
+    use thala_domain::ports::{GitHistoryPort, GitOperationPort};
+    use thala_domain::ship_candidate::TargetTip;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let mut git =
+        thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture Git adapter");
+    let base = git
+        .head_commit(&runtime.repo_dir)
+        .expect("read initial commit")
+        .expect("fixture repository has an initial commit");
+    let branch_output = Command::new("git")
+        .arg("-C")
+        .arg(&runtime.repo_dir)
+        .args(["branch", "--show-current"])
+        .output()
+        .expect("read fixture branch");
+    assert!(branch_output.status.success());
+    let base_branch = String::from_utf8(branch_output.stdout)
+        .expect("branch name is UTF-8")
+        .trim()
+        .to_owned();
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new("claim-m2-adv08-core").build();
+    facts.authorization.same_uid_opt_in = true;
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: 1_800_000_000,
+        login_failure_valid_until_unix: None,
+    };
+    let source_job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        base.clone(),
+        discovery,
+        None,
+    )
+    .expect("install an origin job for the accepted source candidate");
+    let claim = facts.claim.id.clone();
+    let run_git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&runtime.repo_dir)
+            .args(args)
+            .output()
+            .expect("git executable is available");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git output is UTF-8")
+            .trim()
+            .to_owned()
+    };
+    run_git(&["switch", "-c", "wp10-resync-source"]);
+    fs::write(runtime.repo_dir.join("source.txt"), "source\n").expect("write source commit");
+    run_git(&["add", "--", "source.txt"]);
+    run_git(&["commit", "--quiet", "-m", "source candidate"]);
+    let source_commit = CommitId::from(run_git(&["rev-parse", "HEAD"]));
+    run_git(&["switch", &base_branch]);
+    fs::write(runtime.repo_dir.join("target.txt"), "target\n").expect("write target commit");
+    run_git(&["add", "--", "target.txt"]);
+    run_git(&["commit", "--quiet", "-m", "advance target"]);
+    let target_commit = CommitId::from(run_git(&["rev-parse", "HEAD"]));
+
+    let source_identity = git
+        .candidate_identity_of(&claim, &source_commit, &base)
+        .expect("derive source candidate identity");
+    let source_tree =
+        GitHistoryPort::tree_of(&git, &source_commit).expect("source candidate tree exists");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let source = Candidate::new(
+        claim.clone(),
+        source_identity,
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(source_job.r#ref.clone()),
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(source_job.r#ref.clone()),
+                None,
+                Seq(u64::try_from(next_seq + 1).expect("sequence is non-negative")),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .expect("valid accepted source candidate"),
+        ),
+    );
+    thala_store::write::insert_candidate(&connection, &source)
+        .expect("persist accepted source candidate");
+
+    let target_tip = |commit: CommitId| TargetTip {
+        repo: facts.claim.repo.clone(),
+        branch: facts.claim.target_branch.clone(),
+        commit,
+    };
+    let create_ref = GitOperation {
+        id: OperationId::from("m2-adv08-source-ref"),
+        claim: claim.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: Some(target_tip(base.clone())),
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
+        ship_candidate: None,
+        candidate: Some(source.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(u64::try_from(next_seq + 2).expect("sequence is non-negative")),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(&connection, &create_ref)
+        .expect("persist source ref operation");
+    let create_result = git
+        .execute(&create_ref)
+        .expect("execute source ref operation");
+    thala_store::write::record_git_operation_result(&connection, &create_ref.id, &create_result)
+        .expect("persist source ref receipt");
+    thala_store::write::insert_candidate_ref(
+        &connection,
+        &CandidateRefRecord {
+            claim: claim.clone(),
+            candidate: source.id.clone(),
+            ref_name: format!("refs/thala/candidates/{claim}/{}", source.id),
+            created_by: create_ref.id.clone(),
+            recycled_by: None,
+            retain_until_unix: None,
+        },
+    )
+    .expect("record canonical source ref in the store");
+
+    let preview = git
+        .resync_preview(&source_commit, &target_commit)
+        .expect("Core preview returns resync result");
+    assert_eq!(preview.2, base, "merge base must match candidate base");
+    let child = Candidate::new(
+        claim.clone(),
+        CandidateIdentity::Git {
+            tree: preview.0.clone(),
+            base: target_commit.clone(),
+            work_diff: preview.1.clone(),
+        },
+        source.spec_version,
+        Lineage {
+            parent: Some(source.id.clone()),
+            origin: CandidateOrigin::Resync {
+                from: source.id.clone(),
+                new_base: target_commit.clone(),
+            },
+        },
+        None,
+    );
+    let resync = GitOperation {
+        id: OperationId::from("m2-adv08-resync-operation"),
+        claim: claim.clone(),
+        kind: GitOperationKind::Resync,
+        expected_source: Some(source_commit),
+        expected_target: Some(target_tip(target_commit.clone())),
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(preview.0.clone())),
+        ship_candidate: None,
+        candidate: Some(source.id.clone()),
+        child_candidate: Some(child.id.clone()),
+        requested_seq: Seq(u64::try_from(next_seq + 3).expect("sequence is non-negative")),
+        result: None,
+    };
+    assert_eq!(resync.child_candidate, Some(child.id.clone()));
+    thala_store::write::insert_git_operation(&connection, &resync)
+        .expect("persist Resync intent with child candidate identity");
+    let result = git
+        .execute(&resync)
+        .expect("execute Resync adapter operation");
+    thala_store::write::record_git_operation_result(&connection, &resync.id, &result)
+        .expect("persist Resync receipt and child ref atomically");
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim)
+        .expect("reload child candidate and canonical ref");
+    let stored_child = facts
+        .candidates
+        .iter()
+        .find(|candidate| candidate.id == child.id)
+        .expect("store writes child candidate in the receipt transaction");
+    assert!(matches!(
+        &stored_child.lineage.origin,
+        CandidateOrigin::Resync { from, new_base }
+            if from == &source.id && new_base == &target_commit
+    ));
+    assert!(facts.candidate_refs.iter().any(|record| {
+        record.candidate == child.id
+            && record.created_by == resync.id
+            && record.ref_name == format!("refs/thala/candidates/{claim}/{}", child.id)
+    }));
+    let ref_name = format!("refs/thala/candidates/{claim}/{}", child.id);
+    let child_commit = git
+        .for_each_ref(&ref_name)
+        .expect("read adapter-created child ref")
+        .into_iter()
+        .find_map(|(name, commit)| (name == ref_name).then_some(commit))
+        .expect("adapter created child candidate ref");
+    let gc = Command::new("git")
+        .arg("-C")
+        .arg(&runtime.repo_dir)
+        .args(["gc", "--prune=now"])
+        .status()
+        .expect("run isolated git garbage collection");
+    assert!(gc.success(), "git gc succeeds");
+    assert_eq!(
+        GitHistoryPort::tree_of(&git, &child_commit),
+        Some(preview.0),
+        "child result remains reachable after garbage collection"
+    );
+}
+
+#[test]
 fn s7_2_duplicate_dispatch_is_idempotent() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
     let mut config = common::daemon_config(&runtime).expect("injected daemon config");
@@ -1097,6 +1565,103 @@ fn s7_2_pending_ready_job_not_redispatched() {
         .is_some_and(|actions| actions.iter().any(|action| action
             .as_str()
             .is_some_and(|text| text.contains("啟動 job")))));
+}
+
+#[test]
+fn s9_6_1_new_skill_visible_to_next_job_without_restart_core_half() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture(&runtime, "claim-wp10-s2-core");
+    config.tick_interval_ms = 10;
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-s2-core",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-s2-core")
+        .expect("spawn Core before the new skill is installed");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tick_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "Core did not complete its first tick"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let initial_jobs =
+        thala_store::facts::load_jobs(&connection, &claim).expect("load initial pending jobs");
+    let initial_refs = initial_jobs
+        .iter()
+        .map(|job| job.r#ref.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let initial_ready = initial_jobs
+        .iter()
+        .find(|job| job.current && job.state == thala_domain::job::JobState::Ready)
+        .expect("Core created a pending Ready job");
+    let initial_ref = initial_ready.r#ref.clone();
+    let initial_digest = initial_ready.input.skill_list_digest;
+
+    common::skills::create_skill(Path::new(&config.paths.skills_root), "wp10-new-skill")
+        .expect("create a skill while Core remains running");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (latest_jobs, latest_skills) = loop {
+        let facts = thala_store::facts::load_claim_facts(&connection, &claim)
+            .expect("load claim facts after skill scan");
+        let skills = facts
+            .snapshots
+            .get(&SnapshotKind::SkillList)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::SkillList(list) => Some(list.clone()),
+                _ => None,
+            });
+        let jobs = thala_store::facts::load_jobs(&connection, &claim)
+            .expect("load Core jobs after skill scan");
+        if skills.as_ref().is_some_and(|list| {
+            list.entries
+                .iter()
+                .any(|entry| entry.name == "wp10-new-skill")
+        }) && jobs.iter().any(|job| {
+            job.current
+                && job.state == thala_domain::job::JobState::Ready
+                && !initial_refs.contains(&job.r#ref)
+        }) {
+            break (jobs, skills.expect("skill list matched above"));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not rescan and rebind the next job"
+        );
+        thread::sleep(Duration::from_millis(1));
+    };
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shuts down").success());
+
+    let original = latest_jobs
+        .iter()
+        .find(|job| job.r#ref == initial_ref)
+        .expect("original dispatched job remains in history");
+    assert_eq!(original.input.skill_list_digest, initial_digest);
+    let next = latest_jobs
+        .iter()
+        .find(|job| {
+            job.current
+                && job.state == thala_domain::job::JobState::Ready
+                && !initial_refs.contains(&job.r#ref)
+        })
+        .expect("Core formed a new Ready job after rescanning");
+    assert_eq!(next.input.skill_list_digest, latest_skills.list_digest());
+    assert!(latest_skills
+        .entries
+        .iter()
+        .any(|entry| entry.name == "wp10-new-skill"));
 }
 
 #[test]

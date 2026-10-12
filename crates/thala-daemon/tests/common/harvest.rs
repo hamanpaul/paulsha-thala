@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,10 @@ pub struct CoreHarvestFixture {
 impl CoreHarvestFixture {
     pub fn reviewer(job_name: &str) -> Self {
         Self::new(job_name, false, None, true, true, false, false)
+    }
+
+    pub fn reviewer_without_expected_build(job_name: &str) -> Self {
+        Self::new(job_name, false, None, false, true, false, false)
     }
 
     pub fn gate(job_name: &str) -> Self {
@@ -447,6 +452,10 @@ impl CoreHarvestFixture {
             .expect("update synthetic wrapper terminal");
     }
 
+    pub fn remove_terminal(&self) {
+        fs::remove_file(&self.terminal_path).expect("remove terminal to model an unconfirmed job");
+    }
+
     pub fn collect_with_real_core(&self) {
         let mut core =
             super::core_loop::spawn_core(&self.runtime, &self.config, &self.runtime_instance_id)
@@ -474,6 +483,90 @@ impl CoreHarvestFixture {
         }
         core.request_stop().expect("stop Core");
         assert!(core.wait().expect("wait for Core").success());
+    }
+
+    pub fn collect_with_real_core_capturing_stderr(&self) -> String {
+        let config_path = self
+            .runtime
+            .root
+            .path()
+            .join("core-harvest-test-config.json");
+        fs::write(
+            &config_path,
+            serde_json::to_vec(&self.config).expect("serialize Core config"),
+        )
+        .expect("write isolated Core config");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_thala-core"));
+        child
+            .args([
+                "--config",
+                &config_path.to_string_lossy(),
+                "--isolation",
+                "same_uid_opt_in",
+                "--runtime-instance",
+                &self.runtime_instance_id,
+            ])
+            .env_clear()
+            .envs(&self.config.inherited_env)
+            .env("THALA_CONFIG", &config_path)
+            .current_dir(self.runtime.root.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = child
+            .spawn()
+            .expect("spawn real Core with captured diagnostics");
+        let identity_path = Path::new(&self.config.paths.state_dir).join("core-runtime.json");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !identity_path.is_file() {
+            if let Some(status) = child.try_wait().expect("probe Core startup") {
+                panic!("Core exited before publishing identity: {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Core did not publish runtime identity"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        loop {
+            let collected = self
+                .connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![self.job.r#ref.job.as_ref(), self.job.r#ref.attempt],
+                    |row| row.get::<_, bool>(0),
+                )
+                .expect("read terminal collection state");
+            if collected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Core did not collect wrapper terminal"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        #[cfg(windows)]
+        fs::write(
+            Path::new(&self.config.paths.state_dir).join("core-stop"),
+            b"stop",
+        )
+        .expect("request Core shutdown");
+        #[cfg(unix)]
+        {
+            let status = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()
+                .expect("send SIGTERM to Core");
+            assert!(status.success(), "SIGTERM to Core failed: {status}");
+        }
+        let output = child.wait_with_output().expect("wait for Core shutdown");
+        assert!(
+            output.status.success(),
+            "Core shutdown failed: {}",
+            output.status
+        );
+        String::from_utf8(output.stderr).expect("Core diagnostics are UTF-8")
     }
 
     pub fn result(&self) -> thala_domain::job::JobResult {

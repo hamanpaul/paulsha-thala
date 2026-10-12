@@ -11,9 +11,9 @@ use std::ptr::{null, null_mut};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
-    HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    DuplicateHandle, GetLastError, LocalFree, DUPLICATE_SAME_ACCESS, ERROR_BROKEN_PIPE,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Foundation::{FALSE, GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Authorization::{
@@ -31,7 +31,9 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_NOWAIT, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThread;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 struct LocalAllocation(*mut c_void);
 
@@ -194,6 +196,70 @@ pub fn connect_named_pipe(server: &OwnedHandle) -> io::Result<()> {
     }
 }
 
+/// Duplicate the calling thread handle so another thread can cancel its synchronous I/O.
+pub fn duplicate_current_thread_for_cancellation() -> io::Result<OwnedHandle> {
+    let mut duplicate = null_mut();
+    // SAFETY: both process and thread handles are valid pseudo-handles for the current process;
+    // DuplicateHandle writes one owned handle to `duplicate` on success.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            FALSE,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if duplicated == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    own_handle(duplicate)
+}
+
+/// Cancel pending synchronous I/O issued by the thread represented by `thread`.
+pub fn cancel_synchronous_io(thread: &OwnedHandle) -> io::Result<bool> {
+    // SAFETY: `thread` is a duplicated handle to a live thread with the same access as the
+    // current-thread pseudo-handle from which it was created.
+    if unsafe { CancelSynchronousIo(thread.as_raw_handle()) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NOT_FOUND as i32) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Identify a synchronous operation cancelled by `CancelSynchronousIo`.
+pub fn is_synchronous_io_cancelled(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED as i32)
+}
+
+/// Read a live local Named Pipe handle's mode for monitor transport assertions.
+pub fn named_pipe_mode(handle: &impl AsRawHandle) -> io::Result<u32> {
+    let mut mode = 0_u32;
+    // SAFETY: `handle` is supplied by the caller and the required mode output is writable; all
+    // optional outputs are null because the monitor only inspects blocking/read framing flags.
+    let queried = unsafe {
+        windows_sys::Win32::System::Pipes::GetNamedPipeHandleStateW(
+            handle.as_raw_handle(),
+            &mut mode,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            0,
+        )
+    };
+    if queried == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(mode)
+    }
+}
+
 /// Switch a connected local pipe instance to pollable I/O for bounded monitor reads and writes.
 pub fn set_pipe_nonblocking(handle: &OwnedHandle) -> io::Result<()> {
     let mode = PIPE_READMODE_BYTE | PIPE_NOWAIT;
@@ -241,12 +307,29 @@ pub fn open_client_pipe(name: &str) -> io::Result<File> {
     Ok(File::from(handle))
 }
 
-/// Open a monitor client handle in pollable mode until its shared connect deadline.
+/// Open a monitor client handle in blocking mode until its shared connect deadline.
 pub fn open_monitor_client_pipe_until(name: &str, deadline: Instant) -> io::Result<File> {
     open_client_pipe_until(name, deadline)
 }
 
 fn open_client_pipe_until(name: &str, deadline: Instant) -> io::Result<File> {
+    open_client_pipe_until_with_busy_hook(name, deadline, || {})
+}
+
+#[cfg(test)]
+pub(crate) fn open_monitor_client_pipe_until_with_busy_hook(
+    name: &str,
+    deadline: Instant,
+    on_pipe_busy: impl FnMut(),
+) -> io::Result<File> {
+    open_client_pipe_until_with_busy_hook(name, deadline, on_pipe_busy)
+}
+
+fn open_client_pipe_until_with_busy_hook(
+    name: &str,
+    deadline: Instant,
+    mut on_pipe_busy: impl FnMut(),
+) -> io::Result<File> {
     let name = wide(name);
     loop {
         // SAFETY: name is NUL-terminated; the other null handles request default
@@ -263,10 +346,7 @@ fn open_client_pipe_until(name: &str, deadline: Instant) -> io::Result<File> {
             )
         };
         match own_handle(raw_handle) {
-            Ok(handle) => {
-                set_pipe_nonblocking(&handle)?;
-                return Ok(File::from(handle));
-            }
+            Ok(handle) => return Ok(File::from(handle)),
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -275,6 +355,7 @@ fn open_client_pipe_until(name: &str, deadline: Instant) -> io::Result<File> {
                         "monitor named pipe remained busy for 5 seconds",
                     ));
                 }
+                on_pipe_busy();
                 let wait_ms = remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32;
                 // SAFETY: name is NUL-terminated and the timeout bounds this Win32 wait.
                 let waited = unsafe { WaitNamedPipeW(name.as_ptr(), wait_ms) };

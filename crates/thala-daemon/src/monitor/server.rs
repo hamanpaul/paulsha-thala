@@ -27,6 +27,10 @@ const EVENT_PAGE_SIZE: u32 = 1000;
 
 pub(crate) trait MonitorConnection: Read + Write + Send + 'static {
     fn peer_is_open(&mut self) -> io::Result<bool>;
+
+    fn set_read_deadline(&mut self, _deadline: Instant) {}
+
+    fn set_write_deadline(&mut self, _deadline: Instant) {}
 }
 
 /// Serve the configured local monitor endpoint until shutdown is requested.
@@ -163,18 +167,34 @@ fn serve_connection<C: MonitorConnection>(
     }
 }
 
-fn read_json_line(reader: &mut impl BufRead, stop: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
-    read_json_line_with_timeout(reader, stop, REQUEST_IDLE_TIMEOUT)
+fn read_json_line<C: MonitorConnection>(
+    reader: &mut BufReader<C>,
+    stop: &AtomicBool,
+) -> io::Result<Option<Vec<u8>>> {
+    read_json_line_with_timeout_hook(reader, stop, REQUEST_IDLE_TIMEOUT, |reader, deadline| {
+        reader.get_mut().set_read_deadline(deadline)
+    })
 }
 
+#[cfg(test)]
 fn read_json_line_with_timeout(
     reader: &mut impl BufRead,
     stop: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<Option<Vec<u8>>> {
+    read_json_line_with_timeout_hook(reader, stop, idle_timeout, |_, _| {})
+}
+
+fn read_json_line_with_timeout_hook<R: BufRead>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+    mut set_deadline: impl FnMut(&mut R, Instant),
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let mut last_activity = Instant::now();
     loop {
+        set_deadline(reader, last_activity + idle_timeout);
         let available = match reader.fill_buf() {
             Ok(available) => available,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -218,16 +238,17 @@ fn read_json_line_with_timeout(
     }
 }
 
-fn write_reply(
-    writer: &mut impl Write,
+fn write_reply<C: MonitorConnection>(
+    writer: &mut C,
     reply: &MonitorReply,
     stop: &AtomicBool,
 ) -> io::Result<bool> {
-    write_reply_until_with_stop(
+    write_reply_until_with_stop_and_hook(
         writer,
         reply,
         Instant::now() + REPLY_WRITE_TIMEOUT,
         Some(stop),
+        |writer, deadline| writer.set_write_deadline(deadline),
     )
 }
 
@@ -240,11 +261,22 @@ fn write_reply_until(
     write_reply_until_with_stop(writer, reply, deadline, None)
 }
 
+#[cfg(test)]
 fn write_reply_until_with_stop(
     writer: &mut impl Write,
     reply: &MonitorReply,
     deadline: Instant,
     stop: Option<&AtomicBool>,
+) -> io::Result<bool> {
+    write_reply_until_with_stop_and_hook(writer, reply, deadline, stop, |_, _| {})
+}
+
+fn write_reply_until_with_stop_and_hook<W: Write>(
+    writer: &mut W,
+    reply: &MonitorReply,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+    mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
     if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
         return Ok(false);
@@ -254,13 +286,13 @@ fn write_reply_until_with_stop(
         line = serde_json::to_vec(&MonitorReply::Error(MonitorError::Malformed))
             .map_err(io::Error::other)?;
         line.push(b'\n');
-        if !write_all_until_deadline(writer, &line, deadline, stop)? {
+        if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline)? {
             return Ok(false);
         }
         return Ok(false);
     }
     line.push(b'\n');
-    if !write_all_until_deadline(writer, &line, deadline, stop)? {
+    if !write_all_until_deadline_with_hook(writer, &line, deadline, stop, &mut set_deadline)? {
         return Ok(false);
     }
     loop {
@@ -273,6 +305,7 @@ fn write_reply_until_with_stop(
                 "monitor reply flush deadline",
             ));
         }
+        set_deadline(writer, deadline);
         match writer.flush() {
             Ok(()) => return Ok(true),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -293,11 +326,22 @@ fn write_all_with_timeout(
     write_all_until_deadline(writer, bytes, Instant::now() + timeout, None).map(|_| ())
 }
 
+#[cfg(test)]
 fn write_all_until_deadline(
     writer: &mut impl Write,
+    bytes: &[u8],
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<bool> {
+    write_all_until_deadline_with_hook(writer, bytes, deadline, stop, |_, _| {})
+}
+
+fn write_all_until_deadline_with_hook<W: Write>(
+    writer: &mut W,
     mut bytes: &[u8],
     deadline: Instant,
     stop: Option<&AtomicBool>,
+    mut set_deadline: impl FnMut(&mut W, Instant),
 ) -> io::Result<bool> {
     while !bytes.is_empty() {
         if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
@@ -310,6 +354,7 @@ fn write_all_until_deadline(
                 "monitor reply write deadline",
             ));
         }
+        set_deadline(writer, deadline);
         match writer.write(bytes) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
             Ok(written) => bytes = &bytes[written..],

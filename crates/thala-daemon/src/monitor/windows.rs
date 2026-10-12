@@ -2,12 +2,21 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::server::{self, MonitorConnection};
+
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const CANCEL_NONE: u8 = 0;
+const CANCEL_DEADLINE: u8 = 1;
+const CANCEL_SHUTDOWN: u8 = 2;
+const MAX_DIAGNOSTIC_LINES: usize = 4096;
+
+static NEXT_CONNECTION_ID: AtomicUsize = AtomicUsize::new(1);
+static PIPE_DIAGNOSTICS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub(crate) fn connect(endpoint: &str) -> io::Result<PipeStream> {
     connect_until(endpoint, Instant::now() + Duration::from_secs(5))
@@ -15,7 +24,41 @@ pub(crate) fn connect(endpoint: &str) -> io::Result<PipeStream> {
 
 pub(crate) fn connect_until(endpoint: &str, deadline: Instant) -> io::Result<PipeStream> {
     crate::platform::windows_pipe::open_monitor_client_pipe_until(endpoint, deadline)
-        .map(PipeStream::client)
+        .map(|file| PipeStream::client(file, deadline))
+}
+
+pub(crate) fn clear_client_deadline(stream: &mut PipeStream) {
+    stream.client_deadline = None;
+}
+
+/// Return recent server-side Named Pipe diagnostics for a failing integration test.
+pub fn diagnostics_snapshot() -> String {
+    PIPE_DIAGNOSTICS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|lines| lines.join("\n"))
+        .unwrap_or_else(|_| "<monitor pipe diagnostics lock poisoned>".to_owned())
+}
+
+fn record_diagnostic(connection: Option<usize>, message: impl AsRef<str>) {
+    let prefix = connection.map_or_else(
+        || "[monitor named-pipe listener]".to_owned(),
+        |id| format!("[monitor named-pipe connection={id}]"),
+    );
+    let line = format!("{prefix} {}", message.as_ref());
+    if let Ok(mut lines) = PIPE_DIAGNOSTICS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        if lines.len() == MAX_DIAGNOSTIC_LINES {
+            lines.remove(0);
+        }
+        lines.push(line);
+    }
+}
+
+fn format_error_code(code: Option<i32>) -> String {
+    code.map_or_else(|| "none".to_owned(), |code| code.to_string())
 }
 
 pub(crate) fn serve(
@@ -32,7 +75,7 @@ pub(crate) fn serve(
         runtime_root,
         stop,
         crate::platform::windows_pipe::create_server_pipe_instance,
-        crate::platform::windows_pipe::set_pipe_nonblocking,
+        crate::platform::windows_pipe::connect_named_pipe,
     )
 }
 
@@ -43,7 +86,7 @@ fn serve_with_pipe_ops(
     runtime_root: &str,
     stop: Arc<AtomicBool>,
     mut create_pipe: impl FnMut(&str, bool) -> io::Result<std::os::windows::io::OwnedHandle>,
-    mut set_nonblocking: impl FnMut(&std::os::windows::io::OwnedHandle) -> io::Result<()>,
+    mut connect_pipe: impl FnMut(&std::os::windows::io::OwnedHandle) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut first_instance = true;
     let active_connections = Arc::new(AtomicUsize::new(0));
@@ -55,16 +98,25 @@ fn serve_with_pipe_ops(
         reap_finished_workers(&mut workers);
         let pipe = match create_pipe(endpoint, first_instance) {
             Ok(pipe) => pipe,
-            Err(error) => break Err(error),
+            Err(error) => {
+                record_diagnostic(
+                    None,
+                    format!(
+                        "create_pipe error_code={} error={error}",
+                        format_error_code(error.raw_os_error())
+                    ),
+                );
+                break Err(error);
+            }
         };
         first_instance = false;
-        if let Err(error) = set_nonblocking(&pipe) {
-            break Err(error);
-        }
-        match wait_for_pipe_connection(&pipe, &stop) {
+        match wait_for_pipe_connection(&pipe, &stop, |pipe| connect_pipe(pipe)) {
             Ok(true) if stop.load(Ordering::Acquire) => break Ok(()),
             Ok(true) => {
-                let connection = PipeStream::server(File::from(pipe));
+                let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+                record_diagnostic(Some(connection_id), "accept");
+                let connection =
+                    PipeStream::server(File::from(pipe), Arc::clone(&stop), connection_id);
                 if let Some(worker) = server::spawn_connection(
                     connection,
                     state_db.to_owned(),
@@ -78,7 +130,16 @@ fn serve_with_pipe_ops(
             }
             Ok(false) if stop.load(Ordering::Acquire) => break Ok(()),
             Ok(false) => continue,
-            Err(error) => break Err(error),
+            Err(error) => {
+                record_diagnostic(
+                    None,
+                    format!(
+                        "accept error_code={} error={error}",
+                        format_error_code(error.raw_os_error())
+                    ),
+                );
+                break Err(error);
+            }
         }
     };
     stop.store(true, Ordering::Release);
@@ -90,21 +151,29 @@ fn serve_with_pipe_ops(
 
 fn wait_for_pipe_connection(
     pipe: &std::os::windows::io::OwnedHandle,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
+    connect: impl FnOnce(&std::os::windows::io::OwnedHandle) -> io::Result<()>,
 ) -> io::Result<bool> {
-    while !stop.load(Ordering::Acquire) {
-        match crate::platform::windows_pipe::connect_named_pipe(pipe) {
-            Ok(()) => return Ok(true),
-            Err(error) if crate::platform::windows_pipe::is_pipe_listening(&error) => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) if crate::platform::windows_pipe::is_client_disconnected(&error) => {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        }
+    if stop.load(Ordering::Acquire) {
+        return Ok(false);
     }
-    Ok(false)
+    match run_sync_io_with_watchdog(None, Some(Arc::clone(stop)), None, "accept", || {
+        connect(pipe)
+    }) {
+        Ok(()) => Ok(true),
+        Err(_) if stop.load(Ordering::Acquire) => Ok(false),
+        Err(error) if crate::platform::windows_pipe::is_client_disconnected(&error) => {
+            record_diagnostic(
+                None,
+                format!(
+                    "discarded_pipe_instance reason=client_disconnected error_code={}",
+                    format_error_code(error.raw_os_error())
+                ),
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
@@ -128,60 +197,103 @@ enum PipeEnd {
 pub(crate) struct PipeStream {
     file: File,
     end: PipeEnd,
+    stop: Option<Arc<AtomicBool>>,
+    connection_id: Option<usize>,
+    client_deadline: Option<Instant>,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
 }
 
 impl PipeStream {
-    fn client(file: File) -> Self {
+    fn client(file: File, deadline: Instant) -> Self {
         Self {
             file,
             end: PipeEnd::Client,
+            stop: None,
+            connection_id: None,
+            client_deadline: Some(deadline),
+            read_deadline: None,
+            write_deadline: None,
         }
     }
 
-    fn server(file: File) -> Self {
+    fn server(file: File, stop: Arc<AtomicBool>, connection_id: usize) -> Self {
         Self {
             file,
             end: PipeEnd::Server,
+            stop: Some(stop),
+            connection_id: Some(connection_id),
+            client_deadline: None,
+            read_deadline: None,
+            write_deadline: None,
         }
     }
 }
 
 impl Read for PipeStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let result = self.file.read(buffer);
+        let (deadline, stop) = match self.end {
+            PipeEnd::Client => (self.client_deadline, None),
+            PipeEnd::Server => (self.read_deadline, self.stop.clone()),
+        };
+        let connection_id = self.connection_id;
+        let result = run_sync_io_with_watchdog(deadline, stop, connection_id, "read", || {
+            self.file.read(buffer)
+        });
+        if let Ok(bytes) = &result {
+            if matches!(self.end, PipeEnd::Server) {
+                record_diagnostic(self.connection_id, format!("read bytes={bytes}"));
+            }
+        }
         match self.end {
             PipeEnd::Client => normalize_monitor_client_read(result),
-            PipeEnd::Server => normalize_pipe_io(&self.file, result),
+            PipeEnd::Server => normalize_pipe_io(result),
         }
     }
 }
 
 impl Write for PipeStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let result = normalize_pipe_write(self.file.write(buffer), !buffer.is_empty());
+        let (deadline, stop) = match self.end {
+            PipeEnd::Client => (self.client_deadline, None),
+            PipeEnd::Server => (self.write_deadline, self.stop.clone()),
+        };
+        let connection_id = self.connection_id;
+        let result = normalize_pipe_write(
+            run_sync_io_with_watchdog(deadline, stop, connection_id, "write", || {
+                self.file.write(buffer)
+            }),
+            !buffer.is_empty(),
+        );
+        if let Ok(bytes) = &result {
+            if matches!(self.end, PipeEnd::Server) {
+                record_diagnostic(self.connection_id, format!("write bytes={bytes}"));
+            }
+        }
         match self.end {
             PipeEnd::Client => normalize_monitor_client_write(result),
-            PipeEnd::Server => normalize_pipe_io(&self.file, result),
+            PipeEnd::Server => normalize_pipe_io(result),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let result = self.file.flush();
+        let (deadline, stop) = match self.end {
+            PipeEnd::Client => (self.client_deadline, None),
+            PipeEnd::Server => (self.write_deadline, self.stop.clone()),
+        };
+        let connection_id = self.connection_id;
+        let result =
+            run_sync_io_with_watchdog(deadline, stop, connection_id, "flush", || self.file.flush());
         match self.end {
             PipeEnd::Client => result.map_err(normalize_monitor_client_write_error),
-            PipeEnd::Server => match result {
-                Err(error) if is_pipe_no_data(&error) => {
-                    Err(normalize_pipe_error(&self.file, error))
-                }
-                result => result,
-            },
+            PipeEnd::Server => result.map_err(normalize_pipe_error),
         }
     }
 }
 
 fn normalize_monitor_client_read(result: io::Result<usize>) -> io::Result<usize> {
     match result {
-        Err(error) if is_pipe_no_data(&error) => Err(would_block()),
+        Err(error) if is_pipe_no_data(&error) => Err(broken_pipe()),
         Err(error) if is_pipe_peer_closed(&error) => Ok(0),
         result => result,
     }
@@ -192,39 +304,30 @@ fn normalize_monitor_client_write(result: io::Result<usize>) -> io::Result<usize
 }
 
 fn normalize_monitor_client_write_error(error: io::Error) -> io::Error {
-    if is_pipe_no_data(&error) {
-        would_block()
-    } else if is_pipe_peer_closed(&error) {
+    if is_pipe_no_data(&error) || is_pipe_peer_closed(&error) {
         broken_pipe()
     } else {
         error
     }
 }
 
-fn normalize_pipe_io(file: &File, result: io::Result<usize>) -> io::Result<usize> {
+fn normalize_pipe_io(result: io::Result<usize>) -> io::Result<usize> {
     match result {
-        Err(error) => Err(normalize_pipe_error(file, error)),
+        Err(error) => Err(normalize_pipe_error(error)),
         result => result,
     }
 }
 
-fn normalize_pipe_error(file: &File, error: io::Error) -> io::Error {
+fn normalize_pipe_error(error: io::Error) -> io::Error {
     if !is_pipe_no_data(&error) {
         return error;
     }
-    match crate::platform::windows_pipe::named_pipe_client_connected(file) {
-        Ok(true) => would_block(),
-        Ok(false) => broken_pipe(),
-        Err(status) if crate::platform::windows_pipe::is_client_disconnected(&status) => {
-            broken_pipe()
-        }
-        Err(status) => status,
-    }
+    broken_pipe()
 }
 
 fn normalize_pipe_write(result: io::Result<usize>, nonempty: bool) -> io::Result<usize> {
     match result {
-        Ok(0) if nonempty => Err(would_block()),
+        Ok(0) if nonempty => Err(io::Error::from(io::ErrorKind::WriteZero)),
         result => result,
     }
 }
@@ -240,24 +343,205 @@ fn is_pipe_peer_closed(error: &io::Error) -> bool {
     })
 }
 
-fn would_block() -> io::Error {
-    io::Error::from(io::ErrorKind::WouldBlock)
-}
-
 fn broken_pipe() -> io::Error {
     io::Error::from(io::ErrorKind::BrokenPipe)
+}
+
+fn run_sync_io_with_watchdog<T>(
+    deadline: Option<Instant>,
+    stop: Option<Arc<AtomicBool>>,
+    connection_id: Option<usize>,
+    operation_name: &'static str,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    if stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::Acquire))
+    {
+        record_diagnostic(
+            connection_id,
+            format!("cancel operation={operation_name} reason=shutdown error_code=none"),
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "monitor pipe shutdown",
+        ));
+    }
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        record_diagnostic(
+            connection_id,
+            format!("cancel operation={operation_name} reason=deadline error_code=None"),
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "monitor pipe I/O deadline",
+        ));
+    }
+    if deadline.is_none() && stop.is_none() {
+        return operation();
+    }
+
+    let thread_handle = crate::platform::windows_pipe::duplicate_current_thread_for_cancellation()?;
+    let cancellation = Arc::new(AtomicU8::new(CANCEL_NONE));
+    let watcher_cancellation = Arc::clone(&cancellation);
+    let watcher_stop = stop.clone();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let watcher = thread::Builder::new()
+        .name("thala-monitor-pipe-watchdog".to_owned())
+        .spawn(move || loop {
+            let reason = if watcher_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Acquire))
+            {
+                Some((CANCEL_SHUTDOWN, "shutdown"))
+            } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                Some((CANCEL_DEADLINE, "deadline"))
+            } else {
+                None
+            };
+            if let Some((reason, label)) = reason {
+                watcher_cancellation.store(reason, Ordering::Release);
+                record_diagnostic(
+                    connection_id,
+                    format!("cancel operation={operation_name} reason={label}"),
+                );
+                let mut cancel_error_reported = false;
+                loop {
+                    match crate::platform::windows_pipe::cancel_synchronous_io(&thread_handle) {
+                        Ok(true) => return,
+                        Ok(false) => match finished_rx.recv_timeout(WATCHDOG_POLL_INTERVAL) {
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        },
+                        Err(error) => {
+                            if !cancel_error_reported {
+                                record_diagnostic(
+                                    connection_id,
+                                    format!(
+                                        "cancel_api_error operation={operation_name} error_code={} error={error}",
+                                        format_error_code(error.raw_os_error())
+                                    ),
+                                );
+                                cancel_error_reported = true;
+                            }
+                            match finished_rx.recv_timeout(WATCHDOG_POLL_INTERVAL) {
+                                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            let wait = deadline
+                .map(|deadline| {
+                    WATCHDOG_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
+                })
+                .unwrap_or(WATCHDOG_POLL_INTERVAL);
+            match finished_rx.recv_timeout(wait) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        })?;
+
+    let result = operation();
+    let _ = finished_tx.send(());
+    let _ = watcher.join();
+
+    let reason = cancellation.load(Ordering::Acquire);
+    if reason != CANCEL_NONE {
+        record_diagnostic(
+            connection_id,
+            format!(
+                "cancel_complete operation={operation_name} reason={} error_code={}",
+                if reason == CANCEL_DEADLINE {
+                    "deadline"
+                } else {
+                    "shutdown"
+                },
+                format_error_code(result.as_ref().err().and_then(io::Error::raw_os_error))
+            ),
+        );
+        return Err(cancellation_error(reason, operation_name));
+    }
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        record_diagnostic(
+            connection_id,
+            format!("cancel operation={operation_name} reason=deadline error_code=None"),
+        );
+        return Err(cancellation_error(CANCEL_DEADLINE, operation_name));
+    }
+    match result {
+        Err(error) if crate::platform::windows_pipe::is_synchronous_io_cancelled(&error) => {
+            let reason = if stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Acquire))
+            {
+                CANCEL_SHUTDOWN
+            } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                CANCEL_DEADLINE
+            } else {
+                CANCEL_SHUTDOWN
+            };
+            record_diagnostic(
+                connection_id,
+                format!(
+                    "cancel operation={operation_name} reason={} error_code={}",
+                    if reason == CANCEL_DEADLINE {
+                        "deadline"
+                    } else {
+                        "shutdown"
+                    },
+                    format_error_code(error.raw_os_error())
+                ),
+            );
+            Err(cancellation_error(reason, operation_name))
+        }
+        Err(error) => {
+            record_diagnostic(
+                connection_id,
+                format!(
+                    "io_error operation={operation_name} error_code={} error={error}",
+                    format_error_code(error.raw_os_error())
+                ),
+            );
+            Err(error)
+        }
+        Ok(value) => Ok(value),
+    }
+}
+
+fn cancellation_error(reason: u8, operation_name: &str) -> io::Error {
+    if reason == CANCEL_DEADLINE {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("monitor pipe {operation_name} deadline"),
+        )
+    } else {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("monitor pipe {operation_name} cancelled by shutdown"),
+        )
+    }
 }
 
 impl MonitorConnection for PipeStream {
     fn peer_is_open(&mut self) -> io::Result<bool> {
         crate::platform::windows_pipe::named_pipe_client_connected(&self.file)
     }
+
+    fn set_read_deadline(&mut self, deadline: Instant) {
+        self.read_deadline = Some(deadline);
+    }
+
+    fn set_write_deadline(&mut self, deadline: Instant) {
+        self.write_deadline = Some(deadline);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::wait_for_pipe_connection;
-    use std::io;
+    use super::{wait_for_pipe_connection, MonitorConnection};
+    use std::io::{self, Read};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
@@ -273,51 +557,35 @@ mod tests {
         )
     }
 
-    fn stop_after(stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
-        thread::spawn(move || {
-            for _ in 0..200 {
-                if stop.load(Ordering::Acquire) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            stop.store(true, Ordering::Release);
-        })
-    }
-
     #[test]
     fn windows_monitor_listener_drops_preconnected_client_and_accepts_next() {
         let endpoint = endpoint();
         let first = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, true)
             .expect("create first monitor pipe instance");
-        crate::platform::windows_pipe::set_pipe_nonblocking(&first)
-            .expect("make first monitor pipe pollable");
         let early_client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
             .expect("connect client before listener calls ConnectNamedPipe");
         drop(early_client);
 
         let first_stop = Arc::new(AtomicBool::new(false));
-        let first_deadline = stop_after(Arc::clone(&first_stop));
-        let early = wait_for_pipe_connection(&first, &first_stop);
-        first_stop.store(true, Ordering::Release);
-        first_deadline.join().expect("first timeout thread exits");
+        let early = wait_for_pipe_connection(&first, &first_stop, |pipe| {
+            crate::platform::windows_pipe::connect_named_pipe(pipe)
+        });
         assert!(
             matches!(early, Ok(false)),
             "early disconnect drops only this instance"
         );
+        assert!(super::diagnostics_snapshot()
+            .contains("discarded_pipe_instance reason=client_disconnected error_code=232"));
         drop(first);
 
         let second = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, false)
             .expect("listener creates the next pipe instance");
-        crate::platform::windows_pipe::set_pipe_nonblocking(&second)
-            .expect("make second monitor pipe pollable");
         let client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
             .expect("later monitor client still connects");
         let second_stop = Arc::new(AtomicBool::new(false));
-        let second_deadline = stop_after(Arc::clone(&second_stop));
-        let connected = wait_for_pipe_connection(&second, &second_stop);
-        second_stop.store(true, Ordering::Release);
-        second_deadline.join().expect("second timeout thread exits");
+        let connected = wait_for_pipe_connection(&second, &second_stop, |pipe| {
+            crate::platform::windows_pipe::connect_named_pipe(pipe)
+        });
         assert!(
             matches!(connected, Ok(true)),
             "next instance accepts a client"
@@ -330,30 +598,33 @@ mod tests {
         let endpoint = endpoint();
         let first = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, true)
             .expect("create pipe instance");
-        crate::platform::windows_pipe::set_pipe_nonblocking(&first).expect("make pipe pollable");
         let first_client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
             .expect("occupy only current pipe instance");
 
+        let (busy_tx, busy_rx) = mpsc::channel();
         let (second_tx, second_rx) = mpsc::channel();
         let creator_endpoint = endpoint.clone();
         let creator = thread::spawn(move || -> io::Result<()> {
-            thread::sleep(Duration::from_millis(100));
+            busy_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("client reached the PIPE_BUSY retry path");
             let second = crate::platform::windows_pipe::create_server_pipe_instance(
                 &creator_endpoint,
                 false,
             )?;
-            crate::platform::windows_pipe::set_pipe_nonblocking(&second)?;
             second_tx
                 .send(second)
                 .map_err(|_| io::Error::other("pipe instance receiver closed"))
         });
 
         let started = std::time::Instant::now();
-        let second_client = crate::platform::windows_pipe::open_monitor_client_pipe_until(
-            &endpoint,
-            std::time::Instant::now() + Duration::from_secs(5),
-        )
-        .expect("busy monitor client retries after another instance becomes available");
+        let second_client =
+            crate::platform::windows_pipe::open_monitor_client_pipe_until_with_busy_hook(
+                &endpoint,
+                std::time::Instant::now() + Duration::from_secs(5),
+                || busy_tx.send(()).expect("notify creator after PIPE_BUSY"),
+            )
+            .expect("busy monitor client retries after another instance becomes available");
         let second = second_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("second server instance is ready");
@@ -366,7 +637,69 @@ mod tests {
     }
 
     #[test]
-    fn windows_monitor_client_treats_no_data_as_retryable_and_disconnect_as_eof() {
+    fn windows_monitor_open_client_pipe_remains_blocking() {
+        use windows_sys::Win32::System::Pipes::PIPE_NOWAIT;
+
+        let endpoint = endpoint();
+        let server = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, true)
+            .expect("create blocking-mode assertion pipe");
+        let client = crate::platform::windows_pipe::open_monitor_client_pipe_until(
+            &endpoint,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .expect("open monitor client pipe");
+
+        let modes = [
+            (
+                "server",
+                crate::platform::windows_pipe::named_pipe_mode(&server)
+                    .expect("query server Named Pipe mode"),
+            ),
+            (
+                "client",
+                crate::platform::windows_pipe::named_pipe_mode(&client)
+                    .expect("query client Named Pipe mode"),
+            ),
+        ];
+        for (side, mode) in modes {
+            assert_eq!(
+                mode & PIPE_NOWAIT,
+                0,
+                "monitor {side} handles must keep blocking I/O mode"
+            );
+        }
+        drop((client, server));
+    }
+
+    #[test]
+    fn windows_monitor_blocking_read_is_cancelled_at_its_deadline() {
+        let endpoint = endpoint();
+        let server = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, true)
+            .expect("create deadline-cancellation pipe");
+        let client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
+            .expect("connect deadline-cancellation client");
+        crate::platform::windows_pipe::connect_named_pipe(&server)
+            .expect("accept deadline-cancellation client");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut stream = super::PipeStream::server(std::fs::File::from(server), stop, 9001);
+        stream.set_read_deadline(std::time::Instant::now() + Duration::from_millis(50));
+
+        let started = std::time::Instant::now();
+        let error = stream
+            .read(&mut [0_u8; 1])
+            .expect_err("an idle blocking read must be cancelled at its deadline");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            super::diagnostics_snapshot()
+                .contains("cancel_complete operation=read reason=deadline error_code=995"),
+            "diagnostics must report ERROR_OPERATION_ABORTED after cancellation"
+        );
+        drop(client);
+    }
+
+    #[test]
+    fn windows_monitor_client_maps_pipe_disconnects_to_eof_or_broken_pipe() {
         use windows_sys::Win32::Foundation::{
             ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED,
         };
@@ -375,9 +708,9 @@ mod tests {
             super::normalize_monitor_client_read(Err(io::Error::from_raw_os_error(
                 ERROR_NO_DATA as i32,
             )))
-            .expect_err("an empty nonblocking client pipe must be retried")
+            .expect_err("ERROR_NO_DATA closes a blocking monitor pipe")
             .kind(),
-            io::ErrorKind::WouldBlock
+            io::ErrorKind::BrokenPipe
         );
         for code in [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED] {
             assert_eq!(
@@ -392,19 +725,19 @@ mod tests {
             super::normalize_monitor_client_write(Err(io::Error::from_raw_os_error(
                 ERROR_NO_DATA as i32,
             )))
-            .expect_err("a full nonblocking client pipe must be retried")
+            .expect_err("ERROR_NO_DATA closes a blocking monitor pipe")
             .kind(),
-            io::ErrorKind::WouldBlock
+            io::ErrorKind::BrokenPipe
         );
     }
 
     #[test]
-    fn windows_monitor_nonempty_zero_byte_write_is_retryable() {
+    fn windows_monitor_nonempty_zero_byte_write_is_write_zero() {
         assert_eq!(
             super::normalize_pipe_write(Ok(0), true)
-                .expect_err("a full nonblocking pipe must be retried")
+                .expect_err("zero-byte blocking write is a write-zero error")
                 .kind(),
-            io::ErrorKind::WouldBlock
+            io::ErrorKind::WriteZero
         );
         assert_eq!(
             super::normalize_pipe_write(Ok(0), false)
@@ -418,9 +751,7 @@ mod tests {
         let endpoint = endpoint();
         let server = crate::platform::windows_pipe::create_server_pipe_instance(&endpoint, true)
             .expect("create disconnect classification pipe");
-        crate::platform::windows_pipe::set_pipe_nonblocking(&server)
-            .expect("make disconnect classification server pollable");
-        let client = crate::platform::windows_pipe::open_monitor_client_pipe_until(
+        let _client = crate::platform::windows_pipe::open_monitor_client_pipe_until(
             &endpoint,
             std::time::Instant::now() + Duration::from_secs(5),
         )
@@ -430,33 +761,12 @@ mod tests {
         drop(server);
 
         assert_eq!(
-            super::normalize_pipe_error(
-                &client,
-                io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32),
-            )
+            super::normalize_pipe_error(io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_NO_DATA as i32,
+            ))
             .kind(),
             io::ErrorKind::BrokenPipe
         );
-    }
-
-    /// Connect the active client once the listener has created its first pipe instance.
-    ///
-    /// Until the listener thread runs `CreateNamedPipeW`, `CreateFileW` fails with
-    /// `ERROR_FILE_NOT_FOUND`; only that error is retried, within a bounded deadline.
-    fn connect_active_client(endpoint: &str) -> io::Result<std::fs::File> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match crate::platform::windows_pipe::open_client_pipe(endpoint) {
-                Err(error)
-                    if error.raw_os_error()
-                        == Some(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND as i32)
-                        && std::time::Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                result => return result,
-            }
-        }
     }
 
     fn windows_monitor_listener_pipe_failure_reaps_workers(fail_on_create: bool) {
@@ -473,15 +783,17 @@ mod tests {
         let endpoint = endpoint();
         let stop = Arc::new(AtomicBool::new(false));
         let (failure_started_tx, failure_started_rx) = mpsc::channel();
+        let (first_pipe_tx, first_pipe_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let failure_gate = Arc::new((Mutex::new(release_rx), failure_started_tx));
 
         type CreatePipe =
             Box<dyn FnMut(&str, bool) -> io::Result<std::os::windows::io::OwnedHandle> + Send>;
-        type SetPipeMode =
+        type ConnectPipe =
             Box<dyn FnMut(&std::os::windows::io::OwnedHandle) -> io::Result<()> + Send>;
         let create_pipe: CreatePipe = if fail_on_create {
             let failure_gate = Arc::clone(&failure_gate);
+            let first_pipe_tx = first_pipe_tx.clone();
             let mut create_calls = 0;
             Box::new(move |name, first| {
                 if create_calls == 1 {
@@ -500,20 +812,32 @@ mod tests {
                     return Err(io::Error::other("injected next-pipe creation failure"));
                 }
                 create_calls += 1;
-                crate::platform::windows_pipe::create_server_pipe_instance(name, first)
+                let pipe = crate::platform::windows_pipe::create_server_pipe_instance(name, first)?;
+                if create_calls == 1 {
+                    first_pipe_tx
+                        .send(())
+                        .map_err(|_| io::Error::other("first pipe receiver closed"))?;
+                }
+                Ok(pipe)
             })
         } else {
-            Box::new(|name, first| {
-                crate::platform::windows_pipe::create_server_pipe_instance(name, first)
+            Box::new(move |name, first| {
+                let pipe = crate::platform::windows_pipe::create_server_pipe_instance(name, first)?;
+                if first {
+                    first_pipe_tx
+                        .send(())
+                        .map_err(|_| io::Error::other("first pipe receiver closed"))?;
+                }
+                Ok(pipe)
             })
         };
-        let set_nonblocking: SetPipeMode = if fail_on_create {
-            Box::new(crate::platform::windows_pipe::set_pipe_nonblocking)
+        let connect_pipe: ConnectPipe = if fail_on_create {
+            Box::new(crate::platform::windows_pipe::connect_named_pipe)
         } else {
             let failure_gate = Arc::clone(&failure_gate);
-            let mut nonblocking_calls = 0;
+            let mut connect_calls = 0;
             Box::new(move |pipe| {
-                if nonblocking_calls == 1 {
+                if connect_calls == 1 {
                     failure_gate
                         .1
                         .send(())
@@ -526,10 +850,10 @@ mod tests {
                         .map_err(|_| {
                             io::Error::new(io::ErrorKind::TimedOut, "test release timeout")
                         })?;
-                    return Err(io::Error::other("injected pipe mode failure"));
+                    return Err(io::Error::other("injected accept failure"));
                 }
-                nonblocking_calls += 1;
-                crate::platform::windows_pipe::set_pipe_nonblocking(pipe)
+                connect_calls += 1;
+                crate::platform::windows_pipe::connect_named_pipe(pipe)
             })
         };
 
@@ -547,13 +871,17 @@ mod tests {
                 &service_runtime_root,
                 service_stop,
                 create_pipe,
-                set_nonblocking,
+                connect_pipe,
             );
             let _ = finished_tx.send(());
             result
         });
 
-        let mut client = connect_active_client(&endpoint).expect("connect active monitor client");
+        first_pipe_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("listener created the first pipe instance");
+        let mut client = crate::platform::windows_pipe::open_client_pipe(&endpoint)
+            .expect("connect active monitor client");
         let request = thala_domain::projection::MonitorRequest {
             protocol: thala_domain::projection::MonitorProtocolVersion(1),
             query: thala_domain::projection::MonitorQuery::Events {
@@ -608,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_monitor_pipe_mode_failure_stops_and_reaps_workers() {
+    fn windows_monitor_accept_failure_stops_and_reaps_workers() {
         windows_monitor_listener_pipe_failure_reaps_workers(false);
     }
 }

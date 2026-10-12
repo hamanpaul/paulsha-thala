@@ -89,6 +89,8 @@ fn subscribe_once(
         },
         deadline,
     )?;
+    #[cfg(windows)]
+    crate::monitor::windows::clear_client_deadline(&mut stream);
     let mut reader = BufReader::new(stream);
     let mut cursor = cursor;
     let connected_at = Instant::now();

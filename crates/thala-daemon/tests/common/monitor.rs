@@ -298,8 +298,9 @@ impl RunningServer {
             if thread.is_finished() {
                 let result = thread.join();
                 panic!(
-                    "monitor server exited before becoming ready: {result:?}; last connect/request error: {}",
-                    last_probe_error.as_deref().unwrap_or("no probe attempted")
+                    "monitor server exited before becoming ready: {result:?}; last connect/request error: {}; server diagnostics:\n{}",
+                    last_probe_error.as_deref().unwrap_or("no probe attempted"),
+                    monitor_server_diagnostics()
                 );
             }
             if std::path::Path::new(&endpoint).exists() || cfg!(windows) {
@@ -319,8 +320,9 @@ impl RunningServer {
             }
             if Instant::now() >= startup_deadline {
                 panic!(
-                    "monitor server did not start; last connect/request error: {}",
-                    last_probe_error.as_deref().unwrap_or("no probe attempted")
+                    "monitor server did not start; last connect/request error: {}; server diagnostics:\n{}",
+                    last_probe_error.as_deref().unwrap_or("no probe attempted"),
+                    monitor_server_diagnostics()
                 );
             }
             thread::sleep(Duration::from_millis(10));
@@ -350,8 +352,29 @@ impl RunningServer {
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.stop_with_timeout(Duration::from_secs(5))
-            .expect("monitor server must stop cleanly within five seconds");
+        if thread::panicking() {
+            eprintln!(
+                "monitor server diagnostics:\n{}",
+                monitor_server_diagnostics()
+            );
+            if let Err(error) = self.stop_with_timeout(Duration::from_secs(5)) {
+                eprintln!("monitor server did not stop during test failure: {error}");
+            }
+        } else {
+            self.stop_with_timeout(Duration::from_secs(5))
+                .expect("monitor server must stop cleanly within five seconds");
+        }
+    }
+}
+
+fn monitor_server_diagnostics() -> String {
+    #[cfg(windows)]
+    {
+        thala_daemon::monitor::windows::diagnostics_snapshot()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
     }
 }
 

@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "registrations": [
+    {
+      "id": "openspec-workflow",
+      "entry": "openspec-workflow",
+      "purpose": "OpenSpec workflow",
+      "status": "registered",
+      "registration": "custom-skill",
+      "source": "$HOME/prj_pri/custom-skills/openspec-workflow",
+      "source_version": {
+        "custom_skills_commit": "41b841a1c7c6567dbb90be148d9a92d30c46b765",
+        "tool": "openspec 1.4.1",
+        "npm_package": "@fission-ai/openspec"
+      },
+      "entries": [
+        {
+          "name": "openspec-workflow",
+          "digest_linux": "aacefdc1e035895339bc0fdaecc529803bf1ede6d7e07cac0e8edd77b85fad97",
+          "digest_windows": "aacefdc1e035895339bc0fdaecc529803bf1ede6d7e07cac0e8edd77b85fad97"
+        }
+      ]
+    },
+    {
+      "id": "superpowers",
+      "entry": [
+        "brainstorming",
+        "writing-plans",
+        "executing-plans",
+        "test-driven-development"
+      ],
+      "purpose": "Superpowers",
+      "status": "registered",
+      "registration": "symlink",
+      "source": "$HOME/.claude/plugins/cache/claude-plugins-official/superpowers/6.4.1/skills/<name>",
+      "source_version": "6.4.1",
+      "entries": [
+        {
+          "name": "brainstorming",
+          "digest_linux": "0e3e5cb41d93f0ac7668c8622db9eb48afa30de18718b7ce244374bb230733b7",
+          "digest_windows": "4632b792624f2fa5ec6aa126db499f0644ebf6ffd3f27e07312f35955671889a"
+        },
+        {
+          "name": "writing-plans",
+          "digest_linux": "852f4e8fdaa0093b425806e581a24a1c96810a9916c52562eb2a0d156d32afa1",
+          "digest_windows": "852f4e8fdaa0093b425806e581a24a1c96810a9916c52562eb2a0d156d32afa1"
+        },
+        {
+          "name": "executing-plans",
+          "digest_linux": "d25d9dbe4727f0b23ab694d18e46630b2fa97a5184c82845881400525e18b368",
+          "digest_windows": "d8546d75158c0cc580f9ef11b1c582e0c865af489a1aa783f588e666e6b432c5"
+        },
+        {
+          "name": "test-driven-development",
+          "digest_linux": "5cc997173f7f89944c827fc90d00e61381f8a2a530db2cb023eeb046c7f63383",
+          "digest_windows": "5cc997173f7f89944c827fc90d00e61381f8a2a530db2cb023eeb046c7f63383"
+        }
+      ]
+    },
+    {
+      "id": "paulsha-conventions-preflight",
+      "entry": "preflight-ci",
+      "purpose": "paulsha-conventions preflight-ci",
+      "status": "registered",
+      "registration": "symlink",
+      "source": "$HOME/prj_pri/paulsha-conventions/skills/preflight-ci",
+      "source_version": {
+        "repository": "paulsha-conventions",
+        "commit": "b281c5da5cda0b7e3c67e148c759d99304893c56"
+      },
+      "entries": [
+        {
+          "name": "preflight-ci",
+          "digest_linux": "81952188d2501ee91b1e9b0bad63b9c6072cce5d404a1a520b72a8ac19b2c7c0",
+          "digest_windows": "11eff4cd53938201d42753c7bf8035d0abefedc5e635726fcfdea0073893daf9"
+        }
+      ]
+    },
+    {
+      "id": "thala-usage",
+      "entry": null,
+      "purpose": "Thala usage",
+      "status": "pending",
+      "registration": "pending",
+      "source": null,
+      "source_version": null,
+      "digest_linux": null,
+      "digest_windows": null,
+      "entries": []
+    },
+    {
+      "id": "adversarial-review",
+      "entry": "adversarial-review",
+      "purpose": "Adversarial review",
+      "status": "registered",
+      "registration": "custom-skill",
+      "source": "$HOME/prj_pri/custom-skills/adversarial-review",
+      "source_version": {
+        "plugin": "Codex plugin 1.0.5",
+        "synchronized_from": {
+          "prompts/adversarial-review.md": "f3b28a6c4c7501fd03ebab228050ac53c552a8f43c8aa517e924cb348aaefe0f",
+          "schemas/review-output.schema.json": "7acea366c7ca8deb86c6f3106676fe2a83bbc30840e9e8c0110cccb85bfdf476"
+        }
+      },
+      "entries": [
+        {
+          "name": "adversarial-review",
+          "digest_linux": "18ec53c544181a2ce41909b6ff330d2c642e2fcf30d1bc024e7844f8095d3b6a",
+          "digest_windows": "18ec53c544181a2ce41909b6ff330d2c642e2fcf30d1bc024e7844f8095d3b6a"
+        }
+      ]
+    },
+    {
+      "id": "preflight-ci",
+      "entry": "preflight-ci",
+      "purpose": "preflight-ci shared registration",
+      "status": "registered",
+      "registration": "shared-entry",
+      "source": "$HOME/prj_pri/paulsha-conventions/skills/preflight-ci",
+      "source_version": {
+        "repository": "paulsha-conventions",
+        "commit": "b281c5da5cda0b7e3c67e148c759d99304893c56"
+      },
+      "entries": [
+        {
+          "name": "preflight-ci",
+          "digest_linux": "81952188d2501ee91b1e9b0bad63b9c6072cce5d404a1a520b72a8ac19b2c7c0",
+          "digest_windows": "11eff4cd53938201d42753c7bf8035d0abefedc5e635726fcfdea0073893daf9"
+        }
+      ]
+    },
+    {
+      "id": "typesafe-ai",
+      "entry": "typesafe-ai",
+      "purpose": "JEV / System One access",
+      "status": "registered",
+      "registration": "existing-installation",
+      "source": "$HOME/.agents/skills/typesafe-ai",
+      "source_version": "installed snapshot as of 2026-10-12; upstream version unspecified",
+      "entries": [
+        {
+          "name": "typesafe-ai",
+          "digest_linux": "9ba57c04aaacb2b773cbe439de68863fff33ccc9608cce928e48972abb89d38c",
+          "digest_windows": "9ba57c04aaacb2b773cbe439de68863fff33ccc9608cce928e48972abb89d38c"
+        }
+      ]
+    }
+  ],
+  "fixed_copies": [
+    {
+      "entry": "openspec-workflow",
+      "digest_linux": "aacefdc1e035895339bc0fdaecc529803bf1ede6d7e07cac0e8edd77b85fad97",
+      "digest_windows": "aacefdc1e035895339bc0fdaecc529803bf1ede6d7e07cac0e8edd77b85fad97"
+    },
+    {
+      "entry": "preflight-ci",
+      "digest_linux": "81952188d2501ee91b1e9b0bad63b9c6072cce5d404a1a520b72a8ac19b2c7c0",
+      "digest_windows": "11eff4cd53938201d42753c7bf8035d0abefedc5e635726fcfdea0073893daf9"
+    }
+  ]
+}

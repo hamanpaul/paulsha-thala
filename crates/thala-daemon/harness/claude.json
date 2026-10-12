@@ -6,13 +6,26 @@
     "version": ["--version"],
     "login_status": ["auth", "status"]
   },
-  "markers": [],
+  "markers": [
+    ["rate limited", "rate_limited"],
+    ["rate_limit_exceeded", "rate_limited"],
+    ["weekly quota exhausted", "weekly_quota_exhausted"],
+    ["weekly quota low", "weekly_quota_low"],
+    ["five-hour quota exhausted", "five_hour_exhausted"],
+    ["authentication required", "auth_required"],
+    ["auth required", "auth_required"],
+    ["sandbox denied", "sandbox_denied"],
+    ["config invalid", "config_invalid"],
+    ["model unavailable", "model_unavailable"],
+    ["output unparseable", "output_unparseable"],
+    ["capacity unavailable", "capacity_unavailable"]
+  ],
   "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
   "model_aliases": [],
-  "launch_argv": ["-p", "--model", "{model}", "--output-format", "json"],
-  "identity_pointer": null,
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose"],
+  "identity_pointer": "assistant:/message/model",
   "skill_support": "unknown",
   "skill_usage_reporting": false,
-  "credential_files": [],
+  "credential_files": [".claude/.credentials.json"],
   "dispatch_enabled": true
 }

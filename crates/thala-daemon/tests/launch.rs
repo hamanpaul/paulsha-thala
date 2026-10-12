@@ -890,6 +890,795 @@ fn worktree_admin_dir(worktree: &Path) -> std::path::PathBuf {
 }
 
 #[test]
+fn s11_7_launch_worktree_add_failure_keeps_ready_reports_doctor_and_does_not_spawn() {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, JobState};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let stage = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage))
+        .unwrap();
+    let intent = thala_domain::worktree::worktree_intent_for(
+        &job.r#ref,
+        stage,
+        &job.claim,
+        job.input.ship_candidate_input.as_ref(),
+        &config.paths.worktree_root,
+    );
+    let target = Path::new(&intent.path);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(target, "injected worktree add collision").unwrap();
+
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut doctor_entries = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-worktree-add-failure",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::WorktreeAddFailed
+            && entry.claim.as_ref() == Some(&job.claim)
+    }));
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Ready
+    ));
+    assert!(!Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("launch.json")
+        .exists());
+}
+
+#[test]
+fn s7_2_capacity_global_one_two_ready_claims_launch_one_at_a_time() {
+    use std::thread;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::job::JobIsolation;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let mut first_facts = ClaimFactsBuilder::new("claim-capacity-first").build();
+    let model = first_facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let first = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut first_facts,
+        "job-capacity-first",
+        "reservation-capacity-first",
+        "budget-capacity-first",
+        head.clone(),
+        discovery.clone(),
+        1,
+        None,
+    )
+    .unwrap();
+    let mut second_facts = ClaimFactsBuilder::new("claim-capacity-second").build();
+    let second = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut second_facts,
+        "job-capacity-second",
+        "reservation-capacity-second",
+        "budget-capacity-second",
+        head,
+        discovery.clone(),
+        1,
+        None,
+    )
+    .unwrap();
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let discoveries = BTreeMap::from([(HarnessKind::Codex, discovery)]);
+
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-capacity-one",
+        Some(JobIsolation::SameUidOptIn),
+        &discoveries,
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 1);
+    assert_eq!(wrappers.len(), 1);
+    let first_runtime = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", first.r#ref.job, first.r#ref.attempt));
+    let second_runtime = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", second.r#ref.job, second.r#ref.attempt));
+    let launched_job = if first_runtime.join("runtime.json").is_file() {
+        assert!(!second_runtime.join("runtime.json").exists());
+        &first
+    } else {
+        assert!(second_runtime.join("runtime.json").is_file());
+        assert!(!first_runtime.join("runtime.json").exists());
+        &second
+    };
+    let launched_runtime = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        launched_job.r#ref.job, launched_job.r#ref.attempt
+    ));
+    let terminal_path = launched_runtime.join("terminal.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !terminal_path.is_file() {
+        assert!(Instant::now() < deadline, "fake harness did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, launched_job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    for wrapper in wrappers.drain(..) {
+        let _ = common::wait_for_child(wrapper, Duration::from_secs(5)).unwrap();
+    }
+
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-capacity-one",
+        Some(JobIsolation::SameUidOptIn),
+        &discoveries,
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 2);
+    assert_eq!(wrappers.len(), 1);
+    assert!(first_runtime.join("runtime.json").is_file());
+    assert!(second_runtime.join("runtime.json").is_file());
+    for (job, claim) in [(&first, &first.claim), (&second, &second.claim)] {
+        assert_eq!(job.r#ref.attempt, 1);
+        let stored = thala_store::facts::load_jobs(&connection, claim).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].r#ref, job.r#ref);
+        let reserve_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = 'reserve'",
+                [job.reservation.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reserve_count, 1);
+    }
+    assert!(
+        !doctor_entries.iter().any(|entry| {
+            matches!(
+                entry.kind,
+                thala_domain::projection::DoctorKind::JobUndetermined
+                    | thala_domain::projection::DoctorKind::WorktreeAddFailed
+            )
+        }),
+        "{doctor_entries:?}"
+    );
+}
+
+#[test]
+fn s7_2_capacity_tightened_existing_ready_advance_one_by_one() {
+    use std::thread;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::job::{JobIsolation, JobState};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.worktree_capacity = 3;
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let mut first_facts = ClaimFactsBuilder::new("claim-tight-capacity-1").build();
+    let model = first_facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let mut jobs = Vec::new();
+    for ordinal in 1..=3 {
+        let facts = if ordinal == 1 {
+            &mut first_facts
+        } else {
+            let mut facts =
+                ClaimFactsBuilder::new(&format!("claim-tight-capacity-{ordinal}")).build();
+            let job = common::wp7::install_ready_builder_claim(
+                &connection,
+                &mut facts,
+                &format!("job-tight-capacity-{ordinal}"),
+                &format!("reservation-tight-capacity-{ordinal}"),
+                &format!("budget-tight-capacity-{ordinal}"),
+                head.clone(),
+                discovery.clone(),
+                3,
+                None,
+            )
+            .unwrap();
+            jobs.push(job);
+            continue;
+        };
+        let job = common::wp7::install_ready_builder_claim(
+            &connection,
+            facts,
+            &format!("job-tight-capacity-{ordinal}"),
+            &format!("reservation-tight-capacity-{ordinal}"),
+            &format!("budget-tight-capacity-{ordinal}"),
+            head.clone(),
+            discovery.clone(),
+            3,
+            None,
+        )
+        .unwrap();
+        jobs.push(job);
+    }
+    for job in &jobs {
+        let mut tightened = thala_store::facts::load_claim_facts(&connection, &job.claim)
+            .unwrap()
+            .authorization;
+        tightened.version += 1;
+        tightened.max_concurrent_jobs_global = 1;
+        thala_store::write::insert_authorization_version(
+            &connection,
+            &job.claim,
+            tightened.version,
+            &tightened,
+        )
+        .unwrap();
+    }
+    let mut fourth_claim = ClaimFactsBuilder::new("claim-tight-capacity-fourth").build();
+    common::wp7::install_capacity_claim(
+        &connection,
+        &mut fourth_claim,
+        head.clone(),
+        discovery.clone(),
+        1,
+        "budget-tight-capacity-fourth",
+    )
+    .unwrap();
+    let fourth_facts =
+        thala_store::facts::load_claim_facts(&connection, &fourth_claim.claim.id).unwrap();
+    let fourth_budget = fourth_facts.budgets.first().unwrap();
+    let mut fourth_job = jobs[0].clone();
+    fourth_job.r#ref.job = thala_domain::ids::JobId::from("job-tight-capacity-fourth");
+    fourth_job.claim = fourth_facts.claim.id.clone();
+    fourth_job.reservation =
+        thala_domain::ids::ReservationId::from("reservation-tight-capacity-fourth");
+    let fourth_dispatch = thala_store::write::DispatchRecord {
+        job: fourth_job.clone(),
+        estimate: thala_domain::budget::LedgerEntry {
+            id: thala_domain::ids::LedgerEntryId::from("ledger-tight-capacity-fourth-estimate"),
+            budget: fourth_budget.id.clone(),
+            reservation: fourth_job.reservation.clone(),
+            kind: thala_domain::budget::LedgerKind::Estimate,
+            amount: thala_domain::budget::Units(1),
+            job: None,
+            settlement_key: None,
+            seq: thala_domain::ids::Seq(0),
+        },
+        reserve: thala_domain::budget::LedgerEntry {
+            id: thala_domain::ids::LedgerEntryId::from("ledger-tight-capacity-fourth-reserve"),
+            budget: fourth_budget.id.clone(),
+            reservation: fourth_job.reservation.clone(),
+            kind: thala_domain::budget::LedgerKind::Reserve,
+            amount: thala_domain::budget::Units(1),
+            job: None,
+            settlement_key: None,
+            seq: thala_domain::ids::Seq(0),
+        },
+    };
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let discoveries = BTreeMap::from([(HarnessKind::Codex, discovery)]);
+
+    for expected_spawns in 1..=3 {
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "ri-tight-capacity",
+            Some(JobIsolation::SameUidOptIn),
+            &discoveries,
+            &mut doctor_entries,
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+        assert_eq!(process_tree.spawn_count(), expected_spawns);
+        assert_eq!(wrappers.len(), 1);
+        if expected_spawns == 1 {
+            assert_eq!(
+                thala_store::write::dispatch_job(
+                    &connection,
+                    &fourth_dispatch,
+                    config.worktree_capacity,
+                    200,
+                )
+                .unwrap(),
+                thala_store::write::DispatchOutcome::CapacityFull
+            );
+            assert!(
+                thala_store::facts::load_jobs(&connection, &fourth_facts.claim.id)
+                    .unwrap()
+                    .is_empty(),
+                "capacity rejection must not materialize the fourth Ready job"
+            );
+        }
+        let launched_job = jobs
+            .iter()
+            .find(|job| {
+                matches!(
+                    thala_store::facts::load_jobs(&connection, &job.claim)
+                        .unwrap()
+                        .into_iter()
+                        .find(|stored| stored.r#ref == job.r#ref)
+                        .unwrap()
+                        .state,
+                    JobState::Launched(_)
+                )
+            })
+            .expect("exactly one non-harvested attempt is launched");
+        let runtime_dir = Path::new(&config.paths.runtime_root).join(format!(
+            "job-{}@{}",
+            launched_job.r#ref.job, launched_job.r#ref.attempt
+        ));
+        let terminal_path = runtime_dir.join("terminal.json");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !terminal_path.is_file() {
+            assert!(Instant::now() < deadline, "fake harness did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            common::launch_recovery::stub_core_harvest(&connection, &config, launched_job).unwrap(),
+            thala_store::write::HarvestOutcome::Collected(_)
+        ));
+        for wrapper in wrappers.drain(..) {
+            let _ = common::wait_for_child(wrapper, Duration::from_secs(5)).unwrap();
+        }
+
+        for original in &jobs {
+            let stored = thala_store::facts::load_jobs(&connection, &original.claim).unwrap();
+            assert_eq!(
+                stored.len(),
+                1,
+                "Ready binding was superseded: {original:?}"
+            );
+            assert_eq!(stored[0].r#ref, original.r#ref);
+            assert_eq!(stored[0].r#ref.attempt, 1);
+            let reserve_count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = 'reserve'",
+                    [original.reservation.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(reserve_count, 1);
+        }
+    }
+    assert!(
+        doctor_entries.iter().all(|entry| {
+            !matches!(
+                entry.kind,
+                thala_domain::projection::DoctorKind::JobUndetermined
+                    | thala_domain::projection::DoctorKind::WorktreeAddFailed
+            )
+        }),
+        "{doctor_entries:?}"
+    );
+}
+
+#[test]
+fn wp9_gap_05_tighten_without_flag_keeps_running_job() {
+    use std::thread;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind};
+    use thala_domain::job::{JobIsolation, JobState, LaunchRefusal};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let (runtime, config, connection, running_job) =
+        common::launch_recovery::ready_launch_fixture();
+    let release = runtime.root.path().join("release-tightened-job");
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture scenario is configured")
+        .clone();
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(&scenario_path).unwrap()).unwrap();
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    scenario["wait_timeout_ms"] = serde_json::json!(10_000);
+    fs::write(&scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let first_facts =
+        thala_store::facts::load_claim_facts(&connection, &running_job.claim).unwrap();
+    let discovery = first_facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let mut pending_facts = ClaimFactsBuilder::new("claim-tightened-pending").build();
+    let model = pending_facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let pending_discovery = DiscoveryRecord {
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        available_models: vec![model],
+        ..discovery.clone()
+    };
+    let pending_job = common::wp7::install_ready_builder_claim(
+        &connection,
+        &mut pending_facts,
+        "job-tightened-pending",
+        "reservation-tightened-pending",
+        "budget-tightened-pending",
+        head,
+        pending_discovery.clone(),
+        2,
+        None,
+    )
+    .unwrap();
+    let mut pending_authorization =
+        thala_store::facts::load_claim_facts(&connection, &pending_job.claim)
+            .unwrap()
+            .authorization;
+    pending_authorization.version += 1;
+    pending_authorization.max_concurrent_jobs_per_subscription = 2;
+    pending_authorization.same_uid_opt_in = false;
+    pending_authorization.cancel_running_on_tighten = false;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &pending_job.claim,
+        pending_authorization.version,
+        &pending_authorization,
+    )
+    .unwrap();
+
+    let process_tree = common::launch::TestProcessTree::new();
+    let discoveries = BTreeMap::from([(HarnessKind::Codex, discovery)]);
+    let mut doctor_entries = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-tighten-false",
+        Some(JobIsolation::SameUidOptIn),
+        &discoveries,
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 1);
+    assert_eq!(wrappers.len(), 1);
+    let fake_exec_count = config
+        .inherited_env
+        .get("THALA_FAKE_EXEC_COUNT")
+        .expect("fixture injects fake harness count path");
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(fake_exec_count)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_default()
+        < 1
+    {
+        assert!(
+            Instant::now() < start_deadline,
+            "fake harness did not start"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut running_authorization =
+        thala_store::facts::load_claim_facts(&connection, &running_job.claim)
+            .unwrap()
+            .authorization;
+    running_authorization.version += 1;
+    running_authorization.max_concurrent_jobs_global = 2;
+    running_authorization.max_concurrent_jobs_per_subscription = 2;
+    running_authorization.same_uid_opt_in = false;
+    running_authorization.cancel_running_on_tighten = false;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &running_job.claim,
+        running_authorization.version,
+        &running_authorization,
+    )
+    .unwrap();
+
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-tighten-false",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, pending_discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(
+        process_tree.spawn_count(),
+        1,
+        "unauthorized Ready job did not spawn"
+    );
+    assert_eq!(wrappers.len(), 1, "the running wrapper remains supervised");
+    assert!(wrappers[0].try_wait().unwrap().is_none());
+    let running_dir = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        running_job.r#ref.job, running_job.r#ref.attempt
+    ));
+    assert!(!running_dir.join("cancel.json").exists());
+    let refusal =
+        thala_store::facts::load_launch_refusals(&connection, &pending_job.claim).unwrap();
+    assert_eq!(
+        refusal,
+        vec![(
+            pending_job.r#ref.clone(),
+            vec![LaunchRefusal::AuthorizationDoesNotApply]
+        )]
+    );
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &running_job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.r#ref == running_job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &pending_job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.r#ref == pending_job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Ready
+    ));
+
+    fs::write(&release, b"release").unwrap();
+    let terminal_path = running_dir.join("terminal.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !terminal_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "running fake harness did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &running_job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    assert!(
+        doctor_entries.iter().all(|entry| {
+            !matches!(
+                entry.kind,
+                thala_domain::projection::DoctorKind::JobUndetermined
+                    | thala_domain::projection::DoctorKind::WorktreeAddFailed
+            )
+        }),
+        "{doctor_entries:?}"
+    );
+    for wrapper in wrappers {
+        let _ = common::wait_for_child(wrapper, Duration::from_secs(5)).unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn s12_6_windows_powershell_5_refused_for_gate() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::job::{JobIsolation, JobState, Shell};
+    use thala_domain::projection::DoctorKind;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    assert!(thala_daemon::wrapper::powershell_gate_supported("5.1.19041").is_err());
+    assert!(thala_daemon::wrapper::powershell_gate_supported("7.3.12").is_err());
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.powershell_bin = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let mut facts = ClaimFactsBuilder::new("claim-powershell-unsupported").build();
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let job = common::wp7::install_ready_builder_claim_with_shell(
+        &connection,
+        &mut facts,
+        "job-powershell-unsupported",
+        "reservation-powershell-unsupported",
+        "budget-powershell-unsupported",
+        head,
+        discovery.clone(),
+        1,
+        None,
+        Shell::PowerShell,
+    )
+    .unwrap();
+
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut doctor_entries = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-powershell-unsupported",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(wrappers.is_empty());
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == DoctorKind::AgentUnavailable
+            && entry.job.as_ref() == Some(&job.r#ref)
+            && entry.detail.contains("shell unsupported")
+            && entry.detail.contains("5.1")
+    }));
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Ready
+    ));
+    assert!(!Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .exists());
+}
+
+#[test]
 fn s11_7_gitlink_baseline_error_is_doctor_and_does_not_spawn() {
     use std::time::{SystemTime, UNIX_EPOCH};
     use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
@@ -1800,6 +2589,7 @@ fn s11_7_crash_during_launch_preparation_resumes_or_reclaims() {
     for point in [
         thala_daemon::crash_point::CrashPoint::LaunchAfterRuntimeDirCreated,
         thala_daemon::crash_point::CrashPoint::LaunchAfterJobHomeCreated,
+        thala_daemon::crash_point::CrashPoint::WorktreeAfterIntent,
         thala_daemon::crash_point::CrashPoint::WorktreeAfterAdd,
         thala_daemon::crash_point::CrashPoint::LaunchAfterSkillsMaterialized,
         thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,

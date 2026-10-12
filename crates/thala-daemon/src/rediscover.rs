@@ -1,6 +1,9 @@
 use std::io;
 
-use thala_domain::job::{inspect_outcome, InspectOutcome, JobRef, RuntimeRecord};
+use thala_domain::job::{
+    inspect_outcome, InspectOutcome, JobRef, RediscoverOutcome, RuntimeRecord,
+};
+use thala_domain::projection::{DoctorEntry, DoctorKind};
 
 use crate::platform::ProcessTreePort;
 
@@ -40,4 +43,47 @@ pub fn record_confirmed_exit(
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
     Ok(true)
+}
+
+/// Apply the daemon-owned effects of one rediscovery decision.
+#[allow(clippy::too_many_arguments)]
+pub fn record_outcome(
+    connection: &rusqlite::Connection,
+    claim: &thala_domain::ids::ClaimId,
+    job: &JobRef,
+    runtime: Option<&RuntimeRecord>,
+    outcome: RediscoverOutcome,
+    inspect: Option<InspectOutcome>,
+    current_instance: &str,
+    doctor_entries: &mut Vec<DoctorEntry>,
+) -> io::Result<()> {
+    match outcome {
+        RediscoverOutcome::Harvestable
+        | RediscoverOutcome::ExitedWithoutTerminal
+        | RediscoverOutcome::ConfirmedAbsent => {
+            let Some(runtime) = runtime else {
+                return Ok(());
+            };
+            let reason = if runtime.envelope.runtime_instance_id == current_instance {
+                "tree_exited"
+            } else {
+                "runtime_instance_changed"
+            };
+            record_confirmed_exit(
+                connection,
+                job,
+                runtime,
+                inspect.unwrap_or(InspectOutcome::Unreadable),
+                reason,
+            )?;
+        }
+        RediscoverOutcome::KeepForDoctor => doctor_entries.push(DoctorEntry {
+            kind: DoctorKind::JobUndetermined,
+            claim: Some(claim.clone()),
+            job: Some(job.clone()),
+            detail: "Launched job process tree cannot be determined safely".to_owned(),
+        }),
+        _ => {}
+    }
+    Ok(())
 }

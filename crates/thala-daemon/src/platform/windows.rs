@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -11,6 +11,8 @@ use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(feature = "test-support")]
 static FAIL_NEXT_REAPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -31,6 +33,63 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 
 use super::windows_job;
 use super::{LaunchError, ProcessTreePort};
+
+static DAEMON_SHUTDOWN_SIGNALS: AtomicU8 = AtomicU8::new(0);
+
+unsafe extern "system" fn daemon_shutdown_control_handler(control_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if control_type != CTRL_C_EVENT && control_type != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    if DAEMON_SHUTDOWN_SIGNALS.fetch_add(1, Ordering::Relaxed) > 0 {
+        // SAFETY: ExitProcess is the required immediate second-signal path; it
+        // does not address or terminate any job process tree.
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
+    1
+}
+
+/// Register Ctrl+C and Ctrl+Break for cooperative daemon shutdown.
+pub fn install_daemon_shutdown_handler() -> io::Result<()> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    DAEMON_SHUTDOWN_SIGNALS.store(0, Ordering::Relaxed);
+    // SAFETY: the callback is static and remains valid for the process lifetime.
+    if unsafe { SetConsoleCtrlHandler(Some(daemon_shutdown_control_handler), 1) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn shutdown_requested() -> bool {
+    DAEMON_SHUTDOWN_SIGNALS.load(Ordering::Acquire) > 0
+}
+
+/// Signal the Core's cooperative stop file. The Core checks it between ticks.
+pub fn write_core_stop_flag(state_dir: &Path) -> io::Result<()> {
+    let path = state_dir.join("core-stop");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(b"stop"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn send_ctrl_break_to_process_group(process_group_id: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    // SAFETY: GenerateConsoleCtrlEvent is given the process-group ID of the
+    // daemon process created specifically for the shutdown integration test.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group_id) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
 
 const KILL_TREE_TERMINATION_EXIT_CODE: u32 = 0xE000_0001;
 

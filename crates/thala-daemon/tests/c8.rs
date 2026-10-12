@@ -229,6 +229,374 @@ fn c8_c_instance_change_with_live_process_is_not_confirmed_absent() {
 }
 
 #[test]
+fn c8_unreadable_process_keeps_worktree_and_reports_doctor() {
+    use thala_domain::job::{JobIsolation, JobState};
+    use thala_domain::projection::DoctorKind;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let claim_facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let stage = claim_facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage))
+        .unwrap();
+    let intent = thala_domain::worktree::worktree_intent_for(
+        &job.r#ref,
+        stage,
+        &job.claim,
+        job.input.ship_candidate_input.as_ref(),
+        &config.paths.worktree_root,
+    );
+    let mut diagnostics = Vec::new();
+    let mut setup_doctor = Vec::new();
+    thala_daemon::worktree::ensure_worktree_created(
+        &config,
+        &connection,
+        &job,
+        &intent,
+        &claim_facts.merge_queue.current_tip,
+        JobIsolation::SameUidOptIn,
+        &mut diagnostics,
+        &mut setup_doctor,
+    )
+    .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(setup_doctor.is_empty(), "{setup_doctor:?}");
+    let worktree_path = std::path::PathBuf::from(&intent.path);
+    assert!(worktree_path.is_dir());
+
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "unreadable-process-epoch",
+        100,
+    )
+    .unwrap();
+    let scenario = std::path::Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_SCENARIO")
+            .expect("fixture has a fake harness scenario"),
+    );
+    let mut launch = common::daemon::prompt_launch(&runtime, scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.agent_model = job.agent_model.clone();
+    launch.runtime_instance_id = instance.runtime_instance_id.clone();
+    let record = RuntimeRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        envelope: thala_domain::job::RuntimeEnvelope {
+            runtime_instance_id: instance.runtime_instance_id.clone(),
+            pid: 40,
+            process_start_time: 41,
+            process_group_id: 40,
+            nonce: launch.nonce,
+        },
+        resolved_agent_model: job.agent_model.clone(),
+        process_tree: thala_domain::job::ProcessTreeRef::ProcessGroup { pgid: 40 },
+        isolation: launch.isolation,
+        launched_unix: 100,
+    };
+    thala_store::write::launch_job(&connection, &job.r#ref, &record.envelope, 100).unwrap();
+
+    let unreadable = RediscoverFacts {
+        job: job.r#ref.clone(),
+        sqlite_state: Some(JobStateKind::Launched),
+        runtime_dir_present: true,
+        launch_present: true,
+        runtime: Some(record.clone()),
+        sqlite_envelope: Some(record.envelope.clone()),
+        terminal_present: false,
+        terminal_parseable: false,
+        inspect: Some(InspectOutcome::Unreadable),
+        nonce_process_found: None,
+        current_runtime_instance_id: instance.runtime_instance_id.clone(),
+        cancel_requested: false,
+    };
+    let outcome = thala_domain::job::rediscover_decision(&unreadable);
+    assert_eq!(outcome, RediscoverOutcome::KeepForDoctor);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::rediscover::record_outcome(
+        &connection,
+        &job.claim,
+        &job.r#ref,
+        Some(&record),
+        outcome,
+        unreadable.inspect,
+        &instance.runtime_instance_id,
+        &mut doctor_entries,
+    )
+    .unwrap();
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == DoctorKind::JobUndetermined
+            && entry.claim.as_ref() == Some(&job.claim)
+            && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    let doctor_snapshot_path =
+        std::path::Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    thala_daemon::envelope_io::write_json_atomic(&doctor_snapshot_path, &doctor_entries).unwrap();
+    let persisted_doctor: Vec<thala_domain::projection::DoctorEntry> =
+        thala_daemon::envelope_io::read_json(doctor_snapshot_path).unwrap();
+    assert!(persisted_doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::JobUndetermined && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    assert!(
+        worktree_path.is_dir(),
+        "unreadable process lost its worktree"
+    );
+    let exit_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exit_count, 0, "Unreadable must not write an exit fact");
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+
+    let exited = RediscoverFacts {
+        inspect: Some(InspectOutcome::Exited),
+        ..unreadable
+    };
+    let outcome = thala_domain::job::rediscover_decision(&exited);
+    assert_eq!(outcome, RediscoverOutcome::ExitedWithoutTerminal);
+    thala_daemon::rediscover::record_outcome(
+        &connection,
+        &job.claim,
+        &job.r#ref,
+        Some(&record),
+        outcome,
+        exited.inspect,
+        &instance.runtime_instance_id,
+        &mut doctor_entries,
+    )
+    .unwrap();
+    let exit_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        exit_count, 1,
+        "only mechanical exit evidence releases the job"
+    );
+}
+
+#[test]
+fn c8_unreadable_job_has_no_manual_release_and_exits_only_mechanically() {
+    use thala_domain::job::{DispatchHoldReason, JobIsolation, JobState};
+    use thala_domain::projection::DoctorKind;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "unreadable-manual-release-epoch",
+        100,
+    )
+    .unwrap();
+    let scenario = std::path::Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_SCENARIO")
+            .expect("fixture has a fake harness scenario"),
+    );
+    let mut launch = common::daemon::prompt_launch(&runtime, scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.agent_model = job.agent_model.clone();
+    launch.runtime_instance_id = instance.runtime_instance_id.clone();
+    let record = RuntimeRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        envelope: thala_domain::job::RuntimeEnvelope {
+            runtime_instance_id: instance.runtime_instance_id.clone(),
+            pid: 40,
+            process_start_time: 41,
+            process_group_id: 40,
+            nonce: launch.nonce,
+        },
+        resolved_agent_model: job.agent_model.clone(),
+        process_tree: thala_domain::job::ProcessTreeRef::ProcessGroup { pgid: 40 },
+        isolation: JobIsolation::SameUidOptIn,
+        launched_unix: 100,
+    };
+    thala_store::write::launch_job(&connection, &job.r#ref, &record.envelope, 100).unwrap();
+
+    let unreadable = RediscoverFacts {
+        job: job.r#ref.clone(),
+        sqlite_state: Some(JobStateKind::Launched),
+        runtime_dir_present: true,
+        launch_present: true,
+        runtime: Some(record.clone()),
+        sqlite_envelope: Some(record.envelope.clone()),
+        terminal_present: false,
+        terminal_parseable: false,
+        inspect: Some(InspectOutcome::Unreadable),
+        nonce_process_found: None,
+        current_runtime_instance_id: instance.runtime_instance_id.clone(),
+        cancel_requested: false,
+    };
+    assert_eq!(
+        thala_domain::job::rediscover_decision(&unreadable),
+        RediscoverOutcome::KeepForDoctor
+    );
+    let mut doctor_entries = Vec::new();
+    thala_daemon::rediscover::record_outcome(
+        &connection,
+        &job.claim,
+        &job.r#ref,
+        Some(&record),
+        RediscoverOutcome::KeepForDoctor,
+        unreadable.inspect,
+        &instance.runtime_instance_id,
+        &mut doctor_entries,
+    )
+    .unwrap();
+
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == DoctorKind::JobUndetermined && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+    assert_eq!(
+        thala_store::facts::load_slot_usage(&connection)
+            .unwrap()
+            .launched_global,
+        1,
+        "unreadable jobs keep consuming their slot"
+    );
+    let facts = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &job.claim,
+        &instance.runtime_instance_id,
+        101,
+    )
+    .unwrap();
+    assert_eq!(
+        thala_domain::job::stage_dispatch_holds(&facts).get(&job.stage),
+        Some(&DispatchHoldReason::ExitUnconfirmed(job.r#ref.clone()))
+    );
+    let exit_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exit_count, 0, "Unreadable has no manual release path");
+}
+
+#[test]
+fn c8_confirm_absent_refused_while_alive() {
+    use thala_domain::job::{JobIsolation, JobState};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "confirm-absent-live-epoch",
+        100,
+    )
+    .unwrap();
+    let scenario = std::path::Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_SCENARIO")
+            .expect("fixture has a fake harness scenario"),
+    );
+    let mut launch = common::daemon::prompt_launch(&runtime, scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.agent_model = job.agent_model.clone();
+    launch.runtime_instance_id = instance.runtime_instance_id.clone();
+    let record = RuntimeRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        envelope: thala_domain::job::RuntimeEnvelope {
+            runtime_instance_id: instance.runtime_instance_id.clone(),
+            pid: 50,
+            process_start_time: 51,
+            process_group_id: 50,
+            nonce: launch.nonce,
+        },
+        resolved_agent_model: job.agent_model.clone(),
+        process_tree: thala_domain::job::ProcessTreeRef::ProcessGroup { pgid: 50 },
+        isolation: JobIsolation::SameUidOptIn,
+        launched_unix: 100,
+    };
+    thala_store::write::launch_job(&connection, &job.r#ref, &record.envelope, 100).unwrap();
+    let alive = RediscoverFacts {
+        job: job.r#ref.clone(),
+        sqlite_state: Some(JobStateKind::Launched),
+        runtime_dir_present: true,
+        launch_present: true,
+        runtime: Some(record.clone()),
+        sqlite_envelope: Some(record.envelope.clone()),
+        terminal_present: false,
+        terminal_parseable: false,
+        inspect: Some(InspectOutcome::Alive),
+        nonce_process_found: Some(true),
+        current_runtime_instance_id: instance.runtime_instance_id.clone(),
+        cancel_requested: false,
+    };
+    let outcome = thala_domain::job::rediscover_decision(&alive);
+    assert_eq!(outcome, RediscoverOutcome::Reattach);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::rediscover::record_outcome(
+        &connection,
+        &job.claim,
+        &job.r#ref,
+        Some(&record),
+        outcome,
+        alive.inspect,
+        &instance.runtime_instance_id,
+        &mut doctor_entries,
+    )
+    .unwrap();
+
+    assert!(doctor_entries.is_empty());
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+    let exit_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exit_count, 0, "a live process is never confirmed absent");
+}
+
+#[test]
 fn c8_c_epoch_change_is_confirmed_absent_rule_only() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let scenario = config

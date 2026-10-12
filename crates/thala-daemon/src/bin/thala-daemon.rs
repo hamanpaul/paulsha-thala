@@ -198,6 +198,11 @@ fn run_wrapper_command() -> io::Result<()> {
 }
 
 fn run_daemon() -> io::Result<()> {
+    #[cfg(unix)]
+    thala_daemon::platform::unix::install_daemon_shutdown_handlers()?;
+    #[cfg(windows)]
+    thala_daemon::platform::windows::install_daemon_shutdown_handler()?;
+
     let config_path = config_path_from_args()?;
     let config = load_config(&config_path)?;
     let environment = process_environment();
@@ -338,7 +343,11 @@ fn run_daemon() -> io::Result<()> {
 
     let mut restart_times = Vec::new();
     let mut core_restarts_exhausted = false;
+    let mut next_core_restart_at = None;
     loop {
+        if shutdown_requested() {
+            break;
+        }
         if monitor
             .as_ref()
             .is_some_and(thread::JoinHandle::is_finished)
@@ -373,10 +382,12 @@ fn run_daemon() -> io::Result<()> {
         if let Some(child) = core.as_mut() {
             if child.try_wait()?.is_some() {
                 core = None;
-                restart_times.push(std::time::Instant::now());
+                let exited_at = std::time::Instant::now();
+                restart_times.push(exited_at);
                 restart_times.retain(|time| time.elapsed() < deadlines.core_restart_window);
                 if restart_times.len() >= 10 {
                     core_restarts_exhausted = true;
+                    next_core_restart_at = None;
                     eprintln!("{} error CoreRestartsExhausted", unix_now());
                 } else {
                     let multiplier = 1_u32 << (restart_times.len() - 1).min(6);
@@ -384,16 +395,15 @@ fn run_daemon() -> io::Result<()> {
                         .core_restart_initial_backoff
                         .saturating_mul(multiplier)
                         .min(deadlines.core_restart_max_backoff);
-                    thread::sleep(delay);
-                    core = Some(spawn_core(
-                        &config,
-                        &config_path,
-                        trust_mode,
-                        &ready.runtime_instance_id,
-                    )?);
+                    next_core_restart_at = Some(exited_at + delay);
                 }
             }
-        } else if !core_restarts_exhausted {
+        }
+        if core.is_none()
+            && !core_restarts_exhausted
+            && next_core_restart_at
+                .map_or(true, |restart_at| std::time::Instant::now() >= restart_at)
+        {
             let core_runtime = Path::new(&config.paths.state_dir).join("core-runtime.json");
             if !thala_daemon::envelope_io::read_json::<ProcessIdentity>(&core_runtime)
                 .is_ok_and(|identity| process_identity_alive(&identity))
@@ -404,6 +414,7 @@ fn run_daemon() -> io::Result<()> {
                     trust_mode,
                     &ready.runtime_instance_id,
                 )?);
+                next_core_restart_at = None;
             }
         }
         if core_restarts_exhausted {
@@ -452,19 +463,58 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
+        if shutdown_requested() {
+            break;
+        }
         thread::sleep(deadlines.loop_interval);
     }
 
     stop.store(true, Ordering::Release);
+    notify_core_shutdown(&config, core.as_mut())?;
     let _ = fs::remove_file(ready_path);
-    if let Some(mut child) = core {
-        let _ = child.kill();
+    if let Some(child) = core.as_mut() {
         let _ = child.wait();
     }
     if let Some(monitor) = monitor {
         monitor
             .join()
             .map_err(|_| io::Error::other("monitor thread panicked"))??;
+    }
+    Ok(())
+}
+
+fn shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        thala_daemon::platform::unix::shutdown_requested()
+    }
+    #[cfg(windows)]
+    {
+        thala_daemon::platform::windows::shutdown_requested()
+    }
+}
+
+fn notify_core_shutdown(
+    config: &DaemonConfig,
+    core: Option<&mut std::process::Child>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+        let pid = core.as_ref().map(|child| child.id()).or_else(|| {
+            thala_daemon::envelope_io::read_json::<ProcessIdentity>(&runtime_path)
+                .ok()
+                .filter(process_identity_alive)
+                .map(|identity| identity.pid)
+        });
+        if let Some(pid) = pid {
+            thala_daemon::platform::unix::send_sigterm(pid)?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = core;
+        thala_daemon::platform::windows::write_core_stop_flag(Path::new(&config.paths.state_dir))?;
     }
     Ok(())
 }
@@ -824,8 +874,8 @@ fn rediscover_uncollected_jobs(
     doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<()> {
     use thala_domain::job::{
-        rediscover_decision, InspectOutcome, JobState, JobStateKind, ProcessTreeRef,
-        RediscoverFacts, RediscoverOutcome, RuntimeEnvelope, RuntimeRecord, TerminalRecord,
+        rediscover_decision, JobState, JobStateKind, ProcessTreeRef, RediscoverFacts,
+        RediscoverOutcome, RuntimeEnvelope, RuntimeRecord, TerminalRecord,
     };
 
     let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
@@ -944,38 +994,27 @@ fn rediscover_uncollected_jobs(
             current_runtime_instance_id: current_instance.to_owned(),
             cancel_requested: cancel_path.is_file(),
         };
-        match rediscover_decision(&facts) {
-            RediscoverOutcome::Harvestable
-            | RediscoverOutcome::ExitedWithoutTerminal
-            | RediscoverOutcome::ConfirmedAbsent => {
-                let Some(record) = facts.runtime.as_ref() else {
-                    continue;
-                };
-                let outcome = facts.inspect.unwrap_or(InspectOutcome::Unreadable);
-                let reason = if record.envelope.runtime_instance_id == current_instance {
-                    "tree_exited"
-                } else {
-                    "runtime_instance_changed"
-                };
-                thala_daemon::rediscover::record_confirmed_exit(
-                    connection, &job.r#ref, record, outcome, reason,
-                )
-                .map_err(store_io)?;
-            }
-            RediscoverOutcome::KeepForDoctor => {
-                eprintln!(
-                    "{} warn JobUndetermined {}@{}",
-                    unix_now(),
-                    job.r#ref.job,
-                    job.r#ref.attempt
-                );
-                doctor_entries.push(thala_domain::projection::DoctorEntry {
-                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
-                    claim: Some(job.claim.clone()),
-                    job: Some(job.r#ref.clone()),
-                    detail: "Launched job process tree cannot be determined safely".to_owned(),
-                });
-            }
+        let outcome = rediscover_decision(&facts);
+        if outcome == RediscoverOutcome::KeepForDoctor {
+            eprintln!(
+                "{} warn JobUndetermined {}@{}",
+                unix_now(),
+                job.r#ref.job,
+                job.r#ref.attempt
+            );
+        }
+        thala_daemon::rediscover::record_outcome(
+            connection,
+            &job.claim,
+            &job.r#ref,
+            facts.runtime.as_ref(),
+            outcome.clone(),
+            facts.inspect,
+            current_instance,
+            doctor_entries,
+        )
+        .map_err(store_io)?;
+        match outcome {
             RediscoverOutcome::Reattach => {}
             RediscoverOutcome::Adopt(_) | RediscoverOutcome::AbandonUnlaunched => {
                 // A launched SQLite row cannot be adopted as a Ready job or abandoned.
@@ -986,6 +1025,10 @@ fn rediscover_uncollected_jobs(
                     job.r#ref.attempt
                 );
             }
+            RediscoverOutcome::Harvestable
+            | RediscoverOutcome::ExitedWithoutTerminal
+            | RediscoverOutcome::ConfirmedAbsent
+            | RediscoverOutcome::KeepForDoctor => {}
             RediscoverOutcome::NoAction => {}
         }
     }

@@ -265,6 +265,182 @@ fn s11_6_same_uid_opt_in_results_marked() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+#[ignore = "executed by the sudo root-mode CI step with SUDO_UID cleared"]
+fn linux_e7_uid_builder_cannot_write_refs_or_worktree_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use thala_domain::job::JobIsolation;
+    use thala_domain::persona::Persona;
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let job = common::worktree::job(Some(common::worktree::expected_build()));
+    let checkout = common::worktree::checkout(&runtime);
+    let target = Path::new(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let intent = common::worktree::intent(&job, &target);
+    let connection = common::worktree::seeded_connection(&job);
+    let mut config = common::daemon_config(&runtime).unwrap();
+    config.persona_uids.insert(
+        Persona::Builder,
+        (common::TEST_JOB_UID, common::TEST_JOB_GID),
+    );
+    config.core_uid = Some((common::TEST_CORE_UID, common::TEST_CORE_GID));
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    thala_daemon::platform::unix::set_owner(&runtime_dir, 0, common::TEST_CORE_GID).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o750)).unwrap();
+    let mut diagnostics = Vec::new();
+    let mut doctor_entries = Vec::new();
+    thala_daemon::worktree::ensure_worktree_created(
+        &config,
+        &connection,
+        &job,
+        &intent,
+        &checkout,
+        JobIsolation::UidSeparated,
+        &mut diagnostics,
+        &mut doctor_entries,
+    )
+    .unwrap();
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(doctor_entries.is_empty(), "{doctor_entries:?}");
+
+    let root_git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&runtime.repo_dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &config.paths.credential_source_home)
+            .env("GIT_CONFIG_GLOBAL", &runtime.empty_git_config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "root Git command {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    root_git(&[
+        "update-ref",
+        "refs/heads/protected-target",
+        checkout.as_ref(),
+    ]);
+    let refs_before = root_git(&["show-ref"]).stdout;
+    let worktrees_before = root_git(&["worktree", "list", "--porcelain"]).stdout;
+    let worktree = target.clone();
+    let git_config = runtime.empty_git_config.clone();
+    let home = Path::new(&config.paths.credential_source_home).to_path_buf();
+    let run_as_job = move |args: Vec<String>| {
+        let worktree = worktree.clone();
+        let git_config = git_config.clone();
+        let home = home.clone();
+        thala_daemon::platform::unix::run_as_uid(
+            common::TEST_JOB_UID,
+            common::TEST_JOB_GID,
+            move || {
+                let output = Command::new("git")
+                    .args(args)
+                    .current_dir(worktree)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", home)
+                    .env("GIT_CONFIG_GLOBAL", git_config)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_ATTR_NOSYSTEM", "1")
+                    .env("LC_ALL", "C")
+                    .output()?;
+                Ok((
+                    output.status.success(),
+                    String::from_utf8_lossy(&output.stdout).into_owned(),
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let commit = checkout.to_string();
+    for args in [
+        vec![
+            "update-ref".to_owned(),
+            "refs/heads/protected-target".to_owned(),
+            commit.clone(),
+        ],
+        vec![
+            "update-ref".to_owned(),
+            "refs/thala/claims/claim-worktree".to_owned(),
+            commit.clone(),
+        ],
+        vec![
+            "update-ref".to_owned(),
+            "refs/thala/candidates/candidate-worktree".to_owned(),
+            commit.clone(),
+        ],
+        vec![
+            "update-ref".to_owned(),
+            "refs/thala/ship/claim-worktree/candidate-worktree".to_owned(),
+            commit.clone(),
+        ],
+        vec![
+            "update-ref".to_owned(),
+            "refs/heads/thala/claim-worktree/build/1".to_owned(),
+            commit.clone(),
+        ],
+        vec![
+            "branch".to_owned(),
+            "builder-unauthorized-branch".to_owned(),
+        ],
+        vec![
+            "worktree".to_owned(),
+            "add".to_owned(),
+            target
+                .join("unauthorized-child")
+                .to_string_lossy()
+                .into_owned(),
+            commit.clone(),
+        ],
+    ] {
+        let (success, _stdout, stderr) = run_as_job(args.clone());
+        assert!(!success, "builder unexpectedly succeeded at {:?}", args);
+        assert!(
+            stderr.contains("Permission denied"),
+            "builder failure was not an access denial for {:?}: {}",
+            args,
+            stderr
+        );
+    }
+    let (commit_success, _stdout, commit_stderr) = run_as_job(vec![
+        "-c".to_owned(),
+        "user.name=Builder".to_owned(),
+        "-c".to_owned(),
+        "user.email=builder@example.invalid".to_owned(),
+        "commit".to_owned(),
+        "--allow-empty".to_owned(),
+        "-m".to_owned(),
+        "detached builder commit".to_owned(),
+    ]);
+    assert!(
+        commit_success,
+        "detached commit must remain available: {}",
+        commit_stderr
+    );
+    assert_eq!(root_git(&["show-ref"]).stdout, refs_before);
+    assert_eq!(
+        root_git(&["worktree", "list", "--porcelain"]).stdout,
+        worktrees_before
+    );
+}
+
+#[test]
 fn s11_6_same_uid_requires_authorization_opt_in_rechecked_at_launch() {
     use std::collections::BTreeMap;
     use thala_domain::agent::HarnessKind;

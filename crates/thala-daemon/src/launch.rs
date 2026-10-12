@@ -3,6 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+#[cfg(windows)]
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -118,6 +120,21 @@ pub fn launch_ready_jobs_with_runtime_timeout(
     let mut refresh = BTreeSet::new();
     let jobs = thala_store::facts::load_launchable_jobs(connection).map_err(store_io)?;
     for job in jobs {
+        if daemon_shutdown_requested() {
+            break;
+        }
+        #[cfg(windows)]
+        if job.shell == thala_domain::job::Shell::PowerShell {
+            if let Err(error) = check_powershell_supported(config) {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("shell unsupported: {error}"),
+                });
+                continue;
+            }
+        }
         let runtime_dir = runtime_directory(config, &job);
         if path_exists_without_following(&runtime_dir)? {
             continue;
@@ -183,6 +200,17 @@ pub fn launch_ready_jobs_with_runtime_timeout(
         }
     }
     Ok(refresh.into_iter().collect())
+}
+
+fn daemon_shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        crate::platform::unix::shutdown_requested()
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::windows::shutdown_requested()
+    }
 }
 
 /// Reconcile Ready rows whose launch preparation was interrupted before the SQLite transition.
@@ -987,6 +1015,36 @@ fn shell_program(
         }
         thala_domain::job::Shell::Bash => resolve_configured_program("bash", config),
     }
+}
+
+#[cfg(windows)]
+fn check_powershell_supported(config: &crate::config::DaemonConfig) -> io::Result<()> {
+    let program = shell_program(config, thala_domain::job::Shell::PowerShell)?;
+    let output = Command::new(&program)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$PSVersionTable.PSVersion.ToString()",
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "PowerShell version query failed for {} with {}; stdout: {}; stderr: {}",
+                program,
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    crate::wrapper::powershell_gate_supported(&version)
+        .map_err(|message| io::Error::new(io::ErrorKind::Unsupported, message))
 }
 
 fn resolve_configured_program(

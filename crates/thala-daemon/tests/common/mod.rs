@@ -7,6 +7,7 @@ pub mod launch_recovery;
 pub mod monitor;
 pub mod skills;
 pub mod worktree;
+pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;

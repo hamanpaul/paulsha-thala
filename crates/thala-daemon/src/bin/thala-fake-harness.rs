@@ -75,6 +75,30 @@ fn run() -> io::Result<i32> {
     }
 
     if launch {
+        if let Some(path) = scenario
+            .get("wait_for_release_file")
+            .and_then(Value::as_str)
+        {
+            let deadline = Instant::now()
+                + Duration::from_millis(
+                    scenario
+                        .get("wait_timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000),
+                );
+            while !Path::new(path).exists() {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "fake harness release file was not created",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    if launch {
         if harness == "codex" {
             if let Some(thread_id) = scenario.get("codex_thread_id").and_then(Value::as_str) {
                 println!("{}", json!({"type":"thread.started","thread_id":thread_id}));

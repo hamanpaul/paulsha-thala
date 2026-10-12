@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -151,6 +152,56 @@ use thala_domain::job::{
 };
 
 use super::{LaunchError, ProcessTreePort};
+
+static DAEMON_SHUTDOWN_SIGNALS: AtomicU8 = AtomicU8::new(0);
+
+extern "C" fn daemon_shutdown_signal_handler(_signal: libc::c_int) {
+    if DAEMON_SHUTDOWN_SIGNALS.fetch_add(1, Ordering::Relaxed) > 0 {
+        // SAFETY: _exit is async-signal-safe and the second signal must bypass
+        // the ordinary shutdown path without touching any job process.
+        unsafe { libc::_exit(0) };
+    }
+}
+
+/// Register the daemon's first-signal shutdown request and second-signal fast exit.
+pub fn install_daemon_shutdown_handlers() -> io::Result<()> {
+    DAEMON_SHUTDOWN_SIGNALS.store(0, Ordering::Relaxed);
+    // SAFETY: sigaction is a plain C struct; zero initializes its optional fields
+    // before the mask, flags, and handler are assigned below.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = daemon_shutdown_signal_handler as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: action.sa_mask is a valid writable signal set.
+    if unsafe { libc::sigemptyset(&mut action.sa_mask) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: action is initialized and remains live for the syscall.
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn shutdown_requested() -> bool {
+    DAEMON_SHUTDOWN_SIGNALS.load(Ordering::Acquire) > 0
+}
+
+/// Ask the identified Core process to stop without touching job process groups.
+pub fn send_sigterm(pid: u32) -> io::Result<()> {
+    // SAFETY: kill receives the positive PID from the daemon's Core identity record.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(())
+    }
+}
 
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and does not dereference pointers.

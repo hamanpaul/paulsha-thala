@@ -650,6 +650,233 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
+    use rusqlite::OptionalExtension;
+    use thala_domain::decision::DecisionOrigin;
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::job::{CancelIntent, CancelReason, ProcessTreeRef};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    configure_harness_sleep(&config, 10_000);
+    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let runtime_instance_id = prepare_test_runtime_instance(&connection);
+    let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &runtime_instance_id,
+        &process_tree,
+    ));
+    wait_for_runtime_file(&runtime, &job);
+    wait_for_fake_harness_start(&config);
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+    let ProcessTreeRef::JobObject { name } = &record.process_tree else {
+        panic!("Windows runtime must persist a named Job Object");
+    };
+    assert_eq!(
+        name,
+        &thala_daemon::platform::windows::job_object_name(&launch),
+        "the new daemon must be able to reconstruct the named object identity"
+    );
+
+    let mut first_daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
+    wait_for_ready(&mut first_daemon.0, &runtime);
+    let intent = CancelIntent {
+        job: job.r#ref.clone(),
+        reason: CancelReason::StaleAttempt,
+        detail: NonEmptyString::new("cancel survives daemon restart").unwrap(),
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    thala_store::write::request_job_cancel(&connection, &intent).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
+    first_daemon.0.kill().unwrap();
+    first_daemon.0.wait().unwrap();
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&process_tree.probe(&record)),
+        thala_domain::job::InspectOutcome::Alive,
+        "job object membership keeps the tree alive after TerminateProcess(daemon)"
+    );
+
+    let mut restarted = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
+    wait_for_ready(&mut restarted.0, &runtime);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let inspect = process_tree.probe(&record);
+        if thala_domain::job::inspect_outcome(&inspect) == thala_domain::job::InspectOutcome::Exited
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restarted daemon did not reopen and cancel Job Object"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    wrappers.0.remove(0).wait().unwrap();
+    let exit_reason_deadline = Instant::now() + Duration::from_secs(5);
+    let reason = loop {
+        let reason: Option<String> = connection
+            .query_row(
+                "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if let Some(reason) = reason {
+            break reason;
+        }
+        assert!(
+            Instant::now() < exit_reason_deadline,
+            "restarted daemon did not persist the process-tree exit"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(reason, "tree_exited");
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    restarted.0.kill().unwrap();
+    restarted.0.wait().unwrap();
+}
+
+#[test]
+fn s11_cancel_after_daemon_restart_uses_durable_identity() {
+    use rusqlite::OptionalExtension;
+    use thala_domain::decision::DecisionOrigin;
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::job::{CancelIntent, CancelReason};
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.tick_interval_ms = 30_000;
+    configure_harness_sleep(&config, 10_000);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    let runtime_instance_id = prepare_test_runtime_instance(&connection);
+    let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &runtime_instance_id,
+        &process_tree,
+    ));
+    wait_for_runtime_file(&runtime, &job);
+    wait_for_fake_harness_start(&config);
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    let mut first = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
+    wait_for_ready(&mut first.0, &runtime);
+    let intent = CancelIntent {
+        job: job.r#ref.clone(),
+        reason: CancelReason::StaleAttempt,
+        detail: NonEmptyString::new("durable cancel restart fixture").unwrap(),
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    thala_store::write::request_job_cancel(&connection, &intent).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    #[cfg(unix)]
+    remove_stale_unix_monitor_endpoint(&config);
+    clear_scenario_delay_after_job_start(&config);
+    config.tick_interval_ms = 10;
+
+    let mut restarted = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
+    wait_for_ready(&mut restarted.0, &runtime);
+    wrappers.0.remove(0).wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let facts = match &record.process_tree {
+            #[cfg(unix)]
+            thala_domain::job::ProcessTreeRef::ProcessGroup { .. } => {
+                thala_daemon::platform::unix::process_tree_port().probe(&record)
+            }
+            #[cfg(windows)]
+            thala_domain::job::ProcessTreeRef::JobObject { .. } => {
+                thala_daemon::platform::windows::process_tree_port().probe(&record)
+            }
+            _ => panic!("runtime process tree kind does not match this platform"),
+        };
+        if thala_domain::job::inspect_outcome(&facts) == thala_domain::job::InspectOutcome::Exited {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restart did not honor durable cancel.json"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let exit_reason = loop {
+        let reason: Option<String> = connection
+            .query_row(
+                "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if let Some(reason) = reason {
+            break reason;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restart did not persist process exit"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(exit_reason, "tree_exited");
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::AlreadyCollected
+    ));
+    restarted.0.kill().unwrap();
+    restarted.0.wait().unwrap();
+}
+
 #[test]
 fn c8_core_singleton_after_daemon_restart() {
     let runtime = common::TestRuntime::new().unwrap();
@@ -804,6 +1031,37 @@ fn s17c_8_windows_boot_epoch_stable_within_boot() {
         first, second,
         "time movement within the same boot cannot change epoch"
     );
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = daemon_config(&runtime);
+    let config_path = runtime.root.path().join("daemon-boot-epoch-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+    command
+        .args(["--config", &config_path.to_string_lossy()])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    for table in &config.harness_tables {
+        let executable = config
+            .harness_executables
+            .get(&table.harness)
+            .expect("fixture config resolves fake harness");
+        command.env(&table.executable_env, executable);
+    }
+    let mut daemon = RunningDaemon(command.spawn().unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    let instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .expect("daemon records its boot epoch before ready");
+    assert_eq!(instance.source, RuntimeInstanceSource::BootEpoch);
+    assert_eq!(instance.epoch, first.to_string());
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
 }
 
 #[cfg(unix)]
@@ -842,4 +1100,317 @@ fn s11_2_monitor_serve_error_is_reported_by_daemon() {
         stderr.contains("monitor endpoint exists and is not a Unix socket"),
         "stderr: {stderr}"
     );
+}
+
+#[test]
+fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let release = runtime.root.path().join("release-fake-harness");
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture scenario is configured");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["wait_for_release_file"] = serde_json::json!(release);
+    scenario["wait_timeout_ms"] = serde_json::json!(10_000);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    config.tick_interval_ms = 20;
+    drop(connection);
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    wait_for_fake_harness_start(&config);
+    let core_runtime = Path::new(&runtime.paths.state_dir).join("core-runtime.json");
+    let first: serde_json::Value =
+        serde_json::from_slice(&fs::read(&core_runtime).unwrap()).unwrap();
+    let first_pid = first["pid"].as_u64().unwrap() as u32;
+    let first_nonce = first["nonce"].as_str().unwrap().to_owned();
+    let restart_deadline = Instant::now() + Duration::from_secs(4);
+    let restarted = loop {
+        let current: serde_json::Value =
+            serde_json::from_slice(&fs::read(&core_runtime).unwrap()).unwrap();
+        if current["nonce"].as_str() != Some(first_nonce.as_str()) {
+            break current;
+        }
+        assert!(Instant::now() < restart_deadline, "Core was not restarted");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let restarted_pid = restarted["pid"].as_u64().unwrap() as u32;
+    let dead_core_deadline = Instant::now() + Duration::from_secs(2);
+    while thala_daemon::platform::process_start_time(restarted_pid).is_ok() {
+        assert!(
+            Instant::now() < dead_core_deadline,
+            "stub Core stayed alive"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(first_pid, restarted_pid);
+    let terminal = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("terminal.json");
+    assert!(
+        !terminal.exists(),
+        "fake harness must remain blocked until explicitly released"
+    );
+
+    let released_at = Instant::now();
+    fs::write(&release, b"release").unwrap();
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    let deadline = released_at + Duration::from_millis(750);
+    loop {
+        let exits: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if exits == 1 {
+            assert!(
+                released_at.elapsed() <= Duration::from_millis(750),
+                "daemon recorded the exit within one tick"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core backoff blocked daemon rediscovery after job exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_s11_2_daemon_sigterm_leaves_jobs_running() {
+    s11_2_daemon_shutdown_leaves_jobs_running();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s11_2_daemon_ctrl_break_leaves_jobs_running() {
+    s11_2_daemon_shutdown_leaves_jobs_running();
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_s11_2_second_shutdown_signal_exits_immediately() {
+    s11_2_second_shutdown_signal_exits_immediately();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_s11_2_second_ctrl_break_exits_immediately() {
+    s11_2_second_shutdown_signal_exits_immediately();
+}
+
+fn s11_2_second_shutdown_signal_exits_immediately() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = daemon_config(&runtime);
+    let mut daemon = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    send_shutdown_signal(&daemon.0).unwrap();
+    let second_signal_at = Instant::now();
+    send_shutdown_signal(&daemon.0).unwrap();
+    let (status, stderr) = wait_for_exit(&mut daemon.0);
+    assert!(status.success(), "daemon stderr: {stderr}");
+    assert!(
+        second_signal_at.elapsed() < Duration::from_secs(2),
+        "second shutdown signal did not exit immediately"
+    );
+}
+
+fn s11_2_daemon_shutdown_leaves_jobs_running() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    configure_harness_sleep(&config, 4_000);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let runtime_instance_id = prepare_test_runtime_instance(&connection);
+    let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &runtime_instance_id,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+
+    let core_stop = Path::new(&runtime.paths.state_dir).join("core-stop");
+    let mut core = spawn_shutdown_core(&core_stop);
+    let core_runtime = serde_json::json!({
+        "pid": core.id(),
+        "process_start_time": wait_for_process_start_time(core.id()),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "runtime_instance_id": runtime_instance_id,
+    });
+    thala_daemon::envelope_io::write_json_atomic(
+        Path::new(&runtime.paths.state_dir).join("core-runtime.json"),
+        &core_runtime,
+    )
+    .unwrap();
+    drop(connection);
+
+    let mut daemon = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    send_shutdown_signal(&daemon.0).unwrap();
+    let (status, stderr) = wait_for_exit(&mut daemon.0);
+    assert!(status.success(), "daemon stderr: {stderr}");
+    assert!(!ready_path.exists(), "ready file is removed on shutdown");
+
+    let core_exit_deadline = Instant::now() + Duration::from_secs(3);
+    while core.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < core_exit_deadline, "Core did not stop");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let process_tree = platform_process_tree();
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&process_tree.probe(&runtime_record)),
+        thala_domain::job::InspectOutcome::Alive,
+        "daemon shutdown leaves the launched job process tree running"
+    );
+
+    let mut restarted = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    wait_for_ready(&mut restarted.0, &runtime);
+    let terminal_path = runtime_dir.join("terminal.json");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !terminal_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "job did not finish after daemon restart"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    loop {
+        let exits: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if exits == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon restart did not record job exit"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    let collected: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(collected, 1, "stub Core collects the completed job once");
+
+    send_shutdown_signal(&restarted.0).unwrap();
+    let (status, stderr) = wait_for_exit(&mut restarted.0);
+    assert!(status.success(), "restarted daemon stderr: {stderr}");
+    wrappers.0.clear();
+}
+
+fn spawn_shutdown_core(stop_file: &Path) -> std::process::Child {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "s11_2_core_shutdown_process_child",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("THALA_TEST_CORE_SHUTDOWN_CHILD", "1")
+        .env("THALA_TEST_CORE_STOP_FILE", stop_file)
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn s11_2_core_shutdown_process_child() {
+    if std::env::var_os("THALA_TEST_CORE_SHUTDOWN_CHILD").is_none() {
+        return;
+    }
+    #[cfg(unix)]
+    thread::sleep(Duration::from_secs(60));
+    #[cfg(windows)]
+    {
+        let stop_file = std::env::var_os("THALA_TEST_CORE_STOP_FILE").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !Path::new(&stop_file).exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Path::new(&stop_file).exists(), "Core stop file was written");
+    }
+}
+
+fn spawn_daemon_for_shutdown(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        common::daemon::spawn_daemon(runtime, config)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let config_path = runtime.root.path().join("daemon-shutdown-config.json");
+        fs::write(&config_path, serde_json::to_vec(config)?)?;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+        command
+            .args(["--config", &config_path.to_string_lossy()])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP)
+            .env_clear()
+            .envs(&config.inherited_env)
+            .env("THALA_RUNTIME_INSTANCE_ID", "ri-wp7-test")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        for table in &config.harness_tables {
+            let executable = config
+                .harness_executables
+                .get(&table.harness)
+                .ok_or_else(|| std::io::Error::other("fake harness is unresolved"))?;
+            command.env(&table.executable_env, executable);
+        }
+        command.spawn()
+    }
+}
+
+fn send_shutdown_signal(daemon: &std::process::Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        thala_daemon::platform::unix::send_sigterm(daemon.id())
+    }
+    #[cfg(windows)]
+    {
+        thala_daemon::platform::windows::send_ctrl_break_to_process_group(daemon.id())
+    }
+}
+
+fn platform_process_tree() -> impl ProcessTreePort {
+    #[cfg(unix)]
+    {
+        thala_daemon::platform::unix::process_tree_port()
+    }
+    #[cfg(windows)]
+    {
+        thala_daemon::platform::windows::process_tree_port()
+    }
 }

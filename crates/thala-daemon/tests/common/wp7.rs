@@ -1,0 +1,268 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use thala_domain::agent::DiscoveryRecord;
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+use thala_domain::facts::ClaimFacts;
+use thala_domain::ids::{BudgetId, BuildId, CommitId, JobId, LedgerEntryId, ReservationId, Seq};
+use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+use thala_domain::persona::Persona;
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+/// Add a uniquely named Ready builder claim to a shared test store for WP7 capacity fixtures.
+#[allow(clippy::too_many_arguments)]
+pub fn install_ready_builder_claim(
+    connection: &thala_store::connection::Connection,
+    facts: &mut ClaimFacts,
+    job_id: &str,
+    reservation_id: &str,
+    budget_id: &str,
+    head: CommitId,
+    discovery: DiscoveryRecord,
+    global_capacity: u32,
+    expected_build: Option<BuildId>,
+) -> io::Result<Job> {
+    install_ready_builder_claim_with_shell(
+        connection,
+        facts,
+        job_id,
+        reservation_id,
+        budget_id,
+        head,
+        discovery,
+        global_capacity,
+        expected_build,
+        Shell::Bash,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_ready_builder_claim_with_shell(
+    connection: &thala_store::connection::Connection,
+    facts: &mut ClaimFacts,
+    job_id: &str,
+    reservation_id: &str,
+    budget_id: &str,
+    head: CommitId,
+    discovery: DiscoveryRecord,
+    global_capacity: u32,
+    expected_build: Option<BuildId>,
+    shell: Shell,
+) -> io::Result<Job> {
+    let mut sequence_seed = 2_166_136_261_u64;
+    for byte in facts.claim.id.as_ref().bytes() {
+        sequence_seed = (sequence_seed ^ u64::from(byte)).wrapping_mul(16_777_619);
+    }
+    let observed_seq = Seq(sequence_seed % 1_000_000 + 10);
+    facts.observed_seq = observed_seq;
+    let prior_snapshots = std::mem::take(&mut facts.snapshots);
+    for (index, (kind, snapshot)) in prior_snapshots.into_iter().enumerate() {
+        facts.snapshots.insert(
+            kind,
+            Snapshot::new(kind, Seq(observed_seq.0 + index as u64 + 1), snapshot.body)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+        );
+    }
+    let stage = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| {
+            plan.stages
+                .iter()
+                .find(|stage| stage.id.as_ref() == "build")
+        })
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "builder stage is missing"))?;
+    let skill_list = facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::SkillList(list) => Some(list.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "skill list is missing"))?;
+    facts.merge_queue.current_tip = head.clone();
+    facts.authorization.same_uid_opt_in = true;
+    facts.authorization.max_concurrent_jobs_global = global_capacity;
+    if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::GitTargetTip).cloned() {
+        let SnapshotBody::GitTargetTip(mut tip) = snapshot.body else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "target tip has wrong body",
+            ));
+        };
+        tip.commit = head;
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(tip),
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+        );
+    }
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            facts.observed_seq,
+            SnapshotBody::AgentCapability {
+                available: discovery
+                    .available_models
+                    .iter()
+                    .map(|model| thala_domain::authorization::AgentModel {
+                        harness: "codex".into(),
+                        model: model.clone(),
+                    })
+                    .collect(),
+                discovered: vec![discovery],
+            },
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    );
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "codex model is not allowed"))?;
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from(job_id),
+            attempt: 1,
+        },
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Builder,
+        agent_model: model,
+        shell,
+        stage_contract_digest: stage.contract_digest(),
+        input: InputManifest {
+            skill_list_digest: skill_list.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build,
+        },
+        reservation: ReservationId::from(reservation_id),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let budget = Budget::new(
+        BudgetId::from(budget_id),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(4),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    facts.budgets.push(budget.clone());
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from(format!("{budget_id}-estimate")),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from(format!("{budget_id}-reserve")),
+            budget: budget.id,
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 2),
+        },
+    ]);
+    facts.jobs.push(job.clone());
+    thala_testkit::builders::write_claim_facts_fixture(connection, facts)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(job)
+}
+
+/// Add an open claim and reservation budget without dispatching a job.
+pub fn install_capacity_claim(
+    connection: &thala_store::connection::Connection,
+    facts: &mut ClaimFacts,
+    head: CommitId,
+    discovery: DiscoveryRecord,
+    global_capacity: u32,
+    budget_id: &str,
+) -> io::Result<()> {
+    let mut sequence_seed = 2_166_136_261_u64;
+    for byte in facts.claim.id.as_ref().bytes() {
+        sequence_seed = (sequence_seed ^ u64::from(byte)).wrapping_mul(16_777_619);
+    }
+    let observed_seq = Seq(sequence_seed % 1_000_000 + 10);
+    facts.observed_seq = observed_seq;
+    let prior_snapshots = std::mem::take(&mut facts.snapshots);
+    for (index, (kind, snapshot)) in prior_snapshots.into_iter().enumerate() {
+        facts.snapshots.insert(
+            kind,
+            Snapshot::new(kind, Seq(observed_seq.0 + index as u64 + 1), snapshot.body)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+        );
+    }
+    facts.merge_queue.current_tip = head.clone();
+    facts.authorization.same_uid_opt_in = true;
+    facts.authorization.max_concurrent_jobs_global = global_capacity;
+    if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::GitTargetTip).cloned() {
+        let SnapshotBody::GitTargetTip(mut tip) = snapshot.body else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "target tip has wrong body",
+            ));
+        };
+        tip.commit = head;
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(tip),
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+        );
+    }
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            facts.observed_seq,
+            SnapshotBody::AgentCapability {
+                available: discovery
+                    .available_models
+                    .iter()
+                    .map(|model| thala_domain::authorization::AgentModel {
+                        harness: "codex".into(),
+                        model: model.clone(),
+                    })
+                    .collect(),
+                discovered: vec![discovery],
+            },
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    );
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from(budget_id),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(4),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    );
+    thala_testkit::builders::write_claim_facts_fixture(connection, facts)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(())
+}

@@ -26,6 +26,81 @@ enum TrustMode {
     Observe,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DaemonDeadlines {
+    runtime_record_timeout: Duration,
+    core_restart_window: Duration,
+    core_restart_initial_backoff: Duration,
+    core_restart_max_backoff: Duration,
+    loop_interval: Duration,
+}
+
+impl DaemonDeadlines {
+    fn production(tick_interval_ms: u64) -> Self {
+        Self {
+            runtime_record_timeout: Duration::from_secs(10),
+            core_restart_window: Duration::from_secs(30),
+            core_restart_initial_backoff: Duration::from_secs(1),
+            core_restart_max_backoff: Duration::from_secs(60),
+            loop_interval: Duration::from_millis(tick_interval_ms.max(10)),
+        }
+    }
+
+    fn for_config(config: &DaemonConfig) -> io::Result<Self> {
+        let deadlines = Self::production(config.tick_interval_ms);
+        #[cfg(feature = "test-support")]
+        let deadlines = {
+            let mut deadlines = deadlines;
+            deadlines.runtime_record_timeout = test_deadline(
+                "THALA_TEST_RUNTIME_JSON_TIMEOUT_MS",
+                deadlines.runtime_record_timeout,
+            )?;
+            deadlines.core_restart_window = test_deadline(
+                "THALA_TEST_CORE_RESTART_WINDOW_MS",
+                deadlines.core_restart_window,
+            )?;
+            deadlines.core_restart_initial_backoff = test_deadline(
+                "THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS",
+                deadlines.core_restart_initial_backoff,
+            )?;
+            deadlines.core_restart_max_backoff = test_deadline(
+                "THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS",
+                deadlines.core_restart_max_backoff,
+            )?;
+            deadlines.loop_interval = test_deadline(
+                "THALA_TEST_DAEMON_TICK_INTERVAL_MS",
+                deadlines.loop_interval,
+            )?;
+            if deadlines.core_restart_max_backoff < deadlines.core_restart_initial_backoff {
+                return Err(invalid_input(
+                    "test Core restart max backoff must be at least its initial backoff",
+                ));
+            }
+            deadlines
+        };
+        Ok(deadlines)
+    }
+}
+
+#[cfg(feature = "test-support")]
+fn test_deadline(name: &str, production: Duration) -> io::Result<Duration> {
+    match std::env::var(name) {
+        Ok(value) => {
+            let millis = value.parse::<u64>().map_err(|_| {
+                invalid_input(format!(
+                    "{name} must be a positive integer number of milliseconds"
+                ))
+            })?;
+            if millis == 0 {
+                return Err(invalid_input(format!("{name} must be greater than zero")));
+            }
+            Ok(Duration::from_millis(millis))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(production),
+        Err(error) => Err(invalid_input(format!("cannot read {name}: {error}"))),
+    }
+}
+
 impl TrustMode {
     fn isolation(self) -> Option<JobIsolation> {
         match self {
@@ -131,6 +206,7 @@ fn run_daemon() -> io::Result<()> {
         harness_executables: executables,
         ..config
     };
+    let deadlines = DaemonDeadlines::for_config(&config)?;
 
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
     let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
@@ -261,6 +337,7 @@ fn run_daemon() -> io::Result<()> {
     })?;
 
     let mut restart_times = Vec::new();
+    let mut core_restarts_exhausted = false;
     loop {
         if monitor
             .as_ref()
@@ -297,31 +374,26 @@ fn run_daemon() -> io::Result<()> {
             if child.try_wait()?.is_some() {
                 core = None;
                 restart_times.push(std::time::Instant::now());
-                restart_times.retain(|time| time.elapsed() < Duration::from_secs(30));
+                restart_times.retain(|time| time.elapsed() < deadlines.core_restart_window);
                 if restart_times.len() >= 10 {
+                    core_restarts_exhausted = true;
                     eprintln!("{} error CoreRestartsExhausted", unix_now());
-                    doctor_entries.push(thala_domain::projection::DoctorEntry {
-                        kind: thala_domain::projection::DoctorKind::CoreRestartsExhausted,
-                        claim: None,
-                        job: None,
-                        detail: "Core exceeded the restart limit".to_owned(),
-                    });
-                    write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
-                    break;
+                } else {
+                    let multiplier = 1_u32 << (restart_times.len() - 1).min(6);
+                    let delay = deadlines
+                        .core_restart_initial_backoff
+                        .saturating_mul(multiplier)
+                        .min(deadlines.core_restart_max_backoff);
+                    thread::sleep(delay);
+                    core = Some(spawn_core(
+                        &config,
+                        &config_path,
+                        trust_mode,
+                        &ready.runtime_instance_id,
+                    )?);
                 }
-                let delay = 1_u64
-                    .checked_shl((restart_times.len() - 1).min(6) as u32)
-                    .unwrap_or(60)
-                    .min(60);
-                thread::sleep(Duration::from_secs(delay));
-                core = Some(spawn_core(
-                    &config,
-                    &config_path,
-                    trust_mode,
-                    &ready.runtime_instance_id,
-                )?);
             }
-        } else {
+        } else if !core_restarts_exhausted {
             let core_runtime = Path::new(&config.paths.state_dir).join("core-runtime.json");
             if !thala_daemon::envelope_io::read_json::<ProcessIdentity>(&core_runtime)
                 .is_ok_and(|identity| process_identity_alive(&identity))
@@ -334,10 +406,18 @@ fn run_daemon() -> io::Result<()> {
                 )?);
             }
         }
+        if core_restarts_exhausted {
+            doctor_entries.push(thala_domain::projection::DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::CoreRestartsExhausted,
+                claim: None,
+                job: None,
+                detail: "Core exceeded the restart limit".to_owned(),
+            });
+        }
         if !launch_enabled {
             // The old runtime identity remains authoritative while the epoch gate is closed.
         } else if let Some(isolation) = trust_mode.isolation() {
-            let refresh = thala_daemon::launch::launch_ready_jobs(
+            let refresh = thala_daemon::launch::launch_ready_jobs_with_runtime_timeout(
                 &config,
                 &connection,
                 &runtime_instance.runtime_instance_id,
@@ -346,6 +426,7 @@ fn run_daemon() -> io::Result<()> {
                 &mut doctor_entries,
                 &mut wrapper_children,
                 &process_tree,
+                deadlines.runtime_record_timeout,
             )?;
             for harness in refresh {
                 if !pending_discovery.insert(harness) {
@@ -371,7 +452,7 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
-        thread::sleep(Duration::from_millis(config.tick_interval_ms.max(10)));
+        thread::sleep(deadlines.loop_interval);
     }
 
     stop.store(true, Ordering::Release);
@@ -1038,7 +1119,23 @@ fn spawn_core(
             .ok_or_else(|| invalid_data("core_uid is required"))?;
         command.uid(uid).gid(gid);
     }
-    command.spawn()
+    let mut child = command.spawn()?;
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
+    let identity = ProcessIdentity {
+        pid: child.id(),
+        process_start_time: process_start_time(child.id())?,
+        nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
+        runtime_instance_id: Some(instance.to_owned()),
+        process_group_id: None,
+    };
+    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    if let Err(error) = thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
 }
 
 fn wait_for_monitor(
@@ -1149,11 +1246,43 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_crash_point, runtime_epoch_from, write_daemon_ready, DaemonReady};
+    use super::{
+        parse_crash_point, runtime_epoch_from, write_daemon_ready, DaemonDeadlines, DaemonReady,
+    };
     use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
+
+    #[test]
+    fn s11_7_daemon_deadlines_pin_production_timeout_and_backoff_values() {
+        let deadlines = DaemonDeadlines::production(25);
+        assert_eq!(
+            deadlines.runtime_record_timeout,
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            deadlines.core_restart_window,
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            deadlines.core_restart_initial_backoff,
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            deadlines.core_restart_max_backoff,
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            deadlines.loop_interval,
+            std::time::Duration::from_millis(25)
+        );
+        assert_eq!(
+            DaemonDeadlines::production(1).loop_interval,
+            std::time::Duration::from_millis(10),
+            "production loop keeps its 10 ms lower bound"
+        );
+    }
 
     #[test]
     fn s17c_8_injected_runtime_instance_overrides_boot_epoch() {

@@ -349,7 +349,7 @@ fn s11_7_runtime_json_timeout_never_kills_live_wrapper() {
 }
 
 #[test]
-fn s11_7_spawned_before_launched_window_never_redispatches_stage() {
+fn s11_7_synthetic_spawned_before_launched_window_never_redispatches_stage() {
     use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
     use thala_domain::ids::{LedgerEntryId, ReservationId, Seq};
     use thala_domain::job::JobState;
@@ -427,8 +427,147 @@ fn s11_7_spawned_before_launched_window_never_redispatches_stage() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn s11_7_crash_after_launch_json_relaunches_once() {
+fn s11_7_spawned_before_launched_window_never_redispatches_stage() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::{LedgerEntryId, ReservationId, Seq};
+    use thala_domain::job::{JobState, LaunchRecord};
+    use thala_store::write::DispatchRecord;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture injects a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["sleep_secs"] = serde_json::json!(20);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == thala_domain::agent::HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let status = common::launch_recovery::crash_launch_subprocess_with_real_wrapper(
+        &runtime,
+        &config,
+        &discovery,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn,
+    )
+    .unwrap();
+    assert!(
+        !status.success(),
+        "launch subprocess did not abort after spawn"
+    );
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch: LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+    let cleanup = RunningNonceCleanup(launch.clone());
+    let exec_count = Path::new(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
+
+    #[cfg(unix)]
+    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    #[cfg(windows)]
+    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if process_tree.nonce_process_exists(&launch.nonce, &launch) == Some(true)
+            && exec_count.is_file()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "spawned fake wrapper did not remain live"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let executions = fs::read_to_string(exec_count).unwrap();
+    assert_eq!(executions.lines().count(), 1, "fake harness must run once");
+
+    // Minimal Core supersedes the changed binding. The pending-launch marker and real process
+    // keep the stage occupied until daemon rediscovery can mechanically stop that wrapper.
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let budget = facts
+        .budgets
+        .iter()
+        .find(|budget| budget.owner == thala_domain::budget::BudgetOwner::Claim(job.claim.clone()))
+        .expect("fixture claim budget");
+    let mut next_job = job.clone();
+    next_job.r#ref.job = "job-wp7-next-attempt".into();
+    next_job.r#ref.attempt += 1;
+    next_job.reservation = ReservationId::from("reservation-wp7-next-attempt");
+    next_job.state = JobState::Ready;
+    next_job.last_runtime_envelope = None;
+    next_job.current = true;
+    let entry = |suffix: &str, kind| LedgerEntry {
+        id: LedgerEntryId::from(format!("{suffix}-wp7-next-attempt")),
+        budget: budget.id.clone(),
+        reservation: next_job.reservation.clone(),
+        kind,
+        amount: Units(1),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    let contender = DispatchRecord {
+        job: next_job.clone(),
+        estimate: entry("estimate", LedgerKind::Estimate),
+        reserve: entry("reserve", LedgerKind::Reserve),
+    };
+    let held = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &job.claim,
+        &launch.runtime_instance_id,
+        1_800_000_002,
+    )
+    .unwrap();
+    assert_eq!(
+        thala_domain::job::stage_dispatch_holds(&held).get(&job.stage),
+        Some(&thala_domain::job::DispatchHoldReason::ExitUnconfirmed(
+            job.r#ref.clone()
+        ))
+    );
+    assert_eq!(
+        thala_store::write::dispatch_job(&connection, &contender, 8, 1_800_000_002).unwrap(),
+        thala_store::write::DispatchOutcome::StageOccupied
+    );
+    assert_eq!(
+        process_tree.nonce_process_exists(&launch.nonce, &launch),
+        Some(true)
+    );
+    drop(cleanup);
+}
+
+#[cfg(unix)]
+struct RunningNonceCleanup(thala_domain::job::LaunchRecord);
+
+#[cfg(unix)]
+impl Drop for RunningNonceCleanup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let process_tree = thala_daemon::platform::unix::process_tree_port();
+        #[cfg(windows)]
+        let process_tree = thala_daemon::platform::windows::process_tree_port();
+        let _ = process_tree.kill_by_nonce(&self.0, 1);
+    }
+}
+
+#[test]
+fn s11_7_synthetic_crash_after_launch_json_recovery() {
     use std::collections::BTreeMap;
     use thala_domain::agent::HarnessKind;
     use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -496,7 +635,92 @@ fn s11_7_crash_after_launch_json_relaunches_once() {
 }
 
 #[test]
+fn s11_7_crash_after_launch_json_relaunches_once() {
+    use std::collections::BTreeMap;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let status = common::launch_recovery::crash_launch_subprocess(
+        &runtime,
+        &config,
+        &discovery,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchJson,
+    )
+    .unwrap();
+    assert!(
+        !status.success(),
+        "launch subprocess must abort after launch.json"
+    );
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let recovery = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-launch-crash",
+        &mut doctor_entries,
+        &recovery,
+    )
+    .unwrap();
+    assert!(doctor_entries.is_empty());
+    assert!(
+        !runtime_dir.exists(),
+        "unspawned launch is isolated before retry"
+    );
+
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-launch-crash",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 1);
+    for mut wrapper in wrappers {
+        let _ = wrapper.wait();
+    }
+    let count_path = config
+        .inherited_env
+        .get("THALA_FAKE_EXEC_COUNT")
+        .map(Path::new)
+        .unwrap();
+    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+}
+
+#[test]
 fn s11_7_crash_after_spawn_adopts_running_wrapper() {
+    assert_real_launch_crash_is_adopted(thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn);
+}
+
+#[test]
+fn s11_7_crash_after_runtime_json_before_sqlite() {
+    assert_real_launch_crash_is_adopted(
+        thala_daemon::crash_point::CrashPoint::LaunchAfterRuntimeObservedBeforeSqlite,
+    );
+}
+
+#[test]
+fn s11_7_synthetic_crash_after_spawn_recovery() {
     let (runtime, config, connection, job, runtime_record) = ready_runtime_fixture();
     let mut doctor_entries = Vec::new();
     thala_daemon::launch::rediscover_ready_jobs(
@@ -522,7 +746,7 @@ fn s11_7_crash_after_spawn_adopts_running_wrapper() {
 }
 
 #[test]
-fn s11_7_crash_after_runtime_json_before_sqlite() {
+fn s11_7_synthetic_crash_after_runtime_json_recovery() {
     let (_runtime, config, connection, job, runtime_record) = ready_runtime_fixture();
     thala_daemon::launch::rediscover_ready_jobs(
         &config,
@@ -538,6 +762,94 @@ fn s11_7_crash_after_runtime_json_before_sqlite() {
         .find(|candidate| candidate.r#ref == job.r#ref)
         .unwrap();
     assert_eq!(recovered.state, JobState::Launched(runtime_record.envelope));
+}
+
+fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPoint) {
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario_path = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["sleep_ms"] = serde_json::json!(2_500);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let status =
+        common::launch_recovery::crash_launch_subprocess(&runtime, &config, &discovery, point)
+            .unwrap();
+    assert!(
+        !status.success(),
+        "launch subprocess did not abort at {point:?}"
+    );
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_path = runtime_dir.join("runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runtime_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "wrapper did not write runtime.json"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+
+    #[cfg(unix)]
+    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    #[cfg(windows)]
+    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    assert_eq!(
+        thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record),
+        thala_domain::job::InspectOutcome::Alive,
+        "the wrapper must remain live across the launcher's abort"
+    );
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-launch-crash",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert!(doctor_entries.is_empty());
+    let adopted = thala_store::facts::load_jobs(&connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .unwrap();
+    assert!(matches!(adopted.state, JobState::Launched(_)));
+    let terminal_path = runtime_dir.join("terminal.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !terminal_path.is_file() {
+        assert!(Instant::now() < deadline, "adopted wrapper did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let count_path = Path::new(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
+    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    assert_eq!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::AlreadyCollected
+    );
 }
 
 #[test]
@@ -581,6 +893,23 @@ fn s11_7_adopt_after_job_already_finished() {
         .unwrap();
     assert_eq!(recovered.state, JobState::Launched(runtime_record.envelope));
     assert!(runtime_dir.join("terminal.json").is_file());
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Terminal { .. }
+    ));
+    assert_eq!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::AlreadyCollected
+    );
 }
 
 fn ready_runtime_fixture() -> (

@@ -19,6 +19,8 @@ use thala_domain::job::{
 use thala_domain::plan::{Stage, StageInput, StageOutput};
 use thala_domain::projection::DoctorEntry;
 
+const RUNTIME_RECORD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Build the process argv from the selected command table and the executable resolved by bin
 /// main. The executable is kept in argv[0] so the wrapper can spawn it without PATH lookup.
 pub fn harness_launch_argv(
@@ -83,6 +85,33 @@ pub fn launch_ready_jobs(
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
 ) -> io::Result<Vec<HarnessKind>> {
+    launch_ready_jobs_with_runtime_timeout(
+        config,
+        connection,
+        runtime_instance_id,
+        isolation,
+        discoveries,
+        doctor_entries,
+        wrappers,
+        process_tree,
+        RUNTIME_RECORD_TIMEOUT,
+    )
+}
+
+/// Variant used by daemon main to inject the grouped runtime-record deadline in test-support
+/// builds. Production callers should use `launch_ready_jobs`, which pins the ten-second value.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ready_jobs_with_runtime_timeout(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    runtime_instance_id: &str,
+    isolation: Option<JobIsolation>,
+    discoveries: &BTreeMap<HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    wrappers: &mut Vec<Child>,
+    process_tree: &dyn ProcessTreePort,
+    runtime_record_timeout: Duration,
+) -> io::Result<Vec<HarnessKind>> {
     let Some(isolation) = isolation else {
         return Ok(Vec::new());
     };
@@ -145,6 +174,7 @@ pub fn launch_ready_jobs(
             doctor_entries,
             wrappers,
             process_tree,
+            runtime_record_timeout,
         ) {
             eprintln!(
                 "launch failed for {}@{}: {error}",
@@ -393,6 +423,7 @@ fn launch_one(
     doctor_entries: &mut Vec<DoctorEntry>,
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
+    runtime_record_timeout: Duration,
 ) -> io::Result<()> {
     let runtime_dir = runtime_directory(config, job);
     let job_home = Path::new(&config.paths.job_home_root)
@@ -413,6 +444,7 @@ fn launch_one(
         doctor_entries,
         wrappers,
         process_tree,
+        runtime_record_timeout,
     );
     if result.is_err() && !runtime_dir.join("launch.json").exists() {
         let _ = isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount]);
@@ -433,6 +465,7 @@ fn launch_one_inner(
     doctor_entries: &mut Vec<DoctorEntry>,
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
+    runtime_record_timeout: Duration,
 ) -> io::Result<()> {
     let stage = initial_facts
         .plan
@@ -712,8 +745,22 @@ fn launch_one_inner(
         unix_now(),
     )
     .map_err(store_io)?;
+    let Some(refreshed_job) = refreshed_facts
+        .jobs
+        .iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+    else {
+        thala_store::write::record_launch_refusals(
+            connection,
+            &job.r#ref,
+            &[thala_domain::job::LaunchRefusal::JobNotCurrent],
+        )
+        .map_err(store_io)?;
+        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        return Ok(());
+    };
     let refreshed_recheck = thala_domain::agent::launch_recheck_for(
-        job,
+        refreshed_job,
         &refreshed_facts,
         reservation_is_open(&refreshed_facts, job),
         receipt.all_match,
@@ -758,7 +805,7 @@ fn launch_one_inner(
     let runtime_result = wait_for_spawned_wrapper_runtime(
         &mut child,
         &runtime_dir.join("runtime.json"),
-        Duration::from_secs(10),
+        runtime_record_timeout,
     );
     wrappers.push(child);
     let runtime = match runtime_result {

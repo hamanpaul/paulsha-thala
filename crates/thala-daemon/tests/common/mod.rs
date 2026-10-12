@@ -624,10 +624,7 @@ impl TestRuntime {
                 root_path.file_name().unwrap_or_default().to_string_lossy()
             )
         } else {
-            root_path
-                .join("monitor.sock")
-                .to_string_lossy()
-                .into_owned()
+            state.join("monitor.sock").to_string_lossy().into_owned()
         };
 
         let paths = RuntimePaths {

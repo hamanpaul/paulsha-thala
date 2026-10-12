@@ -2,10 +2,12 @@
 
 mod common;
 
-use std::process::Child;
+use std::io::Read;
+use std::process::{Child, Command};
 use thala_daemon::platform::{LaunchError, ProcessTreePort};
 use thala_domain::job::{
-    InspectOutcome, JobStateKind, ProcessFacts, RediscoverFacts, RediscoverOutcome, RuntimeRecord,
+    InspectOutcome, JobStateKind, ProcessFacts, RediscoverFacts, RediscoverOutcome,
+    RuntimeInstanceSource, RuntimeRecord,
 };
 
 struct Probe(ProcessFacts);
@@ -110,17 +112,25 @@ fn s11_7_restart_rediscovery_reattaches_live_job_without_exit_fact() {
 }
 
 #[test]
-fn s11_7_runtime_instance_change_is_held_until_tree_is_mechanically_absent() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let scenario = runtime
-        .write_scenario(&serde_json::json!({"paid_call": false}))
-        .unwrap();
-    let launch = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+fn c8_c_instance_change_with_live_process_is_not_confirmed_absent() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture injects a fake harness scenario");
+    let launch = common::daemon::prompt_launch(&runtime, std::path::Path::new(scenario)).unwrap();
+    let old_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "previous-epoch",
+        100,
+    )
+    .unwrap();
     let record = RuntimeRecord {
         format_version: 1,
         job: launch.job.clone(),
         envelope: thala_domain::job::RuntimeEnvelope {
-            runtime_instance_id: "previous-instance".into(),
+            runtime_instance_id: old_instance.runtime_instance_id.clone(),
             pid: 41,
             process_start_time: 42,
             process_group_id: 41,
@@ -131,6 +141,7 @@ fn s11_7_runtime_instance_change_is_held_until_tree_is_mechanically_absent() {
         isolation: launch.isolation,
         launched_unix: 100,
     };
+    thala_store::write::launch_job(&connection, &job.r#ref, &record.envelope, 100).unwrap();
 
     let alive = thala_daemon::rediscover::inspect_runtime(&Probe(alive_facts()), &record);
     assert_eq!(alive, InspectOutcome::Alive);
@@ -140,17 +151,34 @@ fn s11_7_runtime_instance_change_is_held_until_tree_is_mechanically_absent() {
         runtime_dir_present: true,
         launch_present: true,
         runtime: Some(record.clone()),
-        sqlite_envelope: None,
+        sqlite_envelope: Some(record.envelope.clone()),
         terminal_present: false,
         terminal_parseable: false,
         inspect: Some(alive),
         nonce_process_found: None,
-        current_runtime_instance_id: "current-instance".into(),
+        current_runtime_instance_id: "current-epoch-instance".into(),
         cancel_requested: false,
     };
     assert_eq!(
         thala_domain::job::rediscover_decision(&live_facts),
         RediscoverOutcome::KeepForDoctor
+    );
+    assert!(
+        thala_store::write::record_runtime_instance(
+            &connection,
+            RuntimeInstanceSource::Injected,
+            "current-epoch",
+            101,
+        )
+        .is_err(),
+        "a live old-epoch process must keep the runtime-instance gate closed"
+    );
+    assert_eq!(
+        thala_store::facts::load_runtime_instance(&connection)
+            .unwrap()
+            .unwrap()
+            .runtime_instance_id,
+        old_instance.runtime_instance_id
     );
     let confirmed_absent = RediscoverFacts {
         inspect: Some(InspectOutcome::Exited),
@@ -160,6 +188,32 @@ fn s11_7_runtime_instance_change_is_held_until_tree_is_mechanically_absent() {
         thala_domain::job::rediscover_decision(&confirmed_absent),
         RediscoverOutcome::ConfirmedAbsent
     );
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &record.envelope.runtime_instance_id,
+        "runtime_instance_changed",
+    )
+    .unwrap();
+    let new_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "current-epoch",
+        102,
+    )
+    .unwrap();
+    assert_ne!(
+        new_instance.runtime_instance_id,
+        old_instance.runtime_instance_id
+    );
+    let exit_reason: String = connection
+        .query_row(
+            "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(exit_reason, "runtime_instance_changed");
 
     let unreadable = thala_daemon::rediscover::inspect_runtime(
         &Probe(ProcessFacts {
@@ -172,4 +226,329 @@ fn s11_7_runtime_instance_change_is_held_until_tree_is_mechanically_absent() {
         &record,
     );
     assert_eq!(unreadable, InspectOutcome::Unreadable);
+}
+
+#[test]
+fn c8_c_epoch_change_is_confirmed_absent_rule_only() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture injects a fake harness scenario");
+    let launch = common::daemon::prompt_launch(&runtime, std::path::Path::new(scenario)).unwrap();
+    let old_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "epoch-before-restart",
+        100,
+    )
+    .unwrap();
+    let record = RuntimeRecord {
+        format_version: 1,
+        job: launch.job.clone(),
+        envelope: thala_domain::job::RuntimeEnvelope {
+            runtime_instance_id: old_instance.runtime_instance_id.clone(),
+            pid: 51,
+            process_start_time: 52,
+            process_group_id: 51,
+            nonce: launch.nonce.clone(),
+        },
+        resolved_agent_model: launch.agent_model,
+        process_tree: thala_domain::job::ProcessTreeRef::ProcessGroup { pgid: 51 },
+        isolation: launch.isolation,
+        launched_unix: 100,
+    };
+    thala_store::write::launch_job(&connection, &job.r#ref, &record.envelope, 100).unwrap();
+    let facts = RediscoverFacts {
+        job: job.r#ref.clone(),
+        sqlite_state: Some(JobStateKind::Launched),
+        runtime_dir_present: true,
+        launch_present: true,
+        runtime: Some(record.clone()),
+        sqlite_envelope: Some(record.envelope.clone()),
+        terminal_present: false,
+        terminal_parseable: false,
+        inspect: Some(InspectOutcome::Exited),
+        nonce_process_found: None,
+        current_runtime_instance_id: "new-epoch-instance".into(),
+        cancel_requested: false,
+    };
+
+    assert_eq!(
+        thala_domain::job::rediscover_decision(&facts),
+        RediscoverOutcome::ConfirmedAbsent
+    );
+    assert!(
+        thala_store::write::record_runtime_instance(
+            &connection,
+            RuntimeInstanceSource::Injected,
+            "epoch-after-restart",
+            101,
+        )
+        .is_err(),
+        "epoch change must wait for the daemon's durable exit observation"
+    );
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &record.envelope.runtime_instance_id,
+        "runtime_instance_changed",
+    )
+    .unwrap();
+    let current = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "epoch-after-restart",
+        102,
+    )
+    .unwrap();
+    assert_ne!(
+        current.runtime_instance_id,
+        old_instance.runtime_instance_id
+    );
+}
+
+#[test]
+fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp7-test",
+        1_800_000_000,
+    )
+    .unwrap();
+    config.paths.monitor_endpoint = std::path::Path::new(&config.paths.state_dir)
+        .join("monitor.sock")
+        .to_string_lossy()
+        .into_owned();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture injects a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(scenario_path).unwrap()).unwrap();
+    scenario["sleep_ms"] = serde_json::json!(1_500);
+    std::fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut first_core = RunningFakeCore(spawn_fake_core());
+    let core_start_time = wait_for_process_start_time(first_core.0.id());
+    let core_identity = serde_json::json!({
+        "pid": first_core.0.id(),
+        "process_start_time": core_start_time,
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "runtime_instance_id": runtime_instance.runtime_instance_id.clone(),
+    });
+    let core_runtime = std::path::Path::new(&runtime.paths.state_dir).join("core-runtime.json");
+    let core_lock = std::path::Path::new(&runtime.paths.state_dir).join("core.lock");
+    thala_daemon::envelope_io::write_json_atomic(&core_runtime, &core_identity).unwrap();
+    std::fs::write(&core_lock, serde_json::to_vec(&core_identity).unwrap()).unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == thala_domain::agent::HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let mut wrappers = Vec::new();
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &std::collections::BTreeMap::from([(thala_domain::agent::HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1, "the first Core launched one attempt");
+    wait_for_c8_runtime(&runtime, &job);
+    let runtime_dir = std::path::Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_before: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    config.harness_tables.clear();
+    config.harness_executables.clear();
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_c8_daemon_ready(&mut daemon.0, &runtime);
+    first_core.0.kill().unwrap();
+    first_core.0.wait().unwrap();
+    let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let current: serde_json::Value =
+            thala_daemon::envelope_io::read_json(&core_runtime).unwrap();
+        if current["pid"].as_u64() != Some(u64::from(first_core.0.id())) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < restart_deadline,
+            "daemon did not replace the dead Core identity"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(daemon.0.try_wait().unwrap().is_none());
+    #[cfg(unix)]
+    let live_facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime_before);
+    #[cfg(windows)]
+    let live_facts = thala_daemon::platform::windows::process_tree_port().probe(&runtime_before);
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&live_facts),
+        InspectOutcome::Alive,
+        "restarting Core must leave the job process tree running"
+    );
+
+    wrappers.remove(0).wait().unwrap();
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+    assert_eq!(terminal.exit_code, Some(0));
+    let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2)",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    {
+        assert!(
+            std::time::Instant::now() < exit_deadline,
+            "daemon did not observe the completed wrapper tree"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let outcome = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(matches!(
+        outcome,
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+    let rows = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "Core restart must not create another attempt"
+    );
+    assert_eq!(rows[0].r#ref, job.r#ref);
+    assert!(matches!(
+        rows[0].state,
+        thala_domain::job::JobState::Terminal {
+            collected: true,
+            ..
+        }
+    ));
+    let second = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(matches!(
+        second,
+        thala_store::write::HarvestOutcome::AlreadyCollected
+    ));
+    let result_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result_count, 1);
+    assert_eq!(rows[0].generation, job.generation);
+    assert!(!std::fs::read(runtime_dir.join("stdout.log"))
+        .unwrap()
+        .is_empty());
+}
+
+struct RunningDaemon(Child);
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for_c8_runtime(runtime: &common::TestRuntime, job: &thala_domain::job::Job) {
+    let path = std::path::Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("runtime.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wrapper did not write runtime.json"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn wait_for_c8_daemon_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
+    let path = std::path::Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if path.is_file() {
+            let _: serde_json::Value = thala_daemon::envelope_io::read_json(&path).unwrap();
+            return;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            let mut stderr = String::new();
+            daemon
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            panic!("daemon exited before ready ({status}): {stderr}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon did not become ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+struct RunningFakeCore(Child);
+
+impl Drop for RunningFakeCore {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_fake_core() -> Child {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "c8_fake_core_process_child", "--nocapture"])
+        .env_clear()
+        .env("THALA_TEST_FAKE_CORE_CHILD", "1")
+        .spawn()
+        .unwrap()
+}
+
+fn wait_for_process_start_time(pid: u32) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if let Ok(start_time) = thala_daemon::platform::process_start_time(pid) {
+            return start_time;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake Core process identity is unavailable"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn c8_fake_core_process_child() {
+    if std::env::var_os("THALA_TEST_FAKE_CORE_CHILD").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
 }

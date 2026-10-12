@@ -1,4 +1,9 @@
-use std::process::Child;
+use std::fs;
+use std::io;
+use std::path::Path;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -100,6 +105,208 @@ pub fn ready_launch_fixture() -> (
     build_ready_launch_fixture(false)
 }
 
+/// Minimal Core used by WP7 restart fixtures: collect the wrapper's durable terminal record once.
+pub fn stub_core_harvest(
+    connection: &thala_store::connection::Connection,
+    config: &thala_daemon::config::DaemonConfig,
+    job: &thala_domain::job::Job,
+) -> io::Result<thala_store::write::HarvestOutcome> {
+    use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey, Units};
+    use thala_domain::ids::{LedgerEntryId, Seq};
+    use thala_domain::job::{
+        JobOutcome, JobResult, JobResultBinding, RuntimeRecord, TerminalRecord,
+    };
+    use thala_store::write::HarvestRecord;
+
+    let runtime_dir = std::path::Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch: LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json"))?;
+    let runtime: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json"))?;
+    let terminal: TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))?;
+    let facts = thala_store::facts::load_claim_facts(connection, &job.claim)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let reservation = facts
+        .ledger
+        .iter()
+        .filter(|entry| entry.reservation == job.reservation)
+        .max_by_key(|entry| entry.seq)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reservation ledger is empty"))?;
+    let budget = facts
+        .budgets
+        .iter()
+        .find(|budget| budget.id == reservation.budget)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "reservation budget is missing")
+        })?;
+    let reserve = facts
+        .ledger
+        .iter()
+        .find(|entry| entry.reservation == job.reservation && entry.kind == LedgerKind::Reserve)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reserve entry is missing"))?;
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: job.r#ref.clone(),
+            stage_contract_digest: launch.stage_contract_digest,
+            input_manifest_digest: launch.input_manifest_digest,
+            runtime_instance_id: runtime.envelope.runtime_instance_id.clone(),
+            resolved_agent_model: terminal
+                .observed_agent_model
+                .clone()
+                .unwrap_or_else(|| launch.agent_model.clone()),
+            actual_build: None,
+        },
+        outcome: if terminal.exit_code == Some(0) && !terminal.timed_out {
+            JobOutcome::Completed {
+                payload: terminal.payload.clone().unwrap_or(serde_json::Value::Null),
+            }
+        } else {
+            JobOutcome::Failed(thala_domain::job::FailureClass::ProcessCrash)
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: terminal.exit_code,
+    };
+    let record = HarvestRecord {
+        job: job.r#ref.clone(),
+        result,
+        isolation: launch.isolation,
+        candidate: None,
+        evidence: None,
+        settle: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("wp7-harvest-settle-{}", job.r#ref.job)),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Settle,
+            amount: Units(0),
+            job: Some(job.r#ref.clone()),
+            settlement_key: Some(SettlementKey::new(format!(
+                "{}:{}:terminal",
+                job.r#ref.job, job.r#ref.attempt
+            ))),
+            seq: Seq(0),
+        }),
+        release: Some(LedgerEntry {
+            id: LedgerEntryId::from(format!("wp7-harvest-release-{}", job.r#ref.job)),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Release,
+            amount: reserve.amount,
+            job: None,
+            settlement_key: None,
+            seq: Seq(0),
+        }),
+        quota: None,
+    };
+    thala_store::write::harvest_job_result(connection, &record, 1_800_000_000)
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+pub fn crash_launch_subprocess(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    discovery: &DiscoveryRecord,
+    point: thala_daemon::crash_point::CrashPoint,
+) -> io::Result<std::process::ExitStatus> {
+    let input_path = runtime.root.path().join("wp7-launch-crash-input.json");
+    fs::write(
+        &input_path,
+        serde_json::to_vec(&serde_json::json!({
+            "config": config,
+            "crash_point": point,
+            "discovery": discovery,
+            "runtime_instance_id": "ri-wp7-launch-crash",
+        }))?,
+    )?;
+    Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "common::launch_recovery::s11_7_launch_crash_subprocess_helper",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("THALA_TEST_LAUNCH_CRASH_INPUT", input_path)
+        .current_dir(runtime.root.path())
+        .status()
+}
+
+#[cfg(unix)]
+pub fn crash_launch_subprocess_with_real_wrapper(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    discovery: &DiscoveryRecord,
+    point: thala_daemon::crash_point::CrashPoint,
+) -> io::Result<std::process::ExitStatus> {
+    let input_path = runtime.root.path().join("wp7-launch-crash-input.json");
+    fs::write(
+        &input_path,
+        serde_json::to_vec(&serde_json::json!({
+            "config": config,
+            "crash_point": point,
+            "discovery": discovery,
+            "runtime_instance_id": "ri-wp7-launch-crash",
+        }))?,
+    )?;
+    Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "common::launch_recovery::s11_7_launch_crash_subprocess_helper",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("THALA_TEST_LAUNCH_CRASH_INPUT", input_path)
+        .env("THALA_TEST_LAUNCH_REAL_WRAPPER", "1")
+        .current_dir(runtime.root.path())
+        .status()
+}
+
+#[test]
+fn s11_7_launch_crash_subprocess_helper() {
+    let Some(input_path) = std::env::var_os("THALA_TEST_LAUNCH_CRASH_INPUT") else {
+        return;
+    };
+    let input: serde_json::Value = serde_json::from_slice(&fs::read(input_path).unwrap()).unwrap();
+    let config: thala_daemon::config::DaemonConfig =
+        serde_json::from_value(input["config"].clone()).unwrap();
+    let point: thala_daemon::crash_point::CrashPoint =
+        serde_json::from_value(input["crash_point"].clone()).unwrap();
+    let discovery: DiscoveryRecord = serde_json::from_value(input["discovery"].clone()).unwrap();
+    let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    thala_daemon::crash_point::arm(Some(point));
+    #[cfg(not(unix))]
+    let _ = (&discovery, runtime_instance_id, &connection);
+    #[cfg(unix)]
+    if std::env::var_os("THALA_TEST_LAUNCH_REAL_WRAPPER").is_some() {
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            runtime_instance_id,
+            Some(thala_domain::job::JobIsolation::SameUidOptIn),
+            &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &RealBinaryWrapperTree,
+        )
+        .expect("launch should reach the armed crash point");
+    } else {
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            runtime_instance_id,
+            Some(thala_domain::job::JobIsolation::SameUidOptIn),
+            &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &super::launch::TestProcessTree::new(),
+        )
+        .expect("launch should reach the armed crash point");
+    }
+    panic!("launch returned without reaching {point:?}");
+}
+
 fn build_ready_launch_fixture(
     mark_pending: bool,
 ) -> (
@@ -165,4 +372,53 @@ fn build_ready_launch_fixture(
         .unwrap());
     }
     (runtime, config, connection, job)
+}
+
+#[cfg(unix)]
+pub struct RealBinaryWrapperTree;
+
+#[cfg(unix)]
+impl ProcessTreePort for RealBinaryWrapperTree {
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        launch: &LaunchRecord,
+    ) -> Result<Child, LaunchError> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
+        command
+            .args([
+                "job-wrapper",
+                "--launch",
+                launch_path,
+                "--config",
+                config_path,
+                &format!("--thala-nonce={}", launch.nonce),
+            ])
+            .env_clear()
+            .envs(&launch.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        thala_daemon::platform::unix::install_session_leader(&mut command);
+        command
+            .spawn()
+            .map_err(|error| LaunchError::Spawn(error.to_string()))
+    }
+
+    fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
+        thala_daemon::platform::unix::process_tree_port().probe(runtime)
+    }
+
+    fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool> {
+        thala_daemon::platform::unix::process_tree_port().nonce_process_exists(nonce, launch)
+    }
+
+    fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
+        thala_daemon::platform::unix::process_tree_port().kill_tree(runtime, grace_secs)
+    }
+
+    fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
+        thala_daemon::platform::unix::process_tree_port().kill_by_nonce(launch, grace_secs)
+    }
 }

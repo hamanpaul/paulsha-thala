@@ -1150,6 +1150,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
                 .env("USERPROFILE", &runtime.paths.credential_source_home)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", &runtime.empty_git_config);
+            common::add_git_to_command_path(&mut remove);
             assert!(remove.status().unwrap().success());
 
             let mut update = Command::new(git_executable);
@@ -1165,6 +1166,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
+            common::add_git_to_command_path(&mut update);
             let mut child = update.spawn().unwrap();
             let index_info = format!(
                 "100644 {blob} 1\tREADME.md\n100644 {blob} 2\tREADME.md\n100644 {blob} 3\tREADME.md\n"
@@ -2563,6 +2565,7 @@ impl thala_daemon::platform::ProcessTreePort for DelayedRuntimeWrapper {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        common::add_git_to_command_path(&mut command);
         #[cfg(windows)]
         let job_handle = {
             let handle = thala_daemon::platform::windows_job::create_named_job_object(
@@ -3566,7 +3569,8 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
 
     let (stdout, stderr) =
         common::launch_recovery::launch_subprocess_output_files(&config).unwrap();
-    let status = Command::new(std::env::current_exe().unwrap())
+    let mut crash_command = Command::new(std::env::current_exe().unwrap());
+    crash_command
         .args([
             "--exact",
             "s11_7_launch_crash_subprocess_helper",
@@ -3579,14 +3583,14 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
         )
         .current_dir(runtime.root.path())
         .stdout(stdout)
-        .stderr(stderr)
-        .status()
-        .unwrap_or_else(|error| {
-            panic!(
-                "launch crash subprocess failed to start at {point:?}: {error}; {}",
-                common::wp7::runtime_directory_diagnostic(&runtime_dir)
-            )
-        });
+        .stderr(stderr);
+    common::add_git_to_command_path(&mut crash_command);
+    let status = crash_command.status().unwrap_or_else(|error| {
+        panic!(
+            "launch crash subprocess failed to start at {point:?}: {error}; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        )
+    });
     assert!(
         common::launch_recovery::no_crash_report(Path::new(&config.paths.runtime_root)).is_none(),
         "launch returned without reaching {point:?}; {}",

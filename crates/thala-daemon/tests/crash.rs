@@ -51,6 +51,7 @@ fn s11_7_wrapper_killed_after_runtime_json_is_adopted_then_crash() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    common::add_git_to_command_path(&mut command);
     #[cfg(unix)]
     thala_daemon::platform::unix::install_session_leader(&mut command);
     let status = command.status().unwrap();

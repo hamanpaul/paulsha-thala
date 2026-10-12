@@ -265,6 +265,7 @@ fn run_launch_crash_subprocess(
         .current_dir(runtime.root.path())
         .stdout(stdout)
         .stderr(stderr);
+    super::add_git_to_command_path(&mut command);
     if real_wrapper {
         command.env("THALA_TEST_LAUNCH_REAL_WRAPPER", "1");
     }

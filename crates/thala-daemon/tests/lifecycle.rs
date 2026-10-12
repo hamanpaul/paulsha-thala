@@ -1670,6 +1670,7 @@ fn s17c_8_windows_boot_epoch_stable_within_boot() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    common::add_git_to_command_path(&mut command);
     for table in &config.harness_tables {
         let executable = config
             .harness_executables
@@ -2137,6 +2138,7 @@ fn spawn_daemon_for_shutdown_with_env(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
+        common::add_git_to_command_path(&mut command);
         for table in &config.harness_tables {
             let executable = config
                 .harness_executables

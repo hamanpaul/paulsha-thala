@@ -1379,7 +1379,8 @@ fn windows_descendant_job_attempt(
     // Sync point: the grandchild is started only after the test has put the child into `job`
     // (the test creates `assigned_file` right after assign_process_id succeeds).
     // A grandchild created before that would escape the job and never be listed in it.
-    let child = std::process::Command::new(powershell_bin)
+    let mut command = std::process::Command::new(powershell_bin);
+    command
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -1391,9 +1392,9 @@ fn windows_descendant_job_attempt(
         .envs(&environment)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::fs::File::create(&stderr_file).unwrap())
-        .spawn()
-        .unwrap();
+        .stderr(std::fs::File::create(&stderr_file).unwrap());
+    common::add_git_to_command_path(&mut command);
+    let child = command.spawn().unwrap();
     let parent = child.id();
     thala_daemon::platform::windows_job::assign_process_id(parent, &job).unwrap();
     std::fs::write(&assigned_file, "assigned").unwrap();
@@ -1513,7 +1514,8 @@ fn windows_s11_2_kill_by_nonce_uses_exact_job_object_and_confirms_absence() {
     let name = thala_daemon::platform::windows::job_object_name(&launch);
     let job = thala_daemon::platform::windows_job::create_named_job_object(&name).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
-    let child = std::process::Command::new(&config.powershell_bin)
+    let mut command = std::process::Command::new(&config.powershell_bin);
+    command
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -1525,9 +1527,9 @@ fn windows_s11_2_kill_by_nonce_uses_exact_job_object_and_confirms_absence() {
         .envs(common::runtime_shell_environment(&runtime))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::null());
+    common::add_git_to_command_path(&mut command);
+    let child = command.spawn().unwrap();
     thala_daemon::platform::windows_job::assign_process_id(child.id(), &job).unwrap();
     assert!(thala_daemon::platform::windows_job::process_ids(&job)
         .unwrap()

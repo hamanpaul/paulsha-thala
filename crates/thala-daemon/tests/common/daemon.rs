@@ -36,6 +36,7 @@ pub fn spawn_daemon_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    common::add_git_to_command_path(&mut command);
     for table in &config.harness_tables {
         let kind = table.harness;
         let executable = config

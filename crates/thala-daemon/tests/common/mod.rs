@@ -9,6 +9,8 @@ pub mod skills;
 pub mod worktree;
 pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(windows)]
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -235,6 +237,7 @@ pub(super) fn wrapper_child_command(
         .env("USERPROFILE", &launch.job_home)
         .env("PATH", minimal_system_path())
         .stderr(std::process::Stdio::from(wrapper_stderr));
+    add_git_to_command_path(&mut command);
     if launch
         .env
         .get("TEST_REAPER_FAILURE")
@@ -295,6 +298,7 @@ pub(super) fn run_gate(
         .env("HOME", &launch.job_home)
         .env("USERPROFILE", &launch.job_home)
         .env("PATH", minimal_system_path());
+    add_git_to_command_path(&mut command);
     #[cfg(windows)]
     for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"] {
         if let Some(value) = inherited_environment_value(config, key) {
@@ -414,6 +418,91 @@ pub(super) fn minimal_system_path() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+/// Program name of git as the launch path runs it. Windows looks for `git.exe` only.
+#[cfg(windows)]
+const GIT_PROGRAM: &str = "git.exe";
+#[cfg(not(windows))]
+const GIT_PROGRAM: &str = "git";
+
+/// Directory of the test process's git: the first PATH entry that holds [`GIT_PROGRAM`].
+///
+/// Children that run the launch path resolve `git` on their own PATH, and the minimal PATHs these
+/// helpers give them omit the Git directory. On Windows a missing `git.exe` panics, because a child
+/// without git cannot run the launch path. Other platforms return `None` when git is absent, so their
+/// child environments stay as they were.
+pub(super) fn git_directory() -> Option<PathBuf> {
+    let program = find_executable(GIT_PROGRAM);
+    #[cfg(windows)]
+    if program.is_none() {
+        panic!(
+            "git.exe was not found on the test process PATH: the launch path runs `git --version` in \
+             child processes, so install Git for Windows and put its directory on PATH before running \
+             these tests"
+        );
+    }
+    let directory = program?.parent()?.to_path_buf();
+    #[cfg(windows)]
+    {
+        Some(
+            thala_daemon::config::canonical_windows_path_for_display(&directory).unwrap_or_else(
+                |error| {
+                    panic!(
+                        "git directory {} cannot be canonicalized: {error}",
+                        directory.display()
+                    )
+                },
+            ),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Some(directory)
+    }
+}
+
+/// Appends `directory` to a Windows PATH value with `;`, unless the value already lists it. Entries
+/// are compared the way Windows compares directories: case-insensitively, ignoring trailing separators.
+#[cfg(windows)]
+fn path_with_directory(path: &OsStr, directory: &Path) -> OsString {
+    let normalize = |text: &str| text.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let wanted = normalize(&directory.to_string_lossy());
+    if std::env::split_paths(path).any(|entry| normalize(&entry.to_string_lossy()) == wanted) {
+        return path.to_os_string();
+    }
+    let mut value = path.to_os_string();
+    if !value.is_empty() {
+        value.push(";");
+    }
+    value.push(directory);
+    value
+}
+
+/// Lets git resolve in a child process that is started with an explicit environment (Windows only).
+///
+/// Windows looks `git` up on the PATH of the process that runs it, and the minimal PATHs these helpers
+/// set on daemons, launch children and gate runners contain no Git directory. This appends
+/// [`git_directory`] to the PATH the command passes on. The existing PATH key is reused whatever its
+/// case, so the environment never gains a second `PATH` key; a command that sets no PATH gets only the
+/// Git directory. Call it after `env_clear()` and the explicit variables. A command that keeps the
+/// inherited environment already reaches git through the test process PATH, so it must not be passed here.
+pub(super) fn add_git_to_command_path(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        let explicit = command
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)));
+        let (key, base) = match explicit {
+            Some((key, base)) => (key, base.unwrap_or_default()),
+            None => (OsString::from("PATH"), OsString::new()),
+        };
+        let directory = git_directory().expect("git_directory returns a directory on Windows");
+        command.env(key, path_with_directory(&base, &directory));
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 /// Short fingerprint of a launch nonce for diagnostics. It is a truncated SHA-256 of the nonce, so
@@ -784,7 +873,8 @@ impl TestRuntime {
         scenario: &Path,
     ) -> io::Result<Vec<(String, String)>> {
         let mut path_entries = vec![self.fake_harness_dir.clone()];
-        for name in ["git", "python3", "python"] {
+        path_entries.extend(git_directory());
+        for name in ["python3", "python"] {
             if let Some(path) = find_executable(name) {
                 if let Some(parent) = path.parent() {
                     path_entries.push(parent.to_path_buf());

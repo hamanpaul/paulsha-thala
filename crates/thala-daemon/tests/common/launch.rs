@@ -102,6 +102,13 @@ pub fn add_fake_harness_environment(
     entries: impl IntoIterator<Item = (String, String)>,
 ) {
     for (key, value) in entries {
+        // Windows names are case-insensitive: replace any spelling of the key. A leftover
+        // `SYSTEMROOT` beside `SystemRoot` makes discovery drop both as ambiguous, so every
+        // harness reads as absent (wrapper_process_environment applies the same rule).
+        #[cfg(windows)]
+        config
+            .inherited_env
+            .retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
         config.inherited_env.insert(key, value);
     }
 }

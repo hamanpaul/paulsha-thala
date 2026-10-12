@@ -583,17 +583,57 @@ fn build_ready_launch_fixture(
 
 /// Runs the daemon binary as the wrapper, with the wrapper environment the daemon itself builds
 /// (`inherited_env` overlaid with `launch.env`; m3-wp7-r10-rulings).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct RealBinaryWrapperTree {
     inherited_env: std::collections::BTreeMap<String, String>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl RealBinaryWrapperTree {
     pub fn new(config: &thala_daemon::config::DaemonConfig) -> Self {
         Self {
             inherited_env: config.inherited_env.clone(),
         }
+    }
+}
+
+/// Windows counterpart of the Unix impl below: the wrapper is the daemon binary, spawned into the
+/// named Job Object by the production helper; probe and kill operations use the production port.
+#[cfg(windows)]
+impl ProcessTreePort for RealBinaryWrapperTree {
+    fn spawn_wrapper(
+        &self,
+        launch_path: &str,
+        config_path: &str,
+        launch: &LaunchRecord,
+    ) -> Result<Child, LaunchError> {
+        thala_daemon::platform::windows::spawn_wrapper_with_executable(
+            Path::new(env!("CARGO_BIN_EXE_thala-daemon")),
+            launch_path,
+            config_path,
+            launch,
+            &self.inherited_env,
+        )
+    }
+
+    fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
+        thala_daemon::platform::windows::process_tree_port(self.inherited_env.clone())
+            .probe(runtime)
+    }
+
+    fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool> {
+        thala_daemon::platform::windows::process_tree_port(self.inherited_env.clone())
+            .nonce_process_exists(nonce, launch)
+    }
+
+    fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
+        thala_daemon::platform::windows::process_tree_port(self.inherited_env.clone())
+            .kill_tree(runtime, grace_secs)
+    }
+
+    fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
+        thala_daemon::platform::windows::process_tree_port(self.inherited_env.clone())
+            .kill_by_nonce(launch, grace_secs)
     }
 }
 

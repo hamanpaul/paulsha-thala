@@ -272,6 +272,52 @@ pub fn reap_job_stragglers(name: &str, grace_secs: u64) -> io::Result<u32> {
     }
 }
 
+/// Spawns `<executable> job-wrapper ...` in the named Job Object for `launch`. The wrapper's
+/// environment is `inherited_env` with `launch.env` laid over it (m3-wp7-r10-rulings). The port
+/// passes the daemon's own executable; tests pass the daemon binary explicitly, as the Unix port
+/// does with `unix::spawn_wrapper_with_executable`.
+pub fn spawn_wrapper_with_executable(
+    executable: &Path,
+    launch_path: &str,
+    config_path: &str,
+    launch: &LaunchRecord,
+    inherited_env: &BTreeMap<String, String>,
+) -> Result<std::process::Child, LaunchError> {
+    let name = job_object_name(launch);
+    let job = windows_job::create_named_job_object(&name)
+        .map_err(|error| LaunchError::Platform(error.to_string()))?;
+    windows_job::make_job_object_handle_inheritable(&job)
+        .map_err(|error| LaunchError::Platform(error.to_string()))?;
+
+    let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
+        .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
+    let mut child = Command::new(executable);
+    child
+        .args([
+            "job-wrapper",
+            "--launch",
+            launch_path,
+            "--config",
+            config_path,
+            &format!("--thala-nonce={}", launch.nonce),
+        ])
+        .env_clear()
+        .envs(crate::launch::wrapper_process_environment(
+            inherited_env,
+            &launch.env,
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_log));
+    let child = child
+        .spawn()
+        .map_err(|error| LaunchError::Spawn(error.to_string()))?;
+    windows_job::make_job_object_handle_noninheritable(&job)
+        .map_err(|error| LaunchError::Platform(error.to_string()))?;
+    drop(job);
+    Ok(child)
+}
+
 impl ProcessTreePort for WindowsProcessTree {
     fn spawn_wrapper(
         &self,
@@ -279,41 +325,15 @@ impl ProcessTreePort for WindowsProcessTree {
         config_path: &str,
         launch: &LaunchRecord,
     ) -> Result<std::process::Child, LaunchError> {
-        let name = job_object_name(launch);
-        let job = windows_job::create_named_job_object(&name)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        windows_job::make_job_object_handle_inheritable(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-
         let executable = windows_job::current_executable_path()
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
-            .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
-        let mut child = Command::new(executable);
-        child
-            .args([
-                "job-wrapper",
-                "--launch",
-                launch_path,
-                "--config",
-                config_path,
-                &format!("--thala-nonce={}", launch.nonce),
-            ])
-            .env_clear()
-            .envs(crate::launch::wrapper_process_environment(
-                &self.inherited_env,
-                &launch.env,
-            ))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::from(stderr_log));
-        let child = child
-            .spawn()
-            .map_err(|error| LaunchError::Spawn(error.to_string()))?;
-        windows_job::make_job_object_handle_noninheritable(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        drop(job);
-        Ok(child)
+        spawn_wrapper_with_executable(
+            &executable,
+            launch_path,
+            config_path,
+            launch,
+            &self.inherited_env,
+        )
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {

@@ -979,8 +979,7 @@ fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 10_000);
-    let process_tree =
-        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
         &config,
@@ -1984,11 +1983,7 @@ fn s11_2_second_shutdown_signal_exits_immediately() {
 fn s11_2_daemon_shutdown_leaves_jobs_running() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 4_000);
-    #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
-    #[cfg(windows)]
-    let process_tree =
-        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
         &config,

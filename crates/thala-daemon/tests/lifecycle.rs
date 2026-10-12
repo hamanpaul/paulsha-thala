@@ -45,9 +45,16 @@ fn wait_for_ready(
                 .expect("daemon stderr is piped")
                 .read_to_string(&mut stderr)
                 .expect("read daemon stderr");
-            panic!("daemon exited before ready ({status}): {stderr}");
+            panic!(
+                "daemon exited before ready ({status}): {stderr}; {}",
+                common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
+            );
         }
-        assert!(Instant::now() < deadline, "daemon did not become ready");
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not become ready; {}",
+            common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -133,11 +140,13 @@ fn wait_for_runtime_file(runtime: &common::TestRuntime, job: &thala_domain::job:
     let path = Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("runtime.json");
+    let runtime_dir = path.parent().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !path.is_file() {
         assert!(
             Instant::now() < deadline,
-            "wrapper did not write runtime.json"
+            "wrapper did not write runtime.json; {}",
+            common::wp7::runtime_directory_diagnostic(runtime_dir)
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -329,19 +338,26 @@ fn s11_2_daemon_ready_file_after_startup() {
 
 #[test]
 fn s11_2_second_daemon_refuses_to_start() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let mut config = daemon_config(&runtime);
-    config.same_uid_execution_enabled = false;
-    let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
-    let _ready = wait_for_ready(&mut first.0, &runtime);
-
-    let lock_path = Path::new(&runtime.paths.state_dir).join("daemon.lock");
     for lock_contents in [b"".as_slice(), b"{ half-written".as_slice()] {
+        let runtime = common::TestRuntime::new().unwrap();
+        let mut config = daemon_config(&runtime);
+        config.same_uid_execution_enabled = false;
+        let lock_path = Path::new(&runtime.paths.state_dir).join("daemon.lock");
         fs::write(&lock_path, lock_contents).unwrap();
+        let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+        let _ready = wait_for_ready(&mut first.0, &runtime);
+        assert_eq!(
+            fs::read(&lock_path).unwrap(),
+            lock_contents,
+            "daemon.lock is an OS lock only and keeps preexisting diagnostic bytes"
+        );
         let mut second = common::daemon::spawn_daemon(&runtime, &config).unwrap();
         let (status, stderr) = wait_for_exit(&mut second);
         assert!(!status.success());
         assert!(stderr.contains("daemon.lock is held"), "stderr: {stderr}");
+        first.0.kill().unwrap();
+        first.0.wait().unwrap();
+        assert_eq!(fs::read(&lock_path).unwrap(), lock_contents);
     }
 }
 
@@ -1220,7 +1236,9 @@ fn c8_core_singleton_after_daemon_restart() {
     });
     let core_runtime = Path::new(&runtime.paths.state_dir).join("core-runtime.json");
     let core_lock = Path::new(&runtime.paths.state_dir).join("core.lock");
-    let mut lock_file = std::fs::OpenOptions::new()
+    let partial_lock = b"{ half-written";
+    fs::write(&core_lock, partial_lock).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -1229,7 +1247,6 @@ fn c8_core_singleton_after_daemon_restart() {
         .unwrap();
     lock_file.try_lock().unwrap();
     thala_daemon::envelope_io::write_json_atomic(&core_runtime, &identity).unwrap();
-    fs::write(&core_lock, b"").unwrap();
 
     let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready(&mut first.0, &runtime);
@@ -1243,40 +1260,19 @@ fn c8_core_singleton_after_daemon_restart() {
     first.0.wait().unwrap();
     #[cfg(unix)]
     fs::remove_file(&config.paths.monitor_endpoint).unwrap();
-    fs::write(&core_lock, b"{ half-written").unwrap();
-    let partial_lock_before = fs::read(&core_lock).unwrap();
-
     let mut second = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     wait_for_ready(&mut second.0, &runtime);
     assert_eq!(fs::read(&core_runtime).unwrap(), runtime_before);
-    assert_eq!(fs::read(&core_lock).unwrap(), partial_lock_before);
     assert_eq!(
         thala_daemon::platform::process_start_time(core.0.id()).unwrap(),
         start_time,
         "the same Core remains alive and owned after daemon restart"
     );
-
-    use std::io::{Seek, SeekFrom, Write};
-    lock_file.set_len(0).unwrap();
-    lock_file.seek(SeekFrom::Start(0)).unwrap();
-    lock_file
-        .write_all(&serde_json::to_vec(&identity).unwrap())
-        .unwrap();
-    lock_file.sync_all().unwrap();
-    let identity_lock = fs::read(&core_lock).unwrap();
-    fs::remove_file(&core_runtime).unwrap();
+    assert_eq!(fs::read(&core_runtime).unwrap(), runtime_before);
     second.0.kill().unwrap();
     second.0.wait().unwrap();
-    #[cfg(unix)]
-    fs::remove_file(&config.paths.monitor_endpoint).unwrap();
-
-    let mut recovered = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
-    wait_for_ready(&mut recovered.0, &runtime);
-    let recovered_identity: serde_json::Value =
-        serde_json::from_slice(&fs::read(&core_runtime).unwrap()).unwrap();
-    assert_eq!(recovered_identity["pid"], core.0.id());
-    assert_eq!(recovered_identity["process_start_time"], start_time);
-    assert_eq!(fs::read(&core_lock).unwrap(), identity_lock);
+    drop(lock_file);
+    assert_eq!(fs::read(&core_lock).unwrap(), partial_lock);
 }
 
 #[test]
@@ -1288,6 +1284,8 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     let release = runtime.root.path().join("release-core-lock-barrier");
     let stop = runtime.root.path().join("stop-core-lock-stub");
     let spawns = runtime.root.path().join("core-stub-spawns");
+    let core_lock_path = Path::new(&runtime.paths.state_dir).join("core.lock");
+    fs::write(&core_lock_path, b"").unwrap();
     let _stop_guard = CoreLockStubStopGuard(stop.clone());
     let test_executable = test_executable.to_string_lossy().into_owned();
     let marker = marker.to_string_lossy().into_owned();
@@ -1330,6 +1328,17 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     ];
     let mut restarted =
         common::daemon::spawn_daemon_with_env(&runtime, &config, &restart_env).unwrap();
+    wait_for_ready(&mut restarted, &runtime);
+    assert!(
+        !core_runtime.exists(),
+        "a held Core lock without a runtime identity remains unidentified"
+    );
+    assert_eq!(
+        fs::read_to_string(&spawns).unwrap().lines().count(),
+        1,
+        "unknown identity does not cause a second Core spawn"
+    );
+    fs::write(&release, b"continue").unwrap();
     let recovery_deadline = Instant::now() + Duration::from_secs(5);
     while !core_runtime.is_file() {
         assert!(
@@ -1340,11 +1349,11 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     }
     let recovered: serde_json::Value =
         serde_json::from_slice(&fs::read(&core_runtime).unwrap()).unwrap();
-    let locked: serde_json::Value = serde_json::from_slice(
-        &fs::read(Path::new(&runtime.paths.state_dir).join("core.lock")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(recovered, locked, "restart adopts the lock holder identity");
+    let core_pid = recovered["pid"].as_u64().unwrap() as u32;
+    assert!(
+        thala_daemon::platform::process_start_time(core_pid).is_ok(),
+        "the runtime file identifies the live lock holder"
+    );
     assert_eq!(
         fs::read_to_string(&spawns).unwrap().lines().count(),
         1,
@@ -1354,7 +1363,6 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     let _ = restarted.kill();
     let _ = restarted.wait();
     fs::write(&stop, b"stop").unwrap();
-    let core_pid = locked["pid"].as_u64().unwrap() as u32;
     let core_exit_deadline = Instant::now() + Duration::from_secs(3);
     while thala_daemon::platform::process_start_time(core_pid).is_ok() {
         assert!(
@@ -1363,6 +1371,7 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
         );
         thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(fs::read(&core_lock_path).unwrap(), b"");
 }
 
 struct CoreLockStubStopGuard(PathBuf);
@@ -1418,8 +1427,7 @@ fn c8_core_lock_stub_process_child() {
     let Some(lock_path) = std::env::var_os("THALA_TEST_CORE_LOCK_PATH") else {
         return;
     };
-    use std::io::{Seek, SeekFrom, Write};
-    let mut lock = std::fs::OpenOptions::new()
+    let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -1427,17 +1435,26 @@ fn c8_core_lock_stub_process_child() {
         .open(lock_path)
         .unwrap();
     lock.try_lock().unwrap();
+
+    if let (Some(marker), Some(release)) = (
+        std::env::var_os("THALA_TEST_CORE_LOCKED_MARKER"),
+        std::env::var_os("THALA_TEST_CORE_LOCK_RELEASE"),
+    ) {
+        fs::write(marker, b"locked").unwrap();
+        let release = PathBuf::from(release);
+        while !release.exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     let identity = serde_json::json!({
         "pid": std::process::id(),
         "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
         "nonce": "0123456789abcdef0123456789abcdef",
         "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
     });
-    lock.set_len(0).unwrap();
-    lock.seek(SeekFrom::Start(0)).unwrap();
-    lock.write_all(&serde_json::to_vec(&identity).unwrap())
-        .unwrap();
-    lock.sync_all().unwrap();
+    let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
+    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
     if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
         use std::io::Write;
         let mut spawns = std::fs::OpenOptions::new()
@@ -1794,9 +1811,8 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
 
     let state_dir = Path::new(&runtime.paths.state_dir);
     let mut core = RunningFakeCore(spawn_shutdown_core(state_dir, &runtime_instance_id));
-    // Only a Core that holds core.lock is live (m3-wp7-r5-rulings (a)). Wait until the holder has
-    // published its identity so the daemon's first reconciliation adopts it.
-    #[cfg(unix)]
+    // The held OS lock establishes liveness; the separate runtime file carries the identity.
+    // Wait until the Core stub has published that file before the daemon reconciles it.
     wait_for_core_lock_holder(state_dir, core.0.id());
     drop(connection);
 
@@ -1810,7 +1826,7 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
         assert_eq!(
             adopted["pid"],
             core.0.id(),
-            "daemon adopts the core.lock holder"
+            "daemon adopts the core-runtime.json identity"
         );
     }
     let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
@@ -1877,15 +1893,18 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     wrappers.0.clear();
 }
 
-/// Unix: the lock-holding Core stub publishes its identity in `core.lock`, so the daemon adopts it
-/// rather than spawning a second Core. The daemon's shutdown SIGTERM ends the stub (default
-/// disposition), which is what the test observes.
+/// The Core stub publishes its identity separately from the OS lock, so the daemon adopts it
+/// rather than spawning a second Core.
 #[cfg(unix)]
 fn spawn_shutdown_core(state_dir: &Path, runtime_instance_id: &str) -> std::process::Child {
     std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "c8_core_lock_stub_process_child", "--nocapture"])
         .env_clear()
         .env("THALA_TEST_CORE_LOCK_PATH", state_dir.join("core.lock"))
+        .env(
+            "THALA_TEST_CORE_RUNTIME_PATH",
+            state_dir.join("core-runtime.json"),
+        )
         .env("THALA_TEST_CORE_RUNTIME_INSTANCE", runtime_instance_id)
         .env(
             "THALA_TEST_CORE_STUB_STOP_PATH",
@@ -1895,9 +1914,8 @@ fn spawn_shutdown_core(state_dir: &Path, runtime_instance_id: &str) -> std::proc
         .unwrap()
 }
 
-/// Windows: the stub waits for the `core-stop` flag that the daemon writes on shutdown.
 #[cfg(windows)]
-fn spawn_shutdown_core(state_dir: &Path, _runtime_instance_id: &str) -> std::process::Child {
+fn spawn_shutdown_core(state_dir: &Path, runtime_instance_id: &str) -> std::process::Child {
     std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -1906,19 +1924,23 @@ fn spawn_shutdown_core(state_dir: &Path, _runtime_instance_id: &str) -> std::pro
         ])
         .env_clear()
         .env("THALA_TEST_CORE_SHUTDOWN_CHILD", "1")
+        .env("THALA_TEST_CORE_LOCK_PATH", state_dir.join("core.lock"))
+        .env(
+            "THALA_TEST_CORE_RUNTIME_PATH",
+            state_dir.join("core-runtime.json"),
+        )
+        .env("THALA_TEST_CORE_RUNTIME_INSTANCE", runtime_instance_id)
         .env("THALA_TEST_CORE_STOP_FILE", state_dir.join("core-stop"))
         .spawn()
         .unwrap()
 }
 
-/// Wait until the Core stub has published its identity in `core.lock`; an empty or partial lock
-/// file would make the daemon treat the holder as unidentified.
-#[cfg(unix)]
+/// Wait until the Core stub has published its identity in `core-runtime.json`.
 fn wait_for_core_lock_holder(state_dir: &Path, pid: u32) {
-    let lock_path = state_dir.join("core.lock");
+    let runtime_path = state_dir.join("core-runtime.json");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let published = fs::read(&lock_path)
+        let published = fs::read(&runtime_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
         if published.is_some_and(|identity| identity["pid"] == pid) {
@@ -1926,7 +1948,7 @@ fn wait_for_core_lock_holder(state_dir: &Path, pid: u32) {
         }
         assert!(
             Instant::now() < deadline,
-            "Core stub did not publish its core.lock identity"
+            "Core stub did not publish its core-runtime.json identity"
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -1938,6 +1960,23 @@ fn s11_2_core_shutdown_process_child() {
     if std::env::var_os("THALA_TEST_CORE_SHUTDOWN_CHILD").is_none() {
         return;
     }
+    #[allow(clippy::incompatible_msrv)]
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::env::var_os("THALA_TEST_CORE_LOCK_PATH").unwrap())
+        .unwrap();
+    lock.try_lock().unwrap();
+    let identity = serde_json::json!({
+        "pid": std::process::id(),
+        "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
+    });
+    let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
+    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
     let stop_file = std::env::var_os("THALA_TEST_CORE_STOP_FILE").unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     while !Path::new(&stop_file).exists() && Instant::now() < deadline {

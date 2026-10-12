@@ -653,19 +653,25 @@ fn s11_7_crash_after_launch_json_relaunches_once() {
             _ => None,
         })
         .unwrap();
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let status = common::launch_recovery::crash_launch_subprocess(
         &runtime,
         &config,
         &discovery,
         thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchJson,
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "launch crash subprocess failed to start: {error}; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        )
+    });
     assert!(
         !status.success(),
-        "launch subprocess must abort after launch.json"
+        "launch subprocess must abort after launch.json; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
     );
-    let runtime_dir = Path::new(&config.paths.runtime_root)
-        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let recovery = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
     let mut doctor_entries = Vec::new();
     thala_daemon::launch::rediscover_ready_jobs(
@@ -787,22 +793,29 @@ fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPo
             _ => None,
         })
         .unwrap();
-    let status =
-        common::launch_recovery::crash_launch_subprocess(&runtime, &config, &discovery, point)
-            .unwrap();
-    assert!(
-        !status.success(),
-        "launch subprocess did not abort at {point:?}"
-    );
-
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let status =
+        common::launch_recovery::crash_launch_subprocess(&runtime, &config, &discovery, point)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "launch crash subprocess failed to start at {point:?}: {error}; {}",
+                    common::wp7::runtime_directory_diagnostic(&runtime_dir)
+                )
+            });
+    assert!(
+        !status.success(),
+        "launch subprocess did not abort at {point:?}; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
+    );
+
     let runtime_path = runtime_dir.join("runtime.json");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !runtime_path.is_file() {
         assert!(
             Instant::now() < deadline,
-            "wrapper did not write runtime.json"
+            "wrapper did not write runtime.json; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
         );
         std::thread::sleep(Duration::from_millis(10));
     }

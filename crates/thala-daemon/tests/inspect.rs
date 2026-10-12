@@ -145,7 +145,13 @@ fn daemon_calls_only_runtime_writer_entry_points() {
             "writer {writer} has no daemon call site"
         );
         for (path, _) in call_sites {
-            let relative = path.strip_prefix(&source).unwrap().to_string_lossy();
+            let relative = path
+                .strip_prefix(&source)
+                .unwrap()
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
             assert_eq!(
                 relative, allowed_relative_path,
                 "runtime writer {writer} used outside its daemon entry module"

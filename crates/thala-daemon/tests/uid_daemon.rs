@@ -36,11 +36,15 @@ fn wait_for_ready(daemon: &mut std::process::Child, runtime: &common::TestRuntim
                 .expect("daemon stderr is piped")
                 .read_to_string(&mut stderr)
                 .expect("read daemon stderr");
-            panic!("daemon exited before ready ({status}): {stderr}");
+            panic!(
+                "daemon exited before ready ({status}): {stderr}; {}",
+                common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
+            );
         }
         assert!(
             Instant::now() < deadline,
-            "root daemon did not become ready"
+            "root daemon did not become ready; {}",
+            common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -101,42 +105,76 @@ fn s11_6_root_daemon_db_sidecars_owned_by_core_uid() {
 fn s11_6_daemon_refuses_root_mode_when_db_owner_mismatch() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
     let config = common::daemon_config(&runtime).unwrap();
-    let connection =
-        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    let database = Path::new(&runtime.paths.state_db);
+    let connection = thala_store::connection::open_path(database).unwrap();
     drop(connection);
-    assert_eq!(
-        fs::symlink_metadata(&runtime.paths.state_db).unwrap().uid(),
-        0,
-        "fixture database must be root-owned to exercise the mismatch"
-    );
+    let core_uid = common::TEST_CORE_UID;
+    let core_gid = common::TEST_CORE_GID;
+    let sidecars = ["-wal", "-shm"]
+        .map(|suffix| Path::new(&format!("{}{suffix}", runtime.paths.state_db)).to_path_buf());
+    for path in &sidecars {
+        let _ = fs::remove_file(path);
+    }
 
-    let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = daemon.try_wait().unwrap() {
-            break status;
+    let mismatch_cases = [
+        (
+            database.to_path_buf(),
+            "state database owner does not match Core UID",
+        ),
+        (
+            sidecars[0].clone(),
+            "state database sidecar owner does not match Core UID",
+        ),
+        (
+            sidecars[1].clone(),
+            "state database sidecar owner does not match Core UID",
+        ),
+    ];
+    for (mismatched_path, expected_error) in mismatch_cases {
+        if mismatched_path == database {
+            for sidecar in &sidecars {
+                let _ = fs::remove_file(sidecar);
+            }
+        } else {
+            thala_daemon::platform::unix::set_owner(database, core_uid, core_gid).unwrap();
+            fs::write(&mismatched_path, b"preexisting root-owned sidecar").unwrap();
         }
-        assert!(
-            Instant::now() < deadline,
-            "mismatched database owner was accepted"
+        assert_eq!(
+            fs::symlink_metadata(&mismatched_path).unwrap().uid(),
+            0,
+            "fixture path must be root-owned to exercise the mismatch: {mismatched_path:?}"
         );
-        thread::sleep(Duration::from_millis(20));
-    };
-    let mut stderr = String::new();
-    daemon
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
-    assert!(!status.success());
-    assert!(
-        stderr.contains("state database owner does not match Core UID"),
-        "stderr: {stderr}"
-    );
-    assert!(!Path::new(&runtime.paths.state_dir)
-        .join("daemon-ready.json")
-        .exists());
+
+        let mut daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mismatched database owner was accepted: {mismatched_path:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        daemon
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(!status.success());
+        assert!(stderr.contains(expected_error), "stderr: {stderr}");
+        assert!(!Path::new(&runtime.paths.state_dir)
+            .join("daemon-ready.json")
+            .exists());
+
+        if mismatched_path != database {
+            fs::remove_file(&mismatched_path).unwrap();
+        }
+        thala_daemon::platform::unix::set_owner(database, core_uid, core_gid).unwrap();
+    }
 }
 
 #[test]
@@ -309,8 +347,10 @@ fn linux_e7_uid_builder_cannot_write_refs_or_worktree_metadata() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert!(doctor_entries.is_empty(), "{doctor_entries:?}");
 
+    let safe_directory = format!("safe.directory={}", runtime.repo_dir.display());
     let root_git = |args: &[&str]| {
         let output = Command::new("git")
+            .args(["-c", &safe_directory])
             .args(args)
             .current_dir(&runtime.repo_dir)
             .env_clear()

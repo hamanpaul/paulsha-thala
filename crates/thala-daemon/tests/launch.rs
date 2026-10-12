@@ -3185,6 +3185,8 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
             _ => None,
         })
         .expect("ready fixture includes fake Codex discovery");
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let input_path = runtime.root.path().join("launch-crash-input.json");
     fs::write(
         &input_path,
@@ -3211,14 +3213,18 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
         )
         .current_dir(runtime.root.path())
         .status()
-        .unwrap();
+        .unwrap_or_else(|error| {
+            panic!(
+                "launch crash subprocess failed to start at {point:?}: {error}; {}",
+                common::wp7::runtime_directory_diagnostic(&runtime_dir)
+            )
+        });
     assert!(
         !status.success(),
-        "test subprocess did not abort at {point:?}: {status}"
+        "test subprocess did not abort at {point:?}: {status}; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
     );
 
-    let runtime_dir = Path::new(&runtime.paths.runtime_root)
-        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let job_home = Path::new(&runtime.paths.job_home_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let skill_mount = Path::new(&runtime.paths.skill_mount_root)

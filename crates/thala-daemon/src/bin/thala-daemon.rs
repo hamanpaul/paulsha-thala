@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -642,28 +642,13 @@ fn process_environment() -> BTreeMap<String, String> {
 
 fn acquire_daemon_lock(state_dir: &Path) -> io::Result<File> {
     let path = state_dir.join("daemon.lock");
-    let mut file = open_lock_file(&path)?;
+    let file = open_lock_file(&path)?;
     if !try_lock(&file)? {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "daemon.lock is held by another daemon",
         ));
     }
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-    let identity = ProcessIdentity {
-        pid: std::process::id(),
-        process_start_time: process_start_time(std::process::id())?,
-        nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
-        runtime_instance_id: None,
-        process_group_id: None,
-    };
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(
-        &serde_json::to_vec(&identity).map_err(|error| invalid_data(error.to_string()))?,
-    )?;
-    file.sync_all()?;
     Ok(file)
 }
 
@@ -729,7 +714,13 @@ fn root_git_layout_valid(config: &DaemonConfig) -> bool {
 }
 
 fn check_database_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Result<()> {
-    if trust != TrustMode::UidSeparated {
+    #[cfg(target_os = "linux")]
+    let root_config_requires_core_ownership = thala_daemon::platform::unix::is_root()
+        && config.core_uid.is_some()
+        && !config.persona_uids.is_empty();
+    #[cfg(not(target_os = "linux"))]
+    let root_config_requires_core_ownership = false;
+    if trust != TrustMode::UidSeparated && !root_config_requires_core_ownership {
         return Ok(());
     }
     #[cfg(unix)]
@@ -745,7 +736,27 @@ fn check_database_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Resu
             Ok(metadata) if metadata.uid() != core_uid => Err(permission_denied(
                 "state database owner does not match Core UID",
             )),
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let path = PathBuf::from(format!("{}{}", config.paths.state_db, suffix));
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) if !metadata.file_type().is_file() => {
+                            return Err(permission_denied(
+                                "state database sidecar is not a regular file",
+                            ));
+                        }
+                        Ok(metadata) if metadata.uid() != core_uid => {
+                            return Err(permission_denied(
+                                "state database sidecar owner does not match Core UID",
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Err(permission_denied(
                 "state database must be initialized by Core before daemon startup",
             )),
@@ -1325,14 +1336,9 @@ fn ensure_core(
     let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
     let core_lock = open_lock_file(&core_lock_path)?;
     if !try_lock(&core_lock)? {
-        if let Ok(identity) = read_process_identity(&core_lock_path) {
-            if process_identity_alive(&identity) {
-                let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-                thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity)?;
-            }
-        }
-        // A held OS lock is authoritative even while its diagnostic contents
-        // are empty or half-written. Retry reconciliation on the next tick.
+        log_locked_core_identity(config);
+        // The OS lock is authoritative. An absent or invalid runtime identity
+        // leaves the live Core unidentified; never start a second one.
         return Ok(None);
     }
     drop(core_lock);
@@ -1345,14 +1351,28 @@ fn reconcile_core_identity(config: &DaemonConfig) -> io::Result<()> {
     if try_lock(&probe)? {
         return Ok(());
     }
-    let Ok(identity) = read_process_identity(&core_lock_path) else {
-        return Ok(());
-    };
-    if process_identity_alive(&identity) {
-        let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-        thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity)?;
-    }
+    log_locked_core_identity(config);
     Ok(())
+}
+
+fn log_locked_core_identity(config: &DaemonConfig) {
+    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    match read_process_identity(&runtime_path) {
+        Ok(identity) if process_identity_alive(&identity) => {
+            eprintln!(
+                "{} info Core lock held by pid={} start_time={}",
+                unix_now(), identity.pid, identity.process_start_time
+            );
+        }
+        Ok(identity) => eprintln!(
+            "{} warn Core lock held but runtime identity is not live (pid={}, start_time={}); retrying",
+            unix_now(), identity.pid, identity.process_start_time
+        ),
+        Err(error) => eprintln!(
+            "{} warn Core lock held but runtime identity is unavailable at {}: {error}; retrying",
+            unix_now(), runtime_path.display()
+        ),
+    }
 }
 
 fn read_process_identity(path: &Path) -> io::Result<ProcessIdentity> {
@@ -1382,6 +1402,10 @@ fn spawn_core(
         command.args(["--exact", "c8_core_lock_stub_process_child", "--nocapture"]);
         let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
         command.env("THALA_TEST_CORE_LOCK_PATH", core_lock_path);
+        command.env(
+            "THALA_TEST_CORE_RUNTIME_PATH",
+            Path::new(&config.paths.state_dir).join("core-runtime.json"),
+        );
         command.env("THALA_TEST_CORE_RUNTIME_INSTANCE", instance);
         #[cfg(feature = "test-support")]
         for key in [
@@ -1425,51 +1449,14 @@ fn spawn_core(
         process_group_id: None,
     };
     let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-    // Give the Core a chance to acquire and publish its OS lock identity. If
-    // it already holds core.lock, that identity is the recovery authority.
-    let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
-    let deadline = std::time::Instant::now() + Duration::from_millis(200);
-    let mut locked_identity = None;
-    let mut core_lock_observed = false;
-    while std::time::Instant::now() < deadline && child.try_wait()?.is_none() {
-        let probe = open_lock_file(&core_lock_path)?;
-        if !try_lock(&probe)? {
-            core_lock_observed = true;
-            locked_identity = read_process_identity(&core_lock_path)
-                .ok()
-                .filter(process_identity_alive);
-            if locked_identity.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-            continue;
+    if test_core.is_none() {
+        // Until WP10 gives Core this responsibility, the daemon publishes the
+        // spawned child's identity. Test Core stubs publish their own file.
+        if let Err(error) = thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
         }
-        drop(probe);
-        thread::sleep(Duration::from_millis(5));
-    }
-    #[cfg(feature = "test-support")]
-    if locked_identity.is_some() {
-        if let (Some(marker), Some(release)) = (
-            std::env::var_os("THALA_TEST_CORE_LOCKED_MARKER"),
-            std::env::var_os("THALA_TEST_CORE_LOCK_RELEASE"),
-        ) {
-            fs::write(marker, b"locked")?;
-            let release = PathBuf::from(release);
-            while !release.exists() {
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-    }
-    let Some(identity) = locked_identity.or_else(|| (!core_lock_observed).then_some(identity))
-    else {
-        // A live Core owns the OS lock, but has not published complete identity
-        // bytes yet. Keep the child handle; a later tick will reconcile it.
-        return Ok(child);
-    };
-    if let Err(error) = thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
     }
     Ok(child)
 }
@@ -1596,13 +1583,19 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let lock_path = state.path().join("daemon.lock");
         for bytes in [b"".as_slice(), b"{ half-written".as_slice()] {
+            fs::write(&lock_path, bytes).unwrap();
+            let acquired = acquire_daemon_lock(state.path())
+                .expect("an available lock is acquired without writing identity bytes");
+            drop(acquired);
+            assert_eq!(fs::read(&lock_path).unwrap(), bytes);
+
             let holder = open_lock_file(&lock_path).unwrap();
             assert!(try_lock(&holder).unwrap());
-            fs::write(&lock_path, bytes).unwrap();
             let error = acquire_daemon_lock(state.path())
                 .expect_err("an OS-locked file cannot be taken over from its contents");
             assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
             drop(holder);
+            assert_eq!(fs::read(&lock_path).unwrap(), bytes);
         }
     }
 

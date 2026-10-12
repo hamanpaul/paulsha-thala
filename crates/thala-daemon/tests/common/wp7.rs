@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
+use std::path::Path;
 
 use thala_domain::agent::DiscoveryRecord;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
@@ -8,6 +10,63 @@ use thala_domain::ids::{BudgetId, BuildId, CommitId, JobId, LedgerEntryId, Reser
 use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
 use thala_domain::persona::Persona;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+/// Include the runtime artifacts and wrapper-visible logs when launch integration tests time out.
+pub fn runtime_directory_diagnostic(runtime_dir: &Path) -> String {
+    let mut entries = match fs::read_dir(runtime_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return format!(
+                "runtime_dir={} read_dir_error={error}",
+                runtime_dir.display()
+            );
+        }
+    };
+    entries.sort();
+    let mut diagnostic = format!("runtime_dir={} contents:", runtime_dir.display());
+    for path in entries {
+        match fs::metadata(&path) {
+            Ok(metadata) => diagnostic.push_str(&format!(
+                "\n{} ({} bytes)",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                metadata.len()
+            )),
+            Err(error) => diagnostic.push_str(&format!(
+                "\n{} (metadata error: {error})",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )),
+        }
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(
+                "wrapper.stderr.log"
+                    | "stdout.log"
+                    | "stderr.log"
+                    | "runtime.json"
+                    | "terminal.json"
+            )
+        ) {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let shown = &bytes[..bytes.len().min(8 * 1024)];
+                    diagnostic.push_str(&format!(
+                        "\n--- {} ---\n{}",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        String::from_utf8_lossy(shown)
+                    ));
+                    if bytes.len() > shown.len() {
+                        diagnostic.push_str("\n<truncated>");
+                    }
+                }
+                Err(error) => diagnostic.push_str(&format!("\nread error: {error}")),
+            }
+        }
+    }
+    diagnostic
+}
 
 /// Add a uniquely named Ready builder claim to a shared test store for WP7 capacity fixtures.
 #[allow(clippy::too_many_arguments)]

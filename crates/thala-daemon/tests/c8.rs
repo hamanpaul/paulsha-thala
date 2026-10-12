@@ -709,8 +709,16 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     });
     let core_runtime = std::path::Path::new(&runtime.paths.state_dir).join("core-runtime.json");
     let core_lock = std::path::Path::new(&runtime.paths.state_dir).join("core.lock");
+    std::fs::write(&core_lock, b"{ partial diagnostic only").unwrap();
+    let core_lock_holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&core_lock)
+        .unwrap();
+    core_lock_holder.try_lock().unwrap();
     thala_daemon::envelope_io::write_json_atomic(&core_runtime, &core_identity).unwrap();
-    std::fs::write(&core_lock, serde_json::to_vec(&core_identity).unwrap()).unwrap();
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     let discovery = facts
         .snapshots
@@ -752,6 +760,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     wait_for_c8_daemon_ready(&mut daemon.0, &runtime);
     first_core.0.kill().unwrap();
     first_core.0.wait().unwrap();
+    drop(core_lock_holder);
     let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let current: serde_json::Value =
@@ -846,11 +855,13 @@ fn wait_for_c8_runtime(runtime: &common::TestRuntime, job: &thala_domain::job::J
     let path = std::path::Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("runtime.json");
+    let runtime_dir = path.parent().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !path.is_file() {
         assert!(
             std::time::Instant::now() < deadline,
-            "wrapper did not write runtime.json"
+            "wrapper did not write runtime.json; {}",
+            common::wp7::runtime_directory_diagnostic(runtime_dir)
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

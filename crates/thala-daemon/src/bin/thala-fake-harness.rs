@@ -178,6 +178,8 @@ fn run() -> io::Result<i32> {
             }
         }
         run_git_actions(&scenario)?;
+        wait_after_git_actions(&scenario)?;
+        run_git_actions_after_wait(&scenario)?;
         rewrite_skill_mount(&scenario)?;
     }
 
@@ -424,6 +426,58 @@ fn run_git_actions(scenario: &Value) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn wait_after_git_actions(scenario: &Value) -> io::Result<()> {
+    let Some(sync) = scenario.get("sync_after_git_actions") else {
+        return Ok(());
+    };
+    let marker = sync
+        .get("marker_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sync_after_git_actions.marker_path is required",
+            )
+        })?;
+    let release = sync
+        .get("release_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sync_after_git_actions.release_path is required",
+            )
+        })?;
+    fs::write(marker, b"git actions complete")?;
+    let deadline = std::time::Instant::now()
+        + Duration::from_millis(
+            sync.get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000),
+        );
+    while !Path::new(release).exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "git action synchronization was not released",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn run_git_actions_after_wait(scenario: &Value) -> io::Result<()> {
+    let Some(actions) = scenario
+        .get("git_actions_after_wait")
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    run_git_actions(&json!({"git_actions": actions}))
 }
 
 fn rewrite_skill_mount(scenario: &Value) -> io::Result<()> {

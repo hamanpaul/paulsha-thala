@@ -196,6 +196,11 @@ fn harvest_job(
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
     .map_err(store_error)?;
+    if record.candidate.is_some() {
+        crate::crash_point::crash_point(
+            crate::crash_point::CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
+        );
+    }
     if let Some(plan) = planner_plan {
         if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
             eprintln!(

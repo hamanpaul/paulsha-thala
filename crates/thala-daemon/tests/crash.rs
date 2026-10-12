@@ -955,6 +955,222 @@ fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
 }
 
 #[test]
+fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+    };
+    use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationKind};
+    use thala_domain::ids::{OperationId, Seq};
+    use thala_domain::job::RuntimeInstanceSource;
+    use thala_domain::ports::GitOperationPort;
+    use thala_domain::ship_candidate::TargetTip;
+    use thala_git::cli::GitCli;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-s17f-k9-cleanup",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides fake scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["write_file"] = serde_json::json!("k9-output.txt");
+    scenario["write_content"] = serde_json::json!("accepted builder output\n");
+    scenario["git_actions"] = serde_json::json!([
+        ["add", "k9-output.txt"],
+        ["commit", "--quiet", "-m", "accepted builder output"]
+    ]);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch the builder using the plan's declared build stage");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let mut git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let launch_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("launch.json");
+    let launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(launch_path).unwrap();
+    let source_commit = git.head_commit(&path).unwrap().unwrap();
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_instance.runtime_instance_id,
+        "tree_exited",
+    )
+    .expect("record mechanical builder exit");
+    common::launch_recovery::stub_core_harvest(&connection, &config, &job)
+        .expect("collect terminal output before the cleanup decision");
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.stages.iter().any(|stage| stage.id == job.stage)));
+    let base = launch.launch_commit.clone().unwrap();
+    let identity = git
+        .candidate_identity_of(&job.claim, &source_commit, &base)
+        .unwrap();
+    let CandidateIdentity::Git {
+        tree,
+        base,
+        work_diff,
+    } = identity
+    else {
+        panic!("builder result has a Git candidate identity");
+    };
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let candidate = Candidate::new(
+        job.claim.clone(),
+        CandidateIdentity::Git {
+            tree: tree.clone(),
+            base: base.clone(),
+            work_diff,
+        },
+        facts.spec.version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(job.r#ref.clone()),
+                None,
+                Seq(u64::try_from(next_seq + 1).unwrap()),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .unwrap(),
+        ),
+    );
+    thala_store::write::insert_candidate(&connection, &candidate).unwrap();
+    let operation = GitOperation {
+        id: OperationId::from("s17f-k9-candidate-ref"),
+        claim: job.claim.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: Some(TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: launch.launch_commit.clone().unwrap(),
+        }),
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(tree)),
+        ship_candidate: None,
+        candidate: Some(candidate.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(u64::try_from(next_seq + 2).unwrap()),
+        result: None,
+    };
+    thala_store::write::insert_git_operation(&connection, &operation).unwrap();
+    let operation_result = git.execute(&operation).unwrap();
+    thala_store::write::record_git_operation_result(&connection, &operation.id, &operation_result)
+        .unwrap();
+    thala_store::write::insert_candidate_ref(
+        &connection,
+        &thala_domain::candidate::CandidateRefRecord {
+            claim: job.claim.clone(),
+            candidate: candidate.id.clone(),
+            ref_name: format!("refs/thala/candidates/{}/{}", job.claim, candidate.id),
+            created_by: operation.id,
+            recycled_by: None,
+            retain_until_unix: None,
+        },
+    )
+    .unwrap();
+
+    thala_store::write::cancel_claim(
+        &connection,
+        &job.claim,
+        "K9 cleanup fixture close",
+        1_800_000_001,
+        0,
+    )
+    .unwrap();
+    assert!(
+        path.is_dir(),
+        "candidate output remains available before cleanup"
+    );
+
+    let config_path = runtime.root.path().join("k9-reconcile-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "s17f_k9_crash_child"])
+        .env("THALA_K9_RECONCILE_CONFIG", &config_path)
+        .spawn()
+        .expect("spawn daemon reconcile fixture");
+    let status = child.wait().unwrap();
+    assert!(
+        !status.success(),
+        "daemon should abort between ref persistence and Deleted"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGABRT),
+        "K9 must reach the armed crash point"
+    );
+    assert!(
+        path.is_dir(),
+        "K9 leaves the worktree intact before Deleted"
+    );
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_002)
+        .expect("restart daemon reconcile");
+    assert!(!path.exists(), "restarted reconcile completes deletion");
+    assert!(!doctor.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::WorktreeCleanupFailed
+    }));
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let record = facts
+        .worktrees
+        .iter()
+        .find(|record| record.intent.job == job.r#ref)
+        .expect("registered builder worktree remains in history");
+    assert!(record.is_deleted());
+}
+
+#[test]
+fn s17f_k9_crash_child() {
+    let Ok(config_path) = std::env::var("THALA_K9_RECONCILE_CONFIG") else {
+        return;
+    };
+    let config: thala_daemon::config::DaemonConfig =
+        serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    thala_daemon::crash_point::arm(Some(
+        thala_daemon::crash_point::CrashPoint::WorktreeAfterRefPersistedBeforeDeleted,
+    ));
+    let _ = thala_daemon::worktree::worktree_reconcile(&config, &connection, 1_800_000_002);
+}
+
+#[test]
 fn s11_7_crash_after_runtime_json_before_sqlite() {
     assert_real_launch_crash_is_adopted(
         thala_daemon::crash_point::CrashPoint::LaunchAfterRuntimeObservedBeforeSqlite,

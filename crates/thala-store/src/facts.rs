@@ -1768,23 +1768,6 @@ pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreErr
         )?,
         "temporary reference",
     )?;
-    let cleanup_failures = {
-        let mut statement = connection.prepare(
-            "SELECT w.claim_id, w.job_id, w.attempt, f.reason FROM worktree_cleanup_failures f
-             JOIN worktrees w USING(worktree_id) ORDER BY f.observed_seq, f.worktree_id, f.attempt_no",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                ClaimId::from(row.get::<_, String>(0)?),
-                JobRef {
-                    job: JobId::from(row.get::<_, String>(1)?),
-                    attempt: row.get(2)?,
-                },
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
     let isolated = {
         let mut statement = connection.prepare(
             "SELECT snapshot_id, reason FROM isolated_snapshots ORDER BY isolated_seq, snapshot_id",
@@ -1794,15 +1777,7 @@ pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreErr
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    let mut entries = cleanup_failures
-        .into_iter()
-        .map(|(claim, job, detail)| DoctorEntry {
-            kind: DoctorKind::WorktreeCleanupFailed,
-            claim: Some(claim),
-            job: Some(job),
-            detail,
-        })
-        .collect::<Vec<_>>();
+    let mut entries = Vec::new();
     entries.extend(isolated.into_iter().map(|(snapshot, reason)| DoctorEntry {
         kind: DoctorKind::SnapshotIsolated,
         claim: None,

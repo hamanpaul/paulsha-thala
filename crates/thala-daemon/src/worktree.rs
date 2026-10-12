@@ -23,6 +23,26 @@ const MAX_CONSECUTIVE_ADD_FAILURES: u8 = 3;
 const WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(600);
 static ADD_FAILURES: OnceLock<Mutex<BTreeMap<String, u8>>> = OnceLock::new();
 static ISOLATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-support")]
+static REMOVE_FAILURE_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+#[cfg(feature = "test-support")]
+static OBSERVATION_PAUSE: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
+
+#[cfg(feature = "test-support")]
+pub fn fail_next_worktree_remove_for_test(path: PathBuf) {
+    *REMOVE_FAILURE_PATH
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("remove failure hook mutex poisoned") = Some(path);
+}
+
+#[cfg(feature = "test-support")]
+pub fn arm_worktree_observation_pause_for_test(marker: PathBuf, release: PathBuf) {
+    *OBSERVATION_PAUSE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("observation pause hook mutex poisoned") = Some((marker, release));
+}
 
 /// Create or recover a job's detached worktree, register it, and write its checkout baseline.
 ///
@@ -1378,8 +1398,21 @@ fn reconcile_worktrees(
             ));
         }
     }
+    pause_after_worktree_observation_for_test();
     if !isolation_blocked {
         for (path, observed_path) in &orphan_paths {
+            if let Err(error) = safe_managed_worktree_path(&root, &path.to_string_lossy()) {
+                doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeKept,
+                    claim_for_managed_path(&root, path),
+                    None,
+                    format!(
+                        "unsafe worktree path kept without isolation: {} ({error})",
+                        path.display()
+                    ),
+                ));
+                continue;
+            }
             match isolate_managed_orphan(
                 connection,
                 &root,
@@ -1410,9 +1443,12 @@ fn reconcile_worktrees(
         }
     }
 
+    mark_eligible_worktrees_deleted(connection, &root, &records, now_unix, &mut doctor)?;
+    let removal_records = load_all_worktree_records(connection)?;
+
     // Deleted is a durable removal request. A crash or earlier failure leaves the record in
     // place and the next daemon iteration retries the physical removal.
-    for record in &records {
+    for record in &removal_records {
         if !record.is_deleted() {
             continue;
         }
@@ -1439,7 +1475,7 @@ fn reconcile_worktrees(
             crate::crash_point::crash_point(
                 crate::crash_point::CrashPoint::WorktreeAfterDeletedBeforeRemove,
             );
-            match git.worktree_remove(&path) {
+            match remove_worktree_for_cleanup(&git, &path) {
                 Ok(()) => {}
                 Err(error) => {
                     let reason = error.to_string();
@@ -1448,13 +1484,17 @@ fn reconcile_worktrees(
                         &record.intent.id,
                         &reason,
                     ) {
-                        doctor.push(worktree_doctor(
-                            DoctorKind::WorktreeCleanupFailed,
-                            Some(record.intent.claim.clone()),
-                            Some(record.intent.job.clone()),
-                            format!("{reason}; could not persist cleanup failure: {store_error}"),
-                        ));
-                    } else {
+                        if fs::symlink_metadata(&path).is_ok() {
+                            doctor.push(worktree_doctor(
+                                DoctorKind::WorktreeCleanupFailed,
+                                Some(record.intent.claim.clone()),
+                                Some(record.intent.job.clone()),
+                                format!(
+                                    "{reason}; could not persist cleanup failure: {store_error}"
+                                ),
+                            ));
+                        }
+                    } else if fs::symlink_metadata(&path).is_ok() {
                         doctor.push(worktree_doctor(
                             DoctorKind::WorktreeCleanupFailed,
                             Some(record.intent.claim.clone()),
@@ -1463,22 +1503,6 @@ fn reconcile_worktrees(
                         ));
                     }
                     continue;
-                }
-            }
-        }
-        if let Some(branch) = record.intent.branch.as_ref().map(|branch| branch.as_ref()) {
-            let prefix = format!("thala/{}/", record.intent.claim);
-            if branch.starts_with(&prefix) {
-                let reference = format!("refs/heads/{branch}");
-                if let Err(error) = delete_ref_if_present(&git, &reference) {
-                    doctor.push(worktree_doctor(
-                        DoctorKind::WorktreeKept,
-                        Some(record.intent.claim.clone()),
-                        Some(record.intent.job.clone()),
-                        format!(
-                            "builder branch retained after worktree removal: {reference} ({error})"
-                        ),
-                    ));
                 }
             }
         }
@@ -1509,8 +1533,112 @@ fn reconcile_worktrees(
             ));
         }
     }
-    cleanup_closed_claim_refs(connection, &git, &root, &records, &mut doctor)?;
+    let current_records = load_all_worktree_records(connection)?;
+    cleanup_closed_claim_refs(connection, &git, &root, &current_records, &mut doctor)?;
     Ok(doctor)
+}
+
+fn remove_worktree_for_cleanup(git: &GitCli, path: &Path) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    {
+        let mut fail_path = REMOVE_FAILURE_PATH
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("remove failure hook mutex poisoned");
+        if fail_path
+            .as_ref()
+            .is_some_and(|fail_path| paths_equal(fail_path, path))
+        {
+            *fail_path = None;
+            return Err(io::Error::other("injected worktree remove failure"));
+        }
+    }
+    git.worktree_remove(path).map_err(git_io)
+}
+
+#[cfg(feature = "test-support")]
+fn pause_after_worktree_observation_for_test() {
+    let pause = OBSERVATION_PAUSE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .expect("observation pause hook mutex poisoned")
+        .take();
+    if let Some((marker, release)) = pause {
+        let _ = fs::write(marker, b"worktree observation persisted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !release.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(not(feature = "test-support"))]
+fn pause_after_worktree_observation_for_test() {}
+
+fn mark_eligible_worktrees_deleted(
+    connection: &Connection,
+    root: &Path,
+    records: &[WorktreeRecord],
+    now_unix: u64,
+    doctor: &mut Vec<DoctorEntry>,
+) -> io::Result<()> {
+    let Some(runtime) = thala_store::facts::load_runtime_instance(connection).map_err(store_io)?
+    else {
+        return Ok(());
+    };
+    let mut claims = records
+        .iter()
+        .filter(|record| !record.is_deleted())
+        .map(|record| record.intent.claim.clone())
+        .collect::<Vec<_>>();
+    claims.sort();
+    claims.dedup();
+
+    for claim in claims {
+        let facts = match thala_store::facts::load_claim_facts_with_runtime(
+            connection,
+            &claim,
+            &runtime.runtime_instance_id,
+            now_unix,
+        ) {
+            Ok(facts) => facts,
+            Err(error) => {
+                doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeKept,
+                    Some(claim.clone()),
+                    None,
+                    format!("worktree cleanup facts unavailable; paths kept: {error}"),
+                ));
+                continue;
+            }
+        };
+        for record in facts.worktrees.iter().filter(|record| !record.is_deleted()) {
+            if let Err(error) = safe_managed_worktree_path(root, &record.intent.path) {
+                doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeKept,
+                    Some(record.intent.claim.clone()),
+                    Some(record.intent.job.clone()),
+                    format!(
+                        "unsafe registered worktree path kept: {} ({error})",
+                        record.intent.path
+                    ),
+                ));
+                continue;
+            }
+            let condition = thala_domain::worktree::worktree_condition_with_exit(&facts, record);
+            if thala_domain::worktree::worktree_cleanup(record, &condition)
+                != thala_domain::worktree::WorktreeOutcome::Delete
+            {
+                continue;
+            }
+            crate::crash_point::crash_point(
+                crate::crash_point::CrashPoint::WorktreeAfterRefPersistedBeforeDeleted,
+            );
+            append_worktree_event(connection, &record.intent.id, &WorktreeEvent::Deleted)
+                .map_err(store_io)?;
+        }
+    }
+    Ok(())
 }
 
 fn load_all_worktree_records(connection: &Connection) -> io::Result<Vec<WorktreeRecord>> {
@@ -1783,14 +1911,12 @@ fn cleanup_closed_claim_refs(
         }
         let branch_prefix = format!("refs/heads/thala/{claim}/");
         for (reference, _) in git.for_each_ref(&branch_prefix).map_err(git_io)? {
-            if let Err(error) = delete_ref_if_present(git, &reference) {
-                doctor.push(worktree_doctor(
-                    DoctorKind::LocalBranchResidual,
-                    Some(thala_domain::ids::ClaimId::from(claim.clone())),
-                    None,
-                    format!("{reference}: {error}"),
-                ));
-            }
+            doctor.push(worktree_doctor(
+                DoctorKind::LocalBranchResidual,
+                Some(thala_domain::ids::ClaimId::from(claim.clone())),
+                None,
+                format!("{reference}: Core GitOperation DeleteBranch pending"),
+            ));
         }
         let temporary_prefix = format!("refs/thala/ship/{claim}/");
         for (reference, _) in git.for_each_ref(&temporary_prefix).map_err(git_io)? {

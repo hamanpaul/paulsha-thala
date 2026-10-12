@@ -77,36 +77,7 @@ fn e7_builder_branch_switch_is_branch_mutation() {
 
 #[test]
 fn e7_builder_unregistered_worktree_is_branch_mutation_and_isolated() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let job = common::worktree::job(None);
-    let connection = common::worktree::seeded_connection(&job);
-    let path = common::worktree_cleanup::managed_orphan(&runtime, "e7-unregistered").unwrap();
-    let path_text = common::worktree_cleanup::normalized(&path);
-
-    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_100).unwrap();
-    let launch = launch_for(&runtime, &job);
-    let check = check(
-        None,
-        Some(common::worktree::checkout(&runtime)),
-        true,
-        [path_text],
-        BTreeMap::new(),
-    );
-    assert_eq!(
-        thala_domain::agent::workspace_violation(&launch, Some(&check), &BTreeSet::new()),
-        Some(thala_domain::job::FailureClass::BranchMutation)
-    );
-    assert!(doctor
-        .iter()
-        .any(|entry| entry.kind == thala_domain::projection::DoctorKind::WorktreeIsolated));
-    assert!(
-        !path.exists(),
-        "unregistered worktree moved out of worktree_root"
-    );
-    assert!(fs::read_dir(&runtime.paths.isolation_root)
-        .unwrap()
-        .next()
-        .is_some());
+    run_live_unregistered_worktree_case(LiveReconcile::AfterHarvest);
 }
 
 #[test]
@@ -244,6 +215,235 @@ fn e7_unregistered_worktree_isolated_before_harvest_still_branch_mutation() {
         Some(thala_domain::job::FailureClass::BranchMutation)
     );
     assert!(!orphan.exists());
+}
+
+#[test]
+fn e7_unregistered_worktree_isolated_before_live_harvest_still_branch_mutation() {
+    run_live_unregistered_worktree_case(LiveReconcile::BeforeHarvest);
+}
+
+#[test]
+fn e7_observation_survives_daemon_kill_before_isolation_and_restart() {
+    run_live_unregistered_worktree_case(LiveReconcile::RestartBetweenObservationAndMove);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveReconcile {
+    AfterHarvest,
+    BeforeHarvest,
+    RestartBetweenObservationAndMove,
+}
+
+#[test]
+fn e7_reconcile_pause_child() {
+    let Ok(config_path) = std::env::var("THALA_TEST_RECONCILE_CONFIG") else {
+        return;
+    };
+    let config: thala_daemon::config::DaemonConfig =
+        serde_json::from_slice(&fs::read(config_path).unwrap()).unwrap();
+    let connection =
+        thala_store::connection::open_path(&PathBuf::from(&config.paths.state_db)).unwrap();
+    thala_daemon::worktree::arm_worktree_observation_pause_for_test(
+        PathBuf::from(std::env::var("THALA_TEST_RECONCILE_MARKER").unwrap()),
+        PathBuf::from(std::env::var("THALA_TEST_RECONCILE_RELEASE").unwrap()),
+    );
+    let _ = thala_daemon::worktree::worktree_reconcile(&config, &connection, 1_800_000_010);
+}
+
+fn run_live_unregistered_worktree_case(mode: LiveReconcile) {
+    use std::process::Command;
+    use thala_domain::job::RuntimeInstanceSource;
+    use thala_git::cli::GitCli;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let reconcile_before_harvest = mode != LiveReconcile::AfterHarvest;
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        if reconcile_before_harvest {
+            "ri-e7-live-w10"
+        } else {
+            "ri-e7-live-w2"
+        },
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides fake harness scenario");
+    let marker = runtime.root.path().join("e7-worktree-added");
+    let release = runtime.root.path().join("e7-worktree-release");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["git_actions"] = serde_json::json!([["worktree", "add", "--detach", "../2", "HEAD"]]);
+    scenario["sync_after_git_actions"] = serde_json::json!({
+        "marker_path": marker,
+        "release_path": release,
+        "timeout_ms": 30000
+    });
+    if reconcile_before_harvest {
+        scenario["git_actions_after_wait"] = serde_json::json!([
+            ["add", "-A"],
+            [
+                "commit",
+                "--allow-empty",
+                "--quiet",
+                "-m",
+                "commit after reconcile"
+            ]
+        ]);
+    }
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch live builder");
+    assert_eq!(wrappers.len(), 1);
+    let wrapper = wrappers.remove(0);
+    assert!(
+        common::poll_until(std::time::Duration::from_secs(10), || marker.is_file()),
+        "fake harness did not reach the post-worktree synchronization point"
+    );
+
+    let orphan = PathBuf::from(&runtime.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join("2");
+    assert!(
+        orphan.is_dir(),
+        "builder-created worktree exists before reconcile"
+    );
+    if mode == LiveReconcile::BeforeHarvest {
+        let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_010)
+            .expect("daemon reconcile while builder remains live");
+        assert!(
+            fs::read(
+                PathBuf::from(&config.paths.runtime_root)
+                    .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+                    .join("unregistered-worktrees.json")
+            )
+            .is_ok(),
+            "reconcile persists the pre-isolation observation"
+        );
+        assert!(doctor
+            .iter()
+            .any(|entry| { entry.kind == thala_domain::projection::DoctorKind::WorktreeIsolated }));
+        assert!(
+            !orphan.exists(),
+            "reconcile isolates but never deletes the worktree"
+        );
+    } else if mode == LiveReconcile::RestartBetweenObservationAndMove {
+        let config_path = runtime.root.path().join("worktree-reconcile-config.json");
+        fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let pause_marker = runtime.root.path().join("worktree-observation-persisted");
+        let pause_release = runtime.root.path().join("worktree-observation-release");
+        let mut reconcile_process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "e7_reconcile_pause_child"])
+            .env("THALA_TEST_RECONCILE_CONFIG", &config_path)
+            .env("THALA_TEST_RECONCILE_MARKER", &pause_marker)
+            .env("THALA_TEST_RECONCILE_RELEASE", &pause_release)
+            .spawn()
+            .expect("spawn daemon reconcile subprocess");
+        assert!(
+            common::poll_until(std::time::Duration::from_secs(10), || {
+                pause_marker.is_file()
+            }),
+            "reconcile did not pause after persisting observation"
+        );
+        reconcile_process
+            .kill()
+            .expect("kill daemon reconcile process");
+        assert!(!reconcile_process.wait().unwrap().success());
+        let observation_path = PathBuf::from(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+            .join("unregistered-worktrees.json");
+        assert!(
+            observation_path.is_file(),
+            "observation survives process death"
+        );
+        assert!(orphan.is_dir(), "killed process had not moved the worktree");
+        let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_011)
+            .expect("replacement daemon reconcile");
+        assert!(doctor
+            .iter()
+            .any(|entry| { entry.kind == thala_domain::projection::DoctorKind::WorktreeIsolated }));
+        assert!(
+            !orphan.exists(),
+            "replacement reconcile isolates the worktree"
+        );
+    }
+
+    fs::write(&release, b"continue builder").unwrap();
+    assert!(
+        common::wait_for_child(wrapper, std::time::Duration::from_secs(10))
+            .unwrap()
+            .success()
+    );
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core to harvest builder output");
+    core.wait_for_runtime_identity().expect("Core identity");
+    assert!(
+        common::poll_until(std::time::Duration::from_secs(10), || {
+            connection
+                .query_row(
+                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        }),
+        "Core did not collect builder terminal"
+    );
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let results = thala_store::facts::load_job_results(&connection, &job.claim).unwrap();
+    let result = results
+        .iter()
+        .find(|result| result.binding.job == job.r#ref)
+        .expect("builder result was harvested");
+    assert!(matches!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+    ));
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(
+        facts.candidates.iter().all(|candidate| {
+            !matches!(
+                candidate.lineage.origin,
+                thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                    if origin == &job.r#ref
+            )
+        }),
+        "a builder with an unregistered worktree cannot publish a candidate"
+    );
+
+    if mode == LiveReconcile::AfterHarvest {
+        let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_011)
+            .expect("daemon reconcile after harvest");
+        assert!(doctor
+            .iter()
+            .any(|entry| { entry.kind == thala_domain::projection::DoctorKind::WorktreeIsolated }));
+    }
+    assert!(!orphan.exists());
+    assert!(fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name().to_string_lossy().ends_with("-2")));
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    assert!(git
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .all(|record| { !record.path.ends_with("/2") && !record.path.ends_with("\\2") }));
+    let exec_count = PathBuf::from(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
+    assert_eq!(fs::read_to_string(exec_count).unwrap().trim(), "1");
 }
 
 #[cfg(target_os = "linux")]

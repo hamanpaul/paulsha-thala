@@ -1096,7 +1096,13 @@ fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
         "/tmp/worktrees",
     );
     assert_eq!(intent.branch, Some(BranchName::from("thala/claim/build/2")));
-    assert_eq!(intent.path, "/tmp/worktrees/claim/builder/2");
+    // m3-wp7-r8-rulings (a): the intent path is joined per component, so the expected value
+    // uses the platform separator (identical to the old string on Unix).
+    let expected_path = std::path::Path::new("/tmp/worktrees")
+        .join("claim")
+        .join("builder")
+        .join("2");
+    assert_eq!(intent.path, expected_path.to_string_lossy());
     let intended = WorktreeRecord {
         intent: intent.clone(),
         events: Vec::new(),

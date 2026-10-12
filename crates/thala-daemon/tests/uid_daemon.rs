@@ -5,7 +5,6 @@ mod common;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io;
-use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -37,13 +36,7 @@ fn wait_for_ready(daemon: &mut std::process::Child, runtime: &common::TestRuntim
             return;
         }
         if let Some(status) = daemon.try_wait().expect("daemon wait failed") {
-            let mut stderr = String::new();
-            daemon
-                .stderr
-                .take()
-                .expect("daemon stderr is piped")
-                .read_to_string(&mut stderr)
-                .expect("read daemon stderr");
+            let stderr = common::daemon::stderr_text(daemon);
             panic!(
                 "daemon exited before ready ({status}): {stderr}; {}",
                 common::wp7::runtime_directory_diagnostic(Path::new(&runtime.paths.state_dir))
@@ -136,13 +129,7 @@ fn s11_6_daemon_refuses_root_mode_when_db_owner_mismatch() {
         );
         thread::sleep(Duration::from_millis(20));
     };
-    let mut stderr = String::new();
-    daemon
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    let stderr = common::daemon::stderr_text(&daemon);
     assert!(!status.success());
     assert!(
         stderr.contains("state database owner does not match Core UID"),

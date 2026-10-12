@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::io::Read;
 use std::process::{Child, Command};
 use thala_daemon::platform::{LaunchError, ProcessTreePort};
 use thala_domain::job::{
@@ -874,13 +873,7 @@ fn wait_for_c8_daemon_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
             return;
         }
         if let Some(status) = daemon.try_wait().unwrap() {
-            let mut stderr = String::new();
-            daemon
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
+            let stderr = common::daemon::stderr_text(daemon);
             panic!("daemon exited before ready ({status}): {stderr}");
         }
         assert!(

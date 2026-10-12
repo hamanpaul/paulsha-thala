@@ -1,11 +1,130 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use crate::common::{self, TestRuntime};
 use thala_domain::job::{LaunchKind, LaunchRecord};
+use thala_domain::projection::{MonitorProtocolVersion, MonitorQuery, MonitorRequest};
+
+/// Stderr log file of every child started by [`spawn_with_stderr_log`], keyed by process id.
+static STDERR_LOGS: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
+static STDERR_LOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+/// Spawns `command` with its stderr written to a new file under the test runtime root.
+///
+/// A pipe is not used. A Windows anonymous pipe has a small default buffer (about 4 KB), and nothing
+/// drains it while a test runs: once the daemon's diagnostics fill it, the daemon can block inside
+/// `eprintln!`, which stops its tick and with it Core restarts and job rediscovery. Every Core and
+/// wrapper the daemon starts also inherits the pipe, so it stays open after the daemon exits. A file
+/// has neither problem, and [`stderr_text`] reads it at any time.
+pub fn spawn_with_stderr_log(command: &mut Command, runtime: &TestRuntime) -> io::Result<Child> {
+    let sequence = STDERR_LOG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let path = runtime
+        .root
+        .path()
+        .join(format!("daemon-stderr-{sequence}.log"));
+    let file = fs::File::create(&path)?;
+    let child = command.stderr(Stdio::from(file)).spawn()?;
+    STDERR_LOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(child.id(), path);
+    Ok(child)
+}
+
+/// Everything the child has written to stderr so far, read from its log file.
+pub fn stderr_text(child: &Child) -> String {
+    let path = STDERR_LOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&child.id())
+        .cloned();
+    match path {
+        Some(path) => match fs::read(&path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => format!("<cannot read {}: {error}>", path.display()),
+        },
+        None => "<child stderr was not logged to a file>".to_owned(),
+    }
+}
+
+/// Why a Core restart did not show up. The daemon rewrites daemon-doctor.json on every tick, so its
+/// age shows whether the tick still runs, and the monitor thread answers even when the tick does not.
+/// Also reported: the daemon's exit status, the Core lock's state, the last Core identity and whether
+/// that process is alive, and the daemon's stderr. The lock is probed and released at once, never read.
+pub fn core_restart_diagnostic(daemon: &mut Child, runtime: &TestRuntime) -> String {
+    let state_dir = Path::new(&runtime.paths.state_dir);
+    let status = match daemon.try_wait() {
+        Ok(None) => "still running".to_owned(),
+        Ok(Some(status)) => format!("exited with {status}"),
+        Err(error) => format!("status unavailable: {error}"),
+    };
+    let tick = file_age_and_head(&state_dir.join("daemon-doctor.json"));
+    let monitor = match thala_daemon::monitor::client::request(
+        &runtime.paths.monitor_endpoint,
+        &MonitorRequest {
+            protocol: MonitorProtocolVersion(1),
+            query: MonitorQuery::RuntimeStatus,
+        },
+    ) {
+        Ok(_) => "answers".to_owned(),
+        Err(error) => format!("no reply: {error}"),
+    };
+    let identity = match fs::read_to_string(state_dir.join("core-runtime.json")) {
+        Ok(text) => {
+            let alive = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|value| value["pid"].as_u64())
+                .map(|pid| thala_daemon::platform::process_start_time(pid as u32).is_ok());
+            format!("{text} (process alive: {alive:?})")
+        }
+        Err(error) => format!("<unreadable: {error}>"),
+    };
+    format!(
+        "daemon {status}; tick {tick}; monitor {monitor}; core.lock {}; core-runtime.json {identity}; daemon stderr:\n{}",
+        core_lock_state(&state_dir.join("core.lock")),
+        stderr_text(daemon)
+    )
+}
+
+/// How long ago a daemon-written file was last replaced, and the start of its contents.
+fn file_age_and_head(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok());
+            let head = fs::read_to_string(path)
+                .map(|text| text.chars().take(400).collect::<String>())
+                .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+            format!("written {age:?} ago: {head}")
+        }
+        Err(error) => format!("<missing: {error}>"),
+    }
+}
+
+/// Takes the Core lock without blocking, then releases it at once. The file is not read.
+#[allow(clippy::incompatible_msrv)]
+fn core_lock_state(path: &Path) -> String {
+    let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return "absent".to_owned(),
+        Err(error) => return format!("cannot open: {error}"),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            "free".to_owned()
+        }
+        Err(fs::TryLockError::WouldBlock) => "held".to_owned(),
+        Err(fs::TryLockError::Error(error)) => format!("probe failed: {error}"),
+    }
+}
 
 /// Start the real daemon with an isolated config and only explicitly selected environment values.
 /// The caller owns and must stop the returned child process.
@@ -34,8 +153,7 @@ pub fn spawn_daemon_with_env(
         .envs(daemon_env.iter().copied())
         .env("THALA_RUNTIME_INSTANCE_ID", "ri-wp7-test")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::null());
     common::add_git_to_command_path(&mut command);
     for table in &config.harness_tables {
         let kind = table.harness;
@@ -45,30 +163,15 @@ pub fn spawn_daemon_with_env(
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "fake harness is unresolved"))?;
         command.env(&table.executable_env, executable);
     }
-    command.spawn()
+    spawn_with_stderr_log(&mut command, runtime)
 }
 
 /// Stops a daemon child and returns what it wrote to stderr. Failing tests call this from their
 /// guards while unwinding, so the daemon's own diagnostics reach the test report.
-///
-/// A Core child inherits the daemon's stderr pipe and can outlive the daemon, so the read is bounded:
-/// a pipe still held open after the daemon exits is reported as unread instead of blocking the test.
 pub fn stop_daemon_and_read_stderr(child: &mut Child) -> String {
     let _ = child.kill();
     let _ = child.wait();
-    let Some(mut stderr) = child.stderr.take() else {
-        return "<daemon stderr is not piped or was already read>".to_owned();
-    };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = io::Read::read_to_end(&mut stderr, &mut bytes);
-        let _ = sender.send(bytes);
-    });
-    match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => "<daemon stderr is still open in a child process; not read>".to_owned(),
-    }
+    stderr_text(child)
 }
 
 /// Daemon-process environment that shortens the Core restart backoff for fixtures whose Core is a stub.

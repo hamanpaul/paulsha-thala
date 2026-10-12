@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Child;
 #[cfg(windows)]
 use std::process::Command;
@@ -626,6 +626,28 @@ fn launch_one_inner(
     ) {
         return Ok(());
     }
+    if needs_worktree {
+        let intent = thala_domain::worktree::worktree_intent_for(
+            &job.r#ref,
+            stage,
+            &job.claim,
+            job.input.ship_candidate_input.as_ref(),
+            &config.paths.worktree_root,
+        );
+        // m3-wp7-r9-rulings（縱深防禦）：建立任何 per-job 目錄或 worktree 之前先驗證路徑。不安全時
+        // job 維持 Ready、不 spawn、不呼叫 begin_launch，只寫 doctor；回 Ok 而非 Err，不產生每 tick 的
+        // launch failed 日誌，也不做隔離搬移（否則下一 tick 會再次進入準備流程）。
+        if let Some(detail) = unsafe_worktree_path_detail(&config.paths.worktree_root, &intent.path)
+        {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::WorktreeAddFailed,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail,
+            });
+            return Ok(());
+        }
+    }
     let skill_list = skills.expect("successful launch recheck requires the pinned skill list");
     let runtime_dir = runtime_directory(config, job);
     let job_home = Path::new(&config.paths.job_home_root)
@@ -1004,6 +1026,66 @@ fn launch_one_inner(
     .map_err(store_io)?;
     crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSqliteLaunch);
     Ok(())
+}
+
+/// m3-wp7-r9-rulings：claim 與 job id 必須是安全的單一路徑元件，只含 ASCII 英數字與 `.`、`_`、`-`，
+/// 不以 `.` 開頭，長度 1～128 bytes。
+fn is_safe_path_component(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// 比對 worktree root 的一個 component。Windows 不分大小寫；`Path::components` 已把 `/` 與 `\`
+/// 視為同一分隔符。
+fn same_path_component(path: Component<'_>, root: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        path.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&root.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        path == root
+    }
+}
+
+/// 組好的 worktree 路徑必須是 `<worktree_root>/<claim>/<job>/<attempt>`：root 之後恰為三個一般
+/// 路徑元件，且三者皆為安全的單一路徑元件。路徑安全時回 `None`；否則回 doctor 的 detail。
+fn unsafe_worktree_path_detail(worktree_root: &str, worktree_path: &str) -> Option<String> {
+    let mut path_components = Path::new(worktree_path).components();
+    let below_root = Path::new(worktree_root).components().all(|root_component| {
+        path_components
+            .next()
+            .is_some_and(|component| same_path_component(component, root_component))
+    });
+    if !below_root {
+        return Some(format!(
+            "unsafe claim or job id: worktree path {worktree_path:?} is not below the worktree root {worktree_root:?}"
+        ));
+    }
+    let below: Vec<Component<'_>> = path_components.collect();
+    let [claim, job, attempt] = below.as_slice() else {
+        return Some(format!(
+            "unsafe claim or job id: worktree path {worktree_path:?} does not end in exactly three components <claim>/<job>/<attempt>"
+        ));
+    };
+    for (role, component) in [("claim", claim), ("job", job), ("attempt", attempt)] {
+        let safe = matches!(
+            component,
+            Component::Normal(name) if name.to_str().is_some_and(is_safe_path_component)
+        );
+        if !safe {
+            return Some(format!(
+                "unsafe {role} id {:?}: must be one safe path component (ASCII letters, digits, '.', '_', '-'; no leading '.'; 1 to 128 bytes)",
+                component.as_os_str()
+            ));
+        }
+    }
+    None
 }
 
 fn stage_needs_worktree(job: &Job, stage: &Stage) -> bool {
@@ -1512,5 +1594,73 @@ mod prompt_contract_tests {
             .and_then(|section| section.split("\n# Goal").next())
             .expect("empty required skills section");
         assert_eq!(required_skills, "無\n");
+    }
+}
+
+#[cfg(test)]
+mod worktree_path_id_tests {
+    use super::{is_safe_path_component, unsafe_worktree_path_detail};
+    use std::path::Path;
+
+    #[test]
+    fn wp7_r9_safe_path_component_boundaries() {
+        assert!(is_safe_path_component("claim-1_a.b"));
+        assert!(is_safe_path_component("1"));
+        assert!(is_safe_path_component(&"a".repeat(128)));
+        assert!(!is_safe_path_component(""));
+        assert!(!is_safe_path_component(&"a".repeat(129)));
+        assert!(!is_safe_path_component(".hidden"));
+        assert!(!is_safe_path_component(".."));
+        assert!(!is_safe_path_component("a/b"));
+        assert!(!is_safe_path_component("a\\b"));
+        assert!(!is_safe_path_component("a b"));
+        assert!(!is_safe_path_component("a:b"));
+        assert!(!is_safe_path_component("claim\u{e9}"));
+    }
+
+    #[test]
+    fn wp7_r9_worktree_path_detail_accepts_only_root_claim_job_attempt() {
+        let built = Path::new("wt-root")
+            .join("claim-1")
+            .join("job-1")
+            .join("1")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(unsafe_worktree_path_detail("wt-root", &built), None);
+        assert_eq!(unsafe_worktree_path_detail("wt-root/", &built), None);
+
+        let outside = Path::new("other")
+            .join("claim-1")
+            .join("job-1")
+            .join("1")
+            .to_string_lossy()
+            .into_owned();
+        let detail = unsafe_worktree_path_detail("wt-root", &outside).expect("outside root");
+        assert!(detail.contains("unsafe claim or job id"), "{detail}");
+
+        // 以字串前綴比對會誤放行 `wt-rootx`；component 比對必須拒絕。
+        let sibling = Path::new("wt-rootx")
+            .join("claim-1")
+            .join("job-1")
+            .join("1")
+            .to_string_lossy()
+            .into_owned();
+        assert!(unsafe_worktree_path_detail("wt-root", &sibling).is_some());
+
+        let parent = "wt-root/../claim-1/job-1/1";
+        let detail = unsafe_worktree_path_detail("wt-root", parent).expect("parent dir");
+        assert!(detail.contains("unsafe claim or job id"), "{detail}");
+
+        let extra = "wt-root/a/claim-1/job-1/1";
+        let detail = unsafe_worktree_path_detail("wt-root", extra).expect("four components");
+        assert!(detail.contains("unsafe claim or job id"), "{detail}");
+
+        let hidden = "wt-root/.hidden/job-1/1";
+        let detail = unsafe_worktree_path_detail("wt-root", hidden).expect("leading dot");
+        assert!(detail.contains("unsafe claim id"), "{detail}");
+
+        let parent_job = "wt-root/claim-1/../1";
+        let detail = unsafe_worktree_path_detail("wt-root", parent_job).expect("parent job");
+        assert!(detail.contains("unsafe job id"), "{detail}");
     }
 }

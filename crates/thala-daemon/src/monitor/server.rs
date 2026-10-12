@@ -1034,8 +1034,8 @@ fn current_unix_seconds() -> u64 {
 mod tests {
     use super::{
         bounded_events_after, query, query_with_after_watermark, query_with_snapshot_hooks,
-        read_json_line_with_timeout, write_all_with_timeout, write_reply, write_reply_until,
-        ServeLimits, DEFAULT_SERVE_LIMITS, MAX_JSON_LINE,
+        read_json_line_with_timeout, read_json_line_with_timeout_hook, write_all_with_timeout,
+        write_reply, write_reply_until, ServeLimits, DEFAULT_SERVE_LIMITS, MAX_JSON_LINE,
     };
     use std::fs;
     use std::io;
@@ -1333,6 +1333,50 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// 內容 `content_len` 個位元組加結尾換行。
+    fn json_line_of(content_len: usize) -> Vec<u8> {
+        let mut line = vec![b'x'; content_len];
+        line.push(b'\n');
+        line
+    }
+
+    #[test]
+    fn s15_3_json_line_limit_accepts_a_line_exactly_at_the_limit() {
+        // 上限包含結尾換行（與寫出端 `len + 1 > max` 一致）：上限 17 時，16 個位元組加換行剛好 17。
+        let stop = AtomicBool::new(false);
+        let line = json_line_of(16);
+        let mut reader: &[u8] = &line;
+        let read = read_json_line_with_timeout_hook(
+            &mut reader,
+            &stop,
+            Duration::from_secs(1),
+            17,
+            |_, _| {},
+        )
+        .expect("a line exactly at the limit is read")
+        .expect("a complete line is returned");
+        assert_eq!(read.len(), 17);
+    }
+
+    #[test]
+    fn s15_3_json_line_limit_rejects_content_past_the_limit() {
+        // 上限 17：17 個位元組加換行是 18，超過上限；18 個位元組加換行更超過。
+        let stop = AtomicBool::new(false);
+        for content_len in [17, 18] {
+            let line = json_line_of(content_len);
+            let mut reader: &[u8] = &line;
+            let error = read_json_line_with_timeout_hook(
+                &mut reader,
+                &stop,
+                Duration::from_secs(1),
+                17,
+                |_, _| {},
+            )
+            .expect_err("a line past the limit is rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
     #[test]
     fn s15_3_blocked_reply_writer_times_out_and_returns() {
         let mut writer = WouldBlockWriter;
@@ -1357,7 +1401,8 @@ mod tests {
         let limits = ServeLimits {
             max_connections: 32,
             request_idle_timeout: Duration::from_secs(30),
-            reply_write_timeout: Duration::from_millis(500),
+            // 與正式寫入期限相同：若停止訊號沒有取消寫入，等待會超過下方 5 秒的上限。
+            reply_write_timeout: Duration::from_secs(10),
             max_json_line: MAX_JSON_LINE,
             subscribe_poll_interval: Duration::from_millis(200),
         };
@@ -1380,7 +1425,7 @@ mod tests {
             worker.join().expect("reply worker must not panic"),
             Ok(false)
         ));
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

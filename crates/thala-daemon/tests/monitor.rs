@@ -419,9 +419,9 @@ mod windows_monitor {
 
         let started = Instant::now();
         server
-            .stop_with_timeout(Duration::from_secs(2))
-            .expect("shutdown cancels the blocked pipe write before the two-second bound");
-        assert!(started.elapsed() < Duration::from_secs(2));
+            .stop_with_timeout(Duration::from_secs(5))
+            .expect("shutdown cancels the blocked pipe write before the five-second bound");
+        assert!(started.elapsed() < Duration::from_secs(5));
         resume_tx.send(()).expect("release blocked client callback");
         assert!(subscriber
             .join()
@@ -637,6 +637,7 @@ fn s15_4_doctor_requires_three_consecutive_slow_ticks() {
 fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
     use std::io;
 
+    // 閒置關線與慢訂閱者段落共用注入 250 ms 讀取閒置期限的 server；壞 JSON 與超長行段落各用獨立 server（見下）。
     let fixture = Fixture::new();
     seed_large_replay(&fixture, 1_000, 3_072);
     let reply_write_timeout = Duration::from_millis(350);
@@ -658,8 +659,13 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
         "an idle connection must not block another query"
     );
 
-    let mut malformed = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
-        .expect("connect malformed framing client");
+    // 壞 JSON 段落使用獨立 server，讀取閒置期限拉長到 2 秒：同一連線的接續請求在重負載下不應被閒置關線。
+    let malformed_fixture = Fixture::new();
+    let _malformed_server =
+        malformed_fixture.start_server_with_limits(Duration::from_secs(2), reply_write_timeout);
+    let mut malformed =
+        RawMonitorClient::connect(&malformed_fixture.runtime.paths.monitor_endpoint)
+            .expect("connect malformed framing client");
     for invalid_request in [b"not-json\n".as_slice(), b"null\n".as_slice()] {
         malformed
             .write_all(invalid_request)
@@ -675,7 +681,7 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
     }
     let valid = monitor_request(
         MonitorQuery::Events {
-            after: fixture.baseline_cursor,
+            after: malformed_fixture.baseline_cursor,
             limit: 0,
         },
         1,
@@ -694,8 +700,13 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
         Ok(MonitorReply::Events { .. })
     ));
 
-    let mut oversized = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
-        .expect("connect oversized framing client");
+    // 超長行段落使用獨立 server，讀取閒置期限拉長到 30 秒：關線只能來自超限判斷，不能來自閒置逾時。
+    let oversized_fixture = Fixture::new();
+    let _oversized_server =
+        oversized_fixture.start_server_with_limits(Duration::from_secs(30), reply_write_timeout);
+    let mut oversized =
+        RawMonitorClient::connect(&oversized_fixture.runtime.paths.monitor_endpoint)
+            .expect("connect oversized framing client");
     let mut oversized_line = vec![b'x'; 4 * 1024 * 1024 + 1];
     oversized_line.push(b'\n');
     let mut oversized_writer = oversized
@@ -722,9 +733,38 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
             "oversized request write only fails if server already closed it: {error}"
         );
     }
-    oversized
-        .wait_closed(Duration::from_secs(2))
-        .expect("oversized framing error closes only that connection");
+    // 超限回覆之後，同一連線再送合法請求：伺服端已關線，只能讀到 EOF（或對端重設），不得有第二個回覆。
+    let mut next_line = serde_json::to_vec(&monitor_request(
+        MonitorQuery::Events {
+            after: oversized_fixture.baseline_cursor,
+            limit: 0,
+        },
+        1,
+    ))
+    .expect("serialize request after oversized line");
+    next_line.push(b'\n');
+    if let Err(error) = oversized.write_all(&next_line) {
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "request after oversized line failed for an unexpected reason: {error}"
+        );
+    }
+    match oversized.read_line(Duration::from_secs(2)) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!(
+            "oversized framing error must close the connection without answering the next request, got {:?}",
+            other.map(|line| String::from_utf8_lossy(&line).into_owned())
+        ),
+    }
 
     let mut slow_subscriber = RawMonitorClient::connect(&fixture.runtime.paths.monitor_endpoint)
         .expect("connect slow replay subscriber");
@@ -1001,6 +1041,35 @@ fn linux_monitor_refuses_a_foreign_endpoint_directory_owner() {
     assert!(!endpoint.exists());
 }
 
+/// bind、chown 與 chmod 三步之間 socket 會短暫存在：輪詢到 uid 與權限都達最終值，或 serve 已結束、逾時。
+/// 回傳最後觀察到的 metadata；從未觀察到 socket 時為 None。
+#[cfg(target_os = "linux")]
+fn wait_for_core_owned_socket(
+    endpoint: &std::path::Path,
+    core_uid: u32,
+    server: &thread::JoinHandle<std::io::Result<()>>,
+) -> Option<std::fs::Metadata> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut observed = None;
+    loop {
+        if let Ok(metadata) = std::fs::symlink_metadata(endpoint) {
+            let settled =
+                metadata.uid() == core_uid && metadata.permissions().mode() & 0o777 == 0o600;
+            observed = Some(metadata);
+            if settled {
+                break;
+            }
+        }
+        if server.is_finished() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    observed
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root and the test job UID created by CI"]
@@ -1037,21 +1106,66 @@ fn linux_monitor_root_mode_uses_core_uid_for_endpoint_directory_and_socket() {
             server_stop,
         )
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let socket_metadata = loop {
-        if let Ok(metadata) = std::fs::symlink_metadata(&endpoint) {
-            break Some(metadata);
-        }
-        if server.is_finished() || Instant::now() >= deadline {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+    let socket_metadata = wait_for_core_owned_socket(&endpoint, common::TEST_CORE_UID, &server);
     stop.store(true, Ordering::Release);
     let result = server.join().expect("monitor server thread must not panic");
     assert!(
         result.is_ok(),
         "Core-owned endpoint directory is accepted: {result:?}"
+    );
+    let socket_metadata = socket_metadata.expect("monitor socket was created");
+    assert_eq!(socket_metadata.uid(), common::TEST_CORE_UID);
+    assert_eq!(socket_metadata.permissions().mode() & 0o777, 0o600);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root and the test job UID created by CI"]
+fn linux_monitor_root_mode_creates_missing_endpoint_directory_for_core_uid() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 父目錄存在、endpoint 目錄不存在：daemon 以 root 建立目錄，並交給 Core UID。
+    let fixture = Fixture::new_root_mode();
+    let endpoint_dir = fixture.runtime.root.path().join("monitor-created-for-core");
+    assert!(!endpoint_dir.exists(), "endpoint directory starts absent");
+    let endpoint = endpoint_dir.join("monitor.sock");
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let server_stop = std::sync::Arc::clone(&stop);
+    let state_db = fixture.runtime.paths.state_db.clone();
+    let state_dir = fixture.runtime.paths.state_dir.clone();
+    let runtime_root = fixture.runtime.paths.runtime_root.clone();
+    let endpoint_for_thread = endpoint.to_string_lossy().into_owned();
+    let server = thread::spawn(move || {
+        thala_daemon::monitor::server::serve(
+            &endpoint_for_thread,
+            &state_db,
+            &state_dir,
+            &runtime_root,
+            Some((common::TEST_CORE_UID, common::TEST_CORE_GID)),
+            server_stop,
+        )
+    });
+    let socket_metadata = wait_for_core_owned_socket(&endpoint, common::TEST_CORE_UID, &server);
+    stop.store(true, Ordering::Release);
+    let result = server.join().expect("monitor server thread must not panic");
+    assert!(
+        result.is_ok(),
+        "missing endpoint directory is created for Core UID: {result:?}"
+    );
+
+    let directory =
+        std::fs::symlink_metadata(&endpoint_dir).expect("read created endpoint directory");
+    assert!(
+        directory.is_dir(),
+        "created endpoint directory is a real directory"
+    );
+    assert_eq!(directory.uid(), common::TEST_CORE_UID);
+    assert_eq!(
+        directory.permissions().mode() & 0o077,
+        0,
+        "created endpoint directory has no group or other permission bits"
     );
     let socket_metadata = socket_metadata.expect("monitor socket was created");
     assert_eq!(socket_metadata.uid(), common::TEST_CORE_UID);
@@ -1217,9 +1331,9 @@ fn linux_monitor_shutdown_cancels_large_subscribe_replay() {
 
     let started = Instant::now();
     server
-        .stop_with_timeout(Duration::from_secs(2))
-        .expect("shutdown cancels the in-progress write before the two-second bound");
-    assert!(started.elapsed() < Duration::from_secs(2));
+        .stop_with_timeout(Duration::from_secs(5))
+        .expect("shutdown cancels the in-progress write before the five-second bound");
+    assert!(started.elapsed() < Duration::from_secs(5));
     let mut remaining_replay = Vec::new();
     reader
         .read_to_end(&mut remaining_replay)

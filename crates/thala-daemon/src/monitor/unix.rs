@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{chown, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{lchown, DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -59,7 +59,7 @@ pub(crate) fn serve(
     })?;
     if daemon_uid == 0 {
         if let Some((uid, gid)) = core_uid {
-            if let Err(error) = chown(endpoint_path, Some(uid), Some(gid)) {
+            if let Err(error) = lchown(endpoint_path, Some(uid), Some(gid)) {
                 let _ = fs::remove_file(endpoint_path);
                 return Err(io::Error::new(
                     error.kind(),
@@ -141,7 +141,7 @@ fn prepare_endpoint_directory(
             builder.recursive(true).mode(0o700).create(parent)?;
             if daemon_uid == 0 {
                 if let Some((uid, gid)) = core_uid {
-                    chown(parent, Some(uid), Some(gid))?;
+                    lchown(parent, Some(uid), Some(gid))?;
                 }
             }
             let metadata = fs::symlink_metadata(parent)?;

@@ -28,6 +28,7 @@ use thala_git::cli::GitCli;
 use thala_store::connection::Connection;
 use thala_store::write::DispatchRecord;
 
+use crate::agents::HarnessCommandTable;
 use crate::config::DaemonConfig;
 use crate::envelope_io::write_json_atomic;
 use crate::harvest::harvest_ready_jobs;
@@ -324,8 +325,7 @@ fn process_claim(
             return Ok(());
         }
     };
-    let mut derivation =
-        thala_domain::next_step::derive_next_step(&facts, git, &DeterministicFallback);
+    let mut derivation = derive_core_step(&facts, git, &config.harness_tables);
     let mut step = match derivation {
         Derivation::Continue(step) => step,
         Derivation::Close(closure) => {
@@ -359,8 +359,7 @@ fn process_claim(
                     return Ok(());
                 }
             };
-            derivation =
-                thala_domain::next_step::derive_next_step(&facts, git, &DeterministicFallback);
+            derivation = derive_core_step(&facts, git, &config.harness_tables);
             let Derivation::Continue(updated) = derivation else {
                 return Ok(());
             };
@@ -375,7 +374,7 @@ fn process_claim(
         .any(|job| job.current && matches!(job.state, JobState::Ready))
     {
         let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-        match thala_domain::next_step::derive_next_step(&neutral, git, &DeterministicFallback) {
+        match derive_core_step(&neutral, git, &config.harness_tables) {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
             Derivation::Close(_) => actions.clone(),
         }
@@ -451,6 +450,152 @@ fn process_claim(
             .map_err(store_error)?;
     }
     Ok(())
+}
+
+fn derive_core_step(
+    facts: &ClaimFacts,
+    git: &mut GitCli,
+    harness_tables: &[HarnessCommandTable],
+) -> Derivation {
+    let initial = thala_domain::next_step::derive_next_step(facts, git, &DeterministicFallback);
+    let Derivation::Continue(step) = &initial else {
+        return initial;
+    };
+    if let Some(name) = broken_required_skill_name(facts) {
+        return Derivation::Continue(NextStep::new(
+            NextAction::Blocked {
+                reason: BlockedReason::RequiredSkillInvalid { name },
+            },
+            Vec::new(),
+            step.diagnostics.clone(),
+            step.trace.clone(),
+        ));
+    }
+    let required_skill_stages = step
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            NextAction::ReadyJob(ready) => facts
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.stages.iter().find(|stage| stage.id == ready.stage))
+                .filter(|stage| {
+                    !stage.required_skill_digests.is_empty()
+                        || !stage.required_skill_names.is_empty()
+                })
+                .map(|stage| (stage, ready.agent_model.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if required_skill_stages.is_empty()
+        || required_skill_stages.iter().all(|(stage, model)| {
+            model_reports_required_skills(facts, harness_tables, stage, model)
+        })
+    {
+        return initial;
+    }
+
+    let mut eligible_facts = facts.clone();
+    eligible_facts
+        .authorization
+        .allowed_agent_models
+        .retain(|model| {
+            required_skill_stages.iter().all(|(stage, _)| {
+                model_reports_required_skills(facts, harness_tables, stage, model)
+            })
+        });
+    thala_domain::next_step::derive_next_step(&eligible_facts, git, &DeterministicFallback)
+}
+
+fn broken_required_skill_name(facts: &ClaimFacts) -> Option<String> {
+    let plan = facts.plan.as_ref()?;
+    if !facts.decisions.iter().any(|decision| {
+        decision.claim.as_ref() == Some(&facts.claim.id)
+            && matches!(
+                &decision.kind,
+                thala_domain::decision::DecisionKind::PlanAdopted { plan: adopted, revision, .. }
+                    if adopted == &plan.id && *revision == plan.revision
+            )
+    }) {
+        return None;
+    }
+    let current =
+        facts
+            .snapshots
+            .get(&SnapshotKind::SkillList)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::SkillList(list) => Some(list),
+                _ => None,
+            })?;
+    let adopted = facts.adopted_skill_list.as_ref();
+    for stage in &plan.stages {
+        for name in &stage.required_skill_names {
+            if current.entries.iter().any(|entry| {
+                entry.name == *name
+                    && matches!(
+                        entry.validation,
+                        thala_domain::skill::SkillValidation::Invalid { .. }
+                    )
+            }) {
+                return Some(name.clone());
+            }
+        }
+        for digest in &stage.required_skill_digests {
+            let previous_name = adopted
+                .and_then(|list| list.entries.iter().find(|entry| entry.digest == *digest))
+                .map(|entry| entry.name.as_str());
+            if let Some(entry) = current
+                .entries
+                .iter()
+                .find(|entry| entry.digest == *digest || previous_name == Some(entry.name.as_str()))
+            {
+                if matches!(
+                    entry.validation,
+                    thala_domain::skill::SkillValidation::Invalid { .. }
+                ) {
+                    return Some(entry.name.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn model_reports_required_skills(
+    facts: &ClaimFacts,
+    harness_tables: &[HarnessCommandTable],
+    stage: &thala_domain::plan::Stage,
+    model: &thala_domain::authorization::AgentModel,
+) -> bool {
+    if model.harness == "local" {
+        return true;
+    }
+    let harness = match model.harness.as_str() {
+        "codex" => thala_domain::agent::HarnessKind::Codex,
+        "claude" => thala_domain::agent::HarnessKind::Claude,
+        "agy" => thala_domain::agent::HarnessKind::Agy,
+        _ => return false,
+    };
+    let Some(table) = harness_tables.iter().find(|table| table.harness == harness) else {
+        return false;
+    };
+    let discovered_supports_skills = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => {
+                discovered.iter().find(|record| record.harness == harness)
+            }
+            _ => None,
+        })
+        .is_some_and(|record| {
+            record.skill_support == thala_domain::agent::SkillSupport::MaterializedDirectory
+        });
+    table.dispatch_enabled
+        && table.skill_usage_reporting
+        && table.skill_support == thala_domain::agent::SkillSupport::MaterializedDirectory
+        && discovered_supports_skills
+        && (!stage.required_skill_digests.is_empty() || !stage.required_skill_names.is_empty())
 }
 
 fn persist_facts_unavailable_view(
@@ -1047,8 +1192,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
     use thala_domain::authorization::AgentModel;
-    use thala_domain::budget::Units;
-    use thala_domain::ids::{BranchName, ClaimId, CommitId, RepoId, StageId};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BranchName, BudgetId, ClaimId, CommitId, RepoId, StageId};
     use thala_domain::job::InputManifest;
     use thala_domain::next_step::ReadyJob;
     use thala_domain::persona::Persona;
@@ -1093,6 +1238,268 @@ mod tests {
                 reason: BlockedReason::NoEligibleAgentModel
             }
         )));
+    }
+
+    #[test]
+    fn s9_6_unreported_usage_harness_ineligible_for_required_skill_stage() {
+        let repository = tempfile::tempdir().expect("temporary Git repository");
+        git_output(repository.path(), &["init", "--quiet"]);
+        git_output(repository.path(), &["config", "user.name", "Core Test"]);
+        git_output(
+            repository.path(),
+            &["config", "user.email", "core-test@example.invalid"],
+        );
+        std::fs::write(repository.path().join("README.md"), "core fixture\n")
+            .expect("write target commit fixture");
+        git_output(repository.path(), &["add", "--all"]);
+        git_output(repository.path(), &["commit", "--quiet", "-m", "target"]);
+        git_output(repository.path(), &["branch", "-m", "main"]);
+        let mut git = GitCli::open(repository.path()).expect("open temporary Git repository");
+        let head = git
+            .head_commit(repository.path())
+            .expect("read target commit")
+            .expect("target commit exists");
+
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2().build();
+        facts.authorization.same_uid_opt_in = true;
+        facts.merge_queue.current_tip = head.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        let target_snapshot = facts
+            .snapshots
+            .get(&SnapshotKind::GitTargetTip)
+            .expect("target tip snapshot");
+        let SnapshotBody::GitTargetTip(mut target) = target_snapshot.body.clone() else {
+            panic!("target tip snapshot has the declared body");
+        };
+        target.commit = head;
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                target_snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(target),
+            )
+            .expect("updated target-tip snapshot"),
+        );
+        let skill_list = facts
+            .snapshots
+            .get(&SnapshotKind::SkillList)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::SkillList(list) => Some(list.clone()),
+                _ => None,
+            })
+            .expect("skill-list snapshot");
+        let skill_digest = skill_list.entries[0].digest;
+        let plan = facts.plan.as_mut().expect("development plan");
+        plan.skill_list_digest = skill_list.list_digest();
+        let builder = plan
+            .stages
+            .iter_mut()
+            .find(|stage| {
+                stage.persona == Persona::Builder
+                    && stage
+                        .outputs
+                        .contains(&thala_domain::plan::StageOutput::Candidate)
+            })
+            .expect("builder stage");
+        builder
+            .required_skill_names
+            .insert("paulsha-conventions".into());
+        builder.required_skill_digests = BTreeSet::from([skill_digest]);
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("s9-6-unreported-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("valid test claim budget"),
+        );
+        let codex = facts
+            .authorization
+            .allowed_agent_models
+            .iter()
+            .find(|model| model.harness == "codex")
+            .expect("Codex is initially authorized")
+            .clone();
+        facts.authorization.allowed_agent_models = vec![codex];
+
+        let mut tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .expect("load harness command tables");
+        tables
+            .iter_mut()
+            .find(|table| table.harness == thala_domain::agent::HarnessKind::Codex)
+            .expect("Codex table")
+            .skill_usage_reporting = false;
+
+        let derived = derive_core_step(&facts, &mut git, &tables);
+        let Derivation::Continue(step) = derived else {
+            panic!("open claim unexpectedly closed: {derived:?}");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::NoEligibleAgentModel
+                }
+            )),
+            "{step:#?}"
+        );
+        assert!(step.actions().iter().all(|action| !matches!(
+            action,
+            NextAction::ReadyJob(ready) if ready.stage.as_ref() == "build"
+        )));
+        let view = thala_domain::projection::derived_view_for(
+            &step,
+            &facts,
+            &facts.workflow,
+            facts.observed_seq.0,
+        );
+        assert!(view
+            .rendered
+            .actions
+            .iter()
+            .any(|action| action.contains("沒有可用的 agent model")));
+    }
+
+    #[test]
+    fn s9_6_1_broken_required_skill_is_reported_in_core_projection() {
+        let repository = tempfile::tempdir().expect("temporary Git repository");
+        git_output(repository.path(), &["init", "--quiet"]);
+        git_output(repository.path(), &["config", "user.name", "Core Test"]);
+        git_output(
+            repository.path(),
+            &["config", "user.email", "core-test@example.invalid"],
+        );
+        std::fs::write(repository.path().join("README.md"), "core fixture\n")
+            .expect("write target commit fixture");
+        git_output(repository.path(), &["add", "--all"]);
+        git_output(repository.path(), &["commit", "--quiet", "-m", "target"]);
+        git_output(repository.path(), &["branch", "-m", "main"]);
+        let mut git = GitCli::open(repository.path()).expect("open temporary Git repository");
+        let head = git
+            .head_commit(repository.path())
+            .expect("read target commit")
+            .expect("target commit exists");
+
+        let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m2().build();
+        facts.authorization.same_uid_opt_in = true;
+        facts.merge_queue.current_tip = head.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        let target_snapshot = facts
+            .snapshots
+            .get(&SnapshotKind::GitTargetTip)
+            .expect("target tip snapshot");
+        let SnapshotBody::GitTargetTip(mut target) = target_snapshot.body.clone() else {
+            panic!("target tip snapshot has its declared body");
+        };
+        target.commit = head;
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                target_snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(target),
+            )
+            .expect("updated target-tip snapshot"),
+        );
+        let mut skill_list = facts
+            .snapshots
+            .get(&SnapshotKind::SkillList)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::SkillList(list) => Some(list.clone()),
+                _ => None,
+            })
+            .expect("skill-list snapshot");
+        let adopted_skill_list = skill_list.clone();
+        let required_skill = skill_list.entries.first_mut().expect("fixture skill");
+        let skill_name = required_skill.name.clone();
+        let skill_digest = required_skill.digest;
+        required_skill.validation = thala_domain::skill::SkillValidation::Invalid {
+            reason: "corrupted required skill".into(),
+        };
+        facts.snapshots.insert(
+            SnapshotKind::SkillList,
+            thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::SkillList,
+                skill_list.scanned_seq,
+                SnapshotBody::SkillList(skill_list.clone()),
+            )
+            .expect("invalid skill-list snapshot"),
+        );
+        let plan = facts.plan.as_mut().expect("development plan");
+        let builder = plan
+            .stages
+            .iter_mut()
+            .find(|stage| {
+                stage.persona == Persona::Builder
+                    && stage
+                        .outputs
+                        .contains(&thala_domain::plan::StageOutput::Candidate)
+            })
+            .expect("builder stage");
+        builder.required_skill_names.insert(skill_name.clone());
+        builder.required_skill_digests = BTreeSet::from([skill_digest]);
+        let plan_identity = (plan.id.clone(), plan.revision);
+        facts.adopted_skill_list = Some(adopted_skill_list);
+        facts.decisions.push(thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("s9-6-broken-skill-plan-adopted"),
+            claim: Some(facts.claim.id.clone()),
+            kind: thala_domain::decision::DecisionKind::PlanAdopted {
+                plan: plan_identity.0,
+                revision: plan_identity.1,
+                plan_review: None,
+            },
+            seq: Seq(facts.observed_seq.0.saturating_add(1)),
+        });
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("s9-6-broken-skill-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("valid test claim budget"),
+        );
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .expect("load harness command tables");
+
+        let derived = derive_core_step(&facts, &mut git, &tables);
+        let Derivation::Continue(step) = derived else {
+            panic!("open claim unexpectedly closed: {derived:?}");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::RequiredSkillInvalid { name }
+                } if name == &skill_name
+            )),
+            "{step:#?}"
+        );
+        let view = thala_domain::projection::derived_view_for(
+            &step,
+            &facts,
+            &facts.workflow,
+            facts.observed_seq.0,
+        );
+        assert!(view
+            .rendered
+            .actions
+            .iter()
+            .any(|action| action.contains(&format!("必要 skill {skill_name} 無效"))));
     }
 
     #[test]

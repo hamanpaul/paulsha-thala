@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -249,6 +250,37 @@ fn s8_2_gate_job_runs_command_without_harness() {
     assert_eq!(result.terminal_exit, Some(0));
 }
 
+#[test]
+fn s8_2_gate_worktree_exec_result_is_harvested_by_core_without_harness() {
+    let fixture = common::harvest::CoreHarvestFixture::measured_gate(
+        "wp10-g3-worktree-exec-core",
+        thala_domain::agent::GateRunnerKind::WorktreeExec,
+    );
+    fixture.update_terminal(|terminal| terminal.exit_code = Some(17));
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(result.terminal_exit, Some(17));
+    assert_eq!(
+        result.binding.resolved_agent_model,
+        thala_domain::authorization::AgentModel::local_gate()
+    );
+    let evidence = fixture.evidence().expect("gate evidence is persisted");
+    assert!(matches!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Fail { .. }
+    ));
+    assert_eq!(
+        evidence.provenance.agent_model,
+        thala_domain::authorization::AgentModel::local_gate()
+    );
+    assert_eq!(
+        common::discovery::paid_call_count(&fixture.runtime).expect("read fake harness counter"),
+        0
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn s12_6_gate_exit_fidelity_bash_sequence_and_pipeline() {
@@ -448,6 +480,98 @@ fn s9_6_required_skill_omitted_is_contract_violation() {
         thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ContractViolation)
     );
     assert!(fixture.evidence().is_none());
+}
+
+#[test]
+fn s9_6_1_every_job_records_list_digest_and_used_skills() {
+    let reported = common::harvest::CoreHarvestFixture::reviewer("wp10-s6-reported");
+    let runtime_dir = Path::new(&reported.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        reported.job.r#ref.job, reported.job.r#ref.attempt
+    ));
+    let launch_path = runtime_dir.join("launch.json");
+    let mut launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).expect("read launch envelope");
+    launch.materialized_skills.push((
+        "second-materialized-skill".to_owned(),
+        thala_domain::digest::Digest::of("second-skill"),
+    ));
+    thala_daemon::envelope_io::write_json_atomic(&launch_path, &launch)
+        .expect("persist two materialized skills");
+    reported.update_terminal(|terminal| {
+        terminal.used_skills = launch.materialized_skills.clone();
+        terminal.skills_after = launch.materialized_skills.clone();
+        terminal.skill_usage_reported = true;
+    });
+    reported.collect_with_real_core();
+
+    let used_skills_json: String = reported
+        .connection
+        .query_row(
+            "SELECT used_skills_json FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![reported.job.r#ref.job.as_ref(), reported.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read two used skills persisted by Core");
+    let used_skills: Vec<(String, thala_domain::digest::Digest)> =
+        serde_json::from_str(&used_skills_json).expect("decode persisted used skills");
+    assert_eq!(used_skills, launch.materialized_skills);
+    let persisted_skill_list_digest: String = reported
+        .connection
+        .query_row(
+            "SELECT skill_list_digest FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![reported.job.r#ref.job.as_ref(), reported.job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read durable job skill-list digest");
+    assert_eq!(
+        persisted_skill_list_digest,
+        reported.job.input.skill_list_digest.to_string()
+    );
+    assert!(thala_store::facts::load_skill_list_by_digest(
+        &reported.connection,
+        &reported.job.input.skill_list_digest
+    )
+    .expect("load pinned skill list")
+    .is_some());
+
+    let mut unreported = common::harvest::CoreHarvestFixture::reviewer("wp10-s6-unreported");
+    unreported
+        .config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == thala_domain::agent::HarnessKind::Claude)
+        .expect("Claude harness table")
+        .skill_usage_reporting = false;
+    unreported.update_terminal(|terminal| {
+        terminal.used_skills.clear();
+        terminal.skill_usage_reported = false;
+    });
+    unreported.collect_with_real_core();
+    assert_eq!(
+        unreported.result().outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ContractViolation)
+    );
+    let unreported_skills_json: String = unreported
+        .connection
+        .query_row(
+            "SELECT used_skills_json FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![
+                unreported.job.r#ref.job.as_ref(),
+                unreported.job.r#ref.attempt
+            ],
+            |row| row.get(0),
+        )
+        .expect("read persisted empty used-skills report");
+    assert_eq!(unreported_skills_json, "[]");
+    let runtime_dir = Path::new(&unreported.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        unreported.job.r#ref.job, unreported.job.r#ref.attempt
+    ));
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
+            .expect("read terminal proving usage could not be reported");
+    assert!(!terminal.skill_usage_reported);
 }
 
 #[test]
@@ -695,7 +819,6 @@ fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_cor
         );
         thread::sleep(Duration::from_millis(1));
     }
-
     core.request_stop().expect("stop Core");
     assert!(core.wait().expect("Core shutdown").success());
 
@@ -713,6 +836,245 @@ fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_cor
         )
         .expect("read post-confirmation result acceptance");
     assert_eq!(acceptance, "history_only");
+}
+
+#[test]
+fn wp10_p1_unrelated_pid_child_holds_until_release() {
+    if std::env::var_os("THALA_P1_CHILD_PROCESS").is_none() {
+        return;
+    }
+    let mut byte = [0_u8; 1];
+    while std::io::Read::read(&mut std::io::stdin(), &mut byte).unwrap_or(0) > 0 {}
+}
+
+#[test]
+fn c8_pid_reuse_start_time_mismatch_is_foreign_to_core_and_never_signalled() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer_without_expected_build(
+        "wp10-p1-foreign-pid-core",
+    );
+    fixture.remove_terminal();
+    let runtime_dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let runtime_path = runtime_dir.join("runtime.json");
+    let mut runtime: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).expect("read runtime record");
+    let mut unrelated = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "wp10_p1_unrelated_pid_child_holds_until_release",
+            "--nocapture",
+        ])
+        .env("THALA_P1_CHILD_PROCESS", "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn isolated unrelated process");
+    runtime.envelope.pid = u64::from(unrelated.id());
+    runtime.envelope.process_start_time = u64::MAX;
+    runtime.envelope.process_group_id = u64::from(unrelated.id());
+    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &runtime)
+        .expect("persist reused PID with a mismatched start time");
+
+    let mut core = common::core_loop::spawn_core(
+        &fixture.runtime,
+        &fixture.config,
+        &runtime.envelope.runtime_instance_id,
+    )
+    .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let derived_view_exists: bool = fixture
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM derived_views WHERE claim_id = ?1)",
+                [fixture.job.claim.as_ref()],
+                |row| row.get(0),
+            )
+            .expect("read Core projection state");
+        if derived_view_exists {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Core did not finish a tick");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(unrelated
+        .try_wait()
+        .expect("probe unrelated process")
+        .is_none());
+    let (collected, results): (bool, i64) = fixture
+        .connection
+        .query_row(
+            "SELECT j.terminal_collected,
+                    (SELECT count(*) FROM job_results r WHERE r.job_id = j.job_id AND r.attempt = j.attempt)
+             FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get::<_, i64>(0)? != 0, row.get(1)?)),
+        )
+        .expect("read job state after Core tick");
+    assert!(
+        !collected,
+        "a foreign PID without durable exit evidence is retained"
+    );
+    assert_eq!(
+        results, 0,
+        "Core must not synthesize a result for a foreign PID"
+    );
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+    drop(unrelated.stdin.take());
+    assert!(unrelated.wait().expect("unrelated process exits").success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wp10_pt1_grandchild_holds_until_parent_release() {
+    if std::env::var_os("THALA_PT1_GRANDCHILD").is_none() {
+        return;
+    }
+    let mut byte = [0_u8; 1];
+    while std::io::Read::read(&mut std::io::stdin(), &mut byte).unwrap_or(0) > 0 {}
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wp10_pt1_parent_releases_and_joins_grandchild() {
+    let Some(pid_path) = std::env::var_os("THALA_PT1_GRANDCHILD_PID_PATH") else {
+        return;
+    };
+    let mut grandchild = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "wp10_pt1_grandchild_holds_until_parent_release",
+            "--nocapture",
+        ])
+        .env("THALA_PT1_GRANDCHILD", "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn grandchild process");
+    fs::write(pid_path, grandchild.id().to_string()).expect("publish grandchild PID");
+    let mut byte = [0_u8; 1];
+    while std::io::Read::read(&mut std::io::stdin(), &mut byte).unwrap_or(0) > 0 {}
+    drop(grandchild.stdin.take());
+    assert!(grandchild.wait().expect("grandchild exits").success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_f_pt1_core_harvest_waits_for_grandchild_exit() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer_without_expected_build(
+        "wp10-pt1-grandchild-core",
+    );
+    fixture.remove_terminal();
+    let runtime_dir = Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let runtime_path = runtime_dir.join("runtime.json");
+    let mut runtime: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).expect("read runtime record");
+    let grandchild_pid_path = fixture.runtime.root.path().join("grandchild.pid");
+    let mut parent = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "wp10_pt1_parent_releases_and_joins_grandchild",
+            "--nocapture",
+        ])
+        .env("THALA_PT1_GRANDCHILD_PID_PATH", &grandchild_pid_path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn process-group parent");
+    runtime.envelope.pid = u64::from(parent.id());
+    runtime.envelope.process_start_time = u64::MAX;
+    runtime.envelope.process_group_id = u64::from(parent.id());
+    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &runtime)
+        .expect("persist parent runtime identity");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !grandchild_pid_path.is_file() {
+        assert!(Instant::now() < deadline, "parent did not start grandchild");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let grandchild_pid: u32 = fs::read_to_string(&grandchild_pid_path)
+        .expect("read grandchild PID")
+        .parse()
+        .expect("grandchild PID is numeric");
+    assert!(Path::new("/proc").join(grandchild_pid.to_string()).exists());
+
+    let mut core = common::core_loop::spawn_core(
+        &fixture.runtime,
+        &fixture.config,
+        &runtime.envelope.runtime_instance_id,
+    )
+    .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let derived_view_exists: bool = fixture
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM derived_views WHERE claim_id = ?1)",
+                [fixture.job.claim.as_ref()],
+                |row| row.get(0),
+            )
+            .expect("read Core projection state");
+        if derived_view_exists {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Core did not finish a tick");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(parent.try_wait().expect("probe parent").is_none());
+    assert!(Path::new("/proc").join(grandchild_pid.to_string()).exists());
+    let collected_before_exit: bool = fixture
+        .connection
+        .query_row(
+            "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| row.get::<_, i64>(0).map(|value| value != 0),
+        )
+        .expect("read job collection state");
+    assert!(!collected_before_exit, "Core waits while the tree is alive");
+
+    drop(parent.stdin.take());
+    assert!(parent.wait().expect("parent and grandchild exit").success());
+    assert!(!Path::new("/proc").join(grandchild_pid.to_string()).exists());
+    thala_store::write::record_process_tree_exit(
+        &fixture.connection,
+        &fixture.job.r#ref,
+        &runtime.envelope.runtime_instance_id,
+        "tree_exited",
+    )
+    .expect("persist daemon's mechanical tree-exit fact");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get::<_, i64>(0).map(|value| value != 0),
+            )
+            .expect("read collection after tree exit");
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not harvest exited tree"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+    assert_eq!(
+        fixture.result().outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ProcessCrash)
+    );
 }
 
 #[test]

@@ -1030,6 +1030,7 @@ fn c8_no_expected_build_job_collects_confirmed_exit_without_recovery_block() {
         result.outcome,
         thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ProcessCrash)
     );
+    assert_eq!(result.binding.actual_build, None);
     let facts = thala_store::facts::load_claim_facts_with_runtime(
         &connection,
         &job.claim,
@@ -1047,6 +1048,19 @@ fn c8_no_expected_build_job_collects_confirmed_exit_without_recovery_block() {
             panic!("open claim unexpectedly closed: {closure:?}")
         }
     };
+    assert_eq!(facts.authorization.retry_limit, 2);
+    assert!(facts
+        .jobs
+        .iter()
+        .any(|candidate| candidate.r#ref == job.r#ref && candidate.stage == job.stage));
+    assert!(!facts.jobs.iter().any(|candidate| {
+        candidate.stage == job.stage && candidate.r#ref.attempt == job.r#ref.attempt + 1
+    }));
+    assert!(step.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::ReadyJob(ready)
+            if ready.stage.as_ref() == "unit-gate" && ready.attempt == 2
+    )));
     assert!(!step.actions().iter().any(|action| matches!(
         action,
         thala_domain::next_step::NextAction::Blocked {

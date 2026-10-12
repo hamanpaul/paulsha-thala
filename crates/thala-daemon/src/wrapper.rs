@@ -200,7 +200,18 @@ pub fn run_wrapper(
             };
             let mut command = harness_shell_command(&launch, config)?;
             configure_child(&mut command, &launch, config, runtime_dir)?;
-            let prompt = open_prompt(&runtime_dir.join("prompt.md"))?;
+            let prompt = match open_prompt(&runtime_dir.join("prompt.md")) {
+                Ok(prompt) => prompt,
+                Err(_) => {
+                    let terminal = config_invalid_terminal(&launch);
+                    crate::envelope_io::write_json_atomic(
+                        runtime_dir.join("terminal.json"),
+                        &terminal,
+                    )?;
+                    set_terminal_permissions(&runtime_dir.join("terminal.json"), &launch, config)?;
+                    return Ok(terminal);
+                }
+            };
             let (exit, timed_out) = run_child(
                 &mut command,
                 launch.timeout_secs,

@@ -2,6 +2,7 @@
 
 pub mod daemon;
 pub mod discovery;
+pub mod launch;
 pub mod monitor;
 pub mod skills;
 pub mod worktree;
@@ -541,9 +542,21 @@ impl TestRuntime {
         let fake_harness_dir = root_path.join("fake-bin");
         let empty_git_config = root_path.join("empty.gitconfig");
         let xdg_config_dir = root_path.join("xdg-config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&state).map_err(|error| {
+                Self::test_runtime_io_error("create state directory", error, &[&state])
+            })?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(&state).map_err(|error| {
+            Self::test_runtime_io_error("create state directory", error, &[&state])
+        })?;
         for directory in [
             &home,
-            &state,
             &runtime,
             &worktrees,
             &isolation,
@@ -1130,6 +1143,12 @@ pub(super) fn gate_launch(runtime: &TestRuntime, command: &str) -> LaunchRecord 
 
 pub(super) fn write_launch(runtime_dir: &Path, launch: &LaunchRecord) -> io::Result<PathBuf> {
     fs::create_dir_all(runtime_dir)?;
+    if matches!(&launch.kind, LaunchKind::Harness) {
+        let prompt = runtime_dir.join("prompt.md");
+        if !prompt.exists() {
+            fs::write(prompt, "Fake harness test prompt")?;
+        }
+    }
     let path = runtime_dir.join("launch.json");
     thala_daemon::envelope_io::write_json_atomic(&path, launch)?;
     Ok(path)

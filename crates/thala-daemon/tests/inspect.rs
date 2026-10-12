@@ -110,6 +110,51 @@ fn launch(runtime: &common::TestRuntime) -> LaunchRecord {
 }
 
 #[test]
+fn daemon_calls_only_runtime_writer_entry_points() {
+    fn rust_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&source, &mut files);
+    let expected = [
+        ("launch_job", "launch.rs"),
+        ("begin_launch", "launch.rs"),
+        ("clear_launch_pending", "launch.rs"),
+        ("record_process_tree_exit", "rediscover.rs"),
+        ("record_runtime_instance", "bin/thala-daemon.rs"),
+    ];
+    for (writer, allowed_relative_path) in expected {
+        let call_sites = files
+            .iter()
+            .filter_map(|path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                text.contains(writer).then_some((path, text))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            !call_sites.is_empty(),
+            "writer {writer} has no daemon call site"
+        );
+        for (path, _) in call_sites {
+            let relative = path.strip_prefix(&source).unwrap().to_string_lossy();
+            assert_eq!(
+                relative, allowed_relative_path,
+                "runtime writer {writer} used outside its daemon entry module"
+            );
+        }
+    }
+}
+
+#[test]
 fn c8_pid_reuse_start_time_mismatch_is_foreign_and_never_signalled() {
     let runtime = common::TestRuntime::new().unwrap();
     let launch = launch(&runtime);

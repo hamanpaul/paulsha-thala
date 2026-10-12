@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -131,7 +131,7 @@ fn run_daemon() -> io::Result<()> {
         ..config
     };
 
-    fs::create_dir_all(&config.paths.state_dir)?;
+    ensure_state_directory(Path::new(&config.paths.state_dir))?;
     let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
     let (trust_mode, isolation_ready) = trust_mode(&config);
     if trust_mode == TrustMode::Observe {
@@ -168,7 +168,7 @@ fn run_daemon() -> io::Result<()> {
     rediscover_uncollected_jobs(&config, &connection, &runtime_instance.runtime_instance_id)?;
 
     // Discovery is deliberately queued before the monitor and does not block startup.
-    let _discovery = thala_daemon::discovery::queue_discovery(
+    let startup_discovery = thala_daemon::discovery::queue_discovery(
         config.harness_tables.clone(),
         config.harness_executables.clone(),
         config.inherited_env.clone(),
@@ -177,23 +177,33 @@ fn run_daemon() -> io::Result<()> {
         config.toolchain_executables.clone(),
         config.discovery_concurrency,
     );
+    let mut discovery_receivers = vec![startup_discovery];
+    let mut pending_discovery = config
+        .harness_tables
+        .iter()
+        .map(|table| table.harness)
+        .collect::<BTreeSet<_>>();
+    let mut discovery_records = BTreeMap::new();
+    let mut wrapper_children = Vec::new();
 
     let stop = Arc::new(AtomicBool::new(false));
     let monitor_config = config.clone();
     let monitor_stop = Arc::clone(&stop);
-    let monitor = thread::Builder::new()
-        .name("thala-monitor".to_owned())
-        .spawn(move || {
-            thala_daemon::monitor::server::serve(
-                &monitor_config.paths.monitor_endpoint,
-                &monitor_config.paths.state_db,
-                &monitor_config.paths.state_dir,
-                &monitor_config.paths.runtime_root,
-                monitor_config.core_uid,
-                monitor_stop,
-            )
-        })?;
-    wait_for_monitor(&config.paths.monitor_endpoint)?;
+    let mut monitor = Some(
+        thread::Builder::new()
+            .name("thala-monitor".to_owned())
+            .spawn(move || {
+                thala_daemon::monitor::server::serve(
+                    &monitor_config.paths.monitor_endpoint,
+                    &monitor_config.paths.state_db,
+                    &monitor_config.paths.state_dir,
+                    &monitor_config.paths.runtime_root,
+                    monitor_config.core_uid,
+                    monitor_stop,
+                )
+            })?,
+    );
+    wait_for_monitor(&config.paths.monitor_endpoint, &mut monitor)?;
 
     let mut core = ensure_core(
         &config,
@@ -231,7 +241,20 @@ fn run_daemon() -> io::Result<()> {
 
     let mut restart_times = Vec::new();
     loop {
+        if monitor
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            break;
+        }
         rediscover_uncollected_jobs(&config, &connection, &runtime_instance.runtime_instance_id)?;
+        drain_discovery(
+            &mut discovery_receivers,
+            &mut pending_discovery,
+            &mut discovery_records,
+            &connection,
+        )?;
+        reap_wrapper_children(&mut wrapper_children)?;
         if let Some(child) = core.as_mut() {
             if child.try_wait()?.is_some() {
                 core = None;
@@ -268,6 +291,42 @@ fn run_daemon() -> io::Result<()> {
         }
         if !launch_enabled {
             // The old runtime identity remains authoritative while the epoch gate is closed.
+        } else if let Some(isolation) = trust_mode.isolation() {
+            #[cfg(unix)]
+            let process_tree = thala_daemon::platform::unix::process_tree_port();
+            #[cfg(windows)]
+            let process_tree = thala_daemon::platform::windows::process_tree_port();
+            let refresh = thala_daemon::launch::launch_ready_jobs(
+                &config,
+                &connection,
+                &runtime_instance.runtime_instance_id,
+                Some(isolation),
+                &discovery_records,
+                &mut wrapper_children,
+                &process_tree,
+            )?;
+            for harness in refresh {
+                if !pending_discovery.insert(harness) {
+                    continue;
+                }
+                let Some(table) = config
+                    .harness_tables
+                    .iter()
+                    .find(|table| table.harness == harness)
+                else {
+                    pending_discovery.remove(&harness);
+                    continue;
+                };
+                discovery_receivers.push(thala_daemon::discovery::queue_discovery(
+                    vec![table.clone()],
+                    config.harness_executables.clone(),
+                    config.inherited_env.clone(),
+                    config.paths.credential_source_home.clone(),
+                    config.paths.state_dir.clone(),
+                    config.toolchain_executables.clone(),
+                    config.discovery_concurrency,
+                ));
+            }
         }
         thread::sleep(Duration::from_millis(config.tick_interval_ms.max(10)));
     }
@@ -278,10 +337,53 @@ fn run_daemon() -> io::Result<()> {
         let _ = child.kill();
         let _ = child.wait();
     }
-    monitor
-        .join()
-        .map_err(|_| io::Error::other("monitor thread panicked"))??;
+    if let Some(monitor) = monitor {
+        monitor
+            .join()
+            .map_err(|_| io::Error::other("monitor thread panicked"))??;
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => validate_state_directory(path, &metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700).create(path)?;
+            let metadata = fs::symlink_metadata(path)?;
+            validate_state_directory(path, &metadata)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn validate_state_directory(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !metadata.file_type().is_dir() {
+        return Err(permission_denied(format!(
+            "state directory {} is not a real directory",
+            path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(permission_denied(format!(
+            "state directory {} has permissions {mode:04o}; group and other bits must be zero",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
 }
 
 fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBuf> {
@@ -544,10 +646,11 @@ fn old_instance_jobs_exited(
                 thala_daemon::platform::windows::process_tree_port().probe(&runtime);
             match inspect_outcome(&process_facts) {
                 InspectOutcome::Exited | InspectOutcome::ForeignProcess => {
-                    thala_store::write::record_process_tree_exit(
+                    thala_daemon::rediscover::record_confirmed_exit(
                         connection,
                         &job.r#ref,
-                        &runtime.envelope.runtime_instance_id,
+                        &runtime,
+                        InspectOutcome::Exited,
                         "runtime_instance_changed",
                     )
                     .map_err(store_io)?;
@@ -727,6 +830,76 @@ fn rediscover_uncollected_jobs(
     Ok(())
 }
 
+fn drain_discovery(
+    receivers: &mut Vec<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>>,
+    pending: &mut BTreeSet<thala_domain::agent::HarnessKind>,
+    records: &mut BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    connection: &rusqlite::Connection,
+) -> io::Result<()> {
+    let mut index = 0;
+    while index < receivers.len() {
+        match receivers[index].try_recv() {
+            Ok(record) => {
+                pending.remove(&record.harness);
+                records.insert(record.harness, record);
+                persist_discovery(records, connection)?;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                receivers.swap_remove(index);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn persist_discovery(
+    records: &BTreeMap<thala_domain::agent::HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    connection: &rusqlite::Connection,
+) -> io::Result<()> {
+    use thala_domain::agent::{DiscoveryRecord, LoginState};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let discovered = records.values().cloned().collect::<Vec<DiscoveryRecord>>();
+    let available = discovered
+        .iter()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record.available_models.iter().map(|model| AgentModel {
+                harness: harness_name(record.harness).to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    thala_store::write::insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        },
+        unix_now(),
+    )
+    .map_err(store_io)?;
+    Ok(())
+}
+
+fn reap_wrapper_children(children: &mut Vec<std::process::Child>) -> io::Result<()> {
+    let mut index = 0;
+    while index < children.len() {
+        if children[index].try_wait()?.is_some() {
+            let mut child = children.swap_remove(index);
+            child.wait()?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
 fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
     match harness {
         thala_domain::agent::HarnessKind::Codex => "codex",
@@ -787,18 +960,32 @@ fn spawn_core(
     command.spawn()
 }
 
-fn wait_for_monitor(endpoint: &str) -> io::Result<()> {
+fn wait_for_monitor(
+    endpoint: &str,
+    monitor: &mut Option<thread::JoinHandle<io::Result<()>>>,
+) -> io::Result<()> {
     let request = MonitorRequest {
         protocol: MonitorProtocolVersion(1),
         query: MonitorQuery::RuntimeStatus,
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if matches!(
-            thala_daemon::monitor::client::request(endpoint, &request),
-            Ok(MonitorReply::RuntimeStatus(_))
-        ) {
+        if let Ok(MonitorReply::RuntimeStatus(_)) =
+            thala_daemon::monitor::client::request(endpoint, &request)
+        {
             return Ok(());
+        }
+        if monitor
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            let monitor = monitor.take().expect("finished monitor handle is present");
+            return monitor
+                .join()
+                .map_err(|_| io::Error::other("monitor thread panicked"))?
+                .and(Err(io::Error::other(
+                    "monitor server exited before becoming ready",
+                )));
         }
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::new(

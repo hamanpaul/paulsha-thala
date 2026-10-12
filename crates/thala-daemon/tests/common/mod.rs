@@ -3,6 +3,7 @@
 pub mod daemon;
 pub mod discovery;
 pub mod launch;
+pub mod launch_recovery;
 pub mod monitor;
 pub mod skills;
 pub mod worktree;

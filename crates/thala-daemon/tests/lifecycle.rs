@@ -4,9 +4,10 @@ mod common;
 
 use std::fs;
 use std::io::Read;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
-use thala_domain::job::JobIsolation;
+use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
 use thala_domain::projection::{
     MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
 };
@@ -76,12 +77,24 @@ fn daemon_config(runtime: &common::TestRuntime) -> thala_daemon::config::DaemonC
     config
 }
 
+fn injected_runtime_instance(runtime: &common::TestRuntime) -> String {
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    let record = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .expect("daemon records a runtime instance before ready");
+    assert_eq!(record.source, RuntimeInstanceSource::Injected);
+    assert_eq!(record.epoch, "ri-wp7-test");
+    record.runtime_instance_id
+}
+
 #[test]
 fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
     let runtime = common::TestRuntime::new().unwrap();
     let config = daemon_config(&runtime);
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     let _ready = wait_for_ready(&mut daemon.0, &runtime);
+    let expected_runtime_instance_id = injected_runtime_instance(&runtime);
     let ready_path = std::path::Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
     let ready: serde_json::Value = serde_json::from_slice(&fs::read(&ready_path).unwrap()).unwrap();
     let expected_keys = [
@@ -99,7 +112,7 @@ fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
         .collect::<Vec<_>>();
     actual_keys.sort_unstable();
     assert_eq!(actual_keys, expected_keys);
-    assert_eq!(ready["runtime_instance_id"], "ri-wp7-test");
+    assert_eq!(ready["runtime_instance_id"], expected_runtime_instance_id);
     assert_eq!(ready["daemon_pid"], daemon.0.id());
     assert_eq!(ready["monitor_endpoint"], config.paths.monitor_endpoint);
     assert_eq!(ready["isolation"], "same_uid_opt_in");
@@ -112,7 +125,8 @@ fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
     let status = loop {
         match thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request) {
             Ok(MonitorReply::RuntimeStatus(status))
-                if status.runtime_instance_id.as_deref() == Some("ri-wp7-test") =>
+                if status.runtime_instance_id.as_deref()
+                    == Some(expected_runtime_instance_id.as_str()) =>
             {
                 break status
             }
@@ -124,14 +138,46 @@ fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
 }
 
 #[test]
+fn s17c_8_injected_runtime_instance_overrides_boot_epoch() {
+    use thala_domain::job::runtime_instance_for;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = daemon_config(&runtime);
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    let ready = wait_for_ready(&mut daemon.0, &runtime);
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    let injected = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .expect("daemon persisted its injected runtime instance");
+    assert_eq!(injected.source, RuntimeInstanceSource::Injected);
+    assert_eq!(injected.epoch, "ri-wp7-test");
+
+    #[cfg(target_os = "linux")]
+    let boot_epoch = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    #[cfg(windows)]
+    let boot_epoch = thala_daemon::platform::windows_job::read_boot_id()
+        .unwrap()
+        .to_string();
+    let (boot_instance, _) =
+        runtime_instance_for(None, RuntimeInstanceSource::BootEpoch, boot_epoch.trim(), 1);
+    assert_ne!(
+        injected.runtime_instance_id, boot_instance.runtime_instance_id,
+        "supervisor injection must override the host boot epoch"
+    );
+    assert_eq!(ready["runtime_instance_id"], injected.runtime_instance_id);
+}
+
+#[test]
 fn s11_2_daemon_ready_file_after_startup() {
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = daemon_config(&runtime);
     config.same_uid_execution_enabled = false;
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     let ready = wait_for_ready(&mut daemon.0, &runtime);
+    let expected_runtime_instance_id = injected_runtime_instance(&runtime);
 
-    assert_eq!(ready["runtime_instance_id"], "ri-wp7-test");
+    assert_eq!(ready["runtime_instance_id"], expected_runtime_instance_id);
     assert_eq!(ready["daemon_pid"], daemon.0.id());
     assert_eq!(ready["monitor_endpoint"], config.paths.monitor_endpoint);
     assert!(ready["isolation"].is_null());
@@ -148,7 +194,7 @@ fn s11_2_daemon_ready_file_after_startup() {
     )
     .unwrap();
     assert!(matches!(status, MonitorReply::RuntimeStatus(view)
-        if view.runtime_instance_id.as_deref() == Some("ri-wp7-test") && view.isolation.is_none()));
+        if view.runtime_instance_id.as_deref() == Some(expected_runtime_instance_id.as_str()) && view.isolation.is_none()));
 }
 
 #[test]

@@ -5,8 +5,13 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use thala_domain::job::{JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord};
+use thala_daemon::platform::{LaunchError, ProcessTreePort};
+use thala_domain::job::{
+    JobIsolation, JobState, JobStateKind, ProcessFacts, ProcessTreeRef, RediscoverFacts,
+    RediscoverOutcome, RuntimeEnvelope, RuntimeRecord, TerminalRecord,
+};
 
 #[test]
 fn s11_7_wrapper_killed_after_runtime_json_is_adopted_then_crash() {
@@ -96,4 +101,539 @@ fn s11_7_wrapper_killed_after_runtime_json_is_adopted_then_crash() {
         thala_domain::job::rediscover_decision(&launched),
         RediscoverOutcome::ExitedWithoutTerminal
     );
+}
+
+struct RecoveryProcessTree {
+    alive: bool,
+}
+
+impl ProcessTreePort for RecoveryProcessTree {
+    fn spawn_wrapper(
+        &self,
+        _launch_path: &str,
+        _config_path: &str,
+        _launch: &thala_domain::job::LaunchRecord,
+    ) -> Result<std::process::Child, LaunchError> {
+        Err(LaunchError::Spawn("recovery test must not spawn".into()))
+    }
+
+    fn probe(&self, _runtime: &RuntimeRecord) -> ProcessFacts {
+        ProcessFacts {
+            readable: true,
+            leader_present: self.alive,
+            leader_start_time_matches: self.alive.then_some(true),
+            nonce_matches: self.alive.then_some(true),
+            tree_member_count: Some(u32::from(self.alive)),
+        }
+    }
+
+    fn nonce_process_exists(
+        &self,
+        _nonce: &str,
+        _launch: &thala_domain::job::LaunchRecord,
+    ) -> Option<bool> {
+        Some(self.alive)
+    }
+
+    fn kill_tree(&self, _runtime: &RuntimeRecord, _grace_secs: u64) -> Result<(), LaunchError> {
+        Err(LaunchError::Platform(
+            "unexpected kill in recovery test".into(),
+        ))
+    }
+
+    fn kill_by_nonce(
+        &self,
+        _launch: &thala_domain::job::LaunchRecord,
+        _grace_secs: u64,
+    ) -> Result<(), LaunchError> {
+        Err(LaunchError::Platform(
+            "unexpected kill in recovery test".into(),
+        ))
+    }
+}
+
+struct KillByNonceProcessTree {
+    alive: AtomicBool,
+    kills: AtomicUsize,
+    fail_kill: bool,
+}
+
+impl KillByNonceProcessTree {
+    fn live(fail_kill: bool) -> Self {
+        Self {
+            alive: AtomicBool::new(true),
+            kills: AtomicUsize::new(0),
+            fail_kill,
+        }
+    }
+}
+
+impl ProcessTreePort for KillByNonceProcessTree {
+    fn spawn_wrapper(
+        &self,
+        _launch_path: &str,
+        _config_path: &str,
+        _launch: &thala_domain::job::LaunchRecord,
+    ) -> Result<std::process::Child, LaunchError> {
+        Err(LaunchError::Spawn("recovery test must not spawn".into()))
+    }
+
+    fn probe(&self, _runtime: &RuntimeRecord) -> ProcessFacts {
+        unreachable!("Ready launch recovery must use nonce scan, not runtime probe")
+    }
+
+    fn nonce_process_exists(
+        &self,
+        _nonce: &str,
+        _launch: &thala_domain::job::LaunchRecord,
+    ) -> Option<bool> {
+        Some(self.alive.load(Ordering::SeqCst))
+    }
+
+    fn kill_tree(&self, _runtime: &RuntimeRecord, _grace_secs: u64) -> Result<(), LaunchError> {
+        Err(LaunchError::Platform("unexpected tree kill".into()))
+    }
+
+    fn kill_by_nonce(
+        &self,
+        _launch: &thala_domain::job::LaunchRecord,
+        _grace_secs: u64,
+    ) -> Result<(), LaunchError> {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        if self.fail_kill {
+            return Err(LaunchError::Platform("injected nonce kill failure".into()));
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn s11_7_noncurrent_ready_wrapper_is_cancelled_by_nonce_before_abandon() {
+    use thala_domain::job::CancelReason;
+
+    let (runtime, config, connection, job, _) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let process_tree = KillByNonceProcessTree::live(false);
+    let mut doctor_entries = Vec::new();
+
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.kills.load(Ordering::SeqCst), 1);
+    assert!(doctor_entries.is_empty());
+    assert!(!runtime_dir.exists());
+    let isolated = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .next()
+        .expect("cancelled launch record is isolated for audit")
+        .path();
+    let cancel: thala_domain::job::CancelIntent =
+        thala_daemon::envelope_io::read_json(isolated.join("cancel.json")).unwrap();
+    assert_eq!(cancel.job, job.r#ref);
+    assert_eq!(cancel.reason, CancelReason::StaleAttempt);
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, None);
+}
+
+#[test]
+fn s11_7_runtime_json_timeout_never_kills_live_wrapper() {
+    // (a) A still-current Ready wrapper is held for Doctor without a signal or directory move.
+    let (runtime, config, connection, job, _) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+    let process_tree = KillByNonceProcessTree::live(false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kills.load(Ordering::SeqCst), 0);
+    assert_eq!(doctor_entries.len(), 1);
+    assert_eq!(
+        doctor_entries[0].kind,
+        thala_domain::projection::DoctorKind::JobUndetermined
+    );
+    assert!(runtime_dir.is_dir());
+    assert!(!runtime_dir.join("cancel.json").exists());
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_some());
+
+    // (b) A superseded Ready wrapper is cancelled by its nonce, then abandoned after a clear scan.
+    let (runtime, config, connection, job, _) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let process_tree = KillByNonceProcessTree::live(false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kills.load(Ordering::SeqCst), 1);
+    assert!(doctor_entries.is_empty());
+    assert!(!runtime_dir.exists());
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, None);
+
+    // (c) A failed nonce kill retains the preparation directory and the dispatch hold.
+    let (runtime, config, connection, job, _) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let process_tree = KillByNonceProcessTree::live(true);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(doctor_entries.len(), 1);
+    assert_eq!(
+        doctor_entries[0].kind,
+        thala_domain::projection::DoctorKind::JobUndetermined
+    );
+    assert!(runtime_dir.is_dir());
+    assert!(runtime_dir.join("cancel.json").is_file());
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_some());
+}
+
+#[test]
+fn s11_7_spawned_before_launched_window_never_redispatches_stage() {
+    use thala_domain::budget::{LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::{LedgerEntryId, ReservationId, Seq};
+    use thala_domain::job::JobState;
+    use thala_store::write::DispatchRecord;
+
+    let (runtime, config, connection, job, _) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let budget = facts
+        .budgets
+        .iter()
+        .find(|budget| budget.owner == thala_domain::budget::BudgetOwner::Claim(job.claim.clone()))
+        .expect("fixture claim budget");
+    let mut next_job = job.clone();
+    next_job.r#ref.job = "job-wp7-next-attempt".into();
+    next_job.r#ref.attempt += 1;
+    next_job.reservation = ReservationId::from("reservation-wp7-next-attempt");
+    next_job.state = JobState::Ready;
+    next_job.last_runtime_envelope = None;
+    next_job.current = true;
+    let entry = |suffix: &str, kind| LedgerEntry {
+        id: LedgerEntryId::from(format!("{suffix}-wp7-next-attempt")),
+        budget: budget.id.clone(),
+        reservation: next_job.reservation.clone(),
+        kind,
+        amount: Units(1),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    let contender = DispatchRecord {
+        job: next_job.clone(),
+        estimate: entry("estimate", LedgerKind::Estimate),
+        reserve: entry("reserve", LedgerKind::Reserve),
+    };
+
+    // Minimal Core-side stub: exercise the same atomic dispatch entry before recovery.
+    assert_eq!(
+        thala_store::write::dispatch_job(&connection, &contender, 8, 1_800_000_002).unwrap(),
+        thala_store::write::DispatchOutcome::StageOccupied
+    );
+    let held = thala_store::facts::load_claim_facts_with_runtime(
+        &connection,
+        &job.claim,
+        "ri-wp7-recovery",
+        1_800_000_002,
+    )
+    .unwrap();
+    assert_eq!(
+        thala_domain::job::stage_dispatch_holds(&held).get(&job.stage),
+        Some(&thala_domain::job::DispatchHoldReason::ExitUnconfirmed(
+            job.r#ref.clone()
+        ))
+    );
+
+    // Daemon confirms the nonce-owned process stopped, isolates the pre-runtime launch, then
+    // clears launch_pending; only then may the stub Core dispatch the next attempt.
+    let process_tree = KillByNonceProcessTree::live(false);
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut Vec::new(),
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        thala_store::write::dispatch_job(&connection, &contender, 8, 1_800_000_003).unwrap(),
+        thala_store::write::DispatchOutcome::Dispatched
+    );
+}
+
+#[test]
+fn s11_7_crash_after_launch_json_relaunches_once() {
+    use std::collections::BTreeMap;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let (runtime, config, connection, job, _) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut doctor_entries,
+        &RecoveryProcessTree { alive: false },
+    )
+    .unwrap();
+    assert!(doctor_entries.is_empty());
+    assert!(!runtime_dir.exists(), "abandoned launch must be isolated");
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fixture contains fresh fake-harness discovery");
+    let mut wrappers = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 1);
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+    for mut wrapper in wrappers {
+        let _ = wrapper.wait();
+    }
+    let count_path = config
+        .inherited_env
+        .get("THALA_FAKE_EXEC_COUNT")
+        .map(Path::new)
+        .unwrap();
+    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+}
+
+#[test]
+fn s11_7_crash_after_spawn_adopts_running_wrapper() {
+    let (runtime, config, connection, job, runtime_record) = ready_runtime_fixture();
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut doctor_entries,
+        &RecoveryProcessTree { alive: true },
+    )
+    .unwrap();
+
+    let recovered = thala_store::facts::load_jobs(&connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .unwrap();
+    assert_eq!(recovered.state, JobState::Launched(runtime_record.envelope));
+    assert!(doctor_entries.is_empty());
+    assert!(Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("launch.json")
+        .is_file());
+}
+
+#[test]
+fn s11_7_crash_after_runtime_json_before_sqlite() {
+    let (_runtime, config, connection, job, runtime_record) = ready_runtime_fixture();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut Vec::new(),
+        &RecoveryProcessTree { alive: true },
+    )
+    .unwrap();
+    let recovered = thala_store::facts::load_jobs(&connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .unwrap();
+    assert_eq!(recovered.state, JobState::Launched(runtime_record.envelope));
+}
+
+#[test]
+fn s11_7_adopt_after_job_already_finished() {
+    let (runtime, config, connection, job, runtime_record) = ready_runtime_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let terminal = TerminalRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        runtime_instance_id: runtime_record.envelope.runtime_instance_id.clone(),
+        nonce: runtime_record.envelope.nonce.clone(),
+        exit_code: Some(0),
+        timed_out: false,
+        stragglers_killed: 0,
+        rate_limit_retry_after_secs: None,
+        observed_agent_model: Some(job.agent_model.clone()),
+        payload: None,
+        failure_markers: Default::default(),
+        used_skills: Vec::new(),
+        skill_usage_reported: false,
+        skills_after: Vec::new(),
+        build_location: None,
+        workspace_check: None,
+    };
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("terminal.json"), &terminal)
+        .unwrap();
+
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp7-recovery",
+        &mut Vec::new(),
+        &RecoveryProcessTree { alive: false },
+    )
+    .unwrap();
+    let recovered = thala_store::facts::load_jobs(&connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .unwrap();
+    assert_eq!(recovered.state, JobState::Launched(runtime_record.envelope));
+    assert!(runtime_dir.join("terminal.json").is_file());
+}
+
+fn ready_runtime_fixture() -> (
+    common::TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+    RuntimeRecord,
+) {
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut launch = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.agent_model = job.agent_model.clone();
+    launch.runtime_instance_id = "ri-wp7-recovery".into();
+    launch.isolation = JobIsolation::SameUidOptIn;
+    launch.job_home = Path::new(&runtime.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .to_string_lossy()
+        .into_owned();
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: launch.runtime_instance_id.clone(),
+        pid: 9021,
+        process_start_time: 9022,
+        process_group_id: 9023,
+        nonce: launch.nonce.clone(),
+    };
+    #[cfg(unix)]
+    let process_tree = ProcessTreeRef::ProcessGroup {
+        pgid: envelope.process_group_id,
+    };
+    #[cfg(windows)]
+    let process_tree = ProcessTreeRef::JobObject {
+        name: thala_daemon::platform::windows::job_object_name(&launch),
+    };
+    let runtime_record = RuntimeRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        envelope,
+        resolved_agent_model: job.agent_model.clone(),
+        process_tree,
+        isolation: JobIsolation::SameUidOptIn,
+        launched_unix: 1_800_000_000,
+    };
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("launch.json"), &launch).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("runtime.json"), &runtime_record)
+        .unwrap();
+    (runtime, config, connection, job, runtime_record)
 }

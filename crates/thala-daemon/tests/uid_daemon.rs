@@ -1,9 +1,12 @@
-#![cfg(all(feature = "test-support", target_os = "linux"))]
+#![cfg(feature = "test-support")]
 
 mod common;
 
 use std::fs;
-use std::io::{self, Read};
+#[cfg(target_os = "linux")]
+use std::io;
+use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::thread;
@@ -44,6 +47,7 @@ fn wait_for_ready(daemon: &mut std::process::Child, runtime: &common::TestRuntim
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires root and CI core persona UID 23003"]
 fn s11_6_root_daemon_db_sidecars_owned_by_core_uid() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
@@ -92,6 +96,7 @@ fn s11_6_root_daemon_db_sidecars_owned_by_core_uid() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires root and CI core persona UID 23003"]
 fn s11_6_daemon_refuses_root_mode_when_db_owner_mismatch() {
     let runtime = common::TestRuntime::new_root_mode().unwrap();
@@ -132,4 +137,163 @@ fn s11_6_daemon_refuses_root_mode_when_db_owner_mismatch() {
     assert!(!Path::new(&runtime.paths.state_dir)
         .join("daemon-ready.json")
         .exists());
+}
+
+#[test]
+fn s11_6_same_uid_without_opt_in_launches_nothing() {
+    use std::time::Instant;
+    use thala_domain::job::JobState;
+    use thala_domain::projection::{
+        DoctorKind, MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
+    };
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.same_uid_execution_enabled = false;
+    drop(connection);
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let ready: serde_json::Value = serde_json::from_slice(
+        &fs::read(Path::new(&runtime.paths.state_dir).join("daemon-ready.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ready["isolation"].is_null());
+
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::Doctor,
+    };
+    let reply = thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)
+        .expect("observe-mode monitor remains available");
+    let MonitorReply::Doctor(doctor) = reply else {
+        panic!("monitor Doctor query returned a different response");
+    };
+    assert!(doctor
+        .entries
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::UidSeparationUnavailable));
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    assert!(
+        !runtime_dir.exists(),
+        "observe mode must not create a runtime dir"
+    );
+    let exec_count = config
+        .inherited_env
+        .get("THALA_FAKE_EXEC_COUNT")
+        .map(Path::new)
+        .expect("fake harness count path is configured");
+    assert!(
+        !exec_count.exists(),
+        "observe mode must not start a harness"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let state = loop {
+        let connection =
+            thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+        let state = thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state;
+        if Instant::now() >= deadline || state != JobState::Ready {
+            break state;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(state, JobState::Ready);
+}
+
+#[test]
+fn s11_6_same_uid_opt_in_results_marked() {
+    use rusqlite::OptionalExtension;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    assert!(config.same_uid_execution_enabled);
+    drop(connection);
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let isolation = loop {
+        let connection =
+            thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+        let result: Option<String> = connection
+            .query_row(
+                "SELECT r.isolation FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt WHERE j.job_id = ?1 AND j.attempt = ?2 ORDER BY r.result_seq DESC LIMIT 1",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if let Some(isolation) = result {
+            break isolation;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect the fake job"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(isolation, "same_uid_opt_in");
+}
+
+#[test]
+fn s11_6_same_uid_requires_authorization_opt_in_rechecked_at_launch() {
+    use std::collections::BTreeMap;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, LaunchRefusal};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(facts.authorization.same_uid_opt_in);
+    let mut withdrawn = facts.authorization.clone();
+    withdrawn.version += 1;
+    withdrawn.same_uid_opt_in = false;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        withdrawn.version,
+        &withdrawn,
+    )
+    .unwrap();
+
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
+    let mut doctor_entries = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-same-uid-launch-recheck",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    assert!(!runtime_dir.exists());
+    assert_eq!(
+        thala_store::facts::load_launch_refusals(&connection, &job.claim).unwrap(),
+        vec![(
+            job.r#ref.clone(),
+            vec![LaunchRefusal::AuthorizationDoesNotApply]
+        )]
+    );
 }

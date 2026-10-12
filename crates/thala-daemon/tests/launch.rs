@@ -59,7 +59,7 @@ fn s11_7_gate_launch_does_not_require_prompt_file() {
     )
     .expect("gate launch must keep empty stdin without a prompt file");
 
-    assert_eq!(terminal.exit_code, Some(0));
+    assert_eq!(terminal.exit_code, Some(0), "terminal={terminal:?}");
     assert!(fs::read_to_string(runtime_dir.join("stdout.log"))
         .unwrap()
         .contains("gate-without-prompt"));
@@ -125,6 +125,150 @@ fn s11_7_launch_build_input_is_derived_from_job_input() {
     assert_eq!(
         thala_daemon::launch::build_input_kind(&manifest(None, None)),
         BuildInputKind::NoCandidate
+    );
+}
+
+#[test]
+fn s11_7_launch_refused_when_any_recheck_fails() {
+    use thala_domain::job::{JobIsolation, LaunchRecheck, LaunchRefusal};
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == thala_domain::agent::HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    config
+        .harness_tables
+        .iter_mut()
+        .find(|table| table.harness == thala_domain::agent::HarnessKind::Codex)
+        .unwrap()
+        .dispatch_enabled = false;
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut doctor_entries = Vec::new();
+    let mut wrappers = Vec::new();
+    for _ in 0..2 {
+        thala_daemon::launch::launch_ready_jobs(
+            &config,
+            &connection,
+            "ri-launch-refusal",
+            Some(JobIsolation::SameUidOptIn),
+            &BTreeMap::from([(thala_domain::agent::HarnessKind::Codex, discovery.clone())]),
+            &mut doctor_entries,
+            &mut wrappers,
+            &process_tree,
+        )
+        .unwrap();
+    }
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(!Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .exists());
+    let refusal_rows = thala_store::facts::load_launch_refusals(&connection, &job.claim).unwrap();
+    assert_eq!(refusal_rows.len(), 1, "identical refusal is written once");
+    assert_eq!(
+        refusal_rows[0],
+        (job.r#ref.clone(), vec![LaunchRefusal::AgentModelIneligible])
+    );
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        thala_domain::job::JobState::Ready
+    ));
+
+    let expected = [
+        (0, LaunchRefusal::JobNotCurrent),
+        (1, LaunchRefusal::AuthorizationDoesNotApply),
+        (2, LaunchRefusal::AgentModelIneligible),
+        (3, LaunchRefusal::ReservationInvalid),
+        (4, LaunchRefusal::PinnedSnapshotMissing),
+    ];
+    for (field, refusal) in expected {
+        let mut check = LaunchRecheck {
+            job_current: true,
+            authorization_applies: true,
+            agent_model_eligible: true,
+            reservation_valid: true,
+            pinned_snapshots_present: true,
+        };
+        match field {
+            0 => check.job_current = false,
+            1 => check.authorization_applies = false,
+            2 => check.agent_model_eligible = false,
+            3 => check.reservation_valid = false,
+            _ => check.pinned_snapshots_present = false,
+        }
+        assert_eq!(check.may_launch(), Err(vec![refusal]));
+    }
+}
+
+#[test]
+fn s11_6_launch_refuses_when_same_uid_opt_in_was_withdrawn() {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, LaunchRefusal};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(facts.authorization.same_uid_opt_in);
+    let mut withdrawn = facts.authorization.clone();
+    withdrawn.version += 1;
+    withdrawn.same_uid_opt_in = false;
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &job.claim,
+        withdrawn.version,
+        &withdrawn,
+    )
+    .unwrap();
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
+    let mut doctor_entries = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-same-uid-launch-recheck",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    assert!(!runtime_dir.exists());
+    let refusals = thala_store::facts::load_launch_refusals(&connection, &job.claim).unwrap();
+    assert_eq!(
+        refusals,
+        vec![(
+            job.r#ref.clone(),
+            vec![LaunchRefusal::AuthorizationDoesNotApply]
+        )]
     );
 }
 
@@ -262,6 +406,7 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
     )
     .unwrap();
     let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
     let process_tree = common::launch::TestProcessTree::new();
     let refresh = thala_daemon::launch::launch_ready_jobs(
         &config,
@@ -269,6 +414,7 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
         "ri-launch-e2e",
         Some(JobIsolation::SameUidOptIn),
         &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
         &mut wrappers,
         &process_tree,
     )
@@ -309,6 +455,51 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
             !value.contains("launch-prompt.stdin") && !value.contains("prompt.md")
         })
     }));
+}
+
+#[cfg(unix)]
+#[test]
+fn s11_7_linux_launch_resolves_harness_interpreter_from_toolchain_executables() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut launch = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let interpreter = config
+        .toolchain_executables
+        .get("python3")
+        .expect("the configured harness interpreter is explicitly declared");
+    let shim = runtime.fake_harness_dir.join("codex-python-shim");
+    fs::write(
+        &shim,
+        "#!/usr/bin/env python3\nimport os, pathlib, sys\npathlib.Path(os.environ['FAKE_SHIM_RESULT']).write_bytes(sys.stdin.buffer.read())\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let shim_path = shim.canonicalize().unwrap().to_string_lossy().into_owned();
+    config
+        .harness_executables
+        .insert(thala_domain::agent::HarnessKind::Codex, shim_path.clone());
+    let result_path = runtime.root.path().join("shim-stdin.bin");
+    launch.argv = vec![shim_path];
+    launch.env.insert(
+        "FAKE_SHIM_RESULT".into(),
+        result_path.to_string_lossy().into_owned(),
+    );
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("python-shim-launch");
+    common::write_launch(&runtime_dir, &launch).unwrap();
+    let prompt = "launch prompt delivered to interpreter shim\n";
+    common::daemon::write_prompt(&runtime_dir, prompt).unwrap();
+
+    let terminal = common::run_wrapper(runtime_dir.join("launch.json"), &config).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(0), "terminal={terminal:?}");
+    assert_eq!(fs::read(&result_path).unwrap(), prompt.as_bytes());
+    let job_python = Path::new(&launch.job_home).join(".thala-bin/python3");
+    assert_eq!(fs::read_link(job_python).unwrap(), Path::new(interpreter));
 }
 
 #[test]
@@ -564,6 +755,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
     }
 
     let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
     let process_tree = common::launch::TestProcessTree::new();
     thala_daemon::launch::launch_ready_jobs(
         &config,
@@ -571,6 +763,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
         "ri-k2-launch",
         Some(JobIsolation::SameUidOptIn),
         &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
         &mut wrappers,
         &process_tree,
     )
@@ -681,6 +874,7 @@ fn s11_7_gitlink_baseline_error_is_doctor_and_does_not_spawn() {
     )
     .unwrap();
     let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
     let process_tree = common::launch::TestProcessTree::new();
     thala_daemon::launch::launch_ready_jobs(
         &config,
@@ -688,12 +882,18 @@ fn s11_7_gitlink_baseline_error_is_doctor_and_does_not_spawn() {
         "ri-gitlink-launch",
         Some(JobIsolation::SameUidOptIn),
         &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
         &mut wrappers,
         &process_tree,
     )
     .unwrap();
 
     assert_eq!(process_tree.spawn_count(), 0);
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::WorktreeAddFailed
+            && entry.claim.as_ref() == Some(&job.claim)
+            && entry.detail.contains("gitlink")
+    }));
     assert!(matches!(
         thala_store::facts::load_jobs(&connection, &job.claim)
             .unwrap()
@@ -708,4 +908,679 @@ fn s11_7_gitlink_baseline_error_is_doctor_and_does_not_spawn() {
         .path()
         .join("job-homes/job-test/exec.count")
         .exists());
+}
+
+#[test]
+fn s11_7_keep_for_doctor_ready_job_not_relaunched() {
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::write(runtime_dir.join("launch.json"), b"not a launch record").unwrap();
+
+    let mut doctor_entries = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-ready-doctor",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::JobUndetermined
+            && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        thala_domain::job::JobState::Ready
+    ));
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_some(), "undetermined launch must remain pending");
+    let launch_bytes = fs::read(runtime_dir.join("launch.json")).unwrap();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-ready-doctor",
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &BTreeMap::new(),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-ready-doctor",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert_eq!(
+        fs::read(runtime_dir.join("launch.json")).unwrap(),
+        launch_bytes
+    );
+
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let (runtime_dir, launch) = persist_ready_launch(&runtime, &config, &job);
+    let launch_bytes = fs::read(runtime_dir.join("launch.json")).unwrap();
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(true, true, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &BTreeMap::new(),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert_eq!(process_tree.kill_count(), 0);
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::JobUndetermined
+            && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    assert!(runtime_dir.is_dir());
+    assert_eq!(
+        fs::read(runtime_dir.join("launch.json")).unwrap(),
+        launch_bytes
+    );
+}
+
+#[test]
+fn s11_7_wrapper_delayed_runtime_json_is_adopted_not_relaunched() {
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let (runtime_dir, launch) = persist_ready_launch(&runtime, &config, &job);
+    let runtime_path = runtime_dir.join("runtime.json");
+    let record = runtime_record_for_launch(&launch);
+    let record_path = runtime_path.clone();
+    let delayed_record = record.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        thala_daemon::envelope_io::write_json_atomic(record_path, &delayed_record).unwrap();
+    });
+
+    #[cfg(unix)]
+    let mut wrapper = Command::new("/bin/sleep")
+        .arg("2")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    #[cfg(windows)]
+    let mut wrapper = {
+        let system_root = std::env::var("SystemRoot").unwrap();
+        Command::new(
+            std::path::Path::new(&system_root)
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+        )
+        .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 2"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+    };
+    let timeout = thala_daemon::launch::wait_for_spawned_wrapper_runtime(
+        &mut wrapper,
+        &runtime_path,
+        Duration::from_millis(10),
+    )
+    .expect_err("the delayed runtime record must first time out");
+    assert_eq!(timeout.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        wrapper.try_wait().unwrap().is_none(),
+        "timeout killed wrapper"
+    );
+    writer.join().unwrap();
+    assert_eq!(
+        thala_daemon::launch::wait_for_runtime_record(&runtime_path, Duration::from_secs(1))
+            .unwrap(),
+        record
+    );
+
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(true, true, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    let recovered = thala_store::facts::load_jobs(&connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .unwrap();
+    assert_eq!(
+        recovered.state,
+        thala_domain::job::JobState::Launched(record.envelope)
+    );
+    assert!(doctor_entries.is_empty());
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert_eq!(process_tree.kill_count(), 0);
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+}
+
+#[test]
+fn s11_7_runtime_json_timeout_with_unreadable_scan_keeps_for_doctor() {
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let (runtime_dir, launch) = persist_ready_launch(&runtime, &config, &job);
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(true, false, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &BTreeMap::new(),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert_eq!(process_tree.kill_count(), 0);
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::JobUndetermined
+            && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    assert!(runtime_dir.is_dir());
+    assert!(runtime_dir.join("launch.json").is_file());
+    assert!(!runtime_dir.join("runtime.json").exists());
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_some());
+}
+
+#[test]
+fn s11_7_runtime_json_timeout_never_kills_live_wrapper() {
+    // (a) Current Ready wrapper remains alive and launch_pending continues to hold the stage.
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let (runtime_dir, launch) = persist_ready_launch(&runtime, &config, &job);
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(true, true, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kill_count(), 0);
+    assert!(runtime_dir.is_dir());
+    assert!(!runtime_dir.join("cancel.json").exists());
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::JobUndetermined
+            && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_some());
+
+    // (b) Superseding makes the still-running wrapper cancellable by its durable nonce.
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let (runtime_dir, launch) = persist_ready_launch(&runtime, &config, &job);
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(true, true, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kill_count(), 1);
+    assert!(doctor_entries.is_empty());
+    assert!(!runtime_dir.exists());
+    let isolated = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .next()
+        .unwrap()
+        .path();
+    let cancel: thala_domain::job::CancelIntent =
+        thala_daemon::envelope_io::read_json(isolated.join("cancel.json")).unwrap();
+    assert_eq!(cancel.job, job.r#ref);
+    assert_eq!(cancel.reason, thala_domain::job::CancelReason::StaleAttempt);
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, None);
+
+    // (c) Kill failure is fail-closed: preserve both directory and pending state for Doctor.
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let (runtime_dir, launch) = persist_ready_launch(&runtime, &config, &job);
+    thala_store::write::supersede_ready_job(&connection, &job.r#ref, 1_800_000_001).unwrap();
+    let process_tree = common::launch_recovery::RecoveryProcessTree::new(true, true, true);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &launch.runtime_instance_id,
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.kill_count(), 1);
+    assert!(runtime_dir.is_dir());
+    assert!(runtime_dir.join("cancel.json").is_file());
+    assert!(doctor_entries.iter().any(|entry| {
+        entry.kind == thala_domain::projection::DoctorKind::JobUndetermined
+            && entry.job.as_ref() == Some(&job.r#ref)
+    }));
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_some());
+}
+
+fn persist_ready_launch(
+    runtime: &TestRuntime,
+    _config: &thala_daemon::config::DaemonConfig,
+    job: &thala_domain::job::Job,
+) -> (std::path::PathBuf, thala_domain::job::LaunchRecord) {
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut launch = prompt_launch(runtime, &scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.agent_model = job.agent_model.clone();
+    launch.runtime_instance_id = "ri-wp7-ready-recovery".into();
+    launch.isolation = thala_domain::job::JobIsolation::SameUidOptIn;
+    launch.job_home = Path::new(&runtime.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .to_string_lossy()
+        .into_owned();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    common::write_launch(&runtime_dir, &launch).unwrap();
+    (runtime_dir, launch)
+}
+
+fn runtime_record_for_launch(launch: &thala_domain::job::LaunchRecord) -> RuntimeRecord {
+    RuntimeRecord {
+        format_version: 1,
+        job: launch.job.clone(),
+        envelope: RuntimeEnvelope {
+            runtime_instance_id: launch.runtime_instance_id.clone(),
+            pid: 9021,
+            process_start_time: 9022,
+            process_group_id: 9023,
+            nonce: launch.nonce.clone(),
+        },
+        resolved_agent_model: launch.agent_model.clone(),
+        process_tree: ProcessTreeRef::ProcessGroup { pgid: 9023 },
+        isolation: launch.isolation,
+        launched_unix: 100,
+    }
+}
+
+#[test]
+fn s11_7_crash_during_launch_preparation_resumes_or_reclaims() {
+    for point in [
+        thala_daemon::crash_point::CrashPoint::LaunchAfterRuntimeDirCreated,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterJobHomeCreated,
+        thala_daemon::crash_point::CrashPoint::WorktreeAfterAdd,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterSkillsMaterialized,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,
+        thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchJson,
+    ] {
+        assert_launch_crash_recovers_once(point);
+    }
+
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let job_home = Path::new(&runtime.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let skill_mount = Path::new(&runtime.paths.skill_mount_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    for path in [&runtime_dir, &job_home, &skill_mount] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("partial"), b"interrupted preparation").unwrap();
+    }
+
+    let mut doctor_entries = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-preparation-recovery",
+        &mut doctor_entries,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(doctor_entries.is_empty());
+    assert!(!runtime_dir.exists());
+    assert!(!job_home.exists());
+    assert!(!skill_mount.exists());
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pending, None,
+        "abandoned preparation must clear pending state"
+    );
+    let isolated = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(isolated, 3, "all partial launch paths must be isolated");
+
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let job_home = Path::new(&runtime.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&job_home).unwrap();
+    fs::write(job_home.join("partial"), b"runtime dir was already moved").unwrap();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-preparation-recovery",
+        &mut Vec::new(),
+        &process_tree,
+    )
+    .unwrap();
+    assert!(!job_home.exists());
+    assert_eq!(
+        fs::read_dir(&runtime.paths.isolation_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        1,
+        "a leftover HOME is isolated after runtime-dir relocation"
+    );
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        pending, None,
+        "relocated preparation must clear pending state"
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == thala_domain::agent::HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-preparation-recovery",
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &std::collections::BTreeMap::from([(thala_domain::agent::HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 1);
+    for mut wrapper in wrappers {
+        let _ = wrapper.wait();
+    }
+    let count_path = Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_EXEC_COUNT")
+            .expect("fake harness invocation counter"),
+    );
+    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+}
+
+#[test]
+fn s11_7_launch_crash_subprocess_helper() {
+    let Some(input_path) = std::env::var_os("THALA_TEST_LAUNCH_CRASH_INPUT") else {
+        return;
+    };
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind};
+
+    let input: serde_json::Value = serde_json::from_slice(&fs::read(input_path).unwrap()).unwrap();
+    let config: thala_daemon::config::DaemonConfig =
+        serde_json::from_value(input["config"].clone()).unwrap();
+    let point: thala_daemon::crash_point::CrashPoint =
+        serde_json::from_value(input["crash_point"].clone()).unwrap();
+    let discovery: DiscoveryRecord = serde_json::from_value(input["discovery"].clone()).unwrap();
+    let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    thala_daemon::crash_point::arm(Some(point));
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        runtime_instance_id,
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &common::launch::TestProcessTree::new(),
+    )
+    .expect("launch process should reach the armed crash point");
+    panic!("launch process returned without crashing at {point:?}");
+}
+
+fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoint) {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("ready fixture includes fake Codex discovery");
+    let input_path = runtime.root.path().join("launch-crash-input.json");
+    fs::write(
+        &input_path,
+        serde_json::to_vec(&serde_json::json!({
+            "config": &config,
+            "crash_point": point,
+            "discovery": &discovery,
+            "runtime_instance_id": "ri-launch-preparation-crash",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "s11_7_launch_crash_subprocess_helper",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(
+            "THALA_TEST_LAUNCH_CRASH_INPUT",
+            input_path.to_string_lossy().as_ref(),
+        )
+        .current_dir(runtime.root.path())
+        .status()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "test subprocess did not abort at {point:?}: {status}"
+    );
+
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let job_home = Path::new(&runtime.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let skill_mount = Path::new(&runtime.paths.skill_mount_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let recovery_tree = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-preparation-crash",
+        &mut doctor_entries,
+        &recovery_tree,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "{point:?}: rediscovery failed: {error}; remaining runtime={}, home={}, skills={}",
+            runtime_dir.exists(),
+            job_home.exists(),
+            skill_mount.exists()
+        )
+    });
+    assert!(doctor_entries.is_empty(), "{point:?}: {doctor_entries:?}");
+    assert!(
+        !runtime_dir.exists(),
+        "{point:?}: runtime dir was not isolated"
+    );
+    assert!(!job_home.exists(), "{point:?}: job HOME was not isolated");
+    assert!(
+        !skill_mount.exists(),
+        "{point:?}: skill mount was not isolated"
+    );
+    let pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, None, "{point:?}: launch_pending was not cleared");
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-preparation-crash",
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(process_tree.spawn_count(), 1, "{point:?}");
+    for mut wrapper in wrappers {
+        let _ = wrapper.wait();
+    }
+    let count_path = Path::new(
+        config
+            .inherited_env
+            .get("THALA_FAKE_EXEC_COUNT")
+            .expect("fake harness invocation counter"),
+    );
+    assert_eq!(
+        fs::read_to_string(count_path).unwrap().trim(),
+        "1",
+        "{point:?}"
+    );
 }

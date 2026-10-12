@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -146,10 +147,13 @@ fn run_daemon() -> io::Result<()> {
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
     let mut runtime_instance = previous.clone();
     let mut launch_enabled = isolation_ready;
+    let mut startup_doctor_entries = Vec::new();
     if previous.as_ref().map_or(true, |record| {
         record.source != instance_source || record.epoch != epoch
     }) {
-        if previous.is_some() && !old_instance_jobs_exited(&config, &connection, &epoch)? {
+        if previous.is_some()
+            && !old_instance_jobs_exited(&config, &connection, &epoch, &mut startup_doctor_entries)?
+        {
             launch_enabled = false;
             eprintln!(
                 "{} warn 舊 runtime process 尚未確認結束，保留原 runtime instance",
@@ -165,7 +169,24 @@ fn run_daemon() -> io::Result<()> {
     let runtime_instance =
         runtime_instance.ok_or_else(|| invalid_data("runtime instance is unavailable"))?;
 
-    rediscover_uncollected_jobs(&config, &connection, &runtime_instance.runtime_instance_id)?;
+    rediscover_uncollected_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &mut startup_doctor_entries,
+    )?;
+    #[cfg(unix)]
+    let startup_process_tree = thala_daemon::platform::unix::process_tree_port();
+    #[cfg(windows)]
+    let startup_process_tree = thala_daemon::platform::windows::process_tree_port();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &mut startup_doctor_entries,
+        &startup_process_tree,
+    )?;
+    write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)?;
 
     // Discovery is deliberately queued before the monitor and does not block startup.
     let startup_discovery = thala_daemon::discovery::queue_discovery(
@@ -247,7 +268,24 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
-        rediscover_uncollected_jobs(&config, &connection, &runtime_instance.runtime_instance_id)?;
+        let mut doctor_entries = Vec::new();
+        rediscover_uncollected_jobs(
+            &config,
+            &connection,
+            &runtime_instance.runtime_instance_id,
+            &mut doctor_entries,
+        )?;
+        #[cfg(unix)]
+        let process_tree = thala_daemon::platform::unix::process_tree_port();
+        #[cfg(windows)]
+        let process_tree = thala_daemon::platform::windows::process_tree_port();
+        thala_daemon::launch::rediscover_ready_jobs(
+            &config,
+            &connection,
+            &runtime_instance.runtime_instance_id,
+            &mut doctor_entries,
+            &process_tree,
+        )?;
         drain_discovery(
             &mut discovery_receivers,
             &mut pending_discovery,
@@ -262,6 +300,13 @@ fn run_daemon() -> io::Result<()> {
                 restart_times.retain(|time| time.elapsed() < Duration::from_secs(30));
                 if restart_times.len() >= 10 {
                     eprintln!("{} error CoreRestartsExhausted", unix_now());
+                    doctor_entries.push(thala_domain::projection::DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::CoreRestartsExhausted,
+                        claim: None,
+                        job: None,
+                        detail: "Core exceeded the restart limit".to_owned(),
+                    });
+                    write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
                     break;
                 }
                 let delay = 1_u64
@@ -292,16 +337,13 @@ fn run_daemon() -> io::Result<()> {
         if !launch_enabled {
             // The old runtime identity remains authoritative while the epoch gate is closed.
         } else if let Some(isolation) = trust_mode.isolation() {
-            #[cfg(unix)]
-            let process_tree = thala_daemon::platform::unix::process_tree_port();
-            #[cfg(windows)]
-            let process_tree = thala_daemon::platform::windows::process_tree_port();
             let refresh = thala_daemon::launch::launch_ready_jobs(
                 &config,
                 &connection,
                 &runtime_instance.runtime_instance_id,
                 Some(isolation),
                 &discovery_records,
+                &mut doctor_entries,
                 &mut wrapper_children,
                 &process_tree,
             )?;
@@ -328,6 +370,7 @@ fn run_daemon() -> io::Result<()> {
                 ));
             }
         }
+        write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
         thread::sleep(Duration::from_millis(config.tick_interval_ms.max(10)));
     }
 
@@ -390,6 +433,14 @@ fn write_daemon_ready(state_dir: &str, ready: &DaemonReady) -> io::Result<PathBu
     let path = Path::new(state_dir).join("daemon-ready.json");
     thala_daemon::envelope_io::write_json_atomic(&path, ready)?;
     Ok(path)
+}
+
+fn write_daemon_doctor(
+    state_dir: &str,
+    entries: &[thala_domain::projection::DoctorEntry],
+) -> io::Result<()> {
+    let path = Path::new(state_dir).join("daemon-doctor.json");
+    thala_daemon::envelope_io::write_json_atomic(&path, &entries)
 }
 
 fn config_path_from_args() -> io::Result<PathBuf> {
@@ -564,17 +615,33 @@ fn ensure_db_sidecar_ownership(_config: &DaemonConfig, _trust: TrustMode) -> io:
 }
 
 fn runtime_epoch() -> io::Result<(RuntimeInstanceSource, String)> {
-    if let Some(value) = std::env::var_os("THALA_RUNTIME_INSTANCE_ID") {
+    runtime_epoch_from(
+        std::env::var_os("THALA_RUNTIME_INSTANCE_ID"),
+        read_boot_epoch,
+    )
+}
+
+fn runtime_epoch_from(
+    injected: Option<OsString>,
+    read_boot_epoch: impl FnOnce() -> io::Result<String>,
+) -> io::Result<(RuntimeInstanceSource, String)> {
+    if let Some(value) = injected {
         let value = value.to_string_lossy().trim().to_owned();
         if value.is_empty() {
             return Err(invalid_input("THALA_RUNTIME_INSTANCE_ID must not be empty"));
         }
         return Ok((RuntimeInstanceSource::Injected, value));
     }
+    let epoch = read_boot_epoch()?.trim().to_owned();
+    if epoch.is_empty() {
+        return Err(invalid_data("boot epoch is empty"));
+    }
+    Ok((RuntimeInstanceSource::BootEpoch, epoch))
+}
+
+fn read_boot_epoch() -> io::Result<String> {
     #[cfg(target_os = "linux")]
-    let epoch = fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-        .trim()
-        .to_owned();
+    let epoch = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     #[cfg(windows)]
     let epoch = thala_daemon::platform::windows_job::read_boot_id()?.to_string();
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -582,16 +649,14 @@ fn runtime_epoch() -> io::Result<(RuntimeInstanceSource, String)> {
         io::ErrorKind::Unsupported,
         "boot epoch is unsupported on this platform",
     ));
-    if epoch.is_empty() {
-        return Err(invalid_data("boot epoch is empty"));
-    }
-    Ok((RuntimeInstanceSource::BootEpoch, epoch))
+    Ok(epoch)
 }
 
 fn old_instance_jobs_exited(
     config: &DaemonConfig,
     connection: &rusqlite::Connection,
     _new_epoch: &str,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<bool> {
     use thala_domain::job::{
         inspect_outcome, InspectOutcome, JobState, ProcessTreeRef, RuntimeEnvelope, RuntimeRecord,
@@ -655,7 +720,16 @@ fn old_instance_jobs_exited(
                     )
                     .map_err(store_io)?;
                 }
-                InspectOutcome::Alive | InspectOutcome::Unreadable => return Ok(false),
+                InspectOutcome::Alive | InspectOutcome::Unreadable => {
+                    doctor_entries.push(thala_domain::projection::DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                        claim: Some(job.claim.clone()),
+                        job: Some(job.r#ref.clone()),
+                        detail: "previous runtime instance has an unconfirmed process tree"
+                            .to_owned(),
+                    });
+                    return Ok(false);
+                }
             }
         }
     }
@@ -666,6 +740,7 @@ fn rediscover_uncollected_jobs(
     config: &DaemonConfig,
     connection: &rusqlite::Connection,
     current_instance: &str,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<()> {
     use thala_domain::job::{
         rediscover_decision, InspectOutcome, JobState, JobStateKind, ProcessTreeRef,
@@ -813,6 +888,12 @@ fn rediscover_uncollected_jobs(
                     job.r#ref.job,
                     job.r#ref.attempt
                 );
+                doctor_entries.push(thala_domain::projection::DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Launched job process tree cannot be determined safely".to_owned(),
+                });
             }
             RediscoverOutcome::Reattach => {}
             RediscoverOutcome::Adopt(_) | RediscoverOutcome::AbandonUnlaunched => {
@@ -1068,21 +1149,108 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_crash_point, write_daemon_ready, DaemonReady};
+    use super::{parse_crash_point, runtime_epoch_from, write_daemon_ready, DaemonReady};
+    use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
-    use thala_domain::job::JobIsolation;
+    use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
+
+    #[test]
+    fn s17c_8_injected_runtime_instance_overrides_boot_epoch() {
+        let boot_epoch_read = std::cell::Cell::new(false);
+        let (source, epoch) = runtime_epoch_from(Some(OsString::from("ri-wp7-test")), || {
+            boot_epoch_read.set(true);
+            Ok("boot-epoch".to_owned())
+        })
+        .unwrap();
+        assert_eq!(source, RuntimeInstanceSource::Injected);
+        assert_eq!(epoch, "ri-wp7-test");
+        assert!(
+            !boot_epoch_read.get(),
+            "injected epoch must take precedence"
+        );
+
+        let (injected, _) = runtime_instance_for(None, source, &epoch, 1);
+        let (boot, _) =
+            runtime_instance_for(None, RuntimeInstanceSource::BootEpoch, "boot-epoch", 1);
+        assert_ne!(injected.runtime_instance_id, boot.runtime_instance_id);
+        assert_eq!(injected.epoch, "ri-wp7-test");
+    }
 
     #[test]
     fn crash_point_arming_maps_launch_and_wrapper_failpoints() {
-        assert_eq!(
-            parse_crash_point("launch_after_launch_json"),
-            Some(CrashPoint::LaunchAfterLaunchJson)
-        );
-        assert_eq!(
-            parse_crash_point("wrapper_after_runtime_json"),
-            Some(CrashPoint::WrapperAfterRuntimeJson)
-        );
+        let mappings = [
+            (
+                "launch_after_runtime_dir_created",
+                CrashPoint::LaunchAfterRuntimeDirCreated,
+            ),
+            (
+                "launch_after_job_home_created",
+                CrashPoint::LaunchAfterJobHomeCreated,
+            ),
+            (
+                "launch_after_skills_materialized",
+                CrashPoint::LaunchAfterSkillsMaterialized,
+            ),
+            (
+                "launch_after_launch_pending_recorded",
+                CrashPoint::LaunchAfterLaunchPendingRecorded,
+            ),
+            ("worktree_after_intent", CrashPoint::WorktreeAfterIntent),
+            ("worktree_after_add", CrashPoint::WorktreeAfterAdd),
+            (
+                "launch_after_launch_json",
+                CrashPoint::LaunchAfterLaunchJson,
+            ),
+            ("launch_after_spawn", CrashPoint::LaunchAfterSpawn),
+            (
+                "wrapper_runtime_tmp_written",
+                CrashPoint::WrapperRuntimeTmpWritten,
+            ),
+            (
+                "wrapper_after_runtime_json",
+                CrashPoint::WrapperAfterRuntimeJson,
+            ),
+            (
+                "launch_after_runtime_observed_before_sqlite",
+                CrashPoint::LaunchAfterRuntimeObservedBeforeSqlite,
+            ),
+            (
+                "wrapper_terminal_tmp_written",
+                CrashPoint::WrapperTerminalTmpWritten,
+            ),
+            (
+                "launch_after_sqlite_launch",
+                CrashPoint::LaunchAfterSqliteLaunch,
+            ),
+            (
+                "core_harvest_before_commit",
+                CrashPoint::CoreHarvestBeforeCommit,
+            ),
+            (
+                "git_after_ref_update_before_result",
+                CrashPoint::GitAfterRefUpdateBeforeResult,
+            ),
+            (
+                "core_candidate_accepted_before_ref_intent",
+                CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
+            ),
+            (
+                "worktree_after_ref_persisted_before_deleted",
+                CrashPoint::WorktreeAfterRefPersistedBeforeDeleted,
+            ),
+            (
+                "worktree_after_deleted_before_remove",
+                CrashPoint::WorktreeAfterDeletedBeforeRemove,
+            ),
+            (
+                "core_dispatch_after_commit",
+                CrashPoint::CoreDispatchAfterCommit,
+            ),
+        ];
+        for (name, point) in mappings {
+            assert_eq!(parse_crash_point(name), Some(point), "{name}");
+        }
         assert_eq!(parse_crash_point("not_a_crash_point"), None);
     }
 

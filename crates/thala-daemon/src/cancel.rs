@@ -2,7 +2,9 @@ use std::io;
 use std::path::Path;
 
 use thala_domain::agent::HarnessKind;
-use thala_domain::job::{inspect_outcome, CancelIntent, InspectOutcome, RuntimeRecord};
+use thala_domain::job::{
+    inspect_outcome, CancelIntent, InspectOutcome, LaunchRecord, RuntimeRecord,
+};
 
 use crate::agents::{adapter_for, HarnessCommandTable};
 use crate::platform::{LaunchError, ProcessTreePort};
@@ -44,6 +46,24 @@ pub fn cancel_runtime(
     }
     process_tree.kill_tree(runtime, grace_secs)?;
     Ok(true)
+}
+
+/// Persist cancellation before terminating a wrapper that has not written runtime.json.
+pub fn cancel_unlaunched_by_nonce(
+    runtime_dir: &Path,
+    launch: &LaunchRecord,
+    intent: &CancelIntent,
+    process_tree: &dyn ProcessTreePort,
+    grace_secs: u64,
+) -> Result<(), LaunchError> {
+    if intent.job != launch.job {
+        return Err(LaunchError::Platform(
+            "cancel intent and launch identities differ".into(),
+        ));
+    }
+    crate::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), intent)
+        .map_err(platform_error)?;
+    process_tree.kill_by_nonce(launch, grace_secs)
 }
 
 fn platform_error(error: io::Error) -> LaunchError {

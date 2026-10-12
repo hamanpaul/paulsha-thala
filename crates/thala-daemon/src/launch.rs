@@ -12,9 +12,12 @@ use thala_domain::agent::{BuildInputKind, HarnessKind, SkillSupport};
 use thala_domain::budget::LedgerKind;
 use thala_domain::facts::ClaimFacts;
 use thala_domain::job::{
-    InputManifest, Job, JobIsolation, LaunchKind, LaunchRecord, RuntimeRecord,
+    rediscover_decision, CancelIntent, CancelReason, InputManifest, Job, JobIsolation, JobState,
+    JobStateKind, LaunchKind, LaunchRecord, RediscoverFacts, RediscoverOutcome, RuntimeRecord,
+    TerminalRecord,
 };
 use thala_domain::plan::{Stage, StageInput, StageOutput};
+use thala_domain::projection::DoctorEntry;
 
 /// Build the process argv from the selected command table and the executable resolved by bin
 /// main. The executable is kept in argv[0] so the wrapper can spawn it without PATH lookup.
@@ -76,6 +79,7 @@ pub fn launch_ready_jobs(
     runtime_instance_id: &str,
     isolation: Option<JobIsolation>,
     discoveries: &BTreeMap<HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    doctor_entries: &mut Vec<DoctorEntry>,
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
 ) -> io::Result<Vec<HarnessKind>> {
@@ -138,6 +142,7 @@ pub fn launch_ready_jobs(
             &job,
             &facts,
             table,
+            doctor_entries,
             wrappers,
             process_tree,
         ) {
@@ -150,6 +155,232 @@ pub fn launch_ready_jobs(
     Ok(refresh.into_iter().collect())
 }
 
+/// Reconcile Ready rows whose launch preparation was interrupted before the SQLite transition.
+/// This runs before ordinary dispatch so a durable launch record can never cause a second spawn.
+pub fn rediscover_ready_jobs(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    current_instance: &str,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    process_tree: &dyn ProcessTreePort,
+) -> io::Result<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT job_id, attempt, claim_id, launch_pending_seq FROM jobs WHERE state = 'ready'",
+        )
+        .map_err(store_io)?;
+    let ready_rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?.is_some(),
+            ))
+        })
+        .map_err(store_io)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store_io)?;
+    drop(statement);
+    let pending_refs = ready_rows
+        .iter()
+        .filter(|(_, _, _, pending)| *pending)
+        .map(|(job, attempt, _, _)| (job.clone(), *attempt))
+        .collect::<BTreeSet<_>>();
+    let claim_ids = ready_rows
+        .into_iter()
+        .map(|(_, _, claim, _)| claim)
+        .collect::<BTreeSet<_>>();
+
+    let mut jobs = Vec::new();
+    for claim_id in claim_ids {
+        jobs.extend(
+            thala_store::facts::load_jobs(connection, &thala_domain::ids::ClaimId::from(claim_id))
+                .map_err(store_io)?
+                .into_iter()
+                .filter(|job| matches!(job.state, JobState::Ready)),
+        );
+    }
+
+    for job in jobs {
+        let runtime_dir = runtime_directory(config, &job);
+        let launch_path = runtime_dir.join("launch.json");
+        let runtime_path = runtime_dir.join("runtime.json");
+        let job_home = Path::new(&config.paths.job_home_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let skill_mount = Path::new(&config.paths.skill_mount_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let runtime_dir_present = path_exists_without_following(&runtime_dir)?;
+        let launch_present = launch_path.is_file();
+        let job_home_present = path_exists_without_following(&job_home)?;
+        let skill_mount_present = path_exists_without_following(&skill_mount)?;
+        let pending = pending_refs.contains(&(job.r#ref.job.to_string(), job.r#ref.attempt));
+        if !pending
+            && !runtime_dir_present
+            && !launch_present
+            && !job_home_present
+            && !skill_mount_present
+        {
+            continue;
+        }
+        if !path_exists_without_following(&runtime_dir)?
+            && !launch_path.is_file()
+            && (job_home_present || skill_mount_present)
+        {
+            isolate_unlaunched(config, &job, &[&job_home, &skill_mount])?;
+            thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
+            continue;
+        }
+        let launch = crate::envelope_io::read_json::<LaunchRecord>(&launch_path).ok();
+        let runtime = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
+            .ok()
+            .filter(|record| {
+                launch.as_ref().is_some_and(|launch| {
+                    launch.job == job.r#ref
+                        && launch.runtime_instance_id == record.envelope.runtime_instance_id
+                        && validate_runtime_identity(launch, record).is_ok()
+                }) && record.job == job.r#ref
+                    && record.resolved_agent_model == job.agent_model
+            });
+        let inspect = runtime
+            .as_ref()
+            .map(|record| crate::rediscover::inspect_runtime(process_tree, record));
+        let mut nonce_process_found = if runtime.is_none() {
+            launch
+                .as_ref()
+                .and_then(|launch| process_tree.nonce_process_exists(&launch.nonce, launch))
+        } else {
+            None
+        };
+        if !job.current && runtime.is_none() && nonce_process_found == Some(true) {
+            if let Some(launch) = launch.as_ref().filter(|launch| {
+                launch.job == job.r#ref && launch.claim == job.claim && launch.stage == job.stage
+            }) {
+                let claim_facts = thala_store::facts::load_claim_facts(connection, &job.claim)
+                    .map_err(store_io)?;
+                let reason = if matches!(
+                    claim_facts.claim.closure,
+                    Some(thala_domain::closure::Closure::Reject { .. })
+                ) {
+                    CancelReason::ClaimRejected
+                } else {
+                    CancelReason::StaleAttempt
+                };
+                let intent = CancelIntent {
+                    job: job.r#ref.clone(),
+                    reason,
+                    detail: thala_domain::ids::NonEmptyString::new(
+                        "Ready wrapper belongs to a non-current job",
+                    )
+                    .expect("fixed cancellation detail is non-empty"),
+                    origin: thala_domain::decision::DecisionOrigin::Core,
+                };
+                match crate::cancel::cancel_unlaunched_by_nonce(
+                    &runtime_dir,
+                    launch,
+                    &intent,
+                    process_tree,
+                    config.kill_grace_secs,
+                ) {
+                    Ok(()) => {
+                        nonce_process_found =
+                            process_tree.nonce_process_exists(&launch.nonce, launch);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "could not stop non-current Ready wrapper for {}@{}: {error}",
+                            job.r#ref.job, job.r#ref.attempt
+                        );
+                        nonce_process_found = Some(true);
+                    }
+                }
+            }
+        }
+        let terminal_path = runtime_dir.join("terminal.json");
+        let terminal_present = terminal_path.is_file();
+        let terminal_parseable = crate::envelope_io::read_json::<TerminalRecord>(&terminal_path)
+            .ok()
+            .is_some_and(|terminal| {
+                terminal.job == job.r#ref
+                    && runtime.as_ref().is_some_and(|record| {
+                        terminal.nonce == record.envelope.nonce
+                            && terminal.runtime_instance_id == record.envelope.runtime_instance_id
+                    })
+            });
+        let facts = RediscoverFacts {
+            job: job.r#ref.clone(),
+            sqlite_state: Some(JobStateKind::Ready),
+            runtime_dir_present,
+            launch_present,
+            runtime,
+            sqlite_envelope: None,
+            terminal_present,
+            terminal_parseable,
+            inspect,
+            nonce_process_found,
+            current_runtime_instance_id: current_instance.to_owned(),
+            cancel_requested: runtime_dir.join("cancel.json").is_file(),
+        };
+        match rediscover_decision(&facts) {
+            RediscoverOutcome::Adopt(envelope) => {
+                let runtime = facts
+                    .runtime
+                    .as_ref()
+                    .expect("Adopt requires a verified runtime record");
+                thala_store::write::launch_job(
+                    connection,
+                    &job.r#ref,
+                    &envelope,
+                    runtime.launched_unix,
+                )
+                .map_err(store_io)?;
+            }
+            RediscoverOutcome::AbandonUnlaunched => {
+                isolate_unlaunched_preparation(config, &job)?;
+                thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                    .map_err(store_io)?;
+            }
+            RediscoverOutcome::KeepForDoctor => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Ready launch preparation has no safely adoptable runtime".to_owned(),
+                });
+            }
+            RediscoverOutcome::NoAction => {
+                thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                    .map_err(store_io)?;
+            }
+            RediscoverOutcome::Reattach
+            | RediscoverOutcome::Harvestable
+            | RediscoverOutcome::ExitedWithoutTerminal
+            | RediscoverOutcome::ConfirmedAbsent => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Ready launch preparation produced an inconsistent rediscovery state"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn isolate_unlaunched_preparation(
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+) -> io::Result<()> {
+    let runtime_dir = runtime_directory(config, job);
+    let job_home = Path::new(&config.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let skill_mount = Path::new(&config.paths.skill_mount_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_one(
     config: &crate::config::DaemonConfig,
@@ -159,6 +390,7 @@ fn launch_one(
     job: &Job,
     initial_facts: &ClaimFacts,
     table: Option<&crate::agents::HarnessCommandTable>,
+    doctor_entries: &mut Vec<DoctorEntry>,
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
 ) -> io::Result<()> {
@@ -178,6 +410,7 @@ fn launch_one(
         job,
         initial_facts,
         table,
+        doctor_entries,
         wrappers,
         process_tree,
     );
@@ -197,6 +430,7 @@ fn launch_one_inner(
     job: &Job,
     initial_facts: &ClaimFacts,
     table: Option<&crate::agents::HarnessCommandTable>,
+    doctor_entries: &mut Vec<DoctorEntry>,
     wrappers: &mut Vec<Child>,
     process_tree: &dyn ProcessTreePort,
 ) -> io::Result<()> {
@@ -328,6 +562,7 @@ fn launch_one_inner(
             &mut doctor,
         )?;
         if !diagnostics.is_empty() || !doctor.is_empty() {
+            doctor_entries.extend(doctor);
             isolate_unlaunched(config, job, &[&runtime_dir, &job_home])?;
             return Ok(());
         }
@@ -366,7 +601,7 @@ fn launch_one_inner(
             job.r#ref.clone(),
             owner,
         )?;
-        doctor.extend(credential_doctor);
+        doctor_entries.extend(credential_doctor);
     }
     let nonce = random_nonce()?;
     let prompt_path = runtime_dir.join("prompt.md");
@@ -535,10 +770,19 @@ fn launch_one_inner(
                     thala_store::write::clear_launch_pending(connection, &job.r#ref)
                         .map_err(store_io)?;
                 }
-                Some(true) | None => eprintln!(
-                    "JobUndetermined {}@{}: runtime.json timeout; launch remains pending",
-                    job.r#ref.job, job.r#ref.attempt
-                ),
+                Some(true) | None => {
+                    eprintln!(
+                        "JobUndetermined {}@{}: runtime.json timeout; launch remains pending",
+                        job.r#ref.job, job.r#ref.attempt
+                    );
+                    doctor_entries.push(DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                        claim: Some(job.claim.clone()),
+                        job: Some(job.r#ref.clone()),
+                        detail: "runtime.json timed out and nonce scan could not confirm absence"
+                            .to_owned(),
+                    });
+                }
             }
             return Ok(());
         }
@@ -634,42 +878,55 @@ fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {
 }
 
 fn build_prompt(facts: &ClaimFacts, stage: &Stage) -> String {
-    let mut prompt = String::new();
-    if !stage.required_skill_names.is_empty() {
-        prompt.push_str("Required skills to load: ");
-        prompt.push_str(
-            &stage
-                .required_skill_names
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        prompt.push_str("\n\n");
+    let mut prompt = String::from("# Required skills\n");
+    if stage.required_skill_names.is_empty() {
+        prompt.push_str("無\n");
+    } else {
+        prompt.push_str("開始前請載入以下 required skills：\n");
+        for name in &stage.required_skill_names {
+            prompt.push_str("- ");
+            prompt.push_str(name);
+            prompt.push('\n');
+        }
     }
-    prompt.push_str("Goal:\n");
+
+    prompt.push_str("\n# Goal\n");
     prompt.push_str(&facts.spec.goal);
-    prompt.push_str("\n\nScope:\n");
+    prompt.push_str("\n\n# Scope\n");
     prompt.push_str(&facts.spec.scope);
-    if !facts.spec.constraints.is_empty() {
-        prompt.push_str("\n\nConstraints:\n");
+
+    prompt.push_str("\n\n# Constraints\n");
+    if facts.spec.constraints.is_empty() {
+        prompt.push('無');
+    } else {
         for constraint in &facts.spec.constraints {
             prompt.push_str("- ");
             prompt.push_str(constraint);
             prompt.push('\n');
         }
     }
-    if !facts.spec.acceptance_criteria.is_empty() {
-        prompt.push_str("\nAcceptance criteria:\n");
+
+    prompt.push_str("\n# Acceptance criteria\n");
+    if facts.spec.acceptance_criteria.is_empty() {
+        prompt.push('無');
+    } else {
         for criterion in &facts.spec.acceptance_criteria {
             prompt.push_str("- ");
             prompt.push_str(&criterion.statement);
             prompt.push('\n');
         }
     }
-    prompt.push_str("\nComplete the current stage: ");
+
+    prompt.push_str("\n# Stage\npersona: ");
+    prompt.push_str(match stage.persona {
+        thala_domain::persona::Persona::Planner => "planner",
+        thala_domain::persona::Persona::Builder => "builder",
+        thala_domain::persona::Persona::Reviewer => "reviewer",
+    });
+    prompt.push_str("\nstage: ");
     prompt.push_str(stage.id.as_ref());
-    prompt.push('\n');
+
+    prompt.push_str("\n\n# Output\n請將結果寫入 `payload.json`。\n");
     prompt
 }
 
@@ -821,7 +1078,31 @@ fn isolate_unlaunched(
             job.r#ref.attempt,
             std::process::id()
         ));
-        fs::rename(path, destination)?;
+        #[cfg(unix)]
+        let original_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_dir() && metadata.permissions().mode() & 0o200 == 0 {
+                let original = metadata.permissions();
+                let writable = fs::Permissions::from_mode(original.mode() | 0o200);
+                fs::set_permissions(path, writable)?;
+                Some(original)
+            } else {
+                None
+            }
+        };
+        let rename = fs::rename(path, &destination);
+        #[cfg(unix)]
+        let rename = rename.inspect_err(|_| {
+            if let Some(original) = &original_permissions {
+                let _ = fs::set_permissions(path, original.clone());
+            }
+        });
+        rename?;
+        #[cfg(unix)]
+        if let Some(original) = original_permissions {
+            fs::set_permissions(destination, original)?;
+        }
     }
     Ok(())
 }
@@ -889,4 +1170,84 @@ pub fn validate_runtime_identity(launch: &LaunchRecord, runtime: &RuntimeRecord)
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod prompt_contract_tests {
+    use super::build_prompt;
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    #[test]
+    fn s11_7_prompt_sections_follow_spec_and_required_skill_names_match_stage() {
+        let mut facts = ClaimFactsBuilder::new("claim-prompt-contract").build();
+        let stage = facts
+            .plan
+            .as_mut()
+            .expect("fixture plan")
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id.as_ref() == "build")
+            .expect("builder stage");
+        stage.required_skill_names =
+            BTreeSet::from(["openspec-workflow".to_owned(), "preflight-ci".to_owned()]);
+        let stage = stage.clone();
+
+        let prompt = build_prompt(&facts, &stage);
+        let headings = prompt
+            .lines()
+            .filter(|line| line.starts_with("# "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            headings,
+            [
+                "# Required skills",
+                "# Goal",
+                "# Scope",
+                "# Constraints",
+                "# Acceptance criteria",
+                "# Stage",
+                "# Output",
+            ]
+        );
+
+        let required_skills = prompt
+            .split("# Required skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("required skills section");
+        let listed = required_skills
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            listed,
+            stage
+                .required_skill_names
+                .iter()
+                .map(String::as_str)
+                .collect()
+        );
+        assert!(required_skills.contains("載入"));
+        assert!(prompt.contains(facts.spec.goal.as_str()));
+        assert!(prompt.contains(facts.spec.scope.as_str()));
+        for constraint in &facts.spec.constraints {
+            assert!(prompt.contains(constraint));
+        }
+        for criterion in &facts.spec.acceptance_criteria {
+            assert!(prompt.contains(&criterion.statement));
+        }
+        assert!(prompt.contains(stage.id.as_ref()));
+        assert!(prompt.contains("請將結果寫入 `payload.json`"));
+
+        let mut no_required_skills = stage.clone();
+        no_required_skills.required_skill_names.clear();
+        let prompt_without_skills = build_prompt(&facts, &no_required_skills);
+        let required_skills = prompt_without_skills
+            .split("# Required skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("empty required skills section");
+        assert_eq!(required_skills, "無\n");
+    }
 }

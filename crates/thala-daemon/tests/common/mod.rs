@@ -188,11 +188,15 @@ pub fn run_wrapper(
         )
     })?;
     if !output.status.success() {
+        let captured_stderr = String::from_utf8_lossy(&output.stderr);
+        let wrapper_stderr = fs::read_to_string(runtime_dir.join("wrapper.stderr.log"))
+            .unwrap_or_else(|error| format!("<wrapper stderr unavailable: {error}>"));
         return Err(io::Error::other(format!(
-            "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}",
+            "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}\nwrapper.stderr.log:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            captured_stderr,
+            wrapper_stderr
         )));
     }
     thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
@@ -207,6 +211,13 @@ pub(super) fn wrapper_child_command(
     #[cfg(not(windows))]
     let _ = config;
     let mut command = Command::new(std::env::current_exe()?);
+    let runtime_dir = launch_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launch path has no parent"))?;
+    let wrapper_stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(runtime_dir.join("wrapper.stderr.log"))?;
     command
         .args([
             "--exact",
@@ -218,7 +229,8 @@ pub(super) fn wrapper_child_command(
         .env("THALA_WRAPPER_CHILD_CONFIG", config_path)
         .env("HOME", &launch.job_home)
         .env("USERPROFILE", &launch.job_home)
-        .env("PATH", minimal_system_path());
+        .env("PATH", minimal_system_path())
+        .stderr(std::process::Stdio::from(wrapper_stderr));
     if launch
         .env
         .get("TEST_REAPER_FAILURE")
@@ -619,11 +631,9 @@ impl TestRuntime {
         let _ = repo_fixture.root;
 
         let monitor_endpoint = if cfg!(windows) {
-            format!(
-                r"\\.\pipe\thala-test-{}-{}",
-                std::process::id(),
-                root_path.file_name().unwrap_or_default().to_string_lossy()
-            )
+            let state_dir = state.to_string_lossy().into_owned();
+            let digest = Digest::of(&state_dir).to_string();
+            format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
         } else {
             state.join("monitor.sock").to_string_lossy().into_owned()
         };

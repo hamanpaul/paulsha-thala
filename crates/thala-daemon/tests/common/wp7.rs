@@ -64,6 +64,40 @@ pub fn runtime_directory_diagnostic(runtime_dir: &Path) -> String {
                 Err(error) => diagnostic.push_str(&format!("\nread error: {error}")),
             }
         }
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("launch.json" | "daemon-config.json")
+        ) {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if path.file_name().and_then(|name| name.to_str()) == Some("launch.json") {
+                        let argv0 = value
+                            .get("argv")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|argv| argv.first())
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("<missing>");
+                        let shell = value
+                            .get("shell_program")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("<missing>");
+                        let cwd = value
+                            .get("worktree_path")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| value.get("job_home").and_then(serde_json::Value::as_str))
+                            .unwrap_or("<missing>");
+                        diagnostic.push_str(&format!(
+                            "\nlaunch argv[0]={argv0} shell_program={shell} cwd={cwd}"
+                        ));
+                    } else if let Some(endpoint) = value
+                        .pointer("/paths/monitor_endpoint")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        diagnostic.push_str(&format!("\nmonitor_endpoint={endpoint}"));
+                    }
+                }
+            }
+        }
     }
     diagnostic
 }

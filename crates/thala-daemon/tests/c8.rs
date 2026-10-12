@@ -686,10 +686,6 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         1_800_000_000,
     )
     .unwrap();
-    config.paths.monitor_endpoint = std::path::Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
     let scenario_path = config
         .inherited_env
         .get("THALA_FAKE_SCENARIO")

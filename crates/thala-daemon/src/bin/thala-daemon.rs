@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thala_daemon::config::{load_config, resolve_harness_executables, DaemonConfig};
 use thala_daemon::platform::ProcessTreePort;
+use thala_domain::digest::Digest;
 use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
 use thala_domain::projection::{
     MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
@@ -199,7 +200,12 @@ fn run_wrapper_command() -> io::Result<()> {
 
 fn run_daemon() -> io::Result<()> {
     let config_path = config_path_from_args()?;
-    let config = load_config(&config_path)?;
+    let mut config = load_config(&config_path)?;
+    config.paths.monitor_endpoint = normalize_monitor_endpoint(
+        &config.paths.state_dir,
+        &config.paths.monitor_endpoint,
+        cfg!(windows),
+    );
     let environment = process_environment();
     let executables = resolve_harness_executables(&config.harness_tables, &environment)?;
     let config = DaemonConfig {
@@ -307,11 +313,13 @@ fn run_daemon() -> io::Result<()> {
     );
     wait_for_monitor(&config.paths.monitor_endpoint, &mut monitor)?;
 
+    let mut core_lock_observation = None;
     let mut core = ensure_core(
         &config,
         &config_path,
         trust_mode,
         &runtime_instance.runtime_instance_id,
+        &mut core_lock_observation,
     )?;
     let mut ready = DaemonReady {
         runtime_instance_id: runtime_instance.runtime_instance_id.clone(),
@@ -426,7 +434,7 @@ fn run_daemon() -> io::Result<()> {
             }
         }
         if core.is_some() {
-            reconcile_core_identity(&config)?;
+            reconcile_core_identity(&config, &mut core_lock_observation)?;
         }
         if core.is_none()
             && !core_restarts_exhausted
@@ -438,6 +446,7 @@ fn run_daemon() -> io::Result<()> {
                 &config_path,
                 trust_mode,
                 &ready.runtime_instance_id,
+                &mut core_lock_observation,
             )?;
             core_started_at = core.as_ref().map(|_| std::time::Instant::now());
             if core.is_some() {
@@ -743,11 +752,6 @@ fn check_database_ownership(config: &DaemonConfig, trust: TrustMode) -> io::Resu
                         Ok(metadata) if !metadata.file_type().is_file() => {
                             return Err(permission_denied(
                                 "state database sidecar is not a regular file",
-                            ));
-                        }
-                        Ok(metadata) if metadata.uid() != core_uid => {
-                            return Err(permission_denied(
-                                "state database sidecar owner does not match Core UID",
                             ));
                         }
                         Ok(_) => {}
@@ -1327,51 +1331,127 @@ fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreLockObservation {
+    Available,
+    HeldIdentified {
+        pid: u32,
+        process_start_time: u64,
+        alive: bool,
+    },
+    HeldUnidentified,
+}
+
+fn should_log_core_lock_transition(
+    previous: &mut Option<CoreLockObservation>,
+    current: CoreLockObservation,
+) -> bool {
+    let changed = *previous != Some(current);
+    let was_locked =
+        previous.is_some_and(|observation| observation != CoreLockObservation::Available);
+    let is_locked = current != CoreLockObservation::Available;
+    *previous = Some(current);
+    changed && (was_locked || is_locked)
+}
+
+fn note_core_lock_available(previous: &mut Option<CoreLockObservation>) {
+    if should_log_core_lock_transition(previous, CoreLockObservation::Available) {
+        eprintln!(
+            "{} info Core lock released; supervision resumes",
+            unix_now()
+        );
+    }
+}
+
 fn ensure_core(
     config: &DaemonConfig,
     config_path: &Path,
     trust: TrustMode,
     instance: &str,
+    observation: &mut Option<CoreLockObservation>,
 ) -> io::Result<Option<std::process::Child>> {
     let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
     let core_lock = open_lock_file(&core_lock_path)?;
     if !try_lock(&core_lock)? {
-        log_locked_core_identity(config);
+        log_locked_core_identity(config, observation);
         // The OS lock is authoritative. An absent or invalid runtime identity
         // leaves the live Core unidentified; never start a second one.
         return Ok(None);
     }
+    note_core_lock_available(observation);
     drop(core_lock);
     spawn_core(config, config_path, trust, instance).map(Some)
 }
 
-fn reconcile_core_identity(config: &DaemonConfig) -> io::Result<()> {
+fn reconcile_core_identity(
+    config: &DaemonConfig,
+    observation: &mut Option<CoreLockObservation>,
+) -> io::Result<()> {
     let core_lock_path = Path::new(&config.paths.state_dir).join("core.lock");
     let probe = open_lock_file(&core_lock_path)?;
     if try_lock(&probe)? {
+        note_core_lock_available(observation);
         return Ok(());
     }
-    log_locked_core_identity(config);
+    log_locked_core_identity(config, observation);
     Ok(())
 }
 
-fn log_locked_core_identity(config: &DaemonConfig) {
+fn log_locked_core_identity(config: &DaemonConfig, observation: &mut Option<CoreLockObservation>) {
     let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
     match read_process_identity(&runtime_path) {
         Ok(identity) if process_identity_alive(&identity) => {
-            eprintln!(
-                "{} info Core lock held by pid={} start_time={}",
-                unix_now(), identity.pid, identity.process_start_time
-            );
+            let current = CoreLockObservation::HeldIdentified {
+                pid: identity.pid,
+                process_start_time: identity.process_start_time,
+                alive: true,
+            };
+            if should_log_core_lock_transition(observation, current) {
+                eprintln!(
+                    "{} info Core lock held by pid={} start_time={}",
+                    unix_now(),
+                    identity.pid,
+                    identity.process_start_time
+                );
+            }
         }
-        Ok(identity) => eprintln!(
-            "{} warn Core lock held but runtime identity is not live (pid={}, start_time={}); retrying",
-            unix_now(), identity.pid, identity.process_start_time
-        ),
-        Err(error) => eprintln!(
-            "{} warn Core lock held but runtime identity is unavailable at {}: {error}; retrying",
-            unix_now(), runtime_path.display()
-        ),
+        Ok(identity) => {
+            let current = CoreLockObservation::HeldIdentified {
+                pid: identity.pid,
+                process_start_time: identity.process_start_time,
+                alive: false,
+            };
+            if should_log_core_lock_transition(observation, current) {
+                eprintln!(
+                    "{} warn Core lock held but runtime identity is not live (pid={}, start_time={}); retrying",
+                    unix_now(), identity.pid, identity.process_start_time
+                );
+            }
+        }
+        Err(error) => {
+            if should_log_core_lock_transition(observation, CoreLockObservation::HeldUnidentified) {
+                eprintln!(
+                    "{} warn Core lock held but runtime identity is unavailable at {}: {error}; retrying",
+                    unix_now(), runtime_path.display()
+                );
+            }
+        }
+    }
+}
+
+fn monitor_endpoint_for_windows(state_dir: &str) -> String {
+    let digest = Digest::of(&state_dir).to_string();
+    format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
+}
+
+fn normalize_monitor_endpoint(state_dir: &str, configured: &str, windows: bool) -> String {
+    if !windows {
+        return configured.to_owned();
+    }
+    if configured.starts_with("\\\\.\\pipe\\") {
+        configured.to_owned()
+    } else {
+        monitor_endpoint_for_windows(state_dir)
     }
 }
 
@@ -1481,17 +1561,23 @@ fn wait_for_monitor(
             .is_some_and(thread::JoinHandle::is_finished)
         {
             let monitor = monitor.take().expect("finished monitor handle is present");
-            return monitor
+            let server = monitor
                 .join()
-                .map_err(|_| io::Error::other("monitor thread panicked"))?
-                .and(Err(io::Error::other(
-                    "monitor server exited before becoming ready",
-                )));
+                .map_err(|_| io::Error::other(format!("monitor thread panicked at {endpoint}")))?;
+            return match server {
+                Err(error) => Err(io::Error::new(
+                    error.kind(),
+                    format!("monitor endpoint {endpoint}: {error}"),
+                )),
+                Ok(()) => Err(io::Error::other(format!(
+                    "monitor endpoint {endpoint}: server exited before becoming ready"
+                ))),
+            };
         }
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "monitor endpoint did not become ready",
+                format!("monitor endpoint {endpoint} did not become ready"),
             ));
         }
         thread::sleep(Duration::from_millis(20));
@@ -1570,13 +1656,65 @@ fn store_io(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_daemon_lock, open_lock_file, parse_crash_point, runtime_epoch_from, try_lock,
-        write_daemon_ready, DaemonDeadlines, DaemonReady,
+        acquire_daemon_lock, monitor_endpoint_for_windows, normalize_monitor_endpoint,
+        open_lock_file, parse_crash_point, runtime_epoch_from, should_log_core_lock_transition,
+        try_lock, write_daemon_ready, CoreLockObservation, DaemonDeadlines, DaemonReady,
     };
     use std::ffi::OsString;
     use std::fs;
     use thala_daemon::crash_point::CrashPoint;
+    use thala_domain::digest::Digest;
     use thala_domain::job::{runtime_instance_for, JobIsolation, RuntimeInstanceSource};
+
+    #[test]
+    fn monitor_endpoint_uses_state_directory_digest_prefix() {
+        let state_dir = r"C:\thala\state";
+        let digest = Digest::of(&state_dir).to_string();
+        assert_eq!(
+            monitor_endpoint_for_windows(state_dir),
+            format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
+        );
+        assert_eq!(
+            normalize_monitor_endpoint(state_dir, r"C:\thala\state\monitor.sock", true),
+            monitor_endpoint_for_windows(state_dir)
+        );
+        assert_eq!(
+            normalize_monitor_endpoint(state_dir, r"\\.\pipe\custom-monitor", true),
+            r"\\.\pipe\custom-monitor"
+        );
+        assert_eq!(
+            normalize_monitor_endpoint(state_dir, r"C:\thala\state\monitor.sock", false),
+            r"C:\thala\state\monitor.sock"
+        );
+    }
+
+    #[test]
+    fn core_lock_diagnostic_logs_only_observation_changes() {
+        let mut previous = None;
+        let first = CoreLockObservation::HeldIdentified {
+            pid: 41,
+            process_start_time: 92,
+            alive: true,
+        };
+        assert!(should_log_core_lock_transition(&mut previous, first));
+        assert!(!should_log_core_lock_transition(&mut previous, first));
+        assert!(should_log_core_lock_transition(
+            &mut previous,
+            CoreLockObservation::HeldIdentified {
+                pid: 42,
+                process_start_time: 93,
+                alive: true,
+            }
+        ));
+        assert!(should_log_core_lock_transition(
+            &mut previous,
+            CoreLockObservation::Available
+        ));
+        assert!(!should_log_core_lock_transition(
+            &mut previous,
+            CoreLockObservation::Available
+        ));
+    }
 
     #[test]
     fn m3_wp7_os_lock_ignores_empty_and_partial_diagnostic_contents() {

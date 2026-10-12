@@ -67,6 +67,77 @@ fn s11_7_gate_launch_does_not_require_prompt_file() {
 }
 
 #[test]
+fn s11_7_fake_harness_panic_keeps_runtime_and_writes_diagnostics() {
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "panic_on_launch": true
+        }))
+        .unwrap();
+    let launch = prompt_launch(&runtime, &scenario).unwrap();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("panic-diagnostics");
+    write_prompt(&runtime_dir, "exercise fake harness panic").unwrap();
+    write_launch(&runtime_dir, &launch).unwrap();
+
+    let config = common::daemon_config(&runtime).unwrap();
+    let config_path = runtime_dir.join("daemon-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let mut wrapper = common::wrapper_child_command(
+        &runtime_dir.join("launch.json"),
+        &launch,
+        &config,
+        &config_path,
+    )
+    .expect("test wrapper command");
+    assert!(wrapper.status().unwrap().success());
+
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(runtime_dir.join("runtime.json").is_file());
+    let stderr = fs::read_to_string(runtime_dir.join("stderr.log")).unwrap();
+    assert!(
+        stderr.contains("fake harness panic requested by scenario"),
+        "fake harness panic was not recorded: {stderr}"
+    );
+    assert!(runtime_dir.join("wrapper.stderr.log").is_file());
+}
+
+#[test]
+fn s11_7_runtime_diagnostic_reports_launch_context_without_environment_values() {
+    let runtime = tempfile::tempdir().unwrap();
+    fs::write(
+        runtime.path().join("launch.json"),
+        serde_json::json!({
+            "argv": [r"C:\thala\fake\codex.exe", "exec"],
+            "shell_program": r"C:\Program Files\PowerShell\pwsh.exe",
+            "worktree_path": null,
+            "job_home": r"C:\thala\job-home",
+            "env": {"TOKEN": "must-not-appear"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        runtime.path().join("daemon-config.json"),
+        serde_json::json!({
+            "paths": {"monitor_endpoint": r"\\.\pipe\thala-monitor-deadbeef"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let diagnostic = common::wp7::runtime_directory_diagnostic(runtime.path());
+    assert!(diagnostic.contains(r"argv[0]=C:\thala\fake\codex.exe"));
+    assert!(diagnostic.contains(r"shell_program=C:\Program Files\PowerShell\pwsh.exe"));
+    assert!(diagnostic.contains(r"cwd=C:\thala\job-home"));
+    assert!(diagnostic.contains(r"monitor_endpoint=\\.\pipe\thala-monitor-deadbeef"));
+    assert!(!diagnostic.contains("must-not-appear"));
+}
+
+#[test]
 fn s11_7_harness_receives_prompt_on_stdin_without_prompt_in_argv() {
     let runtime = TestRuntime::new().unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("prompt-job");
@@ -280,6 +351,55 @@ fn s11_7_launch_refused_when_any_recheck_fails() {
             thala_domain::job::JobState::Ready
         ));
     }
+}
+
+#[test]
+fn s11_7_stale_discovery_requests_refresh_before_launch() {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, JobState};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let mut stale_discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    stale_discovery.observed_unix = 0;
+
+    let process_tree = common::launch::TestProcessTree::new();
+    let refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-stale-discovery-refresh",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, stale_discovery)]),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(refresh, vec![HarnessKind::Codex]);
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Ready
+    ));
+    assert!(!Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .exists());
 }
 
 #[test]

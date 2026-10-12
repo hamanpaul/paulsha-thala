@@ -13,6 +13,18 @@ use thala_domain::projection::{
     MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
 };
 
+#[cfg(windows)]
+#[test]
+fn windows_test_runtime_monitor_endpoint_uses_state_directory_digest() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let state_dir = runtime.paths.state_dir.clone();
+    let digest = thala_domain::digest::Digest::of(&state_dir).to_string();
+    assert_eq!(
+        runtime.paths.monitor_endpoint,
+        format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
+    );
+}
+
 struct RunningDaemon(std::process::Child);
 
 impl Drop for RunningDaemon {
@@ -81,13 +93,132 @@ fn wait_for_exit(daemon: &mut std::process::Child) -> (std::process::ExitStatus,
     (status, stderr)
 }
 
+#[test]
+fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
+    use serde_json::{json, Value};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let discovery_log_dir = runtime.root.path().join("daemon-discovery-log");
+    fs::create_dir_all(&discovery_log_dir).unwrap();
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_dir": discovery_log_dir,
+            "discovery_log_per_invocation": true,
+        }))
+        .unwrap();
+    let mut config = daemon_config(&runtime);
+    config.launch_quota_max_age_secs = 1;
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    drop(common::launch::open_test_store(&runtime).unwrap());
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let has_startup_inventory = |logs: &[Value]| {
+        [
+            ("codex", json!(["--version"])),
+            ("codex", json!(["login", "status"])),
+            ("claude", json!(["--version"])),
+            ("claude", json!(["auth", "status"])),
+            ("agy", json!(["--version"])),
+        ]
+        .iter()
+        .all(|(harness, argv)| {
+            logs.iter().any(|entry| {
+                entry.get("harness").and_then(Value::as_str) == Some(*harness)
+                    && entry.get("argv") == Some(argv)
+            })
+        })
+    };
+    let startup_deadline = Instant::now() + Duration::from_secs(10);
+    let startup_logs = loop {
+        let logs = common::discovery::argv_log(&runtime).unwrap();
+        if has_startup_inventory(&logs) {
+            break logs;
+        }
+        assert!(
+            Instant::now() < startup_deadline,
+            "daemon did not inventory every configured harness: {logs:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    // Let the inventory age past the launch freshness bound before a Ready job appears.
+    thread::sleep(Duration::from_millis(2_500));
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let mut facts = ClaimFactsBuilder::new("claim-daemon-quota-reread").build();
+    facts.authorization.same_uid_opt_in = true;
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        discovery,
+        None,
+    )
+    .unwrap();
+    drop(connection);
+
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch_deadline = Instant::now() + Duration::from_secs(20);
+    let launch: thala_domain::job::LaunchRecord = loop {
+        let logs = common::discovery::argv_log(&runtime).unwrap();
+        let codex_versions = logs
+            .iter()
+            .filter(|entry| {
+                entry.get("harness").and_then(Value::as_str) == Some("codex")
+                    && entry.get("argv") == Some(&json!(["--version"]))
+            })
+            .count();
+        if codex_versions >= 2 && runtime_dir.join("launch.json").is_file() {
+            break thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+        }
+        assert!(
+            Instant::now() < launch_deadline,
+            "daemon did not complete the pre-launch discovery refresh; startup logs={startup_logs:?}; logs={logs:?}; runtime={}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(launch.job, job.r#ref);
+}
+
 fn daemon_config(runtime: &common::TestRuntime) -> thala_daemon::config::DaemonConfig {
-    let mut config = common::daemon_config(runtime).unwrap();
-    config.paths.monitor_endpoint = std::path::Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
-    config
+    common::daemon_config(runtime).unwrap()
 }
 
 fn injected_runtime_instance(runtime: &common::TestRuntime) -> String {
@@ -516,10 +647,6 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
 #[test]
 fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    config.paths.monitor_endpoint = Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree;
@@ -635,10 +762,6 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
 #[test]
 fn c8_b_job_exit_while_daemon_down_is_collected() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    config.paths.monitor_endpoint = Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
     configure_harness_sleep(&config, 100);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree;
@@ -699,11 +822,7 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     use thala_domain::ids::NonEmptyString;
     use thala_domain::job::{CancelIntent, CancelReason};
 
-    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    config.paths.monitor_endpoint = Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree;

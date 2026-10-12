@@ -1246,6 +1246,19 @@ fn runtime_directory(config: &crate::config::DaemonConfig, job: &Job) -> PathBuf
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
 }
 
+/// Diagnostic sink for the wrapper process's own stderr, inside the runtime directory.
+/// It is written only for operators and is never read back as authority.
+pub const WRAPPER_STDERR_LOG: &str = "wrapper.stderr.log";
+
+/// Opens `<runtime_dir>/wrapper.stderr.log` in append mode for one wrapper spawn, creating it if
+/// absent. `launch_path` is the `<runtime_dir>/launch.json` path every spawn already receives.
+pub fn open_wrapper_stderr_log(launch_path: &Path) -> io::Result<fs::File> {
+    let runtime_dir = launch_path
+        .parent()
+        .ok_or_else(|| invalid_data("launch path has no runtime directory"))?;
+    crate::envelope_io::append_log(runtime_dir.join(WRAPPER_STDERR_LOG))
+}
+
 fn random_nonce() -> io::Result<String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;

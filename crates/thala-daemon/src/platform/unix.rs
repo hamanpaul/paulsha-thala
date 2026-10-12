@@ -954,6 +954,37 @@ pub fn process_tree_port() -> impl ProcessTreePort {
     UnixProcessTree
 }
 
+/// Spawns `<executable> job-wrapper ...` in a new session. The wrapper's own stderr is appended to
+/// `<runtime_dir>/wrapper.stderr.log` (diagnostic only; never authority).
+pub fn spawn_wrapper_with_executable(
+    executable: &Path,
+    launch_path: &str,
+    config_path: &str,
+    launch: &LaunchRecord,
+) -> Result<Child, LaunchError> {
+    let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
+        .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "job-wrapper",
+            "--launch",
+            launch_path,
+            "--config",
+            config_path,
+            &format!("--thala-nonce={}", launch.nonce),
+        ])
+        .env_clear()
+        .envs(&launch.env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_log));
+    install_session_leader(&mut command);
+    command
+        .spawn()
+        .map_err(|error| LaunchError::Spawn(error.to_string()))
+}
+
 impl ProcessTreePort for UnixProcessTree {
     fn spawn_wrapper(
         &self,
@@ -963,25 +994,7 @@ impl ProcessTreePort for UnixProcessTree {
     ) -> Result<Child, LaunchError> {
         let executable =
             current_executable_path().map_err(|error| LaunchError::Platform(error.to_string()))?;
-        let mut command = Command::new(executable);
-        command
-            .args([
-                "job-wrapper",
-                "--launch",
-                launch_path,
-                "--config",
-                config_path,
-                &format!("--thala-nonce={}", launch.nonce),
-            ])
-            .env_clear()
-            .envs(&launch.env)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        install_session_leader(&mut command);
-        command
-            .spawn()
-            .map_err(|error| LaunchError::Spawn(error.to_string()))
+        spawn_wrapper_with_executable(&executable, launch_path, config_path, launch)
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {

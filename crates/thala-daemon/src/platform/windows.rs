@@ -264,6 +264,8 @@ impl ProcessTreePort for WindowsProcessTree {
 
         let executable = windows_job::current_executable_path()
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
+        let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
+            .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
         let mut child = Command::new(executable);
         child
             .args([
@@ -278,7 +280,7 @@ impl ProcessTreePort for WindowsProcessTree {
             .envs(&launch.env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::from(stderr_log));
         let child = child
             .spawn()
             .map_err(|error| LaunchError::Spawn(error.to_string()))?;

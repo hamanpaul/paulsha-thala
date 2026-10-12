@@ -708,8 +708,250 @@ fn s11_7_crash_after_launch_json_relaunches_once() {
 }
 
 #[test]
+fn s17f_k3_crash_after_launch_json_relaunches_once() {
+    s11_7_crash_after_launch_json_relaunches_once();
+}
+
+#[test]
 fn s11_7_crash_after_spawn_adopts_running_wrapper() {
     assert_real_launch_crash_is_adopted(thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn);
+}
+
+#[test]
+fn s17f_k4_crash_after_spawn_adopts_running_wrapper() {
+    s11_7_crash_after_spawn_adopts_running_wrapper();
+}
+
+#[test]
+fn s17f_k5_crash_after_terminal_tmp_keeps_tmp_unharvestable() {
+    if let (Some(launch), Some(config)) = (
+        std::env::var_os("THALA_K5_LAUNCH"),
+        std::env::var_os("THALA_K5_CONFIG"),
+    ) {
+        let launch_path = Path::new(&launch);
+        let launch_record: thala_domain::job::LaunchRecord =
+            thala_daemon::envelope_io::read_json(launch_path).unwrap();
+        thala_daemon::crash_point::arm(Some(
+            thala_daemon::crash_point::CrashPoint::WrapperTerminalTmpWritten,
+        ));
+        let config = thala_daemon::config::load_config(config).unwrap();
+        #[cfg(unix)]
+        thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch_record.nonce);
+        let args = common::wrapper_args(launch_path, &launch_record.nonce);
+        let result = thala_daemon::wrapper::run_wrapper(launch_path, &config, &args);
+        panic!("armed K5 crash point returned {result:?}");
+    }
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("s17f-k5");
+    let command = if cfg!(windows) {
+        "Write-Output K5-terminal"
+    } else {
+        "printf 'K5-terminal\\n'"
+    };
+    let launch = common::gate_launch(&runtime, command);
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let config_path = runtime.root.path().join("s17f-k5-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    #[cfg(windows)]
+    let _job = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )
+    .unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "s17f_k5_crash_after_terminal_tmp_keeps_tmp_unharvestable",
+        ])
+        .env_clear()
+        .env("THALA_K5_LAUNCH", &launch_path)
+        .env("THALA_K5_CONFIG", &config_path)
+        .env("HOME", runtime.root.path().join("home"))
+        .env("USERPROFILE", runtime.root.path().join("home"))
+        .env("PATH", common::minimal_system_path());
+    #[cfg(windows)]
+    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+        if let Some(value) = common::inherited_environment_value(&config, key) {
+            command.env(key, value);
+        }
+    }
+    #[cfg(unix)]
+    thala_daemon::platform::unix::install_session_leader(&mut command);
+    let status = command.status().unwrap();
+    assert!(
+        !status.success(),
+        "K5 child must abort before terminal rename"
+    );
+    assert!(runtime_dir.join("terminal.json.tmp").is_file());
+    assert!(!runtime_dir.join("terminal.json").exists());
+    let temporary: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json.tmp")).unwrap();
+    assert_eq!(temporary.job, launch.job);
+}
+
+#[test]
+fn s17f_k11_crash_after_sqlite_launch_reattaches_without_redispatch() {
+    assert_real_launch_crash_is_adopted(
+        thala_daemon::crash_point::CrashPoint::LaunchAfterSqliteLaunch,
+    );
+}
+
+#[test]
+fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "ri-s17f-k6-harvest",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch fake harness");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    config.inherited_env.insert(
+        "THALA_TEST_CRASH_AT".into(),
+        "core_harvest_before_commit".into(),
+    );
+    let mut crashing =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core with K6 crash point");
+    crashing.wait_for_runtime_identity().unwrap();
+    assert!(
+        !crashing.wait().unwrap().success(),
+        "Core must abort inside the harvest transaction"
+    );
+
+    let (collected, results): (bool, i64) = connection
+        .query_row(
+            "SELECT terminal_collected, (SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2) FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read transaction state after Core crash");
+    assert!(!collected);
+    assert_eq!(results, 0, "the killed harvest transaction must roll back");
+
+    config.inherited_env.remove("THALA_TEST_CRASH_AT");
+    let mut replacement =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("restart Core");
+    replacement.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement Core did not harvest"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    replacement.request_stop().unwrap();
+    assert!(replacement.wait().unwrap().success());
+    let results: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(results, 1, "retry must persist exactly one result");
+}
+
+#[test]
+fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let checkout = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git.worktree_add(&path, &checkout, None).unwrap();
+    let intent = thala_domain::worktree::WorktreeIntent {
+        id: thala_domain::ids::WorktreeId(format!("{}@{}", job.r#ref.job, job.r#ref.attempt)),
+        job: job.r#ref.clone(),
+        claim: job.claim.clone(),
+        path: path.to_string_lossy().replace('\\', "/"),
+        branch: None,
+        temp_ref: None,
+    };
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted,
+    )
+    .unwrap();
+
+    let daemon = common::daemon::spawn_daemon_with_env(
+        &runtime,
+        &config,
+        &[("THALA_CRASH_POINT", "worktree_after_deleted_before_remove")],
+    )
+    .unwrap();
+    let output = daemon.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "daemon must abort after durable Deleted and before remove"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("daemon error:"),
+        "crash fixture must reach its armed crash point, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&output.status),
+        Some(libc::SIGABRT),
+        "daemon must stop by the configured abort point"
+    );
+    assert!(
+        path.exists(),
+        "crash point must leave the worktree in place"
+    );
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_200).unwrap();
+    assert!(
+        !path.exists(),
+        "startup reconcile retries the durable removal"
+    );
+    assert!(!doctor
+        .iter()
+        .any(|entry| entry.kind == thala_domain::projection::DoctorKind::WorktreeCleanupFailed));
+    let events = {
+        let mut statement = connection
+            .prepare("SELECT kind FROM worktree_events WHERE worktree_id = ?1 ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([intent.id.0.as_str()], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(events, ["intended", "deleted"]);
 }
 
 #[test]

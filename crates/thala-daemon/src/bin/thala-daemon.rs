@@ -223,12 +223,13 @@ fn run_daemon() -> io::Result<()> {
     let connection =
         thala_store::connection::open_path(Path::new(&config.paths.state_db)).map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
+    let mut startup_doctor_entries =
+        thala_daemon::worktree::worktree_reconcile(&config, &connection, unix_now());
 
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
     let mut runtime_instance = previous.clone();
     let mut launch_enabled = isolation_ready;
-    let mut startup_doctor_entries = Vec::new();
     if previous.as_ref().map_or(true, |record| {
         record.source != instance_source || record.epoch != epoch
     }) {
@@ -355,7 +356,8 @@ fn run_daemon() -> io::Result<()> {
         {
             break;
         }
-        let mut doctor_entries = Vec::new();
+        let mut doctor_entries =
+            thala_daemon::worktree::worktree_reconcile(&config, &connection, unix_now());
         let (observed_source, observed_epoch) = runtime_epoch()?;
         if runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch {
             launch_enabled = false;

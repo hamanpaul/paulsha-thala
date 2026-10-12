@@ -183,6 +183,7 @@ fn run_tick(
     }
     request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
     harvest_ready_jobs(connection, config, runtime_instance_id, git, now)?;
+    cleanup::run(connection, config, runtime_instance_id, now)?;
     Ok(())
 }
 
@@ -1670,5 +1671,76 @@ mod tests {
         assert_eq!(view.rendered.actions.len(), 1);
         assert_eq!(view.rendered.actions[0], "目前受阻：目前找不到合法的下一步");
         assert!(view.questions.is_empty());
+    }
+}
+
+mod cleanup {
+    use std::io;
+    use std::path::Path;
+
+    use thala_domain::worktree::{worktree_cleanup, worktree_condition_with_exit, WorktreeOutcome};
+    use thala_store::connection::Connection;
+    use thala_store::write::append_worktree_event;
+
+    use crate::config::DaemonConfig;
+    use crate::worktree::safe_managed_worktree_path;
+
+    /// Persist the domain's four-condition deletion decision. The daemon performs the physical
+    /// removal and retries Deleted records after restart.
+    pub(super) fn run(
+        connection: &Connection,
+        config: &DaemonConfig,
+        runtime_instance_id: &str,
+        now_unix: u64,
+    ) -> io::Result<()> {
+        let claims = {
+            let mut statement = connection
+                .prepare("SELECT DISTINCT claim_id FROM worktrees ORDER BY claim_id")
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| io::Error::other(error.to_string()))?
+        };
+        for claim in claims {
+            let claim = thala_domain::ids::ClaimId::from(claim);
+            let facts = match thala_store::facts::load_claim_facts_with_runtime(
+                connection,
+                &claim,
+                runtime_instance_id,
+                now_unix,
+            ) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    eprintln!("Core could not load worktree cleanup facts for {claim}: {error}");
+                    continue;
+                }
+            };
+            for record in &facts.worktrees {
+                if safe_managed_worktree_path(
+                    Path::new(&config.paths.worktree_root),
+                    &record.intent.path,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let condition = worktree_condition_with_exit(&facts, record);
+                if worktree_cleanup(record, &condition) != WorktreeOutcome::Delete {
+                    continue;
+                }
+                crate::crash_point::crash_point(
+                    crate::crash_point::CrashPoint::WorktreeAfterRefPersistedBeforeDeleted,
+                );
+                append_worktree_event(
+                    connection,
+                    &record.intent.id,
+                    &thala_domain::worktree::WorktreeEvent::Deleted,
+                )
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            }
+        }
+        Ok(())
     }
 }

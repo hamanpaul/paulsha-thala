@@ -208,10 +208,31 @@ impl Fixture {
             &self.runtime.paths,
             self.runtime.paths.monitor_endpoint.clone(),
             None,
-            32,
-            request_idle_timeout,
-            reply_write_timeout,
-            4 * 1024 * 1024,
+            (
+                32,
+                request_idle_timeout,
+                reply_write_timeout,
+                4 * 1024 * 1024,
+                Duration::from_millis(200),
+            ),
+        )
+    }
+
+    pub fn start_server_with_subscribe_poll_interval(
+        &self,
+        subscribe_poll_interval: Duration,
+    ) -> RunningServer {
+        RunningServer::start_at_with_limits(
+            &self.runtime.paths,
+            self.runtime.paths.monitor_endpoint.clone(),
+            None,
+            (
+                32,
+                Duration::from_secs(30),
+                Duration::from_secs(10),
+                4 * 1024 * 1024,
+                subscribe_poll_interval,
+            ),
         )
     }
 
@@ -295,10 +316,13 @@ impl RunningServer {
             paths,
             endpoint,
             None,
-            32,
-            Duration::from_secs(30),
-            Duration::from_secs(10),
-            4 * 1024 * 1024,
+            (
+                32,
+                Duration::from_secs(30),
+                Duration::from_secs(10),
+                4 * 1024 * 1024,
+                Duration::from_millis(200),
+            ),
         )
     }
 
@@ -306,10 +330,7 @@ impl RunningServer {
         paths: &RuntimePaths,
         endpoint: String,
         expected_owner: Option<(u32, u32)>,
-        max_connections: usize,
-        request_idle_timeout: Duration,
-        reply_write_timeout: Duration,
-        max_json_line: usize,
+        limits: (usize, Duration, Duration, usize, Duration),
     ) -> Self {
         #[cfg(unix)]
         if let Some(parent) = std::path::Path::new(&endpoint).parent() {
@@ -334,12 +355,7 @@ impl RunningServer {
                 &runtime_root,
                 expected_owner,
                 server_stop,
-                (
-                    max_connections,
-                    request_idle_timeout,
-                    reply_write_timeout,
-                    max_json_line,
-                ),
+                limits,
             );
             let _ = finished_tx.send(());
             result

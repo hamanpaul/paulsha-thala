@@ -759,10 +759,15 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
 
 #[test]
 fn s15_2_subscribe_replay_multiple_pages_is_not_throttled() {
+    // 2001 筆回放會切成兩頁滿頁（各 1000 筆）加一頁不滿（1 筆）。注入 2 秒的輪詢間隔後：
+    // 若每頁都睡，前兩頁後各睡 2 秒，訂閱端至少要等 4 秒才會收到第 2001 筆；
+    // 沒有節流時只剩處理時間。總耗時須小於一個注入間隔（2 秒），兩者差距夠大，
+    // 因此不依賴機器速度。
     const EVENT_COUNT: usize = 2_001;
+    const INJECTED_POLL_INTERVAL: Duration = Duration::from_secs(2);
     let fixture = Fixture::new();
     seed_large_replay(&fixture, EVENT_COUNT as u32, 32);
-    let _server = fixture.start_server();
+    let _server = fixture.start_server_with_subscribe_poll_interval(INJECTED_POLL_INTERVAL);
     let started = Instant::now();
     let mut received = 0;
     thala_daemon::monitor::client::subscribe(
@@ -776,8 +781,8 @@ fn s15_2_subscribe_replay_multiple_pages_is_not_throttled() {
     .expect("finish three-page subscription replay");
     assert_eq!(received, EVENT_COUNT);
     assert!(
-        started.elapsed() < Duration::from_millis(550),
-        "three replay pages must not each incur the 200 ms empty-page poll"
+        started.elapsed() < INJECTED_POLL_INTERVAL,
+        "three replay pages must not each incur the injected 2 s empty-page poll"
     );
 }
 

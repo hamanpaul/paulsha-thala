@@ -31,6 +31,7 @@ pub(crate) struct ServeLimits {
     pub(crate) request_idle_timeout: Duration,
     pub(crate) reply_write_timeout: Duration,
     pub(crate) max_json_line: usize,
+    pub(crate) subscribe_poll_interval: Duration,
 }
 
 const DEFAULT_SERVE_LIMITS: ServeLimits = ServeLimits {
@@ -38,6 +39,7 @@ const DEFAULT_SERVE_LIMITS: ServeLimits = ServeLimits {
     request_idle_timeout: REQUEST_IDLE_TIMEOUT,
     reply_write_timeout: REPLY_WRITE_TIMEOUT,
     max_json_line: MAX_JSON_LINE,
+    subscribe_poll_interval: SUBSCRIBE_POLL_INTERVAL,
 };
 
 impl Default for ServeLimits {
@@ -82,7 +84,7 @@ pub fn serve_with_limits(
     runtime_root: &str,
     expected_owner: Option<(u32, u32)>,
     stop: Arc<AtomicBool>,
-    limits: (usize, Duration, Duration, usize),
+    limits: (usize, Duration, Duration, usize, Duration),
 ) -> io::Result<()> {
     serve_inner(
         endpoint,
@@ -96,6 +98,7 @@ pub fn serve_with_limits(
             request_idle_timeout: limits.1,
             reply_write_timeout: limits.2,
             max_json_line: limits.3,
+            subscribe_poll_interval: limits.4,
         },
     )
 }
@@ -510,7 +513,7 @@ fn subscribe<C: MonitorConnection>(
             return Ok(());
         }
         if page_is_empty {
-            thread::sleep(SUBSCRIBE_POLL_INTERVAL);
+            thread::sleep(limits.subscribe_poll_interval);
         }
     }
 }
@@ -1098,6 +1101,10 @@ mod tests {
         );
         assert_eq!(DEFAULT_SERVE_LIMITS.max_json_line, 4 * 1024 * 1024);
         assert_eq!(MAX_JSON_LINE, 4 * 1024 * 1024);
+        assert_eq!(
+            DEFAULT_SERVE_LIMITS.subscribe_poll_interval,
+            Duration::from_millis(200)
+        );
     }
 
     #[test]
@@ -1352,6 +1359,7 @@ mod tests {
             request_idle_timeout: Duration::from_secs(30),
             reply_write_timeout: Duration::from_millis(500),
             max_json_line: MAX_JSON_LINE,
+            subscribe_poll_interval: Duration::from_millis(200),
         };
         let worker = thread::spawn(move || {
             let mut writer = writer;

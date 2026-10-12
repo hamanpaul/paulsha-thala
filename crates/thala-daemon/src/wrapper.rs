@@ -59,6 +59,7 @@ pub fn run_wrapper(
         for failure in &launch_failures {
             report_config_invalid(failure);
         }
+        report_launch_identity(&launch);
         let terminal = config_invalid_terminal(&launch);
         crate::envelope_io::write_json_atomic(runtime_dir.join("terminal.json"), &terminal)?;
         set_terminal_permissions(&runtime_dir.join("terminal.json"), &launch, config)?;
@@ -345,6 +346,21 @@ fn report_config_invalid(detail: &str) {
     let _ = writeln!(
         io::stderr().lock(),
         "thala wrapper config_invalid: {detail}"
+    );
+}
+
+/// Names the launch file this wrapper actually read and the wrapper's process id, so each
+/// config_invalid line can be matched to the runtime instance it belonged to. A nonce mismatch
+/// means `launch.json` was replaced after this process was spawned. The nonce itself is never
+/// written.
+fn report_launch_identity(launch: &LaunchRecord) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "thala wrapper launch_identity: job={}@{} runtime_instance_id={} wrapper_pid={}",
+        launch.job.job,
+        launch.job.attempt,
+        launch.runtime_instance_id,
+        std::process::id()
     );
 }
 

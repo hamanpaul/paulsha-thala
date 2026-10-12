@@ -220,16 +220,7 @@ pub fn crash_launch_subprocess(
             "runtime_instance_id": "ri-wp7-launch-crash",
         }))?,
     )?;
-    Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "common::launch_recovery::s11_7_launch_crash_subprocess_helper",
-            "--nocapture",
-        ])
-        .env_clear()
-        .env("THALA_TEST_LAUNCH_CRASH_INPUT", input_path)
-        .current_dir(runtime.root.path())
-        .status()
+    run_launch_crash_subprocess(runtime, config, &input_path, false)
 }
 
 #[cfg(unix)]
@@ -249,7 +240,21 @@ pub fn crash_launch_subprocess_with_real_wrapper(
             "runtime_instance_id": "ri-wp7-launch-crash",
         }))?,
     )?;
-    Command::new(std::env::current_exe()?)
+    run_launch_crash_subprocess(runtime, config, &input_path, true)
+}
+
+/// Runs the crash-launch helper in a child process. Its stdout and stderr go to runtime-root files,
+/// and a launch that returned without reaching the crash point becomes an error that carries the
+/// helper's report.
+fn run_launch_crash_subprocess(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    input_path: &Path,
+    real_wrapper: bool,
+) -> io::Result<std::process::ExitStatus> {
+    let (stdout, stderr) = launch_subprocess_output_files(config)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args([
             "--exact",
             "common::launch_recovery::s11_7_launch_crash_subprocess_helper",
@@ -257,9 +262,226 @@ pub fn crash_launch_subprocess_with_real_wrapper(
         ])
         .env_clear()
         .env("THALA_TEST_LAUNCH_CRASH_INPUT", input_path)
-        .env("THALA_TEST_LAUNCH_REAL_WRAPPER", "1")
         .current_dir(runtime.root.path())
-        .status()
+        .stdout(stdout)
+        .stderr(stderr);
+    if real_wrapper {
+        command.env("THALA_TEST_LAUNCH_REAL_WRAPPER", "1");
+    }
+    let status = command.status()?;
+    if let Some(report) = no_crash_report(Path::new(&config.paths.runtime_root)) {
+        return Err(io::Error::other(report));
+    }
+    Ok(status)
+}
+
+/// Runtime-root file the no-crash helper writes when a launch returned without reaching its armed
+/// crash point. The parent test reads it into its failure message.
+pub const LAUNCH_NO_CRASH_REPORT: &str = "wp7-launch-no-crash-report.txt";
+const LAUNCH_SUBPROCESS_STDOUT: &str = "wp7-launch-subprocess.stdout.log";
+const LAUNCH_SUBPROCESS_STDERR: &str = "wp7-launch-subprocess.stderr.log";
+const SUBPROCESS_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+
+/// Creates the stdout and stderr files for one crash-launch subprocess in the runtime root.
+pub fn launch_subprocess_output_files(
+    config: &thala_daemon::config::DaemonConfig,
+) -> io::Result<(fs::File, fs::File)> {
+    let root = Path::new(&config.paths.runtime_root);
+    fs::create_dir_all(root)?;
+    Ok((
+        fs::File::create(root.join(LAUNCH_SUBPROCESS_STDOUT))?,
+        fs::File::create(root.join(LAUNCH_SUBPROCESS_STDERR))?,
+    ))
+}
+
+/// Reads the no-crash report a launch helper left in `runtime_root`, if it did.
+pub fn no_crash_report(runtime_root: &Path) -> Option<String> {
+    fs::read_to_string(runtime_root.join(LAUNCH_NO_CRASH_REPORT)).ok()
+}
+
+/// Writes the no-crash report into the runtime root for the parent test to read.
+pub fn record_no_crash_report(config: &thala_daemon::config::DaemonConfig, report: &str) {
+    let root = Path::new(&config.paths.runtime_root);
+    let _ = fs::create_dir_all(root);
+    let _ = fs::write(root.join(LAUNCH_NO_CRASH_REPORT), report);
+}
+
+/// Helper output and the no-crash report for a parent-side failure message. Empty when the helper
+/// left neither, so ordinary runtime directories print exactly as before.
+pub fn subprocess_diagnostic(runtime_root: &Path) -> String {
+    let mut diagnostic = String::new();
+    if let Some(report) = no_crash_report(runtime_root) {
+        diagnostic.push_str(&format!("\nlaunch helper report:\n{report}"));
+    }
+    for (label, name) in [
+        ("stdout", LAUNCH_SUBPROCESS_STDOUT),
+        ("stderr", LAUNCH_SUBPROCESS_STDERR),
+    ] {
+        let Ok(bytes) = fs::read(runtime_root.join(name)) else {
+            continue;
+        };
+        let start = bytes.len().saturating_sub(SUBPROCESS_OUTPUT_TAIL_BYTES);
+        diagnostic.push_str(&format!(
+            "\nlaunch helper {label} (last {} bytes):\n{}",
+            bytes.len() - start,
+            String::from_utf8_lossy(&bytes[start..])
+        ));
+    }
+    diagnostic
+}
+
+/// Runs one launch with the crash point armed. Only unix runs with THALA_TEST_LAUNCH_REAL_WRAPPER
+/// spawn the daemon binary as the wrapper; every other run, including Windows, uses the in-process
+/// test process tree.
+fn launch_crash_outcome(
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &thala_store::connection::Connection,
+    runtime_instance_id: &str,
+    discovery: DiscoveryRecord,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+    wrappers: &mut Vec<Child>,
+) -> io::Result<Vec<HarnessKind>> {
+    let discoveries = std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]);
+    let isolation = Some(thala_domain::job::JobIsolation::SameUidOptIn);
+    #[cfg(unix)]
+    if std::env::var_os("THALA_TEST_LAUNCH_REAL_WRAPPER").is_some() {
+        return thala_daemon::launch::launch_ready_jobs(
+            config,
+            connection,
+            runtime_instance_id,
+            isolation,
+            &discoveries,
+            doctor_entries,
+            wrappers,
+            &RealBinaryWrapperTree,
+        );
+    }
+    thala_daemon::launch::launch_ready_jobs(
+        config,
+        connection,
+        runtime_instance_id,
+        isolation,
+        &discoveries,
+        doctor_entries,
+        wrappers,
+        &super::launch::TestProcessTree::new(),
+    )
+}
+
+/// Describes a launch that returned without reaching `point`: its return value, the doctor entries
+/// it wrote, and the rows that explain an early return (job state, refusals, worktree records,
+/// and the daemon directories that exist).
+pub fn launch_return_report(
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &thala_store::connection::Connection,
+    outcome: &io::Result<Vec<HarnessKind>>,
+    doctor_entries: &[thala_domain::projection::DoctorEntry],
+    point: thala_daemon::crash_point::CrashPoint,
+) -> String {
+    let mut report = format!("launch_ready_jobs returned {outcome:?} without reaching {point:?}\n");
+    report.push_str(&format!("doctor entries ({}):\n", doctor_entries.len()));
+    for entry in doctor_entries {
+        report.push_str(&format!("  {entry:?}\n"));
+    }
+    report.push_str("jobs (job_id, attempt, state, is_current, launch_pending_seq):\n");
+    report.push_str(&query_rows(
+        connection,
+        "SELECT job_id, attempt, state, is_current, launch_pending_seq FROM jobs ORDER BY created_seq",
+    ));
+    report.push_str("launch_refusals (job_id, attempt, refusals_json):\n");
+    report.push_str(&query_rows(
+        connection,
+        "SELECT job_id, attempt, refusals_json FROM launch_refusals",
+    ));
+    report.push_str("worktree targets (claim/job/attempt under worktree_root):\n");
+    report.push_str(&worktree_target_rows(
+        connection,
+        Path::new(&config.paths.worktree_root),
+    ));
+    report.push_str("worktrees:\n");
+    report.push_str(&query_rows(connection, "SELECT * FROM worktrees"));
+    report.push_str("worktree_events:\n");
+    report.push_str(&query_rows(connection, "SELECT * FROM worktree_events"));
+    for (label, path) in [
+        ("runtime_root", &config.paths.runtime_root),
+        ("job_home_root", &config.paths.job_home_root),
+        ("worktree_root", &config.paths.worktree_root),
+        ("isolation_root", &config.paths.isolation_root),
+    ] {
+        report.push_str(&format!("{label} {path}: {}\n", dir_names(Path::new(path))));
+    }
+    report
+}
+
+/// Runs `sql` and renders each row as its column values, or the query error.
+fn query_rows(connection: &thala_store::connection::Connection, sql: &str) -> String {
+    let rows = (|| -> rusqlite::Result<Vec<String>> {
+        let mut statement = connection.prepare(sql)?;
+        let columns = statement.column_count();
+        let mapped = statement.query_map([], |row| {
+            let values = (0..columns)
+                .map(|index| {
+                    row.get::<_, rusqlite::types::Value>(index)
+                        .map(|value| format!("{value:?}"))
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(values.join(", "))
+        })?;
+        mapped.collect()
+    })();
+    match rows {
+        Ok(rows) if rows.is_empty() => "  <no rows>\n".to_owned(),
+        Ok(rows) => rows.iter().map(|row| format!("  {row}\n")).collect(),
+        Err(error) => format!("  <query failed: {error}>\n"),
+    }
+}
+
+/// One line per job row: whether `<worktree_root>/<claim>/<job>/<attempt>` exists on disk.
+fn worktree_target_rows(
+    connection: &thala_store::connection::Connection,
+    worktree_root: &Path,
+) -> String {
+    let rows = (|| -> rusqlite::Result<Vec<(String, String, u32)>> {
+        let mut statement = connection
+            .prepare("SELECT claim_id, job_id, attempt FROM jobs ORDER BY created_seq")?;
+        let mapped = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })?;
+        mapped.collect()
+    })();
+    match rows {
+        Ok(rows) if rows.is_empty() => "  <no rows>\n".to_owned(),
+        Ok(rows) => rows
+            .iter()
+            .map(|(claim, job, attempt)| {
+                let target = worktree_root
+                    .join(claim)
+                    .join(job)
+                    .join(attempt.to_string());
+                format!("  {claim}/{job}/{attempt} exists={}\n", target.exists())
+            })
+            .collect(),
+        Err(error) => format!("  <query failed: {error}>\n"),
+    }
+}
+
+/// Sorted entry names of `path`, or the read error.
+fn dir_names(path: &Path) -> String {
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            let mut names = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            names.sort();
+            names.join(", ")
+        }
+        Err(error) => format!("<read_dir failed: {error}>"),
+    }
 }
 
 #[test]
@@ -276,35 +498,19 @@ fn s11_7_launch_crash_subprocess_helper() {
     let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
     let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
     thala_daemon::crash_point::arm(Some(point));
-    #[cfg(not(unix))]
-    let _ = (&discovery, runtime_instance_id, &connection);
-    #[cfg(unix)]
-    if std::env::var_os("THALA_TEST_LAUNCH_REAL_WRAPPER").is_some() {
-        thala_daemon::launch::launch_ready_jobs(
-            &config,
-            &connection,
-            runtime_instance_id,
-            Some(thala_domain::job::JobIsolation::SameUidOptIn),
-            &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &RealBinaryWrapperTree,
-        )
-        .expect("launch should reach the armed crash point");
-    } else {
-        thala_daemon::launch::launch_ready_jobs(
-            &config,
-            &connection,
-            runtime_instance_id,
-            Some(thala_domain::job::JobIsolation::SameUidOptIn),
-            &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
-            &mut Vec::new(),
-            &mut Vec::new(),
-            &super::launch::TestProcessTree::new(),
-        )
-        .expect("launch should reach the armed crash point");
-    }
-    panic!("launch returned without reaching {point:?}");
+    let mut doctor_entries = Vec::new();
+    let mut wrappers: Vec<Child> = Vec::new();
+    let outcome = launch_crash_outcome(
+        &config,
+        &connection,
+        runtime_instance_id,
+        discovery,
+        &mut doctor_entries,
+        &mut wrappers,
+    );
+    let report = launch_return_report(&config, &connection, &outcome, &doctor_entries, point);
+    record_no_crash_report(&config, &report);
+    panic!("launch returned without reaching {point:?}\n{report}");
 }
 
 fn build_ready_launch_fixture(

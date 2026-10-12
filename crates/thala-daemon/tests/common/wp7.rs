@@ -20,8 +20,9 @@ pub fn runtime_directory_diagnostic(runtime_dir: &Path) -> String {
             .collect::<Vec<_>>(),
         Err(error) => {
             return format!(
-                "runtime_dir={} read_dir_error={error}",
-                runtime_dir.display()
+                "runtime_dir={} read_dir_error={error}{}",
+                runtime_dir.display(),
+                parent_subprocess_diagnostic(runtime_dir)
             );
         }
     };
@@ -99,7 +100,17 @@ pub fn runtime_directory_diagnostic(runtime_dir: &Path) -> String {
             }
         }
     }
+    diagnostic.push_str(&parent_subprocess_diagnostic(runtime_dir));
     diagnostic
+}
+
+/// The crash-launch helper writes its output and no-crash report into the runtime root that holds
+/// `runtime_dir`; append them so a parent failure shows what the helper saw.
+fn parent_subprocess_diagnostic(runtime_dir: &Path) -> String {
+    runtime_dir
+        .parent()
+        .map(super::launch_recovery::subprocess_diagnostic)
+        .unwrap_or_default()
 }
 
 /// Add a uniquely named Ready builder claim to a shared test store for WP7 capacity fixtures.

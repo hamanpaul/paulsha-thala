@@ -227,6 +227,10 @@ pub(super) fn wrapper_child_command(
         .env_clear()
         .env("THALA_WRAPPER_CHILD_LAUNCH", launch_path)
         .env("THALA_WRAPPER_CHILD_CONFIG", config_path)
+        .env(
+            "THALA_WRAPPER_CHILD_SPAWN_NONCE_FINGERPRINT",
+            nonce_fingerprint(&launch.nonce),
+        )
         .env("HOME", &launch.job_home)
         .env("USERPROFILE", &launch.job_home)
         .env("PATH", minimal_system_path())
@@ -412,6 +416,22 @@ pub(super) fn minimal_system_path() -> String {
     }
 }
 
+/// Short fingerprint of a launch nonce for diagnostics. It is a truncated SHA-256 of the nonce, so
+/// two spawn sites can be compared without printing the nonce itself.
+pub(super) fn nonce_fingerprint(nonce: &str) -> String {
+    Digest::of(nonce).to_string().chars().take(16).collect()
+}
+
+/// Shell command that echoes `text` on the gate shell of this platform: `printf` on bash and
+/// `Write-Output` on PowerShell (`printf` is not a PowerShell command).
+pub fn echo_command(text: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output {text}")
+    } else {
+        format!("printf {text}")
+    }
+}
+
 pub fn canonical_path_for_display(path: &Path) -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -439,6 +459,23 @@ fn ci_wrapper_child_runs_wrapper() {
                 spawn_path_diagnostic(&launch_path)
             )
         });
+    // The spawner fixed this child's nonce before it started. If launch.json now carries another
+    // nonce, the file was replaced after spawn; run_wrapper would then write config_invalid for a
+    // launch this child was never spawned for, so stop here and name the launch instead.
+    if let Some(spawn_fingerprint) = std::env::var_os("THALA_WRAPPER_CHILD_SPAWN_NONCE_FINGERPRINT")
+    {
+        let spawn_fingerprint = spawn_fingerprint.to_string_lossy().into_owned();
+        let file_fingerprint = nonce_fingerprint(&launch.nonce);
+        if spawn_fingerprint != file_fingerprint {
+            panic!(
+                "launch.json was replaced after the wrapper child was spawned (spawn nonce fingerprint {spawn_fingerprint}, launch.json nonce fingerprint {file_fingerprint}; job {}@{}, runtime_instance_id {}, {})",
+                launch.job.job,
+                launch.job.attempt,
+                launch.runtime_instance_id,
+                spawn_path_diagnostic(&launch_path)
+            );
+        }
+    }
     #[cfg(unix)]
     thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
     #[cfg(unix)]
@@ -456,6 +493,26 @@ fn ci_wrapper_child_runs_wrapper() {
             spawn_path_diagnostic(&config_path)
         )
     });
+    // run_wrapper reads launch.json again. A replacement between the two reads would give this
+    // child an argument nonce that differs from the file it validates, so check for it here.
+    let reread: LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).unwrap_or_else(|error| {
+            panic!(
+                "re-read launch {}: {error}",
+                spawn_path_diagnostic(&launch_path)
+            )
+        });
+    assert!(
+        reread.nonce == launch.nonce,
+        "launch.json changed while the wrapper child was starting (job {}@{}, runtime_instance_id {} -> {}, nonce fingerprint {} -> {}, {})",
+        launch.job.job,
+        launch.job.attempt,
+        launch.runtime_instance_id,
+        reread.runtime_instance_id,
+        nonce_fingerprint(&launch.nonce),
+        nonce_fingerprint(&reread.nonce),
+        spawn_path_diagnostic(&launch_path)
+    );
     let args = wrapper_args(&launch_path, &launch.nonce);
     thala_daemon::wrapper::run_wrapper(&launch_path, &config, &args).unwrap_or_else(|error| {
         panic!(

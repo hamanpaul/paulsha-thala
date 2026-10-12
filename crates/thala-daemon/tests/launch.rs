@@ -51,7 +51,7 @@ fn s11_7_harness_missing_prompt_fails_closed_without_starting_harness() {
 fn s11_7_gate_launch_does_not_require_prompt_file() {
     let runtime = TestRuntime::new().unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("gate-no-prompt");
-    let launch = gate_launch(&runtime, "printf gate-without-prompt");
+    let launch = gate_launch(&runtime, &common::echo_command("gate-without-prompt"));
     write_launch(&runtime_dir, &launch).unwrap();
 
     let terminal = common::run_wrapper(
@@ -60,10 +60,24 @@ fn s11_7_gate_launch_does_not_require_prompt_file() {
     )
     .expect("gate launch must keep empty stdin without a prompt file");
 
-    assert_eq!(terminal.exit_code, Some(0), "terminal={terminal:?}");
-    assert!(fs::read_to_string(runtime_dir.join("stdout.log"))
-        .unwrap()
-        .contains("gate-without-prompt"));
+    let stdout = log_or_note(&runtime_dir.join("stdout.log"));
+    assert_eq!(
+        terminal.exit_code,
+        Some(0),
+        "terminal={terminal:?}\nstdout.log:\n{stdout}\nstderr.log:\n{}\nwrapper.stderr.log:\n{}",
+        log_or_note(&runtime_dir.join("stderr.log")),
+        log_or_note(&runtime_dir.join("wrapper.stderr.log")),
+    );
+    assert!(
+        stdout.contains("gate-without-prompt"),
+        "stdout.log:\n{stdout}"
+    );
+}
+
+/// Reads a runtime log for a failure message; a missing log is reported by name, not as a panic.
+fn log_or_note(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    fs::read_to_string(path).unwrap_or_else(|error| format!("<{name} unavailable: {error}>"))
 }
 
 #[test]
@@ -83,6 +97,13 @@ fn s11_7_fake_harness_panic_keeps_runtime_and_writes_diagnostics() {
     let config = common::daemon_config(&runtime).unwrap();
     let config_path = runtime_dir.join("daemon-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    // On Windows the wrapper attaches to the launch's named Job Object but never creates it, so
+    // the test holds that Job for the child's lifetime the way common::run_wrapper does.
+    #[cfg(windows)]
+    let _job = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )
+    .unwrap();
     let mut wrapper = common::wrapper_child_command(
         &runtime_dir.join("launch.json"),
         &launch,
@@ -90,7 +111,16 @@ fn s11_7_fake_harness_panic_keeps_runtime_and_writes_diagnostics() {
         &config_path,
     )
     .expect("test wrapper command");
-    assert!(wrapper.status().unwrap().success());
+    let output = wrapper.output().expect("run fake harness wrapper child");
+    assert!(
+        output.status.success(),
+        "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}\nwrapper.stderr.log:\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        log_or_note(&runtime_dir.join("wrapper.stderr.log")),
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
+    );
 
     let terminal: thala_domain::job::TerminalRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
@@ -2401,6 +2431,18 @@ fn s11_7_delayed_runtime_wrapper_child() {
     {
         return;
     }
+    // The spawner put its nonce in this child's argv before the delay. A launch.json that now
+    // carries another nonce was replaced while this child waited; name that instead of letting
+    // run_wrapper write config_invalid for a launch this child was not spawned for.
+    let file_launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+    assert!(
+        file_launch.nonce == nonce,
+        "launch.json was replaced during the delayed wrapper spawn (job {}@{}, runtime_instance_id {})",
+        file_launch.job.job,
+        file_launch.job.attempt,
+        file_launch.runtime_instance_id
+    );
     let config = thala_daemon::config::load_config(config_path).unwrap();
     #[cfg(unix)]
     thala_daemon::platform::unix::authorize_test_wrapper_reaper(&nonce);
@@ -3466,18 +3508,28 @@ fn s11_7_launch_crash_subprocess_helper() {
     let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
     let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
     thala_daemon::crash_point::arm(Some(point));
-    thala_daemon::launch::launch_ready_jobs(
+    let mut doctor_entries = Vec::new();
+    let mut wrappers: Vec<std::process::Child> = Vec::new();
+    let discoveries = std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]);
+    let outcome = thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,
         runtime_instance_id,
         Some(thala_domain::job::JobIsolation::SameUidOptIn),
-        &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
-        &mut Vec::new(),
-        &mut Vec::new(),
+        &discoveries,
+        &mut doctor_entries,
+        &mut wrappers,
         &common::launch::TestProcessTree::new(),
-    )
-    .expect("launch process should reach the armed crash point");
-    panic!("launch process returned without crashing at {point:?}");
+    );
+    let report = common::launch_recovery::launch_return_report(
+        &config,
+        &connection,
+        &outcome,
+        &doctor_entries,
+        point,
+    );
+    common::launch_recovery::record_no_crash_report(&config, &report);
+    panic!("launch process returned without crashing at {point:?}\n{report}");
 }
 
 fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoint) {
@@ -3512,6 +3564,8 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
     )
     .unwrap();
 
+    let (stdout, stderr) =
+        common::launch_recovery::launch_subprocess_output_files(&config).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -3524,6 +3578,8 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
             input_path.to_string_lossy().as_ref(),
         )
         .current_dir(runtime.root.path())
+        .stdout(stdout)
+        .stderr(stderr)
         .status()
         .unwrap_or_else(|error| {
             panic!(
@@ -3531,6 +3587,11 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
                 common::wp7::runtime_directory_diagnostic(&runtime_dir)
             )
         });
+    assert!(
+        common::launch_recovery::no_crash_report(Path::new(&config.paths.runtime_root)).is_none(),
+        "launch returned without reaching {point:?}; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
+    );
     assert!(
         !status.success(),
         "test subprocess did not abort at {point:?}: {status}; {}",

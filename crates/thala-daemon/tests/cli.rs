@@ -1,0 +1,1105 @@
+#![cfg(feature = "test-support")]
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use thala_daemon::monitor::client;
+use thala_domain::naming::EXACT_WHITELIST;
+use thala_domain::projection::{
+    MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
+};
+
+#[test]
+fn r04_submit_requires_spec_with_acceptance_criteria() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let _connection = common::launch::open_test_store(&runtime).expect("initialize isolated store");
+    let input = common::cli::write_submit(&runtime, "missing-ac", false)
+        .expect("write temporary submit record");
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", input.to_str().expect("UTF-8 temp path")],
+    )
+    .expect("run thala submit");
+
+    assert_eq!(output.status.code(), Some(2));
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(&config))
+        .expect("open isolated state read-only");
+    let claim_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM claims WHERE claim_id = 'missing-ac'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query claim count");
+    assert_eq!(claim_count, 0, "invalid spec must not create a claim");
+}
+
+#[test]
+fn s7_2_submit_creates_claim_and_first_next_step_nonempty() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let input = common::cli::write_submit(&runtime, "cli-first-step", true)
+        .expect("write temporary submit record");
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", input.to_str().expect("UTF-8 temp path")],
+    )
+    .expect("run thala submit");
+    assert!(output.status.success());
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-cli-first-step")
+        .expect("spawn isolated Core");
+    core.wait_for_runtime_identity()
+        .expect("Core published its runtime identity");
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(&config))
+        .expect("open state read-only");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let view = loop {
+        if let Some(view) = thala_store::facts::load_derived_view(
+            &connection,
+            &thala_domain::ids::ClaimId::from("cli-first-step"),
+        )
+        .expect("read derived view")
+        {
+            break view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not derive the submitted claim"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(!view.rendered.actions.is_empty());
+    let status = common::cli::run(
+        &runtime,
+        &config,
+        &["status", "--claim", "cli-first-step", "--json"],
+    )
+    .expect("read submitted claim status");
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert!(!status["claims"][0]["rendered"]["actions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+#[test]
+fn s7_submit_rejects_unsafe_claim_id_at_cli_boundary() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let input = common::cli::write_submit(&runtime, "../escape", true)
+        .expect("write temporary submit record");
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", input.to_str().expect("UTF-8 temp path")],
+    )
+    .expect("run thala submit");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!runtime
+        .root
+        .path()
+        .parent()
+        .unwrap()
+        .join("escape")
+        .exists());
+}
+
+#[test]
+fn s7_submit_embeds_all_eight_workflow_fixture_identities() {
+    let identities = thala_daemon::cli::built_in_workflow_identities();
+    assert_eq!(
+        identities,
+        [
+            "efc60c4f54b6b6f9da066eaf5719f35c0796de58b543039b90958ff928b8a760",
+            "9b03b60e1a42e37921acbbf8ee0f811164a77211c93d60f8e0aea54b4361cc0c",
+            "d12354a2c95d8f2110b01c6a9b52804cc1bfaa64136231d75848cf607da88847",
+            "dfca37d7f0abcfa0ad9faea4815fe1b2d09f90b70dd03cc3e05d88fdcb5834fb",
+            "aa423d7cd1cb97758e710476b8b34f81519148195a48e2393ae9de7734bb4419",
+            "7e1db61018c74c95892c213e62816edf6f2329c973b5a987e9c6d797bd1130e6",
+            "5da3bce93cdd5b0e7470d5a36e0b2ad8641e351f3ee9391cd8b3d5c44324db5f",
+            "2bc8ee02c50de224ca5552c3e5239cefcf8894294e11e65027e876fdd5f25c5b",
+        ]
+    );
+}
+
+#[test]
+fn m3_status_and_doctor_render_without_rust_identifiers() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let _server = fixture.start_server();
+
+    let status =
+        common::cli::run(&fixture.runtime, &config, &["status", "--text"]).expect("run status");
+    let doctor =
+        common::cli::run(&fixture.runtime, &config, &["doctor", "--text"]).expect("run doctor");
+    assert!(status.status.success());
+    assert!(doctor.status.success());
+    let status_text = String::from_utf8(status.stdout).expect("status text is UTF-8");
+    let doctor_text = String::from_utf8(doctor.stdout).expect("doctor text is UTF-8");
+    for forbidden in [
+        "RequiredSkillInvalid",
+        "required_skill_invalid",
+        "AgentUnavailable",
+        "agent_unavailable",
+        "WorktreeKept",
+        "worktree_kept",
+        "UidSeparationUnavailable",
+        "uid_separation_unavailable",
+        "SnapshotIsolated",
+        "snapshot_isolated",
+        "JobUndetermined",
+        "job_undetermined",
+    ] {
+        assert!(
+            !status_text.contains(forbidden),
+            "status contains {forbidden}"
+        );
+        assert!(
+            !doctor_text.contains(forbidden),
+            "doctor contains {forbidden}"
+        );
+    }
+    for name in EXACT_WHITELIST {
+        assert!(
+            !status_text.contains(name),
+            "status contains Rust name {name}"
+        );
+        assert!(
+            !doctor_text.contains(name),
+            "doctor contains Rust name {name}"
+        );
+        let snake = to_snake_case(name);
+        assert!(snake.contains('_'));
+        assert!(
+            !status_text.contains(&snake),
+            "status contains Rust name {snake}"
+        );
+        assert!(
+            !doctor_text.contains(&snake),
+            "doctor contains Rust name {snake}"
+        );
+    }
+    for forbidden in [
+        "skill_invalid",
+        "agent_unavailable",
+        "worktree_kept",
+        "worktree_isolated",
+        "worktree_cleanup_failed",
+        "worktree_add_failed",
+        "local_branch_residual",
+        "temporary_ref_residual",
+        "candidate_ref_count",
+        "uid_separation_unavailable",
+        "credential_not_copied",
+        "shared_artifact_dir",
+        "job_undetermined",
+        "core_restarts_exhausted",
+        "tick_slow",
+        "snapshot_isolated",
+    ] {
+        assert!(
+            !status_text.contains(forbidden),
+            "status contains {forbidden}"
+        );
+        assert!(
+            !doctor_text.contains(forbidden),
+            "doctor contains {forbidden}"
+        );
+    }
+    assert!(status_text.contains("狀態"));
+    assert!(doctor_text.contains("診斷"));
+}
+
+fn to_snake_case(value: &str) -> String {
+    let mut result = String::new();
+    for (index, character) in value.chars().enumerate() {
+        if character.is_ascii_uppercase() && index > 0 {
+            result.push('_');
+        }
+        result.push(character.to_ascii_lowercase());
+    }
+    result
+}
+
+#[test]
+fn s7_status_uses_monitor_snapshot_without_discovery() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let _server = fixture.start_server();
+    let before = client::request(
+        &config.paths.monitor_endpoint,
+        &MonitorRequest {
+            protocol: MonitorProtocolVersion(1),
+            query: MonitorQuery::Status { claim: None },
+        },
+    )
+    .expect("read initial monitor state");
+    assert!(matches!(before, MonitorReply::Status(_)));
+
+    let output =
+        common::cli::run(&fixture.runtime, &config, &["status", "--json"]).expect("run status");
+
+    assert!(output.status.success());
+    let rendered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rendered["claims"][0]["claim"], fixture.claim.as_ref());
+    let argv = common::discovery::argv_log(&fixture.runtime).expect("read isolated argv log");
+    assert!(argv.is_empty(), "status must not run harness discovery");
+    assert_eq!(
+        common::discovery::paid_call_count(&fixture.runtime).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn s7_refresh_skills_uses_injected_temporary_roots() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    common::skills::create_skill(Path::new(&config.paths.skills_root), "cli-skill")
+        .expect("create isolated skill");
+
+    let output = common::cli::run(&runtime, &config, &["refresh", "--skills", "--json"])
+        .expect("run refresh");
+
+    assert!(output.status.success());
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(&config))
+        .expect("open refreshed state read-only");
+    let status = thala_store::facts::load_runtime_status(&connection, u64::MAX)
+        .expect("read persisted runtime status");
+    let skills = status.skills.expect("refresh persists a skill snapshot");
+    assert!(skills.valid.iter().any(|(name, _)| name == "cli-skill"));
+    assert!(skills.scanned_unix.is_some());
+}
+
+#[test]
+fn s9_6_1_status_skill_list_equals_directory() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let root = Path::new(&config.paths.skills_root);
+    common::skills::create_skill(root, "alpha").unwrap();
+    common::skills::create_skill(root, "beta").unwrap();
+    common::skills::create_skill(root, "gamma").unwrap();
+    fs::create_dir_all(root.join("missing-skill-md")).unwrap();
+    common::skills::create_skill_with_manifest(root, "missing-name", "---\ndescription: x\n---\n")
+        .unwrap();
+    common::skills::create_skill_with_manifest(
+        root,
+        "name-mismatch",
+        "---\nname: other\ndescription: x\n---\n",
+    )
+    .unwrap();
+    common::skills::create_directory_link(&root.join("no-target"), &root.join("dangling"))
+        .expect("create isolated dangling skill link");
+
+    let output = common::cli::run(&runtime, &config, &["refresh", "--skills", "--json"])
+        .expect("refresh isolated skills");
+    assert!(output.status.success());
+    let status =
+        common::cli::run(&runtime, &config, &["status", "--json"]).expect("read refreshed skills");
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let skills = &status["runtime"]["skills"];
+    let valid = skills["valid"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry[0].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    let invalid = skills["invalid"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry[0].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(valid, ["alpha", "beta", "gamma"].into_iter().collect());
+    assert_eq!(
+        invalid,
+        [
+            "dangling",
+            "missing-name",
+            "missing-skill-md",
+            "name-mismatch"
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert!(skills["list_digest"].as_str().is_some());
+    assert!(skills["scanned_unix"].as_u64().is_some());
+}
+
+#[test]
+fn s7_status_missing_monitor_falls_back_to_read_only_database() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let output = common::cli::run(&fixture.runtime, &config, &["status", "--json"])
+        .expect("run status without monitor");
+
+    assert!(output.status.success());
+    let rendered: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rendered["degraded"], true);
+    assert_eq!(rendered["claims"][0]["claim"], fixture.claim.as_ref());
+    assert!(fs::metadata(common::cli::state_db(&config)).is_ok());
+}
+
+#[test]
+fn s7_status_reports_stale_view_instead_of_deriving() {
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::resource::SubscriptionAvailability;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let connection = thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+    let observed_unix = 1_900_000_000;
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::Quota,
+        SnapshotBody::Quota(SubscriptionAvailability {
+            subscription: "unrelated-status-probe".into(),
+            agent_model: AgentModel {
+                harness: "unrelated-status-probe".into(),
+                model: "probe".into(),
+            },
+            weekly_remaining_pct: Some(50),
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: Some(observed_unix),
+            valid_until_unix: None,
+        }),
+        observed_unix,
+    )
+    .unwrap();
+    let before: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(connection);
+
+    let output = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &["status", "--claim", fixture.claim.as_ref(), "--json"],
+    )
+    .unwrap();
+    assert!(output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["claims"][0]["view_stale"], true);
+    assert_eq!(
+        status["claims"][0]["rendered"]["actions"],
+        serde_json::json!(fixture.view.rendered.actions)
+    );
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let after: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, before, "status must not derive or write a new view");
+}
+
+#[test]
+fn s7_doctor_counts_live_worktrees_and_residual_branches() {
+    let runtime = common::TestRuntime::new().expect("isolated doctor runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let _connection = common::launch::open_test_store(&runtime).expect("create doctor database");
+    let orphan = Path::new(&config.paths.worktree_root).join("orphan-worktree");
+    fs::create_dir_all(&orphan).expect("create orphan directory under injected worktree root");
+    fs::write(orphan.join(".git"), "gitdir: missing-admin-dir\n")
+        .expect("mark the unregistered directory as a worktree");
+    let branch = "thala/wp13-doctor-residual";
+    let status = std::process::Command::new("git")
+        .args(["branch", branch])
+        .current_dir(&runtime.repo_dir)
+        .status()
+        .expect("create a residual local branch in the temporary repository");
+    assert!(status.success());
+
+    let output = common::cli::run(&runtime, &config, &["doctor", "--json"])
+        .expect("run doctor against live Git and filesystem");
+    let _ = std::process::Command::new("git")
+        .args(["branch", "-D", branch])
+        .current_dir(&runtime.repo_dir)
+        .status();
+    assert!(output.status.success(), "doctor failed: {output:?}");
+    let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(view["orphan_worktrees"].as_u64().unwrap() >= 1, "{view}");
+    assert!(
+        view["residual_local_branches"].as_u64().unwrap() >= 1,
+        "{view}"
+    );
+}
+
+#[test]
+fn s17f_2_cancelled_worktree_add_failure_preserves_intent_and_cleanup_zero() {
+    use std::collections::BTreeSet;
+    use thala_domain::worktree::WorktreeFacts;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let stage = thala_store::facts::load_claim_facts(&connection, &job.claim)
+        .unwrap()
+        .plan
+        .unwrap()
+        .stages
+        .into_iter()
+        .find(|stage| stage.id == job.stage)
+        .unwrap();
+    let intent_root = Path::new(&config.paths.worktree_root).join("wp13-cli-wp12b");
+    let intent = thala_domain::worktree::worktree_intent_for(
+        &job.r#ref,
+        &stage,
+        &job.claim,
+        None,
+        &intent_root.to_string_lossy(),
+    );
+    let target = Path::new(&intent.path);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(target, "occupied by an ordinary file").unwrap();
+    let mut diagnostics = Vec::new();
+    let mut doctor_entries = Vec::new();
+    assert!(thala_daemon::worktree::ensure_worktree_created(
+        &config,
+        &connection,
+        &job,
+        &intent,
+        &thala_git::cli::GitCli::open(&runtime.repo_dir)
+            .unwrap()
+            .head_commit(&runtime.repo_dir)
+            .unwrap()
+            .unwrap(),
+        thala_domain::job::JobIsolation::SameUidOptIn,
+        &mut diagnostics,
+        &mut doctor_entries,
+    )
+    .unwrap()
+    .is_none());
+    assert!(doctor_entries
+        .iter()
+        .any(|entry| { entry.kind == thala_domain::projection::DoctorKind::WorktreeAddFailed }));
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "cancel",
+            job.claim.as_ref(),
+            "--reason",
+            "取消失敗的 worktree 建立",
+        ],
+    )
+    .unwrap();
+    assert!(output.status.success(), "cancel failed: {output:?}");
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts.claim.closure.is_some(), "claim is closed by the CLI");
+    assert!(facts
+        .worktrees
+        .iter()
+        .any(|record| record.intent.id == intent.id));
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        "occupied by an ordinary file",
+        "cleanup must not remove the unrelated path that caused add to fail"
+    );
+    // WP13 half of F-W5: WP12b supplies the daemon cleanup path after cancellation.
+    // This add-failure case has no Created worktree, local branch, or temporary ref.
+    let cleanup = WorktreeFacts {
+        worktrees: facts.worktrees,
+        local_branches: BTreeSet::new(),
+        temporary_refs: BTreeSet::new(),
+    };
+    assert!(thala_domain::worktree::cleanup_zero(&cleanup).is_ok());
+}
+
+#[test]
+fn s15_cli_status_degrades_to_read_only_sqlite_when_monitor_down() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let before: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT next FROM sequence WHERE name = 'facts'), count(*) FROM snapshots",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    drop(connection);
+
+    let output = common::cli::run(&fixture.runtime, &config, &["status", "--json"])
+        .expect("read status with monitor stopped");
+    assert!(output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["degraded"], true);
+    assert!(status["claims"].as_array().unwrap().iter().any(|claim| {
+        claim["claim"] == fixture.claim.as_ref()
+            && claim["rendered"]["actions"].as_array().is_some()
+    }));
+    assert!(status["runtime"]["agents"].as_array().is_some());
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let after: (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT next FROM sequence WHERE name = 'facts'), count(*) FROM snapshots",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before, "degraded status must remain read-only");
+}
+
+#[test]
+fn s11_12_declared_model_without_observation_is_labelled_unverified() {
+    let (runtime, config, _connection, _job) = common::launch_recovery::ready_launch_fixture();
+    let output = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
+    assert!(output.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let agents = status["runtime"]["agents"].as_array().unwrap();
+    assert!(!agents.is_empty());
+    assert!(agents.iter().all(|agent| agent["verified"] == false));
+    let text = common::cli::run(&runtime, &config, &["status", "--text"]).unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("未驗證"));
+}
+
+#[test]
+fn s11_12_credential_removed_reflected_on_rediscover() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let mut config = common::cli::config(&runtime).expect("build injected CLI config");
+    let initial_scenario = serde_json::json!({
+        "paid_call": false,
+        "codex_login_status": "Logged in using ChatGPT",
+        "claude_login_status": "{\"loggedIn\":true}",
+    });
+    let scenario_path =
+        common::cli::configure_fake_discovery(&runtime, &mut config, &initial_scenario).unwrap();
+    let refresh = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert!(refresh.status.success());
+    let before = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
+    let before: serde_json::Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert!(before["runtime"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|agent| agent["subscription"] == "codex")
+        .all(|agent| agent["label"] != "不可用"));
+
+    fs::write(
+        &scenario_path,
+        serde_json::to_vec(&serde_json::json!({
+            "paid_call": false,
+            "codex_login_status": "Not logged in",
+            "codex_login_status_exit_code": 1,
+            "claude_login_status": "{\"loggedIn\":true}",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let refresh = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+    assert!(refresh.status.success());
+    let after = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
+    let after: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
+    let codex_agents = after["runtime"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|agent| agent["subscription"] == "codex")
+        .collect::<Vec<_>>();
+    assert!(!codex_agents.is_empty());
+    assert!(codex_agents.iter().all(|agent| agent["label"] == "不可用"));
+    let discovery = codex_agents[0]["discovery"].clone();
+    assert_eq!(discovery["login"], "logged_out");
+    assert_eq!(common::discovery::paid_call_count(&runtime).unwrap(), 0);
+}
+
+#[test]
+fn s11_12_status_agents_equal_availability_table() {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::resource::{decide_availability, SubscriptionAvailability};
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = common::cli::config(&runtime).unwrap();
+    let mut scenario = serde_json::json!({
+        "paid_call": false,
+        "codex_login_status": "Logged in using ChatGPT",
+        "claude_login_status": "{\"loggedIn\":true}",
+    });
+    let scenario_path =
+        common::cli::configure_fake_discovery(&runtime, &mut config, &scenario).unwrap();
+    let original_executables = config.harness_executables.clone();
+    let states = [
+        ("weekly_normal", Some(42), false, None, "可用", "available"),
+        (
+            "logged_out",
+            Some(42),
+            false,
+            None,
+            "不可用",
+            "unavailable_doctor",
+        ),
+        (
+            "missing_cli",
+            Some(42),
+            false,
+            None,
+            "不可用",
+            "unavailable_doctor",
+        ),
+        (
+            "five_hour",
+            Some(42),
+            true,
+            None,
+            "暫時不可用",
+            "temporarily_unavailable",
+        ),
+        (
+            "weekly_low",
+            Some(9),
+            false,
+            None,
+            "跳下一個訂閱",
+            "skip_to_next",
+        ),
+        (
+            "quota_unknown",
+            None,
+            false,
+            None,
+            "額度未知",
+            "available_quota_unknown",
+        ),
+        (
+            "rate_limited",
+            Some(42),
+            false,
+            Some(30),
+            "只等待",
+            "waiting_only",
+        ),
+    ];
+    for (state, weekly, five_hour, retry_after, expected_label, expected_decision) in states {
+        scenario["codex_login_status"] = serde_json::json!(if state == "logged_out" {
+            "Not logged in"
+        } else {
+            "Logged in using ChatGPT"
+        });
+        scenario["codex_login_status_exit_code"] =
+            serde_json::json!(if state == "logged_out" { 1 } else { 0 });
+        scenario["claude_login_status"] = serde_json::json!(if state == "logged_out" {
+            "{\"loggedIn\":false}"
+        } else {
+            "{\"loggedIn\":true}"
+        });
+        fs::write(&scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+        if state == "missing_cli" {
+            for harness in [HarnessKind::Codex, HarnessKind::Claude] {
+                config.harness_executables.insert(
+                    harness,
+                    runtime
+                        .root
+                        .path()
+                        .join(format!("missing-{}", harness_name_for_test(harness)))
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        } else {
+            config.harness_executables = original_executables.clone();
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let connection =
+            thala_store::connection::open_path(common::cli::state_db(&config)).unwrap();
+        for table in &config.harness_tables {
+            for model in &table.models {
+                let subscription = harness_name_for_test(table.harness);
+                let quota = SubscriptionAvailability {
+                    subscription: subscription.to_owned(),
+                    agent_model: AgentModel {
+                        harness: subscription.to_owned(),
+                        model: model.clone(),
+                    },
+                    weekly_remaining_pct: weekly,
+                    five_hour_exhausted: five_hour,
+                    rate_limited_retry_after_secs: retry_after,
+                    credential_ok: true,
+                    cli_present: true,
+                    weekly_reset_unix: None,
+                    five_hour_reset_unix: None,
+                    observed_unix: Some(now),
+                    valid_until_unix: (five_hour
+                        || weekly.is_some_and(|value| value < 10)
+                        || retry_after.is_some())
+                    .then_some(now.saturating_add(600)),
+                };
+                thala_store::write::insert_snapshot_if_changed(
+                    &connection,
+                    SnapshotKind::Quota,
+                    SnapshotBody::Quota(quota),
+                    now,
+                )
+                .unwrap();
+            }
+        }
+        let refresh =
+            common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"]).unwrap();
+        assert!(refresh.status.success(), "refresh for {state}: {refresh:?}");
+        let output = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
+        assert!(output.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let agents = status["runtime"]["agents"].as_array().unwrap();
+        let target = agents
+            .iter()
+            .filter(|agent| agent["subscription"] == "codex" || agent["subscription"] == "claude")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            target.len(),
+            4,
+            "all declared dispatch models appear for {state}"
+        );
+        assert!(target.iter().all(|agent| agent["label"] == expected_label));
+        let expected_decision_value = if expected_decision == "waiting_only" {
+            serde_json::json!({"waiting_only": {"retry_after_secs": 30}})
+        } else {
+            serde_json::json!(expected_decision)
+        };
+        assert!(target
+            .iter()
+            .all(|agent| agent["decision"] == expected_decision_value));
+        for agent in &target {
+            let decision = decide_availability(&SubscriptionAvailability {
+                subscription: agent["subscription"].as_str().unwrap().to_owned(),
+                agent_model: serde_json::from_value(agent["agent_model"].clone()).unwrap(),
+                weekly_remaining_pct: weekly,
+                five_hour_exhausted: five_hour,
+                rate_limited_retry_after_secs: retry_after,
+                credential_ok: state != "logged_out" && state != "missing_cli",
+                cli_present: state != "missing_cli",
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: Some(now),
+                valid_until_unix: (five_hour
+                    || weekly.is_some_and(|value| value < 10)
+                    || retry_after.is_some())
+                .then_some(now.saturating_add(600)),
+            });
+            assert_eq!(serde_json::to_value(decision).unwrap(), agent["decision"]);
+        }
+        if state == "missing_cli" {
+            config.harness_executables = original_executables.clone();
+        }
+    }
+    assert_eq!(common::discovery::paid_call_count(&runtime).unwrap(), 0);
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let snapshot = thala_store::facts::load_runtime_status(&connection, u64::MAX).unwrap();
+    assert!(snapshot.agents.iter().all(|agent| !agent.verified));
+}
+
+fn harness_name_for_test(harness: thala_domain::agent::HarnessKind) -> &'static str {
+    match harness {
+        thala_domain::agent::HarnessKind::Codex => "codex",
+        thala_domain::agent::HarnessKind::Claude => "claude",
+        thala_domain::agent::HarnessKind::Agy => "agy",
+    }
+}
+
+#[test]
+fn c8_confirm_absent_ready_launch_only_abandons() {
+    let (runtime, config, connection, job) =
+        common::launch_recovery::pending_ready_launch_fixture();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("pending Ready fixture has a fake scenario");
+    let mut launch = common::daemon::prompt_launch(&runtime, Path::new(scenario_path)).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.persona = job.persona;
+    launch.agent_model = job.agent_model.clone();
+    launch.nonce = "cli-confirm-absent-no-process".into();
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    fs::create_dir_all(&runtime_dir).unwrap();
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("launch.json"), &launch).unwrap();
+    let sequence_before: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "doctor",
+            "--confirm-absent",
+            &format!("{}@{}", job.r#ref.job, job.r#ref.attempt),
+            "--reason",
+            "確認沒有 wrapper",
+        ],
+    )
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "mechanical absence check failed: {output:?}"
+    );
+    let forbidden_flag = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "doctor",
+            "--confirm-absent",
+            &format!("{}@{}", job.r#ref.job, job.r#ref.attempt),
+            "--reason",
+            "確認沒有 wrapper",
+            "--accept-overlap-risk",
+        ],
+    )
+    .unwrap();
+    assert_eq!(forbidden_flag.status.code(), Some(2));
+    let sequence_after: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        sequence_after, sequence_before,
+        "CLI probe writes no durable facts"
+    );
+    let exits: i64 = connection
+        .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(exits, 0, "daemon owns the exit observation");
+}
+
+#[test]
+fn s11_cancel_keeps_worktree_until_process_exit_is_confirmed() {
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::decision::DecisionOrigin;
+    use thala_domain::ids::NonEmptyString;
+    use thala_domain::job::{CancelIntent, CancelReason, JobIsolation, RuntimeRecord};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture has a fake harness scenario")
+        .clone();
+    fs::write(
+        &scenario_path,
+        serde_json::to_vec(&serde_json::json!({"paid_call": false, "sleep_secs": 30})).unwrap(),
+    )
+    .unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fixture has Codex discovery");
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::cli::ProcessTree::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp13-cli-doctor-retain-worktree",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1);
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_path = runtime_dir.join("runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runtime_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "wrapper did not publish runtime.json"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "cancel",
+            job.claim.as_ref(),
+            "--reason",
+            "保留執行中的工作樹",
+        ],
+    )
+    .unwrap();
+    assert!(output.status.success(), "thala cancel failed: {output:?}");
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let worktree = facts
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.intent.job == job.r#ref)
+        .expect("cancel must preserve the registered worktree record");
+    assert!(worktree.is_created());
+    assert!(!worktree.is_deleted());
+    assert!(Path::new(&worktree.intent.path).is_dir());
+    let exit_records: i64 = connection
+        .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(exit_records, 0, "CLI cancel cannot assert process exit");
+
+    let intent = CancelIntent {
+        job: job.r#ref.clone(),
+        reason: CancelReason::ClaimRejected,
+        detail: NonEmptyString::new("cleanup test after explicit mechanical probe").unwrap(),
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    let _ = thala_daemon::cancel::cancel_process_tree(
+        &runtime_dir,
+        &runtime_record,
+        &intent,
+        None,
+        false,
+        &process_tree,
+        1,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if thala_domain::job::inspect_outcome(&thala_daemon::platform::ProcessTreePort::probe(
+            &process_tree,
+            &runtime_record,
+        )) == thala_domain::job::InspectOutcome::Exited
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "process tree did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = wrappers[0].wait();
+}
+
+#[test]
+fn s7_decide_only_answers_current_question_and_records_origin() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let answer_path = fixture.runtime.root.path().join("answer.json");
+    fs::write(
+        &answer_path,
+        serde_json::to_vec(&serde_json::json!({"reject": {"reason": "scope is not approved"}}))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let before = thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let pending_before: i64 = before
+        .query_row("SELECT count(*) FROM answer_requests", [], |row| row.get(0))
+        .unwrap();
+    let invalid = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "1",
+            "--answer",
+            answer_path.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(invalid.status.code(), Some(3));
+    let pending_after_invalid: i64 = before
+        .query_row("SELECT count(*) FROM answer_requests", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending_after_invalid, pending_before);
+    drop(before);
+
+    let valid = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            answer_path.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert!(valid.status.success());
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let (origin, outcome): (String, Option<String>) = connection
+        .query_row(
+            "SELECT origin, outcome FROM answer_requests WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(origin, "main_agent_cli");
+    assert_eq!(
+        outcome, None,
+        "CLI returns before Core processes the request"
+    );
+    let decisions: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM decisions WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(decisions, 0, "CLI does not write decisions directly");
+}

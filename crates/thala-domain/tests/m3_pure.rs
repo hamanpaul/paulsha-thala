@@ -44,6 +44,56 @@ fn model() -> AgentModel {
     }
 }
 
+fn submit_record_with_claim(claim: &str) -> SubmitRecord {
+    let facts = ClaimFactsBuilder::new("submit-claim-template").build();
+    SubmitRecord {
+        claim: ClaimId::from(claim),
+        issue: None,
+        repo: facts.claim.repo.as_ref().to_owned(),
+        target_branch: facts.claim.target_branch.as_ref().to_owned(),
+        spec: facts.spec,
+        authorization: facts.authorization,
+        budget: Budget::new(
+            BudgetId::from("submit-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(ClaimId::from(claim)),
+            Units(100),
+        )
+        .expect("claim budget matches the submitted claim"),
+        workflow: facts.workflow.kind,
+    }
+}
+
+#[test]
+fn s7_submit_rejects_claim_ids_that_are_not_safe_single_path_components() {
+    for claim in [
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "../escape",
+        "/absolute",
+        "C:drive",
+        "has space",
+        "含中文字",
+    ] {
+        assert!(
+            validate_submit(&submit_record_with_claim(claim)).is_err(),
+            "unsafe claim id must be rejected: {claim:?}"
+        );
+    }
+
+    let too_long = "a".repeat(129);
+    assert!(validate_submit(&submit_record_with_claim(&too_long)).is_err());
+    let maximum_length = "a".repeat(128);
+    for claim in ["a", "A._-9", maximum_length.as_str()] {
+        assert!(
+            validate_submit(&submit_record_with_claim(claim)).is_ok(),
+            "safe claim id must be accepted: {claim:?}"
+        );
+    }
+}
+
 fn discovery(login: LoginState, observed_unix: u64) -> DiscoveryRecord {
     DiscoveryRecord {
         harness: thala_domain::agent::HarnessKind::Codex,

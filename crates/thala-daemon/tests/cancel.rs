@@ -514,6 +514,202 @@ fn s11_2_linux_process_group_kill_reaches_grandchildren_and_records_exit_fact() 
 }
 
 #[test]
+fn wp9_gap_05_cancel_running_job_terminates_tree_and_result_is_history_only() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, ResultAcceptance, RuntimeRecord, TerminalRecord};
+    use thala_domain::worktree::WorktreeFacts;
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture has a fake harness scenario")
+        .clone();
+    fs::write(
+        &scenario_path,
+        serde_json::to_vec(&serde_json::json!({
+            "paid_call": false,
+            "sleep_secs": 30
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fixture has Codex discovery");
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::cli::ProcessTree::new();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp13-cli-cancel",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1, "one Ready builder job is launched");
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_path = runtime_dir.join("runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !runtime_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "wrapper did not publish runtime.json; child={:?}; stderr={:?}; files={:?}; doctor={doctor_entries:?}",
+            wrappers[0].try_wait(),
+            fs::read_to_string(runtime_dir.join("stderr.log")),
+            fs::read_dir(&runtime_dir)
+                .map(|entries| entries.filter_map(Result::ok).map(|entry| entry.file_name()).collect::<Vec<_>>())
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "cancel",
+            job.claim.as_ref(),
+            "--reason",
+            "測試取消執行中的 builder",
+        ],
+    )
+    .unwrap();
+    assert!(output.status.success(), "thala cancel failed: {output:?}");
+    let facts_after_cancel = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts_after_cancel.claim.closure.is_some());
+    assert!(
+        !facts_after_cancel
+            .jobs
+            .iter()
+            .find(|saved| saved.r#ref == job.r#ref)
+            .unwrap()
+            .current
+    );
+    let cancel_reason: String = connection
+        .query_row(
+            "SELECT reason_kind FROM job_cancel_requests WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cancel_reason, "claim_rejected");
+
+    let intent = CancelIntent {
+        job: job.r#ref.clone(),
+        reason: CancelReason::ClaimRejected,
+        detail: NonEmptyString::new("CLI cancellation fixture").unwrap(),
+        origin: DecisionOrigin::MainAgentCli,
+    };
+    assert!(thala_daemon::cancel::cancel_process_tree(
+        &runtime_dir,
+        &runtime_record,
+        &intent,
+        None,
+        false,
+        &process_tree,
+        1,
+    )
+    .unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let observation =
+            thala_daemon::platform::ProcessTreePort::probe(&process_tree, &runtime_record);
+        if thala_domain::job::inspect_outcome(&observation)
+            == thala_domain::job::InspectOutcome::Exited
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelled process tree did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_record.envelope.runtime_instance_id,
+        "tree_exited",
+    )
+    .unwrap();
+    let terminal = TerminalRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        runtime_instance_id: runtime_record.envelope.runtime_instance_id.clone(),
+        nonce: runtime_record.envelope.nonce.clone(),
+        exit_code: None,
+        timed_out: false,
+        stragglers_killed: 0,
+        rate_limit_retry_after_secs: None,
+        observed_agent_model: None,
+        payload: None,
+        failure_markers: BTreeSet::new(),
+        used_skills: Vec::new(),
+        skill_usage_reported: false,
+        skills_after: Vec::new(),
+        build_location: None,
+        workspace_check: None,
+    };
+    thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("terminal.json"), &terminal)
+        .unwrap();
+    let harvest = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(matches!(
+        harvest,
+        thala_store::write::HarvestOutcome::Collected(ResultAcceptance::HistoryOnly(_))
+    ));
+
+    // WP13 half: WP12b adds the daemon cleanup path. Keep this assertion active so the
+    // post-WP12b integration run proves cleanup rather than treating the worktree as absent.
+    let collected = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let git = thala_git::cli::GitCli::open(&config.repo_dir).unwrap();
+    let branch_names = git
+        .local_branches("thala/")
+        .unwrap()
+        .into_iter()
+        .map(|branch| thala_domain::ids::BranchName::from(branch.as_ref()))
+        .collect();
+    let temp_refs = connection
+        .prepare(
+            "SELECT temp_ref FROM worktrees WHERE deleted_seq IS NULL AND temp_ref IS NOT NULL",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<BTreeSet<_>, _>>()
+        .unwrap();
+    assert!(thala_domain::worktree::cleanup_zero(&WorktreeFacts {
+        worktrees: collected.worktrees,
+        local_branches: branch_names,
+        temporary_refs: temp_refs,
+    })
+    .is_ok());
+}
+
+#[test]
 fn s11_cancel_unreadable_process_is_never_signalled() {
     let runtime = common::TestRuntime::new().unwrap();
     let (directory, record, intent, table) = runtime_record(&runtime);

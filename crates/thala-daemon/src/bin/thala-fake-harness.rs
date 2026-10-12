@@ -181,6 +181,11 @@ fn run() -> io::Result<i32> {
         rewrite_skill_mount(&scenario)?;
     }
 
+    let scenario_command = match command {
+        "--version" | "version" => "version",
+        "login" | "auth" => "login_status",
+        _ => "quota",
+    };
     if !launch {
         if let Some(seconds) = scenario
             .get("spawn_inherited_pipe_child_secs")
@@ -227,7 +232,8 @@ fn run() -> io::Result<i32> {
         wait_at_discovery_gate(&scenario, &harness, &argv)?;
         let output = match command {
             "--version" | "version" => scenario
-                .get("version")
+                .get(format!("{harness}_version"))
+                .or_else(|| scenario.get("version"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{harness} fake 0.1.0")),
@@ -238,7 +244,8 @@ fn run() -> io::Result<i32> {
                 .unwrap_or("Logged in")
                 .to_owned(),
             _ => scenario
-                .get("quota_output")
+                .get(format!("{harness}_quota_output"))
+                .or_else(|| scenario.get("quota_output"))
                 .or_else(|| scenario.get("stdout"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -275,6 +282,12 @@ fn run() -> io::Result<i32> {
     } else if let Some(seconds) = scenario.get("sleep_secs").and_then(Value::as_u64) {
         thread::sleep(Duration::from_secs(seconds));
     }
+    if let Some(milliseconds) = scenario
+        .get(format!("{harness}_{scenario_command}_sleep_ms"))
+        .and_then(Value::as_u64)
+    {
+        thread::sleep(Duration::from_millis(milliseconds));
+    }
 
     let exit_code_key = if matches!(command, "login" | "auth") {
         "login_exit_code"
@@ -282,7 +295,8 @@ fn run() -> io::Result<i32> {
         "exit_code"
     };
     Ok(scenario
-        .get(exit_code_key)
+        .get(format!("{harness}_{scenario_command}_exit_code"))
+        .or_else(|| scenario.get(exit_code_key))
         .or_else(|| scenario.get("exit_code"))
         .and_then(Value::as_i64)
         .unwrap_or(0)
@@ -355,6 +369,13 @@ fn write_codex_rollout(scenario: &Value, home: &Path, thread_id: &str) -> io::Re
 }
 
 fn wait_at_discovery_gate(scenario: &Value, harness: &str, argv: &[String]) -> io::Result<()> {
+    if scenario
+        .get("discovery_gate_command")
+        .and_then(Value::as_str)
+        .is_some_and(|expected| argv.first().map(String::as_str) != Some(expected))
+    {
+        return Ok(());
+    }
     let Some(directory) = scenario
         .get("discovery_gate_dir")
         .and_then(Value::as_str)

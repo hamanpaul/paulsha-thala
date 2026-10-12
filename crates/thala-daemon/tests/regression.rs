@@ -576,3 +576,398 @@ fn core_and_cli_do_not_call_runtime_writer_entry_points() {
         }
     }
 }
+
+#[test]
+fn c3_1170_live_status_shows_exactly_admittable_actions() {
+    use thala_domain::next_step::{
+        BlockedReason, Derivation, NextAction, NextStep, WaitingCondition,
+    };
+    use thala_domain::projection::{derived_view_for, next_step_view};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn check_status_actions(
+        runtime: &common::TestRuntime,
+        config: &thala_daemon::config::DaemonConfig,
+        connection: &thala_store::connection::Connection,
+        claim: &thala_domain::ids::ClaimId,
+    ) {
+        let facts = thala_store::facts::load_claim_facts(connection, claim).unwrap();
+        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+        let step = match thala_domain::next_step::derive_next_step(
+            &facts,
+            &git,
+            &thala_domain::ports::DeterministicFallback,
+        ) {
+            Derivation::Continue(step) => step,
+            Derivation::Close(closure) => panic!("test claim unexpectedly closed: {closure:?}"),
+        };
+        let binding_actions = if facts
+            .jobs
+            .iter()
+            .any(|job| job.current && matches!(job.state, thala_domain::job::JobState::Ready))
+        {
+            let neutral = thala_domain::job::capacity_neutral_facts(&facts);
+            match thala_domain::next_step::derive_next_step(
+                &neutral,
+                &git,
+                &thala_domain::ports::DeterministicFallback,
+            ) {
+                Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
+                Derivation::Close(_) => step.actions().to_vec(),
+            }
+        } else {
+            step.actions().to_vec()
+        };
+        let reconciled =
+            thala_domain::job::reconcile_pending_ready(&facts, step.actions(), &binding_actions);
+        for superseded in &reconciled.supersede {
+            thala_store::write::supersede_ready_job(connection, superseded, 1_800_000_000).unwrap();
+        }
+        let mut actions = reconciled.effective_actions;
+        if actions.is_empty() {
+            actions.push(NextAction::Blocked {
+                reason: BlockedReason::NoLegalPath {
+                    diagnostics: step.diagnostics.clone(),
+                },
+            });
+        }
+        let effective = NextStep::new(
+            actions[0].clone(),
+            actions[1..].to_vec(),
+            step.diagnostics,
+            step.trace,
+        );
+        let view = derived_view_for(&effective, &facts, &facts.workflow, 1_800_000_000);
+        thala_store::write::persist_derived_view(connection, &view).unwrap();
+
+        let output = common::cli::run(
+            runtime,
+            config,
+            &["status", "--claim", claim.as_ref(), "--json"],
+        )
+        .unwrap();
+        assert!(output.status.success(), "status failed: {output:?}");
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rendered = &status["claims"][0]["rendered"]["actions"];
+        assert_eq!(
+            rendered,
+            &serde_json::to_value(next_step_view(&effective).actions).unwrap(),
+            "status must render the same effective action list that Core stores"
+        );
+        for action in effective.actions() {
+            assert!(
+                thala_domain::projection::admit(&effective, &Ok(Box::new(action.clone()))).is_ok(),
+                "status exposed a non-admittable action: {action:?}"
+            );
+        }
+        let absent = NextAction::Waiting(WaitingCondition::RunningJob(thala_domain::job::JobRef {
+            job: thala_domain::ids::JobId::from(format!("j-absent-{}", claim.as_ref())),
+            attempt: 1,
+        }));
+        assert!(thala_domain::projection::admit(&effective, &Ok(Box::new(absent))).is_err());
+    }
+
+    // Ten independently seeded derivations cover queue position and candidate state. The eleventh
+    // case below exercises Core's effective attempt rewrite for a durable pending Ready job.
+    for index in 0..10 {
+        let runtime = common::TestRuntime::new().unwrap();
+        let config = common::cli::config(&runtime).unwrap();
+        let connection = common::launch::open_test_store(&runtime).unwrap();
+        let claim_name = format!("claim-c3-1170-{index}");
+        let mut builder = ClaimFactsBuilder::new(&claim_name).queue_position(0, &[]);
+        if index % 2 == 0 {
+            builder = builder.accepted_candidate(&format!("tree-c3-1170-{index}"), "T0");
+        }
+        if index % 3 == 0 {
+            builder = builder.with_same_uid_opt_in(true);
+        }
+        let facts = builder.build();
+        thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+        check_status_actions(&runtime, &config, &connection, &facts.claim.id);
+    }
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    check_status_actions(&runtime, &config, &connection, &job.claim);
+}
+
+#[test]
+fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let (runtime, mut config, _connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario_path = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "codex_login_status_sleep_ms": 60_000,
+            "discovery_gate_command": "login",
+            "discovery_gate_dir": runtime.root.path().join("discovery-gate"),
+            "discovery_gate_timeout_ms": 60_000
+        }))
+        .unwrap();
+    config
+        .inherited_env
+        .extend(runtime.fake_harness_env("codex", &scenario_path).unwrap());
+    let gate_dir = runtime.root.path().join("discovery-gate");
+    let cli_config = common::cli::write_config(&runtime, &config).unwrap();
+    let mut refresh = Command::new(env!("CARGO_BIN_EXE_thala"))
+        .args([
+            "--config",
+            cli_config.to_str().unwrap(),
+            "refresh",
+            "--agents",
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("HOME", &config.paths.credential_source_home)
+        .env("USERPROFILE", &config.paths.credential_source_home)
+        .current_dir(runtime.root.path())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut observed_login = false;
+    while Instant::now() < deadline {
+        observed_login = fs::read_dir(&gate_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("codex-login-")
+            });
+        if observed_login {
+            break;
+        }
+        if let Some(status) = refresh.try_wait().unwrap() {
+            panic!("refresh exited before the injected login command blocked: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        observed_login,
+        "fake Codex login command did not reach the gate"
+    );
+
+    let status = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
+    assert!(
+        status.status.success(),
+        "status failed during discovery: {status:?}"
+    );
+    let cancel = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "cancel",
+            job.claim.as_ref(),
+            "--reason",
+            "驗證 discovery 不阻塞取消",
+        ],
+    )
+    .unwrap();
+    assert!(
+        cancel.status.success(),
+        "cancel failed during discovery: {cancel:?}"
+    );
+    assert!(
+        refresh.try_wait().unwrap().is_none(),
+        "refresh should still be waiting at the injected command"
+    );
+
+    fs::write(
+        gate_dir.join("release"),
+        b"continue to injected 60 second sleep",
+    )
+    .unwrap();
+    // The real command table bounds free discovery; wait for that bound to terminate the child.
+    let refresh_status = common::wait_for_child(refresh, Duration::from_secs(20)).unwrap();
+    assert!(
+        refresh_status.success(),
+        "a timed out optional discovery is reported as an observation, not a CLI failure"
+    );
+}
+
+#[test]
+fn c3_1338_live_restart_always_has_exit() {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, RuntimeRecord};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    struct RunningTree(thala_domain::job::RuntimeRecord);
+    impl Drop for RunningTree {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            let port = thala_daemon::platform::unix::process_tree_port();
+            #[cfg(windows)]
+            let port = thala_daemon::platform::windows::process_tree_port();
+            let _ = thala_daemon::platform::ProcessTreePort::kill_tree(&port, &self.0, 1);
+        }
+    }
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.tick_interval_ms = 10;
+    config.worktree_capacity = 8;
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture has a fake scenario")
+        .clone();
+    fs::write(
+        &scenario_path,
+        serde_json::to_vec(&serde_json::json!({
+            "paid_call": false,
+            "sleep_secs": 30
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .unwrap()
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap();
+    let mut harvest_claim = ClaimFactsBuilder::new("claim-c3-1338-harvest")
+        .accepted_candidate("tree-c3-1338-harvest", "T0")
+        .build();
+    common::wp7::install_capacity_claim(
+        &connection,
+        &mut harvest_claim,
+        head.clone(),
+        discovery.clone(),
+        8,
+        "budget-c3-1338-harvest",
+    )
+    .unwrap();
+    let mut question_claim = ClaimFactsBuilder::new("claim-c3-1338-question")
+        .queue_position(0, &[])
+        .build();
+    common::wp7::install_capacity_claim(
+        &connection,
+        &mut question_claim,
+        head,
+        discovery.clone(),
+        8,
+        "budget-c3-1338-question",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::cli::ProcessTree::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-c3-1338-runtime",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1);
+    let runtime_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !runtime_path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "running job did not publish runtime.json"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+    let running_tree = RunningTree(runtime_record.clone());
+    drop(connection);
+
+    let mut first_core = common::core_loop::spawn_core(&runtime, &config, "ri-c3-1338-runtime")
+        .expect("start first Core");
+    first_core.wait_for_runtime_identity().unwrap();
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read(&tick_path)
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<thala_domain::projection::TickStatsView>(&bytes).ok()
+        })
+        .is_some_and(|stats| stats.open_claims == 3)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "first Core did not project all three claims"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    first_core.kill().unwrap();
+    first_core.wait().unwrap();
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&thala_daemon::platform::ProcessTreePort::probe(
+            &process_tree,
+            &runtime_record
+        )),
+        thala_domain::job::InspectOutcome::Alive,
+        "Core restart must not kill a launched job owned by the daemon side"
+    );
+
+    let core_identity_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    let _ = fs::remove_file(&core_identity_path);
+    let mut second_core = common::core_loop::spawn_core(&runtime, &config, "ri-c3-1338-runtime")
+        .expect("restart Core over the same store");
+    let second_identity = second_core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fs::read(&tick_path)
+        .ok()
+        .and_then(|bytes| {
+            serde_json::from_slice::<thala_domain::projection::TickStatsView>(&bytes).ok()
+        })
+        .is_some_and(|stats| stats.open_claims == 3)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "restarted Core did not publish a three-claim tick"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let status = common::cli::run(&runtime, &config, &["status", "--json"]).unwrap();
+    assert!(
+        status.status.success(),
+        "status after Core restart failed: {status:?}"
+    );
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let claims = status["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 3);
+    for claim_status in claims {
+        let actions = claim_status["rendered"]["actions"].as_array().unwrap();
+        assert!(
+            !actions.is_empty(),
+            "every claim has a recovery action: {claim_status}"
+        );
+    }
+    assert!(second_identity.get("pid").is_some());
+    second_core.request_stop().unwrap();
+    second_core.wait().unwrap();
+    drop(running_tree);
+}

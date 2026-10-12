@@ -555,14 +555,11 @@ pub struct SubmitRecord {
 }
 
 pub fn validate_submit(record: &SubmitRecord) -> Result<(), DomainError> {
-    if record.claim.0.is_empty() {
-        return Err(DomainError::EmptyString);
-    }
-    if record.claim.0 == "."
-        || record.claim.0 == ".."
-        || !record
-            .claim
-            .0
+    let claim_id = record.claim.as_ref();
+    if claim_id.is_empty()
+        || claim_id.len() > 128
+        || claim_id.starts_with('.')
+        || !claim_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
     {

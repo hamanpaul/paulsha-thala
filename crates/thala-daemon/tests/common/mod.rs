@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod cli;
 pub mod core_loop;
 pub mod daemon;
 pub mod discovery;

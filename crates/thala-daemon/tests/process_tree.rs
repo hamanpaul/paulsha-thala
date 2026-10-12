@@ -1281,17 +1281,77 @@ fn windows_s11_2_job_object_contains_assigned_process() {
     assert!(thala_daemon::platform::windows_job::active_processes(&job).unwrap() > 0);
 }
 
+/// PowerShell body for the descendant scenario. It waits until the test has put it into the job,
+/// starts a `ping` grandchild with `-NoNewWindow` (no new console for the grandchild), waits
+/// 300 ms, and then records `grandchild|parent|alive` or `grandchild|parent|exited:<ExitCode>`.
+/// The record tells a grandchild that exited early apart from one still running outside the job.
 #[cfg(windows)]
-#[test]
-fn windows_s11_2_terminate_job_object_clears_child_tree() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let config = common::daemon_config(&runtime).unwrap();
-    let name = format!("Local\\thala-test-descendants-{}", std::process::id());
+const WINDOWS_DESCENDANT_SCRIPT: &str = "$ErrorActionPreference='Stop'; $deadline=[DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath $env:THALA_JOB_ASSIGNED_FILE)) { if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine('timed out waiting for job assignment: ' + $env:THALA_JOB_ASSIGNED_FILE); exit 3 }; Start-Sleep -Milliseconds 20 }; $grandchild=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -NoNewWindow -PassThru; Start-Sleep -Milliseconds 300; if ($grandchild.HasExited) { $state='exited:' + $grandchild.ExitCode } else { $state='alive' }; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString() + '|' + $state); Start-Sleep -Seconds 30";
+
+#[cfg(windows)]
+enum WindowsDescendantState {
+    Alive,
+    Exited(i32),
+}
+
+/// Parses `grandchild|parent|state`. `None` means the record is missing, malformed, or only
+/// partly written; the caller keeps polling until the deadline.
+#[cfg(windows)]
+fn parse_windows_descendant_record(record: &str) -> Option<(u32, u32, WindowsDescendantState)> {
+    let mut fields = record.split('|');
+    let grandchild: u32 = fields.next()?.parse().ok()?;
+    let parent: u32 = fields.next()?.parse().ok()?;
+    let state = match fields.next()? {
+        "alive" => WindowsDescendantState::Alive,
+        exited => {
+            WindowsDescendantState::Exited(exited.strip_prefix("exited:")?.parse::<i32>().ok()?)
+        }
+    };
+    fields
+        .next()
+        .is_none()
+        .then_some((grandchild, parent, state))
+}
+
+/// Reports whether `process_id` is still running, by looking for its PID column in `tasklist`.
+#[cfg(windows)]
+fn windows_process_is_running(process_id: u32) -> bool {
+    let filter = format!("PID eq {process_id}");
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", filter.as_str(), "/NH", "/FO", "CSV"])
+        .output()
+        .expect("run tasklist");
+    // Every CSV field is quoted, so `"<pid>"` can only match the PID column.
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{process_id}\""))
+}
+
+/// Terminates the attempt's job (which also stops the PowerShell parent) and reaps the parent.
+#[cfg(windows)]
+fn windows_abandon_attempt(job: &std::os::windows::io::OwnedHandle, child: std::process::Child) {
+    thala_daemon::platform::windows_job::terminate_job_object(job, 1).unwrap();
+    let _ = common::wait_for_child(child, std::time::Duration::from_secs(10));
+}
+
+/// Runs one attempt in its own job. `Err` means the grandchild exited before it could be checked
+/// against the job, so the caller may retry with a new job name and new files.
+#[cfg(windows)]
+fn windows_descendant_job_attempt(
+    runtime: &common::TestRuntime,
+    powershell_bin: &str,
+    attempt: u32,
+) -> Result<(), String> {
+    let name = format!(
+        "Local\\thala-test-descendants-{}-{attempt}",
+        std::process::id()
+    );
     let job = thala_daemon::platform::windows_job::create_named_job_object(&name).unwrap();
-    let pid_file = runtime.root.path().join("job-child.pid");
-    let assigned_file = runtime.root.path().join("job-assigned");
-    let stderr_file = runtime.root.path().join("job-child.stderr");
-    let mut environment = common::runtime_shell_environment(&runtime);
+    let pid_file = runtime.root.path().join(format!("job-child-{attempt}.pid"));
+    let assigned_file = runtime.root.path().join(format!("job-assigned-{attempt}"));
+    let stderr_file = runtime
+        .root
+        .path()
+        .join(format!("job-child-{attempt}.stderr"));
+    let mut environment = common::runtime_shell_environment(runtime);
     environment.insert(
         "THALA_CHILD_PID_FILE".into(),
         pid_file.to_string_lossy().into_owned(),
@@ -1300,17 +1360,16 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         "THALA_JOB_ASSIGNED_FILE".into(),
         assigned_file.to_string_lossy().into_owned(),
     );
-    // Sync point: the grandchild is started only after the test has put the child into
-    // `job` (the test creates `assigned_file` right after assign_process_id succeeds).
+    // Sync point: the grandchild is started only after the test has put the child into `job`
+    // (the test creates `assigned_file` right after assign_process_id succeeds).
     // A grandchild created before that would escape the job and never be listed in it.
-    let script = "$ErrorActionPreference='Stop'; $deadline=[DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath $env:THALA_JOB_ASSIGNED_FILE)) { if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine('timed out waiting for job assignment: ' + $env:THALA_JOB_ASSIGNED_FILE); exit 3 }; Start-Sleep -Milliseconds 20 }; $grandchild=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -PassThru; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString()); Start-Sleep -Seconds 30";
-    let child = std::process::Command::new(&config.powershell_bin)
+    let child = std::process::Command::new(powershell_bin)
         .args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            script,
+            WINDOWS_DESCENDANT_SCRIPT,
         ])
         .env_clear()
         .envs(&environment)
@@ -1319,48 +1378,59 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         .stderr(std::fs::File::create(&stderr_file).unwrap())
         .spawn()
         .unwrap();
-    thala_daemon::platform::windows_job::assign_process_id(child.id(), &job).unwrap();
+    let parent = child.id();
+    thala_daemon::platform::windows_job::assign_process_id(parent, &job).unwrap();
     std::fs::write(&assigned_file, "assigned").unwrap();
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    // Set-Content creates the file before it writes the record, so existence alone can observe
-    // an empty file; wait until the record contains the `pid|parent` separator.
-    let pid_record = loop {
+    let (grandchild, grandchild_parent, state) = loop {
+        // Set-Content creates the file before it writes the record, so an empty or partial file
+        // can be observed; keep polling until all three fields parse.
         let record = std::fs::read_to_string(&pid_file).unwrap_or_default();
-        if record.contains('|') || std::time::Instant::now() >= deadline {
-            break record;
+        if let Some(parsed) = parse_windows_descendant_record(&record) {
+            break parsed;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "PowerShell did not start its child; stderr={}; pid_file_content={record:?}",
+                std::fs::read_to_string(&stderr_file).unwrap_or_default()
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    assert!(
-        pid_record.contains('|'),
-        "PowerShell did not start its child; stderr={}; pid_file_content={pid_record:?}",
-        std::fs::read_to_string(&stderr_file).unwrap_or_default()
-    );
-    let (grandchild, grandchild_parent) = pid_record
-        .split_once('|')
-        .unwrap_or_else(|| panic!("invalid child PID record: {pid_record:?}"));
-    let grandchild: u32 = grandchild.parse().unwrap();
-    let grandchild_parent: u32 = grandchild_parent.parse().unwrap();
     assert_eq!(
         grandchild_parent,
-        child.id(),
-        "Start-Process child parent mismatch; job={name}; grandchild_pid={grandchild}; parent_pid={}",
-        child.id()
+        parent,
+        "Start-Process child parent mismatch; job={name}; grandchild_pid={grandchild}; parent_pid={parent}"
     );
+    if let WindowsDescendantState::Exited(exit_code) = state {
+        windows_abandon_attempt(&job, child);
+        return Err(format!(
+            "grandchild {grandchild} had already exited (ExitCode {exit_code}) 300 ms after start; job={name}"
+        ));
+    }
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let members = loop {
         let members = thala_daemon::platform::windows_job::process_ids(&job).unwrap();
-        if members.contains(&grandchild) {
+        if members.contains(&grandchild) || std::time::Instant::now() >= deadline {
             break members;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "grandchild did not appear in JobObjectBasicProcessIdList; members={members:?}; grandchild_pid={grandchild}; parent_pid={grandchild_parent}; job={name}"
-        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
+    if !members.contains(&grandchild) {
+        if windows_process_is_running(grandchild) {
+            panic!(
+                "grandchild is running but was not listed in JobObjectBasicProcessIdList; members={members:?}; grandchild_pid={grandchild}; alive=true; parent_pid={grandchild_parent}; job={name}"
+            );
+        }
+        windows_abandon_attempt(&job, child);
+        return Err(format!(
+            "grandchild {grandchild} was not listed in the job and is no longer running (alive=false); job={name}"
+        ));
+    }
     assert!(
-        members.contains(&child.id()),
+        members.contains(&parent),
         "parent missing from JobObjectBasicProcessIdList; members={members:?}; grandchild_pid={grandchild}; parent_pid={grandchild_parent}; job={name}"
     );
     assert!(members.len() >= 2);
@@ -1378,6 +1448,28 @@ fn windows_s11_2_terminate_job_object_clears_child_tree() {
         "TerminateJobObject left a child in the process tree"
     );
     let _ = common::wait_for_child(child, std::time::Duration::from_secs(10));
+    Ok(())
+}
+
+/// Retries the descendant scenario with a fresh job when the grandchild exits before it is
+/// checked. A grandchild that is still running outside the job fails the test immediately.
+#[cfg(windows)]
+#[test]
+fn windows_s11_2_terminate_job_object_clears_child_tree() {
+    const MAX_ATTEMPTS: u32 = 3;
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let mut early_exits = Vec::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        match windows_descendant_job_attempt(&runtime, &config.powershell_bin, attempt) {
+            Ok(()) => return,
+            Err(reason) => early_exits.push(format!("attempt {attempt}: {reason}")),
+        }
+    }
+    panic!(
+        "grandchild exited before it could be checked against the job in all {MAX_ATTEMPTS} attempts; {}",
+        early_exits.join("; ")
+    );
 }
 
 #[cfg(windows)]

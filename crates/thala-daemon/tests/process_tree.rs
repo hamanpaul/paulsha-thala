@@ -1282,11 +1282,12 @@ fn windows_s11_2_job_object_contains_assigned_process() {
 }
 
 /// PowerShell body for the descendant scenario. It waits until the test has put it into the job,
-/// starts a `ping` grandchild (in its own console; `-NoNewWindow` made it exit with code 1 on
-/// windows-latest), waits 300 ms, and then records `grandchild|parent|alive` or `grandchild|parent|exited:<ExitCode>`.
+/// starts a PowerShell grandchild that sleeps (a `cmd /c ping -t` grandchild exited with code 1
+/// within 300 ms on windows-latest, so the old test only passed when it polled the job before that
+/// exit), waits 300 ms, and then records `grandchild|parent|alive` or `grandchild|parent|exited:<ExitCode>`.
 /// The record tells a grandchild that exited early apart from one still running outside the job.
 #[cfg(windows)]
-const WINDOWS_DESCENDANT_SCRIPT: &str = "$ErrorActionPreference='Stop'; $deadline=[DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath $env:THALA_JOB_ASSIGNED_FILE)) { if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine('timed out waiting for job assignment: ' + $env:THALA_JOB_ASSIGNED_FILE); exit 3 }; Start-Sleep -Milliseconds 20 }; $grandchild=Start-Process -FilePath $env:COMSPEC -ArgumentList '/c','ping -t 127.0.0.1' -PassThru; Start-Sleep -Milliseconds 300; if ($grandchild.HasExited) { $state='exited:' + $grandchild.ExitCode } else { $state='alive' }; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString() + '|' + $state); Start-Sleep -Seconds 30";
+const WINDOWS_DESCENDANT_SCRIPT: &str = "$ErrorActionPreference='Stop'; $deadline=[DateTime]::UtcNow.AddSeconds(30); while (-not (Test-Path -LiteralPath $env:THALA_JOB_ASSIGNED_FILE)) { if ([DateTime]::UtcNow -ge $deadline) { [Console]::Error.WriteLine('timed out waiting for job assignment: ' + $env:THALA_JOB_ASSIGNED_FILE); exit 3 }; Start-Sleep -Milliseconds 20 }; $grandchild=Start-Process -FilePath ([System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru; Start-Sleep -Milliseconds 300; if ($grandchild.HasExited) { $state='exited:' + $grandchild.ExitCode } else { $state='alive' }; Set-Content -NoNewline -Path $env:THALA_CHILD_PID_FILE -Value ($grandchild.Id.ToString() + '|' + $PID.ToString() + '|' + $state); Start-Sleep -Seconds 30";
 
 #[cfg(windows)]
 enum WindowsDescendantState {

@@ -1,1 +1,3074 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(windows)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use thala_domain::agent::{
+    DiscoveryRecord, DiscoverySignalKind, FailureMarker, HarnessCommandKind, HarnessKind,
+    LoginState, SkillSupport,
+};
+use thala_domain::authorization::AgentModel;
+use thala_domain::digest::Digest;
+use thala_domain::job::LaunchRecord;
+use thala_domain::resource::SubscriptionAvailability;
+
+use crate::agents::{
+    adapter_for, harness_table_free_commands_valid, AgentError, CommandOutcome, CommandRunPort,
+    HarnessCommandTable,
+};
+
+static DISCOVERY_POOL: OnceLock<Result<Arc<DiscoveryPool>, String>> = OnceLock::new();
+const HARNESS_JSONL_LINE_LIMIT: usize = 16 * 1024 * 1024;
+#[cfg(windows)]
+static NEXT_DISCOVERY_JOB_OBJECT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+type DiscoveryChild = (
+    std::os::windows::io::OwnedHandle,
+    u32,
+    Option<File>,
+    Option<File>,
+);
+#[cfg(not(windows))]
+type DiscoveryChild = std::process::Child;
+
+trait DiscoveryReaderPort: Read + Send {
+    #[cfg(target_os = "linux")]
+    fn raw_fd(&self) -> std::os::fd::RawFd;
+}
+
+#[cfg(target_os = "linux")]
+impl<T: Read + Send + std::os::fd::AsRawFd> DiscoveryReaderPort for T {
+    fn raw_fd(&self) -> std::os::fd::RawFd {
+        std::os::fd::AsRawFd::as_raw_fd(self)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl<T: Read + Send> DiscoveryReaderPort for T {}
+
+type DiscoveryReader = Box<dyn DiscoveryReaderPort>;
+
+struct DiscoveryTask {
+    table: HarnessCommandTable,
+    executable: Option<String>,
+    environment: BTreeMap<String, String>,
+    credential_source_home: String,
+    toolchain_executables: BTreeMap<String, String>,
+}
+
+struct PoolState {
+    pending: VecDeque<DiscoveryTask>,
+    subscribers: BTreeMap<HarnessKind, Vec<mpsc::Sender<DiscoveryRecord>>>,
+    running: BTreeSet<HarnessKind>,
+    stopped: bool,
+}
+
+struct DiscoveryPool {
+    state: Mutex<PoolState>,
+    available: Condvar,
+    worker_count: usize,
+}
+
+/// Queue one discovery pass per harness. The caller receives the channel immediately and can
+/// continue its daemon tick while a bounded number of workers run the free commands. The first
+/// request fixes the process-wide worker count; later requests reuse that pool even if their
+/// configured concurrency differs.
+pub fn queue_discovery(
+    tables: Vec<HarnessCommandTable>,
+    executables: BTreeMap<HarnessKind, String>,
+    environment: BTreeMap<String, String>,
+    credential_source_home: String,
+    state_dir: String,
+    toolchain_executables: BTreeMap<String, String>,
+    concurrency: u32,
+) -> Receiver<DiscoveryRecord> {
+    let (result_sender, result_receiver) = mpsc::channel::<DiscoveryRecord>();
+    let mut seen = BTreeSet::new();
+    let unique_tables = tables
+        .into_iter()
+        .filter(|table| seen.insert(table.harness))
+        .collect::<Vec<_>>();
+    if unique_tables.is_empty() {
+        drop(result_sender);
+        return result_receiver;
+    }
+    let environment = match build_discovery_environment(
+        environment,
+        &toolchain_executables,
+        &credential_source_home,
+        &state_dir,
+    ) {
+        Ok(environment) => environment,
+        Err(_) => {
+            for table in unique_tables {
+                let _ = result_sender.send(empty_discovery(table.harness));
+            }
+            return result_receiver;
+        }
+    };
+    let pool = match discovery_pool(concurrency.max(1) as usize) {
+        Ok(pool) => pool,
+        Err(_) => {
+            for table in unique_tables {
+                let _ = result_sender.send(empty_discovery(table.harness));
+            }
+            return result_receiver;
+        }
+    };
+    let mut state = pool
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for table in unique_tables {
+        let harness = table.harness;
+        if let Some(subscribers) = state.subscribers.get_mut(&harness) {
+            subscribers.push(result_sender.clone());
+            continue;
+        }
+        state
+            .subscribers
+            .insert(harness, vec![result_sender.clone()]);
+        state.pending.push_back(DiscoveryTask {
+            executable: executables.get(&harness).cloned(),
+            table,
+            environment: environment.clone(),
+            credential_source_home: credential_source_home.clone(),
+            toolchain_executables: toolchain_executables.clone(),
+        });
+    }
+    pool.available.notify_all();
+    drop(state);
+    drop(result_sender);
+    result_receiver
+}
+
+struct ScopedCommandRunner {
+    #[cfg(feature = "test-support")]
+    harness: HarnessKind,
+    executable_env: String,
+    executable: Option<String>,
+    allowed_commands: BTreeSet<Vec<String>>,
+    environment: BTreeMap<String, String>,
+    credential_source_home: String,
+    toolchain_executables: BTreeMap<String, String>,
+}
+
+impl ScopedCommandRunner {
+    fn new(
+        harness: HarnessKind,
+        executable_env: String,
+        executable: Option<String>,
+        allowed_commands: BTreeSet<Vec<String>>,
+        environment: BTreeMap<String, String>,
+        credential_source_home: String,
+        toolchain_executables: BTreeMap<String, String>,
+    ) -> Self {
+        #[cfg(not(feature = "test-support"))]
+        let _ = harness;
+        Self {
+            #[cfg(feature = "test-support")]
+            harness,
+            executable_env,
+            executable,
+            allowed_commands,
+            environment,
+            credential_source_home,
+            toolchain_executables,
+        }
+    }
+}
+
+impl CommandRunPort for ScopedCommandRunner {
+    fn run(
+        &self,
+        program: &str,
+        argv: &[String],
+        _environment: &BTreeMap<String, String>,
+        timeout_secs: u64,
+    ) -> CommandOutcome {
+        if program != self.executable_env || !self.allowed_commands.contains(argv) {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: b"discovery command is outside the harness table".to_vec(),
+                not_found: false,
+            };
+        }
+        let Some(executable) = self.executable.as_deref() else {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                not_found: true,
+            };
+        };
+        if let Some(interpreter) = missing_shim_interpreter(executable, &self.toolchain_executables)
+        {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: format!("missing shim interpreter: {interpreter}").into_bytes(),
+                not_found: true,
+            };
+        }
+        let mut environment = self.environment.clone();
+        environment.insert("HOME".into(), self.credential_source_home.clone());
+        environment.insert("USERPROFILE".into(), self.credential_source_home.clone());
+        #[cfg(feature = "test-support")]
+        if environment.contains_key("THALA_FAKE_AS") {
+            environment.insert("THALA_FAKE_AS".into(), harness_name(self.harness).into());
+        }
+        run_discovery_process(executable, argv, &environment, timeout_secs)
+    }
+}
+
+impl DiscoveryPool {
+    fn start(worker_count: usize) -> Result<Arc<Self>, String> {
+        let pool = Arc::new(Self {
+            state: Mutex::new(PoolState {
+                pending: VecDeque::new(),
+                subscribers: BTreeMap::new(),
+                running: BTreeSet::new(),
+                stopped: false,
+            }),
+            available: Condvar::new(),
+            worker_count,
+        });
+        for index in 0..worker_count {
+            let worker_pool = Arc::clone(&pool);
+            if let Err(error) = thread::Builder::new()
+                .name(format!("thala-discovery-{index}"))
+                .spawn(move || discovery_worker(worker_pool))
+            {
+                let mut state = pool
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.stopped = true;
+                pool.available.notify_all();
+                return Err(error.to_string());
+            }
+        }
+        Ok(pool)
+    }
+}
+
+fn discovery_pool(worker_count: usize) -> Result<Arc<DiscoveryPool>, String> {
+    DISCOVERY_POOL
+        .get_or_init(|| DiscoveryPool::start(worker_count))
+        .clone()
+}
+
+fn discovery_worker(pool: Arc<DiscoveryPool>) {
+    loop {
+        let task = {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if state.stopped {
+                    return;
+                }
+                let available = state.running.len() < pool.worker_count;
+                let position = available.then(|| {
+                    state
+                        .pending
+                        .iter()
+                        .position(|task| !state.running.contains(&task.table.harness))
+                });
+                if let Some(Some(position)) = position {
+                    let task = state.pending.remove(position).unwrap();
+                    state.running.insert(task.table.harness);
+                    break task;
+                }
+                state = pool
+                    .available
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+        let harness = task.table.harness;
+        let record = run_discovery_task(task);
+        let subscribers = {
+            let mut state = pool
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.running.remove(&harness);
+            let subscribers = state.subscribers.remove(&harness).unwrap_or_default();
+            pool.available.notify_all();
+            subscribers
+        };
+        for subscriber in subscribers {
+            let _ = subscriber.send(record.clone());
+        }
+    }
+}
+
+fn run_discovery_task(task: DiscoveryTask) -> DiscoveryRecord {
+    let Some(adapter) = adapter_for(task.table.harness, false, &task.table) else {
+        return empty_discovery(task.table.harness);
+    };
+    let runner = ScopedCommandRunner::new(
+        task.table.harness,
+        task.table.executable_env.clone(),
+        task.executable,
+        task.table.commands.values().cloned().collect(),
+        task.environment,
+        task.credential_source_home,
+        task.toolchain_executables,
+    );
+    adapter.discover(&task.table, &runner)
+}
+
+fn build_discovery_environment(
+    inherited_environment: BTreeMap<String, String>,
+    toolchain_executables: &BTreeMap<String, String>,
+    credential_source_home: &str,
+    state_dir: &str,
+) -> io::Result<BTreeMap<String, String>> {
+    #[cfg(not(windows))]
+    let _ = state_dir;
+    let mut environment = minimal_discovery_environment(inherited_environment);
+    let mut path_entries = Vec::new();
+    for (name, executable) in toolchain_executables {
+        let path = Path::new(executable).canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("toolchain executable {name:?} cannot be canonicalized"),
+            )
+        })?;
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("toolchain executable {name:?} has no parent"),
+            )
+        })?;
+        push_unique_canonical_path(&mut path_entries, parent.to_path_buf());
+    }
+    #[cfg(unix)]
+    for path in [PathBuf::from("/usr/bin"), PathBuf::from("/bin")] {
+        if let Ok(path) = path.canonicalize() {
+            push_unique_canonical_path(&mut path_entries, path);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let system_root = environment
+            .get("SystemRoot")
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "SystemRoot is missing"))?;
+        let system32 = PathBuf::from(&system_root).join("System32");
+        push_unique_canonical_path(
+            &mut path_entries,
+            system32.canonicalize().unwrap_or(system32.clone()),
+        );
+        environment.insert("windir".into(), system_root.clone());
+        environment.insert(
+            "COMSPEC".into(),
+            PathBuf::from(&system_root)
+                .join("System32")
+                .join("cmd.exe")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        environment.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+        let temporary = Path::new(state_dir).join("tmp");
+        fs::create_dir_all(&temporary)?;
+        environment.insert("TEMP".into(), temporary.to_string_lossy().into_owned());
+        environment.insert("TMP".into(), temporary.to_string_lossy().into_owned());
+        environment.insert(
+            "APPDATA".into(),
+            Path::new(credential_source_home)
+                .join("AppData")
+                .join("Roaming")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        environment.insert(
+            "LOCALAPPDATA".into(),
+            Path::new(credential_source_home)
+                .join("AppData")
+                .join("Local")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    #[cfg(windows)]
+    let path_separator = ";";
+    #[cfg(not(windows))]
+    let path_separator = ":";
+    let path = path_entries
+        .iter()
+        .map(|entry| entry.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(path_separator);
+    environment.insert("PATH".into(), path);
+    environment.insert("HOME".into(), credential_source_home.into());
+    environment.insert("USERPROFILE".into(), credential_source_home.into());
+    Ok(environment)
+}
+
+fn push_unique_canonical_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    #[cfg(windows)]
+    let candidate =
+        crate::config::canonical_windows_path_for_display(&candidate).unwrap_or(candidate);
+    let normalized = normalize_path_for_comparison(&candidate);
+    if !paths
+        .iter()
+        .any(|path| normalize_path_for_comparison(path) == normalized)
+    {
+        paths.push(candidate);
+    }
+}
+
+fn normalize_path_for_comparison(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+fn missing_shim_interpreter(
+    executable: &str,
+    toolchain_executables: &BTreeMap<String, String>,
+) -> Option<String> {
+    let path = Path::new(executable);
+    #[cfg(unix)]
+    {
+        let mut shim = fs::File::open(path).ok()?;
+        let mut prefix = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while prefix.len() < 512 {
+            if shim.read(&mut byte).ok()? == 0 {
+                break;
+            }
+            prefix.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        let line = std::str::from_utf8(&prefix).ok()?;
+        let interpreter = line
+            .strip_prefix("#!/usr/bin/env ")?
+            .split_whitespace()
+            .next()?;
+        if toolchain_contains(toolchain_executables, interpreter) {
+            return None;
+        }
+        Some(interpreter.to_owned())
+    }
+    #[cfg(windows)]
+    {
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("cmd"))
+        {
+            return None;
+        }
+        let content = fs::read_to_string(path).ok()?.to_ascii_lowercase();
+        let interpreter = if content.contains("node.exe") || content.contains("_prog=node") {
+            "node"
+        } else {
+            return None;
+        };
+        if toolchain_contains(toolchain_executables, interpreter) {
+            None
+        } else {
+            Some(interpreter.into())
+        }
+    }
+}
+
+fn toolchain_contains(toolchain_executables: &BTreeMap<String, String>, name: &str) -> bool {
+    toolchain_executables.values().any(|path| {
+        Path::new(path)
+            .canonicalize()
+            .ok()
+            .and_then(|path| path.file_stem().map(|stem| stem.to_os_string()))
+            .is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case(name))
+    })
+}
+
+fn run_discovery_process(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+    timeout_secs: u64,
+) -> CommandOutcome {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    #[cfg(windows)]
+    let (program, process_argv) = match windows_command_program(executable, argv, environment) {
+        Ok(command) => command,
+        Err(error) => {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: false,
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let (program, process_argv) = (executable.to_owned(), argv.to_vec());
+
+    #[cfg(windows)]
+    let discovery_job = match create_discovery_job_object() {
+        Ok(job) => job,
+        Err(error) => {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: false,
+            }
+        }
+    };
+
+    #[cfg(windows)]
+    let mut child = match crate::platform::windows_job::spawn_discovery_process(
+        &program,
+        &process_argv,
+        environment,
+        &discovery_job,
+    ) {
+        Ok(child) => child,
+        Err(error) => {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: error.kind() == io::ErrorKind::NotFound,
+            }
+        }
+    };
+
+    #[cfg(not(windows))]
+    let mut command = Command::new(program);
+    #[cfg(not(windows))]
+    command
+        .args(process_argv)
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(windows))]
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: error.kind() == io::ErrorKind::NotFound,
+            }
+        }
+    };
+    #[cfg(windows)]
+    let process_id = child.1;
+    #[cfg(not(windows))]
+    let process_id = child.id();
+    let stdout = take_discovery_stdout(&mut child);
+    let stderr = take_discovery_stderr(&mut child);
+    #[cfg(target_os = "linux")]
+    let pipe_ids = match discovery_pipe_ids(stdout.as_ref(), stderr.as_ref()) {
+        Ok(pipe_ids) => pipe_ids,
+        Err(error) => {
+            terminate_discovery_process(&mut child, process_id, environment, &[]);
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: false,
+            };
+        }
+    };
+    let (stdout_sender, stdout_receiver) = mpsc::sync_channel(1);
+    let (stderr_sender, stderr_receiver) = mpsc::sync_channel(1);
+    let stdout_reader = thread::Builder::new()
+        .name("thala-out-reader".into())
+        .spawn(move || {
+            let mut stdout = stdout;
+            let _ = stdout_sender.send(read_pipe(&mut stdout));
+        });
+    let stderr_reader = thread::Builder::new()
+        .name("thala-err-reader".into())
+        .spawn(move || {
+            let mut stderr = stderr;
+            let _ = stderr_sender.send(read_pipe(&mut stderr));
+        });
+    let (stdout_reader, stderr_reader) = match (stdout_reader, stderr_reader) {
+        (Ok(stdout_reader), Ok(stderr_reader)) => (stdout_reader, stderr_reader),
+        (stdout_reader, stderr_reader) => {
+            terminate_discovery_process(
+                &mut child,
+                process_id,
+                environment,
+                #[cfg(windows)]
+                Some(&discovery_job),
+                #[cfg(target_os = "linux")]
+                &pipe_ids,
+            );
+            if let Ok(reader) = stdout_reader {
+                let _ = reader.join();
+            }
+            if let Ok(reader) = stderr_reader {
+                let _ = reader.join();
+            }
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: b"failed to start discovery output reader".to_vec(),
+                not_found: false,
+            };
+        }
+    };
+    let mut exit_code = None;
+    let mut exited = false;
+    let mut timed_out = false;
+    loop {
+        match try_wait_discovery_child(&mut child) {
+            Ok(Some(status)) => {
+                exit_code = status;
+                exited = true;
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                timed_out = true;
+                break;
+            }
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+    let mut stdout = None;
+    let mut stderr = None;
+    while Instant::now() < deadline && (stdout.is_none() || stderr.is_none()) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(20));
+        if stdout.is_none() {
+            if let Ok(bytes) = stdout_receiver.recv_timeout(wait) {
+                stdout = Some(bytes);
+            }
+        }
+        if stderr.is_none() {
+            if let Ok(bytes) = stderr_receiver.recv_timeout(Duration::ZERO) {
+                stderr = Some(bytes);
+            }
+        }
+    }
+    if stdout.is_none() || stderr.is_none() {
+        timed_out = true;
+    }
+    if timed_out {
+        terminate_discovery_process(
+            &mut child,
+            process_id,
+            environment,
+            #[cfg(windows)]
+            Some(&discovery_job),
+            #[cfg(target_os = "linux")]
+            &pipe_ids,
+        );
+        if !exited {
+            let cleanup_deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < cleanup_deadline {
+                match try_wait_discovery_child(&mut child) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+        if stdout.is_none() {
+            stdout = stdout_receiver
+                .recv_timeout(Duration::from_millis(500))
+                .ok();
+        }
+        if stderr.is_none() {
+            stderr = stderr_receiver
+                .recv_timeout(Duration::from_millis(500))
+                .ok();
+        }
+        for _ in 0..3 {
+            if stdout.is_some() && stderr.is_some() {
+                break;
+            }
+            terminate_discovery_process(
+                &mut child,
+                process_id,
+                environment,
+                #[cfg(windows)]
+                Some(&discovery_job),
+                #[cfg(target_os = "linux")]
+                &pipe_ids,
+            );
+            if stdout.is_none() {
+                stdout = stdout_receiver
+                    .recv_timeout(Duration::from_millis(100))
+                    .ok();
+            }
+            if stderr.is_none() {
+                stderr = stderr_receiver
+                    .recv_timeout(Duration::from_millis(100))
+                    .ok();
+            }
+        }
+    }
+    if stdout.is_some() {
+        let _ = stdout_reader.join();
+    }
+    if stderr.is_some() {
+        let _ = stderr_reader.join();
+    }
+    CommandOutcome {
+        exit_code: if timed_out { None } else { exit_code },
+        stdout: stdout.unwrap_or_default(),
+        stderr: stderr.unwrap_or_default(),
+        not_found: false,
+    }
+}
+
+fn take_discovery_stdout(child: &mut DiscoveryChild) -> DiscoveryReader {
+    #[cfg(windows)]
+    {
+        Box::new(child.2.take().expect("piped stdout"))
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(child.stdout.take().expect("piped stdout"))
+    }
+}
+
+fn take_discovery_stderr(child: &mut DiscoveryChild) -> DiscoveryReader {
+    #[cfg(windows)]
+    {
+        Box::new(child.3.take().expect("piped stderr"))
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(child.stderr.take().expect("piped stderr"))
+    }
+}
+
+fn try_wait_discovery_child(child: &mut DiscoveryChild) -> io::Result<Option<Option<i32>>> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows_job::try_wait_discovery_process(&child.0)
+    }
+    #[cfg(not(windows))]
+    {
+        child
+            .try_wait()
+            .map(|status| status.map(|status| status.code()))
+    }
+}
+
+fn kill_discovery_child(child: &mut DiscoveryChild) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows_job::terminate_discovery_process(&child.0)
+    }
+    #[cfg(not(windows))]
+    {
+        child.kill()
+    }
+}
+
+fn terminate_discovery_process(
+    child: &mut DiscoveryChild,
+    process_id: u32,
+    environment: &BTreeMap<String, String>,
+    #[cfg(windows)] job: Option<&std::os::windows::io::OwnedHandle>,
+    #[cfg(target_os = "linux")] pipe_ids: &[u64],
+) {
+    #[cfg(unix)]
+    {
+        let _ = environment;
+        let executable = ["/bin/kill", "/usr/bin/kill"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file());
+        if let Some(executable) = executable {
+            let group = format!("-{process_id}");
+            let mut command = Command::new(executable);
+            command
+                .args(["-KILL", "--", group.as_str()])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            run_bounded_cleanup(&mut command);
+        }
+        #[cfg(target_os = "linux")]
+        terminate_pipe_holders(pipe_ids);
+    }
+    #[cfg(windows)]
+    {
+        let job_terminated = job.is_some_and(|job| {
+            crate::platform::windows_job::terminate_job_object(job, 0xE000_0002).is_ok()
+        });
+        if !job_terminated {
+            if let Some(system_root) = environment.get("SystemRoot") {
+                let taskkill = Path::new(system_root).join("System32").join("taskkill.exe");
+                let process_id = process_id.to_string();
+                let mut command = Command::new(taskkill);
+                command
+                    .args(["/T", "/F", "/PID", process_id.as_str()])
+                    .env_clear()
+                    .env("SystemRoot", system_root)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                run_bounded_cleanup(&mut command);
+            }
+        }
+    }
+    let _ = kill_discovery_child(child);
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        match try_wait_discovery_child(child) {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discovery_pipe_ids(
+    stdout: &dyn DiscoveryReaderPort,
+    stderr: &dyn DiscoveryReaderPort,
+) -> io::Result<Vec<u64>> {
+    use std::os::unix::fs::MetadataExt;
+
+    [stdout.raw_fd(), stderr.raw_fd()]
+        .into_iter()
+        .map(|descriptor| {
+            fs::metadata(format!("/proc/self/fd/{descriptor}")).map(|metadata| metadata.ino())
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn pipe_holder_processes(pipe_ids: &[u64]) -> Vec<u32> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+
+    if pipe_ids.is_empty() {
+        return Vec::new();
+    }
+    let own_process = std::process::id();
+    let mut holders = BTreeSet::new();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    for process in processes.filter_map(Result::ok) {
+        let Ok(process_id) = process.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if process_id == own_process {
+            continue;
+        }
+        let Ok(descriptors) = fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        let holds_pipe = descriptors.filter_map(Result::ok).any(|descriptor| {
+            fs::metadata(descriptor.path()).is_ok_and(|metadata| {
+                metadata.file_type().is_fifo() && pipe_ids.contains(&metadata.ino())
+            })
+        });
+        if holds_pipe {
+            holders.insert(process_id);
+        }
+    }
+    holders.into_iter().collect()
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_pipe_holders(pipe_ids: &[u64]) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let process_ids = pipe_holder_processes(pipe_ids);
+        if process_ids.is_empty() {
+            return;
+        }
+        if let Some(executable) = ["/bin/kill", "/usr/bin/kill"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+        {
+            let mut command = Command::new(executable);
+            command
+                .arg("-KILL")
+                .arg("--")
+                .args(process_ids.iter().map(u32::to_string))
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            run_bounded_cleanup(&mut command);
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(windows)]
+fn create_discovery_job_object() -> io::Result<std::os::windows::io::OwnedHandle> {
+    let sequence = NEXT_DISCOVERY_JOB_OBJECT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"Local\thala-discovery-{}-{sequence}", std::process::id());
+    crate::platform::windows_job::create_named_job_object(&name)
+}
+
+fn run_bounded_cleanup(command: &mut Command) {
+    let Ok(mut cleanup) = command.spawn() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    loop {
+        if cleanup.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let _ = cleanup.kill();
+            let _ = cleanup.try_wait();
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(windows)]
+fn windows_command_program(
+    executable: &str,
+    argv: &[String],
+    environment: &BTreeMap<String, String>,
+) -> io::Result<(String, Vec<String>)> {
+    let is_cmd_shim = Path::new(executable).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    if !is_cmd_shim {
+        return Ok((executable.to_owned(), argv.to_vec()));
+    }
+    if std::iter::once(executable)
+        .chain(argv.iter().map(String::as_str))
+        .any(contains_cmd_metacharacter)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cmd shim path or argument contains a cmd.exe metacharacter",
+        ));
+    }
+    let mut command = format!("\"\"{executable}\"");
+    if !argv.is_empty() {
+        command.push(' ');
+        command.push_str(&argv.join(" "));
+    }
+    command.push('"');
+    let system_root = environment.get("SystemRoot").cloned().unwrap_or_default();
+    Ok((
+        Path::new(&system_root)
+            .join("System32")
+            .join("cmd.exe")
+            .to_string_lossy()
+            .into_owned(),
+        vec!["/d".into(), "/s".into(), "/c".into(), command],
+    ))
+}
+
+#[cfg(windows)]
+fn contains_cmd_metacharacter(value: &str) -> bool {
+    value.chars().any(|character| {
+        matches!(
+            character,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\r' | '\n'
+        )
+    })
+}
+
+fn read_pipe(reader: &mut impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = reader.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes);
+    bytes
+}
+
+/// The valid-until boundary is inclusive: a failure observation is due at `valid_until_unix`.
+pub fn rediscovery_due(
+    discoveries: &[DiscoveryRecord],
+    quotas: &[SubscriptionAvailability],
+    now_unix: u64,
+) -> Vec<HarnessKind> {
+    let mut due = BTreeSet::new();
+    for discovery in discoveries {
+        if discovery.login == LoginState::LoggedOut
+            && discovery
+                .login_failure_valid_until_unix
+                .is_some_and(|until| until <= now_unix)
+        {
+            due.insert(discovery.harness);
+        }
+    }
+    for quota in quotas {
+        let failed = quota.rate_limited_retry_after_secs.is_some()
+            || quota.five_hour_exhausted
+            || matches!(quota.weekly_remaining_pct, Some(pct) if pct < 10);
+        if failed
+            && quota
+                .valid_until_unix
+                .is_some_and(|until| until <= now_unix)
+        {
+            if let Some(harness) = parse_harness_name(&quota.agent_model.harness) {
+                due.insert(harness);
+            }
+        }
+    }
+    due.into_iter().collect()
+}
+
+/// A missing snapshot, future timestamp, or age equal to the configured maximum is stale.
+pub fn launch_reread_required(
+    snapshot: Option<&SubscriptionAvailability>,
+    now_unix: u64,
+    launch_quota_max_age_secs: u64,
+) -> bool {
+    let Some(observed_unix) = snapshot.and_then(|value| value.observed_unix) else {
+        return true;
+    };
+    now_unix < observed_unix || now_unix.saturating_sub(observed_unix) >= launch_quota_max_age_secs
+}
+
+/// Required skills are eligible only when delivery and usage reporting are both proven.
+pub fn agent_model_eligible(
+    table: &HarnessCommandTable,
+    discovery: &DiscoveryRecord,
+    has_required_skills: bool,
+    gate_job: bool,
+) -> bool {
+    if !table.dispatch_enabled {
+        return false;
+    }
+    gate_job
+        || !has_required_skills
+        || (discovery.skill_support == SkillSupport::MaterializedDirectory
+            && table.skill_usage_reporting)
+}
+
+pub(crate) fn discover_for_harness(
+    harness: HarnessKind,
+    table: &HarnessCommandTable,
+    runner: &dyn CommandRunPort,
+    parse_login: fn(&CommandOutcome) -> Option<LoginState>,
+) -> DiscoveryRecord {
+    if table.harness != harness || !harness_table_free_commands_valid(table) {
+        return empty_discovery(harness);
+    }
+
+    let mut record = DiscoveryRecord {
+        harness,
+        cli_present: table.commands.contains_key(&HarnessCommandKind::Version),
+        version: None,
+        available_models: table.models.clone(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: table.skill_support,
+        signals: BTreeSet::new(),
+        observed_unix: now_unix(),
+        login_failure_valid_until_unix: None,
+    };
+
+    for kind in [
+        HarnessCommandKind::Version,
+        HarnessCommandKind::LoginStatus,
+        HarnessCommandKind::FreeQuota,
+    ] {
+        let Some(argv) = table.commands.get(&kind) else {
+            continue;
+        };
+        let outcome = runner.run(&table.executable_env, argv, &BTreeMap::new(), 10);
+        if outcome.not_found {
+            record.cli_present = false;
+            record.version = None;
+            record.login = LoginState::Unknown;
+            record.signals.clear();
+            break;
+        }
+        match kind {
+            HarnessCommandKind::Version => {
+                if outcome.exit_code != Some(0) {
+                    continue;
+                }
+                let version = String::from_utf8_lossy(&outcome.stdout).trim().to_owned();
+                if !version.is_empty() {
+                    record.version = Some(version);
+                    record.signals.insert(DiscoverySignalKind::CliVersion);
+                }
+            }
+            HarnessCommandKind::LoginStatus => {
+                if let Some(login) = parse_login(&outcome) {
+                    record.login = login;
+                    record.signals.insert(DiscoverySignalKind::LoginStatus);
+                }
+            }
+            HarnessCommandKind::FreeQuota => {
+                if outcome.exit_code != Some(0) {
+                    continue;
+                }
+                // DiscoveryRecord has no QuotaReading field. Until the table contract carries a
+                // parsed quota snapshot, this signal remains unreadable rather than guessed.
+                record.quota_readable = false;
+            }
+        }
+    }
+    record.observed_unix = now_unix();
+    record.login_failure_valid_until_unix =
+        (record.login == LoginState::LoggedOut).then(|| record.observed_unix.saturating_add(3600));
+    record
+}
+
+pub(crate) fn expand_launch_argv(
+    launch: &LaunchRecord,
+    prompt_file: &str,
+) -> Result<Vec<String>, AgentError> {
+    let model = launch.agent_model.model.as_str();
+    let worktree = launch.worktree_path.as_deref().unwrap_or(&launch.job_home);
+    let prompt = if launch
+        .argv
+        .iter()
+        .any(|argument| argument.contains("{prompt}"))
+    {
+        if !Path::new(prompt_file).is_absolute() {
+            return Err(AgentError::UnsupportedOption(
+                "prompt file path must be absolute".into(),
+            ));
+        }
+        prompt_file.to_owned()
+    } else {
+        String::new()
+    };
+    let replacements = [
+        ("{model}", model),
+        ("{prompt}", prompt.as_str()),
+        ("{home}", launch.job_home.as_str()),
+        ("{worktree}", worktree),
+        ("{skills}", launch.skill_mount.as_str()),
+        ("{payload}", "payload.json"),
+    ];
+    crate::agents::expand_argv_templates(&launch.argv, &replacements)
+}
+
+pub(crate) fn collect_for_harness(
+    harness: HarnessKind,
+    identity_pointer: Option<&str>,
+    markers: &[(String, FailureMarker)],
+    model_aliases: &[(String, String)],
+    stdout_path: &str,
+    stderr_path: &str,
+    payload_path: &str,
+) -> crate::agents::CollectedFacts {
+    let (stdout_facts, stdout_read_ok) = scan_protocol_stdout(
+        Path::new(stdout_path),
+        harness,
+        identity_pointer,
+        markers,
+        now_unix(),
+    );
+    let stderr = read_small(stderr_path).unwrap_or_default();
+    let payload = read_small(payload_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let mut failure_markers = stdout_facts.failure_markers.clone();
+    failure_markers.extend(parse_failure_markers(harness, &[], &stderr, markers));
+    let rate_limit_retry_after_secs = stdout_facts.rate_limit_retry_after_secs;
+    let used_skills = payload
+        .as_ref()
+        .and_then(|value| value.get("used_skills"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.get("name")?.as_str()?.to_owned();
+            let digest = serde_json::from_value::<Digest>(entry.get("digest")?.clone()).ok()?;
+            Some((name, digest))
+        })
+        .collect();
+    let skill_usage_reported = payload
+        .as_ref()
+        .and_then(|value| value.get("skill_usage_reported"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let observed_agent_model = identity_pointer
+        .filter(|_| stdout_read_ok)
+        .and_then(|pointer| {
+            observed_model_from_protocol(harness, pointer, &stdout_facts, stdout_path, payload_path)
+        })
+        .map(|observed| normalize_observed_model(observed, model_aliases));
+    if !stdout_facts.output_nonempty && stderr.is_empty() && payload.is_none() {
+        failure_markers.insert(FailureMarker::OutputUnparseable);
+    }
+    crate::agents::CollectedFacts {
+        observed_agent_model,
+        payload,
+        failure_markers,
+        used_skills,
+        skill_usage_reported,
+        rate_limit_retry_after_secs,
+    }
+}
+
+#[derive(Default)]
+struct ProtocolFacts {
+    output_nonempty: bool,
+    codex_thread_ids: BTreeSet<String>,
+    claude_model: Option<String>,
+    claude_main_event_seen: bool,
+    claude_identity_invalid: bool,
+    generic_model: Option<String>,
+    failure_markers: BTreeSet<FailureMarker>,
+    rate_limit_retry_after_secs: Option<u64>,
+}
+
+fn scan_protocol_stdout(
+    path: &Path,
+    harness: HarnessKind,
+    identity_pointer: Option<&str>,
+    markers: &[(String, FailureMarker)],
+    now: u64,
+) -> (ProtocolFacts, bool) {
+    let mut facts = ProtocolFacts::default();
+    let file = match open_protocol_stream(path) {
+        Ok(file) => file,
+        Err(_) => return (facts, false),
+    };
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        match read_bounded_line(&mut reader, &mut line, HARNESS_JSONL_LINE_LIMIT) {
+            Ok(false) => return (facts, true),
+            Ok(true) => {}
+            Err(_) => {
+                facts.output_nonempty |= !line.is_empty();
+                return (facts, false);
+            }
+        }
+        facts.output_nonempty |= !line.is_empty();
+        if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) {
+            record_protocol_event(&mut facts, harness, identity_pointer, &event, markers, now);
+        }
+        line.clear();
+    }
+}
+
+fn open_protocol_stream(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "runtime input is a reparse point",
+            ));
+        }
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "harness stdout is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "harness stdout is not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+fn record_protocol_event(
+    facts: &mut ProtocolFacts,
+    harness: HarnessKind,
+    identity_pointer: Option<&str>,
+    event: &serde_json::Value,
+    markers: &[(String, FailureMarker)],
+    now: u64,
+) {
+    record_event_failure_markers(harness, event, markers, &mut facts.failure_markers);
+    if rate_limit_event_is_blocking(event) {
+        facts.failure_markers.insert(FailureMarker::RateLimited);
+        let retry_after = retry_after_for_blocking_event(event, now);
+        facts.rate_limit_retry_after_secs = facts
+            .rate_limit_retry_after_secs
+            .into_iter()
+            .chain(retry_after)
+            .max();
+    }
+
+    match harness {
+        HarnessKind::Codex => {
+            if event.get("type").and_then(serde_json::Value::as_str) == Some("thread.started") {
+                if let Some(thread_id) = event.get("thread_id").and_then(serde_json::Value::as_str)
+                {
+                    facts.codex_thread_ids.insert(thread_id.to_owned());
+                }
+            }
+        }
+        HarnessKind::Claude => {
+            if event.get("type").and_then(serde_json::Value::as_str) == Some("assistant")
+                && event
+                    .get("parent_tool_use_id")
+                    .map_or(true, serde_json::Value::is_null)
+            {
+                facts.claude_main_event_seen = true;
+                let Some(candidate) = event.pointer("/message/model").and_then(|v| v.as_str())
+                else {
+                    facts.claude_identity_invalid = true;
+                    return;
+                };
+                if facts
+                    .claude_model
+                    .as_deref()
+                    .is_some_and(|previous| previous != candidate)
+                {
+                    facts.claude_identity_invalid = true;
+                } else {
+                    facts.claude_model = Some(candidate.to_owned());
+                }
+            }
+        }
+        HarnessKind::Agy => {
+            if facts.generic_model.is_none() {
+                facts.generic_model =
+                    identity_pointer.and_then(|pointer| generic_model_from_event(event, pointer));
+            }
+        }
+    }
+}
+
+fn generic_model_from_event(event: &serde_json::Value, identity_pointer: &str) -> Option<String> {
+    let (event_type, pointer) = identity_pointer
+        .split_once(':')
+        .map_or((None, identity_pointer), |(event, pointer)| {
+            (Some(event), pointer)
+        });
+    if event_type
+        .is_some_and(|kind| event.get("type").and_then(serde_json::Value::as_str) != Some(kind))
+    {
+        return None;
+    }
+    let value = event.pointer(pointer)?;
+    value.as_str().map(str::to_owned).or_else(|| {
+        let object = value.as_object()?;
+        (object.len() == 1)
+            .then(|| object.keys().next().cloned())
+            .flatten()
+    })
+}
+
+fn observed_model_from_protocol(
+    harness: HarnessKind,
+    identity_pointer: &str,
+    facts: &ProtocolFacts,
+    stdout_path: &str,
+    payload_path: &str,
+) -> Option<AgentModel> {
+    let model = match harness {
+        HarnessKind::Codex => {
+            if identity_pointer != "codex-rollout:turn_context.payload.model"
+                || facts.codex_thread_ids.len() != 1
+            {
+                return None;
+            }
+            let thread_id = facts.codex_thread_ids.iter().next()?;
+            return model_from_codex_rollout_thread(thread_id, stdout_path, payload_path);
+        }
+        HarnessKind::Claude => {
+            if identity_pointer != "assistant:/message/model"
+                || !facts.claude_main_event_seen
+                || facts.claude_identity_invalid
+            {
+                return None;
+            }
+            facts.claude_model.clone()?
+        }
+        HarnessKind::Agy => facts.generic_model.clone()?,
+    };
+    Some(AgentModel {
+        harness: harness_name(harness).into(),
+        model,
+    })
+}
+
+fn model_from_codex_rollout_thread(
+    thread_id: &str,
+    stdout_path: &str,
+    payload_path: &str,
+) -> Option<AgentModel> {
+    let job_home = Path::new(payload_path).parent()?;
+    let runtime_dir = Path::new(stdout_path).parent()?;
+    let launch_path = runtime_dir.join("launch.json");
+    let launch: serde_json::Value =
+        serde_json::from_slice(&read_small(launch_path.to_string_lossy().as_ref()).ok()?).ok()?;
+    let launch_environment = launch.get("env")?.as_object()?;
+    let codex_home = match launch_environment
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("CODEX_HOME"))
+    {
+        Some((_, serde_json::Value::String(value))) if !value.is_empty() => PathBuf::from(value),
+        Some(_) => return None,
+        None => job_home.join(".codex"),
+    };
+    let sessions = codex_home.join("sessions");
+    let mut matching = Vec::new();
+    collect_rollout_paths(&sessions, thread_id, &mut matching).ok()?;
+    if matching.len() != 1 {
+        return None;
+    }
+    let model = model_from_rollout_lines(&matching[0])?;
+    Some(AgentModel {
+        harness: "codex".into(),
+        model,
+    })
+}
+
+fn model_from_rollout_lines(path: &Path) -> Option<String> {
+    let file = open_protocol_stream(path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut model: Option<String> = None;
+    loop {
+        line.clear();
+        if !read_bounded_line(&mut reader, &mut line, HARNESS_JSONL_LINE_LIMIT).ok()? {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("turn_context") {
+            continue;
+        }
+        let candidate = event.pointer("/payload/model")?.as_str()?.to_owned();
+        if model
+            .as_deref()
+            .is_some_and(|previous| previous != candidate)
+        {
+            return None;
+        }
+        model = Some(candidate);
+    }
+    model
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<bool> {
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let length = newline.map_or(available.len(), |index| index + 1);
+        if line.len().saturating_add(length) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSONL line exceeds 16 MiB",
+            ));
+        }
+        line.extend_from_slice(&available[..length]);
+        reader.consume(length);
+        if newline.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+fn collect_rollout_paths(
+    directory: &Path,
+    thread_id: &str,
+    matching: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    let suffix = format!("-{thread_id}.jsonl");
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_rollout_paths(&entry.path(), thread_id, matching)?;
+        } else if file_type.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("rollout-") && name.ends_with(&suffix) {
+                matching.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_observed_model(observed: AgentModel, aliases: &[(String, String)]) -> AgentModel {
+    let selected = aliases
+        .iter()
+        .find(|(_, alias)| alias == &observed.model)
+        .map(|(selected, _)| selected.clone())
+        .unwrap_or(observed.model);
+    AgentModel {
+        model: selected,
+        ..observed
+    }
+}
+
+fn parse_failure_markers(
+    harness: HarnessKind,
+    stdout: &[u8],
+    stderr: &[u8],
+    markers: &[(String, FailureMarker)],
+) -> BTreeSet<FailureMarker> {
+    let diagnostic = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let mut failures = BTreeSet::new();
+    for (needle, marker) in markers {
+        if diagnostic_marker_matches(&diagnostic, needle) {
+            failures.insert(*marker);
+        }
+    }
+    for event in parse_json_lines(stdout) {
+        record_event_failure_markers(harness, &event, markers, &mut failures);
+    }
+    failures
+}
+
+fn record_event_failure_markers(
+    harness: HarnessKind,
+    event: &serde_json::Value,
+    markers: &[(String, FailureMarker)],
+    failures: &mut BTreeSet<FailureMarker>,
+) {
+    if rate_limit_event_is_blocking(event) {
+        failures.insert(FailureMarker::RateLimited);
+    }
+    for error_text in structured_error_texts(harness, event) {
+        let diagnostic = error_text.to_ascii_lowercase();
+        for (needle, marker) in markers {
+            if diagnostic_marker_matches(&diagnostic, needle) {
+                failures.insert(*marker);
+            }
+        }
+    }
+}
+
+fn structured_error_texts(harness: HarnessKind, event: &serde_json::Value) -> Vec<String> {
+    match harness {
+        HarnessKind::Codex => {
+            let item = event.get("item");
+            if event.get("type").and_then(serde_json::Value::as_str) != Some("item.completed")
+                || item
+                    .and_then(|item| item.get("type"))
+                    .and_then(serde_json::Value::as_str)
+                    != Some("error")
+            {
+                return Vec::new();
+            }
+            item.into_iter()
+                .flat_map(|item| [item.get("message"), item.pointer("/error/code")])
+                .flatten()
+                .filter_map(json_value_as_error_text)
+                .collect()
+        }
+        HarnessKind::Claude => {
+            if event.get("type").and_then(serde_json::Value::as_str) != Some("result")
+                || event.get("is_error").and_then(serde_json::Value::as_bool) != Some(true)
+            {
+                return Vec::new();
+            }
+            [
+                event.get("api_error_status"),
+                event.get("stop_reason"),
+                event.get("terminal_reason"),
+                event.get("result"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(json_value_as_error_text)
+            .collect()
+        }
+        HarnessKind::Agy => Vec::new(),
+    }
+}
+
+fn json_value_as_error_text(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_i64().map(|number| number.to_string()))
+}
+
+fn diagnostic_marker_matches(diagnostic: &str, marker: &str) -> bool {
+    let marker = marker.to_ascii_lowercase();
+    if marker.is_empty() {
+        return false;
+    }
+    if marker.chars().all(|character| character.is_ascii_digit()) {
+        return diagnostic.match_indices(&marker).any(|(start, _)| {
+            let end = start + marker.len();
+            !diagnostic[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric())
+                && !diagnostic[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|character| character.is_ascii_alphanumeric())
+        });
+    }
+    diagnostic.contains(&marker)
+}
+
+fn rate_limit_event_is_blocking(event: &serde_json::Value) -> bool {
+    if event.get("type").and_then(serde_json::Value::as_str) != Some("rate_limit_event") {
+        return false;
+    }
+    let status = event
+        .pointer("/rate_limit_info/status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !status.is_empty() && !matches!(status.as_str(), "allowed" | "allowed_warning")
+}
+
+#[cfg(test)]
+fn parse_retry_after_at(stdout: &[u8], now: u64) -> Option<u64> {
+    parse_json_lines(stdout)
+        .into_iter()
+        .filter(rate_limit_event_is_blocking)
+        .filter_map(|event| retry_after_for_blocking_event(&event, now))
+        .max()
+}
+
+fn retry_after_for_blocking_event(event: &serde_json::Value, now: u64) -> Option<u64> {
+    let info = event.get("rate_limit_info")?;
+    let mut exhausted_resets = info
+        .get("unifiedWindows")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flat_map(serde_json::Map::iter)
+        .filter_map(|(_, window)| {
+            let utilization = window.get("utilization")?.as_f64()?;
+            (utilization >= 1.0)
+                .then(|| window.get("resetsAt").and_then(json_number_as_u64))
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    if let Some(resets_at) = exhausted_resets.drain(..).max() {
+        return Some(resets_at.saturating_sub(now));
+    }
+
+    let rate_limit_type = info
+        .get("rateLimitType")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let matching_window = match rate_limit_type {
+        "five_hour" => info.pointer("/unifiedWindows/five_hour/resetsAt"),
+        "seven_day" => info.pointer("/unifiedWindows/seven_day/resetsAt"),
+        _ => None,
+    }
+    .and_then(json_number_as_u64);
+    let resets_at =
+        matching_window.or_else(|| info.get("resetsAt").and_then(json_number_as_u64))?;
+    Some(resets_at.saturating_sub(now))
+}
+
+fn json_number_as_u64(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64()
+}
+
+fn parse_json_lines(bytes: &[u8]) -> Vec<serde_json::Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+fn read_small(path: &str) -> std::io::Result<Vec<u8>> {
+    crate::envelope_io::read_limited_nofollow(Path::new(path), 4 * 1024 * 1024)
+}
+
+fn minimal_discovery_environment(
+    configured_environment: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut filtered = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    let mut seen = BTreeMap::<String, String>::new();
+    // Preserve caller-configured machine and application keys. Only per-job managed keys are
+    // removed here; raw ambient variables must be filtered by the caller before this boundary.
+    for (key, value) in configured_environment {
+        let normalized = key.to_ascii_lowercase();
+        #[cfg(feature = "test-support")]
+        if normalized.starts_with("thala_fake_") {
+            let canonical = normalized.to_ascii_uppercase();
+            filtered.entry(canonical).or_insert(value);
+            continue;
+        }
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            continue;
+        }
+        let canonical = match normalized.as_str() {
+            "path" => Some("PATH".to_owned()),
+            "systemroot" => Some("SystemRoot".to_owned()),
+            "temp" => Some("TEMP".to_owned()),
+            "home" | "userprofile" | "windir" | "comspec" | "pathext" | "tmp" | "appdata"
+            | "localappdata" => None,
+            _ => Some(key.clone()),
+        };
+        let Some(canonical) = canonical else {
+            continue;
+        };
+        if ambiguous.contains(&normalized) {
+            continue;
+        }
+        if let Some(previous) = seen.remove(&normalized) {
+            filtered.remove(&previous);
+            ambiguous.insert(normalized);
+            continue;
+        }
+        filtered.insert(canonical.clone(), value);
+        seen.insert(normalized, canonical);
+    }
+    filtered
+}
+
+pub(crate) fn empty_discovery(harness: HarnessKind) -> DiscoveryRecord {
+    DiscoveryRecord {
+        harness,
+        cli_present: false,
+        version: None,
+        available_models: Vec::new(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: SkillSupport::Unknown,
+        signals: BTreeSet::new(),
+        observed_unix: now_unix(),
+        login_failure_valid_until_unix: None,
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+fn parse_harness_name(value: &str) -> Option<HarnessKind> {
+    match value {
+        "codex" => Some(HarnessKind::Codex),
+        "claude" => Some(HarnessKind::Claude),
+        "agy" => Some(HarnessKind::Agy),
+        _ => None,
+    }
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn s11_12_scoped_runner_rejects_argv_outside_the_table() {
+        let runner = ScopedCommandRunner::new(
+            HarnessKind::Codex,
+            "THALA_CODEX_BIN".into(),
+            None,
+            BTreeSet::from([vec!["--version".into()]]),
+            BTreeMap::new(),
+            "unused-home".into(),
+            BTreeMap::new(),
+        );
+        let outcome = runner.run("THALA_CODEX_BIN", &["--help".into()], &BTreeMap::new(), 1);
+
+        assert_eq!(outcome.exit_code, None);
+        assert!(!outcome.not_found);
+        assert_eq!(
+            outcome.stderr,
+            b"discovery command is outside the harness table"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_cmd_shim_with_spaces_executes_version_query() {
+        let directory = tempfile::tempdir().unwrap();
+        let tools = directory.path().join("tools with spaces");
+        fs::create_dir_all(&tools).unwrap();
+        let shim = tools.join("codex.cmd");
+        fs::write(
+            &shim,
+            "@echo off\r\necho codex shim version 1.2.3\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
+
+        let outcome = run_discovery_process(
+            &shim.to_string_lossy(),
+            &["--version".into()],
+            &environment,
+            5,
+        );
+
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "shim stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("codex shim version 1.2.3"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_cmd_shim_rejects_shell_metacharacters() {
+        let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
+
+        for (executable, arguments) in [
+            (r"C:\Tools\codex&shim.cmd", vec!["--version".into()]),
+            (r"C:\Tools\codex.cmd", vec!["--version|whoami".into()]),
+        ] {
+            assert_eq!(
+                windows_command_program(executable, &arguments, &environment)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_cmd_program_path_uses_backslashes_only() {
+        let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
+        let (program, _arguments) =
+            windows_command_program(r"C:\Tools\codex.cmd", &["--version".into()], &environment)
+                .unwrap();
+
+        assert_eq!(program, r"C:\Windows\System32\cmd.exe");
+        assert!(!program.contains('/'), "cmd.exe path was {program}");
+    }
+
+    #[test]
+    fn c5_codex_identity_uses_one_thread_bound_rollout_and_ignores_payload_model() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("job-home");
+        let sessions = home.join(".codex/sessions/2026/10/12");
+        fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-test-wp8-thread-1.jsonl");
+        fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n",
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n"
+            ),
+        )
+        .unwrap();
+        let stdout = b"{\"type\":\"thread.started\",\"thread_id\":\"wp8-thread-1\"}\n";
+        let payload =
+            b"{\"observed_agent_model\":{\"harness\":\"codex\",\"model\":\"payload-spoof\"}}";
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(directory.path(), &home, stdout, payload);
+
+        let collected = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            collected.observed_agent_model,
+            Some(thala_domain::authorization::AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            })
+        );
+
+        fs::write(
+            &rollout,
+            concat!(
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-astra\"}}\n",
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            collect_for_harness(
+                HarnessKind::Codex,
+                Some("codex-rollout:turn_context.payload.model"),
+                &[],
+                &[],
+                &stdout_path,
+                &stderr_path,
+                &payload_path,
+            )
+            .observed_agent_model,
+            None,
+            "conflicting rollout model identity must fail closed"
+        );
+
+        fs::write(
+            &rollout,
+            b"{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n",
+        )
+        .unwrap();
+        let duplicate = sessions.join("rollout-duplicate-wp8-thread-1.jsonl");
+        fs::write(&duplicate, fs::read(&rollout).unwrap()).unwrap();
+        assert_eq!(
+            collect_for_harness(
+                HarnessKind::Codex,
+                Some("codex-rollout:turn_context.payload.model"),
+                &[],
+                &[],
+                &stdout_path,
+                &stderr_path,
+                &payload_path,
+            )
+            .observed_agent_model,
+            None,
+            "multiple matching rollout files must fail closed"
+        );
+        fs::remove_file(&duplicate).unwrap();
+
+        let missing_thread_id = b"{\"type\":\"thread.started\"}\n";
+        fs::write(&stdout_path, missing_thread_id).unwrap();
+        assert_eq!(
+            collect_for_harness(
+                HarnessKind::Codex,
+                Some("codex-rollout:turn_context.payload.model"),
+                &[],
+                &[],
+                &stdout_path,
+                &stderr_path,
+                &payload_path,
+            )
+            .observed_agent_model,
+            None,
+            "thread.started without an id must fail closed"
+        );
+        fs::write(&stdout_path, stdout).unwrap();
+
+        fs::remove_file(&rollout).unwrap();
+        assert_eq!(
+            collect_for_harness(
+                HarnessKind::Codex,
+                Some("codex-rollout:turn_context.payload.model"),
+                &[],
+                &[],
+                &stdout_path,
+                &stderr_path,
+                &payload_path,
+            )
+            .observed_agent_model,
+            None,
+            "a missing rollout must not fall back to the payload"
+        );
+    }
+
+    #[test]
+    fn c5_claude_identity_ignores_subagent_and_rejects_conflicting_main_models() {
+        let stdout = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"configured\"}\n",
+            "{\"type\":\"assistant\",\"parent_tool_use_id\":\"toolu_child\",\"message\":{\"model\":\"claude-sonnet-4-6\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-haiku-5-5\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\"}}\n"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(directory.path(), directory.path(), stdout.as_bytes(), b"{}");
+
+        let collected = collect_for_harness(
+            HarnessKind::Claude,
+            Some("assistant:/message/model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(collected.observed_agent_model, None);
+    }
+
+    #[test]
+    fn c5_observed_model_alias_normalizes_to_the_declared_model() {
+        let observed = AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-observed-alias".into(),
+        };
+        let aliases = vec![(
+            "claude-haiku-5-5".to_owned(),
+            "claude-haiku-observed-alias".to_owned(),
+        )];
+
+        let normalized = normalize_observed_model(observed, &aliases);
+
+        assert_eq!(normalized.model, "claude-haiku-5-5");
+        assert_ne!(normalized.model, "claude-haiku-observed-alias");
+    }
+
+    fn padded_json_line(total_len: usize, prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+        assert!(total_len >= prefix.len() + suffix.len());
+        let padding_len = total_len - prefix.len() - suffix.len();
+        let mut line = Vec::with_capacity(total_len);
+        line.extend_from_slice(prefix);
+        line.resize(line.len() + padding_len, b'x');
+        line.extend_from_slice(suffix);
+        line
+    }
+
+    #[test]
+    fn c5_codex_rollout_streams_launch_home_with_a_per_line_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("runtime");
+        let job_home = directory.path().join("job-home");
+        let codex_home = directory.path().join("configured-codex-home");
+        let rollout_dir = codex_home.join("sessions/2026/10/12");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&job_home).unwrap();
+        fs::create_dir_all(&rollout_dir).unwrap();
+        fs::write(
+            runtime.join("launch.json"),
+            serde_json::json!({
+                "env": {"CODEX_HOME": codex_home.to_string_lossy()}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rollout = rollout_dir.join("rollout-test-large-thread.jsonl");
+        let mut contents = b"{\"type\":\"note\",\"text\":\"".to_vec();
+        contents.extend(std::iter::repeat_n(b'x', 5 * 1024 * 1024));
+        contents.extend_from_slice(
+            b"\"}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}\n",
+        );
+        fs::write(&rollout, contents).unwrap();
+        let stdout = b"{\"type\":\"thread.started\",\"thread_id\":\"large-thread\"}\n";
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(&runtime, &job_home, stdout, b"{}");
+
+        let collected = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            collected.observed_agent_model,
+            Some(AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            })
+        );
+
+        const LINE_LIMIT: usize = 16 * 1024 * 1024;
+        let turn_context_prefix =
+            br#"{"type":"turn_context","payload":{"model":"gpt-6-luna","padding":""#;
+        let turn_context_suffix = b"\"}}";
+        fs::write(
+            &rollout,
+            padded_json_line(LINE_LIMIT + 1, turn_context_prefix, turn_context_suffix),
+        )
+        .unwrap();
+        let oversized_line = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(oversized_line.observed_agent_model, None);
+
+        fs::write(
+            &rollout,
+            padded_json_line(LINE_LIMIT - 1, turn_context_prefix, turn_context_suffix),
+        )
+        .unwrap();
+        let within_limit = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            within_limit.observed_agent_model,
+            Some(AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn c5_claude_stdout_jsonl_line_limit_rejects_over_and_accepts_under_limit() {
+        const LINE_LIMIT: usize = 16 * 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(directory.path(), directory.path(), b"", b"{}");
+        let stdout = Path::new(&stdout_path);
+        let assistant_prefix = br#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-haiku-5-5","padding":""#;
+        let assistant_suffix = b"\"}}";
+
+        fs::write(
+            stdout,
+            padded_json_line(LINE_LIMIT + 1, assistant_prefix, assistant_suffix),
+        )
+        .unwrap();
+        let oversized = collect_for_harness(
+            HarnessKind::Claude,
+            Some("assistant:/message/model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(oversized.observed_agent_model, None);
+
+        fs::write(
+            stdout,
+            padded_json_line(LINE_LIMIT - 1, assistant_prefix, assistant_suffix),
+        )
+        .unwrap();
+        let within_limit = collect_for_harness(
+            HarnessKind::Claude,
+            Some("assistant:/message/model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            within_limit.observed_agent_model,
+            Some(AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn s7_6_success_content_does_not_trigger_failure_markers() {
+        let markers = [
+            (
+                "authentication required".into(),
+                FailureMarker::AuthRequired,
+            ),
+            ("400".into(), FailureMarker::ConfigInvalid),
+        ];
+        let claude = parse_failure_markers(
+            HarnessKind::Claude,
+            b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"text\":\"authentication required\"}]}}",
+            b"",
+            &markers,
+        );
+        assert!(!claude.contains(&FailureMarker::AuthRequired));
+
+        let codex = parse_failure_markers(
+            HarnessKind::Codex,
+            b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1400}}",
+            b"",
+            &markers,
+        );
+        assert!(!codex.contains(&FailureMarker::ConfigInvalid));
+
+        let codex_error = parse_failure_markers(
+            HarnessKind::Codex,
+            b"{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"HTTP 400\"}}",
+            b"",
+            &markers,
+        );
+        assert!(codex_error.contains(&FailureMarker::ConfigInvalid));
+
+        let claude_error = parse_failure_markers(
+            HarnessKind::Claude,
+            b"{\"type\":\"result\",\"is_error\":true,\"api_error_status\":\"authentication required\"}",
+            b"",
+            &markers,
+        );
+        assert!(claude_error.contains(&FailureMarker::AuthRequired));
+
+        let claude_success = parse_failure_markers(
+            HarnessKind::Claude,
+            b"{\"type\":\"result\",\"is_error\":false,\"api_error_status\":\"authentication required\"}",
+            b"",
+            &markers,
+        );
+        assert!(!claude_success.contains(&FailureMarker::AuthRequired));
+
+        assert!(parse_failure_markers(
+            HarnessKind::Claude,
+            b"",
+            b"authentication required",
+            &markers
+        )
+        .contains(&FailureMarker::AuthRequired));
+        assert!(
+            parse_failure_markers(HarnessKind::Codex, b"", b"HTTP 400", &markers)
+                .contains(&FailureMarker::ConfigInvalid)
+        );
+        assert!(
+            !parse_failure_markers(HarnessKind::Codex, b"", b"HTTP 1400", &markers)
+                .contains(&FailureMarker::ConfigInvalid)
+        );
+    }
+
+    #[test]
+    fn c5_retry_after_uses_only_exhausted_windows_from_blocking_events() {
+        let now = now_unix();
+        let stdout = [
+            serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":now.saturating_sub(1)}}),
+            serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"status":"blocked","resetsAt":now + 40,"unifiedWindows":{"five_hour":{"utilization":1.0,"resetsAt":now + 40},"seven_day":{"utilization":1.0,"resetsAt":now + 120}}}}),
+        ]
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let directory = tempfile::tempdir().unwrap();
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(directory.path(), directory.path(), stdout.as_bytes(), b"{}");
+
+        let collected = collect_for_harness(
+            HarnessKind::Claude,
+            Some("assistant:/message/model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert!(collected
+            .failure_markers
+            .contains(&FailureMarker::RateLimited));
+        assert_eq!(collected.rate_limit_retry_after_secs, Some(120));
+        assert_eq!(parse_retry_after_at(stdout.as_bytes(), now), Some(120));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn discovery_fake_exception_keys_survive_case_insensitive_duplicates() {
+        let filtered = minimal_discovery_environment(BTreeMap::from([
+            ("THALA_FAKE_SCENARIO".into(), "scenario-upper.json".into()),
+            ("thala_fake_scenario".into(), "scenario-lower.json".into()),
+        ]));
+        assert_eq!(
+            filtered.get("THALA_FAKE_SCENARIO").map(String::as_str),
+            Some("scenario-upper.json")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_discovery_environment_uses_only_toolchain_and_system_path_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let toolchain_dir = directory.path().join("tools");
+        fs::create_dir_all(&toolchain_dir).unwrap();
+        let interpreter = toolchain_dir.join("fake-interp");
+        fs::write(&interpreter, b"fake").unwrap();
+        let credential_home = directory.path().join("credential-home");
+        fs::create_dir_all(&credential_home).unwrap();
+        let state_dir = directory.path().join("state");
+        let environment = build_discovery_environment(
+            BTreeMap::from([("PATH".into(), "poisoned-inherited-path".into())]),
+            &BTreeMap::from([(
+                "fake-interp".into(),
+                interpreter.to_string_lossy().into_owned(),
+            )]),
+            &credential_home.to_string_lossy(),
+            &state_dir.to_string_lossy(),
+        )
+        .unwrap();
+        let path = environment.get("PATH").unwrap();
+        let entries = path
+            .split(':')
+            .map(Path::new)
+            .map(|entry| entry.canonicalize().unwrap())
+            .collect::<Vec<_>>();
+        assert!(entries.contains(&toolchain_dir.canonicalize().unwrap()));
+        assert!(entries.contains(&PathBuf::from("/usr/bin").canonicalize().unwrap()));
+        assert!(entries.contains(&PathBuf::from("/bin").canonicalize().unwrap()));
+        assert!(!path.contains("poisoned-inherited-path"));
+        assert_eq!(
+            environment.get("HOME"),
+            Some(&credential_home.to_string_lossy().into_owned())
+        );
+        assert_eq!(environment.get("USERPROFILE"), environment.get("HOME"));
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn linux_discovery_missing_shim_interpreter_marks_cli_absent_with_detail() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let shim = directory.path().join("codex");
+        fs::write(&shim, b"#!/usr/bin/env fake-interp\n").unwrap();
+        let mut permissions = fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&shim, permissions).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let runner = ScopedCommandRunner::new(
+            HarnessKind::Codex,
+            table.executable_env.clone(),
+            Some(shim.to_string_lossy().into_owned()),
+            table.commands.values().cloned().collect(),
+            BTreeMap::new(),
+            directory.path().to_string_lossy().into_owned(),
+            BTreeMap::new(),
+        );
+        let outcome = runner.run(
+            &table.executable_env,
+            table.commands.get(&HarnessCommandKind::Version).unwrap(),
+            &BTreeMap::new(),
+            1,
+        );
+        assert!(outcome.not_found);
+        assert_eq!(outcome.exit_code, None);
+        assert_eq!(outcome.stderr, b"missing shim interpreter: fake-interp");
+
+        let record = adapter_for(HarnessKind::Codex, false, &table)
+            .unwrap()
+            .discover(&table, &runner);
+        assert!(!record.cli_present);
+        assert_eq!(record.login, LoginState::Unknown);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_discovery_shebang_probe_stops_at_newline_or_512_bytes() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn assert_probe_finishes_before_eof(bytes: Vec<u8>) {
+            let directory = tempfile::tempdir().unwrap();
+            let shim = directory.path().join("codex-pipe");
+            let status = Command::new("/usr/bin/mkfifo")
+                .env_clear()
+                .arg(&shim)
+                .status()
+                .unwrap();
+            assert!(status.success());
+
+            let (writer_ready, writer_ready_rx) = mpsc::channel();
+            let (release_writer, release_writer_rx) = mpsc::channel();
+            let writer_path = shim.clone();
+            let writer = thread::spawn(move || {
+                let mut pipe = OpenOptions::new().write(true).open(writer_path).unwrap();
+                pipe.write_all(&bytes).unwrap();
+                writer_ready.send(()).unwrap();
+                release_writer_rx.recv().unwrap();
+            });
+
+            let (probe_done, probe_done_rx) = mpsc::channel();
+            let probe_path = shim.to_string_lossy().into_owned();
+            let probe = thread::spawn(move || {
+                let result = missing_shim_interpreter(&probe_path, &BTreeMap::new());
+                probe_done.send(result).unwrap();
+            });
+            writer_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let finished_before_eof = probe_done_rx.recv_timeout(Duration::from_millis(500)).ok();
+            release_writer.send(()).unwrap();
+            let eventual = finished_before_eof
+                .clone()
+                .or_else(|| probe_done_rx.recv_timeout(Duration::from_secs(5)).ok())
+                .unwrap();
+            writer.join().unwrap();
+            probe.join().unwrap();
+
+            assert!(
+                finished_before_eof.is_some(),
+                "shebang inspection waited for EOF instead of stopping at the line boundary"
+            );
+            assert_eq!(eventual.as_deref(), Some("missing"));
+        }
+
+        assert_probe_finishes_before_eof(b"#!/usr/bin/env missing\ntrailing content".to_vec());
+        let mut unterminated = b"#!/usr/bin/env missing".to_vec();
+        unterminated.resize(512, b' ');
+        assert_probe_finishes_before_eof(unterminated);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn linux_discovery_rejects_versioned_tool_alias_missing_from_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let shim = directory.path().join("codex");
+        let versioned_interpreter = directory.path().join("node-wp8-v22");
+        fs::write(&shim, b"#!/usr/bin/env node-wp8\n").unwrap();
+        fs::write(&versioned_interpreter, b"fake interpreter").unwrap();
+        let mut permissions = fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o700);
+        fs::set_permissions(&shim, permissions).unwrap();
+        let table = crate::agents::load_harness_command_table(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness/codex.json"
+        ))
+        .unwrap();
+        let runner = ScopedCommandRunner::new(
+            HarnessKind::Codex,
+            table.executable_env.clone(),
+            Some(shim.to_string_lossy().into_owned()),
+            table.commands.values().cloned().collect(),
+            BTreeMap::new(),
+            directory.path().to_string_lossy().into_owned(),
+            BTreeMap::from([(
+                "node-wp8".into(),
+                versioned_interpreter.to_string_lossy().into_owned(),
+            )]),
+        );
+
+        let outcome = runner.run(
+            &table.executable_env,
+            table.commands.get(&HarnessCommandKind::Version).unwrap(),
+            &BTreeMap::new(),
+            1,
+        );
+        assert!(outcome.not_found);
+        assert_eq!(outcome.stderr, b"missing shim interpreter: node-wp8");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn linux_c5_fake_harness_rollout_is_thread_bound_and_fail_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let job_home = directory.path().join("job-home");
+        let codex_home = job_home.join(".codex");
+        fs::create_dir_all(&job_home).unwrap();
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::write(
+            directory.path().join("launch.json"),
+            serde_json::json!({
+                "env": {"CODEX_HOME": codex_home.to_string_lossy()}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let scenario_path = directory.path().join("scenario.json");
+        let payload_path = job_home.join("payload.json");
+        fs::write(
+            &payload_path,
+            br#"{"observed_agent_model":{"harness":"codex","model":"payload-spoof"}}"#,
+        )
+        .unwrap();
+        let current = Path::new("/proc/self/exe").canonicalize().unwrap();
+        let fake = current
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("thala-fake-harness");
+        assert!(fake.is_file(), "fake harness binary is missing");
+        let environment = BTreeMap::from([
+            ("HOME".into(), job_home.to_string_lossy().into_owned()),
+            (
+                "USERPROFILE".into(),
+                job_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "CODEX_HOME".into(),
+                codex_home.to_string_lossy().into_owned(),
+            ),
+            ("THALA_FAKE_AS".into(), "codex".into()),
+            (
+                "THALA_FAKE_SCENARIO".into(),
+                scenario_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let argv = [
+            "exec",
+            "--json",
+            "-m",
+            "gpt-6-luna",
+            "--skip-git-repo-check",
+            "fixture prompt",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let run = |scenario: serde_json::Value| {
+            fs::write(&scenario_path, scenario.to_string()).unwrap();
+            let outcome = run_discovery_process(&fake.to_string_lossy(), &argv, &environment, 5);
+            assert_eq!(
+                outcome.exit_code,
+                Some(0),
+                "fake harness failed: {outcome:?}"
+            );
+            let stdout_path = directory.path().join("stdout.jsonl");
+            let stderr_path = directory.path().join("stderr.log");
+            fs::write(&stdout_path, &outcome.stdout).unwrap();
+            fs::write(&stderr_path, &outcome.stderr).unwrap();
+            collect_for_harness(
+                HarnessKind::Codex,
+                Some("codex-rollout:turn_context.payload.model"),
+                &[],
+                &[],
+                &stdout_path.to_string_lossy(),
+                &stderr_path.to_string_lossy(),
+                &payload_path.to_string_lossy(),
+            )
+        };
+
+        let observed = run(serde_json::json!({
+            "codex_thread_id":"wp8-fake-thread",
+            "codex_rollout_models":["gpt-6-luna"],
+            "paid_call":false
+        }));
+        assert_eq!(
+            observed
+                .observed_agent_model
+                .as_ref()
+                .map(|model| model.model.as_str()),
+            Some("gpt-6-luna")
+        );
+
+        let conflicting = run(serde_json::json!({
+            "codex_thread_id":"wp8-fake-thread",
+            "codex_rollout_models":["gpt-6-astra","gpt-6-luna"],
+            "paid_call":false
+        }));
+        assert_eq!(conflicting.observed_agent_model, None);
+
+        let duplicate = run(serde_json::json!({
+            "codex_thread_id":"wp8-fake-thread",
+            "codex_rollout_models":["gpt-6-luna"],
+            "codex_rollout_duplicate":true,
+            "paid_call":false
+        }));
+        assert_eq!(duplicate.observed_agent_model, None);
+
+        fs::remove_dir_all(job_home.join(".codex/sessions")).unwrap();
+        let missing = run(serde_json::json!({
+            "codex_thread_id":"wp8-fake-thread",
+            "codex_rollout_missing":true,
+            "paid_call":false
+        }));
+        assert_eq!(missing.observed_agent_model, None);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn linux_discovery_timeout_bounds_pipe_readers_after_parent_exits() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = Path::new("/proc/self/exe").canonicalize().unwrap();
+        let fake = current
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("thala-fake-harness");
+        assert!(
+            fake.is_file(),
+            "fake harness binary is missing: {}",
+            fake.display()
+        );
+        let scenario_path = directory.path().join("scenario.json");
+        let child_pid_path = directory.path().join("inherited-pipe-child.pid");
+        let release_path = directory.path().join("release-inherited-pipe-child");
+        fs::write(
+            &scenario_path,
+            serde_json::json!({
+                "spawn_inherited_pipe_child_secs": 30,
+                "inherited_pipe_child_pid_file": child_pid_path,
+                "inherited_pipe_child_release_file": release_path
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let environment = BTreeMap::from([
+            ("THALA_FAKE_AS".into(), "codex".into()),
+            (
+                "THALA_FAKE_SCENARIO".into(),
+                scenario_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let runner = ScopedCommandRunner::new(
+            HarnessKind::Codex,
+            "THALA_CODEX_BIN".into(),
+            Some(fake.to_string_lossy().into_owned()),
+            BTreeSet::from([vec!["--version".into()]]),
+            environment,
+            directory.path().join("home").to_string_lossy().into_owned(),
+            BTreeMap::new(),
+        );
+        let (sender, receiver) = mpsc::channel();
+        let runner_thread = thread::spawn(move || {
+            let outcome = runner.run(
+                "THALA_CODEX_BIN",
+                &["--version".into()],
+                &BTreeMap::new(),
+                1,
+            );
+            let _ = sender.send(outcome);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child_pid_path.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            child_pid_path.is_file(),
+            "fake harness did not create inherited-pipe child"
+        );
+        let finished = receiver.recv_timeout(Duration::from_secs(3));
+        if finished.is_err() {
+            fs::write(&release_path, b"release").unwrap();
+        }
+        runner_thread.join().unwrap();
+        assert!(
+            finished.is_ok(),
+            "discovery output readers outlived their command deadline"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn linux_discovery_timeout_kills_setsid_pipe_holders_and_reclaims_readers() {
+        fn process_is_running(pid: u32) -> bool {
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            stat.rsplit_once(") ")
+                .and_then(|(_, fields)| fields.chars().next())
+                .is_some_and(|state| state != 'Z' && state != 'X')
+        }
+
+        fn reader_thread_count() -> usize {
+            fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|task| {
+                    fs::read_to_string(task.path().join("comm")).is_ok_and(|name| {
+                        name.trim() == "thala-out-reader" || name.trim() == "thala-err-reader"
+                    })
+                })
+                .count()
+        }
+
+        fn wait_until(deadline: Instant, mut condition: impl FnMut() -> bool) -> bool {
+            while Instant::now() < deadline {
+                if condition() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            condition()
+        }
+
+        fn kill_test_process(pid: u32) {
+            let mut cleanup = Command::new("/bin/kill")
+                .args(["-KILL", &pid.to_string()])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if cleanup.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = cleanup.kill();
+            let _ = cleanup.try_wait();
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut process_was_stopped = true;
+        let mut readers_were_reclaimed = true;
+        for attempt in 0..2 {
+            let pid_path = directory.path().join(format!("detached-{attempt}.pid"));
+            let environment = BTreeMap::from([(
+                "THALA_TEST_CHILD_PID_FILE".into(),
+                pid_path.to_string_lossy().into_owned(),
+            )]);
+            let argv = [
+                "-c".into(),
+                "/usr/bin/setsid /bin/sh -c 'echo $$ > \"$THALA_TEST_CHILD_PID_FILE\"; exec /bin/sleep 30' & exit 0".into(),
+            ];
+            let outcome = run_discovery_process("/bin/sh", &argv, &environment, 1);
+            assert_eq!(outcome.exit_code, None, "the inherited pipe must time out");
+
+            let pid_deadline = Instant::now() + Duration::from_secs(1);
+            while !pid_path.is_file() && Instant::now() < pid_deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let pid = fs::read_to_string(&pid_path)
+                .expect("detached helper must publish its pid")
+                .trim()
+                .parse::<u32>()
+                .unwrap();
+            let stopped = wait_until(Instant::now() + Duration::from_millis(500), || {
+                !process_is_running(pid)
+            });
+            let readers = wait_until(Instant::now() + Duration::from_millis(500), || {
+                reader_thread_count() == 0
+            });
+            process_was_stopped &= stopped;
+            readers_were_reclaimed &= readers;
+            if !stopped {
+                kill_test_process(pid);
+            }
+            let _ = wait_until(Instant::now() + Duration::from_millis(500), || {
+                reader_thread_count() == 0
+            });
+        }
+
+        assert!(
+            process_was_stopped,
+            "timed-out discovery left a new-session descendant running"
+        );
+        assert!(
+            readers_were_reclaimed,
+            "timed-out discovery left output-reader threads behind"
+        );
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    #[test]
+    fn windows_discovery_timeout_terminates_immediate_job_descendant_and_joins_readers() {
+        fn tasklist_reports_process(pid: u32) -> bool {
+            let mut command = Command::new(r"C:\Windows\System32\tasklist.exe");
+            command
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .env_clear()
+                .env("SystemRoot", r"C:\Windows")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let Ok(mut child) = command.spawn() else {
+                return false;
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.try_wait();
+                        return false;
+                    }
+                }
+            }
+            let Ok(output) = child.wait_with_output() else {
+                return false;
+            };
+            String::from_utf8_lossy(&output.stdout).contains(&format!(",\"{pid}\","))
+        }
+
+        fn wait_for_process_exit(pid: u32) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if !tasklist_reports_process(pid) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            !tasklist_reports_process(pid)
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let current = crate::platform::windows_job::current_executable_path().unwrap();
+        let fake = current
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("thala-fake-harness.exe");
+        assert!(
+            fake.is_file(),
+            "fake harness binary is missing: {}",
+            fake.display()
+        );
+        let scenario_path = directory.path().join("scenario.json");
+        let child_pid_path = directory.path().join("inherited-pipe-child.pid");
+        let release_path = directory.path().join("release-inherited-pipe-child");
+        fs::write(
+            &scenario_path,
+            serde_json::json!({
+                "spawn_inherited_pipe_child_secs": 30,
+                "inherited_pipe_child_immediately": true,
+                "inherited_pipe_child_pid_file": child_pid_path,
+                "inherited_pipe_child_release_file": release_path
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let environment = BTreeMap::from([
+            ("THALA_FAKE_AS".into(), "codex".into()),
+            (
+                "THALA_FAKE_SCENARIO".into(),
+                scenario_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let outcome = run_discovery_process(
+            &fake.to_string_lossy(),
+            &["--version".into()],
+            &environment,
+            1,
+        );
+        assert_eq!(outcome.exit_code, None, "the inherited pipe must time out");
+        assert!(
+            String::from_utf8_lossy(&outcome.stdout).contains("codex fake 0.1.0"),
+            "the output reader must reach EOF and return captured stdout within the cleanup bound"
+        );
+        let pid = fs::read_to_string(&child_pid_path)
+            .expect("fake harness must publish its descendant pid")
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let stopped_by_runner = wait_for_process_exit(pid);
+        if !stopped_by_runner {
+            fs::write(&release_path, b"release").unwrap();
+            let _ = wait_for_process_exit(pid);
+        }
+        assert!(
+            stopped_by_runner,
+            "timed-out discovery left a Job Object descendant running after its parent exited"
+        );
+    }
+
+    fn write_collection_fixture(
+        root: &Path,
+        job_home: &Path,
+        stdout: &[u8],
+        payload: &[u8],
+    ) -> (String, String, String) {
+        fs::create_dir_all(root).unwrap();
+        fs::create_dir_all(job_home).unwrap();
+        let launch_path = root.join("launch.json");
+        if !launch_path.exists() {
+            fs::write(launch_path, br#"{"env":{}}"#).unwrap();
+        }
+        let stdout_path = root.join("stdout.log");
+        let stderr_path = root.join("stderr.log");
+        let payload_path = job_home.join("payload.json");
+        fs::write(&stdout_path, stdout).unwrap();
+        fs::write(&stderr_path, b"").unwrap();
+        fs::write(&payload_path, payload).unwrap();
+        (
+            stdout_path.to_string_lossy().into_owned(),
+            stderr_path.to_string_lossy().into_owned(),
+            payload_path.to_string_lossy().into_owned(),
+        )
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    #[test]
+    fn windows_discovery_environment_drops_case_insensitive_duplicate_keys() {
+        let filtered = minimal_discovery_environment(BTreeMap::from([
+            ("PATH".into(), "first-path".into()),
+            ("Path".into(), "second-path".into()),
+            ("SYSTEMROOT".into(), "first-root".into()),
+            ("SystemRoot".into(), "second-root".into()),
+            ("TEMP".into(), "temp".into()),
+            ("THALA_FAKE_SCENARIO".into(), "scenario.json".into()),
+            (
+                "thala_fake_scenario".into(),
+                "duplicate-scenario.json".into(),
+            ),
+        ]));
+
+        assert!(!filtered.contains_key("PATH"));
+        assert!(!filtered.contains_key("SystemRoot"));
+        assert_eq!(filtered.get("TEMP").map(String::as_str), Some("temp"));
+        assert_eq!(
+            filtered.get("THALA_FAKE_SCENARIO").map(String::as_str),
+            Some("scenario.json")
+        );
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    #[test]
+    fn windows_discovery_environment_contains_minimal_job_paths_and_fake_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let credential_home = directory.path().join("credential-home");
+        let state_dir = directory.path().join("state");
+        let system_root = directory.path().join("windows");
+        fs::create_dir_all(&credential_home).unwrap();
+        fs::create_dir_all(&system_root).unwrap();
+        let toolchain = directory.path().join("node/node.exe");
+        fs::create_dir_all(toolchain.parent().unwrap()).unwrap();
+        fs::write(&toolchain, b"fake").unwrap();
+        let environment = build_discovery_environment(
+            BTreeMap::from([
+                ("PATH".into(), "poisoned-inherited-path".into()),
+                (
+                    "SystemRoot".into(),
+                    system_root.to_string_lossy().into_owned(),
+                ),
+                ("THALA_FAKE_SCENARIO".into(), "scenario.json".into()),
+                ("thala_fake_scenario".into(), "duplicate.json".into()),
+            ]),
+            &BTreeMap::from([("node".into(), toolchain.to_string_lossy().into_owned())]),
+            &credential_home.to_string_lossy(),
+            &state_dir.to_string_lossy(),
+        )
+        .unwrap();
+        let path = environment.get("PATH").unwrap();
+        assert!(!path.contains("poisoned-inherited-path"));
+        assert!(environment.contains_key("TEMP"));
+        assert_eq!(environment.get("TEMP"), environment.get("TMP"));
+        assert_eq!(environment.get("HOME"), environment.get("USERPROFILE"));
+        assert_eq!(
+            environment.get("THALA_FAKE_SCENARIO").map(String::as_str),
+            Some("scenario.json")
+        );
+        assert!(environment
+            .get("TEMP")
+            .unwrap()
+            .starts_with(&state_dir.to_string_lossy().to_string()));
+        assert!(environment
+            .get("APPDATA")
+            .unwrap()
+            .starts_with(&credential_home.to_string_lossy().to_string()));
+        assert!(environment
+            .get("LOCALAPPDATA")
+            .unwrap()
+            .starts_with(&credential_home.to_string_lossy().to_string()));
+        assert!(!environment.get("APPDATA").unwrap().contains('/'));
+        assert!(!environment.get("LOCALAPPDATA").unwrap().contains('/'));
+    }
+
+    #[cfg(all(windows, feature = "test-support"))]
+    #[test]
+    fn windows_discovery_environment_preserves_machine_and_configured_keys_with_display_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let credential_home = directory.path().join("credential-home");
+        let state_dir = directory.path().join("state");
+        let system_root = directory.path().join("Windows");
+        let system32 = system_root.join("System32");
+        let toolchain_dir = directory.path().join("toolchain");
+        let node = toolchain_dir.join("node.exe");
+        fs::create_dir_all(&credential_home).unwrap();
+        fs::create_dir_all(&system32).unwrap();
+        fs::create_dir_all(&toolchain_dir).unwrap();
+        fs::write(&node, b"fixture").unwrap();
+
+        let machine = [
+            ("SystemDrive", "machine-drive"),
+            ("ProgramFiles", "machine-program-files"),
+            ("ProgramFiles(x86)", "machine-program-files-x86"),
+            ("ProgramW6432", "machine-program-w6432"),
+            ("ProgramData", "machine-program-data"),
+            ("CommonProgramFiles", "machine-common-files"),
+            ("CommonProgramFiles(x86)", "machine-common-files-x86"),
+            ("CommonProgramW6432", "machine-common-w6432"),
+            ("AllUsersProfile", "machine-all-users-profile"),
+            ("PROCESSOR_ARCHITECTURE", "machine-architecture"),
+            ("NUMBER_OF_PROCESSORS", "machine-processors"),
+            ("OS", "machine-os"),
+        ];
+        let mut inherited = machine
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<BTreeMap<_, _>>();
+        inherited.insert("PATH".into(), "poisoned-inherited-path".into());
+        inherited.insert(
+            "SystemRoot".into(),
+            system_root.to_string_lossy().into_owned(),
+        );
+        inherited.insert("CARGO_TARGET_DIR".into(), "configured-target-cache".into());
+        let environment = build_discovery_environment(
+            inherited,
+            &BTreeMap::from([("node".into(), node.to_string_lossy().into_owned())]),
+            &credential_home.to_string_lossy(),
+            &state_dir.to_string_lossy(),
+        )
+        .unwrap();
+
+        for (key, value) in machine {
+            assert_eq!(environment.get(key).map(String::as_str), Some(value));
+        }
+        assert_eq!(
+            environment.get("CARGO_TARGET_DIR").map(String::as_str),
+            Some("configured-target-cache")
+        );
+        assert!(!environment["PATH"].contains("poisoned-inherited-path"));
+        let entries = environment["PATH"].split(';').collect::<Vec<_>>();
+        let expected_toolchain = crate::config::canonical_windows_path_for_display(
+            &toolchain_dir.canonicalize().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries.first().copied(),
+            Some(expected_toolchain.to_string_lossy().as_ref())
+        );
+        assert!(entries.iter().all(|entry| !entry.starts_with(r"\\?\")));
+    }
+}

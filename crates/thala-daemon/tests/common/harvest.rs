@@ -22,7 +22,7 @@ use thala_domain::job::{
 };
 use thala_domain::persona::Persona;
 use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
-use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 use thala_store::connection::Connection;
 use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
@@ -37,27 +37,40 @@ pub struct CoreHarvestFixture {
 
 impl CoreHarvestFixture {
     pub fn reviewer(job_name: &str) -> Self {
-        Self::new(job_name, false, None, true, true, false, false)
+        Self::new(job_name, false, None, true, true, false, false, false)
+    }
+
+    pub fn reviewer_for_core_confirm4(job_name: &str) -> Self {
+        Self::new(job_name, false, None, true, true, false, false, true)
     }
 
     pub fn reviewer_without_expected_build(job_name: &str) -> Self {
-        Self::new(job_name, false, None, false, true, false, false)
+        Self::new(job_name, false, None, false, true, false, false, false)
     }
 
     pub fn gate(job_name: &str) -> Self {
-        Self::new(job_name, true, None, false, true, false, false)
+        Self::new(job_name, true, None, false, true, false, false, false)
     }
 
     pub fn unmeasured_gate(job_name: &str) -> Self {
-        Self::new(job_name, true, None, true, true, false, false)
+        Self::new(job_name, true, None, true, true, false, false, false)
     }
 
     pub fn measured_gate(job_name: &str, runner: GateRunnerKind) -> Self {
-        Self::new(job_name, true, Some(runner), true, true, false, false)
+        Self::new(
+            job_name,
+            true,
+            Some(runner),
+            true,
+            true,
+            false,
+            false,
+            false,
+        )
     }
 
     pub fn non_current_reviewer(job_name: &str) -> Self {
-        Self::new(job_name, false, None, true, false, false, false)
+        Self::new(job_name, false, None, true, false, false, false, false)
     }
 
     pub fn ship_candidate_gate(job_name: &str) -> Self {
@@ -68,6 +81,7 @@ impl CoreHarvestFixture {
             true,
             true,
             true,
+            false,
             false,
         )
     }
@@ -81,9 +95,11 @@ impl CoreHarvestFixture {
             true,
             false,
             true,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Fixture variants keep their setup explicit at call sites.
     fn new(
         job_name: &str,
         gate_job: bool,
@@ -92,6 +108,7 @@ impl CoreHarvestFixture {
         current: bool,
         use_ship_candidate: bool,
         ship_required_gate: bool,
+        core_confirm4: bool,
     ) -> Self {
         assert_safe_fixture_job_id(job_name);
         let runtime = TestRuntime::new().expect("isolated harvest runtime");
@@ -118,6 +135,53 @@ impl CoreHarvestFixture {
         let mut facts = ClaimFactsBuilder::development_m3()
             .accepted_candidate(&format!("tree-{job_name}"), "T0")
             .build();
+        if core_confirm4 {
+            let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+                .expect("open fixture repository")
+                .head_commit(&runtime.repo_dir)
+                .expect("read fixture HEAD")
+                .expect("fixture repository has an initial commit");
+            facts.merge_queue.current_tip = head.clone();
+            facts
+                .gate_sources
+                .values_mut()
+                .for_each(|source| *source = head.clone());
+            if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::GitTargetTip).cloned() {
+                let SnapshotBody::GitTargetTip(mut tip) = snapshot.body else {
+                    panic!("fixture target tip has the expected body");
+                };
+                tip.commit = head;
+                facts.snapshots.insert(
+                    SnapshotKind::GitTargetTip,
+                    Snapshot::new(
+                        SnapshotKind::GitTargetTip,
+                        snapshot.observed_seq,
+                        SnapshotBody::GitTargetTip(tip),
+                    )
+                    .expect("fixture Git target snapshot is valid"),
+                );
+            }
+            if let Some(plan) = facts.plan.as_mut() {
+                for stage in plan
+                    .stages
+                    .iter_mut()
+                    .filter(|stage| stage.persona != Persona::Builder)
+                {
+                    stage.required_skill_names.clear();
+                    stage.required_skill_digests.clear();
+                }
+            }
+            facts.evidence.retain(|evidence| {
+                !(evidence
+                    .criteria
+                    .iter()
+                    .any(|criterion| criterion.as_ref() == "AC-2")
+                    && matches!(
+                        evidence.verdict,
+                        thala_domain::evidence::EvidenceVerdict::Pass
+                    ))
+            });
+        }
         if ship_required_gate {
             let gate = facts
                 .gates

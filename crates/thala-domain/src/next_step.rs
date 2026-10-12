@@ -1518,6 +1518,27 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
             *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
         }
     }
+    let candidate_not_retained_jobs = facts
+        .decisions
+        .iter()
+        .filter_map(|decision| match &decision.kind {
+            DecisionKind::CandidateNotRetained { job, .. } => Some(job),
+            _ => None,
+        })
+        .filter(|job_ref| {
+            facts.jobs.iter().any(|job| {
+                job.r#ref == **job_ref
+                    && job.persona == Persona::Builder
+                    && matches!(job.state, JobState::Terminal { .. })
+            })
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for job_ref in candidate_not_retained_jobs {
+        if let Some(job) = facts.jobs.iter().find(|job| job.r#ref == job_ref) {
+            *retry_counts.entry(job.stage.clone()).or_insert(0) += 1;
+        }
+    }
 
     let mut running_current = facts
         .jobs
@@ -3152,6 +3173,7 @@ fn find_producers_inner(
     let mut ship_front_missing = false;
     let mut integration_missing = false;
     let mut integration_failed = false;
+    let mut no_candidate_builder_produced = false;
     for evaluation in evaluations {
         let Some(criterion) = facts
             .spec
@@ -3192,6 +3214,34 @@ fn find_producers_inner(
             }));
             continue;
         }
+        let git_snapshot = matches!(
+            &criterion.verification,
+            VerificationKind::GitSnapshot { .. }
+        ) || matches!(
+            plan.acceptance_mapping.get(&criterion.id),
+            Some(AcceptanceProducer::GitSnapshot(_))
+        );
+        if !git_snapshot
+            && reconciled.current_source.is_none()
+            && matches!(evaluation.verdict, CriterionVerdict::Missing)
+            && matches!(
+                facts.workflow.kind,
+                WorkflowKind::SatisfyUntilDone | WorkflowKind::CrossValidation
+            )
+        {
+            if let Some(stage) = builder_stage(plan) {
+                let producer = Producer::Stage {
+                    stage: stage.id.clone(),
+                    input: preferred_stage_input(stage),
+                    reason: stage_reason_for_facts(facts, reconciled, &stage.id),
+                };
+                if !producers.contains(&producer) {
+                    producers.push(producer);
+                }
+                no_candidate_builder_produced = true;
+                continue;
+            }
+        }
         if integration {
             match &evaluation.verdict {
                 CriterionVerdict::Failed { evidence, .. } => {
@@ -3221,13 +3271,6 @@ fn find_producers_inner(
                 CriterionVerdict::Satisfied { .. } | CriterionVerdict::Unknown(_) => {}
             }
         } else {
-            let git_snapshot = matches!(
-                &criterion.verification,
-                VerificationKind::GitSnapshot { .. }
-            ) || matches!(
-                plan.acceptance_mapping.get(&criterion.id),
-                Some(AcceptanceProducer::GitSnapshot(_))
-            );
             ship_front_missing |= !git_snapshot;
             producers.extend(producers_for_criterion(
                 facts, reconciled, plan, criterion, evaluation,
@@ -3270,12 +3313,14 @@ fn find_producers_inner(
     }
 
     let Some(source_id) = reconciled.current_source.as_ref() else {
-        let planner = planner_stage(facts);
-        producers.push(Producer::Stage {
-            stage: planner.id,
-            input: StageInput::Spec,
-            reason: ProduceReason::Initial,
-        });
+        if !no_candidate_builder_produced {
+            let planner = planner_stage(facts);
+            producers.push(Producer::Stage {
+                stage: planner.id,
+                input: StageInput::Spec,
+                reason: ProduceReason::Initial,
+            });
+        }
         return (
             producers,
             queue_event,
@@ -5028,10 +5073,33 @@ fn stage_reason_for_facts(
         Some((_, _)) | None => ProduceReason::Initial,
     };
     if matches!(fallback, ProduceReason::Initial) {
-        resync_reason_for_stage(facts, stage).unwrap_or(fallback)
+        if latest_builder_output_not_retained(facts, stage) {
+            ProduceReason::Retry
+        } else {
+            resync_reason_for_stage(facts, stage).unwrap_or(fallback)
+        }
     } else {
         fallback
     }
+}
+
+fn latest_builder_output_not_retained(facts: &ClaimFacts, stage: &StageId) -> bool {
+    let Some(latest_builder) = facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage == *stage && job.persona == Persona::Builder)
+        .max_by_key(|job| job.r#ref.attempt)
+    else {
+        return false;
+    };
+    matches!(latest_builder.state, JobState::Terminal { .. })
+        && facts.decisions.iter().any(|decision| {
+            matches!(
+                &decision.kind,
+                DecisionKind::CandidateNotRetained { job, .. }
+                    if job == &latest_builder.r#ref
+            )
+        })
 }
 
 fn resync_reason_for_stage(facts: &ClaimFacts, stage_id: &StageId) -> Option<ProduceReason> {
@@ -5993,7 +6061,9 @@ mod wp15_resource_tests {
 mod wp5_domain_rule_tests {
     use super::*;
     use crate::authorization::{AgentModel, IndependenceRequirement};
+    use crate::budget::{Budget, BudgetOwner, BudgetScope, Units};
     use crate::candidate::Lineage;
+    use crate::decision::{Decision, DecisionKind};
     use crate::digest::Digest;
     use crate::evidence::{
         Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance,
@@ -6001,8 +6071,8 @@ mod wp5_domain_rule_tests {
     use crate::gate::Gate;
     use crate::git_operation::GitOperationKind;
     use crate::ids::{
-        AcceptanceCriterionId, CommitId, EvidenceId, GateId, GateRevision, JobId, OperationId, Seq,
-        TreeId, WorkDiffId,
+        AcceptanceCriterionId, BudgetId, CommitId, DecisionId, EvidenceId, GateId, GateRevision,
+        JobId, NonEmptyString, OperationId, Seq, TreeId, WorkDiffId,
     };
     use crate::persona::Persona;
     use crate::plan::{GatePin, StageInput};
@@ -6120,6 +6190,30 @@ mod wp5_domain_rule_tests {
         facts.claim.workflow = identity.clone();
         facts.plan.as_mut().expect("development plan").workflow = identity;
         facts
+    }
+
+    fn fresh_workflow_facts(kind: WorkflowKind, params: KindParams) -> ClaimFacts {
+        let encoded = serde_json::to_value(ClaimFactsBuilder::development_m2().build()).unwrap();
+        let mut facts: ClaimFacts = serde_json::from_value(encoded).unwrap();
+        facts.workflow.kind = kind;
+        facts.workflow.params = params;
+        let identity = facts.workflow.identity();
+        facts.claim.workflow = identity.clone();
+        facts.plan.as_mut().expect("development plan").workflow = identity;
+        add_claim_budget(&mut facts);
+        facts
+    }
+
+    fn add_claim_budget(facts: &mut ClaimFacts) {
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from(format!("wp10-budget-{}", facts.claim.id)),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("fixture claim budget matches claim"),
+        );
     }
 
     fn preferred_evidence(facts: &ClaimFacts, left: &Candidate, right: &Candidate) -> Evidence {
@@ -9543,5 +9637,234 @@ mod wp5_domain_rule_tests {
                     .any(|action| matches!(action, NextAction::ReadyJob(_))));
             }
         }
+    }
+
+    #[test]
+    fn m3_wp10_fresh_satisfy_and_cross_validation_claims_dispatch_builder_first() {
+        let workflows = [
+            (
+                WorkflowKind::SatisfyUntilDone,
+                KindParams::SatisfyUntilDone {},
+            ),
+            (
+                WorkflowKind::CrossValidation,
+                KindParams::CrossValidation {
+                    required_independent_reviews: 2,
+                    independence: IndependenceRequirement::DifferentAgentModel,
+                },
+            ),
+        ];
+
+        for (kind, params) in workflows {
+            let facts = fresh_workflow_facts(kind, params);
+            assert!(facts.candidates.is_empty());
+            let tip = facts.merge_queue.current_tip.clone();
+            let git = TestGit {
+                tip: Some(tip.clone()),
+                history: BTreeSet::from([tip]),
+                ..TestGit::default()
+            };
+            let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+            else {
+                panic!("fresh open claim should continue: {kind:?}");
+            };
+
+            assert!(
+                matches!(
+                    step.actions().first(),
+                    Some(NextAction::ReadyJob(job))
+                        if job.stage == StageId::from("build") && job.attempt == 1
+                ),
+                "fresh {kind:?} claim must start with build#1: {step:#?}"
+            );
+            assert!(
+                step.actions().iter().all(|action| matches!(
+                    action,
+                    NextAction::ReadyJob(job) if job.stage == StageId::from("build")
+                )),
+                "fresh {kind:?} claim must not dispatch gate or review first: {step:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn m3_wp10_builder_process_crash_retries_same_stage_attempt() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        add_claim_budget(&mut facts);
+        facts.candidates.clear();
+        facts.evidence.clear();
+        facts.candidate_refs.clear();
+        facts.candidate_touched_paths.clear();
+        facts.pending_results.clear();
+        let mut job = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .expect("accepted candidate fixture has its builder job")
+            .clone();
+        facts.jobs.retain(|candidate| candidate.r#ref == job.r#ref);
+        let runtime = crate::job::RuntimeEnvelope {
+            runtime_instance_id: "wp10-builder-crash-runtime".into(),
+            pid: 31,
+            process_start_time: 32,
+            process_group_id: 31,
+            nonce: "wp10-builder-crash-nonce".into(),
+        };
+        job.state = JobState::Terminal { collected: true };
+        job.last_runtime_envelope = Some(runtime.clone());
+        facts.jobs[0] = job.clone();
+        facts.pending_results.push(JobResult {
+            binding: crate::job::JobResultBinding {
+                job: job.r#ref.clone(),
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: job.input.digest(),
+                runtime_instance_id: runtime.runtime_instance_id,
+                resolved_agent_model: job.agent_model.clone(),
+                actual_build: None,
+            },
+            outcome: JobOutcome::Failed(FailureClass::ProcessCrash),
+            used_skills: Vec::new(),
+            result_seq: Seq(500),
+            terminal_exit: None,
+        });
+
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("crashed builder should remain open");
+        };
+
+        assert_eq!(step.trace.reconciled.retry_counts.get(&job.stage), Some(&1));
+        assert!(
+            step.trace.producers.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage { stage, reason: ProduceReason::Retry, .. }
+                    if stage == &job.stage
+            )),
+            "the retry must retain its stage and Retry reason: {step:#?}"
+        );
+        assert!(
+            matches!(
+                step.actions().first(),
+                Some(NextAction::ReadyJob(ready))
+                    if ready.stage == job.stage && ready.attempt == job.r#ref.attempt + 1
+            ),
+            "builder crash must dispatch the next same-stage attempt: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_candidate_not_retained_counts_toward_builder_retry_exhaustion() {
+        let mut facts = workflow_facts(
+            WorkflowKind::SatisfyUntilDone,
+            KindParams::SatisfyUntilDone {},
+            1,
+        );
+        add_claim_budget(&mut facts);
+        facts.candidates.clear();
+        facts.evidence.clear();
+        facts.candidate_refs.clear();
+        facts.candidate_touched_paths.clear();
+        facts.pending_results.clear();
+        let job = facts
+            .jobs
+            .iter()
+            .find(|job| job.stage == StageId::from("build"))
+            .expect("accepted candidate fixture has its builder job")
+            .clone();
+        facts.jobs.retain(|candidate| candidate.r#ref == job.r#ref);
+        facts.decisions.push(Decision {
+            id: DecisionId::from("wp10-builder-candidate-not-retained"),
+            claim: Some(facts.claim.id.clone()),
+            kind: DecisionKind::CandidateNotRetained {
+                commit: CommitId::from("wp10-unretained-commit"),
+                job: job.r#ref.clone(),
+                reason: NonEmptyString::new("builder output was not retained")
+                    .expect("reason is nonempty"),
+            },
+            seq: Seq(501),
+        });
+        facts.authorization.retry_limit = 1;
+
+        let tip = facts.merge_queue.current_tip.clone();
+        let git = TestGit {
+            tip: Some(tip.clone()),
+            history: BTreeSet::from([tip]),
+            ..TestGit::default()
+        };
+        let Derivation::Continue(step) = derive_next_step(&facts, &git, &DeterministicFallback)
+        else {
+            panic!("candidate-not-retained builder should remain open");
+        };
+
+        assert_eq!(
+            step.trace.reconciled.retry_counts.get(&job.stage),
+            Some(&1),
+            "CandidateNotRetained counts as one failed builder attempt"
+        );
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::Blocked {
+                    reason: BlockedReason::RetryExhausted(stage)
+                } if stage == &job.stage
+            )),
+            "retry limit must exhaust the builder stage: {step:#?}"
+        );
+        assert!(
+            !step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready) if ready.stage == job.stage
+            )),
+            "exhausted builder must not be dispatched again: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_other_workflow_kind_keeps_its_mapped_missing_stage() {
+        let facts = fresh_workflow_facts(
+            WorkflowKind::GenerateSelect,
+            KindParams::GenerateSelect {
+                generators: 1,
+                selection: crate::workflow::SelectionContract {
+                    selector: "review".into(),
+                    criteria: vec![AcceptanceCriterionId::from("AC-2")],
+                },
+            },
+        );
+        let reconciled = reconcile_from_facts(&facts);
+        let producer_trace = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions_ok(),
+            &evaluate_criteria(&facts, &reconciled, &definitions_ok()),
+            &TestGit {
+                tip: Some(facts.merge_queue.current_tip.clone()),
+                ..TestGit::default()
+            },
+            &DeterministicFallback,
+        );
+
+        assert!(
+            producer_trace.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Stage {
+                    stage,
+                    input: StageInput::Spec,
+                    reason: ProduceReason::Initial,
+                } if stage == &StageId::from("build")
+            )),
+            "GenerateSelect must retain its existing builder producer: {:#?}",
+            producer_trace.0
+        );
     }
 }

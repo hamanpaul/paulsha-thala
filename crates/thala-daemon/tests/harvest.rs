@@ -706,7 +706,8 @@ fn c8_unreadable_job_has_no_manual_release_and_exits_only_mechanically_core_half
 
 #[test]
 fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_core_half() {
-    let fixture = common::harvest::CoreHarvestFixture::reviewer("c8-confirm4-core");
+    let fixture =
+        common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4("c8-confirm4-core");
     assert!(fixture.job.input.expected_build.is_some());
     fixture.remove_terminal();
     let runtime_instance_id = "ri-harvest-c8-confirm4-core";
@@ -793,6 +794,30 @@ fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_cor
         ));
     }
 
+    let before_confirmation = thala_store::facts::load_claim_facts_with_runtime(
+        &fixture.connection,
+        &fixture.job.claim,
+        runtime_instance_id,
+        1_800_000_001,
+    )
+    .expect("load Core facts before mechanical confirmation");
+    let waiting = match thala_domain::next_step::derive_next_step(
+        &before_confirmation,
+        &thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).expect("open fixture Git"),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(closure) => {
+            panic!("open claim unexpectedly closed before confirmation: {closure:?}")
+        }
+    };
+    assert!(waiting.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::Waiting(
+            thala_domain::next_step::WaitingCondition::RunningJob(job)
+        ) if job == &fixture.job.r#ref
+    )));
+
     thala_store::write::record_process_tree_exit(
         &fixture.connection,
         &fixture.job.r#ref,
@@ -810,12 +835,17 @@ fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_cor
                 |row| row.get(0),
             )
             .expect("read collection after mechanical confirmation");
-        if collected {
+        let jobs = thala_store::facts::load_jobs(&fixture.connection, &fixture.job.claim)
+            .expect("load jobs after confirmed collection");
+        let review_retry_dispatched = jobs.iter().any(|job| {
+            job.stage == fixture.job.stage && job.r#ref.attempt == fixture.job.r#ref.attempt + 1
+        });
+        if collected && review_retry_dispatched {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "Core did not collect after mechanical exit confirmation"
+            "Core did not collect and dispatch SemanticRepair after mechanical confirmation"
         );
         thread::sleep(Duration::from_millis(1));
     }
@@ -836,6 +866,40 @@ fn c8_confirm_absent_with_expected_build_and_live_process_never_redispatches_cor
         )
         .expect("read post-confirmation result acceptance");
     assert_eq!(acceptance, "history_only");
+    let facts = thala_store::facts::load_claim_facts_with_runtime(
+        &fixture.connection,
+        &fixture.job.claim,
+        runtime_instance_id,
+        1_800_000_002,
+    )
+    .expect("load facts after Core SemanticRepair dispatch");
+    assert!(facts.jobs.iter().any(|job| {
+        job.stage == fixture.job.stage && job.r#ref.attempt == fixture.job.r#ref.attempt + 1
+    }));
+    let step = match thala_domain::next_step::derive_next_step(
+        &facts,
+        &thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).expect("open fixture Git"),
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(closure) => {
+            panic!("open claim unexpectedly closed after SemanticRepair: {closure:?}")
+        }
+    };
+    assert!(step.trace.producers.iter().any(|producer| matches!(
+        producer,
+        thala_domain::next_step::Producer::Stage {
+            stage,
+            reason: thala_domain::next_step::ProduceReason::SemanticRepair { failed_attempt },
+            ..
+        } if stage == &fixture.job.stage && failed_attempt == &fixture.job.r#ref
+    )));
+    assert!(!step.actions().iter().any(|action| matches!(
+        action,
+        thala_domain::next_step::NextAction::Blocked {
+            reason: thala_domain::next_step::BlockedReason::JobRecoveryBlocked(_)
+        }
+    )));
 }
 
 #[test]

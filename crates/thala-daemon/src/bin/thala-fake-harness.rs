@@ -46,7 +46,7 @@ fn run() -> io::Result<i32> {
     }
 
     let harness = std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into());
-    let scenario = read_scenario()?;
+    let mut scenario = read_scenario()?;
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
     if scenario
         .get("discovery_log_per_invocation")
@@ -60,6 +60,9 @@ fn run() -> io::Result<i32> {
 
     let command = argv.first().map(String::as_str).unwrap_or_default();
     let launch = is_launch_invocation(&harness, &argv);
+    if launch {
+        apply_launch_sequence(&mut scenario)?;
+    }
     if launch {
         if let Some(path) = scenario.get("stdin_capture_path").and_then(Value::as_str) {
             let mut input = Vec::new();
@@ -475,6 +478,55 @@ fn read_scenario() -> io::Result<Value> {
         ));
     }
     Ok(value)
+}
+
+fn apply_launch_sequence(scenario: &mut Value) -> io::Result<()> {
+    let Some(sequence) = scenario.get("launch_sequence").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let state_path = scenario
+        .get("launch_sequence_state")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("THALA_FAKE_SEQUENCE_STATE").map(PathBuf::from))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "launch_sequence_state is required when launch_sequence is configured",
+            )
+        })?;
+    let index = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let entry = sequence.get(index).cloned().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "fake launch sequence is exhausted",
+        )
+    })?;
+    let status = entry
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "sequence status is required"))?
+        .to_owned();
+    let object = scenario
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "scenario must be an object"))?;
+    for key in ["stdout", "stderr", "exit_code", "sleep_ms", "payload"] {
+        if let Some(value) = entry.get(key) {
+            object.insert(key.to_owned(), value.clone());
+        }
+    }
+    object.insert(
+        "stdout".to_owned(),
+        entry
+            .get("stdout")
+            .cloned()
+            .unwrap_or_else(|| Value::String(status.replace('_', " "))),
+    );
+    object.remove("model");
+    fs::write(state_path, (index + 1).to_string())
 }
 
 fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {

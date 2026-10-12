@@ -668,6 +668,141 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
 
 #[cfg(unix)]
 #[test]
+fn m3_wp10_r2_planning_ready_job_launches_without_plan_with_spec_prompt() {
+    use std::collections::BTreeMap;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::ids::StageId;
+    use thala_domain::job::{JobIsolation, JobState};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = TestRuntime::new().unwrap();
+    let capture = runtime.root.path().join("planning-prompt.stdin");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "stdin_capture_path": capture,
+        }))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let codex_table = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .unwrap();
+    let credential_path = codex_table
+        .credential_files
+        .first()
+        .expect("Codex table pins a credential file")
+        .clone();
+    let credential_source = Path::new(&config.paths.credential_source_home).join(&credential_path);
+    fs::create_dir_all(credential_source.parent().unwrap()).unwrap();
+    fs::write(&credential_source, b"test-only fake credential").unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+
+    // 沒有 plan 的 claim：planning ReadyJob 的 stage 只能由 bootstrap planner 解析。
+    let mut facts = ClaimFactsBuilder::new("claim-launch-planning").build();
+    facts.plan = None;
+    facts.authorization.same_uid_opt_in = true;
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now,
+        login_failure_valid_until_unix: None,
+    };
+    let stage =
+        thala_domain::next_step::stage_for_ready_job(&facts, &StageId::from(StageId::PLANNING))
+            .expect("a claim without a plan resolves the bootstrap planning stage");
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let job = common::launch::install_ready_planner_fixture(
+        &connection,
+        &mut facts,
+        stage,
+        discovery.clone(),
+    )
+    .unwrap();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    let refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-planning",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert!(refresh.is_empty());
+    assert_eq!(process_tree.spawn_count(), 1);
+    let jobs = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
+    assert!(matches!(
+        jobs.iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let prompt = fs::read_to_string(runtime_dir.join("prompt.md")).unwrap();
+    assert!(prompt.starts_with("# Required skills\n無\n"), "{prompt}");
+    assert!(
+        prompt.contains(&format!(
+            "\n# Goal\n{}\n\n# Scope\n{}\n",
+            facts.spec.goal, facts.spec.scope
+        )),
+        "{prompt}"
+    );
+    assert!(prompt.contains("\n\n# Constraints\n"), "{prompt}");
+    for constraint in &facts.spec.constraints {
+        assert!(prompt.contains(constraint), "{prompt}");
+    }
+    assert!(prompt.contains("\n# Acceptance criteria\n"), "{prompt}");
+    assert!(!facts.spec.acceptance_criteria.is_empty());
+    for criterion in &facts.spec.acceptance_criteria {
+        assert!(prompt.contains(&criterion.statement), "{prompt}");
+    }
+    assert!(
+        prompt.contains("\n# Stage\npersona: planner\nstage: planning\n"),
+        "{prompt}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !capture.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(&capture).unwrap(), prompt.as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
 fn s11_7_linux_launch_resolves_harness_interpreter_from_toolchain_executables() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -325,6 +325,55 @@ fn line_diff(before: &str, after: &str) -> String {
     diff
 }
 
+/// Reads the `git worktree list --porcelain` block whose path is `worktree`. When `head` is given,
+/// that block's `HEAD` line is replaced; the listing is returned rewritten, together with the
+/// block's original `HEAD` value. Panics unless exactly one block names `worktree`.
+#[cfg(target_os = "linux")]
+fn porcelain_for_worktree(
+    porcelain: &[u8],
+    worktree: &Path,
+    head: Option<&str>,
+) -> (String, String) {
+    let porcelain = String::from_utf8_lossy(porcelain);
+    let wanted = fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+    let mut in_block = false;
+    let mut blocks = 0;
+    let mut block_head = None;
+    let mut rewritten = String::new();
+    for line in porcelain.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            let path = Path::new(path);
+            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            in_block = canonical == wanted;
+            if in_block {
+                blocks += 1;
+            }
+        }
+        let head_value = if in_block {
+            line.strip_prefix("HEAD ")
+        } else {
+            None
+        };
+        if let Some(value) = head_value {
+            block_head = Some(value.to_owned());
+            rewritten.push_str(&format!("HEAD {}\n", head.unwrap_or(value)));
+        } else {
+            rewritten.push_str(line);
+            rewritten.push('\n');
+        }
+    }
+    assert_eq!(
+        blocks,
+        1,
+        "expected exactly one worktree block for {}:\n{porcelain}",
+        worktree.display()
+    );
+    (
+        rewritten,
+        block_head.expect("the worktree block has a HEAD line"),
+    )
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "executed by the sudo root-mode CI step with SUDO_UID cleared"]
@@ -481,6 +530,12 @@ fn linux_e7_uid_builder_cannot_write_refs_or_worktree_metadata() {
             stderr
         );
     }
+    // 被拒的嘗試之後、允許的 detached commit 之前：worktree 登記不得有任何變動。
+    assert_git_output_unchanged(
+        "git worktree list --porcelain (after rejected builder attempts)",
+        &worktrees_before,
+        &root_git(&["worktree", "list", "--porcelain"]).stdout,
+    );
     let (commit_success, _stdout, commit_stderr) = run_as_job(vec![
         "-c".to_owned(),
         "user.name=Builder".to_owned(),
@@ -496,15 +551,32 @@ fn linux_e7_uid_builder_cannot_write_refs_or_worktree_metadata() {
         "detached commit must remain available: {}",
         commit_stderr
     );
+    let (head_success, head_stdout, head_stderr) =
+        run_as_job(vec!["rev-parse".to_owned(), "HEAD".to_owned()]);
+    assert!(head_success, "builder rev-parse failed: {}", head_stderr);
+    let new_head = head_stdout.trim().to_owned();
+    assert_ne!(
+        new_head, commit,
+        "the detached commit must create a new HEAD"
+    );
     assert_git_output_unchanged(
         "git show-ref",
         &refs_before,
         &root_git(&["show-ref"]).stdout,
     );
+    // commit 之後：builder worktree 的 HEAD 等於新 commit，porcelain 與基準相比只有該行不同。
+    let worktrees_after = root_git(&["worktree", "list", "--porcelain"]).stdout;
+    let (_, builder_head_after) = porcelain_for_worktree(&worktrees_after, &target, None);
+    assert_eq!(
+        builder_head_after, new_head,
+        "builder worktree HEAD must equal the new detached commit"
+    );
+    let (expected_after, _) =
+        porcelain_for_worktree(&worktrees_before, &target, Some(new_head.as_str()));
     assert_git_output_unchanged(
-        "git worktree list --porcelain",
-        &worktrees_before,
-        &root_git(&["worktree", "list", "--porcelain"]).stdout,
+        "git worktree list --porcelain (builder HEAD line only)",
+        expected_after.as_bytes(),
+        &worktrees_after,
     );
 }
 

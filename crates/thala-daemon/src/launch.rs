@@ -570,11 +570,9 @@ fn launch_one_inner(
     process_tree: &dyn ProcessTreePort,
     runtime_record_timeout: Duration,
 ) -> io::Result<()> {
-    let stage = initial_facts
-        .plan
-        .as_ref()
-        .and_then(|plan| plan.stages.iter().find(|stage| stage.id == job.stage))
-        .ok_or_else(|| invalid_data("Ready job has no matching stage in its plan"))?;
+    let resolved_stage = thala_domain::next_step::stage_for_ready_job(initial_facts, &job.stage)
+        .ok_or_else(|| invalid_data("Ready job has no matching stage"))?;
+    let stage = &resolved_stage;
     let gate_kind = if job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
         Some(gate_launch_kind(initial_facts, stage)?)
     } else {

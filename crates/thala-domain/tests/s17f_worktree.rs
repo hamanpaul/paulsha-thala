@@ -1108,6 +1108,64 @@ fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
     assert!(created.is_created());
 }
 
+fn m3_wp7_r8_builder_stage() -> Stage {
+    Stage {
+        id: StageId::from("build"),
+        persona: Persona::Builder,
+        inputs: vec![StageInput::Spec],
+        outputs: vec![StageOutput::Candidate],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    }
+}
+
+// domain 純函式的 purity lint 禁止 src 內出現平台 cfg，因此平台相關的路徑測試放在 integration test。
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r8_worktree_intent_path_keeps_linux_string_layout() {
+    let job = JobRef {
+        job: "builder".into(),
+        attempt: 2,
+    };
+    for (root, expected) in [
+        ("/tmp/worktrees", "/tmp/worktrees/claim/builder/2"),
+        ("/tmp/worktrees/", "/tmp/worktrees/claim/builder/2"),
+        ("/", "/claim/builder/2"),
+    ] {
+        let intent = worktree_intent_for(
+            &job,
+            &m3_wp7_r8_builder_stage(),
+            &ClaimId::from("claim"),
+            None,
+            root,
+        );
+        assert_eq!(intent.path, expected, "worktree root {root:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn m3_wp7_r8_worktree_intent_path_uses_only_backslashes_on_windows() {
+    let job = JobRef {
+        job: "builder".into(),
+        attempt: 2,
+    };
+    for root in ["C:\\thala\\worktrees", "C:\\thala\\worktrees\\"] {
+        let intent = worktree_intent_for(
+            &job,
+            &m3_wp7_r8_builder_stage(),
+            &ClaimId::from("claim"),
+            None,
+            root,
+        );
+        assert_eq!(
+            intent.path, "C:\\thala\\worktrees\\claim\\builder\\2",
+            "worktree root {root:?}"
+        );
+        assert!(!intent.path.contains('/'), "{}", intent.path);
+    }
+}
+
 #[test]
 fn s17f_4_uncreated_and_deleted_worktrees_are_kept() {
     assert_eq!(

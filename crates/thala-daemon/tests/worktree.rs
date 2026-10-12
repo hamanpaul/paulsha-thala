@@ -2045,7 +2045,7 @@ fn s17f_4_cleanup_failure_history_is_not_current_doctor_state() {
 
 #[test]
 fn s17f_4_remove_failure_after_deleted_is_retried_after_restart() {
-    let (runtime, _config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let path = PathBuf::from(&runtime.paths.worktree_root)
         .join(job.claim.as_ref())
         .join(job.r#ref.job.as_ref())
@@ -2087,26 +2087,63 @@ fn s17f_4_remove_failure_after_deleted_is_retried_after_restart() {
     )
     .unwrap();
 
-    thala_daemon::worktree::fail_next_worktree_remove_for_test(path.clone());
-    let first_doctor =
-        common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_400).unwrap();
+    #[cfg(unix)]
+    let original_parent_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = path.parent().unwrap();
+        let mode = fs::metadata(parent).unwrap().permissions().mode();
+        fs::set_permissions(parent, fs::Permissions::from_mode(mode & !0o222)).unwrap();
+        mode
+    };
+    #[cfg(windows)]
+    let locked_file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file_path = path.join("cleanup-lock.bin");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(file_path)
+            .unwrap()
+    };
+
+    let mut first_daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    loop {
+        let failures: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+                [intent.id.0.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if failures == 1 {
+            break;
+        }
+        if let Some(status) = first_daemon.try_wait().unwrap() {
+            panic!("daemon exited before recording the remove failure: {status}");
+        }
+        std::thread::yield_now();
+    }
     assert!(
         path.exists(),
         "failed remove retains the worktree directory"
     );
-    assert!(first_doctor.iter().any(|entry| {
-        entry.kind == DoctorKind::WorktreeCleanupFailed && entry.job.as_ref() == Some(&job.r#ref)
-    }));
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
-                [intent.id.0.as_str()],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-        1
-    );
+    if first_daemon.try_wait().unwrap().is_none() {
+        first_daemon.kill().unwrap();
+    }
+    let _ = first_daemon.wait().unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            path.parent().unwrap(),
+            fs::Permissions::from_mode(original_parent_mode),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    drop(locked_file);
     assert!(!event_kinds(&connection, &intent.id).contains(&"cleanup_failed".into()));
     assert!(!thala_store::facts::load_doctor_facts(&connection)
         .unwrap()
@@ -2114,20 +2151,58 @@ fn s17f_4_remove_failure_after_deleted_is_retried_after_restart() {
         .iter()
         .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed));
 
-    let retry_doctor =
-        common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_401).unwrap();
+    let mut restarted = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    while path.exists() {
+        if let Some(status) = restarted.try_wait().unwrap() {
+            use std::io::Read;
+            let mut stderr = String::new();
+            if let Some(mut stream) = restarted.stderr.take() {
+                let _ = stream.read_to_string(&mut stderr);
+            }
+            let failure_count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+                    [intent.id.0.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let failures: Vec<String> = connection
+                .prepare(
+                    "SELECT reason FROM worktree_cleanup_failures WHERE worktree_id = ?1 ORDER BY attempt_no",
+                )
+                .unwrap()
+                .query_map([intent.id.0.as_str()], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            panic!(
+                "restarted daemon exited before retrying removal: {status}: {stderr}; cleanup failures={failure_count} {failures:?}; events={:?}",
+                event_kinds(&connection, &intent.id),
+            );
+        }
+        std::thread::yield_now();
+    }
+    if restarted.try_wait().unwrap().is_none() {
+        restarted.kill().unwrap();
+    }
+    let _ = restarted.wait().unwrap();
     assert!(
         !path.exists(),
-        "the next daemon reconciliation completes removal"
+        "daemon restart completes the worktree removal"
     );
-    assert!(!retry_doctor
-        .iter()
-        .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed));
     assert!(!thala_store::facts::load_doctor_facts(&connection)
         .unwrap()
         .entries
         .iter()
         .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed));
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
 }
 
 #[test]
@@ -2261,4 +2336,41 @@ fn filesystem_snapshot(root: &Path) -> BTreeMap<PathBuf, (u8, u32, Vec<u8>)> {
     let mut snapshot = BTreeMap::new();
     visit(root, root, &mut snapshot);
     snapshot
+}
+
+#[test]
+fn s17f_assert_no_loss_no_orphan_checks_closed_claim_invariants() {
+    let (runtime, _, connection, job) = common::launch_recovery::ready_launch_fixture();
+
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
+}
+
+#[test]
+fn s17f_fake_harness_records_execution_count_per_job_attempt() {
+    let runtime = TestRuntime::new().unwrap();
+    let count_dir = runtime.root.path().join("exec-counts");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "exec_count_dir": count_dir,
+        }))
+        .unwrap();
+    let launch = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", launch.job.job, launch.job.attempt));
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = daemon_config(&runtime).unwrap();
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(0));
+    let count_path = count_dir.join(format!("{}@{}.count", launch.job.job, launch.job.attempt));
+    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
 }

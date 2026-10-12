@@ -1553,7 +1553,24 @@ fn remove_worktree_for_cleanup(git: &GitCli, path: &Path) -> io::Result<()> {
             return Err(io::Error::other("injected worktree remove failure"));
         }
     }
-    git.worktree_remove(path).map_err(git_io)
+    match git.worktree_remove(path) {
+        Ok(()) => Ok(()),
+        Err(remove_error) => {
+            let still_registered = git
+                .worktree_list()
+                .map_err(git_io)?
+                .iter()
+                .any(|record| worktree_path_matches(&record.path, path));
+            if still_registered {
+                return Err(git_io(remove_error));
+            }
+
+            // Git can unregister the worktree before failing to remove its directory (for
+            // example, when the parent is read-only). Once Deleted is durable and the caller
+            // has validated the managed path, finish removing that now-unregistered residue.
+            fs::remove_dir_all(path)
+        }
+    }
 }
 
 #[cfg(feature = "test-support")]

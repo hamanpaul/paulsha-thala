@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -723,6 +723,232 @@ fn s17f_k4_crash_after_spawn_adopts_running_wrapper() {
 }
 
 #[test]
+fn s17f_k1_intent_crash_restarts_launch_without_duplicate_intent() {
+    run_worktree_intent_crash_recovery(
+        thala_daemon::crash_point::CrashPoint::WorktreeAfterIntent,
+        false,
+    );
+}
+
+#[test]
+fn s17f_k2_add_crash_restarts_launch_without_duplicate_creation() {
+    run_worktree_intent_crash_recovery(
+        thala_daemon::crash_point::CrashPoint::WorktreeAfterAdd,
+        true,
+    );
+}
+
+fn run_worktree_intent_crash_recovery(
+    point: thala_daemon::crash_point::CrashPoint,
+    directory_exists_after_crash: bool,
+) {
+    use std::collections::BTreeMap;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let runtime_instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    scenario["exec_count_dir"] =
+        serde_json::json!(Path::new(&config.paths.runtime_root).join("fake-execution-counts"));
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fixture has Codex discovery");
+    let status = wp12b_crash_launch_at(&runtime, &config, &discovery, point)
+        .expect("launch child reaches the configured worktree crash point");
+    assert!(!status.success(), "crashed launcher exits unsuccessfully");
+
+    let worktree_path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    assert_eq!(
+        worktree_path.is_dir(),
+        directory_exists_after_crash,
+        "crash cut leaves the expected worktree directory state"
+    );
+    let intents: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM worktrees WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(intents, 1, "one durable intent exists before restart");
+    let created_before_restart: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM worktree_events WHERE worktree_id = ?1 AND kind = 'created'",
+            [format!("{}@{}", job.r#ref.job, job.r#ref.attempt)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created_before_restart, 0);
+
+    let mut recovery_doctor = Vec::new();
+    thala_daemon::launch::rediscover_ready_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &mut recovery_doctor,
+        &common::launch::TestProcessTree::new(),
+    )
+    .expect("restart reconciles interrupted launch preparation");
+    assert!(recovery_doctor.is_empty());
+
+    let mut wrappers = Vec::new();
+    let mut doctor = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(
+        wrappers.len(),
+        1,
+        "restart launches the existing attempt once"
+    );
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let created_after_restart: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM worktree_events WHERE worktree_id = ?1 AND kind = 'created'",
+            [format!("{}@{}", job.r#ref.job, job.r#ref.attempt)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created_after_restart, 1, "restart registers Created once");
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect restarted attempt"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_instance.runtime_instance_id,
+        "tree_exited",
+    )
+    .unwrap();
+    let results: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(results, 1, "restarted K1/K2 launch is collected once");
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let records = git.worktree_list().unwrap();
+    assert!(records.iter().all(|record| !record.prunable));
+    assert!(records
+        .iter()
+        .any(|record| Path::new(&record.path) == worktree_path));
+    let count = Path::new(&config.paths.runtime_root)
+        .join("fake-execution-counts")
+        .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
+    assert_eq!(fs::read_to_string(count).unwrap().trim(), "1");
+}
+
+fn wp12b_crash_launch_at(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    discovery: &thala_domain::agent::DiscoveryRecord,
+    point: thala_daemon::crash_point::CrashPoint,
+) -> std::io::Result<std::process::ExitStatus> {
+    let input_path = runtime.root.path().join("wp12b-launch-crash-input.json");
+    fs::write(
+        &input_path,
+        serde_json::to_vec(&serde_json::json!({
+            "config": config,
+            "discovery": discovery,
+            "crash_point": point,
+            "runtime_instance_id": "ri-wp12b-cleanup",
+        }))?,
+    )?;
+    Command::new(std::env::current_exe()?)
+        .args(["--exact", "s17f_wp12b_launch_crash_child", "--nocapture"])
+        .env_clear()
+        .env("THALA_WP12B_LAUNCH_CRASH_INPUT", input_path)
+        .current_dir(runtime.root.path())
+        .status()
+}
+
+#[test]
+fn s17f_wp12b_launch_crash_child() {
+    let Some(input_path) = std::env::var_os("THALA_WP12B_LAUNCH_CRASH_INPUT") else {
+        return;
+    };
+    let input: serde_json::Value = serde_json::from_slice(&fs::read(input_path).unwrap()).unwrap();
+    let config: thala_daemon::config::DaemonConfig =
+        serde_json::from_value(input["config"].clone()).unwrap();
+    let discovery: thala_domain::agent::DiscoveryRecord =
+        serde_json::from_value(input["discovery"].clone()).unwrap();
+    let point: thala_daemon::crash_point::CrashPoint =
+        serde_json::from_value(input["crash_point"].clone()).unwrap();
+    let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
+    thala_daemon::crash_point::arm(Some(point));
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        runtime_instance_id,
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &std::collections::BTreeMap::from([(thala_domain::agent::HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &common::launch::TestProcessTree::new(),
+    )
+    .expect("launcher exits through configured worktree crash point");
+    panic!("launcher returned without reaching {point:?}");
+}
+
+#[test]
 fn s17f_k5_crash_after_terminal_tmp_keeps_tmp_unharvestable() {
     if let (Some(launch), Some(config)) = (
         std::env::var_os("THALA_K5_LAUNCH"),
@@ -792,6 +1018,131 @@ fn s17f_k5_crash_after_terminal_tmp_keeps_tmp_unharvestable() {
 }
 
 #[test]
+fn s17f_k5_core_restart_treats_terminal_tmp_as_process_crash() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::job::{JobOutcome, RuntimeRecord};
+
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let runtime_instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut launch = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.persona = job.persona;
+    launch.agent_model = job.agent_model.clone();
+    launch.stage_contract_digest = job.stage_contract_digest;
+    launch.input_manifest_digest = job.input.digest();
+    launch.skill_list_digest = job.input.skill_list_digest;
+    launch.runtime_instance_id = runtime_instance.runtime_instance_id.clone();
+    launch.nonce = "nonce-wp12b-k5-core".into();
+    launch.timeout_secs = 3600;
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config_path = runtime.root.path().join("k5-core-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::create_dir_all(runtime.root.path().join("home")).unwrap();
+    #[cfg(windows)]
+    let _job_object = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )
+    .unwrap();
+    let mut wrapper = Command::new(std::env::current_exe().unwrap());
+    wrapper
+        .args([
+            "--exact",
+            "s17f_k5_crash_after_terminal_tmp_keeps_tmp_unharvestable",
+        ])
+        .env_clear()
+        .env("THALA_K5_LAUNCH", &launch_path)
+        .env("THALA_K5_CONFIG", &config_path)
+        .env("HOME", runtime.root.path().join("home"))
+        .env("USERPROFILE", runtime.root.path().join("home"))
+        .env("PATH", common::minimal_system_path());
+    #[cfg(windows)]
+    for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
+        if let Some(value) = common::inherited_environment_value(&config, key) {
+            wrapper.env(key, value);
+        }
+    }
+    #[cfg(unix)]
+    thala_daemon::platform::unix::install_session_leader(&mut wrapper);
+    let status = wrapper.status().unwrap();
+    assert!(
+        !status.success(),
+        "K5 wrapper aborts before terminal rename"
+    );
+    assert!(runtime_dir.join("terminal.json.tmp").is_file());
+    assert!(!runtime_dir.join("terminal.json").exists());
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::launch_job(
+        &connection,
+        &job.r#ref,
+        &runtime_record.envelope,
+        1_800_000_001,
+    )
+    .unwrap();
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_instance.runtime_instance_id,
+        "tree_exited",
+    )
+    .unwrap();
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        let result = thala_store::facts::load_job_results(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|result| result.binding.job == job.r#ref);
+        if let Some(result) = result {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "Core did not recover K5 result");
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    assert_eq!(
+        result.outcome,
+        JobOutcome::Failed(thala_domain::job::FailureClass::ProcessCrash),
+        "Core must not treat terminal.json.tmp as an authoritative result"
+    );
+    let collected: bool = connection
+        .query_row(
+            "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        collected,
+        "Core restart commits the recovered process-crash result"
+    );
+    assert!(runtime_dir.join("terminal.json.tmp").is_file());
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
+}
+
+#[test]
 fn s17f_k11_crash_after_sqlite_launch_reattaches_without_redispatch() {
     assert_real_launch_crash_is_adopted(
         thala_daemon::crash_point::CrashPoint::LaunchAfterSqliteLaunch,
@@ -803,31 +1154,32 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    let runtime_instance = thala_store::write::record_runtime_instance(
-        &connection,
-        thala_domain::job::RuntimeInstanceSource::Injected,
-        "ri-s17f-k6-harvest",
-        1_800_000_000,
-    )
-    .expect("record runtime instance");
-    let mut wrappers = common::core_loop::launch_fake_ready_job(
-        &config,
-        &connection,
-        &runtime_instance.runtime_instance_id,
-        &job,
-    )
-    .expect("launch fake harness");
+    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("K6 fixture has a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let mut wrappers =
+        common::core_loop::launch_fake_ready_job(&config, &connection, "ri-wp12b-cleanup", &job)
+            .expect("launch fake harness");
     assert_eq!(wrappers.len(), 1);
     assert!(wrappers.remove(0).wait().unwrap().success());
+    let worktree_path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    assert!(worktree_path.is_dir(), "K6 worktree exists before harvest");
 
     config.inherited_env.insert(
         "THALA_TEST_CRASH_AT".into(),
         "core_harvest_before_commit".into(),
     );
-    let mut crashing =
-        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
-            .expect("spawn Core with K6 crash point");
+    let mut crashing = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+        .expect("spawn Core with K6 crash point");
     crashing.wait_for_runtime_identity().unwrap();
     assert!(
         !crashing.wait().unwrap().success(),
@@ -843,11 +1195,97 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
         .expect("read transaction state after Core crash");
     assert!(!collected);
     assert_eq!(results, 0, "the killed harvest transaction must roll back");
-
+    assert!(
+        worktree_path.is_dir(),
+        "aborted harvest retains the worktree"
+    );
     config.inherited_env.remove("THALA_TEST_CRASH_AT");
     let mut replacement =
-        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
-            .expect("restart Core");
+        common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup").expect("restart Core");
+    replacement.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (terminal_collected, candidate_count, candidate_ref_count): (bool, i64, i64) =
+            connection
+            .query_row(
+                "SELECT j.terminal_collected,
+                        (SELECT count(*) FROM candidates WHERE claim_id = j.claim_id),
+                        (SELECT count(*) FROM candidate_refs WHERE claim_id = j.claim_id AND recycled_by IS NULL)
+                 FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        if terminal_collected {
+            assert_eq!(candidate_count, 0, "no-commit builder has no candidate");
+            assert_eq!(
+                candidate_ref_count, 0,
+                "no-commit builder has no candidate ref"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement Core did not collect the terminal result: terminal={terminal_collected}, candidates={candidate_count}, refs={candidate_ref_count}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    replacement.request_stop().unwrap();
+    assert!(replacement.wait().unwrap().success());
+    let results: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(results, 1, "retry must persist exactly one result");
+    assert!(
+        worktree_path.is_dir(),
+        "worktree remains available until terminal collection completes"
+    );
+    let applied: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND acceptance = 'applied'",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(applied <= 1, "K6 persists at most one Applied result");
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let registered = git.worktree_list().unwrap();
+    assert!(registered.iter().all(|record| !record.prunable));
+    assert!(registered
+        .iter()
+        .any(|record| Path::new(&record.path) == worktree_path));
+}
+
+#[test]
+fn s17f_f_w4_builder_branch_ref_replay_after_harvest_crash_is_idempotent() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::ports::GitHistoryPort;
+
+    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let (worktree_path, output_commit) =
+        wp12b_launch_builder_output(&runtime, &config, &connection, &job, "f-w4-output.txt");
+    wp12b_crash_core_at(&runtime, &mut config, "core_harvest_before_commit");
+
+    let branch = format!(
+        "refs/heads/thala/{}/{}/{}",
+        job.claim, job.stage, job.r#ref.attempt
+    );
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let before = git
+        .for_each_ref(&branch)
+        .unwrap()
+        .into_iter()
+        .find_map(|(reference, commit)| (reference == branch).then_some(commit))
+        .expect("Core updates the branch before the harvest transaction");
+    assert_eq!(before, output_commit);
+
+    let mut replacement = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+        .expect("restart Core to replay the interrupted harvest");
     replacement.wait_for_runtime_identity().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -863,25 +1301,159 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
         }
         assert!(
             Instant::now() < deadline,
-            "replacement Core did not harvest"
+            "Core did not replay F-W4 harvest"
         );
         thread::sleep(Duration::from_millis(10));
     }
     replacement.request_stop().unwrap();
     assert!(replacement.wait().unwrap().success());
-    let results: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
-            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-            |row| row.get(0),
-        )
+    let after = git
+        .for_each_ref(&branch)
+        .unwrap()
+        .into_iter()
+        .find_map(|(reference, commit)| (reference == branch).then_some(commit))
+        .expect("replayed harvest keeps the same builder branch ref");
+    assert_eq!(after, before, "update_ref_cas retry is idempotent");
+    let prefix = format!("refs/heads/thala/{}/{}/", job.claim, job.stage);
+    assert_eq!(git.for_each_ref(&prefix).unwrap().len(), 1);
+    let tree = git.tree_of(&output_commit).unwrap();
+    git.run_with_timeout(["gc", "--prune=now"], Duration::from_secs(30))
         .unwrap();
-    assert_eq!(results, 1, "retry must persist exactly one result");
+    git.run_with_timeout(
+        ["cat-file", "-e", &format!("{}^{{tree}}", tree.as_ref())],
+        Duration::from_secs(10),
+    )
+    .expect("branch ref keeps F-W4 output tree readable after git gc");
+    assert!(
+        worktree_path.is_dir(),
+        "builder output stays available for review"
+    );
+    assert!(
+        thala_store::facts::load_claim_facts(&connection, &job.claim)
+            .unwrap()
+            .candidates
+            .iter()
+            .any(|candidate| candidate.accepted.is_some())
+    );
+    let execution_count = Path::new(&config.paths.runtime_root)
+        .join("fake-execution-counts")
+        .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
+    assert_eq!(fs::read_to_string(execution_count).unwrap().trim(), "1");
+}
+
+fn wp12b_launch_builder_output(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &thala_store::connection::Connection,
+    job: &thala_domain::job::Job,
+    filename: &str,
+) -> (PathBuf, thala_domain::ids::CommitId) {
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("WP12b fixture has fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    scenario["write_file"] = serde_json::json!(filename);
+    scenario["write_content"] = serde_json::json!("WP12b durable builder output\n");
+    scenario["exec_count_dir"] =
+        serde_json::json!(Path::new(&config.paths.runtime_root).join("fake-execution-counts"));
+    scenario["git_actions"] = serde_json::json!([
+        ["add", filename],
+        ["commit", "--quiet", "-m", "WP12b durable builder output"]
+    ]);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let mut wrappers =
+        common::core_loop::launch_fake_ready_job(config, connection, "ri-wp12b-cleanup", job)
+            .expect("launch the WP12b fake builder");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+    let path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let commit = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&path)
+        .unwrap()
+        .unwrap();
+    (path, commit)
+}
+
+fn wp12b_crash_core_at(
+    runtime: &common::TestRuntime,
+    config: &mut thala_daemon::config::DaemonConfig,
+    point: &str,
+) {
+    config
+        .inherited_env
+        .insert("THALA_TEST_CRASH_AT".into(), point.into());
+    let mut core = common::core_loop::spawn_core(runtime, config, "ri-wp12b-cleanup")
+        .expect("spawn real Core subprocess at WP12b crash point");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity before the crash point");
+    let status = core.wait().expect("Core exits at configured crash point");
+    assert!(!status.success(), "Core must abort at {point}");
+    config.inherited_env.remove("THALA_TEST_CRASH_AT");
+}
+
+#[test]
+fn s17f_k8_core_crash_after_candidate_acceptance_precedes_ref_intent() {
+    use thala_domain::ports::GitHistoryPort;
+
+    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let (worktree_path, output_commit) =
+        wp12b_launch_builder_output(&runtime, &config, &connection, &job, "k8-output.txt");
+
+    wp12b_crash_core_at(
+        &runtime,
+        &mut config,
+        "core_candidate_accepted_before_ref_intent",
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let accepted = facts
+        .candidates
+        .iter()
+        .find(|candidate| {
+            matches!(
+                candidate.lineage.origin,
+                thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                    if origin == &job.r#ref
+            )
+        })
+        .expect("K8 commits candidate acceptance before the crash");
+    assert!(accepted.accepted.is_some());
+    assert!(
+        facts.candidate_refs.is_empty(),
+        "K8 has no candidate ref yet"
+    );
+    assert!(
+        worktree_path.is_dir(),
+        "K8 retains the worktree before ref intent"
+    );
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let output_tree = git.tree_of(&output_commit).unwrap();
+    git.run_with_timeout(["gc", "--prune=now"], std::time::Duration::from_secs(30))
+        .unwrap();
+    git.run_with_timeout(
+        [
+            "cat-file",
+            "-e",
+            &format!("{}^{{tree}}", output_tree.as_ref()),
+        ],
+        std::time::Duration::from_secs(10),
+    )
+    .expect("builder branch ref keeps K8's accepted tree readable");
+    let execution_count = Path::new(&config.paths.runtime_root)
+        .join("fake-execution-counts")
+        .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
+    assert_eq!(fs::read_to_string(execution_count).unwrap().trim(), "1");
 }
 
 #[test]
 fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
-    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
     let path = Path::new(&config.paths.worktree_root)
         .join(job.claim.as_ref())
         .join(job.r#ref.job.as_ref())
@@ -933,14 +1505,26 @@ fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
         "crash point must leave the worktree in place"
     );
 
-    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_200).unwrap();
+    let mut restarted = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while path.exists() {
+        if let Some(status) = restarted.try_wait().unwrap() {
+            panic!("restarted daemon exited before removing the worktree: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restarted daemon did not retry worktree removal"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if restarted.try_wait().unwrap().is_none() {
+        restarted.kill().unwrap();
+    }
+    let _ = restarted.wait().unwrap();
     assert!(
         !path.exists(),
-        "startup reconcile retries the durable removal"
+        "a full daemon restart retries the durable removal"
     );
-    assert!(!doctor
-        .iter()
-        .any(|entry| entry.kind == thala_domain::projection::DoctorKind::WorktreeCleanupFailed));
     let events = {
         let mut statement = connection
             .prepare("SELECT kind FROM worktree_events WHERE worktree_id = ?1 ORDER BY seq")
@@ -952,6 +1536,14 @@ fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
             .unwrap()
     };
     assert_eq!(events, ["intended", "deleted"]);
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
 }
 
 #[test]
@@ -961,19 +1553,11 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
     };
     use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationKind};
     use thala_domain::ids::{OperationId, Seq};
-    use thala_domain::job::RuntimeInstanceSource;
     use thala_domain::ports::GitOperationPort;
     use thala_domain::ship_candidate::TargetTip;
     use thala_git::cli::GitCli;
 
-    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    let runtime_instance = thala_store::write::record_runtime_instance(
-        &connection,
-        RuntimeInstanceSource::Injected,
-        "ri-s17f-k9-cleanup",
-        1_800_000_000,
-    )
-    .expect("record Core runtime instance");
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
     let scenario_path = config
         .inherited_env
         .get("THALA_FAKE_SCENARIO")
@@ -987,13 +1571,9 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         ["commit", "--quiet", "-m", "accepted builder output"]
     ]);
     fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
-    let mut wrappers = common::core_loop::launch_fake_ready_job(
-        &config,
-        &connection,
-        &runtime_instance.runtime_instance_id,
-        &job,
-    )
-    .expect("launch the builder using the plan's declared build stage");
+    let mut wrappers =
+        common::core_loop::launch_fake_ready_job(&config, &connection, "ri-wp12b-cleanup", &job)
+            .expect("launch the builder using the plan's declared build stage");
     assert_eq!(wrappers.len(), 1);
     assert!(wrappers.remove(0).wait().unwrap().success());
     let path = Path::new(&config.paths.worktree_root)
@@ -1010,7 +1590,7 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
     thala_store::write::record_process_tree_exit(
         &connection,
         &job.r#ref,
-        &runtime_instance.runtime_instance_id,
+        "ri-wp12b-cleanup",
         "tree_exited",
     )
     .expect("record mechanical builder exit");
@@ -1120,12 +1700,16 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
 
     let config_path = runtime.root.path().join("k9-reconcile-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "s17f_k9_crash_child"])
-        .env("THALA_K9_RECONCILE_CONFIG", &config_path)
-        .spawn()
-        .expect("spawn daemon reconcile fixture");
-    let status = child.wait().unwrap();
+    let mut crashing_daemon = common::daemon::spawn_daemon_with_env(
+        &runtime,
+        &config,
+        &[(
+            "THALA_CRASH_POINT",
+            "worktree_after_ref_persisted_before_deleted",
+        )],
+    )
+    .expect("spawn daemon with K9 crash point");
+    let status = crashing_daemon.wait().unwrap();
     assert!(
         !status.success(),
         "daemon should abort between ref persistence and Deleted"
@@ -1141,12 +1725,24 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         "K9 leaves the worktree intact before Deleted"
     );
 
-    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_002)
-        .expect("restart daemon reconcile");
-    assert!(!path.exists(), "restarted reconcile completes deletion");
-    assert!(!doctor.iter().any(|entry| {
-        entry.kind == thala_domain::projection::DoctorKind::WorktreeCleanupFailed
-    }));
+    let mut restarted = common::daemon::spawn_daemon(&runtime, &config)
+        .expect("restart the daemon with the same RuntimePaths");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while path.exists() {
+        if let Some(status) = restarted.try_wait().unwrap() {
+            panic!("restarted daemon exited before removing the worktree: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restarted daemon did not finish the K9 cleanup chain"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if restarted.try_wait().unwrap().is_none() {
+        restarted.kill().unwrap();
+    }
+    let _ = restarted.wait().unwrap();
+    assert!(!path.exists(), "restarted daemon completes K9 deletion");
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     let record = facts
         .worktrees
@@ -1154,6 +1750,14 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         .find(|record| record.intent.job == job.r#ref)
         .expect("registered builder worktree remains in history");
     assert!(record.is_deleted());
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        std::slice::from_ref(&source_commit),
+        &[],
+    );
 }
 
 #[test]

@@ -76,6 +76,218 @@ fn e7_builder_branch_switch_is_branch_mutation() {
 }
 
 #[test]
+fn f_w1_live_builder_branch_switch_is_rejected_without_candidate_ref() {
+    run_live_branch_mutation(LiveBranchMutation::SwitchBranch);
+}
+
+#[test]
+fn f_w1_live_builder_non_descendant_detach_is_rejected_without_candidate_ref() {
+    run_live_branch_mutation(LiveBranchMutation::DetachNonDescendant);
+}
+
+#[test]
+fn f_w4_builder_without_commit_has_no_candidate_or_ref() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_git::cli::GitCli;
+
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let runtime_instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides fake scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        let result = thala_store::facts::load_job_results(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|result| result.binding.job == job.r#ref);
+        if let Some(result) = result {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect no-commit output"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    assert!(matches!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Completed { .. }
+    ));
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts.candidates.iter().all(|candidate| {
+        !matches!(
+            candidate.lineage.origin,
+            thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                if origin == &job.r#ref
+        )
+    }));
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    assert!(git
+        .local_branches(&format!("thala/{}/{}/", job.claim, job.stage))
+        .unwrap()
+        .is_empty());
+    assert!(facts.candidate_refs.is_empty());
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_instance.runtime_instance_id,
+        "tree_exited",
+    )
+    .unwrap();
+    let worktree_path = PathBuf::from(&runtime.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    assert!(worktree_path.is_dir());
+    assert!(git
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .all(|record| !record.prunable));
+}
+
+#[derive(Clone, Copy)]
+enum LiveBranchMutation {
+    SwitchBranch,
+    DetachNonDescendant,
+}
+
+fn run_live_branch_mutation(mutation: LiveBranchMutation) {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::ports::GitHistoryPort;
+    use thala_git::cli::GitCli;
+
+    let (runtime, config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let runtime_instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides fake scenario");
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let launch_commit = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    let git_action = match mutation {
+        LiveBranchMutation::SwitchBranch => serde_json::json!(["checkout", "-b", "other"]),
+        LiveBranchMutation::DetachNonDescendant => {
+            let tree = git.tree_of(&launch_commit).unwrap();
+            let output = git
+                .run_with_timeout(
+                    ["commit-tree", tree.as_ref(), "-m", "WP12b non-descendant"],
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+            assert!(output.status.success());
+            let non_descendant = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+            assert!(!git.commit_is_ancestor(
+                &launch_commit,
+                &thala_domain::ids::CommitId::from(non_descendant.as_str())
+            ));
+            serde_json::json!(["checkout", "--detach", non_descendant])
+        }
+    };
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    scenario["git_actions"] = serde_json::json!([git_action]);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch fake builder into its registered detached worktree");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core to collect the live-mutated workspace");
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        let result = thala_store::facts::load_job_results(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|result| result.binding.job == job.r#ref);
+        if let Some(result) = result {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect live F-W1 result"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+    );
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts.candidates.iter().all(|candidate| {
+        !matches!(
+            candidate.lineage.origin,
+            thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                if origin == &job.r#ref
+        )
+    }));
+    assert!(facts.candidate_refs.is_empty());
+    assert!(git
+        .local_branches(&format!("thala/{}/", job.claim))
+        .unwrap()
+        .is_empty());
+
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_instance.runtime_instance_id,
+        "tree_exited",
+    )
+    .unwrap();
+    let worktree_path = PathBuf::from(&runtime.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    assert!(worktree_path.is_dir());
+    assert!(git
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .all(|record| !record.prunable));
+}
+
+#[test]
 fn e7_builder_unregistered_worktree_is_branch_mutation_and_isolated() {
     run_live_unregistered_worktree_case(LiveReconcile::AfterHarvest);
 }

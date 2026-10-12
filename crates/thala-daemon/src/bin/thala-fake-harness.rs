@@ -72,6 +72,27 @@ fn run() -> io::Result<i32> {
     }
     if launch {
         increment_counter("THALA_FAKE_EXEC_COUNT")?;
+        if let Some(directory) = scenario.get("exec_count_dir").and_then(Value::as_str) {
+            let job = std::env::var("THALA_JOB").map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "THALA_JOB is required when exec_count_dir is configured",
+                )
+            })?;
+            if job.is_empty()
+                || !job.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'@')
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "THALA_JOB is not a safe execution-count key",
+                ));
+            }
+            let directory = PathBuf::from(directory);
+            fs::create_dir_all(&directory)?;
+            increment_counter_path(&directory.join(format!("{job}.count")))?;
+        }
     }
     if launch && scenario.get("paid_call").and_then(Value::as_bool) != Some(false) {
         increment_counter("THALA_FAKE_PAID_COUNT")?;
@@ -635,8 +656,11 @@ fn increment_counter(environment: &str) -> io::Result<()> {
     let Some(path) = std::env::var_os(environment) else {
         return Ok(());
     };
-    let path = PathBuf::from(path);
-    let current = fs::read_to_string(&path)
+    increment_counter_path(&PathBuf::from(path))
+}
+
+fn increment_counter_path(path: &Path) -> io::Result<()> {
+    let current = fs::read_to_string(path)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);

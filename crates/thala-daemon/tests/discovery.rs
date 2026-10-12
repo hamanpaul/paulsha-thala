@@ -157,6 +157,51 @@ fn discover_with_login_outcome(harness: HarnessKind, login: CommandOutcome) -> D
         .discover(&table, &runner)
 }
 
+fn protocol_stdout_over_four_mib(first_event: &str) -> Vec<u8> {
+    const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+    let filler = serde_json::json!({
+        "type": "progress",
+        "message": "x".repeat(2048)
+    })
+    .to_string();
+    let mut output = Vec::with_capacity(OUTPUT_LIMIT + 4096);
+    output.extend_from_slice(first_event.as_bytes());
+    output.push(b'\n');
+    while output.len() <= OUTPUT_LIMIT {
+        output.extend_from_slice(filler.as_bytes());
+        output.push(b'\n');
+    }
+    output
+}
+
+fn write_collection_inputs(
+    runtime_dir: &std::path::Path,
+    job_home: &std::path::Path,
+    stdout: &[u8],
+) -> (String, String, String) {
+    fs::create_dir_all(runtime_dir).unwrap();
+    fs::create_dir_all(job_home).unwrap();
+    let launch_path = runtime_dir.join("launch.json");
+    if !launch_path.exists() {
+        fs::write(launch_path, br#"{"env":{}}"#).unwrap();
+    }
+    fs::write(runtime_dir.join("stdout.log"), stdout).unwrap();
+    fs::write(runtime_dir.join("stderr.log"), b"").unwrap();
+    let payload_path = job_home.join("payload.json");
+    fs::write(&payload_path, b"{}").unwrap();
+    (
+        runtime_dir
+            .join("stdout.log")
+            .to_string_lossy()
+            .into_owned(),
+        runtime_dir
+            .join("stderr.log")
+            .to_string_lossy()
+            .into_owned(),
+        payload_path.to_string_lossy().into_owned(),
+    )
+}
+
 #[test]
 fn s11_12_codex_login_status_requires_matching_exit_and_combined_output() {
     for (exit, stdout, stderr, expected) in [
@@ -189,12 +234,112 @@ fn s11_12_claude_login_status_reads_only_json_logged_in_boolean() {
         ),
         (Some(0), r#"{"loggedIn":false}"#, LoginState::LoggedOut),
         (Some(0), "not json", LoginState::Unknown),
-        (Some(1), r#"{"loggedIn":true}"#, LoginState::Unknown),
+        (Some(1), r#"{"loggedIn":true}"#, LoginState::LoggedIn),
     ] {
         let record =
             discover_with_login_outcome(HarnessKind::Claude, command_outcome(exit, output, ""));
         assert_eq!(record.login, expected, "exit={exit:?} output={output:?}");
     }
+}
+
+#[test]
+fn s11_12_claude_auth_status_exit_one_logged_out() {
+    let record = discover_with_login_outcome(
+        HarnessKind::Claude,
+        command_outcome(Some(1), r#"{"loggedIn":false}"#, ""),
+    );
+    assert_eq!(record.login, LoginState::LoggedOut);
+    assert!(record.signals.contains(&DiscoverySignalKind::LoginStatus));
+}
+
+#[test]
+fn s17_2_claude_exit_one_logged_out_is_unavailable_doctor() {
+    let record = discover_with_login_outcome(
+        HarnessKind::Claude,
+        command_outcome(Some(1), r#"{"loggedIn":false}"#, ""),
+    );
+    assert_eq!(
+        decide_availability(&availability_inputs(
+            &record,
+            "claude",
+            "claude-haiku-5-5",
+            None
+        )),
+        AvailabilityDecision::UnavailableDoctor
+    );
+}
+
+#[test]
+fn s11_12_codex_collector_streams_stdout_over_four_mib() {
+    let runtime = TestRuntime::new().unwrap();
+    let runtime_dir = runtime.root.path().join("codex-runtime");
+    let job_home = runtime.root.path().join("codex-home");
+    let codex_home = job_home.join(".codex");
+    let rollout_dir = codex_home.join("sessions/2026/10/12");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::create_dir_all(&rollout_dir).unwrap();
+    fs::write(
+        runtime_dir.join("launch.json"),
+        serde_json::json!({
+            "env": {"CODEX_HOME": codex_home.to_string_lossy()}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        rollout_dir.join("rollout-large-codex-thread.jsonl"),
+        br#"{"type":"turn_context","payload":{"model":"gpt-6-luna"}}"#,
+    )
+    .unwrap();
+    let stdout =
+        protocol_stdout_over_four_mib(r#"{"type":"thread.started","thread_id":"codex-thread"}"#);
+    let (_, stderr_path, payload_path) = write_collection_inputs(&runtime_dir, &job_home, &stdout);
+    let stdout_path = runtime_dir
+        .join("stdout.log")
+        .to_string_lossy()
+        .into_owned();
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .unwrap();
+    let collected = adapter_for(HarnessKind::Codex, false, &table)
+        .unwrap()
+        .collect(&stdout_path, &stderr_path, &payload_path);
+    assert_eq!(
+        collected.observed_agent_model,
+        Some(AgentModel {
+            harness: "codex".into(),
+            model: "gpt-6-luna".into(),
+        })
+    );
+}
+
+#[test]
+fn s11_12_claude_collector_streams_stdout_over_four_mib() {
+    let runtime = TestRuntime::new().unwrap();
+    let runtime_dir = runtime.root.path().join("claude-runtime");
+    let job_home = runtime.root.path().join("claude-home");
+    let stdout = protocol_stdout_over_four_mib(
+        r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-haiku-5-5"}}"#,
+    );
+    let (stdout_path, stderr_path, payload_path) =
+        write_collection_inputs(&runtime_dir, &job_home, &stdout);
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Claude)
+        .unwrap();
+    let collected = adapter_for(HarnessKind::Claude, false, &table)
+        .unwrap()
+        .collect(&stdout_path, &stderr_path, &payload_path);
+    assert_eq!(
+        collected.observed_agent_model,
+        Some(AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-5-5".into(),
+        })
+    );
 }
 
 #[test]

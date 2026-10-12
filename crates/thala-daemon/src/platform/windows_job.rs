@@ -1,28 +1,38 @@
 #![cfg(windows)]
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, SetLastError, ERROR_ALREADY_EXISTS, FALSE,
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
     JobObjectBasicAccountingInformation, OpenJobObjectW, QueryInformationJobObject,
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 };
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
-    TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 const BOOT_ID_KEY: &str =
@@ -37,6 +47,289 @@ const ERROR_MORE_DATA: u32 = 234;
 pub const PROCESS_STILL_ACTIVE: u32 = 259;
 const JOB_OBJECT_SPIKE_ACCESS: u32 =
     JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
+const DISCOVERY_TERMINATION_EXIT_CODE: u32 = 0xE000_0002;
+
+pub fn try_wait_discovery_process(process: &OwnedHandle) -> io::Result<Option<Option<i32>>> {
+    // SAFETY: process is an open process handle retained by the caller.
+    let result = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+    if result == WAIT_TIMEOUT {
+        return Ok(None);
+    }
+    if result != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut exit_code = 0_u32;
+    // SAFETY: process is signaled and exit_code is writable for the API call.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(Some(exit_code as i32)))
+}
+
+pub fn terminate_discovery_process(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: process is an open process handle retained by the caller.
+    if unsafe { TerminateProcess(process.as_raw_handle(), DISCOVERY_TERMINATION_EXIT_CODE) } == 0 {
+        let error = io::Error::last_os_error();
+        if try_wait_discovery_process(process)?.is_some() {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Create a Windows process suspended, place it in `job`, and only then resume it.
+pub fn spawn_discovery_process(
+    program: &str,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    job: &OwnedHandle,
+) -> io::Result<(OwnedHandle, u32, Option<File>, Option<File>)> {
+    spawn_discovery_process_with_before_assignment(program, arguments, environment, job, |_| Ok(()))
+}
+
+fn spawn_discovery_process_with_before_assignment(
+    program: &str,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    job: &OwnedHandle,
+    before_assignment: impl FnOnce(HANDLE) -> io::Result<()>,
+) -> io::Result<(OwnedHandle, u32, Option<File>, Option<File>)> {
+    let (stdout_read, stdout_write) = create_inheritable_pipe()?;
+    let (stderr_read, stderr_write) = create_inheritable_pipe()?;
+    let stdin = open_inheritable_null()?;
+    let inherited_handles = [
+        stdin.as_raw_handle(),
+        stdout_write.as_raw_handle(),
+        stderr_write.as_raw_handle(),
+    ];
+    let command_line = command_line(program, arguments);
+    let mut command_line = command_line;
+    let mut environment_block = environment_block(environment);
+    let application = wide(program);
+    let mut startup: STARTUPINFOEXW =
+        // SAFETY: STARTUPINFOEXW is a C structure whose remaining fields must be zeroed.
+        unsafe { zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdin.as_raw_handle();
+    startup.StartupInfo.hStdOutput = stdout_write.as_raw_handle();
+    startup.StartupInfo.hStdError = stderr_write.as_raw_handle();
+
+    let mut attribute_bytes = 0_usize;
+    // SAFETY: this sizing call is documented to fail while returning the required size.
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_bytes);
+    }
+    if attribute_bytes == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut attribute_storage = vec![0_usize; attribute_bytes.div_ceil(size_of::<usize>())];
+    startup.lpAttributeList = attribute_storage.as_mut_ptr().cast();
+    // SAFETY: aligned storage has the size returned by the sizing call and remains alive
+    // through CreateProcessW and DeleteProcThreadAttributeList.
+    if unsafe {
+        InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &mut attribute_bytes)
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: inherited_handles is live and contains only the three inheritable standard
+    // handles configured above; the attribute list is initialized and writable.
+    let updated = unsafe {
+        UpdateProcThreadAttribute(
+            startup.lpAttributeList,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            inherited_handles.as_ptr().cast_mut().cast(),
+            size_of_val(&inherited_handles),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if updated == 0 {
+        // SAFETY: the attribute list was successfully initialized above.
+        unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut process_info = PROCESS_INFORMATION {
+        hProcess: null_mut(),
+        hThread: null_mut(),
+        dwProcessId: 0,
+        dwThreadId: 0,
+    };
+    // SAFETY: all strings are NUL-terminated and alive; the mutable command line and
+    // environment block meet CreateProcessW's writable buffer requirements; startup
+    // handles and attribute-list storage remain alive for the call.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            environment_block.as_mut_ptr().cast(),
+            null(),
+            &startup.StartupInfo,
+            &mut process_info,
+        )
+    };
+    // SAFETY: the attribute list was successfully initialized above.
+    unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let process = own_handle(process_info.hProcess)?;
+    let thread = own_handle(process_info.hThread)?;
+    let process_id = process_info.dwProcessId;
+    drop(stdout_write);
+    drop(stderr_write);
+    drop(stdin);
+
+    if let Err(error) = before_assignment(thread.as_raw_handle()) {
+        // SAFETY: process is still suspended and this function owns its process handle.
+        unsafe { TerminateProcess(process.as_raw_handle(), DISCOVERY_TERMINATION_EXIT_CODE) };
+        // SAFETY: process is a valid waitable process handle.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 1_000) };
+        return Err(error);
+    }
+
+    // SAFETY: process is an open handle to a CREATE_SUSPENDED process and job is an
+    // open Job Object; the process has not executed user code yet.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: the suspended process handle is valid and this path owns it.
+        unsafe { TerminateProcess(process.as_raw_handle(), DISCOVERY_TERMINATION_EXIT_CODE) };
+        // SAFETY: process is a valid waitable process handle.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 1_000) };
+        return Err(error);
+    }
+    // SAFETY: assigning succeeded; thread is the primary thread returned by this
+    // CreateProcessW call, and only this call can resume it.
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        let error = io::Error::last_os_error();
+        // SAFETY: process is assigned to job and still owned by this function.
+        unsafe { TerminateJobObject(job.as_raw_handle(), DISCOVERY_TERMINATION_EXIT_CODE) };
+        // SAFETY: process is a valid waitable process handle.
+        unsafe { WaitForSingleObject(process.as_raw_handle(), 1_000) };
+        return Err(error);
+    }
+
+    // SAFETY: ownership of each distinct read handle transfers to its File wrapper.
+    let stdout = unsafe { File::from(OwnedHandle::from_raw_handle(stdout_read.into_raw_handle())) };
+    // SAFETY: ownership of each distinct read handle transfers to its File wrapper.
+    let stderr = unsafe { File::from(OwnedHandle::from_raw_handle(stderr_read.into_raw_handle())) };
+    Ok((process, process_id, Some(stdout), Some(stderr)))
+}
+
+fn create_inheritable_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let mut reader = null_mut();
+    let mut writer = null_mut();
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: all output pointers and the inheritable security descriptor remain valid.
+    if unsafe { CreatePipe(&mut reader, &mut writer, &security, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreatePipe returned distinct valid handles, both owned by this function.
+    let reader = own_handle(reader)?;
+    // SAFETY: CreatePipe returned a valid writer handle owned by this function.
+    let writer = own_handle(writer)?;
+    // SAFETY: reader is a valid pipe read handle; only the write endpoint must inherit.
+    if unsafe { SetHandleInformation(reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer))
+}
+
+fn open_inheritable_null() -> io::Result<OwnedHandle> {
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: NUL is a valid device path and the security descriptor requests an
+    // inheritable handle for the child stdin.
+    let handle: HANDLE = unsafe {
+        CreateFileW(
+            wide("NUL").as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &security,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    own_handle(handle)
+}
+
+fn command_line(program: &str, arguments: &[String]) -> Vec<u16> {
+    let mut command = quote_windows_argument(program);
+    for argument in arguments {
+        command.push(' ');
+        command.push_str(&quote_windows_argument(argument));
+    }
+    std::ffi::OsStr::new(&command)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn quote_windows_argument(argument: &str) -> String {
+    if !argument.is_empty()
+        && !argument
+            .chars()
+            .any(|character| character.is_whitespace() || character == '"')
+    {
+        return argument.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    let mut backslashes = 0;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            character => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                quoted.push(character);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+fn environment_block(environment: &BTreeMap<String, String>) -> Vec<u16> {
+    let mut entries = environment.iter().collect::<Vec<_>>();
+    entries.sort_by(|(left, _), (right, _)| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend(std::ffi::OsStr::new(&format!("{key}={value}")).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    if environment.is_empty() {
+        block.push(0);
+    }
+    block
+}
 
 fn wide(value: &str) -> Vec<u16> {
     std::ffi::OsStr::new(value)
@@ -496,4 +789,88 @@ pub fn read_boot_id() -> io::Result<u32> {
         ));
     }
     Ok(boot_id)
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod discovery_tests {
+    use super::*;
+    use std::io::Read;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::SuspendThread;
+
+    #[test]
+    fn windows_discovery_primary_thread_is_suspended_before_job_assignment() {
+        let directory = tempfile::tempdir().unwrap();
+        let scenario_path = directory.path().join("scenario.json");
+        std::fs::write(&scenario_path, "{}").unwrap();
+        let executable = current_executable_path().unwrap();
+        let fake = executable
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("thala-fake-harness.exe");
+        assert!(fake.is_file(), "fake harness binary is missing");
+        let environment = BTreeMap::from([
+            (
+                "HOME".into(),
+                directory.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "USERPROFILE".into(),
+                directory.path().to_string_lossy().into_owned(),
+            ),
+            ("THALA_FAKE_AS".into(), "codex".into()),
+            (
+                "THALA_FAKE_SCENARIO".into(),
+                scenario_path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let job_name = format!(
+            r"Local\thala-discovery-test-{}-{}",
+            std::process::id(),
+            directory.path().file_name().unwrap().to_string_lossy()
+        );
+        let job = create_named_job_object(&job_name).unwrap();
+        let mut child = spawn_discovery_process_with_before_assignment(
+            &fake.to_string_lossy(),
+            &["--version".into()],
+            &environment,
+            &job,
+            |thread| {
+                // SAFETY: `thread` is the primary thread returned suspended by this call.
+                let previous_suspend_count = unsafe { SuspendThread(thread) };
+                if previous_suspend_count == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: undo the temporary suspend above, restoring the state observed.
+                if unsafe { ResumeThread(thread) } == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                if previous_suspend_count == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "discovery primary thread was not suspended before Job Object assignment",
+                    ))
+                }
+            },
+        )
+        .expect("CREATE_SUSPENDED must keep the primary thread stopped before assignment");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit_code = loop {
+            if let Some(exit_code) = try_wait_discovery_process(&child.0).unwrap() {
+                break exit_code;
+            }
+            assert!(Instant::now() < deadline, "fake harness did not exit");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let mut stdout = child.2.take().unwrap();
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).unwrap();
+        assert_eq!(exit_code, Some(0));
+        assert!(String::from_utf8_lossy(&output).contains("codex fake 0.1.0"));
+    }
 }

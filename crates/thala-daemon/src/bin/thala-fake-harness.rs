@@ -171,11 +171,17 @@ fn run() -> io::Result<i32> {
                         "inherited pipe child release file is required",
                     )
                 })?;
-            if let Some(milliseconds) = scenario
-                .get("inherited_pipe_child_delay_ms")
-                .and_then(Value::as_u64)
+            if scenario
+                .get("inherited_pipe_child_immediately")
+                .and_then(Value::as_bool)
+                != Some(true)
             {
-                thread::sleep(Duration::from_millis(milliseconds.min(5_000)));
+                if let Some(milliseconds) = scenario
+                    .get("inherited_pipe_child_delay_ms")
+                    .and_then(Value::as_u64)
+                {
+                    thread::sleep(Duration::from_millis(milliseconds.min(5_000)));
+                }
             }
             let child = Command::new(std::env::current_exe()?)
                 .env("THALA_FAKE_CHILD", seconds.to_string())

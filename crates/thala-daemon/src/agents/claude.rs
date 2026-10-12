@@ -37,9 +37,6 @@ pub(super) fn collect(
 }
 
 fn parse_login_status(outcome: &CommandOutcome) -> Option<LoginState> {
-    if outcome.exit_code != Some(0) {
-        return None;
-    }
     let value: serde_json::Value = serde_json::from_slice(&outcome.stdout).ok()?;
     match value.get("loggedIn")?.as_bool()? {
         true => Some(LoginState::LoggedIn),

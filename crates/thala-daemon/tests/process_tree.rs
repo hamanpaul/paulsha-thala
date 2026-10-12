@@ -100,14 +100,14 @@ fn linux_s11_2_process_group_kill_reaches_grandchildren() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
-    use std::fs;
     use std::process::Command;
 
     let ready = tempfile::tempdir().unwrap();
     let ready_file = ready.path().join("setsid-child.pid");
     let nonce = format!("setsid-descendant-{}", std::process::id());
     let nonce_argument = format!("--thala-nonce={nonce}");
-    let script = "trap 'exit 0' TERM; setsid bash -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1\"; while :; do sleep 1; done' bash \"$1\" & wait";
+    // The inner shell publishes its PID by rename, so the ready file is either absent or complete.
+    let script = "trap 'exit 0' TERM; setsid bash -c 'trap \"\" TERM; printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; while :; do sleep 1; done' bash \"$1\" & wait";
     let child = thala_daemon::platform::unix::spawn_in_new_session(
         "bash",
         &[
@@ -131,19 +131,7 @@ fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
         thala_daemon::platform::unix::process_start_time(wrapper_pid).unwrap(),
         &nonce,
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !ready_file.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        ready_file.exists(),
-        "setsid descendant did not become ready"
-    );
-    let descendant_pid: u32 = fs::read_to_string(&ready_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let descendant_pid = wait_for_published_pid(&ready_file);
     let descendant_start = thala_daemon::platform::unix::process_start_time(descendant_pid)
         .expect("setsid descendant remains alive before cancellation");
 
@@ -152,8 +140,7 @@ fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
         &runtime,
         1,
     );
-    let descendant_gone = thala_daemon::platform::unix::process_start_time(descendant_pid)
-        .map_or(true, |start| start != descendant_start);
+    let descendant_gone = !process_still_running(descendant_pid, descendant_start);
     if !descendant_gone {
         let _ = Command::new("kill")
             .args(["-KILL", &descendant_pid.to_string()])
@@ -167,10 +154,47 @@ fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
     );
 }
 
+/// Waits until the fixture has published its PID. Checking only for the file can observe an
+/// empty file while a writer is still filling it, so the content must parse before it is used.
+#[cfg(target_os = "linux")]
+fn wait_for_published_pid(path: &std::path::Path) -> u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(pid) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "descendant did not publish its pid"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Reports whether the process with this PID and start time is still running. A zombie has
+/// already exited and only waits to be reaped by its adopter, yet `process_start_time` still
+/// reports it, so the zombie state is checked explicitly.
+#[cfg(target_os = "linux")]
+fn process_still_running(pid: u32, start_time: u64) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    // Fields after the command name: state, ppid, pgrp, session, ..., starttime (field 22).
+    let fields: Vec<&str> = stat[close + 1..].split_ascii_whitespace().collect();
+    let state = fields.first().copied().unwrap_or_default();
+    let observed_start = fields.get(19).and_then(|field| field.parse::<u64>().ok());
+    observed_start == Some(start_time) && !matches!(state, "Z" | "X")
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_s11_2_tracked_descendant_session_change_does_not_escape_reaping() {
-    use std::fs;
     use std::process::Command;
 
     let ready = tempfile::tempdir().unwrap();
@@ -178,8 +202,11 @@ fn linux_s11_2_tracked_descendant_session_change_does_not_escape_reaping() {
     let changed_file = ready.path().join("tracked-descendant.setsid");
     let nonce = format!("tracked-setsid-{}", std::process::id());
     let nonce_argument = format!("--thala-nonce={nonce}");
-    let child_script = "import os,signal,sys,time; ready=sys.argv[1]; changed=sys.argv[2]; parent=os.getppid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); open(ready,'w').write(str(os.getpid()));\nwhile os.getppid()==parent: time.sleep(.005)\nos.setsid(); open(changed,'w').write(str(os.getpid()));\nwhile True: time.sleep(1)";
-    let wrapper_script = "python3 -c \"$2\" \"$1\" \"$3\" & sleep 0.3";
+    // The PID is published with an atomic rename, so the ready file is either absent or complete.
+    let child_script = "import os,signal,sys,time; ready=sys.argv[1]; changed=sys.argv[2]; parent=os.getppid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); tmp=ready+'.tmp'; fd=os.open(tmp, os.O_WRONLY|os.O_CREAT|os.O_TRUNC); os.write(fd, str(os.getpid()).encode()); os.close(fd); os.replace(tmp, ready);\nwhile os.getppid()==parent: time.sleep(.005)\nos.setsid(); open(changed,'w').write(str(os.getpid()));\nwhile True: time.sleep(1)";
+    // The wrapper stays alive until kill_tree's SIGTERM ends this foreground sleep, so kill_tree
+    // always finds it running even when the fixture starts slowly.
+    let wrapper_script = "python3 -c \"$2\" \"$1\" \"$3\" & sleep 30";
     let child = thala_daemon::platform::unix::spawn_in_new_session(
         "bash",
         &[
@@ -205,19 +232,7 @@ fn linux_s11_2_tracked_descendant_session_change_does_not_escape_reaping() {
         thala_daemon::platform::unix::process_start_time(wrapper_pid).unwrap(),
         &nonce,
     );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !ready_file.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        ready_file.exists(),
-        "tracked descendant did not become ready"
-    );
-    let descendant_pid: u32 = fs::read_to_string(&ready_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let descendant_pid = wait_for_published_pid(&ready_file);
     let descendant_start = thala_daemon::platform::unix::process_start_time(descendant_pid)
         .expect("descendant is alive before the wrapper exits");
 
@@ -227,9 +242,9 @@ fn linux_s11_2_tracked_descendant_session_change_does_not_escape_reaping() {
         1,
     );
     let _ = common::wait_for_child(child, std::time::Duration::from_secs(10));
-    let _ = common::poll_until(std::time::Duration::from_secs(2), || !changed_file.exists());
-    let descendant_gone = thala_daemon::platform::unix::process_start_time(descendant_pid)
-        .map_or(true, |start| start != descendant_start);
+    // Waits for the session change itself, which follows the wrapper's exit within milliseconds.
+    let _ = common::poll_until(std::time::Duration::from_secs(2), || changed_file.exists());
+    let descendant_gone = !process_still_running(descendant_pid, descendant_start);
     if !descendant_gone {
         let _ = Command::new("kill")
             .args(["-KILL", &descendant_pid.to_string()])

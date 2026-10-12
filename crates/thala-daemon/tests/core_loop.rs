@@ -107,6 +107,52 @@ fn m3_wp11_real_core_tick_publishes_slow_tick_streak_for_doctor() {
 }
 
 #[test]
+fn m3_wp10_real_core_tick_stats_are_read_by_monitor_doctor() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let config = common::daemon_config(&runtime).expect("injected daemon config");
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-core-doctor-tick-stats")
+        .expect("spawn real Core binary");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity after acquiring core.lock");
+
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let tick = loop {
+        if let Ok(bytes) = fs::read(&tick_path) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                break value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not publish core-tick.json"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(tick["slow_tick_streak"].as_u64(), Some(0));
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let mut slow_tick = tick;
+    slow_tick["slow_tick_streak"] = serde_json::json!(3);
+    thala_daemon::envelope_io::write_json_atomic(&tick_path, &slow_tick)
+        .expect("inject a deterministic three-tick streak");
+    let _monitor = common::wp10_core::RunningMonitor::start(&config.paths);
+    let reply = common::wp10_core::request(
+        &config.paths.monitor_endpoint,
+        thala_domain::projection::MonitorQuery::Doctor,
+    )
+    .expect("request monitor Doctor");
+    match reply {
+        thala_domain::projection::MonitorReply::Doctor(view) => assert!(view
+            .entries
+            .iter()
+            .any(|entry| entry.kind == thala_domain::projection::DoctorKind::TickSlow)),
+        other => panic!("Doctor reply expected, got {other:?}"),
+    }
+}
+
+#[test]
 fn e7_f_w4_builder_head_commit_creates_branch_ref_and_candidate() {
     use thala_domain::candidate::{CandidateIdentity, CandidateOrigin};
     use thala_domain::job::LaunchRecord;
@@ -967,4 +1013,587 @@ fn s7_2_duplicate_dispatch_is_idempotent() {
         )
         .expect("read recovered Ready attempt number");
     assert_eq!(recovered_attempt, dispatched_attempt);
+}
+
+#[test]
+fn s7_2_pending_ready_job_not_redispatched() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) = core_loop_open_claim_fixture(&runtime, "claim-wp10-f-l6");
+    config.tick_interval_ms = 10;
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-f-l6",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+
+    let mut initial = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l6")
+        .expect("spawn initial Core");
+    initial
+        .wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let mut observed_tick = Some(wait_for_core_tick_after(&tick_path, None));
+    initial.request_stop().expect("stop initial Core");
+    assert!(initial.wait().expect("initial Core shuts down").success());
+
+    let (jobs_before_restart, reserves_before_restart): (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM jobs WHERE claim_id = ?1),
+                    (SELECT count(*) FROM budget_ledger WHERE kind = 'reserve' AND reservation_id IN (SELECT reservation_id FROM jobs WHERE claim_id = ?1))",
+            [claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read first Core dispatch");
+    assert!(
+        jobs_before_restart > 0,
+        "initial tick dispatches Ready jobs"
+    );
+    assert_eq!(jobs_before_restart, reserves_before_restart);
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l6")
+        .expect("spawn replacement Core while daemon is stopped");
+    core.wait_for_runtime_identity()
+        .expect("replacement Core publishes runtime identity");
+    for _ in 0..5 {
+        observed_tick = Some(wait_for_core_tick_after(&tick_path, observed_tick));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shuts down").success());
+
+    let (job_rows, current_rows, reserve_rows): (i64, i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM jobs WHERE claim_id = ?1),
+                    (SELECT count(*) FROM jobs WHERE claim_id = ?1 AND is_current = 1),
+                    (SELECT count(*) FROM budget_ledger WHERE kind = 'reserve' AND reservation_id IN (SELECT reservation_id FROM jobs WHERE claim_id = ?1))",
+            [claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read pending Ready and ledger rows");
+    assert_eq!(
+        job_rows, jobs_before_restart,
+        "five Core ticks add no attempts"
+    );
+    assert_eq!(
+        current_rows, jobs_before_restart,
+        "all pending Ready rows remain current"
+    );
+    assert_eq!(
+        reserve_rows, reserves_before_restart,
+        "Core does not duplicate Reserve"
+    );
+
+    let view_json: String = connection
+        .query_row(
+            "SELECT view_json FROM derived_views WHERE claim_id = ?1",
+            [claim.as_ref()],
+            |row| row.get(0),
+        )
+        .expect("Core persisted the latest claim projection");
+    let view: serde_json::Value = serde_json::from_str(&view_json).unwrap();
+    assert!(view["rendered"]["actions"]
+        .as_array()
+        .is_some_and(|actions| actions.iter().any(|action| action
+            .as_str()
+            .is_some_and(|text| text.contains("啟動 job")))));
+}
+
+#[test]
+fn s7_2_pending_ready_projection_includes_current_job() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture(&runtime, "claim-wp10-f-l6-status");
+    config.tick_interval_ms = 10;
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-f-l6-status",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l6-status")
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core runtime identity");
+    wait_for_core_tick_after(
+        &Path::new(&config.paths.state_dir).join("core-tick.json"),
+        None,
+    );
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let _monitor = common::wp10_core::RunningMonitor::start(&config.paths);
+    let reply = common::wp10_core::request(
+        &config.paths.monitor_endpoint,
+        thala_domain::projection::MonitorQuery::Status {
+            claim: Some(claim.clone()),
+        },
+    )
+    .expect("request monitor status");
+    let jobs = thala_store::facts::load_jobs(&connection, &claim).unwrap();
+    let mut ready = jobs
+        .iter()
+        .filter(|job| job.current && job.state == thala_domain::job::JobState::Ready)
+        .map(|job| job.r#ref.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        !ready.is_empty(),
+        "Core leaves current Ready jobs for daemon launch"
+    );
+    ready.sort_by(|left, right| {
+        left.job
+            .cmp(&right.job)
+            .then_with(|| left.attempt.cmp(&right.attempt))
+    });
+    match reply {
+        thala_domain::projection::MonitorReply::Status(status) => {
+            let view = status
+                .claims
+                .iter()
+                .find(|item| item.claim == claim)
+                .expect("status contains this claim");
+            let mut projected = view.pending_launch.clone();
+            projected.sort_by(|left, right| {
+                left.job
+                    .cmp(&right.job)
+                    .then_with(|| left.attempt.cmp(&right.attempt))
+            });
+            assert_eq!(projected, ready);
+        }
+        other => panic!("Status reply expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn s7_2_stage_with_unconfirmed_exit_is_not_redispatched() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture(&runtime, "claim-wp10-f-k-hold");
+    config.tick_interval_ms = 10;
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-f-k-hold",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-k-hold")
+        .expect("spawn Core to create current Ready job");
+    core.wait_for_runtime_identity()
+        .expect("Core runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let mut last_tick = wait_for_core_tick_after(&tick_path, None);
+    let ready = thala_store::facts::load_jobs(&connection, &claim)
+        .expect("load dispatched job")
+        .into_iter()
+        .find(|job| {
+            job.current
+                && job.state == thala_domain::job::JobState::Ready
+                && job.agent_model.harness == "codex"
+        })
+        .expect("first Core tick dispatches a Codex Ready job");
+    assert!(thala_store::write::begin_launch(
+        &connection,
+        &ready.r#ref,
+        thala_domain::job::JobIsolation::UidSeparated,
+    )
+    .expect("mark launch pending"));
+    for _ in 0..5 {
+        last_tick = wait_for_core_tick_after(&tick_path, Some(last_tick));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let jobs = thala_store::facts::load_jobs(&connection, &claim).unwrap();
+    let current = jobs
+        .iter()
+        .filter(|job| job.current && job.stage == ready.stage)
+        .collect::<Vec<_>>();
+    assert_eq!(current.len(), 1, "held stage keeps exactly one current job");
+    assert_eq!(
+        current[0].r#ref, ready.r#ref,
+        "no replacement attempt is dispatched"
+    );
+}
+
+#[test]
+fn s7_2_superseded_ready_job_releases_reservation() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) = core_loop_open_claim_fixture(&runtime, "claim-wp10-f-l7");
+    config.tick_interval_ms = 10;
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-f-l7",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l7")
+        .expect("spawn Core to dispatch Ready jobs");
+    core.wait_for_runtime_identity()
+        .expect("Core runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let mut last_tick = wait_for_core_tick_after(&tick_path, None);
+    let old = thala_store::facts::load_jobs(&connection, &claim)
+        .expect("load first dispatch")
+        .into_iter()
+        .find(|job| {
+            job.current
+                && job.state == thala_domain::job::JobState::Ready
+                && job.agent_model.harness == "codex"
+        })
+        .expect("Core dispatches a Codex job");
+    core.request_stop()
+        .expect("stop Core before atomic fixture update");
+    assert!(core.wait().expect("initial Core shutdown").success());
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    let mut authorization = facts.authorization.clone();
+    authorization.version += 1;
+    authorization.allowed_agent_models = vec![thala_domain::authorization::AgentModel {
+        harness: "codex".into(),
+        model: "gpt-6-wp10-alternate".into(),
+    }];
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &claim,
+        authorization.version,
+        &authorization,
+    )
+    .expect("persist tightened model binding");
+    let alternate = authorization.allowed_agent_models[0].clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![alternate.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: 1_800_000_000,
+        login_failure_valid_until_unix: None,
+    };
+    thala_store::write::insert_snapshot(
+        &connection,
+        &Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(facts.observed_seq.0 + 100),
+            SnapshotBody::AgentCapability {
+                available: vec![alternate.clone()],
+                discovered: vec![discovery],
+            },
+        )
+        .expect("alternate model discovery snapshot"),
+    )
+    .expect("persist alternate model discovery");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l7")
+        .expect("restart Core with changed authorization");
+    core.wait_for_runtime_identity()
+        .expect("replacement Core runtime identity");
+    for _ in 0..4 {
+        last_tick = wait_for_core_tick_after(&tick_path, Some(last_tick));
+    }
+    core.request_stop().expect("stop Core after binding change");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let jobs = thala_store::facts::load_jobs(&connection, &claim).unwrap();
+    let old_after = jobs
+        .iter()
+        .find(|job| job.r#ref == old.r#ref)
+        .expect("retain old job as history");
+    assert!(
+        !old_after.current,
+        "changed authorization supersedes the old Ready row"
+    );
+    let replacement = jobs
+        .iter()
+        .find(|job| job.current && job.stage == old.stage)
+        .expect("Core dispatches a replacement for the same stage");
+    assert_eq!(replacement.r#ref.attempt, old.r#ref.attempt + 1);
+    assert_eq!(replacement.agent_model, alternate);
+    let ledger = thala_store::facts::load_ledger(&connection, &claim).unwrap();
+    let old_kinds = ledger
+        .iter()
+        .filter(|entry| entry.reservation == old.reservation)
+        .map(|entry| entry.kind)
+        .collect::<Vec<_>>();
+    assert!(old_kinds.ends_with(&[
+        thala_domain::budget::LedgerKind::Bind,
+        thala_domain::budget::LedgerKind::Settle,
+        thala_domain::budget::LedgerKind::Release,
+    ]));
+    let replacement_kinds = ledger
+        .iter()
+        .filter(|entry| entry.reservation == replacement.reservation)
+        .map(|entry| entry.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        replacement_kinds,
+        vec![
+            thala_domain::budget::LedgerKind::Estimate,
+            thala_domain::budget::LedgerKind::Reserve,
+        ]
+    );
+}
+
+#[test]
+fn s12_reserve_not_duplicated_on_refused_launch() {
+    use thala_domain::resource::SubscriptionAvailability;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) = core_loop_open_claim_fixture(&runtime, "claim-wp10-f-l8");
+    config.tick_interval_ms = 10;
+    thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-f-l8",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-f-l8")
+        .expect("spawn Core to create current Ready job");
+    core.wait_for_runtime_identity()
+        .expect("Core runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let mut last_tick = wait_for_core_tick_after(&tick_path, None);
+    let ready = thala_store::facts::load_jobs(&connection, &claim)
+        .expect("load dispatched job")
+        .into_iter()
+        .find(|job| {
+            job.current
+                && job.state == thala_domain::job::JobState::Ready
+                && job.agent_model.harness == "codex"
+        })
+        .expect("first Core tick dispatches a Codex Ready job");
+    let quota_snapshot = |seq, exhausted| {
+        Snapshot::new(
+            SnapshotKind::Quota,
+            Seq(seq),
+            SnapshotBody::Quota(SubscriptionAvailability {
+                subscription: "codex".into(),
+                agent_model: ready.agent_model.clone(),
+                weekly_remaining_pct: Some(80),
+                five_hour_exhausted: exhausted,
+                rate_limited_retry_after_secs: None,
+                credential_ok: true,
+                cli_present: true,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                observed_unix: Some(1_800_000_000),
+                valid_until_unix: Some(1_800_003_600),
+            }),
+        )
+        .expect("quota snapshot identity")
+    };
+    let initial_facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    thala_store::write::insert_snapshot(
+        &connection,
+        &quota_snapshot(initial_facts.observed_seq.0 + 100, true),
+    )
+    .expect("record exhausted five-hour quota");
+    let facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fake Codex discovery snapshot");
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut doctors = Vec::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp10-f-l8",
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctors,
+        &mut wrappers,
+        &process_tree,
+    )
+    .expect("launch recheck conservatively refuses exhausted quota");
+    let launch_refusals = thala_store::facts::load_launch_refusals(&connection, &claim)
+        .expect("read quota refusal facts");
+    assert!(
+        launch_refusals
+            .iter()
+            .any(|(job, _)| job == &ready.r#ref),
+        "selected job {:?} with model {:?} was not refused; jobs={:?}; refusals={launch_refusals:?}",
+        ready.r#ref,
+        ready.agent_model,
+        thala_store::facts::load_jobs(&connection, &claim).unwrap()
+    );
+
+    for _ in 0..5 {
+        last_tick = wait_for_core_tick_after(&tick_path, Some(last_tick));
+    }
+    core.request_stop()
+        .expect("stop Core after ResourceRace ticks");
+    assert!(core.wait().expect("Core shutdown").success());
+    let jobs = thala_store::facts::load_jobs(&connection, &claim).unwrap();
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.current && job.stage == ready.stage)
+            .map(|job| job.r#ref.clone())
+            .collect::<Vec<_>>(),
+        vec![ready.r#ref.clone()]
+    );
+    let reserve_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM budget_ledger WHERE reservation_id = ?1 AND kind = 'reserve'",
+            [ready.reservation.as_ref()],
+            |row| row.get(0),
+        )
+        .expect("count the current reservation");
+    assert_eq!(reserve_count, 1, "ResourceRace preserves one Reserve");
+
+    let restored_facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    thala_store::write::insert_snapshot(
+        &connection,
+        &quota_snapshot(restored_facts.observed_seq.0 + 100, false),
+    )
+    .expect("record recovered quota");
+    let restored_facts = thala_store::facts::load_claim_facts(&connection, &claim).unwrap();
+    let discovery = restored_facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fake Codex discovery remains present");
+    let spawned_before_recovery = process_tree.spawn_count();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-wp10-f-l8",
+        Some(thala_domain::job::JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctors,
+        &mut wrappers,
+        &process_tree,
+    )
+    .expect("recovered quota permits launch of the original Ready job");
+    assert_eq!(process_tree.spawn_count(), spawned_before_recovery + 1);
+    assert!(thala_store::facts::load_jobs(&connection, &claim)
+        .unwrap()
+        .iter()
+        .any(|job| job.r#ref == ready.r#ref
+            && matches!(job.state, thala_domain::job::JobState::Launched(_))));
+}
+
+fn wait_for_core_tick_after(path: &Path, previous: Option<SystemTime>) -> SystemTime {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(modified) = fs::metadata(path).and_then(|metadata| metadata.modified()) {
+            if previous.map_or(true, |previous| modified > previous) {
+                return modified;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not publish its next tick"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn core_loop_open_claim_fixture(
+    runtime: &common::TestRuntime,
+    claim_id: &str,
+) -> (
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::ids::ClaimId,
+) {
+    let config = common::daemon_config(runtime).expect("injected daemon config");
+    let connection = common::launch::open_test_store(runtime).expect("open fixture store");
+    let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture repository");
+    let head = git
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new(claim_id).build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.merge_queue.current_tip = head.clone();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let target_snapshot = facts
+        .snapshots
+        .get(&SnapshotKind::GitTargetTip)
+        .expect("fixture has a target tip snapshot");
+    let SnapshotBody::GitTargetTip(mut target) = target_snapshot.body.clone() else {
+        panic!("target tip snapshot has its declared body");
+    };
+    target.commit = head;
+    facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            target_snapshot.observed_seq,
+            SnapshotBody::GitTargetTip(target),
+        )
+        .expect("real target tip snapshot"),
+    );
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: 1_800_000_000,
+        login_failure_valid_until_unix: None,
+    };
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            Seq(facts.observed_seq.0 + 1),
+            SnapshotBody::AgentCapability {
+                available: vec![thala_domain::authorization::AgentModel {
+                    harness: "codex".into(),
+                    model: discovery.available_models[0].clone(),
+                }],
+                discovered: vec![discovery],
+            },
+        )
+        .expect("fixture capability snapshot"),
+    );
+    facts.budgets.push(
+        Budget::new(
+            BudgetId::from("budget-wp10-f-l6"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            Units(100),
+        )
+        .expect("fixture claim budget"),
+    );
+    let claim = facts.claim.id.clone();
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+        .expect("persist initial open claim without dispatched jobs");
+    (config, connection, claim)
 }

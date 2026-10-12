@@ -7,8 +7,8 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use thala_domain::agent::HarnessKind;
-use thala_domain::job::{BindingMismatch, JobIsolation, RuntimeInstanceSource};
+use thala_domain::agent::{FailureMarker, HarnessKind};
+use thala_domain::job::{BindingMismatch, JobIsolation, RuntimeInstanceSource, TerminalRecord};
 
 fn run_builder_through_real_core(
     model: Option<&str>,
@@ -23,7 +23,34 @@ fn run_builder_through_real_core_with_failure(
     stderr: Option<&str>,
     exit_code: Option<i64>,
 ) -> (String, Option<String>, Option<String>) {
+    run_builder_through_real_core_with_failure_and_marker(
+        model,
+        payload_reports_selected_model,
+        stderr,
+        exit_code,
+        None,
+        None,
+    )
+}
+
+fn run_builder_through_real_core_with_failure_and_marker(
+    model: Option<&str>,
+    payload_reports_selected_model: bool,
+    stderr: Option<&str>,
+    exit_code: Option<i64>,
+    extra_marker: Option<thala_domain::agent::FailureMarker>,
+    terminal_marker: Option<FailureMarker>,
+) -> (String, Option<String>, Option<String>) {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let mut config = config;
+    if let Some(marker) = extra_marker {
+        let table = config
+            .harness_tables
+            .iter_mut()
+            .find(|table| table.harness == HarnessKind::Codex)
+            .expect("fixture has a Codex command table");
+        table.markers.push(("option ignored".into(), marker));
+    }
     let runtime_instance = thala_store::write::record_runtime_instance(
         &connection,
         RuntimeInstanceSource::Injected,
@@ -80,6 +107,16 @@ fn run_builder_through_real_core_with_failure(
     .expect("launch fake harness job");
     assert_eq!(wrappers.len(), 1);
     assert!(wrappers.remove(0).wait().unwrap().success());
+
+    if let Some(marker) = terminal_marker {
+        let runtime_dir = std::path::Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let terminal_path = runtime_dir.join("terminal.json");
+        let mut terminal: TerminalRecord =
+            thala_daemon::envelope_io::read_json(&terminal_path).unwrap();
+        terminal.failure_markers.insert(marker);
+        thala_daemon::envelope_io::write_json_atomic(&terminal_path, &terminal).unwrap();
+    }
 
     let mut core =
         common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
@@ -157,4 +194,53 @@ fn c5_rate_limit_without_observed_model_keeps_failure_class() {
     assert_eq!(acceptance, "applied");
     assert_eq!(mismatch, None);
     assert_eq!(failure.as_deref(), Some("rate_limited"));
+}
+
+#[test]
+fn c5_ignored_option_is_contract_violation() {
+    let (acceptance, mismatch, failure) = run_builder_through_real_core_with_failure_and_marker(
+        None,
+        false,
+        Some("option ignored"),
+        Some(0),
+        Some(thala_domain::agent::FailureMarker::OptionIgnored),
+        None,
+    );
+    assert_eq!(acceptance, "applied");
+    assert_eq!(mismatch, None);
+    assert_eq!(failure.as_deref(), Some("contract_violation"));
+}
+
+#[test]
+fn c5_launch_time_model_rejection_is_model_unavailable() {
+    let (acceptance, mismatch, failure) =
+        run_builder_through_real_core_with_failure(None, false, Some("model unavailable"), Some(1));
+    assert_eq!(acceptance, "applied");
+    assert_eq!(mismatch, None);
+    assert_eq!(failure.as_deref(), Some("model_unavailable"));
+}
+
+#[test]
+fn c5_failure_without_identity_keeps_failure_class() {
+    for (marker, expected) in [
+        (FailureMarker::RateLimited, "rate_limited"),
+        (FailureMarker::AuthRequired, "auth"),
+        (
+            FailureMarker::WeeklyQuotaExhausted,
+            "weekly_quota_exhausted",
+        ),
+        (FailureMarker::ModelUnavailable, "model_unavailable"),
+    ] {
+        let (acceptance, mismatch, failure) = run_builder_through_real_core_with_failure_and_marker(
+            None,
+            false,
+            None,
+            Some(1),
+            None,
+            Some(marker),
+        );
+        assert_eq!(acceptance, "applied", "marker {marker:?}");
+        assert_eq!(mismatch, None, "marker {marker:?}");
+        assert_eq!(failure.as_deref(), Some(expected), "marker {marker:?}");
+    }
 }

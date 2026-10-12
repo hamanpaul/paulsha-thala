@@ -893,7 +893,7 @@ mod tests {
     use thala_domain::workflow::WorkflowKind;
 
     #[test]
-    fn c4_379_core_harvest_gate_verdict_is_derived_from_terminal_exit() {
+    fn c4_379_gate_nonzero_exit_is_completed_with_fail_verdict() {
         use thala_domain::authorization::AgentModel;
         use thala_domain::candidate::CandidateIdentity;
         use thala_domain::ids::{BuildId, JobId, ReservationId, StageId};

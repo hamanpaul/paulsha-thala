@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -130,6 +130,36 @@ fn create_junction(target: &Path, link: &Path) -> io::Result<()> {
     }
 }
 
+/// Upper bound on `ETXTBSY` retries in `spawn_retrying_text_file_busy`, 10 ms apart.
+const TEXT_FILE_BUSY_RETRIES: u32 = 50;
+
+/// Spawns `command`, retrying only `ETXTBSY`. A fork running on another thread of this process
+/// can inherit the writable descriptor of a script that was just written, and the inherited copy
+/// stays open until that child execs, so the script's own exec can fail briefly. Renaming the
+/// script does not avoid this, because the inherited descriptor refers to the same inode.
+fn spawn_retrying_text_file_busy(command: &mut Command) -> io::Result<Child> {
+    let mut attempts = 0;
+    loop {
+        match command.spawn() {
+            Err(error) if is_text_file_busy(&error) && attempts < TEXT_FILE_BUSY_RETRIES => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_text_file_busy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_text_file_busy(_error: &io::Error) -> bool {
+    false
+}
+
 pub fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -145,7 +175,7 @@ pub fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<Output
     };
     #[cfg(unix)]
     let process_job = ();
-    let mut child = command.spawn()?;
+    let mut child = spawn_retrying_text_file_busy(&mut command)?;
     let deadline = Instant::now() + timeout;
     let stop_deadline = deadline - timeout.min(Duration::from_millis(100));
     #[cfg(windows)]

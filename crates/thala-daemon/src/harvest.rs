@@ -1,1 +1,1048 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::Path;
 
+use rusqlite::OptionalExtension;
+use thala_domain::agent::{
+    gate_verdict_from_exit, BuildLocationFacts, DiscoverySignalKind, HarnessKind, LoginState,
+};
+use thala_domain::budget::Units;
+use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey};
+use thala_domain::candidate::SubjectSurfaces;
+use thala_domain::decision::DecisionOrigin;
+use thala_domain::decision::{Decision, DecisionKind};
+use thala_domain::digest::Digest;
+use thala_domain::evidence::{
+    Evidence, EvidenceProducer, EvidenceSubject, EvidenceVerdict, Finding, Provenance,
+};
+use thala_domain::ids::{DecisionId, EvidenceId, LedgerEntryId, Seq};
+use thala_domain::job::{
+    CancelIntent, CancelReason, FailureClass, Job, JobOutcome, JobResult, JobResultBinding,
+    RuntimeRecord, TerminalRecord,
+};
+use thala_domain::plan::Plan;
+use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_domain::spec::VerificationKind;
+use thala_store::connection::Connection;
+use thala_store::write::{evidence_representable, HarvestRecord};
+
+use crate::config::DaemonConfig;
+use crate::envelope_io::{read_json, read_limited_nofollow};
+
+const TERMINAL_LIMIT: usize = 16 * 1024 * 1024;
+
+pub(crate) fn harvest_ready_jobs(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &thala_git::cli::GitCli,
+    now: u64,
+) -> io::Result<()> {
+    let jobs =
+        thala_store::facts::load_uncollected_launched_jobs(connection).map_err(store_error)?;
+    for job in jobs {
+        if let Err(error) = harvest_job(connection, config, runtime_instance_id, git, &job, now) {
+            eprintln!(
+                "harvest failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
+    Ok(())
+}
+
+fn harvest_job(
+    connection: &Connection,
+    config: &DaemonConfig,
+    runtime_instance_id: &str,
+    git: &thala_git::cli::GitCli,
+    job: &Job,
+    now: u64,
+) -> io::Result<()> {
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch_path = runtime_dir.join("launch.json");
+    let runtime_path = runtime_dir.join("runtime.json");
+    let launch: thala_domain::job::LaunchRecord = match read_json(&launch_path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let runtime: RuntimeRecord = match read_json(&runtime_path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if launch.job != job.r#ref || runtime.job != job.r#ref {
+        return Err(invalid_data("launch/runtime identity does not match job"));
+    }
+    let terminal_path = runtime_dir.join("terminal.json");
+    let (mut terminal, terminal_malformed) = match fs::symlink_metadata(&terminal_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false),
+        Err(error) => return Err(error),
+        Ok(_) => match read_limited_nofollow(&terminal_path, TERMINAL_LIMIT).and_then(|bytes| {
+            serde_json::from_slice::<TerminalRecord>(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        }) {
+            Ok(value) => (Some(value), false),
+            Err(_) => (None, true),
+        },
+    };
+    let facts = thala_store::facts::load_claim_facts_with_runtime(
+        connection,
+        &job.claim,
+        runtime_instance_id,
+        now,
+    )
+    .map_err(store_error)?;
+    let exits =
+        thala_store::facts::load_process_tree_exits(connection, &job.claim).map_err(store_error)?;
+    let confirmed_exit = exits.contains_key(&job.r#ref)
+        || matches!(
+            thala_domain::job::liveness(&runtime.envelope, runtime_instance_id),
+            thala_domain::job::Liveness::Impossible(_)
+        );
+    // Wrapper terminal records are published only after its process tree exits. A missing or
+    // malformed terminal is collectible only with durable exit evidence.
+    if terminal.is_none() && !confirmed_exit {
+        return Ok(());
+    }
+    if terminal_malformed {
+        terminal = None;
+    }
+    if let Some(terminal) = terminal.as_mut() {
+        merge_unregistered_worktrees(terminal, &runtime_dir);
+        invalidate_unverified_baseline(terminal, &launch, &runtime_dir);
+    }
+
+    let cancel = load_cancel_intent(connection, &job.r#ref)?;
+    let (aliases, skill_usage_declared) = harness_contract(config, &launch);
+    let mut result = if terminal_malformed {
+        invalid_output_result(&launch, &runtime)
+    } else {
+        thala_domain::agent::job_result_from_terminal(
+            &launch,
+            &runtime,
+            terminal.as_ref(),
+            cancel.as_ref(),
+            &job.input.required_skill_digests,
+            skill_usage_declared,
+            aliases,
+            &facts
+                .worktrees
+                .iter()
+                .map(|worktree| worktree.intent.path.clone())
+                .collect(),
+            Seq(0),
+        )
+    };
+
+    let mut evidence = build_evidence(&facts, job, &launch, &result);
+    (result, evidence) = prepare_harvest_evidence(result, evidence);
+    let planner_plan = planner_plan_output(&facts, job, &result);
+    let (settle, release) = settlement_entries(connection, job)?;
+    let quota = quota_after_job(&facts, &launch, terminal.as_ref(), &result, now);
+    let capability = matches!(launch.kind, thala_domain::job::LaunchKind::Harness)
+        .then(|| {
+            let current = facts.snapshots.get(&SnapshotKind::AgentCapability);
+            capability_after_job(
+                current.map(|snapshot| &snapshot.body),
+                &job.agent_model,
+                &result.outcome,
+                now,
+            )
+        })
+        .flatten();
+    let record = HarvestRecord {
+        job: job.r#ref.clone(),
+        result,
+        isolation: runtime.isolation,
+        candidate: None,
+        evidence,
+        settle,
+        release,
+        quota,
+    };
+    thala_store::write::harvest_job_result_with_capability_before_commit(
+        connection,
+        &record,
+        capability.as_ref(),
+        now,
+        || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
+    )
+    .map_err(store_error)?;
+    if let Some(plan) = planner_plan {
+        if let Err(error) = adopt_planner_plan(connection, &facts, plan, git) {
+            eprintln!(
+                "Core could not adopt planner output for {}: {error}",
+                job.claim
+            );
+        }
+    }
+    Ok(())
+}
+
+fn planner_plan_output(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    result: &JobResult,
+) -> Option<Plan> {
+    if job.persona != thala_domain::persona::Persona::Planner
+        || !matches!(
+            thala_domain::agent::harvest_acceptance(job, result),
+            thala_domain::job::ResultAcceptance::Applied
+        )
+    {
+        return None;
+    }
+    let JobOutcome::Completed { payload } = &result.outcome else {
+        return None;
+    };
+    let plan = serde_json::from_value::<Plan>(payload.clone()).ok()?;
+    (plan.claim == facts.claim.id && plan.claim == job.claim).then_some(plan)
+}
+
+fn adopt_planner_plan(
+    connection: &Connection,
+    facts: &thala_domain::facts::ClaimFacts,
+    plan: Plan,
+    git: &thala_git::cli::GitCli,
+) -> Result<(), thala_store::connection::StoreError> {
+    let review = facts
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.accepted
+                && evidence.subject
+                    == (EvidenceSubject::Plan {
+                        plan: plan.id.clone(),
+                        revision: plan.revision,
+                    })
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+                && matches!(evidence.verdict, EvidenceVerdict::Pass)
+        })
+        .max_by_key(|evidence| facts.evidence_seq.get(&evidence.id).map_or(0, |seq| seq.0))
+        .map(|evidence| evidence.id.clone());
+    thala_store::write::insert_plan(connection, &plan)?;
+    let plan_id = plan.id.clone();
+    let revision = plan.revision;
+    let next_seq: i64 = connection.query_row(
+        "SELECT next FROM sequence WHERE name = 'facts'",
+        [],
+        |row| row.get(0),
+    )?;
+    let next_seq = u64::try_from(next_seq).map_err(|_| {
+        thala_store::connection::StoreError::InvalidData(
+            "facts sequence 超出 SQLite INTEGER 範圍".into(),
+        )
+    })?;
+    let decision = Decision {
+        id: DecisionId::from(format!(
+            "core-plan-{}",
+            &Digest::of(&(&plan.claim, &plan.id, plan.revision)).to_string()[..16]
+        )),
+        claim: Some(plan.claim.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan_id.clone(),
+            revision,
+            plan_review: review,
+        },
+        seq: Seq(next_seq),
+    };
+    thala_store::write::insert_decision(connection, &decision)?;
+    let on_target = |commit: &thala_domain::ids::CommitId| {
+        thala_domain::ports::GitHistoryPort::contains(
+            git,
+            &facts.claim.repo,
+            &facts.claim.target_branch,
+            commit,
+        )
+    };
+    thala_store::write::adopt_plan(connection, &plan_id, revision, &decision.id, &on_target)
+}
+
+fn capability_after_job(
+    current: Option<&SnapshotBody>,
+    model: &thala_domain::authorization::AgentModel,
+    outcome: &JobOutcome,
+    now: u64,
+) -> Option<SnapshotBody> {
+    let harness = match model.harness.as_str() {
+        "codex" => HarnessKind::Codex,
+        "claude" => HarnessKind::Claude,
+        "agy" => HarnessKind::Agy,
+        _ => return None,
+    };
+    let (available, mut discovered) = match current {
+        Some(SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        }) => (available.clone(), discovered.clone()),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let record = if let Some(record) = discovered
+        .iter_mut()
+        .find(|record| record.harness == harness)
+    {
+        record
+    } else {
+        let mut record = crate::discovery::empty_discovery(harness);
+        record.observed_unix = now;
+        discovered.push(record);
+        discovered
+            .last_mut()
+            .expect("a newly inserted discovery record exists")
+    };
+    match outcome {
+        JobOutcome::Failed(FailureClass::Auth) => {
+            record.login = LoginState::LoggedOut;
+            record.login_failure_valid_until_unix = Some(now.saturating_add(3600));
+        }
+        JobOutcome::Completed { .. } => {
+            record.signals.insert(DiscoverySignalKind::RealJobResult);
+        }
+        _ => return None,
+    }
+    record.observed_unix = now;
+    let available = if record.login == LoginState::LoggedOut {
+        available
+            .into_iter()
+            .filter(|available_model| available_model.harness != model.harness)
+            .collect()
+    } else {
+        available
+    };
+    Some(SnapshotBody::AgentCapability {
+        available,
+        discovered,
+    })
+}
+
+fn prepare_harvest_evidence(
+    mut result: JobResult,
+    mut evidence: Option<Evidence>,
+) -> (JobResult, Option<Evidence>) {
+    if evidence
+        .as_ref()
+        .is_some_and(|value| !evidence_representable(value))
+    {
+        result.outcome = JobOutcome::Failed(FailureClass::OutputInvalid);
+        evidence = None;
+    }
+    (result, evidence)
+}
+
+fn invalid_output_result(
+    launch: &thala_domain::job::LaunchRecord,
+    runtime: &RuntimeRecord,
+) -> JobResult {
+    JobResult {
+        binding: JobResultBinding {
+            job: launch.job.clone(),
+            stage_contract_digest: launch.stage_contract_digest,
+            input_manifest_digest: launch.input_manifest_digest,
+            runtime_instance_id: runtime.envelope.runtime_instance_id.clone(),
+            resolved_agent_model: runtime.resolved_agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Failed(FailureClass::OutputInvalid),
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: None,
+    }
+}
+
+fn merge_unregistered_worktrees(terminal: &mut TerminalRecord, runtime_dir: &Path) {
+    let path = runtime_dir.join("unregistered-worktrees.json");
+    let Ok(bytes) = read_limited_nofollow(&path, 1024 * 1024) else {
+        return;
+    };
+    let parsed: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    let entries = parsed
+        .as_array()
+        .or_else(|| parsed.get("paths").and_then(serde_json::Value::as_array));
+    let Some(entries) = entries else { return };
+    let Some(check) = terminal.workspace_check.as_mut() else {
+        return;
+    };
+    for path in entries.iter().filter_map(serde_json::Value::as_str) {
+        check.worktrees_after.insert(path.to_owned());
+    }
+}
+
+/// A failed or unreadable trusted checkout baseline never counts as an unchanged tracked tree.
+fn invalidate_unverified_baseline(
+    terminal: &mut TerminalRecord,
+    launch: &thala_domain::job::LaunchRecord,
+    runtime_dir: &Path,
+) {
+    if launch.checkout_baseline_digest.is_none() {
+        return;
+    }
+    let digest =
+        read_json::<Vec<thala_domain::job::TrackedFileBaseline>>(runtime_dir.join("baseline.json"))
+            .map(|baseline| Digest::of(&baseline));
+    if !baseline_digest_matches(launch.checkout_baseline_digest, digest) {
+        if let Some(BuildLocationFacts {
+            tracked_matches_baseline,
+            ..
+        }) = terminal.build_location.as_mut()
+        {
+            *tracked_matches_baseline = false;
+        }
+    }
+}
+
+fn baseline_digest_matches(expected: Option<Digest>, actual: io::Result<Digest>) -> bool {
+    expected.is_none() || actual.is_ok_and(|actual| Some(actual) == expected)
+}
+
+fn harness_contract<'a>(
+    config: &'a DaemonConfig,
+    launch: &thala_domain::job::LaunchRecord,
+) -> (&'a [(String, String)], bool) {
+    let thala_domain::job::LaunchKind::Harness = launch.kind else {
+        return (&[], false);
+    };
+    let table = config
+        .harness_tables
+        .iter()
+        .find(|table| harness_name(table.harness) == launch.agent_model.harness);
+    table.map_or((&[], false), |table| {
+        (table.model_aliases.as_slice(), table.skill_usage_reporting)
+    })
+}
+
+fn harness_name(harness: thala_domain::agent::HarnessKind) -> &'static str {
+    match harness {
+        thala_domain::agent::HarnessKind::Codex => "codex",
+        thala_domain::agent::HarnessKind::Claude => "claude",
+        thala_domain::agent::HarnessKind::Agy => "agy",
+    }
+}
+
+fn load_cancel_intent(
+    connection: &Connection,
+    job: &thala_domain::job::JobRef,
+) -> io::Result<Option<CancelIntent>> {
+    let row = connection
+        .query_row(
+            "SELECT reason_kind, detail, origin FROM job_cancel_requests
+             WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.job.as_ref(), job.attempt],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(store_error)?;
+    let Some((reason, detail, origin)) = row else {
+        return Ok(None);
+    };
+    let reason = match reason.as_str() {
+        "claim_rejected" => CancelReason::ClaimRejected,
+        "timeout" => CancelReason::Timeout,
+        "authorization_tightened" => CancelReason::AuthorizationTightened,
+        "stale_attempt" => CancelReason::StaleAttempt,
+        _ => return Err(invalid_data("unknown cancel reason")),
+    };
+    let origin = match origin.as_str() {
+        "core" => DecisionOrigin::Core,
+        "main_agent_cli" => DecisionOrigin::MainAgentCli,
+        "manual_recovery" => DecisionOrigin::ManualRecovery,
+        _ => return Err(invalid_data("unknown cancel origin")),
+    };
+    let detail = thala_domain::ids::NonEmptyString::new(&detail)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(Some(CancelIntent {
+        job: job.clone(),
+        reason,
+        detail,
+        origin,
+    }))
+}
+
+fn settlement_entries(
+    connection: &Connection,
+    job: &Job,
+) -> io::Result<(Option<LedgerEntry>, Option<LedgerEntry>)> {
+    let facts =
+        thala_store::facts::load_claim_facts(connection, &job.claim).map_err(store_error)?;
+    let history: Vec<_> = facts
+        .ledger
+        .iter()
+        .filter(|entry| entry.reservation == job.reservation)
+        .collect();
+    let last = history.iter().max_by_key(|entry| entry.seq.0).copied();
+    let Some(last) = last else {
+        return Ok((None, None));
+    };
+    if !matches!(last.kind, LedgerKind::Bind | LedgerKind::Usage) {
+        return Ok((None, None));
+    }
+    let budget = facts
+        .budgets
+        .iter()
+        .find(|budget| budget.id == last.budget)
+        .ok_or_else(|| invalid_data("harvest reservation budget missing"))?;
+    let reserve = history
+        .iter()
+        .find(|entry| entry.kind == LedgerKind::Reserve)
+        .ok_or_else(|| invalid_data("harvest reservation has no Reserve"))?;
+    let amount = reserve.amount;
+    let settle = LedgerEntry {
+        id: LedgerEntryId::from(format!(
+            "{}:{}:terminal-settle",
+            job.r#ref.job, job.r#ref.attempt
+        )),
+        budget: budget.id.clone(),
+        reservation: job.reservation.clone(),
+        kind: LedgerKind::Settle,
+        amount,
+        job: Some(job.r#ref.clone()),
+        settlement_key: Some(SettlementKey::new(format!(
+            "{}:{}:terminal",
+            job.r#ref.job, job.r#ref.attempt
+        ))),
+        seq: Seq(0),
+    };
+    let release = LedgerEntry {
+        id: LedgerEntryId::from(format!(
+            "{}:{}:terminal-release",
+            job.r#ref.job, job.r#ref.attempt
+        )),
+        budget: budget.id.clone(),
+        reservation: job.reservation.clone(),
+        kind: LedgerKind::Release,
+        amount: Units(0),
+        job: None,
+        settlement_key: None,
+        seq: Seq(0),
+    };
+    Ok((Some(settle), Some(release)))
+}
+
+fn build_evidence(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    result: &JobResult,
+) -> Option<Evidence> {
+    if !matches!(result.outcome, JobOutcome::Completed { .. })
+        || job.persona == thala_domain::persona::Persona::Builder
+    {
+        return None;
+    }
+    let (subject, candidate_origin, producer, required_surfaces, verdict) = match &launch.kind {
+        thala_domain::job::LaunchKind::Gate { gate, .. } => {
+            let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
+            let required = facts
+                .gates
+                .iter()
+                .find(|definition| definition.identity() == *gate)
+                .map(|definition| definition.evidence_surfaces.clone())?;
+            let required_surfaces = select_surfaces(&surfaces, &required)?;
+            (
+                subject,
+                candidate_origin,
+                EvidenceProducer::Gate { identity: *gate },
+                required_surfaces,
+                gate_verdict_from_exit(result.terminal_exit, Vec::new()),
+            )
+        }
+        thala_domain::job::LaunchKind::Harness
+            if job.persona == thala_domain::persona::Persona::Reviewer =>
+        {
+            let payload = match &result.outcome {
+                JobOutcome::Completed { payload } => payload,
+                JobOutcome::Failed(_) => return None,
+            };
+            let findings: Vec<Finding> =
+                serde_json::from_value(payload.get("findings")?.clone()).ok()?;
+            let (subject, surfaces, candidate_origin) = evidence_source(facts, job)?;
+            let required_surfaces = surfaces.surfaces.clone();
+            let verdict = if findings.is_empty() {
+                EvidenceVerdict::Pass
+            } else {
+                EvidenceVerdict::Fail { findings }
+            };
+            (
+                subject,
+                candidate_origin,
+                EvidenceProducer::Reviewer {
+                    round: job.r#ref.attempt,
+                },
+                required_surfaces,
+                verdict,
+            )
+        }
+        _ => return None,
+    };
+    let criteria = match &producer {
+        EvidenceProducer::Gate { identity } => facts
+            .gates
+            .iter()
+            .find(|gate| gate.identity() == *identity)
+            .map(|gate| {
+                facts
+                    .spec
+                    .acceptance_criteria
+                    .iter()
+                    .filter(|criterion| {
+                        matches!(&criterion.verification, VerificationKind::MachineGate { gate: id } if id == &gate.id)
+                    })
+                    .map(|criterion| criterion.id.clone())
+                    .collect()
+            })?,
+        EvidenceProducer::Reviewer { .. } => BTreeSet::new(),
+    };
+    let id = EvidenceId::from(format!(
+        "e-{}",
+        &Digest::of(&(&job.r#ref, &subject, &producer, result.terminal_exit)).to_string()[..16]
+    ));
+    let value = Evidence {
+        id,
+        claim: job.claim.clone(),
+        subject,
+        producer,
+        criteria,
+        required_surfaces,
+        verdict,
+        origin: job.r#ref.clone(),
+        provenance: Provenance {
+            agent_model: job.agent_model.clone(),
+            persona: job.persona,
+            workflow_kind: facts.workflow.kind,
+            candidate_origin,
+        },
+        freshness: None,
+        accepted: true,
+    };
+    Evidence::new(value, job.persona).ok()
+}
+
+fn evidence_source(
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+) -> Option<(
+    EvidenceSubject,
+    SubjectSurfaces,
+    Option<thala_domain::candidate::CandidateOrigin>,
+)> {
+    let spec_digest = facts
+        .latest_spec
+        .as_ref()
+        .unwrap_or(&facts.spec)
+        .content_digest();
+    if let Some(id) = &job.input.candidate_input {
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == id)?;
+        return Some((
+            EvidenceSubject::Candidate(id.clone()),
+            candidate.surfaces(spec_digest),
+            Some(candidate.lineage.origin.clone()),
+        ));
+    }
+    if let Some(id) = &job.input.ship_candidate_input {
+        let ship = facts.ship_candidates.iter().find(|ship| &ship.id == id)?;
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == ship.source)?;
+        return Some((
+            EvidenceSubject::ShipCandidate(id.clone()),
+            ship.surfaces(candidate, spec_digest),
+            Some(candidate.lineage.origin.clone()),
+        ));
+    }
+    None
+}
+
+fn select_surfaces(
+    surfaces: &SubjectSurfaces,
+    required: &BTreeSet<thala_domain::candidate::Surface>,
+) -> Option<BTreeMap<thala_domain::candidate::Surface, Digest>> {
+    required
+        .iter()
+        .map(|surface| {
+            surfaces
+                .surfaces
+                .get(surface)
+                .copied()
+                .map(|digest| (*surface, digest))
+        })
+        .collect()
+}
+
+fn quota_after_job(
+    facts: &thala_domain::facts::ClaimFacts,
+    launch: &thala_domain::job::LaunchRecord,
+    terminal: Option<&TerminalRecord>,
+    result: &JobResult,
+    now: u64,
+) -> Option<thala_domain::resource::SubscriptionAvailability> {
+    if !matches!(launch.kind, thala_domain::job::LaunchKind::Harness) {
+        return None;
+    }
+    let mut matches = facts
+        .resources
+        .subscriptions
+        .iter()
+        .filter(|availability| availability.agent_model == launch.agent_model);
+    let previous = matches.next()?;
+    // Job and launch identities do not carry the selected subscription, so writing to one of
+    // several same-model subscriptions would attribute the provider result without evidence.
+    if matches.next().is_some() {
+        return None;
+    }
+    let markers = terminal
+        .map(|record| record.failure_markers.clone())
+        .unwrap_or_default();
+    quota_from_observation(
+        previous,
+        &result.outcome,
+        &markers,
+        now,
+        terminal.and_then(|record| record.rate_limit_retry_after_secs),
+    )
+}
+
+fn quota_from_observation(
+    previous: &thala_domain::resource::SubscriptionAvailability,
+    outcome: &JobOutcome,
+    markers: &BTreeSet<thala_domain::agent::FailureMarker>,
+    observed_unix: u64,
+    retry_after_secs: Option<u64>,
+) -> Option<thala_domain::resource::SubscriptionAvailability> {
+    thala_domain::agent::quota_after_job(
+        previous,
+        outcome,
+        markers,
+        observed_unix,
+        retry_after_secs,
+    )
+}
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
+}
+
+fn store_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thala_domain::agent::SkillSupport;
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::candidate::CandidateOrigin;
+    use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict, Provenance};
+    use thala_domain::ids::{CandidateId, ClaimId, JobId};
+    use thala_domain::job::JobRef;
+    use thala_domain::persona::Persona;
+    use thala_domain::workflow::WorkflowKind;
+
+    #[test]
+    fn c4_379_unrepresentable_harvest_evidence_becomes_output_invalid_without_evidence() {
+        let job = JobRef {
+            job: JobId::from("job-harvest-test"),
+            attempt: 1,
+        };
+        let result: JobResult = serde_json::from_value(serde_json::json!({
+            "binding": {
+                "job": job,
+                "stage_contract_digest": Digest::of(&"contract"),
+                "input_manifest_digest": Digest::of(&"input"),
+                "runtime_instance_id": "ri-test",
+                "resolved_agent_model": {"harness": "codex", "model": "m-a"},
+                "actual_build": null
+            },
+            "outcome": {"completed": {"payload": null}},
+            "used_skills": [],
+            "result_seq": 0,
+            "terminal_exit": 0
+        }))
+        .expect("valid initial result");
+        let evidence = Evidence {
+            id: EvidenceId::from("e-invalid-shape"),
+            claim: ClaimId::from("claim-harvest-test"),
+            subject: EvidenceSubject::CandidatePair {
+                left: CandidateId::from("candidate-a"),
+                right: CandidateId::from("candidate-b"),
+            },
+            producer: EvidenceProducer::Reviewer { round: 1 },
+            criteria: BTreeSet::new(),
+            required_surfaces: BTreeMap::new(),
+            verdict: EvidenceVerdict::Pass,
+            origin: job,
+            provenance: Provenance {
+                agent_model: AgentModel {
+                    harness: "codex".into(),
+                    model: "m-a".into(),
+                },
+                persona: Persona::Reviewer,
+                workflow_kind: WorkflowKind::SatisfyUntilDone,
+                candidate_origin: Some(CandidateOrigin::Imported),
+            },
+            freshness: None,
+            accepted: true,
+        };
+
+        let (result, evidence) = prepare_harvest_evidence(result, Some(evidence));
+
+        assert_eq!(
+            result.outcome,
+            JobOutcome::Failed(FailureClass::OutputInvalid)
+        );
+        assert!(evidence.is_none());
+    }
+
+    #[test]
+    fn m3_wp5_baseline_digest_error_is_a_tracked_mismatch() {
+        let expected = Some(Digest::of(&"trusted baseline"));
+
+        assert!(!baseline_digest_matches(
+            expected,
+            Err(io::Error::other("baseline digest unavailable")),
+        ));
+        assert!(baseline_digest_matches(
+            None,
+            Err(io::Error::other("unused"))
+        ));
+    }
+
+    #[test]
+    fn f_a9_harvest_quota_observation_uses_terminal_markers_and_retry_after() {
+        let previous = thala_domain::resource::SubscriptionAvailability {
+            subscription: "codex".into(),
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "m-test".into(),
+            },
+            weekly_remaining_pct: None,
+            five_hour_exhausted: false,
+            rate_limited_retry_after_secs: None,
+            credential_ok: true,
+            cli_present: true,
+            weekly_reset_unix: None,
+            five_hour_reset_unix: None,
+            observed_unix: None,
+            valid_until_unix: None,
+        };
+        let mut markers = BTreeSet::new();
+        markers.insert(thala_domain::agent::FailureMarker::RateLimited);
+
+        let updated = quota_from_observation(
+            &previous,
+            &JobOutcome::Failed(FailureClass::RateLimited),
+            &markers,
+            1_000,
+            Some(30),
+        )
+        .expect("rate-limit marker updates quota");
+
+        assert_eq!(updated.rate_limited_retry_after_secs, Some(30));
+        assert_eq!(updated.observed_unix, Some(1_000));
+        assert_eq!(updated.valid_until_unix, Some(1_030));
+    }
+
+    fn capability_fixture() -> (SnapshotBody, AgentModel) {
+        let model = AgentModel {
+            harness: "codex".into(),
+            model: "m-test".into(),
+        };
+        let mut signals = BTreeSet::new();
+        signals.insert(DiscoverySignalKind::CliVersion);
+        (
+            SnapshotBody::AgentCapability {
+                available: vec![model.clone()],
+                discovered: vec![thala_domain::agent::DiscoveryRecord {
+                    harness: HarnessKind::Codex,
+                    cli_present: true,
+                    version: Some("test".into()),
+                    available_models: vec![model.model.clone()],
+                    login: LoginState::LoggedIn,
+                    quota_readable: false,
+                    skill_support: SkillSupport::MaterializedDirectory,
+                    signals,
+                    observed_unix: 10,
+                    login_failure_valid_until_unix: None,
+                }],
+            },
+            model,
+        )
+    }
+
+    #[test]
+    fn f_a9_auth_harvest_marks_harness_logged_out_for_one_hour() {
+        let (current, model) = capability_fixture();
+        let updated = capability_after_job(
+            Some(&current),
+            &model,
+            &JobOutcome::Failed(FailureClass::Auth),
+            1_000,
+        )
+        .expect("Auth failure updates capability");
+        let SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } = updated
+        else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert!(available.is_empty());
+        assert_eq!(discovered[0].login, LoginState::LoggedOut);
+        assert_eq!(discovered[0].login_failure_valid_until_unix, Some(4_600));
+    }
+
+    #[test]
+    fn f_a6b_successful_real_job_adds_capability_signal() {
+        let (current, model) = capability_fixture();
+        let updated = capability_after_job(
+            Some(&current),
+            &model,
+            &JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            1_000,
+        )
+        .expect("successful real job updates capability");
+        let SnapshotBody::AgentCapability { discovered, .. } = updated else {
+            unreachable!("capability update preserves its body kind")
+        };
+        assert!(discovered[0]
+            .signals
+            .contains(&DiscoverySignalKind::RealJobResult));
+        assert_eq!(discovered[0].observed_unix, 1_000);
+    }
+
+    #[test]
+    fn f_w10_unregistered_worktrees_are_included_in_workspace_check() {
+        use thala_domain::ids::JobId;
+        use thala_domain::job::{JobRef, WorkspaceCheckFacts};
+
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let registered = runtime_dir.path().join("registered-worktree");
+        let unregistered = runtime_dir.path().join("unregistered-worktree");
+        let registered = registered.to_string_lossy().into_owned();
+        let unregistered = unregistered.to_string_lossy().into_owned();
+        fs::write(
+            runtime_dir.path().join("unregistered-worktrees.json"),
+            serde_json::to_vec(&vec![&unregistered]).unwrap(),
+        )
+        .unwrap();
+        let mut terminal = TerminalRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("f-w10-job"),
+                attempt: 1,
+            },
+            runtime_instance_id: "ri-f-w10".into(),
+            nonce: "nonce-f-w10".into(),
+            exit_code: Some(0),
+            timed_out: false,
+            stragglers_killed: 0,
+            rate_limit_retry_after_secs: None,
+            observed_agent_model: None,
+            payload: None,
+            failure_markers: BTreeSet::new(),
+            used_skills: Vec::new(),
+            skill_usage_reported: false,
+            skills_after: Vec::new(),
+            build_location: None,
+            workspace_check: Some(WorkspaceCheckFacts {
+                head_branch: None,
+                head_commit: None,
+                head_descends_from_launch: true,
+                registered_branch: None,
+                worktrees_after: BTreeSet::from([registered.clone()]),
+                seed_digests_after: BTreeMap::new(),
+            }),
+        };
+
+        merge_unregistered_worktrees(&mut terminal, runtime_dir.path());
+
+        assert_eq!(
+            terminal.workspace_check.unwrap().worktrees_after,
+            BTreeSet::from([registered, unregistered])
+        );
+    }
+
+    #[test]
+    fn m3_wp10_planner_output_is_persisted_and_adopted_against_live_target() {
+        use std::process::Command;
+        use thala_domain::ids::{BranchName, CommitId, PlanId};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        fn git(repo: &Path, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init"]);
+        git(repo.path(), &["config", "user.name", "WP10 test"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "wp10@example.invalid"],
+        );
+        fs::write(repo.path().join("README.md"), "fixture\n").unwrap();
+        git(repo.path(), &["add", "README.md"]);
+        git(repo.path(), &["commit", "-m", "fixture"]);
+        git(repo.path(), &["branch", "-M", "main"]);
+        let target = CommitId::from(git(repo.path(), &["rev-parse", "HEAD"]));
+        let git_cli = thala_git::cli::GitCli::open(repo.path()).unwrap();
+
+        let mut facts = ClaimFactsBuilder::development_m3().build();
+        facts.claim.target_branch = BranchName::from("main");
+        facts.merge_queue.current_tip = target.clone();
+        for gate in &facts.gates {
+            facts.gate_sources.insert(gate.identity(), target.clone());
+        }
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).unwrap();
+        let mut plan = facts.plan.as_ref().unwrap().clone();
+        plan.id = PlanId::from("wp10-planner-output");
+        plan.revision = 2;
+
+        adopt_planner_plan(&connection, &facts, plan.clone(), &git_cli)
+            .expect("Core adopts a valid planner output on the target history");
+
+        let adopted: Option<String> = connection
+            .query_row(
+                "SELECT adopted_decision_id FROM plans WHERE plan_id = ?1 AND revision = ?2",
+                rusqlite::params![plan.id.as_ref(), plan.revision],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let decision_origin: String = connection
+            .query_row(
+                "SELECT origin FROM decisions WHERE decision_id = ?1",
+                [adopted.as_deref().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(adopted.is_some());
+        assert_eq!(decision_origin, "core");
+    }
+}

@@ -99,3 +99,70 @@ fn c6_corrupt_derived_view_row_isolated_to_that_claim() {
         MonitorReply::NextStep(fixture.view.clone())
     );
 }
+
+#[test]
+fn c6_one_claim_facts_error_does_not_stop_tick() {
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+    use thala_domain::ids::Seq;
+    use thala_domain::snapshot::Snapshot;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let config = common::daemon_config(&runtime).expect("injected daemon config");
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let broken = ClaimFactsBuilder::new("c6-broken-facts").build();
+    let mut healthy = ClaimFactsBuilder::new("c6-healthy-facts").build();
+    healthy.snapshots = healthy
+        .snapshots
+        .iter()
+        .map(|(kind, snapshot)| {
+            (
+                *kind,
+                Snapshot::new(
+                    *kind,
+                    Seq(snapshot.observed_seq.0 + 100),
+                    snapshot.body.clone(),
+                )
+                .expect("unique healthy-claim snapshot"),
+            )
+        })
+        .collect();
+    healthy.observed_seq = Seq(healthy.observed_seq.0 + 100);
+    let broken_id = broken.claim.id.clone();
+    let healthy_id = healthy.claim.id.clone();
+    write_claim_facts_fixture(&connection, &broken).expect("persist broken-claim fixture");
+    write_claim_facts_fixture(&connection, &healthy).expect("persist healthy-claim fixture");
+    connection
+        .execute_batch("DROP TRIGGER authorization_immutable;")
+        .expect("allow controlled on-disk corruption in the fixture database");
+    connection
+        .execute(
+            "UPDATE authorization SET content_json = '{' WHERE claim_id = ?1 AND version = 1",
+            [broken_id.as_ref()],
+        )
+        .expect("inject one malformed authorization row");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-c6-facts-isolation")
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity before its first tick");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    while !tick_path.exists() {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let broken_view = thala_store::facts::load_derived_view(&connection, &broken_id)
+        .expect("read blocked projection")
+        .expect("bad claim still gets a projection");
+    let healthy_view = thala_store::facts::load_derived_view(&connection, &healthy_id)
+        .expect("read healthy projection")
+        .expect("healthy claim continues in the same tick");
+    assert_eq!(broken_view.rendered.actions.len(), 1);
+    assert!(broken_view.rendered.actions[0].starts_with("目前受阻："));
+    assert!(!healthy_view.rendered.actions.is_empty());
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}

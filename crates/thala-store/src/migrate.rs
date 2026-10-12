@@ -3,7 +3,7 @@
 //! 交易外暫關 foreign keys，整批在單一 `BEGIN IMMEDIATE` 內套用 migration，
 //! 每個版本後執行 `foreign_key_check`，commit 後交易外恢復 foreign keys。
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction};
 
 use crate::connection::StoreError;
 
@@ -48,26 +48,25 @@ pub fn migrate_with(conn: &mut Connection, migrations: &[(u32, &str)]) -> Result
 }
 
 fn apply_migrations(conn: &mut Connection, migrations: &[(u32, &str)]) -> Result<(), StoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    for &(version, sql) in migrations {
-        if version <= current {
-            continue;
+    crate::write::with_immediate_retry(conn, |tx| {
+        let current: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        for &(version, sql) in migrations {
+            if version <= current {
+                continue;
+            }
+            tx.execute_batch(sql)
+                .map_err(|source| StoreError::Migration { version, source })?;
+            let violations = foreign_key_violations(tx)?;
+            if violations != 0 {
+                return Err(StoreError::ForeignKeyCheck {
+                    version,
+                    violations,
+                });
+            }
+            tx.pragma_update(None, "user_version", version)?;
         }
-        tx.execute_batch(sql)
-            .map_err(|source| StoreError::Migration { version, source })?;
-        let violations = foreign_key_violations(&tx)?;
-        if violations != 0 {
-            return Err(StoreError::ForeignKeyCheck {
-                version,
-                violations,
-            });
-        }
-        tx.pragma_update(None, "user_version", version)?;
-    }
-    // 任何 `?` 提前返回時 `tx` 被 drop，rusqlite 預設行為為 rollback。
-    tx.commit()?;
-    Ok(())
+        Ok(())
+    })
 }
 
 fn foreign_key_violations(tx: &Transaction<'_>) -> Result<usize, StoreError> {

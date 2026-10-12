@@ -1,1 +1,88 @@
-fn main() {}
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use thala_daemon::config::load_config;
+use thala_domain::job::JobIsolation;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("thala-core failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> std::io::Result<()> {
+    let (config_path, isolation, runtime_instance_id) = parse_args()?;
+    arm_core_crash_point_from_environment();
+    let config = load_config(config_path)?;
+    config.validate()?;
+    let isolation = match isolation.as_str() {
+        "uid_separated" => JobIsolation::UidSeparated,
+        "same_uid_opt_in" => JobIsolation::SameUidOptIn,
+        "observe" => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "observe mode does not start Core",
+            ));
+        }
+        _ => unreachable!("parse_args validates isolation mode"),
+    };
+    thala_daemon::core_loop::run_core(config, runtime_instance_id, isolation)
+}
+
+fn arm_core_crash_point_from_environment() {
+    let configured =
+        std::env::var("THALA_CRASH_POINT").or_else(|_| std::env::var("THALA_TEST_CRASH_AT"));
+    let point = configured.ok().and_then(|configured| {
+        let name = serde_json::from_str::<String>(&configured).unwrap_or(configured);
+        match name.as_str() {
+            "core_harvest_before_commit" => {
+                Some(thala_daemon::crash_point::CrashPoint::CoreHarvestBeforeCommit)
+            }
+            "core_dispatch_after_commit" => {
+                Some(thala_daemon::crash_point::CrashPoint::CoreDispatchAfterCommit)
+            }
+            _ => None,
+        }
+    });
+    thala_daemon::crash_point::arm(point);
+}
+
+fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
+    let mut args = std::env::args().skip(1);
+    let mut config = None;
+    let mut isolation = None;
+    let mut runtime_instance = None;
+    while let Some(argument) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| invalid_input(format!("missing value after {argument}")))?;
+        match argument.as_str() {
+            "--config" => config = Some(PathBuf::from(value)),
+            "--isolation" => isolation = Some(value),
+            "--runtime-instance" => runtime_instance = Some(value),
+            _ => return Err(invalid_input(format!("unknown argument {argument:?}"))),
+        }
+    }
+    let config = config
+        .or_else(|| std::env::var_os("THALA_CONFIG").map(PathBuf::from))
+        .ok_or_else(|| invalid_input("--config or THALA_CONFIG is required"))?;
+    let isolation = isolation.ok_or_else(|| invalid_input("--isolation is required"))?;
+    if !matches!(
+        isolation.as_str(),
+        "uid_separated" | "same_uid_opt_in" | "observe"
+    ) {
+        return Err(invalid_input("unsupported isolation mode"));
+    }
+    let runtime_instance = runtime_instance
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| invalid_input("--runtime-instance is required"))?;
+    Ok((config, isolation, runtime_instance))
+}
+
+fn invalid_input(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
+}

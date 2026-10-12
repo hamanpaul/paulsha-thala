@@ -470,11 +470,28 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         .unwrap();
     assert_eq!(instance.epoch, expected_epoch);
     assert_eq!(updated["runtime_instance_id"], instance.runtime_instance_id);
-    let latest_doctor =
-        thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
-            .unwrap();
-    assert!(matches!(latest_doctor, MonitorReply::Doctor(ref doctor)
-        if doctor.entries.iter().all(|entry| entry.job.as_ref() != Some(&job.r#ref))));
+    // The Doctor snapshot is rewritten at the end of the tick that closes the gate, so it can
+    // still name the job for one tick after daemon-ready.json has moved to the new instance.
+    let settle_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let latest_doctor =
+            thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
+                .unwrap();
+        if matches!(latest_doctor, MonitorReply::Doctor(ref doctor)
+            if doctor.entries.iter().all(|entry| entry.job.as_ref() != Some(&job.r#ref)))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < settle_deadline,
+            "Doctor kept the job entry after the epoch gate passed"
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon must stay alive while the Doctor snapshot settles"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
     drop(wrappers);
@@ -1415,7 +1432,6 @@ fn c8_core_lock_stub_process_child() {
         "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
         "nonce": "0123456789abcdef0123456789abcdef",
         "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
-        "process_group_id": null,
     });
     lock.set_len(0).unwrap();
     lock.seek(SeekFrom::Start(0)).unwrap();
@@ -1776,23 +1792,27 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     let runtime_record: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
 
-    let core_stop = Path::new(&runtime.paths.state_dir).join("core-stop");
-    let mut core = spawn_shutdown_core(&core_stop);
-    let core_runtime = serde_json::json!({
-        "pid": core.id(),
-        "process_start_time": wait_for_process_start_time(core.id()),
-        "nonce": "0123456789abcdef0123456789abcdef",
-        "runtime_instance_id": runtime_instance_id,
-    });
-    thala_daemon::envelope_io::write_json_atomic(
-        Path::new(&runtime.paths.state_dir).join("core-runtime.json"),
-        &core_runtime,
-    )
-    .unwrap();
+    let state_dir = Path::new(&runtime.paths.state_dir);
+    let mut core = RunningFakeCore(spawn_shutdown_core(state_dir, &runtime_instance_id));
+    // Only a Core that holds core.lock is live (m3-wp7-r5-rulings (a)). Wait until the holder has
+    // published its identity so the daemon's first reconciliation adopts it.
+    #[cfg(unix)]
+    wait_for_core_lock_holder(state_dir, core.0.id());
     drop(connection);
 
     let mut daemon = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
     wait_for_ready(&mut daemon.0, &runtime);
+    #[cfg(unix)]
+    {
+        let adopted: serde_json::Value =
+            serde_json::from_slice(&fs::read(state_dir.join("core-runtime.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            adopted["pid"],
+            core.0.id(),
+            "daemon adopts the core.lock holder"
+        );
+    }
     let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
     send_shutdown_signal(&daemon.0).unwrap();
     let (status, stderr) = wait_for_exit(&mut daemon.0);
@@ -1800,7 +1820,7 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     assert!(!ready_path.exists(), "ready file is removed on shutdown");
 
     let core_exit_deadline = Instant::now() + Duration::from_secs(3);
-    while core.try_wait().unwrap().is_none() {
+    while core.0.try_wait().unwrap().is_none() {
         assert!(Instant::now() < core_exit_deadline, "Core did not stop");
         thread::sleep(Duration::from_millis(10));
     }
@@ -1857,9 +1877,28 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     wrappers.0.clear();
 }
 
-fn spawn_shutdown_core(stop_file: &Path) -> std::process::Child {
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
+/// Unix: the lock-holding Core stub publishes its identity in `core.lock`, so the daemon adopts it
+/// rather than spawning a second Core. The daemon's shutdown SIGTERM ends the stub (default
+/// disposition), which is what the test observes.
+#[cfg(unix)]
+fn spawn_shutdown_core(state_dir: &Path, runtime_instance_id: &str) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "c8_core_lock_stub_process_child", "--nocapture"])
+        .env_clear()
+        .env("THALA_TEST_CORE_LOCK_PATH", state_dir.join("core.lock"))
+        .env("THALA_TEST_CORE_RUNTIME_INSTANCE", runtime_instance_id)
+        .env(
+            "THALA_TEST_CORE_STUB_STOP_PATH",
+            state_dir.join("core-stop"),
+        )
+        .spawn()
+        .unwrap()
+}
+
+/// Windows: the stub waits for the `core-stop` flag that the daemon writes on shutdown.
+#[cfg(windows)]
+fn spawn_shutdown_core(state_dir: &Path, _runtime_instance_id: &str) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "s11_2_core_shutdown_process_child",
@@ -1867,27 +1906,44 @@ fn spawn_shutdown_core(stop_file: &Path) -> std::process::Child {
         ])
         .env_clear()
         .env("THALA_TEST_CORE_SHUTDOWN_CHILD", "1")
-        .env("THALA_TEST_CORE_STOP_FILE", stop_file)
+        .env("THALA_TEST_CORE_STOP_FILE", state_dir.join("core-stop"))
         .spawn()
         .unwrap()
 }
 
+/// Wait until the Core stub has published its identity in `core.lock`; an empty or partial lock
+/// file would make the daemon treat the holder as unidentified.
+#[cfg(unix)]
+fn wait_for_core_lock_holder(state_dir: &Path, pid: u32) {
+    let lock_path = state_dir.join("core.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let published = fs::read(&lock_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if published.is_some_and(|identity| identity["pid"] == pid) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core stub did not publish its core.lock identity"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn s11_2_core_shutdown_process_child() {
     if std::env::var_os("THALA_TEST_CORE_SHUTDOWN_CHILD").is_none() {
         return;
     }
-    #[cfg(unix)]
-    thread::sleep(Duration::from_secs(60));
-    #[cfg(windows)]
-    {
-        let stop_file = std::env::var_os("THALA_TEST_CORE_STOP_FILE").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !Path::new(&stop_file).exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(Path::new(&stop_file).exists(), "Core stop file was written");
+    let stop_file = std::env::var_os("THALA_TEST_CORE_STOP_FILE").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !Path::new(&stop_file).exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
     }
+    assert!(Path::new(&stop_file).exists(), "Core stop file was written");
 }
 
 fn spawn_daemon_for_shutdown(

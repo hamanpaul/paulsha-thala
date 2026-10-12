@@ -997,6 +997,15 @@ fn add_windows_system_environment(
     environment
 }
 
+/// Job shell for fixtures that launch the real wrapper on the current platform.
+pub fn platform_shell() -> Shell {
+    if cfg!(windows) {
+        Shell::PowerShell
+    } else {
+        Shell::Bash
+    }
+}
+
 pub(super) fn launch_record(
     runtime: &TestRuntime,
     kind: LaunchKind,
@@ -1070,11 +1079,7 @@ pub(super) fn launch_record(
         persona: Persona::Builder,
         kind,
         agent_model,
-        shell: if cfg!(windows) {
-            Shell::PowerShell
-        } else {
-            Shell::Bash
-        },
+        shell: platform_shell(),
         shell_program: if cfg!(windows) {
             find_executable("pwsh")
                 .unwrap_or_else(|| PathBuf::from("pwsh"))

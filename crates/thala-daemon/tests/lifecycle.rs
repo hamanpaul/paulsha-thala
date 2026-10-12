@@ -1155,9 +1155,7 @@ fn linux_m3_wp7_daemon_cancels_running_local_gate_from_sqlite_without_harness_ta
     use thala_domain::decision::DecisionOrigin;
     use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, NonEmptyString, ReservationId, Seq};
     use thala_domain::job::RuntimeInstanceSource;
-    use thala_domain::job::{
-        CancelIntent, CancelReason, InputManifest, Job, JobRef, JobState, Shell,
-    };
+    use thala_domain::job::{CancelIntent, CancelReason, InputManifest, Job, JobRef, JobState};
     use thala_domain::persona::Persona;
 
     let runtime = common::TestRuntime::new().unwrap();
@@ -1187,11 +1185,7 @@ fn linux_m3_wp7_daemon_cancels_running_local_gate_from_sqlite_without_harness_ta
         stage: stage.id.clone(),
         persona: Persona::Reviewer,
         agent_model: thala_domain::authorization::AgentModel::local_gate(),
-        shell: if cfg!(windows) {
-            Shell::PowerShell
-        } else {
-            Shell::Bash
-        },
+        shell: common::platform_shell(),
         stage_contract_digest: stage.contract_digest(),
         input: InputManifest {
             skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,

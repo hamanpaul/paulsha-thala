@@ -270,6 +270,61 @@ fn s11_6_same_uid_opt_in_results_marked() {
     assert_eq!(isolation.as_deref(), Some("same_uid_opt_in"));
 }
 
+/// Asserts that Git output captured before the builder attempt is byte-identical afterwards.
+/// On mismatch the message carries both outputs as text plus a line diff for CI diagnosis.
+#[cfg(target_os = "linux")]
+fn assert_git_output_unchanged(label: &str, before: &[u8], after: &[u8]) {
+    if before == after {
+        return;
+    }
+    let before_text = String::from_utf8_lossy(before);
+    let after_text = String::from_utf8_lossy(after);
+    panic!(
+        "{label} changed across the builder attempt ({} -> {} bytes)\n\
+         --- before ---\n{before_text}\n\
+         --- after ---\n{after_text}\n\
+         --- line diff (- only before, + only after) ---\n{}",
+        before.len(),
+        after.len(),
+        line_diff(&before_text, &after_text),
+    );
+}
+
+/// Longest-common-subsequence line diff, used only when an assertion fails.
+#[cfg(target_os = "linux")]
+fn line_diff(before: &str, after: &str) -> String {
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+    let (rows, cols) = (before_lines.len(), after_lines.len());
+    // lcs[i][j] is the length of the longest common subsequence of before_lines[i..] and after_lines[j..].
+    let mut lcs = vec![vec![0usize; cols + 1]; rows + 1];
+    for i in (0..rows).rev() {
+        for j in (0..cols).rev() {
+            lcs[i][j] = if before_lines[i] == after_lines[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut diff = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < rows || j < cols {
+        if i < rows && j < cols && before_lines[i] == after_lines[j] {
+            diff.push_str(&format!("  {}\n", before_lines[i]));
+            i += 1;
+            j += 1;
+        } else if j == cols || (i < rows && lcs[i + 1][j] >= lcs[i][j + 1]) {
+            diff.push_str(&format!("- {}\n", before_lines[i]));
+            i += 1;
+        } else {
+            diff.push_str(&format!("+ {}\n", after_lines[j]));
+            j += 1;
+        }
+    }
+    diff
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "executed by the sudo root-mode CI step with SUDO_UID cleared"]
@@ -441,10 +496,15 @@ fn linux_e7_uid_builder_cannot_write_refs_or_worktree_metadata() {
         "detached commit must remain available: {}",
         commit_stderr
     );
-    assert_eq!(root_git(&["show-ref"]).stdout, refs_before);
-    assert_eq!(
-        root_git(&["worktree", "list", "--porcelain"]).stdout,
-        worktrees_before
+    assert_git_output_unchanged(
+        "git show-ref",
+        &refs_before,
+        &root_git(&["show-ref"]).stdout,
+    );
+    assert_git_output_unchanged(
+        "git worktree list --porcelain",
+        &worktrees_before,
+        &root_git(&["worktree", "list", "--porcelain"]).stdout,
     );
 }
 

@@ -125,7 +125,7 @@ pub fn install_ready_builder_claim(
         discovery,
         global_capacity,
         expected_build,
-        Shell::Bash,
+        super::platform_shell(),
     )
 }
 

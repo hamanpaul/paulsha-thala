@@ -397,6 +397,9 @@ pub struct TickStatsView {
     pub live_jobs: u32,
     pub live_worktrees: u32,
     pub tick_unix: u64,
+    /// 連續耗時 > 5 s 的 tick 數（tick ≤ 5 s 歸零）；Doctor 在 >= 3 時回 TickSlow（§14.6 m3-wp11-r6-rulings (c)）。
+    #[serde(default)]
+    pub slow_tick_streak: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1280,30 +1280,29 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     let runtime = common::TestRuntime::new().unwrap();
     let config = daemon_config(&runtime);
     let test_executable = std::env::current_exe().unwrap();
-    let marker = runtime.root.path().join("core-lock-acquired");
-    let release = runtime.root.path().join("release-core-lock-barrier");
+    let marker = runtime.root.path().join(CORE_LOCK_ACQUIRED_FILE);
+    let barrier = runtime.root.path().join(CORE_LOCK_BARRIER_FILE);
     let stop = runtime.root.path().join("stop-core-lock-stub");
     let spawns = runtime.root.path().join("core-stub-spawns");
     let core_lock_path = Path::new(&runtime.paths.state_dir).join("core.lock");
     fs::write(&core_lock_path, b"").unwrap();
+    // Armed before the daemon spawns the stub: the stub holds core.lock and publishes no identity
+    // while the barrier exists. The daemon forwards only its fixed set of stub variables, so the
+    // barrier is found beside the stop file rather than through a dedicated variable.
+    fs::write(&barrier, b"armed").unwrap();
     let _stop_guard = CoreLockStubStopGuard(stop.clone());
     let test_executable = test_executable.to_string_lossy().into_owned();
-    let marker = marker.to_string_lossy().into_owned();
-    let release = release.to_string_lossy().into_owned();
     let stop = stop.to_string_lossy().into_owned();
     let spawns = spawns.to_string_lossy().into_owned();
     let first_env = [
         ("THALA_TEST_CORE_STUB_EXECUTABLE", test_executable.as_str()),
-        ("THALA_TEST_CORE_LOCKED_MARKER", marker.as_str()),
-        ("THALA_TEST_CORE_LOCK_RELEASE", release.as_str()),
         ("THALA_TEST_CORE_STUB_STOP_PATH", stop.as_str()),
         ("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH", spawns.as_str()),
     ];
 
     let mut first = common::daemon::spawn_daemon_with_env(&runtime, &config, &first_env).unwrap();
-    let marker_path = Path::new(&marker);
     let marker_deadline = Instant::now() + Duration::from_secs(5);
-    while !marker_path.exists() {
+    while !marker.exists() {
         if let Some(status) = first.try_wait().unwrap() {
             panic!("daemon exited before Core lock handshake: {status}");
         }
@@ -1338,7 +1337,7 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
         1,
         "unknown identity does not cause a second Core spawn"
     );
-    fs::write(&release, b"continue").unwrap();
+    fs::remove_file(&barrier).unwrap();
     let recovery_deadline = Instant::now() + Duration::from_secs(5);
     while !core_runtime.is_file() {
         assert!(
@@ -1373,6 +1372,12 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     }
     assert_eq!(fs::read(&core_lock_path).unwrap(), b"");
 }
+
+/// Barrier files beside the stop file. The test arms `CORE_LOCK_BARRIER_FILE` before the daemon
+/// spawns the stub; the stub writes `CORE_LOCK_ACQUIRED_FILE` once it holds core.lock, then waits
+/// until the test removes the barrier before it publishes its identity.
+const CORE_LOCK_ACQUIRED_FILE: &str = "core-lock-acquired";
+const CORE_LOCK_BARRIER_FILE: &str = "core-lock-barrier";
 
 struct CoreLockStubStopGuard(PathBuf);
 
@@ -1434,15 +1439,25 @@ fn c8_core_lock_stub_process_child() {
         .truncate(false)
         .open(lock_path)
         .unwrap();
+    // Liveness is the OS lock alone; core.lock content is never written (m3-wp7-r6-rulings).
     lock.try_lock().unwrap();
 
-    if let (Some(marker), Some(release)) = (
-        std::env::var_os("THALA_TEST_CORE_LOCKED_MARKER"),
-        std::env::var_os("THALA_TEST_CORE_LOCK_RELEASE"),
-    ) {
-        fs::write(marker, b"locked").unwrap();
-        let release = PathBuf::from(release);
-        while !release.exists() {
+    let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
+    if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
+        use std::io::Write;
+        let mut spawns = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spawn_path)
+            .unwrap();
+        spawns.write_all(b"spawn\n").unwrap();
+    }
+
+    let barrier = stop.with_file_name(CORE_LOCK_BARRIER_FILE);
+    if barrier.exists() {
+        fs::write(stop.with_file_name(CORE_LOCK_ACQUIRED_FILE), b"locked").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while barrier.exists() && !stop.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1455,16 +1470,6 @@ fn c8_core_lock_stub_process_child() {
     });
     let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
     thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
-    if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
-        use std::io::Write;
-        let mut spawns = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(spawn_path)
-            .unwrap();
-        spawns.write_all(b"spawn\n").unwrap();
-    }
-    let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
     let deadline = Instant::now() + Duration::from_secs(90);
     while !stop.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));

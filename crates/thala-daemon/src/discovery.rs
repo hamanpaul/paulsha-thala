@@ -2309,7 +2309,12 @@ mod tests {
         assert!(collected
             .failure_markers
             .contains(&FailureMarker::RateLimited));
-        assert_eq!(collected.rate_limit_retry_after_secs, Some(120));
+        // collect_for_harness reads the wall clock again after `now` was taken, so a second
+        // boundary in between makes it one second shorter; parse_retry_after_at below is exact.
+        assert!(matches!(
+            collected.rate_limit_retry_after_secs,
+            Some(119..=120)
+        ));
         assert_eq!(parse_retry_after_at(stdout.as_bytes(), now), Some(120));
     }
 

@@ -30,9 +30,9 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 const BOOT_ID_KEY: &str =
@@ -85,14 +85,22 @@ pub fn spawn_discovery_process(
     environment: &BTreeMap<String, String>,
     job: &OwnedHandle,
 ) -> io::Result<(OwnedHandle, u32, Option<File>, Option<File>)> {
-    spawn_discovery_process_with_before_assignment(program, arguments, environment, job, |_| Ok(()))
+    spawn_discovery_process_with_before_create_and_assignment(
+        program,
+        arguments,
+        environment,
+        job,
+        || Ok(()),
+        |_| Ok(()),
+    )
 }
 
-fn spawn_discovery_process_with_before_assignment(
+fn spawn_discovery_process_with_before_create_and_assignment(
     program: &str,
     arguments: &[String],
     environment: &BTreeMap<String, String>,
     job: &OwnedHandle,
+    before_create: impl FnOnce() -> io::Result<()>,
     before_assignment: impl FnOnce(HANDLE) -> io::Result<()>,
 ) -> io::Result<(OwnedHandle, u32, Option<File>, Option<File>)> {
     let (stdout_read, stdout_write) = create_inheritable_pipe()?;
@@ -152,6 +160,11 @@ fn spawn_discovery_process_with_before_assignment(
         unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
         return Err(io::Error::last_os_error());
     }
+    if let Err(error) = before_create() {
+        // SAFETY: the attribute list was successfully initialized above.
+        unsafe { DeleteProcThreadAttributeList(startup.lpAttributeList) };
+        return Err(error);
+    }
 
     let mut process_info = PROCESS_INFORMATION {
         hProcess: null_mut(),
@@ -169,7 +182,10 @@ fn spawn_discovery_process_with_before_assignment(
             null(),
             null(),
             1,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NO_WINDOW
+                | EXTENDED_STARTUPINFO_PRESENT,
             environment_block.as_mut_ptr().cast(),
             null(),
             &startup.StartupInfo,
@@ -272,14 +288,29 @@ fn open_inheritable_null() -> io::Result<OwnedHandle> {
 
 fn command_line(program: &str, arguments: &[String]) -> Vec<u16> {
     let mut command = quote_windows_argument(program);
-    for argument in arguments {
-        command.push(' ');
-        command.push_str(&quote_windows_argument(argument));
+    if is_cmd_script_command(program, arguments) {
+        command.push_str(" /d /s /c ");
+        command.push_str(&arguments[3]);
+    } else {
+        for argument in arguments {
+            command.push(' ');
+            command.push_str(&quote_windows_argument(argument));
+        }
     }
     std::ffi::OsStr::new(&command)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn is_cmd_script_command(program: &str, arguments: &[String]) -> bool {
+    std::path::Path::new(program)
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
+        && arguments.len() == 4
+        && arguments[0] == "/d"
+        && arguments[1] == "/s"
+        && arguments[2] == "/c"
 }
 
 fn quote_windows_argument(argument: &str) -> String {
@@ -795,9 +826,49 @@ pub fn read_boot_id() -> io::Result<u32> {
 mod discovery_tests {
     use super::*;
     use std::io::Read;
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Threading::SuspendThread;
+
+    #[derive(Default)]
+    struct ProcessCreateBarrier {
+        arrivals: Mutex<usize>,
+        changed: Condvar,
+    }
+
+    impl ProcessCreateBarrier {
+        fn wait_for_both(&self) -> io::Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut arrivals = self
+                .arrivals
+                .lock()
+                .map_err(|_| io::Error::other("process-create barrier was poisoned"))?;
+            *arrivals += 1;
+            self.changed.notify_all();
+            while *arrivals < 2 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "both discovery processes did not reach CreateProcessW",
+                    ));
+                }
+                let (next, timeout) = self
+                    .changed
+                    .wait_timeout(arrivals, remaining)
+                    .map_err(|_| io::Error::other("process-create barrier was poisoned"))?;
+                arrivals = next;
+                if timeout.timed_out() && *arrivals < 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "both discovery processes did not reach CreateProcessW",
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn windows_discovery_primary_thread_is_suspended_before_job_assignment() {
@@ -832,11 +903,12 @@ mod discovery_tests {
             directory.path().file_name().unwrap().to_string_lossy()
         );
         let job = create_named_job_object(&job_name).unwrap();
-        let mut child = spawn_discovery_process_with_before_assignment(
+        let mut child = spawn_discovery_process_with_before_create_and_assignment(
             &fake.to_string_lossy(),
             &["--version".into()],
             &environment,
             &job,
+            || Ok(()),
             |thread| {
                 // SAFETY: `thread` is the primary thread returned suspended by this call.
                 let previous_suspend_count = unsafe { SuspendThread(thread) };
@@ -872,5 +944,138 @@ mod discovery_tests {
         stdout.read_to_end(&mut output).unwrap();
         assert_eq!(exit_code, Some(0));
         assert!(String::from_utf8_lossy(&output).contains("codex fake 0.1.0"));
+    }
+
+    #[test]
+    fn windows_discovery_concurrent_processes_keep_stdout_handles_isolated() {
+        let directory = tempfile::tempdir().unwrap();
+        let slow_scenario = directory.path().join("slow-scenario.json");
+        let normal_scenario = directory.path().join("normal-scenario.json");
+        std::fs::write(
+            &slow_scenario,
+            serde_json::json!({"sleep_ms": 30_000}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(&normal_scenario, "{}").unwrap();
+
+        let executable = current_executable_path().unwrap();
+        let fake = executable
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("thala-fake-harness.exe");
+        assert!(fake.is_file(), "fake harness binary is missing");
+
+        let unique = directory.path().file_name().unwrap().to_string_lossy();
+        let slow_job = Arc::new(
+            create_named_job_object(&format!(
+                r"Local\thala-discovery-slow-{}-{unique}",
+                std::process::id()
+            ))
+            .unwrap(),
+        );
+        let normal_job = Arc::new(
+            create_named_job_object(&format!(
+                r"Local\thala-discovery-normal-{}-{unique}",
+                std::process::id()
+            ))
+            .unwrap(),
+        );
+        let create_barrier = Arc::new(ProcessCreateBarrier::default());
+        let home = directory.path().to_path_buf();
+        let spawn = move |scenario: std::path::PathBuf,
+                          job: Arc<OwnedHandle>,
+                          create_barrier: Arc<ProcessCreateBarrier>,
+                          fake: std::path::PathBuf| {
+            let home = home.clone();
+            let (result_sender, result_receiver) = mpsc::sync_channel(1);
+            let _ = thread::spawn(move || {
+                let environment = BTreeMap::from([
+                    ("HOME".into(), home.to_string_lossy().into_owned()),
+                    ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
+                    ("THALA_FAKE_AS".into(), "codex".into()),
+                    (
+                        "THALA_FAKE_SCENARIO".into(),
+                        scenario.to_string_lossy().into_owned(),
+                    ),
+                ]);
+                let result = spawn_discovery_process_with_before_create_and_assignment(
+                    &fake.to_string_lossy(),
+                    &["--version".into()],
+                    &environment,
+                    &job,
+                    || create_barrier.wait_for_both(),
+                    |_| Ok(()),
+                );
+                let _ = result_sender.send(result);
+            });
+            result_receiver
+        };
+
+        let slow_result = spawn(
+            slow_scenario,
+            Arc::clone(&slow_job),
+            Arc::clone(&create_barrier),
+            fake.clone(),
+        );
+        let normal_result = spawn(
+            normal_scenario,
+            Arc::clone(&normal_job),
+            Arc::clone(&create_barrier),
+            fake,
+        );
+        let spawn_deadline = Instant::now() + Duration::from_secs(8);
+        let slow = slow_result
+            .recv_timeout(spawn_deadline.saturating_duration_since(Instant::now()))
+            .expect("slow discovery creation timed out")
+            .expect("slow discovery spawn");
+        let mut normal = normal_result
+            .recv_timeout(spawn_deadline.saturating_duration_since(Instant::now()))
+            .expect("normal discovery creation timed out")
+            .expect("normal discovery spawn");
+
+        let mut normal_stdout = normal.2.take().unwrap();
+        let (output_sender, output_receiver) = mpsc::sync_channel(1);
+        let _normal_reader = thread::spawn(move || {
+            let mut output = Vec::new();
+            let result = normal_stdout.read_to_end(&mut output);
+            let _ = output_sender.send(result.map(|_| output));
+        });
+        let output_before_slow_exit = output_receiver.recv_timeout(Duration::from_secs(5)).ok();
+        let eof_arrived_before_slow_exit = output_before_slow_exit.is_some();
+        let slow_was_still_running = try_wait_discovery_process(&slow.0)
+            .expect("slow process wait")
+            .is_none();
+
+        let _ = terminate_job_object(&slow_job, DISCOVERY_TERMINATION_EXIT_CODE);
+        let _ = terminate_job_object(&normal_job, DISCOVERY_TERMINATION_EXIT_CODE);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < cleanup_deadline {
+            let slow_exited = try_wait_discovery_process(&slow.0).ok().flatten().is_some();
+            let normal_exited = try_wait_discovery_process(&normal.0)
+                .ok()
+                .flatten()
+                .is_some();
+            if slow_exited && normal_exited {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let output_after_cleanup = output_before_slow_exit
+            .or_else(|| output_receiver.recv_timeout(Duration::from_secs(1)).ok());
+        assert!(
+            eof_arrived_before_slow_exit,
+            "normal discovery stdout must reach EOF while the other discovery is still running"
+        );
+        assert!(
+            slow_was_still_running,
+            "the slow discovery must still be running when normal stdout reaches EOF"
+        );
+        assert!(String::from_utf8_lossy(
+            &output_after_cleanup
+                .unwrap()
+                .expect("normal discovery stdout read")
+        )
+        .contains("codex fake 0.1.0"));
     }
 }

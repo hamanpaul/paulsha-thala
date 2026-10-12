@@ -498,7 +498,17 @@ fn run_discovery_process(
 ) -> CommandOutcome {
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     #[cfg(windows)]
-    let (program, process_argv) = windows_command_program(executable, argv, environment);
+    let (program, process_argv) = match windows_command_program(executable, argv, environment) {
+        Ok(command) => command,
+        Err(error) => {
+            return CommandOutcome {
+                exit_code: None,
+                stdout: Vec::new(),
+                stderr: error.to_string().into_bytes(),
+                not_found: false,
+            }
+        }
+    };
     #[cfg(not(windows))]
     let (program, process_argv) = (executable.to_owned(), argv.to_vec());
 
@@ -944,29 +954,46 @@ fn windows_command_program(
     executable: &str,
     argv: &[String],
     environment: &BTreeMap<String, String>,
-) -> (String, Vec<String>) {
-    if !Path::new(executable)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("cmd"))
-    {
-        return (executable.to_owned(), argv.to_vec());
+) -> io::Result<(String, Vec<String>)> {
+    let is_cmd_shim = Path::new(executable).extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    if !is_cmd_shim {
+        return Ok((executable.to_owned(), argv.to_vec()));
     }
-    let command = format!(
-        "\"{}\" {}",
-        executable.replace('"', ""),
-        argv.iter()
-            .map(|argument| argument.replace('"', ""))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    if std::iter::once(executable)
+        .chain(argv.iter().map(String::as_str))
+        .any(contains_cmd_metacharacter)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cmd shim path or argument contains a cmd.exe metacharacter",
+        ));
+    }
+    let mut command = format!("\"\"{executable}\"");
+    if !argv.is_empty() {
+        command.push(' ');
+        command.push_str(&argv.join(" "));
+    }
+    command.push('"');
     let system_root = environment.get("SystemRoot").cloned().unwrap_or_default();
-    (
+    Ok((
         Path::new(&system_root)
             .join("System32/cmd.exe")
             .to_string_lossy()
             .into_owned(),
         vec!["/d".into(), "/s".into(), "/c".into(), command],
-    )
+    ))
+}
+
+#[cfg(windows)]
+fn contains_cmd_metacharacter(value: &str) -> bool {
+    value.chars().any(|character| {
+        matches!(
+            character,
+            '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\r' | '\n'
+        )
+    })
 }
 
 fn read_pipe(reader: &mut impl Read) -> Vec<u8> {
@@ -1801,6 +1828,54 @@ mod tests {
             outcome.stderr,
             b"discovery command is outside the harness table"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_cmd_shim_with_spaces_executes_version_query() {
+        let directory = tempfile::tempdir().unwrap();
+        let tools = directory.path().join("tools with spaces");
+        fs::create_dir_all(&tools).unwrap();
+        let shim = tools.join("codex.cmd");
+        fs::write(
+            &shim,
+            "@echo off\r\necho codex shim version 1.2.3\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
+
+        let outcome = run_discovery_process(
+            &shim.to_string_lossy(),
+            &["--version".into()],
+            &environment,
+            5,
+        );
+
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "shim stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("codex shim version 1.2.3"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_cmd_shim_rejects_shell_metacharacters() {
+        let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
+
+        for (executable, arguments) in [
+            (r"C:\Tools\codex&shim.cmd", vec!["--version".into()]),
+            (r"C:\Tools\codex.cmd", vec!["--version|whoami".into()]),
+        ] {
+            assert_eq!(
+                windows_command_program(executable, &arguments, &environment)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

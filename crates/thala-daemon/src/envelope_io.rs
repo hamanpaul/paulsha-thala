@@ -1,11 +1,17 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 pub const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Distinguishes the temporaries of every write this process makes, even when writers share a
+/// target concurrently.
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const TEMPORARY_NAME_ATTEMPTS: usize = 16;
 
 /// Atomically replace a JSON document after syncing its temporary file.
 pub fn write_json_atomic(path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<()> {
@@ -18,6 +24,8 @@ pub fn write_json_atomic(path: impl AsRef<Path>, value: &impl Serialize) -> io::
     result
 }
 
+/// Writes the document to a temporary beside `path` and returns the temporary's path. The caller
+/// renames it onto `path`. A failed write removes its own temporary.
 pub fn write_json_temporary(path: impl AsRef<Path>, value: &impl Serialize) -> io::Result<PathBuf> {
     let path = path.as_ref();
     let parent = path
@@ -25,22 +33,43 @@ pub fn write_json_temporary(path: impl AsRef<Path>, value: &impl Serialize) -> i
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let temporary = temporary_path(path);
     let bytes = serde_json::to_vec(value).map_err(invalid_data)?;
-    remove_stale_temporary_file(&temporary)?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    remove_stale_temporary_file(&legacy_temporary_path(path))?;
+    let (temporary, mut file) = create_unique_temporary_file(path)?;
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    let mut file = options.open(&temporary)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
     Ok(temporary)
+}
+
+/// Creates a temporary whose name no concurrent writer shares. `create_new` refuses any name that
+/// is already taken, so a collision with another writer retries under the next sequence number.
+fn create_unique_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    for _ in 0..TEMPORARY_NAME_ATTEMPTS {
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = temporary_path(path, std::process::id(), sequence);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o640)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unused temporary name for the atomic write",
+    ))
 }
 
 pub fn rename_json_temporary(temporary: &Path, target: &Path) -> io::Result<()> {
@@ -122,7 +151,17 @@ pub fn append_log(path: impl AsRef<Path>) -> io::Result<File> {
     options.open(path)
 }
 
-fn temporary_path(path: &Path) -> PathBuf {
+/// `<name>.<pid>.<sequence>.tmp` beside the target. The process id and the process-wide sequence
+/// make the name distinct per write; `create_new` still arbitrates any collision across processes.
+fn temporary_path(path: &Path, process: u32, sequence: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{process}.{sequence}.tmp"));
+    PathBuf::from(name)
+}
+
+/// `<name>.tmp`, the fixed name older writers used. Nothing creates it now; the next write removes
+/// a leftover from a writer that crashed before this change.
+fn legacy_temporary_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".tmp");
     PathBuf::from(name)

@@ -145,8 +145,26 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
         thread::sleep(Duration::from_millis(20));
     };
 
-    // Let the inventory age past the launch freshness bound before a Ready job appears.
-    thread::sleep(Duration::from_millis(2_500));
+    // Let the inventory age past the launch freshness bound before a Ready job appears. Launch
+    // compares whole wall-clock seconds with the observation the daemon persisted, so the wait
+    // follows that same observation on the wall clock. A monotonic sleep is not enough: WSL2
+    // steps the wall clock back about 1.3 s now and then, which leaves a one-second-old
+    // inventory that the bound still treats as fresh. The margin keeps the bound crossed even
+    // if such a step lands between this wait and the daemon's launch decision.
+    let aged_secs = config.launch_quota_max_age_secs + 3;
+    let aging_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let observed = persisted_codex_observed_unix(&runtime);
+        if observed.is_some_and(|observed| unix_seconds().saturating_sub(observed) >= aged_secs) {
+            break;
+        }
+        assert!(
+            Instant::now() < aging_deadline,
+            "persisted codex inventory never aged past the launch bound: observed={observed:?} now={}",
+            unix_seconds()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     let connection = common::launch::open_test_store(&runtime).unwrap();
     let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
         .unwrap()
@@ -211,6 +229,40 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(launch.job, job.r#ref);
+}
+
+/// Wall-clock whole seconds, the clock and unit launch uses to judge inventory age.
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// `observed_unix` of the codex record in the daemon's latest persisted inventory snapshot, or
+/// `None` while that snapshot is not readable yet.
+fn persisted_codex_observed_unix(runtime: &common::TestRuntime) -> Option<u64> {
+    let connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).ok()?;
+    let body: String = connection
+        .query_row(
+            "SELECT body_json FROM snapshots WHERE kind = 'agent_capability' \
+             ORDER BY observed_seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let snapshot: serde_json::Value = serde_json::from_str(&body).ok()?;
+    snapshot
+        .pointer("/agent_capability/discovered")?
+        .as_array()?
+        .iter()
+        .find(|record| {
+            record
+                .get("harness")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|harness| harness.eq_ignore_ascii_case("codex"))
+        })?
+        .get("observed_unix")?
+        .as_u64()
 }
 
 fn daemon_config(runtime: &common::TestRuntime) -> thala_daemon::config::DaemonConfig {

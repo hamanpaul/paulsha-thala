@@ -506,9 +506,29 @@ fn ci_crash_point_enabled_aborts_child_process() {
         assert!(!status.success(), "armed crash point returned successfully");
         let target = runtime_dir.join(format!("{name}.json"));
         assert!(!target.exists(), "crashed .tmp was visible as {name}.json");
-        assert!(target.with_extension("json.tmp").is_file());
+        let leftovers = temporaries_of(&target);
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "crashed temporary beside {name}.json: {leftovers:?}"
+        );
+        assert!(leftovers[0].is_file());
         assert!(read_json::<RuntimeEnvelope>(&target).is_err());
     }
+}
+
+/// Temporaries a write to `target` may leave beside it, named `<target>.<...>.tmp`.
+fn temporaries_of(target: &std::path::Path) -> Vec<PathBuf> {
+    let directory = target.parent().unwrap();
+    let prefix = format!("{}.", target.file_name().unwrap().to_string_lossy());
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(prefix.as_str()) && name.ends_with(".tmp")
+        })
+        .collect()
 }
 
 #[test]
@@ -537,6 +557,53 @@ fn s11_5_stale_temporary_file_does_not_block_atomic_write() {
 
     assert_eq!(read_json::<RuntimeEnvelope>(&target).unwrap(), envelope);
     assert!(!target.with_extension("json.tmp").exists());
+}
+
+#[test]
+fn s11_5_concurrent_atomic_writers_share_one_target_safely() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 20;
+    const BODY_BYTES: usize = 32 * 1024;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("cancel.json");
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || -> std::io::Result<()> {
+                barrier.wait();
+                for round in 0..ROUNDS {
+                    let value = serde_json::json!({
+                        "writer": writer,
+                        "round": round,
+                        "body": "x".repeat(BODY_BYTES),
+                    });
+                    write_json_atomic(&target, &value)?;
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap().unwrap();
+    }
+
+    // The surviving document is one complete payload from one writer, never a mix of two.
+    let survivor: serde_json::Value = read_json(&target).unwrap();
+    assert!(survivor["writer"].as_u64().unwrap() < WRITERS as u64);
+    assert!(survivor["round"].as_u64().unwrap() < ROUNDS as u64);
+    assert_eq!(survivor["body"].as_str().unwrap().len(), BODY_BYTES);
+    // Every temporary was renamed onto the target or removed, so only the target remains.
+    let names: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["cancel.json".to_owned()]);
 }
 
 #[test]

@@ -175,7 +175,11 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 refresh.insert(table.harness);
                 continue;
             };
-            if now.saturating_sub(discovery.observed_unix) > config.launch_quota_max_age_secs {
+            if discovery_is_stale(
+                discovery.observed_unix,
+                now,
+                config.launch_quota_max_age_secs,
+            ) {
                 refresh.insert(table.harness);
                 continue;
             }
@@ -1332,10 +1336,61 @@ fn shell_program(
     }
 }
 
+/// Process-wide memo of PowerShell version probes. The probe is a blocking child process of about
+/// a second, and launch ticks run it for every PowerShell job; the answer for a resolved program
+/// does not change while the daemon runs, so the first outcome, success or failure, is kept.
+#[cfg(windows)]
+static POWERSHELL_PROBES: PowerShellProbeCache = PowerShellProbeCache::new();
+
+/// A probe outcome. Errors are kept as kind and message, which is all the doctor entry reads, so a
+/// cached failure reports exactly as the first one did.
+#[cfg(any(windows, test))]
+type PowerShellProbeOutcome = Result<(), (io::ErrorKind, String)>;
+
+/// Memoizes one probe outcome per resolved program path.
+#[cfg(any(windows, test))]
+struct PowerShellProbeCache {
+    outcomes: std::sync::Mutex<BTreeMap<String, PowerShellProbeOutcome>>,
+}
+
+#[cfg(any(windows, test))]
+impl PowerShellProbeCache {
+    const fn new() -> Self {
+        Self {
+            outcomes: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns the outcome memoized for `program`, running `probe` only when there is none yet.
+    /// The lock is held while `probe` runs, so a concurrent caller waits for that one probe.
+    fn check(&self, program: &str, probe: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut outcomes = self
+            .outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(outcome) = outcomes.get(program) {
+            return outcome
+                .clone()
+                .map_err(|(kind, message)| io::Error::new(kind, message));
+        }
+        let outcome = probe().map_err(|error| (error.kind(), error.to_string()));
+        let result = outcome
+            .clone()
+            .map_err(|(kind, message)| io::Error::new(kind, message));
+        outcomes.insert(program.to_owned(), outcome);
+        result
+    }
+}
+
 #[cfg(windows)]
 fn check_powershell_supported(config: &crate::config::DaemonConfig) -> io::Result<()> {
     let program = shell_program(config, thala_domain::job::Shell::PowerShell)?;
-    let output = Command::new(&program)
+    POWERSHELL_PROBES.check(&program, || probe_powershell_version(&program, config))
+}
+
+#[cfg(windows)]
+fn probe_powershell_version(program: &str, config: &crate::config::DaemonConfig) -> io::Result<()> {
+    let output = Command::new(program)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1606,6 +1661,32 @@ pub fn validate_runtime_identity(launch: &LaunchRecord, runtime: &RuntimeRecord)
     Ok(())
 }
 
+/// Same rule as `discovery::launch_reread_required`: a future timestamp (the wall clock
+/// moved back) or an age equal to the maximum is stale.
+fn discovery_is_stale(observed_unix: u64, now_unix: u64, max_age_secs: u64) -> bool {
+    now_unix < observed_unix || now_unix - observed_unix >= max_age_secs
+}
+
+#[cfg(test)]
+mod discovery_freshness_tests {
+    use super::discovery_is_stale;
+
+    #[test]
+    fn s11_12_launch_discovery_freshness_matches_reread_rule() {
+        assert!(!discovery_is_stale(100, 100, 1));
+        assert!(
+            discovery_is_stale(100, 101, 1),
+            "age equal to the maximum is stale"
+        );
+        assert!(
+            discovery_is_stale(100, 99, 1),
+            "a future timestamp is stale"
+        );
+        assert!(!discovery_is_stale(100, 159, 60));
+        assert!(discovery_is_stale(100, 160, 60));
+    }
+}
+
 #[cfg(test)]
 mod prompt_contract_tests {
     use super::build_prompt;
@@ -1813,5 +1894,54 @@ mod windows_launch_path_tests {
             kept.keys().map(String::as_str).collect::<Vec<_>>(),
             ["GIT_CONFIG_NOSYSTEM", "THALA_UNTRUSTED"]
         );
+    }
+}
+
+#[cfg(test)]
+mod powershell_probe_tests {
+    use super::PowerShellProbeCache;
+    use std::cell::Cell;
+    use std::io;
+
+    #[test]
+    fn powershell_probe_runs_once_per_program_across_consecutive_checks() {
+        let cache = PowerShellProbeCache::new();
+        let runs = Cell::new(0);
+        let probe = || -> io::Result<()> {
+            runs.set(runs.get() + 1);
+            Ok(())
+        };
+        cache.check("pwsh-7", probe).unwrap();
+        cache.check("pwsh-7", probe).unwrap();
+        assert_eq!(runs.get(), 1, "the second tick must reuse the first probe");
+        cache.check("powershell-5", probe).unwrap();
+        assert_eq!(
+            runs.get(),
+            2,
+            "another resolved program is probed on its own"
+        );
+    }
+
+    #[test]
+    fn powershell_probe_failure_is_memoized_with_its_message() {
+        let cache = PowerShellProbeCache::new();
+        let runs = Cell::new(0);
+        let probe = || -> io::Result<()> {
+            runs.set(runs.get() + 1);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PowerShell 5.1 is below the gate",
+            ))
+        };
+        let first = cache.check("pwsh-old", probe).unwrap_err();
+        let second = cache.check("pwsh-old", probe).unwrap_err();
+        assert_eq!(
+            runs.get(),
+            1,
+            "a failed probe is not repeated on the next tick"
+        );
+        assert_eq!(first.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(second.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(second.to_string(), first.to_string());
     }
 }

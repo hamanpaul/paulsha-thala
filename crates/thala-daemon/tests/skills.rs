@@ -4,6 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -14,7 +15,8 @@ use std::time::Instant;
 
 use common::skills::{
     create_dangling_directory_link, create_directory_link, create_skill,
-    create_skill_with_manifest, current_owner, make_writable, run_bounded, write_skill_file,
+    create_skill_with_manifest, current_owner, make_tree_writable, make_writable, run_bounded,
+    write_skill_file, WritableTreeGuard,
 };
 use common::{launch_record, TestRuntime};
 use thala_daemon::skills::{
@@ -33,8 +35,28 @@ use thala_domain::projection::DoctorKind;
 use thala_domain::skill::{SkillInvalidReason, SkillValidation};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 
-fn runtime() -> TestRuntime {
-    TestRuntime::new().expect("WP6 TestRuntime setup")
+/// The WP6 runtime plus a guard that restores its read-only skill trees before the
+/// temporary root is removed.
+struct SkillRuntime {
+    // Fields drop in declaration order, so the guard runs before `runtime` removes the root.
+    _writable: WritableTreeGuard,
+    runtime: TestRuntime,
+}
+
+impl Deref for SkillRuntime {
+    type Target = TestRuntime;
+
+    fn deref(&self) -> &TestRuntime {
+        &self.runtime
+    }
+}
+
+fn runtime() -> SkillRuntime {
+    let runtime = TestRuntime::new().expect("WP6 TestRuntime setup");
+    SkillRuntime {
+        _writable: WritableTreeGuard::new(runtime.root.path()),
+        runtime,
+    }
 }
 
 fn test_job_ref(runtime: &TestRuntime) -> JobRef {
@@ -456,6 +478,85 @@ fn s9_2_plain_scalars_reject_yaml_12_invalid_forms() {
 }
 
 #[test]
+fn s9_2_plain_scalars_follow_yaml_12_core_schema_resolution() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    // (value, is_string): non-string core-schema resolutions are Invalid; the rest are Valid strings.
+    let cases = [
+        ("~", false),
+        ("null", false),
+        ("Null", false),
+        ("NULL", false),
+        ("true", false),
+        ("True", false),
+        ("TRUE", false),
+        ("false", false),
+        ("False", false),
+        ("FALSE", false),
+        ("0", false),
+        ("+3", false),
+        ("-12", false),
+        ("007", false),
+        ("0o17", false),
+        ("0x1F", false),
+        ("1.5", false),
+        ("-0.5", false),
+        (".5", false),
+        ("5.", false),
+        ("1e3", false),
+        ("+1.2E-3", false),
+        (".inf", false),
+        ("-.INF", false),
+        ("+.inf", false),
+        (".Inf", false),
+        (".nan", false),
+        (".NaN", false),
+        // Without a dot these are plain strings. A leading `-` is an indicator under
+        // m3-wp9-r3-rulings, so only `+`-prefixed forms are checked here.
+        ("infinity", true),
+        ("+infinity", true),
+        ("Infinity", true),
+        ("inf", true),
+        ("nan", true),
+        ("NaN", true),
+        ("+.nan", true),
+        ("yes", true),
+        ("No", true),
+        ("on", true),
+        ("off", true),
+        // Case variants and prefixes or separators that the core schema does not define.
+        ("tRUE", true),
+        ("nULL", true),
+        ("0X1F", true),
+        ("0O17", true),
+        ("0b101", true),
+        ("1_000", true),
+        (".", true),
+        ("1e", true),
+        ("1.2.3", true),
+    ];
+    for (index, (value, is_string)) in cases.into_iter().enumerate() {
+        let name = format!("core-schema-{index}");
+        let manifest = format!("---\nname: {name}\ndescription: {value}\n---\n");
+        let skill = create_skill_with_manifest(&root, &name, &manifest).unwrap();
+        let facts = inspect_skill_directory(&skill, &name);
+        let validation = thala_domain::skill::validate_skill_directory(&facts).validation;
+        if is_string {
+            assert_eq!(
+                validation,
+                SkillValidation::Valid,
+                "{value:?} is a string under the YAML 1.2 core schema"
+            );
+        } else {
+            assert!(
+                matches!(validation, SkillValidation::Invalid { .. }),
+                "{value:?} resolves to a non-string core-schema scalar"
+            );
+        }
+    }
+}
+
+#[test]
 fn s9_2_plain_scalars_reject_colon_followed_by_space_or_tab() {
     let runtime = runtime();
     let (root, _) = roots(&runtime);
@@ -511,6 +612,103 @@ fn s9_2_mapping_separator_accepts_colon_tab_and_rejects_missing_separator() {
         .validation,
         SkillValidation::Invalid { .. }
     ));
+}
+
+#[test]
+fn s9_2_unknown_top_level_values_are_skipped_without_parsing() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let fixtures = [
+        (
+            "nested-metadata",
+            "---\nname: nested-metadata\ndescription: nested mapping fixture\nmetadata:\n  author: someone\n  nested:\n    deep: value\n---\n",
+            "nested mapping fixture",
+        ),
+        (
+            "sequence-tags",
+            "---\nname: sequence-tags\ndescription: sequence fixture\ntags:\n  - alpha\n  - beta\n---\n",
+            "sequence fixture",
+        ),
+        (
+            "flow-extra",
+            "---\nname: flow-extra\ndescription: flow collection fixture\nextra: [a, b]\nmore: {x: 1}\n---\n",
+            "flow collection fixture",
+        ),
+        (
+            "same-indent-sequence",
+            "---\nname: same-indent-sequence\ndescription: sequence at key indentation\nallowed-tools:\n- Bash\n- Read\n---\n",
+            "sequence at key indentation",
+        ),
+        (
+            "block-notes",
+            "---\nname: block-notes\ndescription: block scalar fixture\nnotes: >-\n  folded\n  text\n---\n",
+            "block scalar fixture",
+        ),
+        (
+            "unparsed-yaml",
+            "---\nname: unparsed-yaml\ndescription: unvalidated value fixture\nbroken: [unclosed\n  still: bad: value\n---\n",
+            "unvalidated value fixture",
+        ),
+    ];
+    for (directory, manifest, description) in fixtures {
+        let skill = create_skill_with_manifest(&root, directory, manifest).unwrap();
+        let facts = inspect_skill_directory(&skill, directory);
+        assert_eq!(
+            thala_domain::skill::validate_skill_directory(&facts).validation,
+            SkillValidation::Valid,
+            "{directory}"
+        );
+        assert_eq!(facts.frontmatter_name.as_deref(), Some(directory));
+        assert_eq!(facts.frontmatter_description.as_deref(), Some(description));
+    }
+}
+
+#[test]
+fn s9_2_skipping_unknown_values_keeps_name_and_description_strict() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let fixtures = [
+        // A nested `description` is not the top-level key.
+        (
+            "nested-description",
+            "---\nname: nested-description\nmetadata:\n  description: nested only\n---\n",
+        ),
+        (
+            "flow-name",
+            "---\nname: [flow-name]\ndescription: strict name\nmetadata:\n  author: someone\n---\n",
+        ),
+        (
+            "continued-name",
+            "---\nname: continued-name\n  extra: value\ndescription: strict continuation\n---\n",
+        ),
+        (
+            "continued-description",
+            "---\nname: continued-description\ndescription: first line\n  second line\n---\n",
+        ),
+        (
+            "sequence-after-description",
+            "---\nname: sequence-after-description\ndescription: strict value\n- item\n---\n",
+        ),
+        (
+            "duplicate-name",
+            "---\nname: duplicate-name\nname: duplicate-name\ndescription: duplicate name\n---\n",
+        ),
+        (
+            "non-string-description",
+            "---\nname: non-string-description\ndescription: 1e3\ntags:\n  - alpha\n---\n",
+        ),
+    ];
+    for (directory, manifest) in fixtures {
+        let skill = create_skill_with_manifest(&root, directory, manifest).unwrap();
+        let facts = inspect_skill_directory(&skill, directory);
+        assert!(
+            matches!(
+                thala_domain::skill::validate_skill_directory(&facts).validation,
+                SkillValidation::Invalid { .. }
+            ),
+            "{directory} must stay invalid"
+        );
+    }
 }
 
 #[test]
@@ -728,6 +926,38 @@ fn s9_4_cache_missing_refuses_launch() {
     make_writable(&pinned_cache).unwrap();
     fs::remove_dir_all(pinned_cache).unwrap();
     let skill_mount = runtime.root.path().join("skill-mounts/missing-cache");
+    assert_eq!(
+        materialize_skills(
+            &cache_root,
+            &root,
+            &skill_mount,
+            test_job_ref(&runtime),
+            &snapshot,
+        ),
+        Err(LaunchRefusal::PinnedSnapshotMissing)
+    );
+    assert!(!skill_mount.exists());
+}
+
+#[test]
+fn s9_4_partial_materialization_failure_leaves_no_mount_directory() {
+    let runtime = runtime();
+    let (root, cache_root) = roots(&runtime);
+    create_skill(&root, "alpha").unwrap();
+    create_skill(&root, "beta").unwrap();
+    let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
+    // `alpha` is copied and made read-only before `beta` fails on its missing cache entry.
+    // Removing the read-only mount must work for non-root users too.
+    let beta_digest = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.name == "beta")
+        .unwrap()
+        .digest;
+    let beta_cache = cache_root.join(beta_digest.to_string());
+    make_tree_writable(&beta_cache).unwrap();
+    fs::remove_dir_all(&beta_cache).unwrap();
+    let skill_mount = runtime.root.path().join("skill-mounts/partial-failure");
     assert_eq!(
         materialize_skills(
             &cache_root,

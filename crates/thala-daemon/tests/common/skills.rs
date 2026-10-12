@@ -290,6 +290,47 @@ pub fn make_writable(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, permissions)
 }
 
+/// Restores owner write access under `path` so read-only skill trees can be removed.
+/// Symlinks are left untouched and never followed.
+pub fn make_tree_writable(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        // Unix removes a file through its parent directory, so only Windows needs the attribute cleared.
+        #[cfg(windows)]
+        make_writable(path)?;
+        return Ok(());
+    }
+    make_writable(path)?;
+    for child in fs::read_dir(path)? {
+        make_tree_writable(&child?.path())?;
+    }
+    Ok(())
+}
+
+/// Makes the tree under `root` writable when dropped. Declare it after the owning temporary
+/// root so that it drops first.
+pub struct WritableTreeGuard {
+    root: PathBuf,
+}
+
+impl WritableTreeGuard {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for WritableTreeGuard {
+    fn drop(&mut self) {
+        // Best effort: a failure leaves the same residue as having no guard, and must not mask the test result.
+        let _ = make_tree_writable(&self.root);
+    }
+}
+
 pub fn current_owner() -> Option<(u32, u32)> {
     #[cfg(unix)]
     {

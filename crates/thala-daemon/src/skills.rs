@@ -895,10 +895,11 @@ fn remove_readonly_tree(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        // A read-only directory blocks removal of its entries, so restore owner write access first.
+        set_private_directory_mode(path)?;
         for child in fs::read_dir(path)? {
             remove_readonly_tree(&child?.path())?;
         }
-        set_private_directory_mode(path)?;
         fs::remove_dir(path)
     } else {
         if !metadata.file_type().is_symlink() {
@@ -992,7 +993,11 @@ fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
         if !keys.insert(key.to_owned()) {
             return Err(());
         }
-        let (parsed, next) = parse_yaml_manifest_value(&lines, index, value, end)?;
+        let (parsed, next) = match key {
+            "name" | "description" => parse_yaml_manifest_value(&lines, index, value, end)?,
+            // Other top-level values are neither parsed nor validated (m3-wp9-r5-rulings (a)).
+            _ => (None, skip_unparsed_yaml_value(&lines, index, end)),
+        };
         match key {
             "name" => {
                 name = parsed;
@@ -1008,6 +1013,25 @@ fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
         index = next;
     }
     Ok((name, description))
+}
+
+// Skip an ignored top-level value: its own line plus any following continuation lines.
+// A `- item` line at column 0 is still this key's value (`key:` followed by `- item`).
+fn skip_unparsed_yaml_value(lines: &[&str], key_index: usize, end: usize) -> usize {
+    let mut next = key_index + 1;
+    while next < end && is_ignored_yaml_continuation(lines[next]) {
+        next += 1;
+    }
+    next
+}
+
+fn is_ignored_yaml_continuation(line: &str) -> bool {
+    line.trim().is_empty()
+        || line.starts_with(char::is_whitespace)
+        || line.starts_with('#')
+        || line
+            .strip_prefix('-')
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 fn parse_yaml_mapping_entry(line: &str) -> Result<(&str, &str), ()> {
@@ -1268,21 +1292,58 @@ fn parse_yaml_plain_string(value: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+// YAML 1.2 core schema: these plain scalars resolve to null, bool, int, or float.
+// Everything else, including `infinity`, `nan`, `yes`, and `no`, stays a string.
 fn yaml_plain_scalar_is_non_string(value: &str) -> bool {
-    let normalized = value.to_ascii_lowercase();
-    if matches!(
-        normalized.as_str(),
-        "~" | "null" | "true" | "false" | ".nan" | ".inf" | "+.inf" | "-.inf"
-    ) {
+    matches!(
+        value,
+        "~" | "null" | "Null" | "NULL" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+    ) || yaml_core_integer(value)
+        || yaml_core_float(value)
+}
+
+fn yaml_core_integer(value: &str) -> bool {
+    if let Some(octal) = value.strip_prefix("0o") {
+        return !octal.is_empty() && octal.bytes().all(|byte| matches!(byte, b'0'..=b'7'));
+    }
+    if let Some(hex) = value.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    }
+    yaml_decimal_digits(value.strip_prefix(['+', '-']).unwrap_or(value))
+}
+
+// [-+]? ( \.[0-9]+ | [0-9]+ ( \.[0-9]* )? ) ( [eE] [-+]? [0-9]+ )?, plus the
+// signed `.inf` forms and the unsigned `.nan` forms.
+fn yaml_core_float(value: &str) -> bool {
+    if matches!(value, ".nan" | ".NaN" | ".NAN") {
         return true;
     }
-    let numeric = value.replace('_', "");
-    for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
-        if let Some(digits) = normalized.strip_prefix(prefix) {
-            return !digits.is_empty() && i128::from_str_radix(digits, radix).is_ok();
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if matches!(unsigned, ".inf" | ".Inf" | ".INF") {
+        return true;
+    }
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(index) => (&unsigned[..index], Some(&unsigned[index + 1..])),
+        None => (unsigned, None),
+    };
+    let mantissa_is_number = match mantissa.split_once('.') {
+        Some(("", fraction)) => yaml_decimal_digits(fraction),
+        Some((integer, fraction)) => {
+            yaml_decimal_digits(integer) && (fraction.is_empty() || yaml_decimal_digits(fraction))
+        }
+        None => yaml_decimal_digits(mantissa),
+    };
+    match exponent {
+        None => mantissa_is_number,
+        Some(exponent) => {
+            mantissa_is_number
+                && yaml_decimal_digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))
         }
     }
-    numeric.parse::<i128>().is_ok() || numeric.parse::<f64>().is_ok()
+}
+
+fn yaml_decimal_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn excluded_skill_path(path: &str) -> bool {

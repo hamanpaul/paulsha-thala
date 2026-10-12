@@ -216,6 +216,7 @@ fn materialize_skills_inner(
             "per-job skill mount already exists",
         ));
     }
+    // The new mount root's uid/gid records the identity that materializes its files.
     fs::create_dir_all(skill_mount)?;
 
     let mut skills = Vec::new();
@@ -362,6 +363,7 @@ pub fn skills_after(
     skill_mount: &Path,
     materialized_skills: &[(String, Digest)],
 ) -> io::Result<Vec<(String, Digest)>> {
+    // SameUidOptIn and Windows intentionally use content/path/executable checks only.
     skills_after_inner(skill_mount, materialized_skills, None)
 }
 
@@ -819,7 +821,9 @@ fn collect_materialized_path(
     validate_relative_file_path(&normalized)?;
     let canonical = fs::canonicalize(path)?;
     if !canonical_path_within(root, &canonical)? {
-        return Err(invalid_data("materialized skill file escaped its directory"));
+        return Err(invalid_data(
+            "materialized skill file escaped its directory",
+        ));
     }
     let (bytes, opened_metadata) = read_file_nofollow(path)?;
     #[cfg(target_os = "linux")]
@@ -980,22 +984,187 @@ fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
     else {
         return Ok((None, None));
     };
+    if has_multiple_manifest_documents(&lines, end) {
+        return Err(());
+    }
     let mut name = None;
     let mut description = None;
-    for line in &lines[1..end] {
+    let mut saw_name = false;
+    let mut saw_description = false;
+    let mut index = 1;
+    while index < end {
+        let line = lines[index];
         if let Some(value) = line.strip_prefix("name:") {
-            if name.is_some() {
+            if saw_name {
                 return Err(());
             }
-            name = parse_yaml_string(value);
+            saw_name = true;
+            let (parsed, next) = parse_yaml_manifest_value(&lines, index, value, end)?;
+            name = parsed;
+            index = next;
         } else if let Some(value) = line.strip_prefix("description:") {
-            if description.is_some() {
+            if saw_description {
                 return Err(());
             }
-            description = parse_yaml_string(value);
+            saw_description = true;
+            let (parsed, next) = parse_yaml_manifest_value(&lines, index, value, end)?;
+            description = parsed;
+            index = next;
+        } else {
+            index += 1;
         }
     }
     Ok((name, description))
+}
+
+fn has_multiple_manifest_documents(lines: &[&str], first_end: usize) -> bool {
+    let mut marker = first_end + 1;
+    while marker < lines.len() {
+        if lines[marker].trim() != "---" {
+            marker += 1;
+            continue;
+        }
+        let mut document_end = marker + 1;
+        while document_end < lines.len() && lines[document_end].trim() != "---" {
+            document_end += 1;
+        }
+        if lines[marker + 1..document_end].iter().any(|line| {
+            line.strip_prefix("name:").is_some() || line.strip_prefix("description:").is_some()
+        }) {
+            return true;
+        }
+        marker = document_end.saturating_add(1);
+    }
+    false
+}
+
+fn parse_yaml_manifest_value(
+    lines: &[&str],
+    key_index: usize,
+    raw: &str,
+    end: usize,
+) -> Result<(Option<String>, usize), ()> {
+    let value = raw.trim_start();
+    if value.starts_with(['>', '|']) {
+        let (style, chomping) = parse_yaml_block_header(value).ok_or(())?;
+        let (parsed, next) = parse_yaml_block_scalar(lines, key_index + 1, end, style, chomping)?;
+        return Ok((nonempty_yaml_string(parsed), next));
+    }
+    Ok((parse_yaml_string(raw), key_index + 1))
+}
+
+fn parse_yaml_block_header(value: &str) -> Option<(char, char)> {
+    let mut chars = value.chars();
+    let style = chars.next()?;
+    if !matches!(style, '>' | '|') {
+        return None;
+    }
+    let rest = chars.as_str();
+    let (chomping, rest) = match rest.strip_prefix('-') {
+        Some(rest) => ('-', rest),
+        None => match rest.strip_prefix('+') {
+            Some(rest) => ('+', rest),
+            None => ('\0', rest),
+        },
+    };
+    if !rest.is_empty() {
+        let after_space = rest.strip_prefix(' ')?;
+        let comment = after_space.trim_start_matches(' ');
+        if !comment.is_empty() && !comment.starts_with('#') {
+            return None;
+        }
+    }
+    Some((style, chomping))
+}
+
+fn parse_yaml_block_scalar(
+    lines: &[&str],
+    mut index: usize,
+    end: usize,
+    style: char,
+    chomping: char,
+) -> Result<(String, usize), ()> {
+    let mut content = Vec::new();
+    let mut indentation = None;
+    while index < end {
+        let line = lines[index];
+        if line.trim().is_empty() {
+            content.push(String::new());
+            index += 1;
+            continue;
+        }
+        let line_indentation = line.bytes().take_while(|byte| *byte == b' ').count();
+        if line_indentation == 0 {
+            break;
+        }
+        let block_indentation = *indentation.get_or_insert(line_indentation);
+        if line_indentation < block_indentation {
+            return Err(());
+        }
+        content.push(line[block_indentation..].to_owned());
+        index += 1;
+    }
+
+    let trailing_blank_lines = content
+        .iter()
+        .rev()
+        .take_while(|line| line.is_empty())
+        .count();
+    let content_end = content.len().saturating_sub(trailing_blank_lines);
+    let body = &content[..content_end];
+    let mut parsed = if style == '|' {
+        body.join("\n")
+    } else {
+        fold_yaml_block_lines(body)
+    };
+    let trailing_newlines = match chomping {
+        '-' => 0,
+        '+' => trailing_blank_lines + usize::from(content_end > 0),
+        _ => usize::from(content_end > 0),
+    };
+    parsed.extend(std::iter::repeat('\n').take(trailing_newlines));
+    Ok((parsed, index))
+}
+
+fn fold_yaml_block_lines(lines: &[String]) -> String {
+    let mut folded = String::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].is_empty() {
+            let start = index;
+            while index < lines.len() && lines[index].is_empty() {
+                index += 1;
+            }
+            folded.extend(std::iter::repeat('\n').take(index - start));
+            continue;
+        }
+        let current_more_indented = lines[index].starts_with(' ');
+        folded.push_str(&lines[index]);
+        index += 1;
+        if index == lines.len() {
+            break;
+        }
+        let blank_start = index;
+        while index < lines.len() && lines[index].is_empty() {
+            index += 1;
+        }
+        if index == lines.len() {
+            break;
+        }
+        let blank_lines = index - blank_start;
+        if blank_lines > 0 {
+            folded.extend(std::iter::repeat('\n').take(blank_lines));
+        } else if current_more_indented || lines[index].starts_with(' ') {
+            folded.push('\n');
+        } else {
+            folded.push(' ');
+        }
+    }
+    folded
+}
+
+fn nonempty_yaml_string(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
 }
 
 fn parse_yaml_string(raw: &str) -> Option<String> {
@@ -1008,7 +1177,7 @@ fn parse_yaml_string(raw: &str) -> Option<String> {
         b'"' => parse_yaml_double_quoted(value)?,
         _ => parse_yaml_plain_string(value)?,
     };
-    (!parsed.trim().is_empty()).then_some(parsed)
+    nonempty_yaml_string(parsed)
 }
 
 fn parse_yaml_single_quoted(value: &str) -> Option<String> {
@@ -1104,7 +1273,9 @@ fn parse_yaml_plain_string(value: &str) -> Option<String> {
         .unwrap_or(value.len());
     let value = value[..end].trim_end();
     if value.is_empty()
-        || value.starts_with(['[', '{', ']', '}', ',', '#', '&', '*', '!', '|', '>', '%', '@', '`', '\'', '"'])
+        || value.starts_with([
+            '[', '{', ']', '}', ',', '#', '&', '*', '!', '|', '>', '%', '@', '`', '\'', '"',
+        ])
         || value.starts_with("- ")
         || value.starts_with("? ")
         || value.starts_with(": ")
@@ -1120,8 +1291,17 @@ fn yaml_plain_scalar_is_non_string(value: &str) -> bool {
     let normalized = value.to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "~" | "null" | "true" | "false" | "yes" | "no" | "on" | "off" | ".nan" | ".inf"
-            | "+.inf" | "-.inf"
+        "~" | "null"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | ".nan"
+            | ".inf"
+            | "+.inf"
+            | "-.inf"
     ) {
         return true;
     }

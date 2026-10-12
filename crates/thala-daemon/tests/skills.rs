@@ -6,13 +6,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(target_os = "linux")]
 use std::sync::mpsc;
-#[cfg(target_os = "linux")]
 use std::thread;
+use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
-use std::time::Duration;
 
 use common::skills::{
     create_dangling_directory_link, create_directory_link, create_skill,
@@ -26,7 +24,11 @@ use thala_daemon::skills::{
 #[cfg(target_os = "linux")]
 use thala_domain::digest::Digest;
 use thala_domain::ids::Seq;
-use thala_domain::job::{FailureClass, JobOutcome, JobRef, LaunchKind, LaunchRefusal};
+#[cfg(target_os = "linux")]
+use thala_domain::job::FailureClass;
+#[cfg(target_os = "linux")]
+use thala_domain::job::JobOutcome;
+use thala_domain::job::{JobRef, LaunchKind, LaunchRefusal};
 use thala_domain::projection::DoctorKind;
 use thala_domain::skill::{SkillInvalidReason, SkillValidation};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -174,7 +176,10 @@ fn s9_2_manifest_single_line_yaml_strings_follow_scalar_semantics() {
         alpha.frontmatter_description.as_deref(),
         Some("A useful skill")
     );
-    assert_eq!(quoted.frontmatter_description.as_deref(), Some("keeps # inside the value"));
+    assert_eq!(
+        quoted.frontmatter_description.as_deref(),
+        Some("keeps # inside the value")
+    );
     for facts in [empty, non_string] {
         assert!(matches!(
             thala_domain::skill::validate_skill_directory(&facts).validation,
@@ -183,15 +188,317 @@ fn s9_2_manifest_single_line_yaml_strings_follow_scalar_semantics() {
     }
 }
 
+#[test]
+fn s9_2_manifest_block_yaml_strings_follow_chomping_and_comment_rules() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let folded = create_skill_with_manifest(
+        &root,
+        "folded-block",
+        "---\nname: >- # fold the name\n  folded-block\ndescription: >- # fold this paragraph\n  first line\n  second line\n---\n",
+    )
+    .unwrap();
+    let folded_clip = create_skill_with_manifest(
+        &root,
+        "folded-clip",
+        "---\nname: folded-clip\ndescription: >\n  first line\n  second line\n---\n",
+    )
+    .unwrap();
+    let folded_keep = create_skill_with_manifest(
+        &root,
+        "folded-keep",
+        "---\nname: folded-keep\ndescription: >+\n  first line\n  second line\n\n---\n",
+    )
+    .unwrap();
+    let literal = create_skill_with_manifest(
+        &root,
+        "literal-block",
+        "---\nname: literal-block\ndescription: | # preserve line breaks\n  first line\n  second # literal text\n---\n",
+    )
+    .unwrap();
+    let literal_strip = create_skill_with_manifest(
+        &root,
+        "literal-strip",
+        "---\nname: literal-strip\ndescription: |-\n  first line\n  second line\n---\n",
+    )
+    .unwrap();
+    let keep = create_skill_with_manifest(
+        &root,
+        "keep-block",
+        "---\nname: keep-block\ndescription: |+\n  keep trailing line\n\n---\n",
+    )
+    .unwrap();
+    let flow = create_skill_with_manifest(
+        &root,
+        "flow-block",
+        "---\nname: flow-block\ndescription: [not, a, string]\n---\n",
+    )
+    .unwrap();
+    let empty_block = create_skill_with_manifest(
+        &root,
+        "empty-block",
+        "---\nname: empty-block\ndescription: >-\n  \n---\n",
+    )
+    .unwrap();
+
+    let folded_facts = inspect_skill_directory(&folded, "folded-block");
+    let folded_clip_facts = inspect_skill_directory(&folded_clip, "folded-clip");
+    let folded_keep_facts = inspect_skill_directory(&folded_keep, "folded-keep");
+    let literal_facts = inspect_skill_directory(&literal, "literal-block");
+    let literal_strip_facts = inspect_skill_directory(&literal_strip, "literal-strip");
+    let keep_facts = inspect_skill_directory(&keep, "keep-block");
+    let flow_facts = inspect_skill_directory(&flow, "flow-block");
+    let empty_block_facts = inspect_skill_directory(&empty_block, "empty-block");
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&folded_facts).validation,
+        SkillValidation::Valid
+    );
+    assert_eq!(
+        folded_facts.frontmatter_description.as_deref(),
+        Some("first line second line")
+    );
+    assert_eq!(
+        folded_facts.frontmatter_name.as_deref(),
+        Some("folded-block")
+    );
+    assert_eq!(
+        folded_clip_facts.frontmatter_description.as_deref(),
+        Some("first line second line\n")
+    );
+    assert_eq!(
+        folded_keep_facts.frontmatter_description.as_deref(),
+        Some("first line second line\n\n")
+    );
+    assert_eq!(
+        literal_facts.frontmatter_description.as_deref(),
+        Some("first line\nsecond # literal text\n")
+    );
+    assert_eq!(
+        literal_strip_facts.frontmatter_description.as_deref(),
+        Some("first line\nsecond line")
+    );
+    assert_eq!(
+        keep_facts.frontmatter_description.as_deref(),
+        Some("keep trailing line\n\n")
+    );
+    assert!(matches!(
+        thala_domain::skill::validate_skill_directory(&flow_facts).validation,
+        SkillValidation::Invalid { .. }
+    ));
+    assert!(matches!(
+        thala_domain::skill::validate_skill_directory(&empty_block_facts).validation,
+        SkillValidation::Invalid { .. }
+    ));
+}
+
+#[test]
+fn s9_2_manifest_rejects_anchors_aliases_tags_and_multiple_documents() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let fixtures = [
+        (
+            "anchor",
+            "---\nname: anchor\ndescription: &text anchored text\n---\n",
+        ),
+        (
+            "alias",
+            "---\nname: alias\ndescription: *text\n---\n",
+        ),
+        (
+            "tag",
+            "---\nname: tagged\ndescription: !custom tagged text\n---\n",
+        ),
+        (
+            "multi-document",
+            "---\nname: multi-document\ndescription: first document\n---\n\n---\nname: second\ndescription: second document\n---\n",
+        ),
+    ];
+
+    for (directory, manifest) in fixtures {
+        let skill = create_skill_with_manifest(&root, directory, manifest).unwrap();
+        let facts = inspect_skill_directory(&skill, directory);
+        assert!(
+            matches!(
+                thala_domain::skill::validate_skill_directory(&facts).validation,
+                SkillValidation::Invalid { .. }
+            ),
+            "{directory} must not be treated as a string scalar"
+        );
+    }
+}
+
+#[test]
+fn s9_2_manifest_markdown_horizontal_rule_after_frontmatter_is_body() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let skill = create_skill_with_manifest(
+        &root,
+        "horizontal-rule",
+        "---\nname: horizontal-rule\ndescription: valid skill\n---\n\n---\nbody text\n",
+    )
+    .unwrap();
+    let facts = inspect_skill_directory(&skill, "horizontal-rule");
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&facts).validation,
+        SkillValidation::Valid
+    );
+}
+
+#[test]
+fn s9_2_canonical_skill_pinned_copy_matches_manifest() {
+    let manifest_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/canonical-skills.json");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(manifest_path).expect("canonical skill manifest"))
+            .expect("canonical skill manifest JSON");
+    let registrations = manifest["registrations"]
+        .as_array()
+        .expect("canonical skill registrations");
+    assert_eq!(registrations.len(), 7);
+    let registration_ids = registrations
+        .iter()
+        .map(|registration| registration["id"].as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        registration_ids,
+        std::collections::BTreeSet::from([
+            "openspec-workflow".to_owned(),
+            "superpowers".to_owned(),
+            "paulsha-conventions-preflight".to_owned(),
+            "thala-usage".to_owned(),
+            "adversarial-review".to_owned(),
+            "preflight-ci".to_owned(),
+            "typesafe-ai".to_owned(),
+        ])
+    );
+    let pending = registrations
+        .iter()
+        .find(|registration| registration["id"] == "thala-usage")
+        .expect("pending Thala usage registration");
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["entries"].as_array().unwrap().is_empty());
+    assert!(pending["digest_linux"].is_null());
+    assert!(pending["digest_windows"].is_null());
+    for registration in registrations
+        .iter()
+        .filter(|registration| registration["id"] != "thala-usage")
+    {
+        let source = registration["source"].as_str().unwrap();
+        assert!(
+            source.starts_with("$HOME/"),
+            "source must be portable: {source}"
+        );
+        assert!(!source.contains("/home/"), "source leaked an absolute path");
+        assert!(!registration["source_version"].is_null());
+        for entry in registration["entries"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            for field in ["digest_linux", "digest_windows"] {
+                let digest = entry[field].as_str().unwrap();
+                assert_eq!(digest.len(), 64, "{name} {field}");
+                assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+            }
+        }
+    }
+    let superpowers = registrations
+        .iter()
+        .find(|registration| registration["id"] == "superpowers")
+        .unwrap();
+    let superpowers_entries = superpowers["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        superpowers_entries,
+        std::collections::BTreeSet::from([
+            "brainstorming",
+            "writing-plans",
+            "executing-plans",
+            "test-driven-development",
+        ])
+    );
+    let adversarial = registrations
+        .iter()
+        .find(|registration| registration["id"] == "adversarial-review")
+        .unwrap();
+    assert_eq!(
+        adversarial["source_version"]["plugin"],
+        "Codex plugin 1.0.5"
+    );
+    assert_eq!(
+        adversarial["source_version"]["synchronized_from"]["prompts/adversarial-review.md"],
+        "f3b28a6c4c7501fd03ebab228050ac53c552a8f43c8aa517e924cb348aaefe0f"
+    );
+    assert_eq!(
+        adversarial["source_version"]["synchronized_from"]["schemas/review-output.schema.json"],
+        "7acea366c7ca8deb86c6f3106676fe2a83bbc30840e9e8c0110cccb85bfdf476"
+    );
+
+    let fixed_copies = manifest["fixed_copies"]
+        .as_array()
+        .expect("owner-authorized fixed copies");
+    let fixed_names = fixed_copies
+        .iter()
+        .map(|fixed| fixed["entry"].as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        fixed_names,
+        std::collections::BTreeSet::from([
+            "openspec-workflow".to_owned(),
+            "preflight-ci".to_owned(),
+        ])
+    );
+
+    let fixture_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/canonical-skills");
+    let platform_digest = if cfg!(target_os = "linux") {
+        "digest_linux"
+    } else {
+        "digest_windows"
+    };
+    let mut has_executable = false;
+    for fixed in fixed_copies {
+        let name = fixed["entry"].as_str().unwrap();
+        let source_entry = registrations
+            .iter()
+            .flat_map(|registration| registration["entries"].as_array().unwrap())
+            .find(|entry| entry["name"] == name)
+            .expect("fixed copy must reference a registered source entry");
+        for field in ["digest_linux", "digest_windows"] {
+            assert_eq!(fixed[field], source_entry[field], "{name} {field}");
+        }
+        let facts = inspect_skill_directory(&fixture_root.join(name), name);
+        let entry = thala_domain::skill::validate_skill_directory(&facts);
+        assert_eq!(entry.validation, SkillValidation::Valid, "{name}");
+        assert_eq!(
+            entry.digest.to_string(),
+            fixed[platform_digest].as_str().unwrap(),
+            "{name}"
+        );
+        has_executable |= facts.files.iter().any(|file| file.executable);
+    }
+    assert!(fixture_root
+        .join("preflight-ci/scripts/preflight.sh")
+        .is_file());
+    #[cfg(unix)]
+    assert!(
+        has_executable,
+        "the fixed copy must exercise executable-bit hashing"
+    );
+    #[cfg(windows)]
+    assert!(
+        !has_executable,
+        "Windows digesting excludes executable bits"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_s9_4_test_process_output_reaping_kills_descendants_on_parent_exit() {
     let runtime = runtime();
     let child_pid_path = runtime.root.path().join("descendant.pid");
-    let command_text = format!(
-        "sleep 3 & echo $! > '{}'\nexit 0",
-        child_pid_path.display()
-    );
+    let command_text = format!("sleep 3 & echo $! > '{}'\nexit 0", child_pid_path.display());
     let mut command = Command::new("sh");
     command
         .arg("-c")
@@ -527,14 +834,15 @@ fn s9_4_cache_entry_content_matches_its_digest() {
     worker.join().unwrap();
     fs::remove_dir_all(cache_root.join(".test-sync")).unwrap();
     assert!(matches!(entry.validation, SkillValidation::Valid));
-    let cache_facts = inspect_skill_directory(
-        &cache_root.join(entry.digest.to_string()),
-        "cache-race",
-    );
+    let cache_facts =
+        inspect_skill_directory(&cache_root.join(entry.digest.to_string()), "cache-race");
     let actual_digest = thala_domain::skill::skill_content_digest(&cache_facts.files);
     assert_eq!(entry.digest, actual_digest);
     assert_eq!(
-        cache_root.join(entry.digest.to_string()).file_name().unwrap(),
+        cache_root
+            .join(entry.digest.to_string())
+            .file_name()
+            .unwrap(),
         std::ffi::OsString::from(actual_digest.to_string())
     );
     assert_eq!(
@@ -578,7 +886,10 @@ fn linux_s9_4_wrapper_skill_file_mutation_is_input_mutation() {
     create_skill(&root, "wrapper-mutation").unwrap();
     let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
     let mut launch = common::gate_launch(&runtime, "true");
-    let skill_mount = runtime.root.path().join("skill-mounts/wrapper-skill-mutation");
+    let skill_mount = runtime
+        .root
+        .path()
+        .join("skill-mounts/wrapper-skill-mutation");
     launch.skill_mount = skill_mount.to_string_lossy().into_owned();
     let receipt = materialize_skills(
         &cache_root,
@@ -660,10 +971,19 @@ fn windows_s9_4_wrapper_unchanged_exe_matches_materialized_digest() {
     let runtime = runtime();
     let (root, cache_root) = roots(&runtime);
     let skill = create_skill(&root, "wrapper-exe").unwrap();
-    write_skill_file(&skill, "scripts/tool.exe", b"opaque executable fixture", false).unwrap();
+    write_skill_file(
+        &skill,
+        "scripts/tool.exe",
+        b"opaque executable fixture",
+        false,
+    )
+    .unwrap();
     let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
     let mut launch = common::gate_launch(&runtime, "Write-Output wrapper-skill-check");
-    let skill_mount = runtime.root.path().join("skill-mounts/wrapper-unchanged-exe");
+    let skill_mount = runtime
+        .root
+        .path()
+        .join("skill-mounts/wrapper-unchanged-exe");
     launch.skill_mount = skill_mount.to_string_lossy().into_owned();
     let receipt = materialize_skills(
         &cache_root,
@@ -681,6 +1001,7 @@ fn windows_s9_4_wrapper_unchanged_exe_matches_materialized_digest() {
     assert_eq!(terminal.skills_after, launch.materialized_skills);
 }
 
+#[cfg(target_os = "linux")]
 fn wrapper_outcome(
     runtime_dir: &Path,
     launch: &thala_domain::job::LaunchRecord,
@@ -707,6 +1028,7 @@ fn wrapper_outcome(
 #[ignore = "requires root and the CI persona users"]
 fn linux_s9_4_uid_separated_owner_change_is_input_mutation() {
     use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
 
     let runtime = TestRuntime::new_root_mode().unwrap();
     let (root, cache_root) = roots(&runtime);
@@ -714,26 +1036,18 @@ fn linux_s9_4_uid_separated_owner_change_is_input_mutation() {
     let snapshot = scan_skill_root(&root, &cache_root, Seq(1)).unwrap();
     let skill_mount = runtime.root.path().join("skill-mounts/owner-check");
     let job = test_job_ref(&runtime);
-    let receipt = materialize_skills(
-        &cache_root,
-        &root,
-        &skill_mount,
-        job,
-        &snapshot,
-    )
-    .unwrap();
+    let receipt = materialize_skills(&cache_root, &root, &skill_mount, job, &snapshot).unwrap();
     let manifest = skill_mount.join("owner-check/SKILL.md");
     let before = fs::metadata(&manifest).unwrap();
     let bytes = fs::read(&manifest).unwrap();
-    thala_daemon::platform::unix::set_owner(
-        &manifest,
-        common::TEST_JOB_UID,
-        common::TEST_JOB_GID,
-    )
-    .unwrap();
+    thala_daemon::platform::unix::set_owner(&manifest, common::TEST_JOB_UID, common::TEST_JOB_GID)
+        .unwrap();
     let after = fs::metadata(&manifest).unwrap();
     assert_eq!(bytes, fs::read(&manifest).unwrap());
-    assert_eq!(before.permissions(), after.permissions());
+    assert_eq!(
+        before.permissions().mode() & 0o777,
+        after.permissions().mode() & 0o777
+    );
     assert_eq!(after.uid(), common::TEST_JOB_UID);
     assert_eq!(after.gid(), common::TEST_JOB_GID);
 
@@ -751,7 +1065,8 @@ fn linux_s9_4_uid_separated_owner_change_is_input_mutation() {
     let mut separated = same_uid;
     separated.isolation = thala_domain::job::JobIsolation::UidSeparated;
     separated.uid_gid = Some((common::TEST_JOB_UID, common::TEST_JOB_GID));
-    let separated_dir = PathBuf::from(&runtime.paths.runtime_root).join("owner-check-uid-separated");
+    let separated_dir =
+        PathBuf::from(&runtime.paths.runtime_root).join("owner-check-uid-separated");
     let separated_path = common::write_launch(&separated_dir, &separated).unwrap();
     let terminal = common::run_wrapper(&separated_path, &config).unwrap();
     assert_ne!(terminal.skills_after, separated.materialized_skills);

@@ -2,9 +2,9 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -149,10 +149,9 @@ pub fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<Output
     let deadline = Instant::now() + timeout;
     let stop_deadline = deadline - timeout.min(Duration::from_millis(100));
     #[cfg(windows)]
-    if let Err(error) = thala_daemon::platform::windows_job::assign_process_id(
-        child.id(),
-        &process_job,
-    ) {
+    if let Err(error) =
+        thala_daemon::platform::windows_job::assign_process_id(child.id(), &process_job)
+    {
         let _ = child.kill();
         return Err(error);
     }
@@ -233,8 +232,11 @@ pub fn run_bounded(mut command: Command, timeout: Duration) -> io::Result<Output
     }
 }
 
-fn spawn_pipe_reader<R>(mut pipe: R, is_stdout: bool, sender: mpsc::Sender<(bool, io::Result<Vec<u8>>)>)
-where
+fn spawn_pipe_reader<R>(
+    mut pipe: R,
+    is_stdout: bool,
+    sender: mpsc::Sender<(bool, io::Result<Vec<u8>>)>,
+) where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
@@ -258,9 +260,18 @@ fn terminate_test_process_tree(
     _process_id: u32,
     job: &std::os::windows::io::OwnedHandle,
 ) -> io::Result<()> {
+    if thala_daemon::platform::windows_job::active_processes(job)? == 0 {
+        return Ok(());
+    }
     match thala_daemon::platform::windows_job::terminate_job_object(job, 1) {
         Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error().is_some_and(|code| matches!(code, 87 | 1168)) => Ok(()),
+        Err(error)
+            if error
+                .raw_os_error()
+                .is_some_and(|code| matches!(code, 87 | 1168)) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }

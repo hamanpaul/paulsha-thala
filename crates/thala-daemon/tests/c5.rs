@@ -14,6 +14,15 @@ fn run_builder_through_real_core(
     model: Option<&str>,
     payload_reports_selected_model: bool,
 ) -> (String, Option<String>, Option<String>) {
+    run_builder_through_real_core_with_failure(model, payload_reports_selected_model, None, None)
+}
+
+fn run_builder_through_real_core_with_failure(
+    model: Option<&str>,
+    payload_reports_selected_model: bool,
+    stderr: Option<&str>,
+    exit_code: Option<i64>,
+) -> (String, Option<String>, Option<String>) {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let runtime_instance = thala_store::write::record_runtime_instance(
         &connection,
@@ -35,6 +44,12 @@ fn run_builder_through_real_core(
         scenario["payload"] = serde_json::json!({
             "observed_agent_model": job.agent_model,
         });
+    }
+    if let Some(stderr) = stderr {
+        scenario["stderr"] = serde_json::json!(stderr);
+    }
+    if let Some(exit_code) = exit_code {
+        scenario["exit_code"] = serde_json::json!(exit_code);
     }
     fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
 
@@ -124,4 +139,22 @@ fn c5_payload_self_reported_model_does_not_override_native_identity() {
     let mismatch: Vec<BindingMismatch> =
         serde_json::from_str(mismatch.as_deref().expect("mismatch persisted")).unwrap();
     assert_eq!(mismatch, vec![BindingMismatch::AgentModel]);
+}
+
+#[test]
+fn c5_model_unavailable_without_observed_model_keeps_failure_class() {
+    let (acceptance, mismatch, failure) =
+        run_builder_through_real_core_with_failure(None, false, Some("model unavailable"), Some(1));
+    assert_eq!(acceptance, "applied");
+    assert_eq!(mismatch, None);
+    assert_eq!(failure.as_deref(), Some("model_unavailable"));
+}
+
+#[test]
+fn c5_rate_limit_without_observed_model_keeps_failure_class() {
+    let (acceptance, mismatch, failure) =
+        run_builder_through_real_core_with_failure(None, false, Some("rate limited"), Some(1));
+    assert_eq!(acceptance, "applied");
+    assert_eq!(mismatch, None);
+    assert_eq!(failure.as_deref(), Some("rate_limited"));
 }

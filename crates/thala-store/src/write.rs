@@ -3549,6 +3549,29 @@ pub fn harvest_job_result_with_capability_before_commit<F>(
 where
     F: FnOnce(),
 {
+    harvest_job_result_with_capability_before_commit_and_touched_paths(
+        connection,
+        record,
+        capability,
+        None,
+        now_unix,
+        before_commit,
+    )
+}
+
+/// Collect a terminal result and preserve an optional trusted changed-path observation for a
+/// Core-produced candidate in the same transaction.
+pub fn harvest_job_result_with_capability_before_commit_and_touched_paths<F>(
+    connection: &rusqlite::Connection,
+    record: &HarvestRecord,
+    capability: Option<&SnapshotBody>,
+    candidate_touched_paths: Option<BTreeSet<String>>,
+    now_unix: u64,
+    before_commit: F,
+) -> Result<HarvestOutcome, StoreError>
+where
+    F: FnOnce(),
+{
     immediate(connection, move |tx| {
         let claim_text: String = tx.query_row(
             "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
@@ -3623,7 +3646,11 @@ where
                 }
                 accepted.seq = Seq(current_facts_seq(tx)?.0.saturating_add(2));
             }
-            insert_candidate_tx(tx, &candidate)?;
+            insert_candidate_with_touched_paths_tx(
+                tx,
+                &candidate,
+                candidate_touched_paths.as_ref(),
+            )?;
         }
         if let Some(evidence) = &record.evidence {
             if evidence.claim != claim || evidence.origin != record.job {

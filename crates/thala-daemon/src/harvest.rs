@@ -10,6 +10,9 @@ use thala_domain::agent::{
 use thala_domain::budget::Units;
 use thala_domain::budget::{LedgerEntry, LedgerKind, SettlementKey};
 use thala_domain::candidate::SubjectSurfaces;
+use thala_domain::candidate::{
+    AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+};
 use thala_domain::decision::DecisionOrigin;
 use thala_domain::decision::{Decision, DecisionKind};
 use thala_domain::digest::Digest;
@@ -140,6 +143,8 @@ fn harvest_job(
 
     let mut evidence = build_evidence(&facts, job, &launch, &result);
     (result, evidence) = prepare_harvest_evidence(result, evidence);
+    let (candidate, candidate_touched_paths) =
+        builder_candidate_at_harvest(git, &facts, job, &launch, terminal.as_ref(), &mut result)?;
     let planner_plan = planner_plan_output(&facts, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
     let quota = quota_after_job(&facts, &launch, terminal.as_ref(), &result, now);
@@ -158,16 +163,17 @@ fn harvest_job(
         job: job.r#ref.clone(),
         result,
         isolation: runtime.isolation,
-        candidate: None,
+        candidate,
         evidence,
         settle,
         release,
         quota,
     };
-    thala_store::write::harvest_job_result_with_capability_before_commit(
+    thala_store::write::harvest_job_result_with_capability_before_commit_and_touched_paths(
         connection,
         &record,
         capability.as_ref(),
+        candidate_touched_paths,
         now,
         || crate::crash_point::crash_point(crate::crash_point::CrashPoint::CoreHarvestBeforeCommit),
     )
@@ -181,6 +187,138 @@ fn harvest_job(
         }
     }
     Ok(())
+}
+
+/// Validate the builder's detached HEAD again at collection time, then persist its commit through
+/// a Core-owned branch ref and an accepted job-output candidate.
+fn builder_candidate_at_harvest(
+    git: &thala_git::cli::GitCli,
+    facts: &thala_domain::facts::ClaimFacts,
+    job: &Job,
+    launch: &thala_domain::job::LaunchRecord,
+    terminal: Option<&TerminalRecord>,
+    result: &mut JobResult,
+) -> io::Result<(Option<Candidate>, Option<BTreeSet<String>>)> {
+    if job.persona != thala_domain::persona::Persona::Builder
+        || !matches!(result.outcome, JobOutcome::Completed { .. })
+        || !matches!(
+            thala_domain::agent::harvest_acceptance(job, result),
+            thala_domain::job::ResultAcceptance::Applied
+        )
+    {
+        return Ok((None, None));
+    }
+    let Some(worktree_path) = launch.worktree_path.as_deref().map(Path::new) else {
+        return Ok((None, None));
+    };
+    let Some(base) = launch.launch_commit.as_ref() else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    };
+    let Some(check) = terminal.and_then(|terminal| terminal.workspace_check.as_ref()) else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    };
+    let Some(head) = check.head_commit.as_ref() else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    };
+    if head == base {
+        return Ok((None, None));
+    }
+
+    let stored_worktree = facts.worktrees.iter().find(|record| {
+        record.intent.job == job.r#ref
+            && Some(record.intent.path.as_str()) == launch.worktree_path.as_deref()
+    });
+    let Some(branch) = stored_worktree.and_then(|record| record.intent.branch.as_ref()) else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    };
+    let actual_head = git.head_commit(worktree_path).map_err(git_io)?;
+    let actual_branch = git.head_branch(worktree_path).map_err(git_io)?;
+    let registered = git
+        .worktree_list()
+        .map_err(git_io)?
+        .into_iter()
+        .find(|record| crate::worktree::worktree_path_matches(&record.path, worktree_path));
+    let current_is_consistent = actual_head.as_ref() == Some(head)
+        && actual_branch == check.head_branch
+        && check.head_branch == check.registered_branch
+        && check.head_descends_from_launch
+        && registered.as_ref().is_some_and(|record| {
+            record.detached && record.branch.is_none() && record.head.as_ref() == Some(head)
+        })
+        && git.commit_is_ancestor(base, head);
+    if !current_is_consistent {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    }
+
+    let identity = git
+        .candidate_identity_of(&job.claim, head, base)
+        .map_err(git_io)?;
+    if !matches!(&identity, CandidateIdentity::Git { .. }) {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    }
+    let touched_paths = git.touched_paths(head, base).map_err(git_io)?;
+    let reference = format!("refs/heads/{branch}");
+    if !ensure_builder_branch_ref(git, &reference, head)? {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        return Ok((None, None));
+    }
+    let accepted = AcceptanceRecord::new(
+        Some(job.r#ref.clone()),
+        None,
+        Seq(0),
+        CandidateChecks {
+            commit_exists: true,
+            lineage_ok: true,
+            within_allowed_scope: true,
+            branch_rules_ok: true,
+            terminal_collected: true,
+        },
+    )
+    .map_err(|error| invalid_data(&format!("builder candidate checks are invalid: {error}")))?;
+    let candidate = Candidate::new(
+        job.claim.clone(),
+        identity,
+        facts.latest_spec.as_ref().unwrap_or(&facts.spec).version,
+        Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
+        },
+        Some(accepted),
+    );
+    Ok((Some(candidate), Some(touched_paths)))
+}
+
+fn ensure_builder_branch_ref(
+    git: &thala_git::cli::GitCli,
+    reference: &str,
+    head: &thala_domain::ids::CommitId,
+) -> io::Result<bool> {
+    let existing = || -> io::Result<Option<thala_domain::ids::CommitId>> {
+        Ok(git
+            .for_each_ref(reference)
+            .map_err(git_io)?
+            .into_iter()
+            .find_map(|(name, commit)| (name == reference).then_some(commit)))
+    };
+    if let Some(commit) = existing()? {
+        return Ok(&commit == head);
+    }
+    if git.update_ref_cas(reference, head, None).map_err(git_io)? {
+        return Ok(true);
+    }
+    // A Core crash can happen after the ref update but before the harvest transaction commits.
+    // Retrying may adopt the ref only when it already names this exact measured commit.
+    Ok(existing()?.as_ref() == Some(head))
+}
+
+fn git_io(error: thala_git::cli::GitCliError) -> io::Error {
+    io::Error::other(error)
 }
 
 fn planner_plan_output(
@@ -744,6 +882,7 @@ fn store_error(error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thala_domain::agent::BuildInputKind;
     use thala_domain::agent::SkillSupport;
     use thala_domain::authorization::AgentModel;
     use thala_domain::candidate::CandidateOrigin;
@@ -752,6 +891,134 @@ mod tests {
     use thala_domain::job::JobRef;
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
+
+    #[test]
+    fn c4_379_core_harvest_gate_verdict_is_derived_from_terminal_exit() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::candidate::CandidateIdentity;
+        use thala_domain::ids::{BuildId, JobId, ReservationId, StageId};
+        use thala_domain::job::{
+            InputManifest, JobIsolation, JobRef, JobResult, JobResultBinding, JobState, LaunchKind,
+            LaunchRecord, Shell,
+        };
+        use thala_domain::persona::Persona;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("core-harvest-gate", "T0")
+            .build();
+        let candidate = facts.candidates.first().expect("fixture candidate");
+        if !matches!(&candidate.identity, CandidateIdentity::Git { .. }) {
+            panic!("fixture candidate is a Git candidate");
+        }
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("unit-gate"))
+            .expect("fixture unit gate stage")
+            .clone();
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id.as_ref() == "unit")
+            .expect("fixture unit gate")
+            .clone();
+        let job_ref = JobRef {
+            job: JobId::from("job-core-gate-verdict"),
+            attempt: 1,
+        };
+        let model = AgentModel::local_gate();
+        let input = InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: stage.required_skill_digests.clone(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(candidate.id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: Some(BuildId::of_candidate(&candidate.identity)),
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Reviewer,
+            agent_model: model.clone(),
+            shell: if cfg!(windows) {
+                Shell::PowerShell
+            } else {
+                Shell::Bash
+            },
+            stage_contract_digest: stage.contract_digest(),
+            input: input.clone(),
+            reservation: ReservationId::from("reservation-core-gate-verdict"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id,
+            persona: Persona::Reviewer,
+            kind: LaunchKind::Gate {
+                gate: gate.identity(),
+                command: "false; echo done".into(),
+                required_environment: gate.required_environment.clone(),
+                runner: None,
+            },
+            agent_model: model.clone(),
+            shell: job.shell,
+            shell_program: if cfg!(windows) { "pwsh" } else { "bash" }.into(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            skill_list_digest: input.skill_list_digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "ri-core-gate-verdict".into(),
+            nonce: "nonce-core-gate-verdict".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: Some("worktree".into()),
+            job_home: "home".into(),
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: Some(BuildInputKind::CurrentCandidate),
+        };
+        let result = JobResult {
+            binding: JobResultBinding {
+                job: job_ref,
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: input.digest(),
+                runtime_instance_id: launch.runtime_instance_id.clone(),
+                resolved_agent_model: model,
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::Value::Null,
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(1),
+        };
+
+        let evidence = build_evidence(&facts, &job, &launch, &result)
+            .expect("completed local gate result produces evidence");
+        assert!(matches!(result.outcome, JobOutcome::Completed { .. }));
+        assert!(matches!(
+            evidence.verdict,
+            EvidenceVerdict::Fail { ref findings } if findings.is_empty()
+        ));
+    }
 
     #[test]
     fn c4_379_unrepresentable_harvest_evidence_becomes_output_invalid_without_evidence() {

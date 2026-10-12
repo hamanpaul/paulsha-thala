@@ -148,6 +148,11 @@ pub fn harness_table_free_commands_valid(table: &HarnessCommandTable) -> bool {
             .launch_argv
             .iter()
             .any(|part| part.contains("{model}"))
+        || (table.dispatch_enabled
+            && table
+                .launch_argv
+                .iter()
+                .any(|part| part.contains("{prompt}")))
         || table.launch_argv.iter().any(|part| {
             let mut rest = part.as_str();
             while let Some(open) = rest.find('{') {

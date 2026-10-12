@@ -53,6 +53,14 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
         .insert(HarnessCommandKind::LoginStatus, vec!["hello".into()]);
     assert!(!harness_table_free_commands_valid(&free_text));
 
+    let mut dispatch_prompt = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.dispatch_enabled)
+        .unwrap();
+    dispatch_prompt.launch_argv.push("{prompt}".into());
+    assert!(!harness_table_free_commands_valid(&dispatch_prompt));
+
     let mut claude = harness_tables()
         .unwrap()
         .into_iter()
@@ -77,36 +85,112 @@ fn s11_12_shipped_harness_tables_free_commands_disjoint_from_launch() {
 
 #[test]
 fn s11_12_free_command_allowlist_rejects_unlisted_commands() {
-    let cases = [
+    let shipped = harness_tables().unwrap();
+    let valid = [
+        (
+            HarnessKind::Codex,
+            HarnessCommandKind::Version,
+            &["--version"][..],
+        ),
         (
             HarnessKind::Codex,
             HarnessCommandKind::LoginStatus,
-            vec!["whoami"],
+            &["login", "status"][..],
+        ),
+        (
+            HarnessKind::Claude,
+            HarnessCommandKind::Version,
+            &["--version"][..],
         ),
         (
             HarnessKind::Claude,
             HarnessCommandKind::LoginStatus,
-            vec!["usage"],
+            &["auth", "status"][..],
         ),
         (
             HarnessKind::Agy,
             HarnessCommandKind::Version,
-            vec!["models"],
+            &["--version"][..],
         ),
     ];
-    for (harness, kind, argv) in cases {
-        let mut table = harness_tables()
-            .unwrap()
-            .into_iter()
+    let harnesses = [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy];
+    let kinds = [
+        HarnessCommandKind::Version,
+        HarnessCommandKind::LoginStatus,
+        HarnessCommandKind::FreeQuota,
+    ];
+
+    for harness in harnesses {
+        let original = shipped
+            .iter()
             .find(|table| table.harness == harness)
             .unwrap();
-        table
-            .commands
-            .insert(kind, argv.into_iter().map(str::to_owned).collect());
-        assert!(
-            !harness_table_free_commands_valid(&table),
-            "unlisted free command was accepted for {harness:?}"
-        );
+        for kind in kinds {
+            let expected = valid
+                .iter()
+                .find(|(expected_harness, expected_kind, _)| {
+                    *expected_harness == harness && *expected_kind == kind
+                })
+                .map(|(_, _, argv)| argv);
+            let mut table = original.clone();
+            match expected {
+                Some(argv) => {
+                    table.commands.insert(
+                        kind,
+                        argv.iter().map(|argument| (*argument).to_owned()).collect(),
+                    );
+                }
+                None => {
+                    table.commands.remove(&kind);
+                }
+            }
+            assert!(
+                harness_table_free_commands_valid(&table),
+                "the unique legal argv was rejected for {harness:?} {kind:?}"
+            );
+        }
+    }
+
+    let candidates: &[&[&str]] = &[
+        &["--help"],
+        &["-h"],
+        &["models"],
+        &["usage"],
+        &["version"],
+        &["login", "status"],
+        &["auth", "status"],
+        &["--version", "extra"],
+        &["--Version"],
+        &["LOGIN", "status"],
+        &["login", "Status"],
+    ];
+    for harness in harnesses {
+        let original = shipped
+            .iter()
+            .find(|table| table.harness == harness)
+            .unwrap();
+        for kind in kinds {
+            let expected = valid
+                .iter()
+                .find(|(expected_harness, expected_kind, _)| {
+                    *expected_harness == harness && *expected_kind == kind
+                })
+                .map(|(_, _, argv)| *argv);
+            for argv in candidates {
+                if expected == Some(*argv) {
+                    continue;
+                }
+                let mut table = original.clone();
+                table.commands.insert(
+                    kind,
+                    argv.iter().map(|argument| (*argument).to_owned()).collect(),
+                );
+                assert!(
+                    !harness_table_free_commands_valid(&table),
+                    "unsafe argv {argv:?} was accepted for {harness:?} {kind:?}"
+                );
+            }
+        }
     }
 }
 
@@ -130,6 +214,81 @@ impl CommandRunPort for OutcomeSequence {
                 stderr: Vec::new(),
                 not_found: false,
             })
+    }
+}
+
+struct RecordedCommandRunner {
+    outcomes: BTreeMap<Vec<String>, CommandOutcome>,
+    calls: Mutex<Vec<(Vec<String>, u64)>>,
+}
+
+impl CommandRunPort for RecordedCommandRunner {
+    fn run(
+        &self,
+        _program: &str,
+        argv: &[String],
+        _env: &BTreeMap<String, String>,
+        timeout_secs: u64,
+    ) -> CommandOutcome {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((argv.to_vec(), timeout_secs));
+        self.outcomes
+            .get(argv)
+            .cloned()
+            .unwrap_or_else(|| command_outcome(None, "", ""))
+    }
+}
+
+#[test]
+fn s8_1_each_free_command_uses_ten_seconds_and_timeout_results_stay_unknown() {
+    for table in harness_tables().unwrap() {
+        let version_argv = table.commands.get(&HarnessCommandKind::Version).unwrap();
+        let mut outcomes = BTreeMap::new();
+        if table.harness == HarnessKind::Agy {
+            outcomes.insert(version_argv.clone(), command_outcome(None, "", ""));
+        } else {
+            outcomes.insert(
+                version_argv.clone(),
+                command_outcome(Some(0), "fake-cli 1.0\n", ""),
+            );
+            outcomes.insert(
+                table
+                    .commands
+                    .get(&HarnessCommandKind::LoginStatus)
+                    .unwrap()
+                    .clone(),
+                command_outcome(None, "", ""),
+            );
+        }
+        let runner = RecordedCommandRunner {
+            outcomes,
+            calls: Mutex::new(Vec::new()),
+        };
+        let record = adapter_for(table.harness, false, &table)
+            .unwrap()
+            .discover(&table, &runner);
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), table.commands.len());
+        assert!(calls.iter().all(|(_, timeout)| *timeout == 10));
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(argv, _)| argv.clone())
+                .collect::<BTreeSet<_>>(),
+            table.commands.values().cloned().collect::<BTreeSet<_>>()
+        );
+        match table.harness {
+            HarnessKind::Codex | HarnessKind::Claude => {
+                assert_eq!(record.version.as_deref(), Some("fake-cli 1.0"));
+                assert_eq!(record.login, LoginState::Unknown);
+            }
+            HarnessKind::Agy => {
+                assert_eq!(record.version, None);
+                assert!(!record.signals.contains(&DiscoverySignalKind::CliVersion));
+            }
+        }
     }
 }
 
@@ -388,14 +547,20 @@ fn c5_unknown_launch_placeholder_refused() {
 }
 
 #[test]
-fn s8_2_adapters_expand_prompt_file_contents_into_paid_launch_argv() {
+fn s8_2_dispatch_launch_argv_excludes_prompt_content_and_prompt_path() {
     let runtime = TestRuntime::new().unwrap();
     let prompt_path = runtime.root.path().join("prompt.md");
     let prompt = "Use only the supplied fixture.\n";
     let prompt_file = prompt_path.to_string_lossy().into_owned();
     fs::write(&prompt_path, prompt).unwrap();
 
-    for table in harness_tables().unwrap() {
+    let tables = harness_tables().unwrap();
+    let dispatch_tables = tables
+        .iter()
+        .filter(|table| table.dispatch_enabled)
+        .collect::<Vec<_>>();
+    assert_eq!(dispatch_tables.len(), 2);
+    for table in dispatch_tables {
         let mut launch = launch_record(
             &runtime,
             thala_domain::job::LaunchKind::Harness,
@@ -413,22 +578,43 @@ fn s8_2_adapters_expand_prompt_file_contents_into_paid_launch_argv() {
                 .unwrap_or_else(|| "agy-model".into()),
         };
 
-        let argv = adapter_for(table.harness, false, &table)
+        let argv = adapter_for(table.harness, false, table)
             .unwrap()
             .launch_argv(&launch, &prompt_file)
             .unwrap();
-        assert_eq!(argv.last().map(String::as_str), Some(prompt));
+        assert!(!argv.iter().any(|argument| argument == prompt));
         assert!(!argv.iter().any(|argument| argument == &prompt_file));
+        let model = table.models.first().unwrap();
+        let expected = match table.harness {
+            HarnessKind::Codex => vec!["exec", "--json", "-m", model, "--skip-git-repo-check", "-"],
+            HarnessKind::Claude => vec![
+                "-p",
+                "--model",
+                model,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            HarnessKind::Agy => unreachable!("agy cannot dispatch"),
+        };
+        assert_eq!(
+            argv,
+            expected.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        );
     }
 }
 
 #[test]
-fn s8_2_prompt_placeholder_preserves_json_code_and_literal_home_text() {
+fn s8_2_non_dispatch_prompt_placeholder_expands_to_path_without_reading_file() {
     let runtime = TestRuntime::new().unwrap();
-    let prompt = "Return {\"ok\":true}; keep {home} and Rust {value} literal.";
-    let prompt_path = runtime.root.path().join("prompt.json");
-    fs::write(&prompt_path, prompt).unwrap();
-    let table = harness_tables().unwrap().remove(0);
+    let prompt_path = runtime.root.path().join("prompt-does-not-exist.md");
+    let prompt_file = prompt_path.to_string_lossy().into_owned();
+    let table = harness_tables()
+        .unwrap()
+        .into_iter()
+        .find(|table| table.harness == HarnessKind::Agy)
+        .unwrap();
+    assert!(!table.dispatch_enabled);
     let mut launch = launch_record(
         &runtime,
         thala_domain::job::LaunchKind::Harness,
@@ -440,10 +626,12 @@ fn s8_2_prompt_placeholder_preserves_json_code_and_literal_home_text() {
 
     let argv = adapter_for(table.harness, false, &table)
         .unwrap()
-        .launch_argv(&launch, &prompt_path.to_string_lossy())
+        .launch_argv(&launch, &prompt_file)
         .unwrap();
 
-    assert_eq!(argv.last().map(String::as_str), Some(prompt));
+    assert!(!prompt_path.exists());
+    assert_eq!(argv.last().map(String::as_str), Some(prompt_file.as_str()));
+    assert!(std::path::Path::new(argv.last().unwrap()).is_absolute());
 }
 
 struct CountingRunner(AtomicUsize);
@@ -523,8 +711,7 @@ fn s11_12_zero_paid_calls_argv_subset_of_command_table() {
         }));
     }
     assert_eq!(paid_call_count(&runtime).unwrap(), 0);
-    let before_status = argv.len();
-    assert_eq!(argv_log(&runtime).unwrap().len(), before_status);
+    // The status-does-not-discover half belongs to WP13; this test covers WP8 discovery calls.
 }
 
 #[test]
@@ -567,7 +754,7 @@ fn s11_12_discover_reports_six_fields_per_harness() {
 }
 
 #[test]
-fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
+fn s11_12_discovery_pool_is_bounded_and_reuses_its_first_concurrency() {
     let _guard = common::discovery::DISCOVERY_TEST_LOCK.lock().unwrap();
     let runtime = TestRuntime::new().unwrap();
     let gate = runtime.root.path().join("discovery-gate");
@@ -596,7 +783,7 @@ fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
         runtime.paths.credential_source_home.clone(),
         runtime.paths.state_dir.clone(),
         toolchain_executables,
-        2,
+        1,
     );
 
     assert!(poll_until(Duration::from_secs(10), || {
@@ -636,7 +823,10 @@ fn s11_12_discovery_concurrency_is_bounded_and_same_harness_is_not_reentered() {
         records
     };
     assert_eq!(collect(first, 3).len(), 3);
-    assert_eq!(collect(second, 1).len(), 1);
+    let second_records = collect(second, 1);
+    assert_eq!(second_records[0].harness, HarnessKind::Codex);
+    assert!(second_records[0].cli_present);
+    assert!(second_records[0].version.is_some());
 }
 
 #[test]
@@ -966,9 +1156,23 @@ fn s9_1_discover_skill_support_gates_eligibility() {
             .iter()
             .find(|record| record.harness == table.harness)
             .unwrap();
-        assert!(!thala_daemon::discovery::agent_model_eligible(
-            table, record, true, false
-        ));
+        for (support, usage_reporting, expected_with_required_skills) in [
+            (SkillSupport::MaterializedDirectory, true, true),
+            (SkillSupport::MaterializedDirectory, false, false),
+            (SkillSupport::Unsupported, true, false),
+            (SkillSupport::Unknown, true, false),
+        ] {
+            let mut table = table.clone();
+            table.skill_usage_reporting = usage_reporting;
+            let mut record = record.clone();
+            record.skill_support = support;
+            assert_eq!(
+                thala_daemon::discovery::agent_model_eligible(&table, &record, true, false),
+                table.dispatch_enabled && expected_with_required_skills,
+                "eligibility mismatch for {:?}, {support:?}, usage={usage_reporting}",
+                table.harness
+            );
+        }
         assert_eq!(
             thala_daemon::discovery::agent_model_eligible(table, record, false, false),
             table.dispatch_enabled

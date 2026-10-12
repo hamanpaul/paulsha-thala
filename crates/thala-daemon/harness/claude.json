@@ -22,7 +22,7 @@
   ],
   "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
   "model_aliases": [],
-  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose", "{prompt}"],
+  "launch_argv": ["-p", "--model", "{model}", "--output-format", "stream-json", "--verbose"],
   "identity_pointer": "assistant:/message/model",
   "skill_support": "unknown",
   "skill_usage_reporting": false,

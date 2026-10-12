@@ -80,7 +80,9 @@ struct DiscoveryPool {
 }
 
 /// Queue one discovery pass per harness. The caller receives the channel immediately and can
-/// continue its daemon tick while a bounded number of workers run the free commands.
+/// continue its daemon tick while a bounded number of workers run the free commands. The first
+/// request fixes the process-wide worker count; later requests reuse that pool even if their
+/// configured concurrency differs.
 pub fn queue_discovery(
     tables: Vec<HarnessCommandTable>,
     executables: BTreeMap<HarnessKind, String>,
@@ -115,8 +117,8 @@ pub fn queue_discovery(
         }
     };
     let pool = match discovery_pool(concurrency.max(1) as usize) {
-        Ok(pool) if pool.worker_count == concurrency.max(1) as usize => pool,
-        _ => {
+        Ok(pool) => pool,
+        Err(_) => {
             for table in unique_tables {
                 let _ = result_sender.send(empty_discovery(table.harness));
             }
@@ -389,14 +391,16 @@ fn build_discovery_environment(
         environment.insert(
             "APPDATA".into(),
             Path::new(credential_source_home)
-                .join("AppData/Roaming")
+                .join("AppData")
+                .join("Roaming")
                 .to_string_lossy()
                 .into_owned(),
         );
         environment.insert(
             "LOCALAPPDATA".into(),
             Path::new(credential_source_home)
-                .join("AppData/Local")
+                .join("AppData")
+                .join("Local")
                 .to_string_lossy()
                 .into_owned(),
         );
@@ -447,9 +451,19 @@ fn missing_shim_interpreter(
     let path = Path::new(executable);
     #[cfg(unix)]
     {
-        let bytes = fs::read(path).ok()?;
-        let first_line = bytes.split(|byte| *byte == b'\n').next()?;
-        let line = std::str::from_utf8(first_line).ok()?;
+        let mut shim = fs::File::open(path).ok()?;
+        let mut prefix = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while prefix.len() < 512 {
+            if shim.read(&mut byte).ok()? == 0 {
+                break;
+            }
+            prefix.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        let line = std::str::from_utf8(&prefix).ok()?;
         let interpreter = line
             .strip_prefix("#!/usr/bin/env ")?
             .split_whitespace()
@@ -1148,20 +1162,18 @@ pub(crate) fn expand_launch_argv(
         .iter()
         .any(|argument| argument.contains("{prompt}"))
     {
-        let bytes = read_small(prompt_file)
-            .map_err(|_| AgentError::UnsupportedOption("prompt file could not be read".into()))?;
-        Some(
-            String::from_utf8(bytes).map_err(|_| {
-                AgentError::UnsupportedOption("prompt file is not valid UTF-8".into())
-            })?,
-        )
+        if !Path::new(prompt_file).is_absolute() {
+            return Err(AgentError::UnsupportedOption(
+                "prompt file path must be absolute".into(),
+            ));
+        }
+        prompt_file.to_owned()
     } else {
-        None
+        String::new()
     };
-    let prompt = prompt.as_deref().unwrap_or_default();
     let replacements = [
         ("{model}", model),
-        ("{prompt}", prompt),
+        ("{prompt}", prompt.as_str()),
         ("{home}", launch.job_home.as_str()),
         ("{worktree}", worktree),
         ("{skills}", launch.skill_mount.as_str()),
@@ -2036,6 +2048,33 @@ mod tests {
     }
 
     #[test]
+    fn c5_observed_model_alias_normalizes_to_the_declared_model() {
+        let observed = AgentModel {
+            harness: "claude".into(),
+            model: "claude-haiku-observed-alias".into(),
+        };
+        let aliases = vec![(
+            "claude-haiku-5-5".to_owned(),
+            "claude-haiku-observed-alias".to_owned(),
+        )];
+
+        let normalized = normalize_observed_model(observed, &aliases);
+
+        assert_eq!(normalized.model, "claude-haiku-5-5");
+        assert_ne!(normalized.model, "claude-haiku-observed-alias");
+    }
+
+    fn padded_json_line(total_len: usize, prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+        assert!(total_len >= prefix.len() + suffix.len());
+        let padding_len = total_len - prefix.len() - suffix.len();
+        let mut line = Vec::with_capacity(total_len);
+        line.extend_from_slice(prefix);
+        line.resize(line.len() + padding_len, b'x');
+        line.extend_from_slice(suffix);
+        line
+    }
+
+    #[test]
     fn c5_codex_rollout_streams_launch_home_with_a_per_line_limit() {
         let directory = tempfile::tempdir().unwrap();
         let runtime = directory.path().join("runtime");
@@ -2081,7 +2120,15 @@ mod tests {
             })
         );
 
-        fs::write(&rollout, vec![b'x'; 16 * 1024 * 1024 + 1]).unwrap();
+        const LINE_LIMIT: usize = 16 * 1024 * 1024;
+        let turn_context_prefix =
+            br#"{"type":"turn_context","payload":{"model":"gpt-6-luna","padding":""#;
+        let turn_context_suffix = b"\"}}";
+        fs::write(
+            &rollout,
+            padded_json_line(LINE_LIMIT + 1, turn_context_prefix, turn_context_suffix),
+        )
+        .unwrap();
         let oversized_line = collect_for_harness(
             HarnessKind::Codex,
             Some("codex-rollout:turn_context.payload.model"),
@@ -2092,6 +2139,77 @@ mod tests {
             &payload_path,
         );
         assert_eq!(oversized_line.observed_agent_model, None);
+
+        fs::write(
+            &rollout,
+            padded_json_line(LINE_LIMIT - 1, turn_context_prefix, turn_context_suffix),
+        )
+        .unwrap();
+        let within_limit = collect_for_harness(
+            HarnessKind::Codex,
+            Some("codex-rollout:turn_context.payload.model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            within_limit.observed_agent_model,
+            Some(AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn c5_claude_stdout_jsonl_line_limit_rejects_over_and_accepts_under_limit() {
+        const LINE_LIMIT: usize = 16 * 1024 * 1024;
+        let directory = tempfile::tempdir().unwrap();
+        let (stdout_path, stderr_path, payload_path) =
+            write_collection_fixture(directory.path(), directory.path(), b"", b"{}");
+        let stdout = Path::new(&stdout_path);
+        let assistant_prefix = br#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude-haiku-5-5","padding":""#;
+        let assistant_suffix = b"\"}}";
+
+        fs::write(
+            stdout,
+            padded_json_line(LINE_LIMIT + 1, assistant_prefix, assistant_suffix),
+        )
+        .unwrap();
+        let oversized = collect_for_harness(
+            HarnessKind::Claude,
+            Some("assistant:/message/model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(oversized.observed_agent_model, None);
+
+        fs::write(
+            stdout,
+            padded_json_line(LINE_LIMIT - 1, assistant_prefix, assistant_suffix),
+        )
+        .unwrap();
+        let within_limit = collect_for_harness(
+            HarnessKind::Claude,
+            Some("assistant:/message/model"),
+            &[],
+            &[],
+            &stdout_path,
+            &stderr_path,
+            &payload_path,
+        );
+        assert_eq!(
+            within_limit.observed_agent_model,
+            Some(AgentModel {
+                harness: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            })
+        );
     }
 
     #[test]
@@ -2282,6 +2400,64 @@ mod tests {
             .discover(&table, &runner);
         assert!(!record.cli_present);
         assert_eq!(record.login, LoginState::Unknown);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_discovery_shebang_probe_stops_at_newline_or_512_bytes() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn assert_probe_finishes_before_eof(bytes: Vec<u8>) {
+            let directory = tempfile::tempdir().unwrap();
+            let shim = directory.path().join("codex-pipe");
+            let status = Command::new("/usr/bin/mkfifo")
+                .env_clear()
+                .arg(&shim)
+                .status()
+                .unwrap();
+            assert!(status.success());
+
+            let (writer_ready, writer_ready_rx) = mpsc::channel();
+            let (release_writer, release_writer_rx) = mpsc::channel();
+            let writer_path = shim.clone();
+            let writer = thread::spawn(move || {
+                let mut pipe = OpenOptions::new().write(true).open(writer_path).unwrap();
+                pipe.write_all(&bytes).unwrap();
+                writer_ready.send(()).unwrap();
+                release_writer_rx.recv().unwrap();
+            });
+
+            let (probe_done, probe_done_rx) = mpsc::channel();
+            let probe_path = shim.to_string_lossy().into_owned();
+            let probe = thread::spawn(move || {
+                let result = missing_shim_interpreter(&probe_path, &BTreeMap::new());
+                probe_done.send(result).unwrap();
+            });
+            writer_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let finished_before_eof = probe_done_rx.recv_timeout(Duration::from_millis(500)).ok();
+            release_writer.send(()).unwrap();
+            let eventual = finished_before_eof
+                .clone()
+                .or_else(|| probe_done_rx.recv_timeout(Duration::from_secs(5)).ok())
+                .unwrap();
+            writer.join().unwrap();
+            probe.join().unwrap();
+
+            assert!(
+                finished_before_eof.is_some(),
+                "shebang inspection waited for EOF instead of stopping at the line boundary"
+            );
+            assert_eq!(eventual.as_deref(), Some("missing"));
+        }
+
+        assert_probe_finishes_before_eof(b"#!/usr/bin/env missing\ntrailing content".to_vec());
+        let mut unterminated = b"#!/usr/bin/env missing".to_vec();
+        unterminated.resize(512, b' ');
+        assert_probe_finishes_before_eof(unterminated);
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -2825,6 +3001,8 @@ mod tests {
             .get("LOCALAPPDATA")
             .unwrap()
             .starts_with(&credential_home.to_string_lossy().to_string()));
+        assert!(!environment.get("APPDATA").unwrap().contains('/'));
+        assert!(!environment.get("LOCALAPPDATA").unwrap().contains('/'));
     }
 
     #[cfg(all(windows, feature = "test-support"))]

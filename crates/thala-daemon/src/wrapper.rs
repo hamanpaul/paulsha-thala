@@ -54,32 +54,12 @@ pub fn run_wrapper(
     let runtime_dir = launch_path
         .parent()
         .ok_or_else(|| invalid_input("launch path has no parent"))?;
-    if !wrapper_launch_valid(&launch, launch_path, process_args)
-        || config.validate_for_launch(&launch).is_err()
-        || validate_launch_environment(&launch).is_err()
-        || !harness_launch_configuration_valid(&launch, config)
-        || crate::gate_runner::validate_launch_record(&launch).is_err()
-    {
-        let mut failure_markers = BTreeSet::new();
-        failure_markers.insert(FailureMarker::ConfigInvalid);
-        let terminal = TerminalRecord {
-            format_version: launch.format_version,
-            job: launch.job.clone(),
-            runtime_instance_id: launch.runtime_instance_id.clone(),
-            nonce: launch.nonce.clone(),
-            exit_code: Some(101),
-            timed_out: false,
-            stragglers_killed: 0,
-            rate_limit_retry_after_secs: None,
-            observed_agent_model: None,
-            payload: None,
-            failure_markers,
-            used_skills: Vec::new(),
-            skill_usage_reported: false,
-            skills_after: Vec::new(),
-            build_location: None,
-            workspace_check: None,
-        };
+    let launch_failures = launch_validation_failures(&launch, launch_path, process_args, config);
+    if !launch_failures.is_empty() {
+        for failure in &launch_failures {
+            report_config_invalid(failure);
+        }
+        let terminal = config_invalid_terminal(&launch);
         crate::envelope_io::write_json_atomic(runtime_dir.join("terminal.json"), &terminal)?;
         set_terminal_permissions(&runtime_dir.join("terminal.json"), &launch, config)?;
         return Ok(terminal);
@@ -190,6 +170,9 @@ pub fn run_wrapper(
                     }
             });
             let Some(adapter) = crate::agents::adapter_for(harness, fake_harness, table) else {
+                report_config_invalid(&format!(
+                    "harness_adapter: no command adapter for {harness:?}"
+                ));
                 let terminal = config_invalid_terminal(&launch);
                 crate::envelope_io::write_json_atomic(
                     runtime_dir.join("terminal.json"),
@@ -202,7 +185,10 @@ pub fn run_wrapper(
             configure_child(&mut command, &launch, config, runtime_dir)?;
             let prompt = match open_prompt(&runtime_dir.join("prompt.md")) {
                 Ok(prompt) => prompt,
-                Err(_) => {
+                Err(error) => {
+                    report_config_invalid(&format!(
+                        "prompt_file: prompt.md could not be opened: {error}"
+                    ));
                     let terminal = config_invalid_terminal(&launch);
                     crate::envelope_io::write_json_atomic(
                         runtime_dir.join("terminal.json"),
@@ -320,17 +306,46 @@ pub fn run_wrapper(
     Ok(terminal)
 }
 
-fn wrapper_launch_valid(
+/// Runs each launch-validation check separately and returns one `check: detail` entry per failed
+/// check. Later checks still run after an earlier failure, so the diagnostic names every failure.
+fn launch_validation_failures(
     launch: &LaunchRecord,
     launch_path: &Path,
     process_args: &[String],
-) -> bool {
-    wrapper_invocation_valid(
+    config: &DaemonConfig,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if let Some(detail) = wrapper_invocation_violation(
         launch.format_version,
         &launch.nonce,
         launch_path,
         process_args,
-    )
+    ) {
+        failures.push(format!("wrapper_invocation: {detail}"));
+    }
+    if let Err(error) = config.validate_for_launch(launch) {
+        failures.push(format!("config.validate_for_launch: {error}"));
+    }
+    if let Err(error) = validate_launch_environment(launch) {
+        failures.push(format!("launch_environment: {error}"));
+    }
+    if let Some(detail) = harness_launch_violation(launch, config) {
+        failures.push(format!("harness_launch_configuration: {detail}"));
+    }
+    if let Err(error) = crate::gate_runner::validate_launch_record(launch) {
+        failures.push(format!("gate_launch_record: {error}"));
+    }
+    failures
+}
+
+/// Writes one diagnostic line for a config_invalid decision to the wrapper's stderr. The daemon
+/// captures that stream in `wrapper.stderr.log`; credential-like values such as the nonce are never
+/// written.
+fn report_config_invalid(detail: &str) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "thala wrapper config_invalid: {detail}"
+    );
 }
 
 fn config_invalid_terminal(launch: &LaunchRecord) -> TerminalRecord {
@@ -354,14 +369,18 @@ fn config_invalid_terminal(launch: &LaunchRecord) -> TerminalRecord {
     }
 }
 
-fn wrapper_invocation_valid(
+/// Returns why the wrapper invocation is invalid, or `None` when it is valid. Argument values are not
+/// echoed: the `--thala-nonce=` argument carries a credential-like token.
+fn wrapper_invocation_violation(
     format_version: u32,
     nonce: &str,
     launch_path: &Path,
     process_args: &[String],
-) -> bool {
+) -> Option<String> {
     if format_version != 1 {
-        return false;
+        return Some(format!(
+            "unsupported launch format_version {format_version}"
+        ));
     }
     let process_args = if process_args.first().is_some_and(|argument| {
         Path::new(argument).file_name().is_some_and(|name| {
@@ -375,18 +394,52 @@ fn wrapper_invocation_valid(
     } else {
         process_args
     };
-    process_args.len() == 6
-        && process_args[0] == "job-wrapper"
-        && process_args[1] == "--launch"
-        && process_args[2] == launch_path.to_string_lossy()
-        && process_args[3] == "--config"
-        && !process_args[4].trim().is_empty()
-        && process_args[5] == format!("--thala-nonce={nonce}")
-        && process_args
-            .iter()
-            .filter(|argument| argument.starts_with("--thala-nonce="))
-            .count()
-            == 1
+    if process_args.len() != 6 {
+        return Some(format!(
+            "expected 6 arguments after the binary name, found {}",
+            process_args.len()
+        ));
+    }
+    if process_args[0] != "job-wrapper" {
+        return Some("first argument is not job-wrapper".into());
+    }
+    if process_args[1] != "--launch" {
+        return Some("second argument is not --launch".into());
+    }
+    if process_args[2] != launch_path.to_string_lossy() {
+        return Some(format!(
+            "--launch value does not match launch path \"{}\"",
+            launch_path.to_string_lossy()
+        ));
+    }
+    if process_args[3] != "--config" {
+        return Some("fourth argument is not --config".into());
+    }
+    if process_args[4].trim().is_empty() {
+        return Some("--config value is empty".into());
+    }
+    if process_args[5] != format!("--thala-nonce={nonce}") {
+        return Some("last argument does not match the launch nonce".into());
+    }
+    if process_args
+        .iter()
+        .filter(|argument| argument.starts_with("--thala-nonce="))
+        .count()
+        != 1
+    {
+        return Some("--thala-nonce must appear exactly once".into());
+    }
+    None
+}
+
+#[cfg(test)]
+fn wrapper_invocation_valid(
+    format_version: u32,
+    nonce: &str,
+    launch_path: &Path,
+    process_args: &[String],
+) -> bool {
+    wrapper_invocation_violation(format_version, nonce, launch_path, process_args).is_none()
 }
 
 fn validate_launch_environment(launch: &LaunchRecord) -> io::Result<()> {
@@ -417,29 +470,42 @@ fn validate_launch_environment(launch: &LaunchRecord) -> io::Result<()> {
     Ok(())
 }
 
-fn harness_launch_configuration_valid(launch: &LaunchRecord, config: &DaemonConfig) -> bool {
+/// Returns why the harness launch configuration is invalid, or `None` when argv[0] is the configured
+/// harness executable.
+fn harness_launch_violation(launch: &LaunchRecord, config: &DaemonConfig) -> Option<String> {
     if !matches!(&launch.kind, LaunchKind::Harness) {
-        return true;
+        return None;
     }
     let harness = match launch.agent_model.harness.as_str() {
         "codex" => HarnessKind::Codex,
         "claude" => HarnessKind::Claude,
         "agy" => HarnessKind::Agy,
-        _ => return false,
+        other => return Some(format!("unknown harness \"{other}\"")),
     };
     let Some(configured) = config.harness_executables.get(&harness) else {
-        return false;
+        return Some(format!("no configured executable for {harness:?}"));
     };
     let Some(argument) = launch.argv.first() else {
-        return false;
+        return Some("launch argv is empty".into());
     };
-    Path::new(configured).is_absolute()
-        && Path::new(argument).is_absolute()
-        && crate::config::canonical_paths_match(Path::new(argument), Path::new(configured))
+    if !Path::new(configured).is_absolute() {
+        return Some(format!(
+            "configured executable \"{configured}\" is not absolute"
+        ));
+    }
+    if !Path::new(argument).is_absolute() {
+        return Some(format!("argv[0] \"{argument}\" is not absolute"));
+    }
+    if !crate::config::canonical_paths_match(Path::new(argument), Path::new(configured)) {
+        return Some(format!(
+            "argv[0] \"{argument}\" does not match configured executable \"{configured}\""
+        ));
+    }
+    None
 }
 
 #[cfg(windows)]
-fn is_windows_reserved_environment_key(key: &str) -> bool {
+pub(crate) fn is_windows_reserved_environment_key(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
     if key.starts_with("thala_") {
         #[cfg(feature = "test-support")]

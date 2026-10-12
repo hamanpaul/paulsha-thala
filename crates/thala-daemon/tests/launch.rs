@@ -105,6 +105,63 @@ fn s11_7_fake_harness_panic_keeps_runtime_and_writes_diagnostics() {
     assert!(runtime_dir.join("wrapper.stderr.log").is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn linux_config_invalid_names_the_failed_launch_check_in_wrapper_stderr() {
+    use thala_daemon::launch::WRAPPER_STDERR_LOG;
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+
+    // argv[0] outside the configured harness executable fails only harness_launch_configuration.
+    let mut argv_launch = prompt_launch(&runtime, &scenario).unwrap();
+    argv_launch.argv[0] = "/bin/true".into();
+    let argv_dir = Path::new(&runtime.paths.runtime_root).join("config-invalid-argv");
+    write_prompt(&argv_dir, "exercise launch validation").unwrap();
+    write_launch(&argv_dir, &argv_launch).unwrap();
+    let terminal = common::run_wrapper(
+        argv_dir.join("launch.json"),
+        &common::daemon_config(&runtime).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(terminal
+        .failure_markers
+        .contains(&FailureMarker::ConfigInvalid));
+    let stderr = fs::read_to_string(argv_dir.join(WRAPPER_STDERR_LOG)).unwrap();
+    assert!(
+        stderr.contains("thala wrapper config_invalid: harness_launch_configuration: "),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("launch_environment: "), "stderr: {stderr}");
+
+    // A reserved THALA_* key in launch.env fails only launch_environment.
+    let mut env_launch = gate_launch(&runtime, "printf should-not-run");
+    env_launch.env.insert("THALA_UNTRUSTED".into(), "1".into());
+    let env_dir = Path::new(&runtime.paths.runtime_root).join("config-invalid-env");
+    write_launch(&env_dir, &env_launch).unwrap();
+    let terminal = common::run_wrapper(
+        env_dir.join("launch.json"),
+        &common::daemon_config(&runtime).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(terminal
+        .failure_markers
+        .contains(&FailureMarker::ConfigInvalid));
+    let stderr = fs::read_to_string(env_dir.join(WRAPPER_STDERR_LOG)).unwrap();
+    assert!(
+        stderr.contains("thala wrapper config_invalid: launch_environment: "),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("harness_launch_configuration: "),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 fn s11_7_runtime_diagnostic_reports_launch_context_without_environment_values() {
     let runtime = tempfile::tempdir().unwrap();

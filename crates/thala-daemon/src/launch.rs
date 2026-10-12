@@ -767,6 +767,15 @@ fn launch_one_inner(
         write_private_file(&prompt_path, prompt.as_bytes(), runtime_owner)?;
     }
     let shell_program = shell_program(config, job.shell)?;
+    // Path and environment text are computed once so the harness argv (which substitutes the job
+    // home, skill mount and worktree) and the LaunchRecord carry identical values.
+    let job_home_text = launch_record_path_text(&job_home)?;
+    let skill_mount_text = launch_record_path_text(&skill_mount)?;
+    let worktree_path_text = worktree_path
+        .as_deref()
+        .map(|path| launch_record_path_text(Path::new(path)))
+        .transpose()?;
+    let launch_env = job_launch_environment(&config.inherited_env);
     let kind = gate_kind.unwrap_or(LaunchKind::Harness);
     let fake_harness = table.is_some_and(|table| {
         config
@@ -776,10 +785,11 @@ fn launch_one_inner(
     });
     let argv = match (&kind, table) {
         (LaunchKind::Harness, Some(table)) => {
-            let executable = config
+            let configured = config
                 .harness_executables
                 .get(&table.harness)
                 .ok_or_else(|| invalid_data("resolved harness executable is missing"))?;
+            let executable = launch_record_path_text(Path::new(configured))?;
             harness_launch_argv(
                 &LaunchRecord {
                     format_version: 1,
@@ -795,14 +805,14 @@ fn launch_one_inner(
                     input_manifest_digest: job.input.digest(),
                     skill_list_digest: job.input.skill_list_digest,
                     materialized_skills: receipt.skills.clone(),
-                    skill_mount: skill_mount.to_string_lossy().into_owned(),
+                    skill_mount: skill_mount_text.clone(),
                     runtime_instance_id: runtime_instance_id.to_owned(),
                     nonce: nonce.clone(),
                     isolation,
-                    worktree_path: worktree_path.clone(),
-                    job_home: job_home.to_string_lossy().into_owned(),
+                    worktree_path: worktree_path_text.clone(),
+                    job_home: job_home_text.clone(),
                     argv: table.launch_argv.clone(),
-                    env: config.inherited_env.clone(),
+                    env: launch_env.clone(),
                     uid_gid: owner,
                     timeout_secs: config
                         .job_timeout_secs
@@ -816,7 +826,7 @@ fn launch_one_inner(
                     build_input: Some(build_input_kind(&job.input)),
                 },
                 table,
-                executable,
+                &executable,
                 &prompt_path.to_string_lossy(),
                 fake_harness,
             )?
@@ -838,14 +848,14 @@ fn launch_one_inner(
         input_manifest_digest: job.input.digest(),
         skill_list_digest: job.input.skill_list_digest,
         materialized_skills: receipt.skills,
-        skill_mount: skill_mount.to_string_lossy().into_owned(),
+        skill_mount: skill_mount_text,
         runtime_instance_id: runtime_instance_id.to_owned(),
         nonce,
         isolation,
-        worktree_path,
-        job_home: job_home.to_string_lossy().into_owned(),
+        worktree_path: worktree_path_text,
+        job_home: job_home_text,
         argv,
-        env: config.inherited_env.clone(),
+        env: launch_env,
         uid_gid: owner,
         timeout_secs: if gate_job {
             config.gate_timeout_secs
@@ -1229,6 +1239,66 @@ fn absolute_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Path text for a LaunchRecord field. Windows uses the canonical display form (the verbatim `\\?\`
+/// prefix removed) to match the WP6 rulings; other platforms keep the path text unchanged.
+fn launch_record_path_text(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        crate::config::canonical_windows_path_for_display(path)
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Canonical text of a configured program. Windows uses the display form; other platforms keep the
+/// `fs::canonicalize` result they produced before.
+fn canonical_program_text(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        // Canonicalize first so a missing program still fails with NotFound.
+        let canonical = fs::canonicalize(path)?;
+        crate::config::canonical_windows_path_for_display(&canonical)
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::canonicalize(path).map(|path| path.to_string_lossy().into_owned())
+    }
+}
+
+/// Environment carried in LaunchRecord.env. On Windows the non-THALA reserved keys (PATH, SystemRoot,
+/// TEMP, machine keys, ...) are removed: the wrapper derives them from DaemonConfig.inherited_env and
+/// rejects reserved keys that arrive in launch.env (m3-wp6-r3-rulings (b), m3-wp6-r4-rulings-2 (b)).
+/// THALA_* keys stay, so the wrapper still rejects them on every platform.
+fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    environment_without(inherited_env, platform_reserved_environment_key)
+}
+
+fn environment_without(
+    environment: &BTreeMap<String, String>,
+    reserved: impl Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    environment
+        .iter()
+        .filter(|(key, _)| !reserved(key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+#[cfg(windows)]
+fn platform_reserved_environment_key(key: &str) -> bool {
+    !key.to_ascii_lowercase().starts_with("thala_")
+        && crate::wrapper::is_windows_reserved_environment_key(key)
+}
+
+#[cfg(not(windows))]
+fn platform_reserved_environment_key(_key: &str) -> bool {
+    false
+}
+
 fn shell_program(
     config: &crate::config::DaemonConfig,
     shell: thala_domain::job::Shell,
@@ -1277,7 +1347,7 @@ fn resolve_configured_program(
 ) -> io::Result<String> {
     let path = Path::new(program);
     if path.is_absolute() {
-        return fs::canonicalize(path).map(|path| path.to_string_lossy().into_owned());
+        return canonical_program_text(path);
     }
     let search = config
         .inherited_env
@@ -1288,13 +1358,13 @@ fn resolve_configured_program(
     for directory in std::env::split_paths(search) {
         let candidate = directory.join(program);
         if candidate.is_file() {
-            return fs::canonicalize(candidate).map(|path| path.to_string_lossy().into_owned());
+            return canonical_program_text(&candidate);
         }
         #[cfg(windows)]
         for extension in [".exe", ".cmd", ".bat"] {
             let candidate = directory.join(format!("{program}{extension}"));
             if candidate.is_file() {
-                return fs::canonicalize(candidate).map(|path| path.to_string_lossy().into_owned());
+                return canonical_program_text(&candidate);
             }
         }
     }
@@ -1662,5 +1732,65 @@ mod worktree_path_id_tests {
         let parent_job = "wt-root/claim-1/../1";
         let detail = unsafe_worktree_path_detail("wt-root", parent_job).expect("parent job");
         assert!(detail.contains("unsafe job id"), "{detail}");
+    }
+}
+
+#[cfg(test)]
+mod launch_environment_tests {
+    use super::environment_without;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn launch_environment_drops_only_the_keys_the_predicate_reserves() {
+        let inherited = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("SystemRoot".to_owned(), "C:\\Windows".to_owned()),
+            ("THALA_FAKE_AS".to_owned(), "codex".to_owned()),
+        ]);
+        let kept = environment_without(&inherited, |key| {
+            key.eq_ignore_ascii_case("path") || key.eq_ignore_ascii_case("systemroot")
+        });
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["THALA_FAKE_AS"]
+        );
+        assert_eq!(kept.get("THALA_FAKE_AS").map(String::as_str), Some("codex"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_launch_path_tests {
+    use super::{canonical_program_text, job_launch_environment, launch_record_path_text};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn launch_paths_use_the_display_form_without_verbatim_prefix() {
+        // Compile-time manifest path: an existing file, and no runtime environment read (see the
+        // daemon environment lint in tests/lint.rs).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let record = launch_record_path_text(&manifest).expect("launch record path");
+        assert!(!record.starts_with(r"\\?\"), "verbatim prefix in {record}");
+        let program = canonical_program_text(&manifest).expect("canonical program");
+        assert!(
+            !program.starts_with(r"\\?\"),
+            "verbatim prefix in {program}"
+        );
+    }
+
+    #[test]
+    fn windows_launch_environment_omits_keys_the_wrapper_derives() {
+        let inherited = BTreeMap::from([
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("TEMP".to_owned(), r"C:\Temp".to_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            // THALA_* stays so the wrapper keeps rejecting it, as on every platform.
+            ("THALA_UNTRUSTED".to_owned(), "1".to_owned()),
+        ]);
+        let kept = job_launch_environment(&inherited);
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["GIT_CONFIG_NOSYSTEM", "THALA_UNTRUSTED"]
+        );
     }
 }

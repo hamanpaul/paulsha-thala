@@ -287,7 +287,10 @@ fn open_inheritable_null() -> io::Result<OwnedHandle> {
 }
 
 fn command_line(program: &str, arguments: &[String]) -> Vec<u16> {
-    let mut command = quote_windows_argument(program);
+    // Quote argv[0] unconditionally, as Rust std does on Windows. An unquoted program
+    // path containing `/` (for example `System32/cmd.exe`) lets cmd.exe read `/cmd.exe`
+    // as its `/c` switch.
+    let mut command = quote_windows_argument_always(program);
     if is_cmd_script_command(program, arguments) {
         command.push_str(" /d /s /c ");
         command.push_str(&arguments[3]);
@@ -321,6 +324,10 @@ fn quote_windows_argument(argument: &str) -> String {
     {
         return argument.to_owned();
     }
+    quote_windows_argument_always(argument)
+}
+
+fn quote_windows_argument_always(argument: &str) -> String {
     let mut quoted = String::from("\"");
     let mut backslashes = 0;
     for character in argument.chars() {
@@ -1077,5 +1084,48 @@ mod discovery_tests {
                 .expect("normal discovery stdout read")
         )
         .contains("codex fake 0.1.0"));
+    }
+}
+
+#[cfg(test)]
+mod command_line_tests {
+    use super::*;
+
+    fn command_line_text(program: &str, arguments: &[String]) -> String {
+        let mut wide = command_line(program, arguments);
+        assert_eq!(wide.pop(), Some(0), "command line must be NUL-terminated");
+        String::from_utf16(&wide).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_command_line_quotes_program_path() {
+        // Same shape windows_command_program() hands over: one pre-quoted shim command after /c.
+        let shim_command = format!("\"\"{}\" --version\"", r"C:\tools with spaces\codex.cmd");
+        let cmd_arguments = [
+            "/d".to_owned(),
+            "/s".to_owned(),
+            "/c".to_owned(),
+            shim_command,
+        ];
+
+        let line = command_line_text(r"C:\Windows\System32\cmd.exe", &cmd_arguments);
+
+        assert!(
+            line.starts_with('"'),
+            "command line must start with a quoted program: {line}"
+        );
+        let quoted_program = line.split('"').nth(1).unwrap();
+        assert!(
+            !quoted_program.contains('/'),
+            "program path must not contain '/': {quoted_program}"
+        );
+        assert_eq!(
+            line,
+            r#""C:\Windows\System32\cmd.exe" /d /s /c ""C:\tools with spaces\codex.cmd" --version""#
+        );
+
+        let plain = command_line_text(r"C:\Tools\codex.exe", &["--version".to_owned()]);
+        assert_eq!(plain, r#""C:\Tools\codex.exe" --version"#);
     }
 }

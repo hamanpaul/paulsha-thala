@@ -376,7 +376,8 @@ fn build_discovery_environment(
         environment.insert(
             "COMSPEC".into(),
             PathBuf::from(&system_root)
-                .join("System32/cmd.exe")
+                .join("System32")
+                .join("cmd.exe")
                 .to_string_lossy()
                 .into_owned(),
         );
@@ -820,7 +821,7 @@ fn terminate_discovery_process(
         });
         if !job_terminated {
             if let Some(system_root) = environment.get("SystemRoot") {
-                let taskkill = Path::new(system_root).join("System32/taskkill.exe");
+                let taskkill = Path::new(system_root).join("System32").join("taskkill.exe");
                 let process_id = process_id.to_string();
                 let mut command = Command::new(taskkill);
                 command
@@ -979,7 +980,8 @@ fn windows_command_program(
     let system_root = environment.get("SystemRoot").cloned().unwrap_or_default();
     Ok((
         Path::new(&system_root)
-            .join("System32/cmd.exe")
+            .join("System32")
+            .join("cmd.exe")
             .to_string_lossy()
             .into_owned(),
         vec!["/d".into(), "/s".into(), "/c".into(), command],
@@ -1876,6 +1878,18 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_cmd_program_path_uses_backslashes_only() {
+        let environment = BTreeMap::from([("SystemRoot".into(), r"C:\Windows".into())]);
+        let (program, _arguments) =
+            windows_command_program(r"C:\Tools\codex.cmd", &["--version".into()], &environment)
+                .unwrap();
+
+        assert_eq!(program, r"C:\Windows\System32\cmd.exe");
+        assert!(!program.contains('/'), "cmd.exe path was {program}");
     }
 
     #[test]

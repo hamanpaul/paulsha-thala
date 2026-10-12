@@ -212,31 +212,56 @@ fn s11_6_same_uid_opt_in_results_marked() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     assert!(config.same_uid_execution_enabled);
     drop(connection);
-    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
     wait_for_ready(&mut daemon.0, &runtime);
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let isolation = loop {
+    // The real Core is still a stub (WP10). Once the daemon records the fake job's tree exit,
+    // the test plays Core and harvests the terminal record.
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let exit_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         let connection =
             thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
-        let result: Option<String> = connection
+        let exited: bool = connection
             .query_row(
-                "SELECT r.isolation FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt WHERE j.job_id = ?1 AND j.attempt = ?2 ORDER BY r.result_seq DESC LIMIT 1",
+                "SELECT EXISTS(SELECT 1 FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2)",
                 rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
                 |row| row.get(0),
             )
-            .optional()
             .unwrap();
-        if let Some(isolation) = result {
-            break isolation;
+        if exited && runtime_dir.join("terminal.json").is_file() {
+            break;
         }
         assert!(
-            Instant::now() < deadline,
-            "Core did not collect the fake job"
+            Instant::now() < exit_deadline,
+            "daemon did not record the fake job exit"
         );
         thread::sleep(Duration::from_millis(50));
-    };
-    assert_eq!(isolation, "same_uid_opt_in");
+    }
+    let connection =
+        thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
+    assert!(matches!(
+        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
+        thala_store::write::HarvestOutcome::Collected(_)
+    ));
+
+    let isolation: Option<String> = connection
+        .query_row(
+            "SELECT r.isolation FROM job_results r JOIN jobs j ON j.job_id = r.job_id AND j.attempt = r.attempt WHERE j.job_id = ?1 AND j.attempt = ?2 ORDER BY r.result_seq DESC LIMIT 1",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(isolation.as_deref(), Some("same_uid_opt_in"));
 }
 
 #[test]

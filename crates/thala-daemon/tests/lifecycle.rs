@@ -30,7 +30,12 @@ fn wait_for_ready(
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if let Ok(bytes) = fs::read(&path) {
-            return serde_json::from_slice(&bytes).expect("daemon-ready.json must be valid JSON");
+            let ready: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("daemon-ready.json must be valid JSON");
+            // A SIGKILLed daemon leaves its ready file behind; only this child's file proves readiness.
+            if ready["daemon_pid"] == daemon.id() {
+                return ready;
+            }
         }
         if let Some(status) = daemon.try_wait().expect("daemon wait failed") {
             let mut stderr = String::new();
@@ -351,8 +356,7 @@ fn s17c_8_runtime_instance_reused_across_daemon_restart() {
         identities.push(injected_runtime_instance(&runtime));
         daemon.0.kill().unwrap();
         daemon.0.wait().unwrap();
-        #[cfg(unix)]
-        fs::remove_file(&config.paths.monitor_endpoint).unwrap();
+        // SIGKILL leaves the monitor socket behind; the next daemon's monitor serve reclaims it at startup.
     }
 
     assert!(identities.windows(2).all(|pair| pair[0] == pair[1]));
@@ -393,13 +397,27 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let before: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
 
-    let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    let mut first = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
     wait_for_ready(&mut first.0, &runtime);
     first.0.kill().unwrap();
     first.0.wait().unwrap();
     remove_stale_unix_monitor_endpoint(&config);
 
-    let mut restarted = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    let mut restarted = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
     wait_for_ready(&mut restarted.0, &runtime);
     let after: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
@@ -533,6 +551,7 @@ fn c8_b_job_exit_while_daemon_down_is_collected() {
 
 #[test]
 fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
+    use rusqlite::OptionalExtension;
     use thala_domain::decision::DecisionOrigin;
     use thala_domain::ids::NonEmptyString;
     use thala_domain::job::{CancelIntent, CancelReason};
@@ -580,7 +599,14 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
     clear_scenario_delay_after_job_start(&config);
 
-    let mut restarted = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    let mut restarted = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    );
     wait_for_ready(&mut restarted.0, &runtime);
     wrappers.0.remove(0).wait().unwrap();
     assert!(runtime_dir.join("terminal.json").is_file());
@@ -593,13 +619,26 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
         thala_domain::job::InspectOutcome::Exited,
         "the new daemon must inspect the durable process identity without its parent handle"
     );
-    let exit_reason: String = connection
-        .query_row(
-            "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
-            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-            |row| row.get(0),
-        )
-        .unwrap();
+    // The restarted daemon records the cancelled tree's exit on a later tick, so poll for the row.
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let exit_reason = loop {
+        let reason: Option<String> = connection
+            .query_row(
+                "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if let Some(reason) = reason {
+            break reason;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "restarted daemon did not record the cancelled job exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
     assert_eq!(exit_reason, "tree_exited");
     assert!(matches!(
         common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),

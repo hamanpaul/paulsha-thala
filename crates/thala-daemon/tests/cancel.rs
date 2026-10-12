@@ -376,7 +376,7 @@ fn s11_2_linux_process_group_kill_reaches_grandchildren_and_records_exit_fact() 
             _ => None,
         })
         .unwrap();
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let mut wrappers = Vec::new();
     let mut doctor_entries = Vec::new();
     thala_daemon::launch::launch_ready_jobs(

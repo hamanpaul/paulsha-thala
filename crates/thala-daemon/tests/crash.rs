@@ -51,6 +51,7 @@ fn s11_7_wrapper_killed_after_runtime_json_is_adopted_then_crash() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    common::add_git_to_command_path(&mut command);
     #[cfg(unix)]
     thala_daemon::platform::unix::install_session_leader(&mut command);
     let status = command.status().unwrap();
@@ -68,9 +69,9 @@ fn s11_7_wrapper_killed_after_runtime_json_is_adopted_then_crash() {
     );
 
     #[cfg(unix)]
-    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
     let inspect = thala_daemon::rediscover::inspect_runtime(&process_tree, &record);
     assert_eq!(inspect, thala_domain::job::InspectOutcome::Exited);
     let ready = RediscoverFacts {
@@ -479,9 +480,9 @@ fn s11_7_spawned_before_launched_window_never_redispatches_stage() {
     let exec_count = Path::new(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
 
     #[cfg(unix)]
-    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if process_tree.nonce_process_exists(&launch.nonce, &launch) == Some(true)
@@ -559,9 +560,9 @@ struct RunningNonceCleanup(thala_domain::job::LaunchRecord);
 impl Drop for RunningNonceCleanup {
     fn drop(&mut self) {
         #[cfg(unix)]
-        let process_tree = thala_daemon::platform::unix::process_tree_port();
+        let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let process_tree = thala_daemon::platform::windows::process_tree_port();
+        let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
         let _ = process_tree.kill_by_nonce(&self.0, 1);
     }
 }
@@ -653,19 +654,25 @@ fn s11_7_crash_after_launch_json_relaunches_once() {
             _ => None,
         })
         .unwrap();
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let status = common::launch_recovery::crash_launch_subprocess(
         &runtime,
         &config,
         &discovery,
         thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchJson,
     )
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "launch crash subprocess failed to start: {error}; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        )
+    });
     assert!(
         !status.success(),
-        "launch subprocess must abort after launch.json"
+        "launch subprocess must abort after launch.json; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
     );
-    let runtime_dir = Path::new(&config.paths.runtime_root)
-        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let recovery = common::launch_recovery::RecoveryProcessTree::new(false, true, false);
     let mut doctor_entries = Vec::new();
     thala_daemon::launch::rediscover_ready_jobs(
@@ -787,22 +794,29 @@ fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPo
             _ => None,
         })
         .unwrap();
-    let status =
-        common::launch_recovery::crash_launch_subprocess(&runtime, &config, &discovery, point)
-            .unwrap();
-    assert!(
-        !status.success(),
-        "launch subprocess did not abort at {point:?}"
-    );
-
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let status =
+        common::launch_recovery::crash_launch_subprocess(&runtime, &config, &discovery, point)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "launch crash subprocess failed to start at {point:?}: {error}; {}",
+                    common::wp7::runtime_directory_diagnostic(&runtime_dir)
+                )
+            });
+    assert!(
+        !status.success(),
+        "launch subprocess did not abort at {point:?}; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
+    );
+
     let runtime_path = runtime_dir.join("runtime.json");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !runtime_path.is_file() {
         assert!(
             Instant::now() < deadline,
-            "wrapper did not write runtime.json"
+            "wrapper did not write runtime.json; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -810,9 +824,9 @@ fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPo
         thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
 
     #[cfg(unix)]
-    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
     assert_eq!(
         thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record),
         thala_domain::job::InspectOutcome::Alive,

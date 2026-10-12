@@ -51,7 +51,7 @@ fn s11_7_harness_missing_prompt_fails_closed_without_starting_harness() {
 fn s11_7_gate_launch_does_not_require_prompt_file() {
     let runtime = TestRuntime::new().unwrap();
     let runtime_dir = std::path::Path::new(&runtime.paths.runtime_root).join("gate-no-prompt");
-    let launch = gate_launch(&runtime, "printf gate-without-prompt");
+    let launch = gate_launch(&runtime, &common::echo_command("gate-without-prompt"));
     write_launch(&runtime_dir, &launch).unwrap();
 
     let terminal = common::run_wrapper(
@@ -60,10 +60,168 @@ fn s11_7_gate_launch_does_not_require_prompt_file() {
     )
     .expect("gate launch must keep empty stdin without a prompt file");
 
-    assert_eq!(terminal.exit_code, Some(0), "terminal={terminal:?}");
-    assert!(fs::read_to_string(runtime_dir.join("stdout.log"))
-        .unwrap()
-        .contains("gate-without-prompt"));
+    let stdout = log_or_note(&runtime_dir.join("stdout.log"));
+    assert_eq!(
+        terminal.exit_code,
+        Some(0),
+        "terminal={terminal:?}\nstdout.log:\n{stdout}\nstderr.log:\n{}\nwrapper.stderr.log:\n{}",
+        log_or_note(&runtime_dir.join("stderr.log")),
+        log_or_note(&runtime_dir.join("wrapper.stderr.log")),
+    );
+    assert!(
+        stdout.contains("gate-without-prompt"),
+        "stdout.log:\n{stdout}"
+    );
+}
+
+/// Reads a runtime log for a failure message; a missing log is reported by name, not as a panic.
+fn log_or_note(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    fs::read_to_string(path).unwrap_or_else(|error| format!("<{name} unavailable: {error}>"))
+}
+
+#[test]
+fn s11_7_fake_harness_panic_keeps_runtime_and_writes_diagnostics() {
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "panic_on_launch": true
+        }))
+        .unwrap();
+    let launch = prompt_launch(&runtime, &scenario).unwrap();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root).join("panic-diagnostics");
+    write_prompt(&runtime_dir, "exercise fake harness panic").unwrap();
+    write_launch(&runtime_dir, &launch).unwrap();
+
+    let config = common::daemon_config(&runtime).unwrap();
+    let config_path = runtime_dir.join("daemon-config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    // On Windows the wrapper attaches to the launch's named Job Object but never creates it, so
+    // the test holds that Job for the child's lifetime the way common::run_wrapper does.
+    #[cfg(windows)]
+    let _job = thala_daemon::platform::windows_job::create_named_job_object(
+        &thala_daemon::platform::windows::job_object_name(&launch),
+    )
+    .unwrap();
+    let mut wrapper = common::wrapper_child_command(
+        &runtime_dir.join("launch.json"),
+        &launch,
+        &config,
+        &config_path,
+    )
+    .expect("test wrapper command");
+    let output = wrapper.output().expect("run fake harness wrapper child");
+    assert!(
+        output.status.success(),
+        "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}\nwrapper.stderr.log:\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        log_or_note(&runtime_dir.join("wrapper.stderr.log")),
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
+    );
+
+    let terminal: thala_domain::job::TerminalRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(runtime_dir.join("runtime.json").is_file());
+    let stderr = fs::read_to_string(runtime_dir.join("stderr.log")).unwrap();
+    assert!(
+        stderr.contains("fake harness panic requested by scenario"),
+        "fake harness panic was not recorded: {stderr}"
+    );
+    assert!(runtime_dir.join("wrapper.stderr.log").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_config_invalid_names_the_failed_launch_check_in_wrapper_stderr() {
+    use thala_daemon::launch::WRAPPER_STDERR_LOG;
+
+    let runtime = TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+
+    // argv[0] outside the configured harness executable fails only harness_launch_configuration.
+    let mut argv_launch = prompt_launch(&runtime, &scenario).unwrap();
+    argv_launch.argv[0] = "/bin/true".into();
+    let argv_dir = Path::new(&runtime.paths.runtime_root).join("config-invalid-argv");
+    write_prompt(&argv_dir, "exercise launch validation").unwrap();
+    write_launch(&argv_dir, &argv_launch).unwrap();
+    let terminal = common::run_wrapper(
+        argv_dir.join("launch.json"),
+        &common::daemon_config(&runtime).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(terminal
+        .failure_markers
+        .contains(&FailureMarker::ConfigInvalid));
+    let stderr = fs::read_to_string(argv_dir.join(WRAPPER_STDERR_LOG)).unwrap();
+    assert!(
+        stderr.contains("thala wrapper config_invalid: harness_launch_configuration: "),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("launch_environment: "), "stderr: {stderr}");
+
+    // A reserved THALA_* key in launch.env fails only launch_environment.
+    let mut env_launch = gate_launch(&runtime, "printf should-not-run");
+    env_launch.env.insert("THALA_UNTRUSTED".into(), "1".into());
+    let env_dir = Path::new(&runtime.paths.runtime_root).join("config-invalid-env");
+    write_launch(&env_dir, &env_launch).unwrap();
+    let terminal = common::run_wrapper(
+        env_dir.join("launch.json"),
+        &common::daemon_config(&runtime).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal.exit_code, Some(101));
+    assert!(terminal
+        .failure_markers
+        .contains(&FailureMarker::ConfigInvalid));
+    let stderr = fs::read_to_string(env_dir.join(WRAPPER_STDERR_LOG)).unwrap();
+    assert!(
+        stderr.contains("thala wrapper config_invalid: launch_environment: "),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("harness_launch_configuration: "),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn s11_7_runtime_diagnostic_reports_launch_context_without_environment_values() {
+    let runtime = tempfile::tempdir().unwrap();
+    fs::write(
+        runtime.path().join("launch.json"),
+        serde_json::json!({
+            "argv": [r"C:\thala\fake\codex.exe", "exec"],
+            "shell_program": r"C:\Program Files\PowerShell\pwsh.exe",
+            "worktree_path": null,
+            "job_home": r"C:\thala\job-home",
+            "env": {"TOKEN": "must-not-appear"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        runtime.path().join("daemon-config.json"),
+        serde_json::json!({
+            "paths": {"monitor_endpoint": r"\\.\pipe\thala-monitor-deadbeef"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let diagnostic = common::wp7::runtime_directory_diagnostic(runtime.path());
+    assert!(diagnostic.contains(r"argv[0]=C:\thala\fake\codex.exe"));
+    assert!(diagnostic.contains(r"shell_program=C:\Program Files\PowerShell\pwsh.exe"));
+    assert!(diagnostic.contains(r"cwd=C:\thala\job-home"));
+    assert!(diagnostic.contains(r"monitor_endpoint=\\.\pipe\thala-monitor-deadbeef"));
+    assert!(!diagnostic.contains("must-not-appear"));
 }
 
 #[test]
@@ -280,6 +438,55 @@ fn s11_7_launch_refused_when_any_recheck_fails() {
             thala_domain::job::JobState::Ready
         ));
     }
+}
+
+#[test]
+fn s11_7_stale_discovery_requests_refresh_before_launch() {
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, JobState};
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let mut stale_discovery = facts
+        .snapshots
+        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    stale_discovery.observed_unix = 0;
+
+    let process_tree = common::launch::TestProcessTree::new();
+    let refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-stale-discovery-refresh",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, stale_discovery)]),
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &process_tree,
+    )
+    .unwrap();
+
+    assert_eq!(refresh, vec![HarnessKind::Codex]);
+    assert_eq!(process_tree.spawn_count(), 0);
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Ready
+    ));
+    assert!(!Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .exists());
 }
 
 #[test]
@@ -548,6 +755,141 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
 
 #[cfg(unix)]
 #[test]
+fn m3_wp10_r2_planning_ready_job_launches_without_plan_with_spec_prompt() {
+    use std::collections::BTreeMap;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::ids::StageId;
+    use thala_domain::job::{JobIsolation, JobState};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = TestRuntime::new().unwrap();
+    let capture = runtime.root.path().join("planning-prompt.stdin");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "stdin_capture_path": capture,
+        }))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    let codex_table = config
+        .harness_tables
+        .iter()
+        .find(|table| table.harness == HarnessKind::Codex)
+        .unwrap();
+    let credential_path = codex_table
+        .credential_files
+        .first()
+        .expect("Codex table pins a credential file")
+        .clone();
+    let credential_source = Path::new(&config.paths.credential_source_home).join(&credential_path);
+    fs::create_dir_all(credential_source.parent().unwrap()).unwrap();
+    fs::write(&credential_source, b"test-only fake credential").unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+
+    // 沒有 plan 的 claim：planning ReadyJob 的 stage 只能由 bootstrap planner 解析。
+    let mut facts = ClaimFactsBuilder::new("claim-launch-planning").build();
+    facts.plan = None;
+    facts.authorization.same_uid_opt_in = true;
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .unwrap()
+        .model
+        .clone();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: now,
+        login_failure_valid_until_unix: None,
+    };
+    let stage =
+        thala_domain::next_step::stage_for_ready_job(&facts, &StageId::from(StageId::PLANNING))
+            .expect("a claim without a plan resolves the bootstrap planning stage");
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let job = common::launch::install_ready_planner_fixture(
+        &connection,
+        &mut facts,
+        stage,
+        discovery.clone(),
+    )
+    .unwrap();
+    let mut wrappers = Vec::new();
+    let mut doctor_entries = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    let refresh = thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-launch-planning",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor_entries,
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+
+    assert!(refresh.is_empty());
+    assert_eq!(process_tree.spawn_count(), 1);
+    let jobs = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
+    assert!(matches!(
+        jobs.iter()
+            .find(|candidate| candidate.r#ref == job.r#ref)
+            .unwrap()
+            .state,
+        JobState::Launched(_)
+    ));
+
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let prompt = fs::read_to_string(runtime_dir.join("prompt.md")).unwrap();
+    assert!(prompt.starts_with("# Required skills\n無\n"), "{prompt}");
+    assert!(
+        prompt.contains(&format!(
+            "\n# Goal\n{}\n\n# Scope\n{}\n",
+            facts.spec.goal, facts.spec.scope
+        )),
+        "{prompt}"
+    );
+    assert!(prompt.contains("\n\n# Constraints\n"), "{prompt}");
+    for constraint in &facts.spec.constraints {
+        assert!(prompt.contains(constraint), "{prompt}");
+    }
+    assert!(prompt.contains("\n# Acceptance criteria\n"), "{prompt}");
+    assert!(!facts.spec.acceptance_criteria.is_empty());
+    for criterion in &facts.spec.acceptance_criteria {
+        assert!(prompt.contains(&criterion.statement), "{prompt}");
+    }
+    assert!(
+        prompt.contains("\n# Stage\npersona: planner\nstage: planning\n"),
+        "{prompt}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !capture.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(&capture).unwrap(), prompt.as_bytes());
+}
+
+#[cfg(unix)]
+#[test]
 fn s11_7_linux_launch_resolves_harness_interpreter_from_toolchain_executables() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -808,6 +1150,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
                 .env("USERPROFILE", &runtime.paths.credential_source_home)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", &runtime.empty_git_config);
+            common::add_git_to_command_path(&mut remove);
             assert!(remove.status().unwrap().success());
 
             let mut update = Command::new(git_executable);
@@ -823,6 +1166,7 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped());
+            common::add_git_to_command_path(&mut update);
             let mut child = update.spawn().unwrap();
             let index_info = format!(
                 "100644 {blob} 1\tREADME.md\n100644 {blob} 2\tREADME.md\n100644 {blob} 3\tREADME.md\n"
@@ -1958,9 +2302,9 @@ fn s11_7_wrapper_delayed_runtime_json_is_adopted_not_relaunched() {
 
     wait_for_file(&runtime_dir.join("terminal.json"));
     #[cfg(unix)]
-    let process_probe = thala_daemon::platform::unix::process_tree_port();
+    let process_probe = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_probe = thala_daemon::platform::windows::process_tree_port();
+    let process_probe = thala_daemon::platform::windows::process_tree_port(Default::default());
     doctor_entries.clear();
     thala_daemon::launch::rediscover_ready_jobs(
         &config,
@@ -2089,6 +2433,18 @@ fn s11_7_delayed_runtime_wrapper_child() {
     {
         return;
     }
+    // The spawner put its nonce in this child's argv before the delay. A launch.json that now
+    // carries another nonce was replaced while this child waited; name that instead of letting
+    // run_wrapper write config_invalid for a launch this child was not spawned for.
+    let file_launch: thala_domain::job::LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).unwrap();
+    assert!(
+        file_launch.nonce == nonce,
+        "launch.json was replaced during the delayed wrapper spawn (job {}@{}, runtime_instance_id {})",
+        file_launch.job.job,
+        file_launch.job.attempt,
+        file_launch.runtime_instance_id
+    );
     let config = thala_daemon::config::load_config(config_path).unwrap();
     #[cfg(unix)]
     thala_daemon::platform::unix::authorize_test_wrapper_reaper(&nonce);
@@ -2209,6 +2565,7 @@ impl thala_daemon::platform::ProcessTreePort for DelayedRuntimeWrapper {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        common::add_git_to_command_path(&mut command);
         #[cfg(windows)]
         let job_handle = {
             let handle = thala_daemon::platform::windows_job::create_named_job_object(
@@ -2238,9 +2595,9 @@ impl thala_daemon::platform::ProcessTreePort for DelayedRuntimeWrapper {
 
     fn probe(&self, runtime: &RuntimeRecord) -> thala_domain::job::ProcessFacts {
         #[cfg(unix)]
-        let platform = thala_daemon::platform::unix::process_tree_port();
+        let platform = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let platform = thala_daemon::platform::windows::process_tree_port();
+        let platform = thala_daemon::platform::windows::process_tree_port(Default::default());
         platform.probe(runtime)
     }
 
@@ -2278,9 +2635,9 @@ impl thala_daemon::platform::ProcessTreePort for DelayedRuntimeWrapper {
         grace_secs: u64,
     ) -> Result<(), thala_daemon::platform::LaunchError> {
         #[cfg(unix)]
-        let platform = thala_daemon::platform::unix::process_tree_port();
+        let platform = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let platform = thala_daemon::platform::windows::process_tree_port();
+        let platform = thala_daemon::platform::windows::process_tree_port(Default::default());
         platform.kill_tree(runtime, grace_secs)
     }
 
@@ -3154,18 +3511,28 @@ fn s11_7_launch_crash_subprocess_helper() {
     let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
     let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
     thala_daemon::crash_point::arm(Some(point));
-    thala_daemon::launch::launch_ready_jobs(
+    let mut doctor_entries = Vec::new();
+    let mut wrappers: Vec<std::process::Child> = Vec::new();
+    let discoveries = std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]);
+    let outcome = thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,
         runtime_instance_id,
         Some(thala_domain::job::JobIsolation::SameUidOptIn),
-        &std::collections::BTreeMap::from([(HarnessKind::Codex, discovery)]),
-        &mut Vec::new(),
-        &mut Vec::new(),
+        &discoveries,
+        &mut doctor_entries,
+        &mut wrappers,
         &common::launch::TestProcessTree::new(),
-    )
-    .expect("launch process should reach the armed crash point");
-    panic!("launch process returned without crashing at {point:?}");
+    );
+    let report = common::launch_recovery::launch_return_report(
+        &config,
+        &connection,
+        &outcome,
+        &doctor_entries,
+        point,
+    );
+    common::launch_recovery::record_no_crash_report(&config, &report);
+    panic!("launch process returned without crashing at {point:?}\n{report}");
 }
 
 fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoint) {
@@ -3185,6 +3552,8 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
             _ => None,
         })
         .expect("ready fixture includes fake Codex discovery");
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let input_path = runtime.root.path().join("launch-crash-input.json");
     fs::write(
         &input_path,
@@ -3198,7 +3567,10 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
     )
     .unwrap();
 
-    let status = Command::new(std::env::current_exe().unwrap())
+    let (stdout, stderr) =
+        common::launch_recovery::launch_subprocess_output_files(&config).unwrap();
+    let mut crash_command = Command::new(std::env::current_exe().unwrap());
+    crash_command
         .args([
             "--exact",
             "s11_7_launch_crash_subprocess_helper",
@@ -3210,15 +3582,26 @@ fn assert_launch_crash_recovers_once(point: thala_daemon::crash_point::CrashPoin
             input_path.to_string_lossy().as_ref(),
         )
         .current_dir(runtime.root.path())
-        .status()
-        .unwrap();
+        .stdout(stdout)
+        .stderr(stderr);
+    common::add_git_to_command_path(&mut crash_command);
+    let status = crash_command.status().unwrap_or_else(|error| {
+        panic!(
+            "launch crash subprocess failed to start at {point:?}: {error}; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        )
+    });
+    assert!(
+        common::launch_recovery::no_crash_report(Path::new(&config.paths.runtime_root)).is_none(),
+        "launch returned without reaching {point:?}; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
+    );
     assert!(
         !status.success(),
-        "test subprocess did not abort at {point:?}: {status}"
+        "test subprocess did not abort at {point:?}: {status}; {}",
+        common::wp7::runtime_directory_diagnostic(&runtime_dir)
     );
 
-    let runtime_dir = Path::new(&runtime.paths.runtime_root)
-        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let job_home = Path::new(&runtime.paths.job_home_root)
         .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
     let skill_mount = Path::new(&runtime.paths.skill_mount_root)

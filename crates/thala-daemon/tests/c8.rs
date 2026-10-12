@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::io::Read;
 use std::process::{Child, Command};
 use thala_daemon::platform::{LaunchError, ProcessTreePort};
 use thala_domain::job::{
@@ -686,10 +685,6 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         1_800_000_000,
     )
     .unwrap();
-    config.paths.monitor_endpoint = std::path::Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
     let scenario_path = config
         .inherited_env
         .get("THALA_FAKE_SCENARIO")
@@ -709,8 +704,16 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     });
     let core_runtime = std::path::Path::new(&runtime.paths.state_dir).join("core-runtime.json");
     let core_lock = std::path::Path::new(&runtime.paths.state_dir).join("core.lock");
+    std::fs::write(&core_lock, b"{ partial diagnostic only").unwrap();
+    let core_lock_holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&core_lock)
+        .unwrap();
+    core_lock_holder.try_lock().unwrap();
     thala_daemon::envelope_io::write_json_atomic(&core_runtime, &core_identity).unwrap();
-    std::fs::write(&core_lock, serde_json::to_vec(&core_identity).unwrap()).unwrap();
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     let discovery = facts
         .snapshots
@@ -725,7 +728,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         .unwrap();
     let mut wrappers = Vec::new();
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     thala_daemon::launch::launch_ready_jobs(
@@ -752,6 +755,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     wait_for_c8_daemon_ready(&mut daemon.0, &runtime);
     first_core.0.kill().unwrap();
     first_core.0.wait().unwrap();
+    drop(core_lock_holder);
     let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let current: serde_json::Value =
@@ -767,9 +771,11 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     }
     assert!(daemon.0.try_wait().unwrap().is_none());
     #[cfg(unix)]
-    let live_facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime_before);
+    let live_facts =
+        thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&runtime_before);
     #[cfg(windows)]
-    let live_facts = thala_daemon::platform::windows::process_tree_port().probe(&runtime_before);
+    let live_facts = thala_daemon::platform::windows::process_tree_port(Default::default())
+        .probe(&runtime_before);
     assert_eq!(
         thala_domain::job::inspect_outcome(&live_facts),
         InspectOutcome::Alive,
@@ -846,11 +852,13 @@ fn wait_for_c8_runtime(runtime: &common::TestRuntime, job: &thala_domain::job::J
     let path = std::path::Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("runtime.json");
+    let runtime_dir = path.parent().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !path.is_file() {
         assert!(
             std::time::Instant::now() < deadline,
-            "wrapper did not write runtime.json"
+            "wrapper did not write runtime.json; {}",
+            common::wp7::runtime_directory_diagnostic(runtime_dir)
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -865,13 +873,7 @@ fn wait_for_c8_daemon_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
             return;
         }
         if let Some(status) = daemon.try_wait().unwrap() {
-            let mut stderr = String::new();
-            daemon
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
+            let stderr = common::daemon::stderr_text(daemon);
             panic!("daemon exited before ready ({status}): {stderr}");
         }
         assert!(

@@ -1013,7 +1013,7 @@ fn frontmatter(bytes: &[u8]) -> Result<(Option<String>, Option<String>), ()> {
 fn parse_yaml_mapping_entry(line: &str) -> Result<(&str, &str), ()> {
     let (key, value) = line.split_once(':').ok_or(())?;
     let key = key.trim_end();
-    if key.trim().is_empty() || (!value.is_empty() && !value.starts_with(' ')) {
+    if key.trim().is_empty() || (!value.is_empty() && !value.starts_with([' ', '\t'])) {
         return Err(());
     }
     Ok((key.trim(), value))
@@ -1259,6 +1259,7 @@ fn parse_yaml_plain_string(value: &str) -> Option<String> {
             '@', '`',
         ])
         || value.contains(": ")
+        || value.contains(":\t")
         || value.ends_with(':')
         || yaml_plain_scalar_is_non_string(value)
     {

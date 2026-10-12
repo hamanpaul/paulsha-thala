@@ -456,6 +456,64 @@ fn s9_2_plain_scalars_reject_yaml_12_invalid_forms() {
 }
 
 #[test]
+fn s9_2_plain_scalars_reject_colon_followed_by_space_or_tab() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    for (index, value) in ["useful: text", "useful:\ttext", "useful:", "a:\t"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("colon-separator-{index}");
+        let manifest = format!("---\nname: {name}\ndescription: {value}\n---\n");
+        let skill = create_skill_with_manifest(&root, &name, &manifest).unwrap();
+        assert!(
+            matches!(
+                thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+                    &skill, &name
+                ))
+                .validation,
+                SkillValidation::Invalid { .. }
+            ),
+            "plain value must not contain or end with a colon followed by space or tab: {value:?}"
+        );
+    }
+}
+
+#[test]
+fn s9_2_mapping_separator_accepts_colon_tab_and_rejects_missing_separator() {
+    let runtime = runtime();
+    let (root, _) = roots(&runtime);
+    let tab_separated = create_skill_with_manifest(
+        &root,
+        "alpha",
+        "---\nname:\talpha\ndescription:\tuseful\n---\n",
+    )
+    .unwrap();
+    let missing_separator = create_skill_with_manifest(
+        &root,
+        "no-separator",
+        "---\nname:alpha\ndescription: useful\n---\n",
+    )
+    .unwrap();
+
+    let facts = inspect_skill_directory(&tab_separated, "alpha");
+    assert_eq!(
+        thala_domain::skill::validate_skill_directory(&facts).validation,
+        SkillValidation::Valid
+    );
+    assert_eq!(facts.frontmatter_name.as_deref(), Some("alpha"));
+    assert_eq!(facts.frontmatter_description.as_deref(), Some("useful"));
+    assert!(matches!(
+        thala_domain::skill::validate_skill_directory(&inspect_skill_directory(
+            &missing_separator,
+            "no-separator"
+        ))
+        .validation,
+        SkillValidation::Invalid { .. }
+    ));
+}
+
+#[test]
 fn s9_2_canonical_skill_pinned_copy_matches_manifest() {
     let manifest_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/canonical-skills.json");

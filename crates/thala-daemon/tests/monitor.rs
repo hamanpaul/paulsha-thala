@@ -799,12 +799,13 @@ fn s15_3_transport_limits_and_malformed_framing_are_isolated() {
 
 #[test]
 fn s15_2_subscribe_replay_multiple_pages_is_not_throttled() {
-    // 2001 筆回放會切成兩頁滿頁（各 1000 筆）加一頁不滿（1 筆）。注入 2 秒的輪詢間隔後：
-    // 若每頁都睡，前兩頁後各睡 2 秒，訂閱端至少要等 4 秒才會收到第 2001 筆；
-    // 沒有節流時只剩處理時間。總耗時須小於一個注入間隔（2 秒），兩者差距夠大，
-    // 因此不依賴機器速度。
+    // 2001 筆回放會切成兩頁滿頁（各 1000 筆）加一頁不滿（1 筆）。注入 5 秒的輪詢間隔後：
+    // 若每頁都睡，前兩頁後各睡 5 秒，訂閱端至少要等 10 秒才會收到第 2001 筆；
+    // 沒有節流時只剩處理時間。總耗時須小於一個注入間隔（5 秒），兩者差距夠大，
+    // 因此不依賴機器速度。間隔由 2 秒放寬為 5 秒：windows-latest 的 CI 曾在 2 秒上限下失敗，
+    // 每頁都睡的錯誤實作仍至少 10 秒，鑑別力不變。
     const EVENT_COUNT: usize = 2_001;
-    const INJECTED_POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const INJECTED_POLL_INTERVAL: Duration = Duration::from_secs(5);
     let fixture = Fixture::new();
     seed_large_replay(&fixture, EVENT_COUNT as u32, 32);
     let _server = fixture.start_server_with_subscribe_poll_interval(INJECTED_POLL_INTERVAL);
@@ -822,7 +823,7 @@ fn s15_2_subscribe_replay_multiple_pages_is_not_throttled() {
     assert_eq!(received, EVENT_COUNT);
     assert!(
         started.elapsed() < INJECTED_POLL_INTERVAL,
-        "three replay pages must not each incur the injected 2 s empty-page poll"
+        "three replay pages must not each incur the injected 5 s empty-page poll"
     );
 }
 

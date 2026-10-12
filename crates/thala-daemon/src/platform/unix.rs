@@ -948,19 +948,26 @@ fn process_is_wrapper(pid: u32, nonce: &str) -> io::Result<bool> {
     Ok(false)
 }
 
-struct UnixProcessTree;
-
-pub fn process_tree_port() -> impl ProcessTreePort {
-    UnixProcessTree
+/// The daemon's Unix process-tree port. `inherited_env` is the daemon's machine environment
+/// (`DaemonConfig.inherited_env`); only `spawn_wrapper` reads it. Probe, nonce, and kill operations
+/// ignore it, so a caller that never spawns a wrapper may pass an empty map.
+struct UnixProcessTree {
+    inherited_env: BTreeMap<String, String>,
 }
 
-/// Spawns `<executable> job-wrapper ...` in a new session. The wrapper's own stderr is appended to
-/// `<runtime_dir>/wrapper.stderr.log` (diagnostic only; never authority).
+pub fn process_tree_port(inherited_env: BTreeMap<String, String>) -> impl ProcessTreePort {
+    UnixProcessTree { inherited_env }
+}
+
+/// Spawns `<executable> job-wrapper ...` in a new session. The wrapper's environment is
+/// `inherited_env` with `launch.env` laid over it (m3-wp7-r10-rulings). The wrapper's own stderr is
+/// appended to `<runtime_dir>/wrapper.stderr.log` (diagnostic only; never authority).
 pub fn spawn_wrapper_with_executable(
     executable: &Path,
     launch_path: &str,
     config_path: &str,
     launch: &LaunchRecord,
+    inherited_env: &BTreeMap<String, String>,
 ) -> Result<Child, LaunchError> {
     let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
         .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
@@ -975,7 +982,10 @@ pub fn spawn_wrapper_with_executable(
             &format!("--thala-nonce={}", launch.nonce),
         ])
         .env_clear()
-        .envs(&launch.env)
+        .envs(crate::launch::wrapper_process_environment(
+            inherited_env,
+            &launch.env,
+        ))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_log));
@@ -994,7 +1004,13 @@ impl ProcessTreePort for UnixProcessTree {
     ) -> Result<Child, LaunchError> {
         let executable =
             current_executable_path().map_err(|error| LaunchError::Platform(error.to_string()))?;
-        spawn_wrapper_with_executable(&executable, launch_path, config_path, launch)
+        spawn_wrapper_with_executable(
+            &executable,
+            launch_path,
+            config_path,
+            launch,
+            &self.inherited_env,
+        )
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {

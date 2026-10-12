@@ -113,6 +113,87 @@ fn parent_subprocess_diagnostic(runtime_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Launch-side state for a timed-out wait on a job (or on any job when `job` is None): every runtime
+/// directory and every directory launch isolated under the isolation root, each with its
+/// wrapper.stderr.log. When a wrapper never writes runtime.json and is no longer in its Job Object,
+/// launch moves the runtime directory to `launch-abandoned-<job>@<attempt>-*` (isolate_unlaunched), so
+/// the job's directory is looked up in both roots.
+pub fn launch_tree_diagnostic(
+    paths: &thala_daemon::config::RuntimePaths,
+    job: Option<&JobRef>,
+) -> String {
+    let runtime_name = job.map(|job| format!("job-{}@{}", job.job, job.attempt));
+    let isolated_prefix = job.map(|job| format!("launch-abandoned-{}@{}-", job.job, job.attempt));
+    let mut diagnostic = String::new();
+    append_directory_listing(
+        &mut diagnostic,
+        "runtime_root",
+        &paths.runtime_root,
+        |name| {
+            runtime_name
+                .as_deref()
+                .map_or(true, |wanted| name == wanted)
+        },
+    );
+    append_directory_listing(
+        &mut diagnostic,
+        "isolation_root",
+        &paths.isolation_root,
+        |name| {
+            isolated_prefix
+                .as_deref()
+                .map_or(true, |prefix| name.starts_with(prefix))
+        },
+    );
+    diagnostic
+}
+
+fn append_directory_listing(
+    diagnostic: &mut String,
+    label: &str,
+    root: &str,
+    wanted: impl Fn(&str) -> bool,
+) {
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            let mut dirs = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(&wanted)
+                })
+                .collect::<Vec<_>>();
+            dirs.sort();
+            diagnostic.push_str(&format!("{label}={root} entries={}", dirs.len()));
+            for dir in dirs {
+                diagnostic.push('\n');
+                diagnostic.push_str(&runtime_directory_diagnostic(&dir));
+            }
+        }
+        Err(error) => diagnostic.push_str(&format!("{label}={root} read_dir_error={error}")),
+    }
+    diagnostic.push('\n');
+}
+
+/// Harness executables as the daemon will run them, with whether each exists. A missing or
+/// misplaced fake harness is the first thing to rule out when a job never starts.
+pub fn harness_executable_diagnostic(
+    harness_executables: &BTreeMap<thala_domain::agent::HarnessKind, String>,
+) -> String {
+    harness_executables
+        .iter()
+        .map(|(kind, path)| {
+            format!(
+                "harness {kind:?}: {path} (exists={})",
+                Path::new(path).is_file()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Add a uniquely named Ready builder claim to a shared test store for WP7 capacity fixtures.
 #[allow(clippy::too_many_arguments)]
 pub fn install_ready_builder_claim(

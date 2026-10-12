@@ -354,7 +354,7 @@ fn launch_crash_outcome(
             &discoveries,
             doctor_entries,
             wrappers,
-            &RealBinaryWrapperTree,
+            &RealBinaryWrapperTree::new(config),
         );
     }
     thala_daemon::launch::launch_ready_jobs(
@@ -581,8 +581,21 @@ fn build_ready_launch_fixture(
     (runtime, config, connection, job)
 }
 
+/// Runs the daemon binary as the wrapper, with the wrapper environment the daemon itself builds
+/// (`inherited_env` overlaid with `launch.env`; m3-wp7-r10-rulings).
 #[cfg(unix)]
-pub struct RealBinaryWrapperTree;
+pub struct RealBinaryWrapperTree {
+    inherited_env: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+impl RealBinaryWrapperTree {
+    pub fn new(config: &thala_daemon::config::DaemonConfig) -> Self {
+        Self {
+            inherited_env: config.inherited_env.clone(),
+        }
+    }
+}
 
 #[cfg(unix)]
 impl ProcessTreePort for RealBinaryWrapperTree {
@@ -603,7 +616,10 @@ impl ProcessTreePort for RealBinaryWrapperTree {
                 &format!("--thala-nonce={}", launch.nonce),
             ])
             .env_clear()
-            .envs(&launch.env)
+            .envs(thala_daemon::launch::wrapper_process_environment(
+                &self.inherited_env,
+                &launch.env,
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -614,18 +630,21 @@ impl ProcessTreePort for RealBinaryWrapperTree {
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
-        thala_daemon::platform::unix::process_tree_port().probe(runtime)
+        thala_daemon::platform::unix::process_tree_port(self.inherited_env.clone()).probe(runtime)
     }
 
     fn nonce_process_exists(&self, nonce: &str, launch: &LaunchRecord) -> Option<bool> {
-        thala_daemon::platform::unix::process_tree_port().nonce_process_exists(nonce, launch)
+        thala_daemon::platform::unix::process_tree_port(self.inherited_env.clone())
+            .nonce_process_exists(nonce, launch)
     }
 
     fn kill_tree(&self, runtime: &RuntimeRecord, grace_secs: u64) -> Result<(), LaunchError> {
-        thala_daemon::platform::unix::process_tree_port().kill_tree(runtime, grace_secs)
+        thala_daemon::platform::unix::process_tree_port(self.inherited_env.clone())
+            .kill_tree(runtime, grace_secs)
     }
 
     fn kill_by_nonce(&self, launch: &LaunchRecord, grace_secs: u64) -> Result<(), LaunchError> {
-        thala_daemon::platform::unix::process_tree_port().kill_by_nonce(launch, grace_secs)
+        thala_daemon::platform::unix::process_tree_port(self.inherited_env.clone())
+            .kill_by_nonce(launch, grace_secs)
     }
 }

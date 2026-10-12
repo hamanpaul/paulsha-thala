@@ -69,9 +69,9 @@ fn s11_7_wrapper_killed_after_runtime_json_is_adopted_then_crash() {
     );
 
     #[cfg(unix)]
-    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
     let inspect = thala_daemon::rediscover::inspect_runtime(&process_tree, &record);
     assert_eq!(inspect, thala_domain::job::InspectOutcome::Exited);
     let ready = RediscoverFacts {
@@ -480,9 +480,9 @@ fn s11_7_spawned_before_launched_window_never_redispatches_stage() {
     let exec_count = Path::new(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
 
     #[cfg(unix)]
-    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         if process_tree.nonce_process_exists(&launch.nonce, &launch) == Some(true)
@@ -560,9 +560,9 @@ struct RunningNonceCleanup(thala_domain::job::LaunchRecord);
 impl Drop for RunningNonceCleanup {
     fn drop(&mut self) {
         #[cfg(unix)]
-        let process_tree = thala_daemon::platform::unix::process_tree_port();
+        let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let process_tree = thala_daemon::platform::windows::process_tree_port();
+        let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
         let _ = process_tree.kill_by_nonce(&self.0, 1);
     }
 }
@@ -824,9 +824,9 @@ fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPo
         thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
 
     #[cfg(unix)]
-    let process_tree = thala_daemon::platform::unix::process_tree_port();
+    let process_tree = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree = thala_daemon::platform::windows::process_tree_port(Default::default());
     assert_eq!(
         thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record),
         thala_domain::job::InspectOutcome::Alive,

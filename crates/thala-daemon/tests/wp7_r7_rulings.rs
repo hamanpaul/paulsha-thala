@@ -57,6 +57,7 @@ fn wrapper_stderr_is_appended_to_runtime_diagnostic_log() {
             &launch_path.to_string_lossy(),
             &missing_config.to_string_lossy(),
             &launch,
+            &std::collections::BTreeMap::new(),
         )
         .expect("spawn wrapper");
         assert!(!child.wait().expect("wait for wrapper").success());

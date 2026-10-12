@@ -263,9 +263,11 @@ fn run_daemon() -> io::Result<()> {
         &mut startup_doctor_entries,
     )?;
     #[cfg(unix)]
-    let startup_process_tree = thala_daemon::platform::unix::process_tree_port();
+    let startup_process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
     #[cfg(windows)]
-    let startup_process_tree = thala_daemon::platform::windows::process_tree_port();
+    let startup_process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
     thala_daemon::launch::rediscover_ready_jobs(
         &config,
         &connection,
@@ -390,9 +392,11 @@ fn run_daemon() -> io::Result<()> {
             &mut doctor_entries,
         )?;
         #[cfg(unix)]
-        let process_tree = thala_daemon::platform::unix::process_tree_port();
+        let process_tree =
+            thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
         #[cfg(windows)]
-        let process_tree = thala_daemon::platform::windows::process_tree_port();
+        let process_tree =
+            thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
         thala_daemon::launch::rediscover_ready_jobs(
             &config,
             &connection,
@@ -923,10 +927,13 @@ fn old_instance_jobs_exited(
         }
         if runtime.envelope.runtime_instance_id == current {
             #[cfg(unix)]
-            let process_facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime);
+            let process_facts =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone())
+                    .probe(&runtime);
             #[cfg(windows)]
             let process_facts =
-                thala_daemon::platform::windows::process_tree_port().probe(&runtime);
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone())
+                    .probe(&runtime);
             match inspect_outcome(&process_facts) {
                 InspectOutcome::Exited | InspectOutcome::ForeignProcess => {
                     thala_daemon::rediscover::record_confirmed_exit(
@@ -995,16 +1002,23 @@ fn old_instance_jobs_exited(
                 None
             } else {
                 #[cfg(unix)]
-                let facts = thala_daemon::platform::unix::process_tree_port().probe(runtime);
+                let facts =
+                    thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone())
+                        .probe(runtime);
                 #[cfg(windows)]
-                let facts = thala_daemon::platform::windows::process_tree_port().probe(runtime);
+                let facts = thala_daemon::platform::windows::process_tree_port(
+                    config.inherited_env.clone(),
+                )
+                .probe(runtime);
                 Some(inspect_outcome(&facts))
             }
         } else if let Some(launch) = launch.as_ref().filter(|launch| launch.job == job_ref) {
             #[cfg(unix)]
-            let process_tree = thala_daemon::platform::unix::process_tree_port();
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
             #[cfg(windows)]
-            let process_tree = thala_daemon::platform::windows::process_tree_port();
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
             process_tree
                 .nonce_process_exists(&launch.nonce, launch)
                 .map(|exists| {
@@ -1109,9 +1123,11 @@ fn rediscover_uncollected_jobs(
             });
         let inspect = runtime.as_ref().map(|record| {
             #[cfg(unix)]
-            let process_tree = thala_daemon::platform::unix::process_tree_port();
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
             #[cfg(windows)]
-            let process_tree = thala_daemon::platform::windows::process_tree_port();
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
             thala_daemon::rediscover::inspect_runtime(&process_tree, record)
         });
 
@@ -1145,9 +1161,11 @@ fn rediscover_uncollected_jobs(
                 origin,
             };
             #[cfg(unix)]
-            let process_tree = thala_daemon::platform::unix::process_tree_port();
+            let process_tree =
+                thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
             #[cfg(windows)]
-            let process_tree = thala_daemon::platform::windows::process_tree_port();
+            let process_tree =
+                thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
             let cancel_result = if let Some(record) = &runtime {
                 let table = config.harness_tables.iter().find(|table| {
                     harness_name(table.harness) == record.resolved_agent_model.harness

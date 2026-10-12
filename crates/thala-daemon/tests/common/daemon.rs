@@ -48,6 +48,29 @@ pub fn spawn_daemon_with_env(
     command.spawn()
 }
 
+/// Stops a daemon child and returns what it wrote to stderr. Failing tests call this from their
+/// guards while unwinding, so the daemon's own diagnostics reach the test report.
+///
+/// A Core child inherits the daemon's stderr pipe and can outlive the daemon, so the read is bounded:
+/// a pipe still held open after the daemon exits is reported as unread instead of blocking the test.
+pub fn stop_daemon_and_read_stderr(child: &mut Child) -> String {
+    let _ = child.kill();
+    let _ = child.wait();
+    let Some(mut stderr) = child.stderr.take() else {
+        return "<daemon stderr is not piped or was already read>".to_owned();
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = io::Read::read_to_end(&mut stderr, &mut bytes);
+        let _ = sender.send(bytes);
+    });
+    match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => "<daemon stderr is still open in a child process; not read>".to_owned(),
+    }
+}
+
 /// Daemon-process environment that shortens the Core restart backoff for fixtures whose Core is a stub.
 ///
 /// `thala-core` is still an empty binary (WP10), so each spawned Core exits at once. With the

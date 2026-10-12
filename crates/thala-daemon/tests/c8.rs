@@ -729,7 +729,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         .unwrap();
     let mut wrappers = Vec::new();
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     thala_daemon::launch::launch_ready_jobs(
@@ -772,9 +772,11 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     }
     assert!(daemon.0.try_wait().unwrap().is_none());
     #[cfg(unix)]
-    let live_facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime_before);
+    let live_facts =
+        thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&runtime_before);
     #[cfg(windows)]
-    let live_facts = thala_daemon::platform::windows::process_tree_port().probe(&runtime_before);
+    let live_facts = thala_daemon::platform::windows::process_tree_port(Default::default())
+        .probe(&runtime_before);
     assert_eq!(
         thala_domain::job::inspect_outcome(&live_facts),
         InspectOutcome::Alive,

@@ -1,7 +1,7 @@
 #![cfg(windows)]
 #![allow(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::mem::size_of;
@@ -100,7 +100,11 @@ pub fn send_ctrl_break_to_process_group(process_group_id: u32) -> io::Result<()>
 
 const KILL_TREE_TERMINATION_EXIT_CODE: u32 = 0xE000_0001;
 
+/// How long a replacement keeps retrying while a reader holds the target open.
+const REPLACE_SHARING_RETRY_LIMIT: Duration = Duration::from_millis(500);
+
 pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -115,25 +119,44 @@ pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<_>>();
-    // SAFETY: both paths are NUL-terminated and remain alive for the call.
-    if unsafe {
-        MoveFileExW(
-            temporary.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    // A reader that holds the target without FILE_SHARE_DELETE (std::fs::read does) makes the
+    // replacement fail with a sharing error until the reader closes the file, so the daemon's
+    // periodic writes of daemon-doctor.json race the monitor's Doctor reads. MoveFileExW either
+    // replaces the file or leaves it unchanged, so a refused attempt is retried for a bounded time.
+    let deadline = Instant::now() + REPLACE_SHARING_RETRY_LIMIT;
+    loop {
+        // SAFETY: both paths are NUL-terminated and remain alive for the call.
+        if unsafe {
+            MoveFileExW(
+                temporary.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let sharing_refused = matches!(
+            error.raw_os_error(),
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+        );
+        if !sharing_refused || Instant::now() >= deadline {
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
-struct WindowsProcessTree;
+/// The daemon's Windows process-tree port. `inherited_env` is the daemon's machine environment
+/// (`DaemonConfig.inherited_env`); only `spawn_wrapper` reads it. Probe, nonce, and kill operations
+/// ignore it, so a caller that never spawns a wrapper may pass an empty map.
+struct WindowsProcessTree {
+    inherited_env: BTreeMap<String, String>,
+}
 
-pub fn process_tree_port() -> impl ProcessTreePort {
-    WindowsProcessTree
+pub fn process_tree_port(inherited_env: BTreeMap<String, String>) -> impl ProcessTreePort {
+    WindowsProcessTree { inherited_env }
 }
 
 /// Deterministic name includes the runtime instance, job attempt, and nonce.
@@ -277,7 +300,10 @@ impl ProcessTreePort for WindowsProcessTree {
                 &format!("--thala-nonce={}", launch.nonce),
             ])
             .env_clear()
-            .envs(&launch.env)
+            .envs(crate::launch::wrapper_process_environment(
+                &self.inherited_env,
+                &launch.env,
+            ))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::from(stderr_log));

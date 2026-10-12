@@ -29,6 +29,14 @@ struct RunningDaemon(std::process::Child);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The test is failing: keep the daemon's own stderr in the report.
+            eprintln!(
+                "daemon stderr:\n{}",
+                common::daemon::stop_daemon_and_read_stderr(&mut self.0)
+            );
+            return;
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -144,7 +152,9 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
         }
         assert!(
             Instant::now() < startup_deadline,
-            "daemon did not inventory every configured harness: {logs:?}"
+            "daemon did not inventory every configured harness: {logs:?}\n{}\n{}",
+            common::wp7::harness_executable_diagnostic(&config.harness_executables),
+            discovery_store_diagnostic(&runtime)
         );
         thread::sleep(Duration::from_millis(20));
     };
@@ -221,6 +231,39 @@ fn daemon_config(runtime: &common::TestRuntime) -> thala_daemon::config::DaemonC
     common::daemon_config(runtime).unwrap()
 }
 
+/// Discovery snapshots the daemon persisted, for a failed startup inventory: each agent_capability
+/// row's observed sequence and the start of its body.
+fn discovery_store_diagnostic(runtime: &common::TestRuntime) -> String {
+    let connection = match thala_store::connection::open_path(Path::new(&runtime.paths.state_db)) {
+        Ok(connection) => connection,
+        Err(error) => return format!("discovery store: cannot open state db: {error}"),
+    };
+    let rows = connection
+        .prepare(
+            "SELECT observed_seq, substr(body_json, 1, 400) FROM snapshots \
+             WHERE kind = 'agent_capability' ORDER BY observed_seq",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| {
+                    Ok(format!(
+                        "observed_seq={} body={}",
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        });
+    match rows {
+        Ok(rows) => format!(
+            "agent_capability snapshots ({}):\n{}",
+            rows.len(),
+            rows.join("\n")
+        ),
+        Err(error) => format!("discovery store: query failed: {error}"),
+    }
+}
+
 fn injected_runtime_instance(runtime: &common::TestRuntime) -> String {
     let connection =
         thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
@@ -252,17 +295,21 @@ fn launch_fixture_with_process_tree(
         })
         .unwrap();
     let mut children = Vec::new();
+    let mut doctor = Vec::new();
     thala_daemon::launch::launch_ready_jobs(
         config,
         connection,
         runtime_instance_id,
         Some(JobIsolation::SameUidOptIn),
         &std::collections::BTreeMap::from([(thala_domain::agent::HarnessKind::Codex, discovery)]),
-        &mut Vec::new(),
+        &mut doctor,
         &mut children,
         process_tree,
     )
     .unwrap();
+    // Shown only when a later wait in the test fails: launch's doctor entries explain a refused or
+    // abandoned launch.
+    eprintln!("launch_ready_jobs doctor entries: {doctor:?}");
     assert_eq!(children.len(), 1, "one Ready job creates one wrapper");
     children
 }
@@ -271,13 +318,12 @@ fn wait_for_runtime_file(runtime: &common::TestRuntime, job: &thala_domain::job:
     let path = Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("runtime.json");
-    let runtime_dir = path.parent().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !path.is_file() {
         assert!(
             Instant::now() < deadline,
             "wrapper did not write runtime.json; {}",
-            common::wp7::runtime_directory_diagnostic(runtime_dir)
+            common::wp7::launch_tree_diagnostic(&runtime.paths, Some(&job.r#ref))
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -342,7 +388,13 @@ fn wait_for_fake_harness_start(config: &thala_daemon::config::DaemonConfig) {
         .unwrap_or_default()
         < 1
     {
-        assert!(Instant::now() < deadline, "fake harness did not start");
+        assert!(
+            Instant::now() < deadline,
+            "fake harness did not start; exec count file {count:?} holds {:?}\n{}\n{}",
+            fs::read_to_string(count).ok(),
+            common::wp7::harness_executable_diagnostic(&config.harness_executables),
+            common::wp7::launch_tree_diagnostic(&config.paths, None)
+        );
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -476,18 +528,18 @@ fn s11_2_second_daemon_refuses_to_start() {
         let lock_path = Path::new(&runtime.paths.state_dir).join("daemon.lock");
         fs::write(&lock_path, lock_contents).unwrap();
         let mut first = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+        // The first daemon's identity is daemon-ready.json (wait_for_ready checks its pid). daemon.lock
+        // is not read while it is locked: on Windows LockFileEx makes other handles' reads fail with
+        // ERROR_LOCK_VIOLATION (m3-wp7-r6-rulings).
         let _ready = wait_for_ready(&mut first.0, &runtime);
-        assert_eq!(
-            fs::read(&lock_path).unwrap(),
-            lock_contents,
-            "daemon.lock is an OS lock only and keeps preexisting diagnostic bytes"
-        );
         let mut second = common::daemon::spawn_daemon(&runtime, &config).unwrap();
         let (status, stderr) = wait_for_exit(&mut second);
         assert!(!status.success());
         assert!(stderr.contains("daemon.lock is held"), "stderr: {stderr}");
         first.0.kill().unwrap();
         first.0.wait().unwrap();
+        // The lock is released once the first daemon exits. The second daemon must not have rewritten
+        // the preexisting bytes, which are diagnostic only.
         assert_eq!(fs::read(&lock_path).unwrap(), lock_contents);
     }
 }
@@ -525,7 +577,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 1_500);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     let previous_instance = prepare_test_runtime_instance(&connection);
@@ -584,9 +636,11 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     )
     .unwrap();
     #[cfg(unix)]
-    let alive = thala_daemon::platform::unix::process_tree_port().probe(&job_runtime);
+    let alive =
+        thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&job_runtime);
     #[cfg(windows)]
-    let alive = thala_daemon::platform::windows::process_tree_port().probe(&job_runtime);
+    let alive =
+        thala_daemon::platform::windows::process_tree_port(Default::default()).probe(&job_runtime);
     assert_eq!(
         thala_domain::job::inspect_outcome(&alive),
         thala_domain::job::InspectOutcome::Alive,
@@ -649,7 +703,7 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
@@ -696,9 +750,10 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
         "restart must retain the durable runtime identity"
     );
     #[cfg(unix)]
-    let facts = thala_daemon::platform::unix::process_tree_port().probe(&after);
+    let facts = thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&after);
     #[cfg(windows)]
-    let facts = thala_daemon::platform::windows::process_tree_port().probe(&after);
+    let facts =
+        thala_daemon::platform::windows::process_tree_port(Default::default()).probe(&after);
     assert_eq!(
         thala_domain::job::inspect_outcome(&facts),
         thala_domain::job::InspectOutcome::Alive,
@@ -764,7 +819,7 @@ fn c8_b_job_exit_while_daemon_down_is_collected() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 100);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
@@ -825,7 +880,7 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
@@ -843,9 +898,10 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     let record: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
     #[cfg(unix)]
-    let alive = thala_daemon::platform::unix::process_tree_port().probe(&record);
+    let alive = thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&record);
     #[cfg(windows)]
-    let alive = thala_daemon::platform::windows::process_tree_port().probe(&record);
+    let alive =
+        thala_daemon::platform::windows::process_tree_port(Default::default()).probe(&record);
     assert_eq!(
         thala_domain::job::inspect_outcome(&alive),
         thala_domain::job::InspectOutcome::Alive,
@@ -873,9 +929,10 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     wrappers.0.remove(0).wait().unwrap();
     assert!(runtime_dir.join("terminal.json").is_file());
     #[cfg(unix)]
-    let facts = thala_daemon::platform::unix::process_tree_port().probe(&record);
+    let facts = thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&record);
     #[cfg(windows)]
-    let facts = thala_daemon::platform::windows::process_tree_port().probe(&record);
+    let facts =
+        thala_daemon::platform::windows::process_tree_port(Default::default()).probe(&record);
     assert_eq!(
         thala_domain::job::inspect_outcome(&facts),
         thala_domain::job::InspectOutcome::Exited,
@@ -922,7 +979,8 @@ fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 10_000);
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
         &config,
@@ -1035,7 +1093,7 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
     config.tick_interval_ms = 30_000;
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
@@ -1099,11 +1157,12 @@ fn s11_cancel_after_daemon_restart_uses_durable_identity() {
         let facts = match &record.process_tree {
             #[cfg(unix)]
             thala_domain::job::ProcessTreeRef::ProcessGroup { .. } => {
-                thala_daemon::platform::unix::process_tree_port().probe(&record)
+                thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&record)
             }
             #[cfg(windows)]
             thala_domain::job::ProcessTreeRef::JobObject { .. } => {
-                thala_daemon::platform::windows::process_tree_port().probe(&record)
+                thala_daemon::platform::windows::process_tree_port(Default::default())
+                    .probe(&record)
             }
             _ => panic!("runtime process tree kind does not match this platform"),
         };
@@ -1266,7 +1325,7 @@ fn linux_m3_wp7_daemon_cancels_running_local_gate_from_sqlite_without_harness_ta
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     let config_path = runtime.root.path().join("daemon-local-gate-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let mut wrapper = process_tree
         .spawn_wrapper(
             &launch_path.to_string_lossy(),
@@ -1612,26 +1671,39 @@ fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
         query: MonitorQuery::Doctor,
     };
     let deadline = Instant::now() + Duration::from_secs(8);
+    // Every pass assigns the result of its monitor request before the assertions read it.
+    let mut last_monitor_result: String;
     loop {
-        if let Ok(MonitorReply::Doctor(doctor)) =
-            thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
-        {
-            if doctor
-                .entries
-                .iter()
-                .any(|entry| entry.kind == DoctorKind::CoreRestartsExhausted)
-            {
-                break;
+        match thala_daemon::monitor::client::request(
+            &config.paths.monitor_endpoint,
+            &doctor_request,
+        ) {
+            Ok(MonitorReply::Doctor(doctor)) => {
+                if doctor
+                    .entries
+                    .iter()
+                    .any(|entry| entry.kind == DoctorKind::CoreRestartsExhausted)
+                {
+                    break;
+                }
+                last_monitor_result = format!(
+                    "doctor reply has {} entries, none CoreRestartsExhausted",
+                    doctor.entries.len()
+                );
             }
+            Ok(other) => last_monitor_result = format!("unexpected reply: {other:?}"),
+            Err(error) => last_monitor_result = format!("monitor request failed: {error}"),
         }
         assert!(
             Instant::now() < deadline,
-            "Core restart exhaustion was not reported"
+            "Core restart exhaustion was not reported; last monitor result: {last_monitor_result}"
         );
-        assert!(
-            daemon.0.try_wait().unwrap().is_none(),
-            "daemon must keep serving after Core exhaustion"
-        );
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            panic!(
+                "daemon must keep serving after Core exhaustion; daemon exited with {status}; \
+                 last monitor result: {last_monitor_result}"
+            );
+        }
         thread::sleep(Duration::from_millis(20));
     }
 
@@ -1837,7 +1909,7 @@ fn s11_2_second_shutdown_signal_exits_immediately() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 5_000);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
@@ -1896,9 +1968,11 @@ fn s11_2_second_shutdown_signal_exits_immediately() {
         "second signal removes readiness before fast exit"
     );
     #[cfg(unix)]
-    let facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime_record);
+    let facts =
+        thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&runtime_record);
     #[cfg(windows)]
-    let facts = thala_daemon::platform::windows::process_tree_port().probe(&runtime_record);
+    let facts = thala_daemon::platform::windows::process_tree_port(Default::default())
+        .probe(&runtime_record);
     assert_eq!(
         thala_domain::job::inspect_outcome(&facts),
         thala_domain::job::InspectOutcome::Alive,
@@ -1911,9 +1985,10 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     configure_harness_sleep(&config, 4_000);
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
-    let process_tree = thala_daemon::platform::windows::process_tree_port();
+    let process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
         &config,
@@ -2164,10 +2239,10 @@ fn send_shutdown_signal(daemon: &std::process::Child) -> std::io::Result<()> {
 fn platform_process_tree() -> impl ProcessTreePort {
     #[cfg(unix)]
     {
-        thala_daemon::platform::unix::process_tree_port()
+        thala_daemon::platform::unix::process_tree_port(Default::default())
     }
     #[cfg(windows)]
     {
-        thala_daemon::platform::windows::process_tree_port()
+        thala_daemon::platform::windows::process_tree_port(Default::default())
     }
 }

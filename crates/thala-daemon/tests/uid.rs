@@ -709,7 +709,7 @@ fn linux_s11_6_non_root_runs_same_uid_with_diagnostic() {
         thala_domain::job::JobIsolation::SameUidOptIn
     );
     let observed = thala_daemon::platform::ProcessTreePort::probe(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &facts,
     );
     assert!(observed.readable, "same-UID inspection became unreadable");
@@ -736,7 +736,7 @@ fn windows_s11_6_non_root_runs_same_uid_with_diagnostic() {
         thala_domain::job::JobIsolation::SameUidOptIn
     );
     let observed = thala_daemon::platform::ProcessTreePort::probe(
-        &thala_daemon::platform::windows::process_tree_port(),
+        &thala_daemon::platform::windows::process_tree_port(Default::default()),
         &facts,
     );
     assert!(observed.readable, "same-UID inspection became unreadable");

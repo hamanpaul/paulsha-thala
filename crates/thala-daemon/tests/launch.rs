@@ -2302,9 +2302,9 @@ fn s11_7_wrapper_delayed_runtime_json_is_adopted_not_relaunched() {
 
     wait_for_file(&runtime_dir.join("terminal.json"));
     #[cfg(unix)]
-    let process_probe = thala_daemon::platform::unix::process_tree_port();
+    let process_probe = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let process_probe = thala_daemon::platform::windows::process_tree_port();
+    let process_probe = thala_daemon::platform::windows::process_tree_port(Default::default());
     doctor_entries.clear();
     thala_daemon::launch::rediscover_ready_jobs(
         &config,
@@ -2595,9 +2595,9 @@ impl thala_daemon::platform::ProcessTreePort for DelayedRuntimeWrapper {
 
     fn probe(&self, runtime: &RuntimeRecord) -> thala_domain::job::ProcessFacts {
         #[cfg(unix)]
-        let platform = thala_daemon::platform::unix::process_tree_port();
+        let platform = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let platform = thala_daemon::platform::windows::process_tree_port();
+        let platform = thala_daemon::platform::windows::process_tree_port(Default::default());
         platform.probe(runtime)
     }
 
@@ -2635,9 +2635,9 @@ impl thala_daemon::platform::ProcessTreePort for DelayedRuntimeWrapper {
         grace_secs: u64,
     ) -> Result<(), thala_daemon::platform::LaunchError> {
         #[cfg(unix)]
-        let platform = thala_daemon::platform::unix::process_tree_port();
+        let platform = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let platform = thala_daemon::platform::windows::process_tree_port();
+        let platform = thala_daemon::platform::windows::process_tree_port(Default::default());
         platform.kill_tree(runtime, grace_secs)
     }
 

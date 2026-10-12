@@ -16,6 +16,14 @@ struct RunningDaemon(std::process::Child);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The test is failing: keep the daemon's own stderr in the report.
+            eprintln!(
+                "daemon stderr:\n{}",
+                common::daemon::stop_daemon_and_read_stderr(&mut self.0)
+            );
+            return;
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -248,7 +256,8 @@ fn s11_6_same_uid_opt_in_results_marked() {
         }
         assert!(
             Instant::now() < exit_deadline,
-            "daemon did not record the fake job exit"
+            "daemon did not record the fake job exit; {}",
+            common::wp7::launch_tree_diagnostic(&runtime.paths, Some(&job.r#ref))
         );
         thread::sleep(Duration::from_millis(50));
     }

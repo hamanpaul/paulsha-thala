@@ -76,7 +76,7 @@ fn linux_s11_2_process_group_kill_reaches_grandchildren() {
     }
     assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() >= 1);
     let facts = thala_daemon::platform::ProcessTreePort::probe(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &runtime,
     );
     assert_eq!(
@@ -85,7 +85,7 @@ fn linux_s11_2_process_group_kill_reaches_grandchildren() {
     );
     assert!(facts.tree_member_count.is_some_and(|count| count > 0));
     thala_daemon::platform::ProcessTreePort::kill_tree(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &runtime,
         1,
     )
@@ -136,7 +136,7 @@ fn linux_s11_2_kill_tree_reaps_setsid_descendant_after_wrapper_exits() {
         .expect("setsid descendant remains alive before cancellation");
 
     let result = thala_daemon::platform::ProcessTreePort::kill_tree(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &runtime,
         1,
     );
@@ -237,7 +237,7 @@ fn linux_s11_2_tracked_descendant_session_change_does_not_escape_reaping() {
         .expect("descendant is alive before the wrapper exits");
 
     let result = thala_daemon::platform::ProcessTreePort::kill_tree(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &runtime,
         1,
     );
@@ -301,7 +301,7 @@ fn linux_s11_2_kill_by_nonce_uses_authenticated_wrapper_tree() {
         "target ended before kill_by_nonce"
     );
     thala_daemon::platform::ProcessTreePort::kill_by_nonce(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &launch,
         1,
     )
@@ -362,7 +362,7 @@ fn linux_s11_2_nonce_on_non_session_leader_is_not_killed() {
     };
     assert!(members > 0);
     let result = thala_daemon::platform::ProcessTreePort::kill_by_nonce(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &launch,
         1,
     );
@@ -492,7 +492,7 @@ fn linux_s11_2_wrapper_ignoring_term_is_killed_after_grace() {
     assert!(thala_daemon::platform::unix::session_member_count(pid).unwrap() > 0);
 
     let result = thala_daemon::platform::ProcessTreePort::kill_by_nonce(
-        &thala_daemon::platform::unix::process_tree_port(),
+        &thala_daemon::platform::unix::process_tree_port(Default::default()),
         &launch,
         1,
     );
@@ -533,7 +533,7 @@ fn linux_c8_pid_reuse_start_time_mismatch_port_refuses_to_signal_process() {
     let pid = child.id();
     let start_time = thala_daemon::platform::unix::process_start_time(pid).unwrap();
     let runtime = runtime_record(pid, start_time + 1, "different-nonce");
-    let port = thala_daemon::platform::unix::process_tree_port();
+    let port = thala_daemon::platform::unix::process_tree_port(Default::default());
     let facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime);
     assert_eq!(
         thala_domain::job::inspect_outcome(&facts),
@@ -555,7 +555,7 @@ fn linux_c8_nonce_mismatch_port_refuses_to_signal_session_leader() {
     let pid = child.id();
     let start_time = thala_daemon::platform::unix::process_start_time(pid).unwrap();
     let runtime = runtime_record(pid, start_time, "wrong-nonce");
-    let port = thala_daemon::platform::unix::process_tree_port();
+    let port = thala_daemon::platform::unix::process_tree_port(Default::default());
     let facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime);
     assert_eq!(facts.leader_start_time_matches, Some(true));
     assert_eq!(facts.nonce_matches, Some(false));
@@ -599,7 +599,7 @@ fn linux_c8_reused_leader_with_old_tree_port_stays_alive_and_is_never_signalled(
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let runtime = runtime_record(pid, start_time + 1, &nonce);
-    let port = thala_daemon::platform::unix::process_tree_port();
+    let port = thala_daemon::platform::unix::process_tree_port(Default::default());
     let facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime);
     assert_eq!(facts.leader_start_time_matches, Some(false));
     assert!(facts.tree_member_count.is_some_and(|count| count > 0));
@@ -788,7 +788,7 @@ fn linux_s11_2_kill_tree_does_not_treat_slow_wrapper_git_child_as_straggler() {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let port = thala_daemon::platform::unix::process_tree_port();
+        let port = thala_daemon::platform::unix::process_tree_port(Default::default());
         let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
         while facts.tree_member_count.is_some_and(|count| count == 0)
@@ -974,9 +974,9 @@ fn s11_2_kill_tree_waits_for_wrapper_terminal_after_children_exit() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         #[cfg(unix)]
-        let port = thala_daemon::platform::unix::process_tree_port();
+        let port = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let port = thala_daemon::platform::windows::process_tree_port();
+        let port = thala_daemon::platform::windows::process_tree_port(Default::default());
         let probe_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut facts = thala_daemon::platform::ProcessTreePort::probe(&port, &runtime_record);
         while facts.tree_member_count.is_some_and(|count| count == 0)
@@ -1120,9 +1120,9 @@ fn c4_harness_spawn_descendant_is_reaped_before_terminal() {
         .spawn()
         .unwrap();
     #[cfg(unix)]
-    let port = thala_daemon::platform::unix::process_tree_port();
+    let port = thala_daemon::platform::unix::process_tree_port(Default::default());
     #[cfg(windows)]
-    let port = thala_daemon::platform::windows::process_tree_port();
+    let port = thala_daemon::platform::windows::process_tree_port(Default::default());
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !ready_path.exists() {
@@ -1500,7 +1500,7 @@ fn windows_s11_2_kill_by_nonce_uses_exact_job_object_and_confirms_absence() {
         std::collections::BTreeMap::new(),
         None,
     );
-    let port = thala_daemon::platform::windows::process_tree_port();
+    let port = thala_daemon::platform::windows::process_tree_port(Default::default());
     assert_eq!(
         thala_daemon::platform::ProcessTreePort::nonce_process_exists(
             &port,

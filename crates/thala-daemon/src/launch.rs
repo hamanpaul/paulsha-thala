@@ -1277,6 +1277,27 @@ fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<
     environment_without(inherited_env, platform_reserved_environment_key)
 }
 
+/// Environment of the wrapper process itself (m3-wp7-r10-rulings): `inherited_env` with `launch.env`
+/// laid over it, so `launch.env` keys win. The wrapper is spawned with `env_clear`, so without the
+/// inherited machine keys (PATH, SystemRoot, TEMP, ...) it cannot run programs by name. The job's own
+/// environment is built by the wrapper from `launch.env` and its derived keys
+/// (`wrapper::job_environment_values`), not from this merge.
+///
+/// On Windows names compare case-insensitively, so an overlaid key replaces an inherited key of any
+/// spelling and the merged map never holds two spellings of one name.
+pub fn wrapper_process_environment(
+    inherited_env: &BTreeMap<String, String>,
+    launch_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut environment = inherited_env.clone();
+    for (key, value) in launch_env {
+        #[cfg(windows)]
+        environment.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        environment.insert(key.clone(), value.clone());
+    }
+    environment
+}
+
 fn environment_without(
     environment: &BTreeMap<String, String>,
     reserved: impl Fn(&str) -> bool,

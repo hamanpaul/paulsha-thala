@@ -73,11 +73,11 @@ fn process_tree_ref(launch: &LaunchRecord, child: &Child) -> ProcessTreeRef {
 fn port() -> impl thala_daemon::platform::ProcessTreePort {
     #[cfg(unix)]
     {
-        thala_daemon::platform::unix::process_tree_port()
+        thala_daemon::platform::unix::process_tree_port(Default::default())
     }
     #[cfg(windows)]
     {
-        thala_daemon::platform::windows::process_tree_port()
+        thala_daemon::platform::windows::process_tree_port(Default::default())
     }
 }
 

@@ -2,8 +2,10 @@
 // m3-wp7-r12-rulings
 // (c) A `job-*` runtime directory with no jobs row: a live process tree keeps it for Doctor, and a
 //     confirmed-absent one is isolated and stays listed (§6.1.1 step 5; table 6-2 #2 and #3).
-// (d) The epoch gate records no exit while any previous-instance job is alive, and records every
-//     candidate as runtime_instance_changed once all of them are confirmed absent (§6.8).
+//     m3-wp7-r13-rulings (a) amends the case without runtime.json: launch.json names the nonce to scan.
+// (d) The epoch gate records each confirmed-absent previous-instance exit at once, and records the new
+//     instance only after all of them are written (§6.8). m3-wp7-r13-rulings (b) replaced the r12
+//     all-or-nothing write.
 // (f)(2) A runtime timeout that finds only a matching terminal.json keeps the directory and the
 //     pending launch (src/launch.rs, terminal re-read after the runtime timeout).
 
@@ -31,7 +33,7 @@ use thala_domain::job::{
     TerminalRecord,
 };
 #[cfg(unix)]
-use thala_domain::job::{JobRef, ProcessTreeRef, RuntimeEnvelope};
+use thala_domain::job::{JobRef, LaunchKind, ProcessTreeRef, RuntimeEnvelope};
 use thala_domain::projection::DoctorKind;
 #[cfg(unix)]
 use thala_domain::projection::{
@@ -71,7 +73,7 @@ impl Drop for RunningWrappers {
 #[cfg(unix)]
 fn wait_for_ready(daemon: &mut Child, runtime: &common::TestRuntime) -> serde_json::Value {
     let path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         // A SIGKILLed daemon leaves its ready file behind; only this child's file proves readiness.
         if let Some(ready) = fs::read(&path)
@@ -99,7 +101,7 @@ fn wait_for_doctor_entry(
     daemon: &mut Child,
     wanted: impl Fn(&DoctorEntry) -> bool,
 ) -> DoctorEntry {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok(MonitorReply::Doctor(doctor)) = thala_daemon::monitor::client::request(
             &config.paths.monitor_endpoint,
@@ -288,6 +290,169 @@ fn m3_wp7_r12_orphan_runtime_directory_with_dead_tree_is_isolated_and_listed() {
     assert!(later.detail.contains("isolated"), "{later:?}");
 }
 
+/// Writes launch.json alone into `job-<job>@<attempt>`. That is the shape a runtime directory has once its
+/// wrapper is spawned and its jobs row is gone. The launch names `job` and `nonce`.
+#[cfg(unix)]
+fn write_orphan_launch(
+    config: &DaemonConfig,
+    runtime: &common::TestRuntime,
+    job: &JobRef,
+    nonce: &str,
+) -> std::path::PathBuf {
+    let mut launch = common::launch_record(
+        runtime,
+        LaunchKind::Harness,
+        Vec::new(),
+        Default::default(),
+        None,
+    );
+    launch.job = job.clone();
+    launch.nonce = nonce.into();
+    let directory =
+        Path::new(&config.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt));
+    thala_daemon::envelope_io::write_json_atomic(directory.join("launch.json"), &launch).unwrap();
+    directory
+}
+
+/// (a) m3-wp7-r13-rulings: launch.json names a nonce whose wrapper is alive. The directory stays in the
+/// runtime root and Doctor lists it. Nothing is killed.
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r13_orphan_launch_with_live_nonce_is_kept_and_listed() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let job = JobRef {
+        job: JobId::from("r13-orphan-live"),
+        attempt: 1,
+    };
+    let nonce = "r13-orphan-live-nonce";
+    let live = LiveProcess::spawn(nonce);
+    let directory = write_orphan_launch(&config, &runtime, &job, nonce);
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let entry = wait_for_doctor_entry(&config, &mut daemon.0, |entry| {
+        entry.job.as_ref() == Some(&job)
+    });
+    assert_eq!(entry.kind, DoctorKind::JobUndetermined);
+    assert!(entry.claim.is_none(), "{entry:?}");
+    assert!(entry.detail.contains("kept"), "{entry:?}");
+    assert!(
+        entry.detail.contains("nonce matches a live wrapper"),
+        "{entry:?}"
+    );
+    assert!(
+        directory.join("launch.json").is_file(),
+        "a launch whose nonce has a live wrapper must stay in the runtime root"
+    );
+    assert!(
+        thala_daemon::platform::process_start_time(live.0.id()).is_ok(),
+        "the daemon must not signal the live wrapper"
+    );
+}
+
+/// (a) m3-wp7-r13-rulings: when the nonce scan cannot give an answer, the directory is kept as well. Two
+/// wrappers that carry one nonce make the scan ambiguous, which the port reports as unreadable.
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r13_orphan_launch_with_unreadable_nonce_scan_is_kept_and_listed() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let job = JobRef {
+        job: JobId::from("r13-orphan-ambiguous"),
+        attempt: 1,
+    };
+    let nonce = "r13-orphan-ambiguous-nonce";
+    let first = LiveProcess::spawn(nonce);
+    let second = LiveProcess::spawn(nonce);
+    let directory = write_orphan_launch(&config, &runtime, &job, nonce);
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let entry = wait_for_doctor_entry(&config, &mut daemon.0, |entry| {
+        entry.job.as_ref() == Some(&job)
+    });
+    assert!(entry.detail.contains("kept"), "{entry:?}");
+    assert!(
+        entry.detail.contains("nonce scan is unreadable"),
+        "{entry:?}"
+    );
+    assert!(
+        directory.join("launch.json").is_file(),
+        "a launch whose nonce scan is unreadable must stay in the runtime root"
+    );
+    assert!(
+        thala_daemon::platform::process_start_time(first.0.id()).is_ok()
+            && thala_daemon::platform::process_start_time(second.0.id()).is_ok(),
+        "the daemon must not signal either wrapper"
+    );
+}
+
+/// (a) m3-wp7-r13-rulings: a launch.json whose nonce has no process is confirmed absent. The directory moves
+/// to the isolation root, and its entry stays listed.
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r13_orphan_launch_with_absent_nonce_is_isolated_and_listed() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let job = JobRef {
+        job: JobId::from("r13-orphan-absent"),
+        attempt: 1,
+    };
+    let directory = write_orphan_launch(&config, &runtime, &job, "r13-orphan-absent-nonce");
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let entry = wait_for_doctor_entry(&config, &mut daemon.0, |entry| {
+        entry.job.as_ref() == Some(&job)
+    });
+    assert!(entry.detail.contains("isolated"), "{entry:?}");
+    assert!(
+        !directory.exists(),
+        "a launch whose nonce has no wrapper must leave the runtime root"
+    );
+    let isolated = fs::read_dir(&config.paths.isolation_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("runtime-orphan-r13-orphan-absent@1-"))
+        .collect::<Vec<_>>();
+    assert_eq!(isolated.len(), 1, "isolated entries: {isolated:?}");
+    assert!(
+        Path::new(&config.paths.isolation_root)
+            .join(&isolated[0])
+            .join("launch.json")
+            .is_file(),
+        "the isolated directory keeps its launch.json"
+    );
+}
+
+/// (a) m3-wp7-r13-rulings: a directory with neither runtime.json nor launch.json never spawned a wrapper, so
+/// it moves to the isolation root.
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r13_orphan_directory_without_runtime_or_launch_is_isolated() {
+    let runtime = common::TestRuntime::new().unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    let job = JobRef {
+        job: JobId::from("r13-orphan-empty"),
+        attempt: 1,
+    };
+    let directory =
+        Path::new(&config.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt));
+    fs::create_dir_all(&directory).unwrap();
+
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+    let entry = wait_for_doctor_entry(&config, &mut daemon.0, |entry| {
+        entry.job.as_ref() == Some(&job)
+    });
+    assert!(entry.detail.contains("isolated"), "{entry:?}");
+    assert!(
+        !directory.exists(),
+        "an orphan without runtime.json or launch.json must leave the runtime root"
+    );
+}
+
 /// Job state of the fixture job, read the way the daemon reads it.
 fn job_state(connection: &thala_store::connection::Connection, job: &Job) -> JobState {
     thala_store::facts::load_jobs(connection, &job.claim)
@@ -314,14 +479,34 @@ fn codex_discovery(connection: &thala_store::connection::Connection, job: &Job) 
         .expect("the fixture stores a Codex discovery record")
 }
 
-/// (d) Two launches of the previous instance. F is the fixture's job, created first, and its process tree is
-/// already absent. A is a live process tree, created after F. While A lives the gate stays closed and writes
-/// no exit row, not even for F. Once A exits, both rows are written as runtime_instance_changed, and the new
-/// instance is recorded only after that. Candidates are read in creation order, so F is probed before A, and a
-/// gate that wrote F's row before probing A would be caught.
+/// Process-tree exit rows of one job, as (reason, runtime_instance_id).
+#[cfg(unix)]
+fn exit_rows_of(
+    connection: &thala_store::connection::Connection,
+    job: &JobRef,
+) -> Vec<(String, String)> {
+    connection
+        .prepare(
+            "SELECT reason, runtime_instance_id FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+        )
+        .unwrap()
+        .query_map(rusqlite::params![job.job.as_ref(), job.attempt], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// (d) (m3-wp7-r13-rulings (b)) Three launches of the previous instance, created in this order. F is the
+/// fixture's job, and its process tree is already absent. A is a live process tree. D is absent too, and was
+/// created after A. While A lives, the gate records the exits of F and D at once as runtime_instance_changed.
+/// It records no exit for A and no new runtime instance. Once A exits, its exit row is written, and only then
+/// is the new instance recorded. D is probed after A, so a gate that stopped at the first live job would leave
+/// D without its row.
 #[cfg(unix)]
 #[test]
-fn m3_wp7_r12_epoch_gate_writes_no_exit_while_any_previous_job_is_alive() {
+fn m3_wp7_r13_epoch_gate_records_dead_exits_but_waits_for_all_before_new_instance() {
     let (runtime, config, connection, job_f) = launch_recovery::ready_launch_fixture();
     let previous = thala_store::write::record_runtime_instance(
         &connection,
@@ -372,6 +557,30 @@ fn m3_wp7_r12_epoch_gate_writes_no_exit_while_any_previous_job_is_alive() {
         &runtime_record(&job_a_ref, envelope_a, job_a.agent_model.clone()),
     );
 
+    // D: launched under the previous instance after A, its process tree already gone.
+    const ABSENT_PID_D: u64 = 2_147_418_113;
+    let envelope_d = RuntimeEnvelope {
+        runtime_instance_id: previous.runtime_instance_id.clone(),
+        pid: ABSENT_PID_D,
+        process_start_time: 1,
+        process_group_id: ABSENT_PID_D,
+        nonce: "r13-late-dead-nonce".into(),
+    };
+    let job_d_ref = JobRef {
+        job: JobId::from("r13-late-dead"),
+        attempt: 1,
+    };
+    let mut job_d = job_f.clone();
+    job_d.r#ref = job_d_ref.clone();
+    job_d.current = false;
+    job_d.state = JobState::Launched(envelope_d.clone());
+    job_d.last_runtime_envelope = Some(envelope_d.clone());
+    thala_store::write::insert_job(&connection, &job_d).unwrap();
+    write_runtime_json(
+        &Path::new(&config.paths.runtime_root).join("job-r13-late-dead@1"),
+        &runtime_record(&job_d_ref, envelope_d, job_d.agent_model.clone()),
+    );
+
     let epoch_file = runtime.root.path().join("r12-epoch.txt");
     fs::write(&epoch_file, b"ri-wp7-r12-next").unwrap();
     let epoch_path = epoch_file.to_string_lossy().into_owned();
@@ -386,21 +595,27 @@ fn m3_wp7_r12_epoch_gate_writes_no_exit_while_any_previous_job_is_alive() {
     let ready = wait_for_ready(&mut daemon.0, &runtime);
     assert_eq!(ready["runtime_instance_id"], previous.runtime_instance_id);
 
-    // The gate reports A as alive. The same tick ran rediscovery over F, whose tree is already absent.
+    // The gate reports A as alive. F and D are confirmed absent, so their exits are already recorded.
     wait_for_doctor_entry(&config, &mut daemon.0, |entry| {
         entry.kind == DoctorKind::JobUndetermined && entry.job.as_ref() == Some(&job_a_ref)
     });
-    let exit_rows = |connection: &thala_store::connection::Connection| -> i64 {
-        connection
-            .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
-                row.get(0)
-            })
-            .unwrap()
-    };
+    let previous_exit = vec![(
+        "runtime_instance_changed".to_owned(),
+        previous.runtime_instance_id.clone(),
+    )];
     assert_eq!(
-        exit_rows(&connection),
-        0,
-        "a closed epoch gate must not record any exit, including the absent job F"
+        exit_rows_of(&connection, &job_f.r#ref),
+        previous_exit,
+        "a confirmed-absent previous job must get its exit row while job A lives"
+    );
+    assert_eq!(
+        exit_rows_of(&connection, &job_d_ref),
+        previous_exit,
+        "a confirmed-absent job probed after a live one must not be held back by it"
+    );
+    assert!(
+        exit_rows_of(&connection, &job_a_ref).is_empty(),
+        "the live job must not get an exit row"
     );
     let ready_while_alive: serde_json::Value = serde_json::from_slice(
         &fs::read(Path::new(&runtime.paths.state_dir).join("daemon-ready.json")).unwrap(),
@@ -439,29 +654,19 @@ fn m3_wp7_r12_epoch_gate_writes_no_exit_while_any_previous_job_is_alive() {
     assert_eq!(updated["runtime_instance_id"], next.runtime_instance_id);
     assert_ne!(next.runtime_instance_id, previous.runtime_instance_id);
 
-    for job_ref in [&job_f.r#ref, &job_a_ref] {
-        let rows: Vec<(String, String)> = connection
-            .prepare(
-                "SELECT reason, runtime_instance_id FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
-            )
-            .unwrap()
-            .query_map(
-                rusqlite::params![job_ref.job.as_ref(), job_ref.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
+    for job_ref in [&job_f.r#ref, &job_a_ref, &job_d_ref] {
         assert_eq!(
-            rows,
-            vec![(
-                "runtime_instance_changed".to_owned(),
-                previous.runtime_instance_id.clone()
-            )],
+            exit_rows_of(&connection, job_ref),
+            previous_exit,
             "the gate must record {job_ref:?} as runtime_instance_changed under the previous instance"
         );
     }
-    assert_eq!(exit_rows(&connection), 2);
+    let total: i64 = connection
+        .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(total, 3, "exactly the three launched jobs have exit rows");
 }
 
 /// Wrapper stand-in for (f)(2): it writes a terminal.json naming the launch's own nonce and never

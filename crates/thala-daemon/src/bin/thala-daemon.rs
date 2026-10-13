@@ -711,31 +711,68 @@ fn acquire_daemon_lock(state_dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Opens a lock file without following a symlink on Unix, so a root daemon never opens (or creates
+/// through) a link planted in the state directory; see `open_core_lock_at` for core.lock.
 fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 /// Opens core.lock for the daemon's probes and Core spawns. In UID-separated mode the daemon, as root,
 /// creates the file, so the same descriptor is re-owned to the Core UID with mode 0600 before any lock
 /// attempt (m3-wp7-r11-rulings (b)). The file is never deleted or recreated, and daemon.lock stays
-/// daemon-owned.
+/// daemon-owned. On Unix a symlink at core.lock fails the open, so no other file is re-owned through it.
 fn open_core_lock_file(config: &DaemonConfig, trust: TrustMode) -> io::Result<File> {
     let path = Path::new(&config.paths.state_dir).join("core.lock");
-    let file = open_lock_file(&path)?;
     #[cfg(unix)]
-    if trust == TrustMode::UidSeparated {
-        let (uid, gid) = config
-            .core_uid
-            .ok_or_else(|| invalid_data("core_uid is required in UID-separated mode"))?;
-        thala_daemon::platform::unix::set_open_file_owner_and_mode(&file, uid, gid, 0o600)?;
+    {
+        let owner = if trust == TrustMode::UidSeparated {
+            Some(
+                config
+                    .core_uid
+                    .ok_or_else(|| invalid_data("core_uid is required in UID-separated mode"))?,
+            )
+        } else {
+            None
+        };
+        open_core_lock_at(&path, owner)
     }
     #[cfg(not(unix))]
-    let _ = trust;
+    {
+        let _ = trust;
+        open_lock_file(&path)
+    }
+}
+
+/// Opens the core.lock at `path` on Unix. O_NOFOLLOW makes a symlink at `path` fail the open. With an owner
+/// (UID-separated mode), the same descriptor must be a regular file before it is re-owned. Any other file
+/// type is refused, and its owner and mode are left unchanged.
+#[cfg(unix)]
+fn open_core_lock_at(path: &Path, owner: Option<(u32, u32)>) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if let Some((uid, gid)) = owner {
+        if !file.metadata()?.is_file() {
+            eprintln!(
+                "{} error core.lock is not a regular file; its owner was not changed",
+                unix_now()
+            );
+            return Err(permission_denied("core.lock is not a regular file"));
+        }
+        thala_daemon::platform::unix::set_open_file_owner_and_mode(&file, uid, gid, 0o600)?;
+    }
     Ok(file)
 }
 
@@ -925,9 +962,12 @@ fn read_boot_epoch() -> io::Result<String> {
 }
 
 /// Epoch gate (§6.1.1 step 4, §6.8). Before a new runtime instance is recorded, every launched job of
-/// the previous instance and every Ready job adopted under it must be confirmed absent. All candidates
-/// are probed first; exit rows (`runtime_instance_changed`) are written only when none is alive or
-/// unreadable. A closed gate writes no row and is retried on the next tick.
+/// the previous instance and every Ready job adopted under it must be confirmed absent. Each launched job
+/// is probed in turn, and a confirmed-absent one gets its exit row (`runtime_instance_changed`) at once
+/// (m3-wp7-r13-rulings (b)). A live or unreadable job keeps the gate closed, but the other jobs are still
+/// probed, so a dead job is never held back by another one. The new runtime instance is recorded only
+/// after every launched job has its exit row and no Ready job is unconfirmed. A closed gate writes no new
+/// id, launches nothing, and is retried on the next tick.
 fn old_instance_jobs_exited(
     config: &DaemonConfig,
     connection: &rusqlite::Connection,
@@ -959,8 +999,7 @@ fn old_instance_jobs_exited(
         &adoption_tree,
     )?;
     let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
-    // Exit rows wait until every candidate is confirmed absent (m3-wp7-r12-rulings (d)).
-    let mut confirmed_exits = Vec::new();
+    let mut launched_blocked = false;
     for job in jobs {
         let JobState::Launched(envelope) = &job.state else {
             continue;
@@ -981,7 +1020,8 @@ fn old_instance_jobs_exited(
                     &job.r#ref,
                     "launch identity is unavailable during runtime instance change",
                 ));
-                return Ok(false);
+                launched_blocked = true;
+                continue;
             };
             #[cfg(unix)]
             let process_tree = ProcessTreeRef::ProcessGroup {
@@ -1010,7 +1050,8 @@ fn old_instance_jobs_exited(
                 &job.r#ref,
                 "runtime identity does not match the launched job during instance change",
             ));
-            return Ok(false);
+            launched_blocked = true;
+            continue;
         }
         if runtime.envelope.runtime_instance_id == current {
             #[cfg(unix)]
@@ -1023,7 +1064,16 @@ fn old_instance_jobs_exited(
                     .probe(&runtime);
             match inspect_outcome(&process_facts) {
                 InspectOutcome::Exited | InspectOutcome::ForeignProcess => {
-                    confirmed_exits.push((job.r#ref.clone(), runtime));
+                    // m3-wp7-r13-rulings (b): a confirmed-absent tree is recorded at once. The caller records
+                    // the new instance only when this function returns true, after every row is written.
+                    thala_daemon::rediscover::record_confirmed_exit(
+                        connection,
+                        &job.r#ref,
+                        &runtime,
+                        InspectOutcome::Exited,
+                        "runtime_instance_changed",
+                    )
+                    .map_err(store_io)?;
                 }
                 InspectOutcome::Alive | InspectOutcome::Unreadable => {
                     doctor_entries.push(undetermined_job(
@@ -1031,10 +1081,13 @@ fn old_instance_jobs_exited(
                         &job.r#ref,
                         "previous runtime instance has an unconfirmed process tree",
                     ));
-                    return Ok(false);
+                    launched_blocked = true;
                 }
             }
         }
+    }
+    if launched_blocked {
+        return Ok(false);
     }
 
     // Ready jobs can own a process too when the daemon crashed after spawn but
@@ -1123,18 +1176,6 @@ fn old_instance_jobs_exited(
             }
         }
     }
-    // Every candidate is confirmed absent. Only now are the exit rows written, so a gate that does not
-    // pass leaves no row behind (m3-wp7-r12-rulings (d); §6.8).
-    for (job, runtime) in confirmed_exits {
-        thala_daemon::rediscover::record_confirmed_exit(
-            connection,
-            &job,
-            &runtime,
-            InspectOutcome::Exited,
-            "runtime_instance_changed",
-        )
-        .map_err(store_io)?;
-    }
     Ok(true)
 }
 
@@ -1174,8 +1215,10 @@ fn orphan_runtime_entry(
 
 /// Runtime directories named `job-<id>@<attempt>` that have no jobs row (§6.1.1 step 5; table 6-2 #2
 /// and #3). A live or unreadable process tree named by runtime.json keeps the directory for Doctor:
-/// nothing is killed or moved. A confirmed-absent tree, or a directory without runtime.json, is moved
-/// to the isolation root. Neither case writes SQLite. Runs at startup and on every tick.
+/// nothing is killed or moved. Without runtime.json, launch.json names the nonce to scan
+/// (m3-wp7-r13-rulings (a)): a live or unreadable scan keeps the directory, and a confirmed-absent one
+/// moves it. A directory with neither file never spawned a wrapper, so it is moved. Neither case writes
+/// SQLite. Runs at startup and on every tick.
 /// `isolated` keeps the entries of directories moved during this daemon's life, because the doctor
 /// snapshot is rewritten on every tick and a moved directory is no longer found by the scan.
 fn rediscover_orphan_runtime_directories(
@@ -1230,7 +1273,9 @@ fn rediscover_orphan_runtime_directories(
                     InspectOutcome::Unreadable => Err("runtime.json process tree is unreadable"),
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                orphan_launch_verdict(&process_tree, &job, &directory)
+            }
             Err(_) => Err("runtime.json is unreadable"),
         };
         match verdict {
@@ -1266,6 +1311,32 @@ fn rediscover_orphan_runtime_directories(
     }
     doctor_entries.extend(isolated.iter().cloned());
     Ok(())
+}
+
+/// m3-wp7-r13-rulings (a): without runtime.json, the directory is judged by launch.json, which is written
+/// before the wrapper is spawned, so its nonce names the wrapper to scan for. Only a confirmed absence
+/// lets the directory move. A live match or an unreadable scan keeps it for Doctor, and nothing is killed.
+/// Without launch.json the directory never spawned a wrapper.
+fn orphan_launch_verdict(
+    process_tree: &dyn ProcessTreePort,
+    job: &thala_domain::job::JobRef,
+    directory: &Path,
+) -> Result<(), &'static str> {
+    let launch = match thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
+        directory.join("launch.json"),
+    ) {
+        Ok(launch) => launch,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("launch.json is unreadable"),
+    };
+    if launch.job != *job {
+        return Err("launch.json names another job");
+    }
+    match process_tree.nonce_process_exists(&launch.nonce, &launch) {
+        Some(false) => Ok(()),
+        Some(true) => Err("launch.json nonce matches a live wrapper process"),
+        None => Err("launch.json nonce scan is unreadable"),
+    }
 }
 
 fn rediscover_uncollected_jobs(
@@ -1956,6 +2027,35 @@ mod tests {
             &mut previous,
             CoreLockObservation::Available
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_lock_symlink_is_refused_and_its_target_keeps_owner_and_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let state = tempfile::tempdir().unwrap();
+        let target = state.path().join("other-file");
+        fs::write(&target, b"not the lock").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let core_lock = state.path().join("core.lock");
+        std::os::unix::fs::symlink(&target, &core_lock).unwrap();
+
+        // The owner is the test's own, so the owner change that would follow the link succeeds without root.
+        let error = super::open_core_lock_at(&core_lock, Some((before.uid(), before.gid())))
+            .expect_err("a symlinked core.lock must not be opened");
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+        assert!(
+            fs::symlink_metadata(&core_lock)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink must stay in place"
+        );
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.permissions().mode() & 0o777, 0o644);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(fs::read(&target).unwrap(), b"not the lock");
     }
 
     #[test]

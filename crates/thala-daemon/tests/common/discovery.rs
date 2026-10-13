@@ -82,25 +82,43 @@ pub fn argv_log(runtime: &TestRuntime) -> io::Result<Vec<Value>> {
                 })
                 .collect::<Vec<_>>();
             files.sort();
-            return files
-                .into_iter()
-                .map(|path| {
-                    let bytes = fs::read(path)?;
-                    serde_json::from_slice(&bytes).map_err(io::Error::other)
-                })
-                .collect();
+            let mut records = Vec::new();
+            for path in files {
+                // Each per-invocation record is one document with no trailing newline.
+                let bytes = fs::read(path)?;
+                records.extend(parse_argv_record(&bytes, !bytes.ends_with(b"\n"))?);
+            }
+            return Ok(records);
         }
     }
     let path = runtime.root.path().join("job-homes/job-test/argv.log");
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    content
-        .lines()
-        .map(|line| serde_json::from_str(line).map_err(io::Error::other))
-        .collect()
+    match fs::read(path) {
+        Ok(bytes) => parse_argv_lines(&bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Parses one argv record. The fake harness can be caught partway through writing an unterminated
+/// record, which then fails with end-of-input. That record is skipped, and a later poll reads it
+/// whole. Any other parse failure is an error, including one in a newline-terminated line.
+fn parse_argv_record(record: &[u8], unterminated: bool) -> io::Result<Option<Value>> {
+    match serde_json::from_slice::<Value>(record) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if unterminated && error.is_eof() => Ok(None),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+/// Parses the newline-delimited argv log. Only its last segment can lack a trailing newline.
+fn parse_argv_lines(bytes: &[u8]) -> io::Result<Vec<Value>> {
+    let mut records = Vec::new();
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if let Some(record) = parse_argv_record(line, !line.ends_with(b"\n"))? {
+            records.push(record);
+        }
+    }
+    Ok(records)
 }
 
 pub fn paid_call_count(runtime: &TestRuntime) -> io::Result<u64> {

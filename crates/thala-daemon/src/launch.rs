@@ -1,1 +1,1981 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::Child;
+#[cfg(windows)]
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use crate::platform::ProcessTreePort;
+use rusqlite::Connection;
+use thala_domain::agent::{BuildInputKind, HarnessKind, SkillSupport};
+use thala_domain::budget::LedgerKind;
+use thala_domain::facts::ClaimFacts;
+use thala_domain::job::{
+    rediscover_decision, CancelIntent, CancelReason, InputManifest, Job, JobIsolation, JobRef,
+    JobState, JobStateKind, LaunchKind, LaunchRecord, RediscoverFacts, RediscoverOutcome,
+    RuntimeRecord, TerminalRecord,
+};
+use thala_domain::plan::{Stage, StageInput, StageOutput};
+use thala_domain::projection::DoctorEntry;
+
+const RUNTIME_RECORD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Build the process argv from the selected command table and the executable resolved by bin
+/// main. The executable is kept in argv[0] so the wrapper can spawn it without PATH lookup.
+pub fn harness_launch_argv(
+    launch: &LaunchRecord,
+    table: &crate::agents::HarnessCommandTable,
+    executable: &str,
+    prompt_file: &str,
+    fake_harness: bool,
+) -> io::Result<Vec<String>> {
+    let executable = Path::new(executable);
+    if !executable.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "resolved harness executable must be absolute",
+        ));
+    }
+    let harness = match launch.agent_model.harness.as_str() {
+        "codex" => thala_domain::agent::HarnessKind::Codex,
+        "claude" => thala_domain::agent::HarnessKind::Claude,
+        "agy" => thala_domain::agent::HarnessKind::Agy,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "launch harness is unknown",
+            ));
+        }
+    };
+    let adapter = crate::agents::adapter_for(harness, fake_harness, table).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid harness command table")
+    })?;
+    let arguments = adapter
+        .launch_argv(launch, prompt_file)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut argv = Vec::with_capacity(arguments.len() + 1);
+    argv.push(executable.to_string_lossy().into_owned());
+    argv.extend(arguments);
+    Ok(argv)
+}
+
+/// Record which candidate input the daemon is launching so the wrapper can report the
+/// corresponding build-location fact without inferring it from the harness payload.
+pub fn build_input_kind(input: &InputManifest) -> BuildInputKind {
+    if input.ship_candidate_input.is_some() {
+        BuildInputKind::ShipCandidate
+    } else if input.candidate_input.is_some() {
+        BuildInputKind::CurrentCandidate
+    } else {
+        BuildInputKind::NoCandidate
+    }
+}
+
+/// Launch current Ready jobs after their durable facts, pinned inputs, and quota freshness have
+/// been rechecked. Harnesses whose quota observation is stale are returned for an async refresh.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ready_jobs(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    runtime_instance_id: &str,
+    isolation: Option<JobIsolation>,
+    discoveries: &BTreeMap<HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    wrappers: &mut Vec<Child>,
+    process_tree: &dyn ProcessTreePort,
+) -> io::Result<Vec<HarnessKind>> {
+    launch_ready_jobs_with_runtime_timeout(
+        config,
+        connection,
+        runtime_instance_id,
+        isolation,
+        discoveries,
+        doctor_entries,
+        wrappers,
+        process_tree,
+        RUNTIME_RECORD_TIMEOUT,
+    )
+}
+
+/// Variant used by daemon main to inject the grouped runtime-record deadline in test-support
+/// builds. Production callers should use `launch_ready_jobs`, which pins the ten-second value.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_ready_jobs_with_runtime_timeout(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    runtime_instance_id: &str,
+    isolation: Option<JobIsolation>,
+    discoveries: &BTreeMap<HarnessKind, thala_domain::agent::DiscoveryRecord>,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    wrappers: &mut Vec<Child>,
+    process_tree: &dyn ProcessTreePort,
+    runtime_record_timeout: Duration,
+) -> io::Result<Vec<HarnessKind>> {
+    let Some(isolation) = isolation else {
+        return Ok(Vec::new());
+    };
+    let mut refresh = BTreeSet::new();
+    let jobs = thala_store::facts::load_launchable_jobs(connection).map_err(store_io)?;
+    for job in jobs {
+        if daemon_shutdown_requested() {
+            break;
+        }
+        #[cfg(windows)]
+        if job.shell == thala_domain::job::Shell::PowerShell {
+            if let Err(error) = check_powershell_supported(config) {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("shell unsupported: {error}"),
+                });
+                continue;
+            }
+        }
+        let runtime_dir = runtime_directory(config, &job);
+        if path_exists_without_following(&runtime_dir)? {
+            continue;
+        }
+        let now = unix_now();
+        let facts = match thala_store::facts::load_claim_facts_with_runtime(
+            connection,
+            &job.claim,
+            runtime_instance_id,
+            now,
+        ) {
+            Ok(facts) => facts,
+            Err(error) => {
+                eprintln!(
+                    "launch facts unavailable for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+                continue;
+            }
+        };
+        let gate_job = job.agent_model == thala_domain::authorization::AgentModel::local_gate();
+        let harness = if gate_job {
+            None
+        } else {
+            match parse_harness(&job.agent_model.harness) {
+                Some(harness) => Some(harness),
+                None => continue,
+            }
+        };
+        let table = harness.and_then(|harness| {
+            config
+                .harness_tables
+                .iter()
+                .find(|table| table.harness == harness)
+        });
+        if let Some(table) = table {
+            let Some(discovery) = discoveries.get(&table.harness) else {
+                refresh.insert(table.harness);
+                continue;
+            };
+            if discovery_is_stale(
+                discovery.observed_unix,
+                now,
+                config.launch_quota_max_age_secs,
+            ) {
+                refresh.insert(table.harness);
+                continue;
+            }
+        }
+        if let Err(error) = launch_one(
+            config,
+            connection,
+            runtime_instance_id,
+            isolation,
+            &job,
+            &facts,
+            table,
+            doctor_entries,
+            wrappers,
+            process_tree,
+            runtime_record_timeout,
+        ) {
+            eprintln!(
+                "launch failed for {}@{}: {error}",
+                job.r#ref.job, job.r#ref.attempt
+            );
+        }
+    }
+    Ok(refresh.into_iter().collect())
+}
+
+fn daemon_shutdown_requested() -> bool {
+    #[cfg(unix)]
+    {
+        crate::platform::unix::shutdown_requested()
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::windows::shutdown_requested()
+    }
+}
+
+/// Reconcile Ready rows whose launch preparation was interrupted before the SQLite transition.
+/// This runs before ordinary dispatch so a durable launch record can never cause a second spawn.
+pub fn rediscover_ready_jobs(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    current_instance: &str,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    process_tree: &dyn ProcessTreePort,
+) -> io::Result<()> {
+    let mut statement = connection
+        .prepare(
+            "SELECT job_id, attempt, claim_id, launch_pending_seq FROM jobs WHERE state = 'ready'",
+        )
+        .map_err(store_io)?;
+    let ready_rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?.is_some(),
+            ))
+        })
+        .map_err(store_io)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store_io)?;
+    drop(statement);
+    let pending_refs = ready_rows
+        .iter()
+        .filter(|(_, _, _, pending)| *pending)
+        .map(|(job, attempt, _, _)| (job.clone(), *attempt))
+        .collect::<BTreeSet<_>>();
+    let claim_ids = ready_rows
+        .into_iter()
+        .map(|(_, _, claim, _)| claim)
+        .collect::<BTreeSet<_>>();
+
+    let mut jobs = Vec::new();
+    for claim_id in claim_ids {
+        jobs.extend(
+            thala_store::facts::load_jobs(connection, &thala_domain::ids::ClaimId::from(claim_id))
+                .map_err(store_io)?
+                .into_iter()
+                .filter(|job| matches!(job.state, JobState::Ready)),
+        );
+    }
+
+    for job in jobs {
+        let runtime_dir = runtime_directory(config, &job);
+        let launch_path = runtime_dir.join("launch.json");
+        let runtime_path = runtime_dir.join("runtime.json");
+        let job_home = Path::new(&config.paths.job_home_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let skill_mount = Path::new(&config.paths.skill_mount_root)
+            .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+        let runtime_dir_present = path_exists_without_following(&runtime_dir)?;
+        let launch_present = launch_path.is_file();
+        let job_home_present = path_exists_without_following(&job_home)?;
+        let skill_mount_present = path_exists_without_following(&skill_mount)?;
+        let pending = pending_refs.contains(&(job.r#ref.job.to_string(), job.r#ref.attempt));
+        if !pending
+            && !runtime_dir_present
+            && !launch_present
+            && !job_home_present
+            && !skill_mount_present
+        {
+            continue;
+        }
+        if !path_exists_without_following(&runtime_dir)?
+            && !launch_path.is_file()
+            && (job_home_present || skill_mount_present)
+        {
+            if let Err(error) = isolate_unlaunched(config, &job, &[&job_home, &skill_mount]) {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("launch preparation recovery isolation failed: {error}"),
+                });
+                eprintln!(
+                    "launch preparation recovery isolation failed for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+                continue;
+            }
+            thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
+            continue;
+        }
+        let launch = crate::envelope_io::read_json::<LaunchRecord>(&launch_path).ok();
+        let mut runtime = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
+            .ok()
+            .filter(|record| {
+                launch.as_ref().is_some_and(|launch| {
+                    launch.job == job.r#ref
+                        && launch.runtime_instance_id == record.envelope.runtime_instance_id
+                        && validate_runtime_identity(launch, record).is_ok()
+                }) && record.job == job.r#ref
+                    && record.resolved_agent_model == job.agent_model
+            });
+        let mut inspect = runtime
+            .as_ref()
+            .map(|record| crate::rediscover::inspect_runtime(process_tree, record));
+        let terminal_path = runtime_dir.join("terminal.json");
+        let mut nonce_process_found = if runtime.is_none() {
+            launch
+                .as_ref()
+                .and_then(|launch| process_tree.nonce_process_exists(&launch.nonce, launch))
+        } else {
+            None
+        };
+        if !job.current && runtime.is_none() && nonce_process_found == Some(true) {
+            if let Some(launch) = launch.as_ref().filter(|launch| {
+                launch.job == job.r#ref && launch.claim == job.claim && launch.stage == job.stage
+            }) {
+                let claim_facts = thala_store::facts::load_claim_facts(connection, &job.claim)
+                    .map_err(store_io)?;
+                let reason = if matches!(
+                    claim_facts.claim.closure,
+                    Some(thala_domain::closure::Closure::Reject { .. })
+                ) {
+                    CancelReason::ClaimRejected
+                } else {
+                    CancelReason::StaleAttempt
+                };
+                let intent = CancelIntent {
+                    job: job.r#ref.clone(),
+                    reason,
+                    detail: thala_domain::ids::NonEmptyString::new(
+                        "Ready wrapper belongs to a non-current job",
+                    )
+                    .expect("fixed cancellation detail is non-empty"),
+                    origin: thala_domain::decision::DecisionOrigin::Core,
+                };
+                match crate::cancel::cancel_unlaunched_by_nonce(
+                    &runtime_dir,
+                    launch,
+                    &intent,
+                    process_tree,
+                    config.kill_grace_secs,
+                ) {
+                    Ok(()) => {
+                        nonce_process_found =
+                            process_tree.nonce_process_exists(&launch.nonce, launch);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "could not stop non-current Ready wrapper for {}@{}: {error}",
+                            job.r#ref.job, job.r#ref.attempt
+                        );
+                        nonce_process_found = Some(true);
+                    }
+                }
+            }
+        }
+        let mut terminal_only_after_absence = false;
+        if runtime.is_none() && nonce_process_found == Some(false) {
+            let late_runtime = crate::envelope_io::read_json::<RuntimeRecord>(&runtime_path)
+                .ok()
+                .filter(|record| {
+                    launch.as_ref().is_some_and(|launch| {
+                        launch.job == job.r#ref
+                            && launch.runtime_instance_id == record.envelope.runtime_instance_id
+                            && validate_runtime_identity(launch, record).is_ok()
+                    }) && record.job == job.r#ref
+                        && record.resolved_agent_model == job.agent_model
+                });
+            if let Some(record) = late_runtime {
+                inspect = Some(crate::rediscover::inspect_runtime(process_tree, &record));
+                runtime = Some(record);
+                nonce_process_found = None;
+            } else {
+                let terminal = crate::envelope_io::read_json::<TerminalRecord>(&terminal_path).ok();
+                terminal_only_after_absence = terminal.as_ref().is_some_and(|terminal| {
+                    launch.as_ref().is_some_and(|launch| {
+                        terminal.job == job.r#ref
+                            && terminal.nonce == launch.nonce
+                            && terminal.runtime_instance_id == launch.runtime_instance_id
+                    })
+                });
+                if terminal_only_after_absence {
+                    // A terminal without its runtime envelope cannot be adopted, but it must
+                    // never authorize rerunning this attempt. Keep the durable preparation for Doctor.
+                    nonce_process_found = None;
+                }
+            }
+        }
+        let terminal_present = terminal_path.is_file();
+        let terminal_parseable = crate::envelope_io::read_json::<TerminalRecord>(&terminal_path)
+            .ok()
+            .is_some_and(|terminal| {
+                terminal.job == job.r#ref
+                    && runtime.as_ref().is_some_and(|record| {
+                        terminal.nonce == record.envelope.nonce
+                            && terminal.runtime_instance_id == record.envelope.runtime_instance_id
+                    })
+            });
+        let facts = RediscoverFacts {
+            job: job.r#ref.clone(),
+            sqlite_state: Some(JobStateKind::Ready),
+            runtime_dir_present,
+            launch_present,
+            runtime,
+            sqlite_envelope: None,
+            terminal_present,
+            terminal_parseable,
+            inspect,
+            nonce_process_found,
+            current_runtime_instance_id: current_instance.to_owned(),
+            cancel_requested: runtime_dir.join("cancel.json").is_file(),
+        };
+        match if terminal_only_after_absence {
+            RediscoverOutcome::KeepForDoctor
+        } else {
+            rediscover_decision(&facts)
+        } {
+            RediscoverOutcome::Adopt(envelope) => {
+                let runtime = facts
+                    .runtime
+                    .as_ref()
+                    .expect("Adopt requires a verified runtime record");
+                thala_store::write::launch_job(
+                    connection,
+                    &job.r#ref,
+                    &envelope,
+                    runtime.launched_unix,
+                )
+                .map_err(store_io)?;
+            }
+            // m3-wp7-r11-rulings (a): table 6-2 #12 applies only to a preparation without runtime.json.
+            // A runtime.json that does not validate here is kept for Doctor, never abandoned.
+            RediscoverOutcome::AbandonUnlaunched if runtime_path.exists() => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Ready launch has a runtime.json that cannot be adopted; not abandoned"
+                        .to_owned(),
+                });
+            }
+            RediscoverOutcome::AbandonUnlaunched => {
+                if let Err(error) = isolate_unlaunched_preparation(config, &job) {
+                    doctor_entries.push(DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                        claim: Some(job.claim.clone()),
+                        job: Some(job.r#ref.clone()),
+                        detail: format!("launch recovery isolation failed: {error}"),
+                    });
+                    eprintln!(
+                        "launch recovery isolation failed for {}@{}: {error}",
+                        job.r#ref.job, job.r#ref.attempt
+                    );
+                    continue;
+                }
+                thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                    .map_err(store_io)?;
+            }
+            RediscoverOutcome::KeepForDoctor => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Ready launch preparation has no safely adoptable runtime".to_owned(),
+                });
+            }
+            RediscoverOutcome::NoAction => {
+                thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                    .map_err(store_io)?;
+            }
+            RediscoverOutcome::Reattach
+            | RediscoverOutcome::Harvestable
+            | RediscoverOutcome::ExitedWithoutTerminal
+            | RediscoverOutcome::ConfirmedAbsent => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: "Ready launch preparation produced an inconsistent rediscovery state"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn isolate_unlaunched_preparation(
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+) -> io::Result<()> {
+    let runtime_dir = runtime_directory(config, job);
+    let job_home = Path::new(&config.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let skill_mount = Path::new(&config.paths.skill_mount_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_one(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    runtime_instance_id: &str,
+    isolation: JobIsolation,
+    job: &Job,
+    initial_facts: &ClaimFacts,
+    table: Option<&crate::agents::HarnessCommandTable>,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    wrappers: &mut Vec<Child>,
+    process_tree: &dyn ProcessTreePort,
+    runtime_record_timeout: Duration,
+) -> io::Result<()> {
+    let runtime_dir = runtime_directory(config, job);
+    let job_home = Path::new(&config.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let skill_mount = Path::new(&config.paths.skill_mount_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    if path_exists_without_following(&job_home)? || path_exists_without_following(&skill_mount)? {
+        return Ok(());
+    }
+    let result = launch_one_inner(
+        config,
+        connection,
+        runtime_instance_id,
+        isolation,
+        job,
+        initial_facts,
+        table,
+        doctor_entries,
+        wrappers,
+        process_tree,
+        runtime_record_timeout,
+    );
+    if result.is_err() && !runtime_dir.join("launch.json").exists() {
+        match isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount]) {
+            Ok(()) => {
+                let _ = thala_store::write::clear_launch_pending(connection, &job.r#ref);
+            }
+            Err(error) => {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("launch recovery isolation failed: {error}"),
+                });
+                eprintln!(
+                    "launch recovery isolation failed for {}@{}: {error}",
+                    job.r#ref.job, job.r#ref.attempt
+                );
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_one_inner(
+    config: &crate::config::DaemonConfig,
+    connection: &Connection,
+    runtime_instance_id: &str,
+    isolation: JobIsolation,
+    job: &Job,
+    initial_facts: &ClaimFacts,
+    table: Option<&crate::agents::HarnessCommandTable>,
+    doctor_entries: &mut Vec<DoctorEntry>,
+    wrappers: &mut Vec<Child>,
+    process_tree: &dyn ProcessTreePort,
+    runtime_record_timeout: Duration,
+) -> io::Result<()> {
+    let resolved_stage = thala_domain::next_step::stage_for_ready_job(initial_facts, &job.stage)
+        .ok_or_else(|| invalid_data("Ready job has no matching stage"))?;
+    let stage = &resolved_stage;
+    let gate_kind = if job.agent_model == thala_domain::authorization::AgentModel::local_gate() {
+        Some(gate_launch_kind(initial_facts, stage)?)
+    } else {
+        None
+    };
+    let gate_job = gate_kind.is_some();
+    let skills =
+        thala_store::facts::load_skill_list_by_digest(connection, &job.input.skill_list_digest)
+            .map_err(store_io)?;
+    let slot_usage = thala_store::facts::load_slot_usage(connection).map_err(store_io)?;
+    let latest_authorization = initial_facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&initial_facts.authorization);
+    let support = table.map_or(SkillSupport::MaterializedDirectory, |table| {
+        table.skill_support
+    });
+    let dispatch_enabled = match table {
+        Some(table) => table.dispatch_enabled,
+        None => true,
+    };
+    let usage_reporting = match table {
+        Some(table) => table.skill_usage_reporting,
+        None => true,
+    };
+    let reservation_open = reservation_is_open(initial_facts, job);
+    let initial_recheck = thala_domain::agent::launch_recheck_for(
+        job,
+        initial_facts,
+        reservation_open,
+        skills.is_some(),
+        support,
+        isolation,
+        dispatch_enabled,
+        usage_reporting,
+        unix_now(),
+    );
+    if let Err(refusals) = initial_recheck.may_launch() {
+        thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
+            .map_err(store_io)?;
+        return Ok(());
+    }
+    let needs_worktree = stage_needs_worktree(job, stage);
+    if !thala_domain::job::launch_capacity_ok(
+        &slot_usage,
+        job,
+        needs_worktree,
+        false,
+        latest_authorization,
+        config.worktree_capacity,
+    ) {
+        return Ok(());
+    }
+    if needs_worktree {
+        let intent = thala_domain::worktree::worktree_intent_for(
+            &job.r#ref,
+            stage,
+            &job.claim,
+            job.input.ship_candidate_input.as_ref(),
+            &config.paths.worktree_root,
+        );
+        // m3-wp7-r9-rulings（縱深防禦）：建立任何 per-job 目錄或 worktree 之前先驗證路徑。不安全時
+        // job 維持 Ready、不 spawn、不呼叫 begin_launch，只寫 doctor；回 Ok 而非 Err，不產生每 tick 的
+        // launch failed 日誌，也不做隔離搬移（否則下一 tick 會再次進入準備流程）。
+        if let Some(detail) = unsafe_worktree_path_detail(&config.paths.worktree_root, &intent.path)
+        {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::WorktreeAddFailed,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail,
+            });
+            return Ok(());
+        }
+    }
+    let skill_list = skills.expect("successful launch recheck requires the pinned skill list");
+    let runtime_dir = runtime_directory(config, job);
+    let job_home = Path::new(&config.paths.job_home_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let skill_mount = Path::new(&config.paths.skill_mount_root)
+        .join(format!("{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let owner = if isolation == JobIsolation::UidSeparated {
+        config.persona_uids.get(&job.persona).copied()
+    } else {
+        None
+    };
+    if isolation == JobIsolation::UidSeparated && owner.is_none() {
+        return Err(invalid_data(
+            "persona UID/GID is missing for UID-separated launch",
+        ));
+    }
+    let runtime_owner = if isolation == JobIsolation::UidSeparated {
+        config.core_uid
+    } else {
+        None
+    };
+    if isolation == JobIsolation::UidSeparated && runtime_owner.is_none() {
+        return Err(invalid_data("core_uid is missing for UID-separated launch"));
+    }
+    fs::create_dir_all(&config.paths.runtime_root)?;
+    fs::create_dir_all(&config.paths.job_home_root)?;
+    fs::create_dir_all(&config.paths.skill_mount_root)?;
+    create_owned_directory(&runtime_dir, runtime_owner, true)?;
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterRuntimeDirCreated);
+    if let Err(error) = create_owned_directory(&job_home, owner, false) {
+        isolate_unlaunched(config, job, &[&runtime_dir])?;
+        return Err(error);
+    }
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterJobHomeCreated);
+
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+    let mut checkout_baseline_digest = None;
+    let mut launch_commit = None;
+    let mut worktree_path = None;
+    let mut worktrees_before = BTreeSet::new();
+    if needs_worktree {
+        let git = thala_git::cli::GitCli::open(PathBuf::from(&config.repo_dir))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        worktrees_before = git
+            .worktree_list()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .into_iter()
+            .map(|record| record.path)
+            .collect();
+        let checkout = checkout_for_job(initial_facts, job)?;
+        let ship_candidate = job.input.ship_candidate_input.as_ref();
+        let intent = thala_domain::worktree::worktree_intent_for(
+            &job.r#ref,
+            stage,
+            &job.claim,
+            ship_candidate,
+            &config.paths.worktree_root,
+        );
+        let baseline = crate::worktree::ensure_worktree_created(
+            config,
+            connection,
+            job,
+            &intent,
+            &checkout,
+            isolation,
+            &mut diagnostics,
+            &mut doctor,
+        )?;
+        if !diagnostics.is_empty() || !doctor.is_empty() {
+            doctor_entries.extend(doctor);
+            isolate_unlaunched(config, job, &[&runtime_dir, &job_home])?;
+            return Ok(());
+        }
+        checkout_baseline_digest = baseline;
+        worktree_path = Some(intent.path);
+        launch_commit = git
+            .head_commit(Path::new(worktree_path.as_deref().unwrap()))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+    }
+
+    let receipt = match crate::skills::materialize_skills(
+        Path::new(&config.paths.skill_cache_root),
+        Path::new(&config.paths.skills_root),
+        &skill_mount,
+        job.r#ref.clone(),
+        &skill_list,
+    ) {
+        Ok(receipt) if receipt.all_match => receipt,
+        Ok(_) | Err(_) => {
+            thala_store::write::record_launch_refusals(
+                connection,
+                &job.r#ref,
+                &[thala_domain::job::LaunchRefusal::PinnedSnapshotMissing],
+            )
+            .map_err(store_io)?;
+            isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+            return Ok(());
+        }
+    };
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSkillsMaterialized);
+    if let Some(table) = table {
+        let credential_doctor = crate::skills::copy_credentials(
+            Path::new(&config.paths.credential_source_home),
+            &job_home,
+            &table.credential_files,
+            job.r#ref.clone(),
+            owner,
+        )?;
+        doctor_entries.extend(credential_doctor);
+    }
+    let nonce = random_nonce()?;
+    let prompt_path = runtime_dir.join("prompt.md");
+    if !gate_job {
+        let payload_path = absolute_path(&job_home)?.join("payload.json");
+        let prompt = build_prompt(initial_facts, stage, &payload_path);
+        write_private_file(&prompt_path, prompt.as_bytes(), runtime_owner)?;
+    }
+    let shell_program = shell_program(config, job.shell)?;
+    // Path and environment text are computed once so the harness argv (which substitutes the job
+    // home, skill mount and worktree) and the LaunchRecord carry identical values.
+    let job_home_text = launch_record_path_text(&job_home)?;
+    let skill_mount_text = launch_record_path_text(&skill_mount)?;
+    let worktree_path_text = worktree_path
+        .as_deref()
+        .map(|path| launch_record_path_text(Path::new(path)))
+        .transpose()?;
+    let launch_env = job_launch_environment(&config.inherited_env);
+    let kind = gate_kind.unwrap_or(LaunchKind::Harness);
+    let fake_harness = table.is_some_and(|table| {
+        config
+            .inherited_env
+            .get("THALA_FAKE_AS")
+            .is_some_and(|value| value == harness_name(table.harness))
+    });
+    let argv = match (&kind, table) {
+        (LaunchKind::Harness, Some(table)) => {
+            let configured = config
+                .harness_executables
+                .get(&table.harness)
+                .ok_or_else(|| invalid_data("resolved harness executable is missing"))?;
+            let executable = launch_record_path_text(Path::new(configured))?;
+            harness_launch_argv(
+                &LaunchRecord {
+                    format_version: 1,
+                    job: job.r#ref.clone(),
+                    claim: job.claim.clone(),
+                    stage: job.stage.clone(),
+                    persona: job.persona,
+                    kind: kind.clone(),
+                    agent_model: job.agent_model.clone(),
+                    shell: job.shell,
+                    shell_program: shell_program.clone(),
+                    stage_contract_digest: job.stage_contract_digest,
+                    input_manifest_digest: job.input.digest(),
+                    skill_list_digest: job.input.skill_list_digest,
+                    materialized_skills: receipt.skills.clone(),
+                    skill_mount: skill_mount_text.clone(),
+                    runtime_instance_id: runtime_instance_id.to_owned(),
+                    nonce: nonce.clone(),
+                    isolation,
+                    worktree_path: worktree_path_text.clone(),
+                    job_home: job_home_text.clone(),
+                    argv: table.launch_argv.clone(),
+                    env: launch_env.clone(),
+                    uid_gid: owner,
+                    timeout_secs: config
+                        .job_timeout_secs
+                        .get(&job.persona)
+                        .copied()
+                        .unwrap_or(3600),
+                    launch_commit: launch_commit.clone(),
+                    worktrees_before: worktrees_before.clone(),
+                    seed_digests: job.input.seed_inputs.clone(),
+                    checkout_baseline_digest,
+                    build_input: Some(build_input_kind(&job.input)),
+                },
+                table,
+                &executable,
+                &prompt_path.to_string_lossy(),
+                fake_harness,
+            )?
+        }
+        (LaunchKind::Gate { .. }, _) => Vec::new(),
+        _ => return Err(invalid_data("harness launch has no command table")),
+    };
+    let launch = LaunchRecord {
+        format_version: 1,
+        job: job.r#ref.clone(),
+        claim: job.claim.clone(),
+        stage: job.stage.clone(),
+        persona: job.persona,
+        kind,
+        agent_model: job.agent_model.clone(),
+        shell: job.shell,
+        shell_program,
+        stage_contract_digest: job.stage_contract_digest,
+        input_manifest_digest: job.input.digest(),
+        skill_list_digest: job.input.skill_list_digest,
+        materialized_skills: receipt.skills,
+        skill_mount: skill_mount_text,
+        runtime_instance_id: runtime_instance_id.to_owned(),
+        nonce,
+        isolation,
+        worktree_path: worktree_path_text,
+        job_home: job_home_text,
+        argv,
+        env: launch_env,
+        uid_gid: owner,
+        timeout_secs: if gate_job {
+            config.gate_timeout_secs
+        } else {
+            config
+                .job_timeout_secs
+                .get(&job.persona)
+                .copied()
+                .unwrap_or(3600)
+        },
+        launch_commit,
+        worktrees_before,
+        seed_digests: job.input.seed_inputs.clone(),
+        checkout_baseline_digest,
+        build_input: Some(build_input_kind(&job.input)),
+    };
+    let refreshed_facts = thala_store::facts::load_claim_facts_with_runtime(
+        connection,
+        &job.claim,
+        runtime_instance_id,
+        unix_now(),
+    )
+    .map_err(store_io)?;
+    let Some(refreshed_job) = refreshed_facts
+        .jobs
+        .iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+    else {
+        thala_store::write::record_launch_refusals(
+            connection,
+            &job.r#ref,
+            &[thala_domain::job::LaunchRefusal::JobNotCurrent],
+        )
+        .map_err(store_io)?;
+        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        return Ok(());
+    };
+    let refreshed_recheck = thala_domain::agent::launch_recheck_for(
+        refreshed_job,
+        &refreshed_facts,
+        reservation_is_open(&refreshed_facts, job),
+        receipt.all_match,
+        support,
+        isolation,
+        dispatch_enabled,
+        usage_reporting,
+        unix_now(),
+    );
+    if let Err(refusals) = refreshed_recheck.may_launch() {
+        thala_store::write::record_launch_refusals(connection, &job.r#ref, &refusals)
+            .map_err(store_io)?;
+        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        return Ok(());
+    }
+    if !thala_store::write::begin_launch(connection, &job.r#ref, isolation).map_err(store_io)? {
+        isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+        return Ok(());
+    }
+    crate::crash_point::crash_point(
+        crate::crash_point::CrashPoint::LaunchAfterLaunchPendingRecorded,
+    );
+    let config_path = runtime_dir.join("daemon-config.json");
+    write_private_json(&config_path, config, runtime_owner)?;
+    let launch_path = runtime_dir.join("launch.json");
+    write_private_json(&launch_path, &launch, runtime_owner)?;
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterLaunchJson);
+
+    let mut child = match process_tree.spawn_wrapper(
+        &launch_path.to_string_lossy(),
+        &config_path.to_string_lossy(),
+        &launch,
+    ) {
+        Ok(child) => child,
+        Err(error) => {
+            isolate_unlaunched(config, job, &[&runtime_dir, &job_home, &skill_mount])?;
+            thala_store::write::clear_launch_pending(connection, &job.r#ref).map_err(store_io)?;
+            return Err(io::Error::other(error.to_string()));
+        }
+    };
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSpawn);
+    let runtime_result = wait_for_spawned_wrapper_runtime(
+        &mut child,
+        &runtime_dir.join("runtime.json"),
+        runtime_record_timeout,
+    );
+    wrappers.push(child);
+    let runtime = match runtime_result {
+        Ok(runtime) => runtime,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            match process_tree.nonce_process_exists(&launch.nonce, &launch) {
+                Some(false) => {
+                    let late_runtime = crate::envelope_io::read_json::<RuntimeRecord>(
+                        runtime_dir.join("runtime.json"),
+                    )
+                    .ok()
+                    .filter(|record| {
+                        record.job == job.r#ref
+                            && record.resolved_agent_model == job.agent_model
+                            && validate_runtime_identity(&launch, record).is_ok()
+                    });
+                    if let Some(runtime) = late_runtime {
+                        thala_store::write::launch_job(
+                            connection,
+                            &job.r#ref,
+                            &runtime.envelope,
+                            runtime.launched_unix,
+                        )
+                        .map_err(store_io)?;
+                    } else {
+                        let terminal = crate::envelope_io::read_json::<TerminalRecord>(
+                            runtime_dir.join("terminal.json"),
+                        )
+                        .ok()
+                        .is_some_and(|terminal| {
+                            terminal.job == launch.job
+                                && terminal.nonce == launch.nonce
+                                && terminal.runtime_instance_id == launch.runtime_instance_id
+                        });
+                        if terminal {
+                            doctor_entries.push(DoctorEntry {
+                                kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                                claim: Some(job.claim.clone()),
+                                job: Some(job.r#ref.clone()),
+                                detail: "terminal appeared without a matching runtime record after timeout"
+                                    .to_owned(),
+                            });
+                        } else if let Err(isolation_error) = isolate_unlaunched(
+                            config,
+                            job,
+                            &[&runtime_dir, &job_home, &skill_mount],
+                        ) {
+                            doctor_entries.push(DoctorEntry {
+                                kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                                claim: Some(job.claim.clone()),
+                                job: Some(job.r#ref.clone()),
+                                detail: format!(
+                                    "launch timeout recovery isolation failed: {isolation_error}"
+                                ),
+                            });
+                            eprintln!(
+                                "launch timeout recovery isolation failed for {}@{}: {isolation_error}",
+                                job.r#ref.job, job.r#ref.attempt
+                            );
+                        } else {
+                            thala_store::write::clear_launch_pending(connection, &job.r#ref)
+                                .map_err(store_io)?;
+                        }
+                    }
+                }
+                Some(true) | None => {
+                    eprintln!(
+                        "JobUndetermined {}@{}: runtime.json timeout; launch remains pending",
+                        job.r#ref.job, job.r#ref.attempt
+                    );
+                    doctor_entries.push(DoctorEntry {
+                        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+                        claim: Some(job.claim.clone()),
+                        job: Some(job.r#ref.clone()),
+                        detail: "runtime.json timed out and nonce scan could not confirm absence"
+                            .to_owned(),
+                    });
+                }
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    crate::crash_point::crash_point(
+        crate::crash_point::CrashPoint::LaunchAfterRuntimeObservedBeforeSqlite,
+    );
+    validate_runtime_identity(&launch, &runtime)?;
+    thala_store::write::launch_job(
+        connection,
+        &job.r#ref,
+        &runtime.envelope,
+        runtime.launched_unix,
+    )
+    .map_err(store_io)?;
+    crate::crash_point::crash_point(crate::crash_point::CrashPoint::LaunchAfterSqliteLaunch);
+    Ok(())
+}
+
+/// m3-wp7-r9-rulings：claim 與 job id 必須是安全的單一路徑元件，只含 ASCII 英數字與 `.`、`_`、`-`，
+/// 不以 `.` 開頭，長度 1～128 bytes。
+fn is_safe_path_component(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// 比對 worktree root 的一個 component。Windows 不分大小寫；`Path::components` 已把 `/` 與 `\`
+/// 視為同一分隔符。
+fn same_path_component(path: Component<'_>, root: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        path.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&root.as_os_str().to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        path == root
+    }
+}
+
+/// 組好的 worktree 路徑必須是 `<worktree_root>/<claim>/<job>/<attempt>`：root 之後恰為三個一般
+/// 路徑元件，且三者皆為安全的單一路徑元件。路徑安全時回 `None`；否則回 doctor 的 detail。
+fn unsafe_worktree_path_detail(worktree_root: &str, worktree_path: &str) -> Option<String> {
+    let mut path_components = Path::new(worktree_path).components();
+    let below_root = Path::new(worktree_root).components().all(|root_component| {
+        path_components
+            .next()
+            .is_some_and(|component| same_path_component(component, root_component))
+    });
+    if !below_root {
+        return Some(format!(
+            "unsafe claim or job id: worktree path {worktree_path:?} is not below the worktree root {worktree_root:?}"
+        ));
+    }
+    let below: Vec<Component<'_>> = path_components.collect();
+    let [claim, job, attempt] = below.as_slice() else {
+        return Some(format!(
+            "unsafe claim or job id: worktree path {worktree_path:?} does not end in exactly three components <claim>/<job>/<attempt>"
+        ));
+    };
+    for (role, component) in [("claim", claim), ("job", job), ("attempt", attempt)] {
+        let safe = matches!(
+            component,
+            Component::Normal(name) if name.to_str().is_some_and(is_safe_path_component)
+        );
+        if !safe {
+            return Some(format!(
+                "unsafe {role} id {:?}: must be one safe path component (ASCII letters, digits, '.', '_', '-'; no leading '.'; 1 to 128 bytes)",
+                component.as_os_str()
+            ));
+        }
+    }
+    None
+}
+
+fn stage_needs_worktree(job: &Job, stage: &Stage) -> bool {
+    job.input.expected_build.is_some()
+        || stage.inputs.iter().any(|input| {
+            matches!(
+                input,
+                StageInput::CurrentCandidate | StageInput::ShipCandidate
+            )
+        })
+        || matches!(
+            job.persona,
+            thala_domain::persona::Persona::Builder | thala_domain::persona::Persona::Reviewer
+        )
+}
+
+fn gate_launch_kind(facts: &ClaimFacts, stage: &Stage) -> io::Result<LaunchKind> {
+    let gate_id = stage
+        .outputs
+        .iter()
+        .find_map(|output| match output {
+            StageOutput::Evidence { gate } => Some(gate),
+            _ => None,
+        })
+        .ok_or_else(|| invalid_data("gate stage has no evidence gate output"))?;
+    let pin = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.gate_pins.iter().find(|pin| &pin.gate == gate_id))
+        .ok_or_else(|| invalid_data("gate stage has no plan pin"))?;
+    let gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == pin.gate && gate.revision == pin.revision)
+        .ok_or_else(|| invalid_data("pinned gate is missing from store facts"))?;
+    let runner = gate
+        .required_environment
+        .lines()
+        .find_map(|line| match line.trim() {
+            "runner=cargo-test" => Some(thala_domain::agent::GateRunnerKind::CargoTest),
+            "runner=worktree-exec" => Some(thala_domain::agent::GateRunnerKind::WorktreeExec),
+            _ => None,
+        });
+    Ok(LaunchKind::Gate {
+        gate: gate.identity(),
+        command: gate.how_to_execute.clone(),
+        required_environment: gate.required_environment.clone(),
+        runner,
+    })
+}
+
+fn checkout_for_job(facts: &ClaimFacts, job: &Job) -> io::Result<thala_domain::ids::CommitId> {
+    if let Some(candidate_id) = &job.input.candidate_input {
+        let reference = facts
+            .candidate_refs
+            .iter()
+            .find(|reference| {
+                &reference.candidate == candidate_id && reference.recycled_by.is_none()
+            })
+            .ok_or_else(|| invalid_data("candidate input has no live ref"))?;
+        return Ok(thala_domain::ids::CommitId::from(
+            reference.ref_name.clone(),
+        ));
+    }
+    Ok(facts.merge_queue.current_tip.clone())
+}
+
+fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {
+    facts
+        .ledger
+        .iter()
+        .filter(|entry| entry.reservation == job.reservation)
+        .max_by_key(|entry| entry.seq)
+        .is_some_and(|entry| entry.kind == LedgerKind::Reserve)
+}
+
+fn build_prompt(facts: &ClaimFacts, stage: &Stage, payload_path: &Path) -> String {
+    let mut prompt = String::from("# Required skills\n");
+    if stage.required_skill_names.is_empty() {
+        prompt.push_str("無\n");
+    } else {
+        prompt.push_str("開始前請載入以下 required skills：\n");
+        for name in &stage.required_skill_names {
+            prompt.push_str("- ");
+            prompt.push_str(name);
+            prompt.push('\n');
+        }
+    }
+
+    prompt.push_str("\n# Goal\n");
+    prompt.push_str(&facts.spec.goal);
+    prompt.push_str("\n\n# Scope\n");
+    prompt.push_str(&facts.spec.scope);
+
+    prompt.push_str("\n\n# Constraints\n");
+    if facts.spec.constraints.is_empty() {
+        prompt.push('無');
+    } else {
+        for constraint in &facts.spec.constraints {
+            prompt.push_str("- ");
+            prompt.push_str(constraint);
+            prompt.push('\n');
+        }
+    }
+
+    prompt.push_str("\n# Acceptance criteria\n");
+    if facts.spec.acceptance_criteria.is_empty() {
+        prompt.push('無');
+    } else {
+        for criterion in &facts.spec.acceptance_criteria {
+            prompt.push_str("- ");
+            prompt.push_str(&criterion.statement);
+            prompt.push('\n');
+        }
+    }
+
+    prompt.push_str("\n# Stage\npersona: ");
+    prompt.push_str(match stage.persona {
+        thala_domain::persona::Persona::Planner => "planner",
+        thala_domain::persona::Persona::Builder => "builder",
+        thala_domain::persona::Persona::Reviewer => "reviewer",
+    });
+    prompt.push_str("\nstage: ");
+    prompt.push_str(stage.id.as_ref());
+
+    prompt.push_str("\n\n# Output\n請將結果寫入 `");
+    prompt.push_str(&payload_path.to_string_lossy());
+    prompt.push_str("`。\n");
+    prompt
+}
+
+fn absolute_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "payload path has no file name")
+        })?;
+        Ok(parent.canonicalize()?.join(file_name))
+    }
+}
+
+/// Path text for a LaunchRecord field. Windows uses the canonical display form (the verbatim `\\?\`
+/// prefix removed) to match the WP6 rulings; other platforms keep the path text unchanged.
+fn launch_record_path_text(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        crate::config::canonical_windows_path_for_display(path)
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// Canonical text of a configured program. Windows uses the display form; other platforms keep the
+/// `fs::canonicalize` result they produced before.
+fn canonical_program_text(path: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        // Canonicalize first so a missing program still fails with NotFound.
+        let canonical = fs::canonicalize(path)?;
+        crate::config::canonical_windows_path_for_display(&canonical)
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::canonicalize(path).map(|path| path.to_string_lossy().into_owned())
+    }
+}
+
+/// Environment carried in LaunchRecord.env. On Windows the non-THALA reserved keys (PATH, SystemRoot,
+/// TEMP, machine keys, ...) are removed: the wrapper derives them from DaemonConfig.inherited_env and
+/// rejects reserved keys that arrive in launch.env (m3-wp6-r3-rulings (b), m3-wp6-r4-rulings-2 (b)).
+/// THALA_* keys stay, so the wrapper still rejects them on every platform.
+fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    environment_without(inherited_env, platform_reserved_environment_key)
+}
+
+/// Environment of the wrapper process itself (m3-wp7-r10-rulings): `inherited_env` with `launch.env`
+/// laid over it, so `launch.env` keys win. The wrapper is spawned with `env_clear`, so without the
+/// inherited machine keys (PATH, SystemRoot, TEMP, ...) it cannot run programs by name. The job's own
+/// environment is built by the wrapper from `launch.env` and its derived keys
+/// (`wrapper::job_environment_values`), not from this merge.
+///
+/// On Windows names compare case-insensitively, so an overlaid key replaces an inherited key of any
+/// spelling and the merged map never holds two spellings of one name.
+pub fn wrapper_process_environment(
+    inherited_env: &BTreeMap<String, String>,
+    launch_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut environment = inherited_env.clone();
+    for (key, value) in launch_env {
+        #[cfg(windows)]
+        environment.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        environment.insert(key.clone(), value.clone());
+    }
+    environment
+}
+
+fn environment_without(
+    environment: &BTreeMap<String, String>,
+    reserved: impl Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    environment
+        .iter()
+        .filter(|(key, _)| !reserved(key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+#[cfg(windows)]
+fn platform_reserved_environment_key(key: &str) -> bool {
+    !key.to_ascii_lowercase().starts_with("thala_")
+        && crate::wrapper::is_windows_reserved_environment_key(key)
+}
+
+#[cfg(not(windows))]
+fn platform_reserved_environment_key(_key: &str) -> bool {
+    false
+}
+
+fn shell_program(
+    config: &crate::config::DaemonConfig,
+    shell: thala_domain::job::Shell,
+) -> io::Result<String> {
+    match shell {
+        thala_domain::job::Shell::PowerShell => {
+            resolve_configured_program(&config.powershell_bin, config)
+        }
+        thala_domain::job::Shell::Bash => resolve_configured_program("bash", config),
+    }
+}
+
+/// Process-wide memo of PowerShell version probes. The probe is a blocking child process of about
+/// a second, and launch ticks run it for every PowerShell job; the answer for a resolved program
+/// does not change while the daemon runs, so the first outcome, success or failure, is kept.
+#[cfg(windows)]
+static POWERSHELL_PROBES: PowerShellProbeCache = PowerShellProbeCache::new();
+
+/// A probe outcome. Errors are kept as kind and message, which is all the doctor entry reads, so a
+/// cached failure reports exactly as the first one did.
+#[cfg(any(windows, test))]
+type PowerShellProbeOutcome = Result<(), (io::ErrorKind, String)>;
+
+/// Memoizes one probe outcome per resolved program path.
+#[cfg(any(windows, test))]
+struct PowerShellProbeCache {
+    outcomes: std::sync::Mutex<BTreeMap<String, PowerShellProbeOutcome>>,
+}
+
+#[cfg(any(windows, test))]
+impl PowerShellProbeCache {
+    const fn new() -> Self {
+        Self {
+            outcomes: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Returns the outcome memoized for `program`, running `probe` only when there is none yet.
+    /// The lock is held while `probe` runs, so a concurrent caller waits for that one probe.
+    fn check(&self, program: &str, probe: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut outcomes = self
+            .outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(outcome) = outcomes.get(program) {
+            return outcome
+                .clone()
+                .map_err(|(kind, message)| io::Error::new(kind, message));
+        }
+        let outcome = probe().map_err(|error| (error.kind(), error.to_string()));
+        let result = outcome
+            .clone()
+            .map_err(|(kind, message)| io::Error::new(kind, message));
+        outcomes.insert(program.to_owned(), outcome);
+        result
+    }
+}
+
+#[cfg(windows)]
+fn check_powershell_supported(config: &crate::config::DaemonConfig) -> io::Result<()> {
+    let program = shell_program(config, thala_domain::job::Shell::PowerShell)?;
+    POWERSHELL_PROBES.check(&program, || probe_powershell_version(&program, config))
+}
+
+#[cfg(windows)]
+fn probe_powershell_version(program: &str, config: &crate::config::DaemonConfig) -> io::Result<()> {
+    let output = Command::new(program)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$PSVersionTable.PSVersion.ToString()",
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "PowerShell version query failed for {} with {}; stdout: {}; stderr: {}",
+                program,
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    crate::wrapper::powershell_gate_supported(&version)
+        .map_err(|message| io::Error::new(io::ErrorKind::Unsupported, message))
+}
+
+fn resolve_configured_program(
+    program: &str,
+    config: &crate::config::DaemonConfig,
+) -> io::Result<String> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return canonical_program_text(path);
+    }
+    let search = config
+        .inherited_env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or_default();
+    for directory in std::env::split_paths(search) {
+        let candidate = directory.join(program);
+        if candidate.is_file() {
+            return canonical_program_text(&candidate);
+        }
+        #[cfg(windows)]
+        for extension in [".exe", ".cmd", ".bat"] {
+            let candidate = directory.join(format!("{program}{extension}"));
+            if candidate.is_file() {
+                return canonical_program_text(&candidate);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("configured executable was not found on inherited PATH: {program}"),
+    ))
+}
+
+fn parse_harness(harness: &str) -> Option<HarnessKind> {
+    match harness {
+        "codex" => Some(HarnessKind::Codex),
+        "claude" => Some(HarnessKind::Claude),
+        "agy" => Some(HarnessKind::Agy),
+        _ => None,
+    }
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+    }
+}
+
+fn runtime_directory(config: &crate::config::DaemonConfig, job: &Job) -> PathBuf {
+    Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+}
+
+/// Diagnostic sink for the wrapper process's own stderr, inside the runtime directory.
+/// It is written only for operators and is never read back as authority.
+pub const WRAPPER_STDERR_LOG: &str = "wrapper.stderr.log";
+
+/// Opens `<runtime_dir>/wrapper.stderr.log` in append mode for one wrapper spawn, creating it if
+/// absent. `launch_path` is the `<runtime_dir>/launch.json` path every spawn already receives.
+pub fn open_wrapper_stderr_log(launch_path: &Path) -> io::Result<fs::File> {
+    let runtime_dir = launch_path
+        .parent()
+        .ok_or_else(|| invalid_data("launch path has no runtime directory"))?;
+    crate::envelope_io::append_log(runtime_dir.join(WRAPPER_STDERR_LOG))
+}
+
+fn random_nonce() -> io::Result<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn path_exists_without_following(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn create_owned_directory(path: &Path, owner: Option<(u32, u32)>, runtime: bool) -> io::Result<()> {
+    fs::create_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some((uid, gid)) = owner {
+            crate::platform::unix::set_owner(path, uid, gid)?;
+        }
+        let mode = if runtime && owner.is_some() {
+            0o2750
+        } else {
+            0o700
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(windows)]
+    let _ = (owner, runtime);
+    Ok(())
+}
+
+fn write_private_json<T: serde::Serialize>(
+    path: &Path,
+    value: &T,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    crate::envelope_io::write_json_atomic(path, value)?;
+    set_private_file(path, owner)
+}
+
+fn write_private_file(path: &Path, bytes: &[u8], owner: Option<(u32, u32)>) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    set_private_file(path, owner)
+}
+
+fn set_private_file(path: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some((uid, gid)) = owner {
+            crate::platform::unix::set_owner(path, uid, gid)?;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o640))?;
+    }
+    #[cfg(windows)]
+    let _ = (path, owner);
+    Ok(())
+}
+
+fn isolate_unlaunched(
+    config: &crate::config::DaemonConfig,
+    job: &Job,
+    paths: &[&Path],
+) -> io::Result<()> {
+    isolate_paths(
+        config,
+        &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),
+        paths,
+    )
+}
+
+/// Moves a `job-*` runtime directory that has no jobs row into the isolation root, under the same
+/// unique-name rule as launch recovery. The caller has confirmed that the directory's runtime.json
+/// names no live process tree (m3-wp7-r12-rulings (c); table 6-2 #3).
+pub fn isolate_orphan_runtime_directory(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    directory: &Path,
+) -> io::Result<()> {
+    isolate_paths(
+        config,
+        &format!("runtime-orphan-{}@{}", job.job, job.attempt),
+        &[directory],
+    )
+}
+
+fn isolate_paths(
+    config: &crate::config::DaemonConfig,
+    label: &str,
+    paths: &[&Path],
+) -> io::Result<()> {
+    fs::create_dir_all(&config.paths.isolation_root)?;
+    let nonce = random_nonce()?;
+    for (index, path) in paths.iter().enumerate() {
+        if !path_exists_without_following(path)? {
+            continue;
+        }
+        let destination = Path::new(&config.paths.isolation_root)
+            .join(format!("{label}-{index}-{}-{nonce}", std::process::id()));
+        #[cfg(unix)]
+        let original_permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.file_type().is_dir() && metadata.permissions().mode() & 0o200 == 0 {
+                let original = metadata.permissions();
+                let writable = fs::Permissions::from_mode(original.mode() | 0o200);
+                fs::set_permissions(path, writable)?;
+                Some(original)
+            } else {
+                None
+            }
+        };
+        let rename = fs::rename(path, &destination);
+        #[cfg(unix)]
+        let rename = rename.inspect_err(|_| {
+            if let Some(original) = &original_permissions {
+                let _ = fs::set_permissions(path, original.clone());
+            }
+        });
+        rename?;
+        #[cfg(unix)]
+        if let Some(original) = original_permissions {
+            fs::set_permissions(destination, original)?;
+        }
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn store_io(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Wait for the wrapper's atomic runtime record. A timeout is an observation only: callers must
+/// keep the directory and process intact so rediscovery can adopt a delayed wrapper.
+pub fn wait_for_runtime_record(path: &Path, timeout: Duration) -> io::Result<RuntimeRecord> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match crate::envelope_io::read_json::<RuntimeRecord>(path) {
+            Ok(record) => return Ok(record),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "runtime record did not appear before the deadline",
+                    ));
+                }
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Wait after spawning a wrapper while leaving the caller's child handle and process untouched
+/// on timeout. The caller keeps the handle for reaping and delegates liveness to rediscovery.
+pub fn wait_for_spawned_wrapper_runtime(
+    _wrapper: &mut Child,
+    path: &Path,
+    timeout: Duration,
+) -> io::Result<RuntimeRecord> {
+    wait_for_runtime_record(path, timeout)
+}
+
+/// Reject a runtime record from a different launch before it can be adopted into SQLite.
+pub fn validate_runtime_identity(launch: &LaunchRecord, runtime: &RuntimeRecord) -> io::Result<()> {
+    if runtime.format_version != 1
+        || runtime.job != launch.job
+        || runtime.envelope.nonce != launch.nonce
+        || runtime.envelope.runtime_instance_id != launch.runtime_instance_id
+        || runtime.isolation != launch.isolation
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime record identity does not match launch.json",
+        ));
+    }
+    Ok(())
+}
+
+/// Same rule as `discovery::launch_reread_required`: a future timestamp (the wall clock
+/// moved back) or an age equal to the maximum is stale.
+fn discovery_is_stale(observed_unix: u64, now_unix: u64, max_age_secs: u64) -> bool {
+    now_unix < observed_unix || now_unix - observed_unix >= max_age_secs
+}
+
+#[cfg(test)]
+mod discovery_freshness_tests {
+    use super::discovery_is_stale;
+
+    #[test]
+    fn s11_12_launch_discovery_freshness_matches_reread_rule() {
+        assert!(!discovery_is_stale(100, 100, 1));
+        assert!(
+            discovery_is_stale(100, 101, 1),
+            "age equal to the maximum is stale"
+        );
+        assert!(
+            discovery_is_stale(100, 99, 1),
+            "a future timestamp is stale"
+        );
+        assert!(!discovery_is_stale(100, 159, 60));
+        assert!(discovery_is_stale(100, 160, 60));
+    }
+}
+
+#[cfg(test)]
+mod prompt_contract_tests {
+    use super::build_prompt;
+    use std::collections::BTreeSet;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    #[test]
+    fn s11_7_prompt_sections_follow_spec_and_required_skill_names_match_stage() {
+        let mut facts = ClaimFactsBuilder::new("claim-prompt-contract").build();
+        let stage = facts
+            .plan
+            .as_mut()
+            .expect("fixture plan")
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id.as_ref() == "build")
+            .expect("builder stage");
+        stage.required_skill_names =
+            BTreeSet::from(["openspec-workflow".to_owned(), "preflight-ci".to_owned()]);
+        let stage = stage.clone();
+
+        let payload_path = std::path::Path::new("/tmp/job-home/payload.json");
+        let prompt = build_prompt(&facts, &stage, payload_path);
+        let headings = prompt
+            .lines()
+            .filter(|line| line.starts_with("# "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            headings,
+            [
+                "# Required skills",
+                "# Goal",
+                "# Scope",
+                "# Constraints",
+                "# Acceptance criteria",
+                "# Stage",
+                "# Output",
+            ]
+        );
+
+        let required_skills = prompt
+            .split("# Required skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("required skills section");
+        let listed = required_skills
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            listed,
+            stage
+                .required_skill_names
+                .iter()
+                .map(String::as_str)
+                .collect()
+        );
+        assert!(required_skills.contains("載入"));
+        assert!(prompt.contains(facts.spec.goal.as_str()));
+        assert!(prompt.contains(facts.spec.scope.as_str()));
+        for constraint in &facts.spec.constraints {
+            assert!(prompt.contains(constraint));
+        }
+        for criterion in &facts.spec.acceptance_criteria {
+            assert!(prompt.contains(&criterion.statement));
+        }
+        assert!(prompt.contains(stage.id.as_ref()));
+        assert!(prompt.contains(&payload_path.to_string_lossy().to_string()));
+        assert!(!prompt.contains("請將結果寫入 `payload.json`"));
+
+        let mut no_required_skills = stage.clone();
+        no_required_skills.required_skill_names.clear();
+        let prompt_without_skills = build_prompt(&facts, &no_required_skills, payload_path);
+        let required_skills = prompt_without_skills
+            .split("# Required skills\n")
+            .nth(1)
+            .and_then(|section| section.split("\n# Goal").next())
+            .expect("empty required skills section");
+        assert_eq!(required_skills, "無\n");
+    }
+}
+
+#[cfg(test)]
+mod worktree_path_id_tests {
+    use super::{is_safe_path_component, unsafe_worktree_path_detail};
+    use std::path::Path;
+
+    #[test]
+    fn wp7_r9_safe_path_component_boundaries() {
+        assert!(is_safe_path_component("claim-1_a.b"));
+        assert!(is_safe_path_component("1"));
+        assert!(is_safe_path_component(&"a".repeat(128)));
+        assert!(!is_safe_path_component(""));
+        assert!(!is_safe_path_component(&"a".repeat(129)));
+        assert!(!is_safe_path_component(".hidden"));
+        assert!(!is_safe_path_component(".."));
+        assert!(!is_safe_path_component("a/b"));
+        assert!(!is_safe_path_component("a\\b"));
+        assert!(!is_safe_path_component("a b"));
+        assert!(!is_safe_path_component("a:b"));
+        assert!(!is_safe_path_component("claim\u{e9}"));
+    }
+
+    #[test]
+    fn wp7_r9_worktree_path_detail_accepts_only_root_claim_job_attempt() {
+        let built = Path::new("wt-root")
+            .join("claim-1")
+            .join("job-1")
+            .join("1")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(unsafe_worktree_path_detail("wt-root", &built), None);
+        assert_eq!(unsafe_worktree_path_detail("wt-root/", &built), None);
+
+        let outside = Path::new("other")
+            .join("claim-1")
+            .join("job-1")
+            .join("1")
+            .to_string_lossy()
+            .into_owned();
+        let detail = unsafe_worktree_path_detail("wt-root", &outside).expect("outside root");
+        assert!(detail.contains("unsafe claim or job id"), "{detail}");
+
+        // 以字串前綴比對會誤放行 `wt-rootx`；component 比對必須拒絕。
+        let sibling = Path::new("wt-rootx")
+            .join("claim-1")
+            .join("job-1")
+            .join("1")
+            .to_string_lossy()
+            .into_owned();
+        assert!(unsafe_worktree_path_detail("wt-root", &sibling).is_some());
+
+        let parent = "wt-root/../claim-1/job-1/1";
+        let detail = unsafe_worktree_path_detail("wt-root", parent).expect("parent dir");
+        assert!(detail.contains("unsafe claim or job id"), "{detail}");
+
+        let extra = "wt-root/a/claim-1/job-1/1";
+        let detail = unsafe_worktree_path_detail("wt-root", extra).expect("four components");
+        assert!(detail.contains("unsafe claim or job id"), "{detail}");
+
+        let hidden = "wt-root/.hidden/job-1/1";
+        let detail = unsafe_worktree_path_detail("wt-root", hidden).expect("leading dot");
+        assert!(detail.contains("unsafe claim id"), "{detail}");
+
+        let parent_job = "wt-root/claim-1/../1";
+        let detail = unsafe_worktree_path_detail("wt-root", parent_job).expect("parent job");
+        assert!(detail.contains("unsafe job id"), "{detail}");
+    }
+}
+
+#[cfg(test)]
+mod launch_environment_tests {
+    use super::environment_without;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn launch_environment_drops_only_the_keys_the_predicate_reserves() {
+        let inherited = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("SystemRoot".to_owned(), "C:\\Windows".to_owned()),
+            ("THALA_FAKE_AS".to_owned(), "codex".to_owned()),
+        ]);
+        let kept = environment_without(&inherited, |key| {
+            key.eq_ignore_ascii_case("path") || key.eq_ignore_ascii_case("systemroot")
+        });
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["THALA_FAKE_AS"]
+        );
+        assert_eq!(kept.get("THALA_FAKE_AS").map(String::as_str), Some("codex"));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_launch_path_tests {
+    use super::{canonical_program_text, job_launch_environment, launch_record_path_text};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn launch_paths_use_the_display_form_without_verbatim_prefix() {
+        // Compile-time manifest path: an existing file, and no runtime environment read (see the
+        // daemon environment lint in tests/lint.rs).
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let record = launch_record_path_text(&manifest).expect("launch record path");
+        assert!(!record.starts_with(r"\\?\"), "verbatim prefix in {record}");
+        let program = canonical_program_text(&manifest).expect("canonical program");
+        assert!(
+            !program.starts_with(r"\\?\"),
+            "verbatim prefix in {program}"
+        );
+    }
+
+    #[test]
+    fn windows_launch_environment_omits_keys_the_wrapper_derives() {
+        let inherited = BTreeMap::from([
+            ("PATH".to_owned(), r"C:\Windows\System32".to_owned()),
+            ("SystemRoot".to_owned(), r"C:\Windows".to_owned()),
+            ("TEMP".to_owned(), r"C:\Temp".to_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            // THALA_* stays so the wrapper keeps rejecting it, as on every platform.
+            ("THALA_UNTRUSTED".to_owned(), "1".to_owned()),
+        ]);
+        let kept = job_launch_environment(&inherited);
+        assert_eq!(
+            kept.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["GIT_CONFIG_NOSYSTEM", "THALA_UNTRUSTED"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod powershell_probe_tests {
+    use super::PowerShellProbeCache;
+    use std::cell::Cell;
+    use std::io;
+
+    #[test]
+    fn powershell_probe_runs_once_per_program_across_consecutive_checks() {
+        let cache = PowerShellProbeCache::new();
+        let runs = Cell::new(0);
+        let probe = || -> io::Result<()> {
+            runs.set(runs.get() + 1);
+            Ok(())
+        };
+        cache.check("pwsh-7", probe).unwrap();
+        cache.check("pwsh-7", probe).unwrap();
+        assert_eq!(runs.get(), 1, "the second tick must reuse the first probe");
+        cache.check("powershell-5", probe).unwrap();
+        assert_eq!(
+            runs.get(),
+            2,
+            "another resolved program is probed on its own"
+        );
+    }
+
+    #[test]
+    fn powershell_probe_failure_is_memoized_with_its_message() {
+        let cache = PowerShellProbeCache::new();
+        let runs = Cell::new(0);
+        let probe = || -> io::Result<()> {
+            runs.set(runs.get() + 1);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PowerShell 5.1 is below the gate",
+            ))
+        };
+        let first = cache.check("pwsh-old", probe).unwrap_err();
+        let second = cache.check("pwsh-old", probe).unwrap_err();
+        assert_eq!(
+            runs.get(),
+            1,
+            "a failed probe is not repeated on the next tick"
+        );
+        assert_eq!(first.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(second.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(second.to_string(), first.to_string());
+    }
+}

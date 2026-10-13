@@ -2,11 +2,12 @@
 #![allow(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -151,6 +152,67 @@ use thala_domain::job::{
 };
 
 use super::{LaunchError, ProcessTreePort};
+
+static DAEMON_SHUTDOWN_SIGNALS: AtomicU8 = AtomicU8::new(0);
+static DAEMON_READY_PATH: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+extern "C" fn daemon_shutdown_signal_handler(_signal: libc::c_int) {
+    if DAEMON_SHUTDOWN_SIGNALS.fetch_add(1, Ordering::Relaxed) > 0 {
+        let path = DAEMON_READY_PATH.load(Ordering::Relaxed);
+        if !path.is_null() {
+            // SAFETY: the CString is leaked before handler installation and
+            // unlink is async-signal-safe; no job process is touched here.
+            unsafe { libc::unlink(path) };
+        }
+        // SAFETY: _exit is async-signal-safe and the second signal must bypass
+        // ordinary shutdown after removing the stale readiness marker.
+        unsafe { libc::_exit(0) };
+    }
+}
+
+/// Register the daemon's first-signal shutdown request and second-signal fast exit.
+pub fn install_daemon_shutdown_handlers(ready_path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let ready_path = CString::new(ready_path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ready path contains NUL"))?;
+    DAEMON_READY_PATH.store(ready_path.into_raw(), Ordering::Release);
+    DAEMON_SHUTDOWN_SIGNALS.store(0, Ordering::Relaxed);
+    // SAFETY: sigaction is a plain C struct; zero initializes its optional fields
+    // before the mask, flags, and handler are assigned below.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = daemon_shutdown_signal_handler as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: action.sa_mask is a valid writable signal set.
+    if unsafe { libc::sigemptyset(&mut action.sa_mask) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: action is initialized and remains live for the syscall.
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn shutdown_requested() -> bool {
+    DAEMON_SHUTDOWN_SIGNALS.load(Ordering::Acquire) > 0
+}
+
+/// Ask the identified Core process to stop without touching job process groups.
+pub fn send_sigterm(pid: u32) -> io::Result<()> {
+    // SAFETY: kill receives the positive PID from the daemon's Core identity record.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(())
+    }
+}
 
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and does not dereference pointers.
@@ -886,10 +948,51 @@ fn process_is_wrapper(pid: u32, nonce: &str) -> io::Result<bool> {
     Ok(false)
 }
 
-struct UnixProcessTree;
+/// The daemon's Unix process-tree port. `inherited_env` is the daemon's machine environment
+/// (`DaemonConfig.inherited_env`); only `spawn_wrapper` reads it. Probe, nonce, and kill operations
+/// ignore it, so a caller that never spawns a wrapper may pass an empty map.
+struct UnixProcessTree {
+    inherited_env: BTreeMap<String, String>,
+}
 
-pub fn process_tree_port() -> impl ProcessTreePort {
-    UnixProcessTree
+pub fn process_tree_port(inherited_env: BTreeMap<String, String>) -> impl ProcessTreePort {
+    UnixProcessTree { inherited_env }
+}
+
+/// Spawns `<executable> job-wrapper ...` in a new session. The wrapper's environment is
+/// `inherited_env` with `launch.env` laid over it (m3-wp7-r10-rulings). The wrapper's own stderr is
+/// appended to `<runtime_dir>/wrapper.stderr.log` (diagnostic only; never authority).
+pub fn spawn_wrapper_with_executable(
+    executable: &Path,
+    launch_path: &str,
+    config_path: &str,
+    launch: &LaunchRecord,
+    inherited_env: &BTreeMap<String, String>,
+) -> Result<Child, LaunchError> {
+    let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
+        .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "job-wrapper",
+            "--launch",
+            launch_path,
+            "--config",
+            config_path,
+            &format!("--thala-nonce={}", launch.nonce),
+        ])
+        .env_clear()
+        .envs(crate::launch::wrapper_process_environment(
+            inherited_env,
+            &launch.env,
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_log));
+    install_session_leader(&mut command);
+    command
+        .spawn()
+        .map_err(|error| LaunchError::Spawn(error.to_string()))
 }
 
 impl ProcessTreePort for UnixProcessTree {
@@ -901,25 +1004,13 @@ impl ProcessTreePort for UnixProcessTree {
     ) -> Result<Child, LaunchError> {
         let executable =
             current_executable_path().map_err(|error| LaunchError::Platform(error.to_string()))?;
-        let mut command = Command::new(executable);
-        command
-            .args([
-                "job-wrapper",
-                "--launch",
-                launch_path,
-                "--config",
-                config_path,
-                &format!("--thala-nonce={}", launch.nonce),
-            ])
-            .env_clear()
-            .envs(&launch.env)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        install_session_leader(&mut command);
-        command
-            .spawn()
-            .map_err(|error| LaunchError::Spawn(error.to_string()))
+        spawn_wrapper_with_executable(
+            &executable,
+            launch_path,
+            config_path,
+            launch,
+            &self.inherited_env,
+        )
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {
@@ -1050,6 +1141,27 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Change the owner and mode of a file that is already open, through its descriptor. The inode and
+/// any OS lock held on it stay the same, so a lock file is re-owned rather than deleted and recreated.
+pub fn set_open_file_owner_and_mode(
+    file: &std::fs::File,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let descriptor = file.as_raw_fd();
+    // SAFETY: descriptor belongs to `file`, which outlives this call; uid and gid are scalar IDs.
+    if unsafe { libc::fchown(descriptor, uid, gid) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: descriptor belongs to `file`, which outlives this call; mode is a scalar permission value.
+    if unsafe { libc::fchmod(descriptor, mode as libc::mode_t) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

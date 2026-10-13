@@ -818,6 +818,147 @@ mod m3_wp1_selection_tests {
             prop_assert!(production.diagnostics.is_empty());
         }
     }
+
+    fn planner_stage_named(id: &str) -> Stage {
+        Stage {
+            id: StageId::from(id),
+            persona: Persona::Planner,
+            inputs: vec![StageInput::Spec],
+            outputs: vec![StageOutput::Plan],
+            required_skill_digests: BTreeSet::new(),
+            required_skill_names: BTreeSet::new(),
+        }
+    }
+
+    /// 與 `stage_for_ready_job` 採同一套 plan 無效判定（check_definitions 的 PlanMissing／PlanInvalid／PlanStale）。
+    fn plan_definitions_ok(facts: &ClaimFacts) -> bool {
+        let reconciled = reconcile_from_facts(facts);
+        !check_definitions(facts, &reconciled, None)
+            .problems
+            .iter()
+            .any(|problem| {
+                matches!(
+                    problem,
+                    DefinitionProblem::PlanMissing
+                        | DefinitionProblem::PlanInvalid
+                        | DefinitionProblem::PlanStale
+                )
+            })
+    }
+
+    #[test]
+    fn stage_for_ready_job_resolves_same_named_plan_stage() {
+        let facts = development_facts("tree-stage-same-name");
+        assert_eq!(
+            stage_for_ready_job(&facts, &StageId::from("build")),
+            Some(stage(&facts, "build"))
+        );
+        assert_eq!(
+            stage_for_ready_job(&facts, &StageId::from("review")),
+            Some(stage(&facts, "review"))
+        );
+        assert_eq!(
+            stage_for_ready_job(&facts, &StageId::from("no-such-stage")),
+            None
+        );
+    }
+
+    #[test]
+    fn stage_for_ready_job_planning_without_plan_is_bootstrap_planner() {
+        let planning = StageId::from(StageId::PLANNING);
+        let bootstrap = bootstrap_stage(planning.clone());
+        assert_eq!(bootstrap.persona, Persona::Planner);
+        assert_eq!(bootstrap.inputs, vec![StageInput::Spec]);
+        assert_eq!(bootstrap.outputs, vec![StageOutput::Plan]);
+        assert!(bootstrap.required_skill_digests.is_empty());
+        assert!(bootstrap.required_skill_names.is_empty());
+
+        let mut facts = development_facts("tree-stage-no-plan");
+        facts.plan = None;
+        assert_eq!(stage_for_ready_job(&facts, &planning), Some(bootstrap));
+        assert_eq!(stage_for_ready_job(&facts, &StageId::from("build")), None);
+    }
+
+    #[test]
+    fn stage_for_ready_job_planning_bootstraps_without_a_valid_planner() {
+        let planning = StageId::from(StageId::PLANNING);
+        let bootstrap = bootstrap_stage(planning.clone());
+
+        // development plan 沒有 planner stage。
+        let facts = development_facts("tree-stage-no-planner");
+        assert!(!facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .any(|stage| stage.persona == Persona::Planner));
+        assert_eq!(
+            stage_for_ready_job(&facts, &planning),
+            Some(bootstrap.clone())
+        );
+
+        // 非 planner 的同名 stage 不得冒充推導出的 bootstrap planner。
+        let mut facts = development_facts("tree-stage-planning-name");
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id.as_ref() == "build")
+            .unwrap()
+            .id = planning.clone();
+        assert_eq!(
+            stage_for_ready_job(&facts, &planning),
+            Some(bootstrap.clone())
+        );
+
+        // planner 存在但 plan 無效（AC 未映射）→ bootstrap；planner 本身仍以 id 解析。
+        let mut facts = development_facts("tree-stage-invalid-planner");
+        let plan = facts.plan.as_mut().unwrap();
+        plan.stages.push(planner_stage_named("plan"));
+        plan.acceptance_mapping.clear();
+        assert!(!plan_definitions_ok(&facts));
+        assert_eq!(stage_for_ready_job(&facts, &planning), Some(bootstrap));
+        assert_eq!(
+            stage_for_ready_job(&facts, &StageId::from("plan")),
+            Some(planner_stage_named("plan"))
+        );
+    }
+
+    #[test]
+    fn stage_for_ready_job_planning_yields_to_valid_planner_plan_stage() {
+        let planning = StageId::from(StageId::PLANNING);
+        let mut facts = development_facts("tree-stage-valid-planner");
+        facts
+            .plan
+            .as_mut()
+            .unwrap()
+            .stages
+            .push(planner_stage_named("plan"));
+        assert!(plan_definitions_ok(&facts));
+        assert_eq!(stage_for_ready_job(&facts, &planning), None);
+        assert_eq!(
+            stage_for_ready_job(&facts, &StageId::from("plan")),
+            Some(planner_stage_named("plan"))
+        );
+    }
+
+    #[test]
+    fn stage_for_ready_job_same_named_planner_wins_even_when_plan_is_invalid() {
+        let planning = StageId::from(StageId::PLANNING);
+        let mut facts = development_facts("tree-stage-planner-named-planning");
+        let plan = facts.plan.as_mut().unwrap();
+        plan.stages.push(planner_stage_named(StageId::PLANNING));
+        plan.acceptance_mapping.clear();
+        assert!(!plan_definitions_ok(&facts));
+        // 與 planner_stage 同一判準：推導端對無效 plan 仍以該 planner 派工，launch 必須解析到同一個 stage。
+        assert_eq!(
+            stage_for_ready_job(&facts, &planning),
+            Some(planner_stage_named(StageId::PLANNING))
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -5115,6 +5256,48 @@ fn bootstrap_stage(id: StageId) -> Stage {
         required_skill_digests: Default::default(),
         required_skill_names: Default::default(),
     }
+}
+
+/// Core 派工與 daemon launch 共用的 ReadyJob stage 解析（唯一來源；m3-wp10-r2-rulings）。
+///
+/// - plan 內有同名 stage → 該 stage（clone）。`planning` 只承認 planner（與 `planner_stage` 同一判準），
+///   否則 plan 內非 planner 的同名 stage 會冒充推導出的 bootstrap planner。
+/// - `stage_id` 為 `planning`，且 plan 缺失、無效（`check_definitions` 的 PlanMissing／PlanInvalid／
+///   PlanStale）或沒有 planner stage → `bootstrap_stage`。
+/// - 其他 → None。
+pub fn stage_for_ready_job(facts: &ClaimFacts, stage_id: &StageId) -> Option<Stage> {
+    let planning = stage_id.0 == StageId::PLANNING;
+    let is_planner = |stage: &Stage| {
+        stage.persona == Persona::Planner && stage.outputs.contains(&StageOutput::Plan)
+    };
+    if let Some(stage) = facts.plan.as_ref().and_then(|plan| {
+        plan.stages
+            .iter()
+            .find(|stage| &stage.id == stage_id && (!planning || is_planner(stage)))
+    }) {
+        return Some(stage.clone());
+    }
+    let bootstrap = planning
+        && match facts.plan.as_ref() {
+            None => true,
+            Some(plan) => {
+                !plan.stages.iter().any(is_planner) || {
+                    let reconciled = reconcile_from_facts(facts);
+                    check_definitions(facts, &reconciled, None)
+                        .problems
+                        .iter()
+                        .any(|problem| {
+                            matches!(
+                                problem,
+                                DefinitionProblem::PlanMissing
+                                    | DefinitionProblem::PlanInvalid
+                                    | DefinitionProblem::PlanStale
+                            )
+                        })
+                }
+            }
+        };
+    bootstrap.then(|| bootstrap_stage(stage_id.clone()))
 }
 
 fn builder_stage(plan: &Plan) -> Option<&Stage> {

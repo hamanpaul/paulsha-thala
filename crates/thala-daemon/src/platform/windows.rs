@@ -1,16 +1,18 @@
 #![cfg(windows)]
 #![allow(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(feature = "test-support")]
 static FAIL_NEXT_REAPER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -32,9 +34,77 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use super::windows_job;
 use super::{LaunchError, ProcessTreePort};
 
+static DAEMON_SHUTDOWN_SIGNALS: AtomicU8 = AtomicU8::new(0);
+static DAEMON_READY_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+unsafe extern "system" fn daemon_shutdown_control_handler(control_type: u32) -> i32 {
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    if control_type != CTRL_C_EVENT && control_type != CTRL_BREAK_EVENT {
+        return 0;
+    }
+    if DAEMON_SHUTDOWN_SIGNALS.fetch_add(1, Ordering::Relaxed) > 0 {
+        if let Some(path) = DAEMON_READY_PATH.get() {
+            let _ = std::fs::remove_file(path);
+        }
+        // SAFETY: ExitProcess is the required immediate second-signal path; it
+        // removes stale readiness first and does not terminate any job tree.
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) };
+    }
+    1
+}
+
+/// Register Ctrl+C and Ctrl+Break for cooperative daemon shutdown.
+pub fn install_daemon_shutdown_handler(ready_path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    DAEMON_SHUTDOWN_SIGNALS.store(0, Ordering::Relaxed);
+    DAEMON_READY_PATH
+        .set(ready_path.to_owned())
+        .map_err(|_| io::Error::other("daemon ready path was already registered"))?;
+    // SAFETY: the callback is static and remains valid for the process lifetime.
+    if unsafe { SetConsoleCtrlHandler(Some(daemon_shutdown_control_handler), 1) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn shutdown_requested() -> bool {
+    DAEMON_SHUTDOWN_SIGNALS.load(Ordering::Acquire) > 0
+}
+
+/// Signal the Core's cooperative stop file. The Core checks it between ticks.
+pub fn write_core_stop_flag(state_dir: &Path) -> io::Result<()> {
+    let path = state_dir.join("core-stop");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(b"stop"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub fn send_ctrl_break_to_process_group(process_group_id: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    // SAFETY: GenerateConsoleCtrlEvent is given the process-group ID of the
+    // daemon process created specifically for the shutdown integration test.
+    if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, process_group_id) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 const KILL_TREE_TERMINATION_EXIT_CODE: u32 = 0xE000_0001;
 
+/// How long a replacement keeps retrying while a reader holds the target open.
+const REPLACE_SHARING_RETRY_LIMIT: Duration = Duration::from_millis(500);
+
 pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -49,25 +119,44 @@ pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
         .encode_wide()
         .chain(Some(0))
         .collect::<Vec<_>>();
-    // SAFETY: both paths are NUL-terminated and remain alive for the call.
-    if unsafe {
-        MoveFileExW(
-            temporary.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    } == 0
-    {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    // A reader that holds the target without FILE_SHARE_DELETE (std::fs::read does) makes the
+    // replacement fail with a sharing error until the reader closes the file, so the daemon's
+    // periodic writes of daemon-doctor.json race the monitor's Doctor reads. MoveFileExW either
+    // replaces the file or leaves it unchanged, so a refused attempt is retried for a bounded time.
+    let deadline = Instant::now() + REPLACE_SHARING_RETRY_LIMIT;
+    loop {
+        // SAFETY: both paths are NUL-terminated and remain alive for the call.
+        if unsafe {
+            MoveFileExW(
+                temporary.as_ptr(),
+                target.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } != 0
+        {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        let sharing_refused = matches!(
+            error.raw_os_error(),
+            Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+        );
+        if !sharing_refused || Instant::now() >= deadline {
+            return Err(error);
+        }
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
-struct WindowsProcessTree;
+/// The daemon's Windows process-tree port. `inherited_env` is the daemon's machine environment
+/// (`DaemonConfig.inherited_env`); only `spawn_wrapper` reads it. Probe, nonce, and kill operations
+/// ignore it, so a caller that never spawns a wrapper may pass an empty map.
+struct WindowsProcessTree {
+    inherited_env: BTreeMap<String, String>,
+}
 
-pub fn process_tree_port() -> impl ProcessTreePort {
-    WindowsProcessTree
+pub fn process_tree_port(inherited_env: BTreeMap<String, String>) -> impl ProcessTreePort {
+    WindowsProcessTree { inherited_env }
 }
 
 /// Deterministic name includes the runtime instance, job attempt, and nonce.
@@ -183,6 +272,52 @@ pub fn reap_job_stragglers(name: &str, grace_secs: u64) -> io::Result<u32> {
     }
 }
 
+/// Spawns `<executable> job-wrapper ...` in the named Job Object for `launch`. The wrapper's
+/// environment is `inherited_env` with `launch.env` laid over it (m3-wp7-r10-rulings). The port
+/// passes the daemon's own executable; tests pass the daemon binary explicitly, as the Unix port
+/// does with `unix::spawn_wrapper_with_executable`.
+pub fn spawn_wrapper_with_executable(
+    executable: &Path,
+    launch_path: &str,
+    config_path: &str,
+    launch: &LaunchRecord,
+    inherited_env: &BTreeMap<String, String>,
+) -> Result<std::process::Child, LaunchError> {
+    let name = job_object_name(launch);
+    let job = windows_job::create_named_job_object(&name)
+        .map_err(|error| LaunchError::Platform(error.to_string()))?;
+    windows_job::make_job_object_handle_inheritable(&job)
+        .map_err(|error| LaunchError::Platform(error.to_string()))?;
+
+    let stderr_log = crate::launch::open_wrapper_stderr_log(Path::new(launch_path))
+        .map_err(|error| LaunchError::Platform(format!("wrapper stderr log: {error}")))?;
+    let mut child = Command::new(executable);
+    child
+        .args([
+            "job-wrapper",
+            "--launch",
+            launch_path,
+            "--config",
+            config_path,
+            &format!("--thala-nonce={}", launch.nonce),
+        ])
+        .env_clear()
+        .envs(crate::launch::wrapper_process_environment(
+            inherited_env,
+            &launch.env,
+        ))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_log));
+    let child = child
+        .spawn()
+        .map_err(|error| LaunchError::Spawn(error.to_string()))?;
+    windows_job::make_job_object_handle_noninheritable(&job)
+        .map_err(|error| LaunchError::Platform(error.to_string()))?;
+    drop(job);
+    Ok(child)
+}
+
 impl ProcessTreePort for WindowsProcessTree {
     fn spawn_wrapper(
         &self,
@@ -190,36 +325,15 @@ impl ProcessTreePort for WindowsProcessTree {
         config_path: &str,
         launch: &LaunchRecord,
     ) -> Result<std::process::Child, LaunchError> {
-        let name = job_object_name(launch);
-        let job = windows_job::create_named_job_object(&name)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        windows_job::make_job_object_handle_inheritable(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-
         let executable = windows_job::current_executable_path()
             .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        let mut child = Command::new(executable);
-        child
-            .args([
-                "job-wrapper",
-                "--launch",
-                launch_path,
-                "--config",
-                config_path,
-                &format!("--thala-nonce={}", launch.nonce),
-            ])
-            .env_clear()
-            .envs(&launch.env)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let child = child
-            .spawn()
-            .map_err(|error| LaunchError::Spawn(error.to_string()))?;
-        windows_job::make_job_object_handle_noninheritable(&job)
-            .map_err(|error| LaunchError::Platform(error.to_string()))?;
-        drop(job);
-        Ok(child)
+        spawn_wrapper_with_executable(
+            &executable,
+            launch_path,
+            config_path,
+            launch,
+            &self.inherited_env,
+        )
     }
 
     fn probe(&self, runtime: &RuntimeRecord) -> ProcessFacts {

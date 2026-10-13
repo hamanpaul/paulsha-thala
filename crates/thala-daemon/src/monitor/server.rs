@@ -23,6 +23,9 @@ const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Longest single sleep while a subscription waits for events. The stop flag is observed between
+/// slices, so a long injected poll interval cannot delay shutdown (m3-wp7-r12-rulings (b)).
+const SUBSCRIBE_STOP_SLICE: Duration = Duration::from_millis(50);
 const EVENT_PAGE_SIZE: u32 = 1000;
 
 #[derive(Clone, Copy)]
@@ -513,8 +516,24 @@ fn subscribe<C: MonitorConnection>(
             return Ok(());
         }
         if page_is_empty {
-            thread::sleep(limits.subscribe_poll_interval);
+            sleep_observing_stop(limits.subscribe_poll_interval, stop);
         }
+    }
+}
+
+/// Sleeps for `duration` in slices of at most `SUBSCRIBE_STOP_SLICE`, returning early once `stop`
+/// is set. The caller's loop checks `stop` again on return.
+fn sleep_observing_stop(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        thread::sleep(remaining.min(SUBSCRIBE_STOP_SLICE));
     }
 }
 
@@ -922,6 +941,11 @@ fn augment_runtime_files(
             *runtime = load_job_runtime(runtime_root, job_ref);
         }
         (MonitorReply::Doctor(view), MonitorQuery::Doctor) => {
+            if let Ok(bytes) = fs::read(state_dir.join("daemon-doctor.json")) {
+                if let Ok(entries) = serde_json::from_slice::<Vec<DoctorEntry>>(&bytes) {
+                    view.entries.extend(entries);
+                }
+            }
             if read_tick_stats(state_dir).is_some_and(|tick| tick.slow_tick_streak >= 3) {
                 view.entries.push(DoctorEntry {
                     kind: DoctorKind::TickSlow,
@@ -1049,8 +1073,8 @@ mod tests {
     use thala_domain::ids::{ClaimId, Seq, ShipCandidateId};
     use thala_domain::next_step::Question;
     use thala_domain::projection::{
-        DerivedViewRecord, MonitorCursor, MonitorQuery, MonitorReply, NextStepView,
-        WorkflowProgress,
+        DerivedViewRecord, DoctorEntry, DoctorKind, MonitorCursor, MonitorQuery, MonitorReply,
+        NextStepView, WorkflowProgress,
     };
     use thala_store::connection::{open_path, open_read_only, Connection};
     use thala_store::write::persist_derived_view;
@@ -1105,6 +1129,60 @@ mod tests {
             DEFAULT_SERVE_LIMITS.subscribe_poll_interval,
             Duration::from_millis(200)
         );
+    }
+
+    #[test]
+    fn s11_7_doctor_appends_current_daemon_snapshot_and_ignores_bad_snapshot() {
+        let (root, database, claim, _) = fixture();
+        let request = MonitorQuery::Doctor;
+        let state_dir = root.path();
+        let runtime_root = root.path().join("runtime");
+        let detected = DoctorEntry {
+            kind: DoctorKind::WorktreeAddFailed,
+            claim: Some(claim),
+            job: None,
+            detail: "gitlink baseline unavailable".to_owned(),
+        };
+        fs::write(
+            state_dir.join("daemon-doctor.json"),
+            serde_json::to_vec(std::slice::from_ref(&detected)).unwrap(),
+        )
+        .unwrap();
+
+        let reply = super::query(&database, &request, state_dir, &runtime_root);
+        let MonitorReply::Doctor(view) = reply else {
+            panic!("Doctor query must stay available");
+        };
+        assert!(view.entries.contains(&detected));
+
+        fs::write(state_dir.join("daemon-doctor.json"), b"[]").unwrap();
+        let reply = super::query(&database, &request, state_dir, &runtime_root);
+        let MonitorReply::Doctor(view) = reply else {
+            panic!("Doctor query must stay available after the condition clears");
+        };
+        assert!(!view.entries.contains(&detected));
+
+        fs::write(state_dir.join("daemon-doctor.json"), b"not json").unwrap();
+        fs::write(
+            state_dir.join("daemon-ready.json"),
+            serde_json::json!({
+                "runtime_instance_id": "ri-doctor-test",
+                "daemon_pid": 1,
+                "daemon_start_unix": 2,
+                "monitor_endpoint": "monitor.sock",
+                "isolation": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let reply = super::query(&database, &request, state_dir, &runtime_root);
+        let MonitorReply::Doctor(view) = reply else {
+            panic!("malformed daemon-doctor.json must not break Doctor");
+        };
+        assert!(view
+            .entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::UidSeparationUnavailable));
     }
 
     #[test]

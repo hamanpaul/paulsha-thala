@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
@@ -61,10 +61,44 @@ fn run() -> io::Result<i32> {
     let command = argv.first().map(String::as_str).unwrap_or_default();
     let launch = is_launch_invocation(&harness, &argv);
     if launch {
+        if let Some(path) = scenario.get("stdin_capture_path").and_then(Value::as_str) {
+            let mut input = Vec::new();
+            io::stdin().read_to_end(&mut input)?;
+            fs::write(path, input)?;
+        }
+    }
+    if launch {
         increment_counter("THALA_FAKE_EXEC_COUNT")?;
     }
     if launch && scenario.get("paid_call").and_then(Value::as_bool) != Some(false) {
         increment_counter("THALA_FAKE_PAID_COUNT")?;
+    }
+    if launch && scenario.get("panic_on_launch").and_then(Value::as_bool) == Some(true) {
+        panic!("fake harness panic requested by scenario");
+    }
+
+    if launch {
+        if let Some(path) = scenario
+            .get("wait_for_release_file")
+            .and_then(Value::as_str)
+        {
+            let deadline = Instant::now()
+                + Duration::from_millis(
+                    scenario
+                        .get("wait_timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000),
+                );
+            while !Path::new(path).exists() {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "fake harness release file was not created",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     if launch {

@@ -22,6 +22,8 @@ pub struct JobRef {
 #[serde(rename_all = "snake_case")]
 pub enum Shell {
     Bash,
+    // The jobs.shell CHECK in 0001_init.sql accepts the tag "powershell", not "power_shell".
+    #[serde(rename = "powershell")]
     PowerShell,
 }
 
@@ -1443,6 +1445,24 @@ mod tests {
             FailureClass::Capacity.recovery(),
             Recovery::Wait(WaitKind::AgentCapacity)
         );
+    }
+
+    #[test]
+    fn shell_serializes_to_the_jobs_table_tags() {
+        assert_eq!(serde_json::to_string(&Shell::Bash).unwrap(), "\"bash\"");
+        assert_eq!(
+            serde_json::to_string(&Shell::PowerShell).unwrap(),
+            "\"powershell\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Shell>("\"bash\"").unwrap(),
+            Shell::Bash
+        );
+        assert_eq!(
+            serde_json::from_str::<Shell>("\"powershell\"").unwrap(),
+            Shell::PowerShell
+        );
+        assert!(serde_json::from_str::<Shell>("\"power_shell\"").is_err());
     }
 }
 #[cfg(test)]

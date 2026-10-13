@@ -1171,13 +1171,17 @@ pub(crate) fn expand_launch_argv(
     } else {
         String::new()
     };
+    let payload = Path::new(&launch.job_home)
+        .join("payload.json")
+        .to_string_lossy()
+        .into_owned();
     let replacements = [
         ("{model}", model),
         ("{prompt}", prompt.as_str()),
         ("{home}", launch.job_home.as_str()),
         ("{worktree}", worktree),
         ("{skills}", launch.skill_mount.as_str()),
-        ("{payload}", "payload.json"),
+        ("{payload}", payload.as_str()),
     ];
     crate::agents::expand_argv_templates(&launch.argv, &replacements)
 }
@@ -1822,6 +1826,63 @@ mod tests {
     use std::fs;
     #[cfg(all(target_os = "linux", feature = "test-support"))]
     use std::time::{Duration, Instant};
+
+    /// m3-wp7-r12-rulings (f)(3): `{payload}` expands to the absolute path of the job home's payload.json.
+    #[test]
+    fn m3_wp7_r12_payload_placeholder_expands_to_absolute_job_home_payload() {
+        use thala_domain::digest::Digest;
+        use thala_domain::ids::{ClaimId, JobId, StageId};
+        use thala_domain::job::{JobIsolation, JobRef, LaunchKind, Shell};
+        use thala_domain::persona::Persona;
+
+        // A fixed absolute path: the expansion is textual, and this module must not read the environment.
+        let job_home = if cfg!(windows) {
+            Path::new(r"C:\r12-payload-job-home").to_path_buf()
+        } else {
+            Path::new("/r12-payload-job-home").to_path_buf()
+        };
+        assert!(job_home.is_absolute());
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: JobRef {
+                job: JobId::from("r12-payload-job"),
+                attempt: 1,
+            },
+            claim: ClaimId::from("r12-payload-claim"),
+            stage: StageId::from("r12-payload-stage"),
+            persona: Persona::Builder,
+            kind: LaunchKind::Harness,
+            agent_model: AgentModel {
+                harness: "codex".into(),
+                model: "gpt-6-luna".into(),
+            },
+            shell: Shell::Bash,
+            shell_program: "bash".into(),
+            stage_contract_digest: Digest::of(&"stage-contract"),
+            input_manifest_digest: Digest::of(&"input-manifest"),
+            skill_list_digest: Digest::of(&"skill-list"),
+            materialized_skills: Vec::new(),
+            skill_mount: "unused-skill-mount".into(),
+            runtime_instance_id: "ri-r12-payload".into(),
+            nonce: "r12-payload-nonce".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: None,
+            job_home: job_home.to_string_lossy().into_owned(),
+            argv: vec!["--payload".into(), "{payload}".into()],
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: None,
+        };
+        let argv = expand_launch_argv(&launch, "unused-prompt.md").unwrap();
+        let expected = job_home.join("payload.json").to_string_lossy().into_owned();
+        assert_eq!(argv, vec!["--payload".to_owned(), expected]);
+        assert!(Path::new(&argv[1]).is_absolute());
+    }
 
     #[test]
     fn s11_12_scoped_runner_rejects_argv_outside_the_table() {

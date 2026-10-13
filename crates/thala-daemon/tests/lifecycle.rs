@@ -28,7 +28,7 @@ fn windows_test_runtime_monitor_endpoint_uses_state_directory_digest() {
     );
 }
 
-struct RunningDaemon(std::process::Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
@@ -1768,8 +1768,10 @@ fn s17c_8_windows_boot_epoch_stable_within_boot() {
             .expect("fixture config resolves fake harness");
         command.env(&table.executable_env, executable);
     }
-    let mut daemon =
-        RunningDaemon(common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap());
+    let mut daemon = RunningDaemon(common::daemon::DaemonProcess::new(
+        common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap(),
+        Path::new(&runtime.paths.state_dir),
+    ));
     wait_for_ready(&mut daemon.0, &runtime);
     let connection =
         thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
@@ -2236,7 +2238,7 @@ fn s11_2_core_shutdown_process_child() {
 fn spawn_daemon_for_shutdown(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<common::daemon::DaemonProcess> {
     spawn_daemon_for_shutdown_with_env(runtime, config, &[])
 }
 
@@ -2244,7 +2246,7 @@ fn spawn_daemon_for_shutdown_with_env(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<common::daemon::DaemonProcess> {
     #[cfg(unix)]
     {
         common::daemon::spawn_daemon_with_env(runtime, config, daemon_env)
@@ -2274,7 +2276,11 @@ fn spawn_daemon_for_shutdown_with_env(
                 .ok_or_else(|| std::io::Error::other("fake harness is unresolved"))?;
             command.env(&table.executable_env, executable);
         }
-        common::daemon::spawn_with_stderr_log(&mut command, runtime)
+        let child = common::daemon::spawn_with_stderr_log(&mut command, runtime)?;
+        Ok(common::daemon::DaemonProcess::new(
+            child,
+            Path::new(&runtime.paths.state_dir),
+        ))
     }
 }
 

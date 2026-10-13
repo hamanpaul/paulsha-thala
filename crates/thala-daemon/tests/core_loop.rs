@@ -14,7 +14,7 @@ use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
 #[cfg(target_os = "linux")]
-struct RootModeDaemon(std::process::Child);
+struct RootModeDaemon(common::daemon::DaemonProcess);
 
 #[cfg(target_os = "linux")]
 impl Drop for RootModeDaemon {

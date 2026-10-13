@@ -11,7 +11,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct RunningDaemon(std::process::Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {

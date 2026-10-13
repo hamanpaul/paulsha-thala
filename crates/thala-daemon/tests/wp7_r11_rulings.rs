@@ -21,7 +21,7 @@ use thala_domain::agent::{DiscoveryRecord, HarnessKind};
 use thala_domain::job::{Job, JobState, RuntimeInstanceSource};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 
-struct RunningDaemon(Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {

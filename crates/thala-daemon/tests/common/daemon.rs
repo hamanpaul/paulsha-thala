@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::common::{self, TestRuntime};
 use thala_domain::job::{LaunchKind, LaunchRecord};
@@ -127,11 +130,11 @@ fn core_lock_state(path: &Path) -> String {
 }
 
 /// Start the real daemon with an isolated config and only explicitly selected environment values.
-/// The caller owns and must stop the returned child process.
+/// Dropping the returned [`DaemonProcess`] stops the daemon and the real Core that it started.
 pub fn spawn_daemon(
     runtime: &TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
-) -> io::Result<Child> {
+) -> io::Result<DaemonProcess> {
     spawn_daemon_with_env(runtime, config, &[])
 }
 
@@ -140,7 +143,7 @@ pub fn spawn_daemon_with_env(
     runtime: &TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
-) -> io::Result<Child> {
+) -> io::Result<DaemonProcess> {
     let _connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
         .map_err(|error| io::Error::other(error.to_string()))?;
     let config_path = runtime.root.path().join("daemon-test-config.json");
@@ -163,7 +166,11 @@ pub fn spawn_daemon_with_env(
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "fake harness is unresolved"))?;
         command.env(&table.executable_env, executable);
     }
-    spawn_with_stderr_log(&mut command, runtime)
+    let child = spawn_with_stderr_log(&mut command, runtime)?;
+    Ok(DaemonProcess::new(
+        child,
+        Path::new(&runtime.paths.state_dir),
+    ))
 }
 
 /// Stops a daemon child and returns what it wrote to stderr. Failing tests call this from their
@@ -172,6 +179,151 @@ pub fn stop_daemon_and_read_stderr(child: &mut Child) -> String {
     let _ = child.kill();
     let _ = child.wait();
     stderr_text(child)
+}
+
+/// How long a stopped real Core may keep core.lock before [`stop_real_core`] gives up.
+const CORE_STOP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a daemon that reported ready may wait for its Core to take core.lock. The daemon writes
+/// daemon-ready.json right after spawning the Core, and the Core takes the lock a moment later.
+#[cfg(unix)]
+const CORE_START_GRACE: Duration = Duration::from_secs(5);
+
+const CORE_POLL: Duration = Duration::from_millis(10);
+
+/// A daemon child that one test started, with the state directory it serves. Dropping it kills the
+/// daemon first, so nothing restarts its Core, and then stops the real Core in that state directory
+/// (m3-wp10-int-rulings (c)). It derefs to [`Child`], so call sites use it as the child itself.
+pub struct DaemonProcess {
+    child: Child,
+    state_dir: PathBuf,
+}
+
+impl DaemonProcess {
+    pub fn new(child: Child, state_dir: &Path) -> Self {
+        Self {
+            child,
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+}
+
+impl Deref for DaemonProcess {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.child
+    }
+}
+
+impl DerefMut for DaemonProcess {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+}
+
+impl Drop for DaemonProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Drop cannot fail the test, so a Core that outlives the cap is reported in the test output.
+        if let Err(reason) = stop_real_core(&self.state_dir) {
+            eprintln!("real Core was not stopped: {reason}");
+        }
+    }
+}
+
+/// Stops the real Core that a daemon started in `state_dir`, once that daemon is dead, and waits
+/// until core.lock is released (m3-wp10-int-rulings (c)).
+///
+/// Linux signals the Core named by core-runtime.json, and only while that pid still has the recorded
+/// process start time, so a reused pid is never signalled. A Core that the daemon has just spawned
+/// may not have taken the lock or published its identity yet; for that case the wait covers a short
+/// grace period after the daemon reported ready. Windows writes the core-stop flag first, which also
+/// stops a Core that starts later. Returns the reason when the lock is still held at the cap. It never
+/// panics, so [`Drop`] can call it.
+#[allow(clippy::incompatible_msrv)]
+pub fn stop_real_core(state_dir: &Path) -> Result<(), String> {
+    let lock_path = state_dir.join("core.lock");
+    let deadline = Instant::now() + CORE_STOP_TIMEOUT;
+    #[cfg(windows)]
+    fs::write(state_dir.join("core-stop"), b"stop")
+        .map_err(|error| format!("cannot write the core-stop flag: {error}"))?;
+    #[cfg(unix)]
+    let start_grace_until = state_dir
+        .join("daemon-ready.json")
+        .is_file()
+        .then(|| Instant::now() + CORE_START_GRACE);
+    #[cfg(unix)]
+    let mut signalled = None;
+    #[cfg(unix)]
+    let mut observed = false;
+    loop {
+        #[cfg(unix)]
+        if let Some((pid, start_time)) = core_identity(state_dir) {
+            observed = true;
+            let own_process = pid == std::process::id();
+            if signalled != Some(pid) && !own_process && process_has_start_time(pid, start_time) {
+                thala_daemon::platform::unix::send_sigterm(pid)
+                    .map_err(|error| format!("cannot signal the real Core: {error}"))?;
+                signalled = Some(pid);
+            }
+        }
+        let lock_free = core_lock_free(&lock_path)?;
+        #[cfg(unix)]
+        if !lock_free {
+            observed = true;
+        }
+        if lock_free {
+            #[cfg(unix)]
+            let may_still_start =
+                !observed && start_grace_until.is_some_and(|until| Instant::now() < until);
+            #[cfg(not(unix))]
+            let may_still_start = false;
+            if !may_still_start {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the real Core still held core.lock {} s after its stop request",
+                CORE_STOP_TIMEOUT.as_secs()
+            ));
+        }
+        thread::sleep(CORE_POLL);
+    }
+}
+
+/// The pid and process start time that the Core published in core-runtime.json, when readable.
+#[cfg(unix)]
+fn core_identity(state_dir: &Path) -> Option<(u32, u64)> {
+    let bytes = fs::read(state_dir.join("core-runtime.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let pid = u32::try_from(value["pid"].as_u64()?).ok()?;
+    Some((pid, value["process_start_time"].as_u64()?))
+}
+
+#[cfg(unix)]
+fn process_has_start_time(pid: u32, start_time: u64) -> bool {
+    thala_daemon::platform::process_start_time(pid).is_ok_and(|actual| actual == start_time)
+}
+
+/// True when core.lock is free or absent. The probe holds the lock only for this check.
+#[allow(clippy::incompatible_msrv)]
+fn core_lock_free(path: &Path) -> Result<bool, String> {
+    let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(format!("cannot open core.lock: {error}")),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(true)
+        }
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(format!("cannot probe core.lock: {error}")),
+    }
 }
 
 /// Daemon-process environment that shortens the Core restart backoff for fixtures that kill or

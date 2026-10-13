@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use thala_domain::job::RuntimeInstanceSource;
 
-struct RegressionDaemon(std::process::Child);
+struct RegressionDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RegressionDaemon {
     fn drop(&mut self) {

@@ -1597,27 +1597,9 @@ fn spawn_core(
             .ok_or_else(|| invalid_data("core_uid is required"))?;
         command.uid(uid).gid(gid);
     }
-    let mut child = command.spawn()?;
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-    let identity = ProcessIdentity {
-        pid: child.id(),
-        process_start_time: process_start_time(child.id())?,
-        nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
-        runtime_instance_id: Some(instance.to_owned()),
-        process_group_id: None,
-    };
-    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-    if test_core.is_none() {
-        // Until WP10 gives Core this responsibility, the daemon publishes the
-        // spawned child's identity. Test Core stubs publish their own file.
-        if let Err(error) = thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    }
-    Ok(child)
+    // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
+    // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
+    command.spawn()
 }
 
 fn wait_for_monitor(

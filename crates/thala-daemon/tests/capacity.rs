@@ -144,9 +144,11 @@ fn c6_eight_claims_parallel_tick_budget() {
             thala_daemon::envelope_io::read_json(runtime_path)
                 .expect("launched job has runtime record");
         #[cfg(unix)]
-        let process_tree = thala_daemon::platform::unix::process_tree_port();
+        let process_tree =
+            thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
         #[cfg(windows)]
-        let process_tree = thala_daemon::platform::windows::process_tree_port();
+        let process_tree =
+            thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
         let _ = thala_daemon::platform::ProcessTreePort::kill_tree(&process_tree, &runtime, 1);
     }
     let _ = daemon.kill();

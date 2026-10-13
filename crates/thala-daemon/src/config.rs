@@ -271,6 +271,10 @@ fn canonical_executable(path: &Path) -> io::Result<PathBuf> {
             format!("harness executable is not a file: {}", path.display()),
         ));
     }
+    // On Windows, store the display form: `canonicalize` returns `\\?\` paths, which differ
+    // textually from launch records and Cargo output (see canonical_windows_path_for_display).
+    #[cfg(windows)]
+    let canonical = PathBuf::from(strip_verbatim_prefix(&canonical.to_string_lossy()));
     Ok(canonical)
 }
 
@@ -338,15 +342,22 @@ fn canonicalize_for_comparison(path: &Path) -> io::Result<std::path::PathBuf> {
 #[cfg(windows)]
 pub fn canonical_windows_path_for_display(path: &Path) -> io::Result<std::path::PathBuf> {
     let canonical = canonicalize_for_comparison(path)?;
-    let value = canonical.to_string_lossy();
-    let display = if let Some(tail) = value.strip_prefix(r"\\?\UNC\") {
+    Ok(std::path::PathBuf::from(strip_verbatim_prefix(
+        &canonical.to_string_lossy(),
+    )))
+}
+
+/// Remove the extended-length prefix from a canonical path: `\\?\UNC\srv\share` becomes
+/// `\\srv\share` and `\\?\C:\x` becomes `C:\x`. Other values are returned unchanged.
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(value: &str) -> String {
+    if let Some(tail) = value.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{tail}")
     } else if let Some(tail) = value.strip_prefix(r"\\?\") {
         tail.to_owned()
     } else {
-        value.into_owned()
-    };
-    Ok(std::path::PathBuf::from(display))
+        value.to_owned()
+    }
 }
 
 #[cfg(windows)]
@@ -376,4 +387,25 @@ fn has_cargo_bin_component(path: &Path) -> bool {
     parts
         .windows(2)
         .any(|pair| pair[0] == ".cargo" && pair[1] == "bin")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_removed_for_display_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\C:\tools\codex.exe"),
+            r"C:\tools\codex.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\codex.exe"),
+            r"\\server\share\codex.exe"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(r"C:\tools\codex.exe"),
+            r"C:\tools\codex.exe"
+        );
+    }
 }

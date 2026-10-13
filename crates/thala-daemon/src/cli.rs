@@ -916,14 +916,14 @@ fn confirm_absent_job(
                 None
             } else {
                 crate::platform::ProcessTreePort::nonce_process_exists(
-                    &process_tree_port(),
+                    &process_tree_port(config),
                     &launch.nonce,
                     &launch,
                 )
             };
             #[cfg(not(feature = "test-support"))]
             let nonce_scan = crate::platform::ProcessTreePort::nonce_process_exists(
-                &process_tree_port(),
+                &process_tree_port(config),
                 &launch.nonce,
                 &launch,
             );
@@ -956,10 +956,10 @@ fn confirm_absent_job(
             tree_member_count: None,
         }
     } else {
-        crate::platform::ProcessTreePort::probe(&process_tree_port(), &runtime)
+        crate::platform::ProcessTreePort::probe(&process_tree_port(config), &runtime)
     };
     #[cfg(not(feature = "test-support"))]
-    let facts = crate::platform::ProcessTreePort::probe(&process_tree_port(), &runtime);
+    let facts = crate::platform::ProcessTreePort::probe(&process_tree_port(config), &runtime);
     if thala_domain::job::inspect_outcome(&facts) != InspectOutcome::Exited {
         return Err(CliError::Rejected("程序樹仍存活或無法判定"));
     }
@@ -1030,13 +1030,13 @@ fn confirm_absent_message(job: &JobRef, reason: &str, text: bool) -> Result<Stri
 }
 
 #[cfg(unix)]
-fn process_tree_port() -> impl crate::platform::ProcessTreePort {
-    crate::platform::unix::process_tree_port()
+fn process_tree_port(config: &DaemonConfig) -> impl crate::platform::ProcessTreePort {
+    crate::platform::unix::process_tree_port(config.inherited_env.clone())
 }
 
 #[cfg(windows)]
-fn process_tree_port() -> impl crate::platform::ProcessTreePort {
-    crate::platform::windows::process_tree_port()
+fn process_tree_port(config: &DaemonConfig) -> impl crate::platform::ProcessTreePort {
+    crate::platform::windows::process_tree_port(config.inherited_env.clone())
 }
 
 fn refresh_agent_snapshots(

@@ -102,6 +102,13 @@ pub fn add_fake_harness_environment(
     entries: impl IntoIterator<Item = (String, String)>,
 ) {
     for (key, value) in entries {
+        // Windows names are case-insensitive: replace any spelling of the key. A leftover
+        // `SYSTEMROOT` beside `SystemRoot` makes discovery drop both as ambiguous, so every
+        // harness reads as absent (wrapper_process_environment applies the same rule).
+        #[cfg(windows)]
+        config
+            .inherited_env
+            .retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
         config.inherited_env.insert(key, value);
     }
 }
@@ -123,7 +130,7 @@ pub fn install_ready_builder_fixture(
     use std::collections::{BTreeMap, BTreeSet};
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
     use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq};
-    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState};
     use thala_domain::persona::Persona;
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
@@ -199,7 +206,7 @@ pub fn install_ready_builder_fixture(
         stage: stage.id.clone(),
         persona: Persona::Builder,
         agent_model: model,
-        shell: Shell::Bash,
+        shell: super::platform_shell(),
         stage_contract_digest: stage.contract_digest(),
         input: InputManifest {
             skill_list_digest: skill_list.list_digest(),
@@ -237,6 +244,117 @@ pub fn install_ready_builder_fixture(
         },
         LedgerEntry {
             id: LedgerEntryId::from("ledger-launch-e2e-reserve"),
+            budget: budget.id,
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 2),
+        },
+    ]);
+    facts.jobs.push(job.clone());
+    thala_testkit::builders::write_claim_facts_fixture(connection, facts)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(job)
+}
+
+/// Install a Ready planner job for a claim without a plan. The caller resolves `stage` through
+/// `stage_for_ready_job`, so the fixture carries the same contract digest the launch resolves.
+pub fn install_ready_planner_fixture(
+    connection: &thala_store::connection::Connection,
+    facts: &mut thala_domain::facts::ClaimFacts,
+    stage: thala_domain::plan::Stage,
+    discovery: thala_domain::agent::DiscoveryRecord,
+) -> io::Result<thala_domain::job::Job> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState};
+    use thala_domain::persona::Persona;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let skill_list = facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::SkillList(list) => Some(list.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "skill list is missing"))?;
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            facts.observed_seq,
+            SnapshotBody::AgentCapability {
+                available: discovery
+                    .available_models
+                    .iter()
+                    .map(|model| thala_domain::authorization::AgentModel {
+                        harness: "codex".into(),
+                        model: model.clone(),
+                    })
+                    .collect(),
+                discovered: vec![discovery],
+            },
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    );
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "codex model is not allowed"))?;
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from("job-launch-planning"),
+            attempt: 1,
+        },
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Planner,
+        agent_model: model,
+        shell: super::platform_shell(),
+        stage_contract_digest: stage.contract_digest(),
+        input: InputManifest {
+            skill_list_digest: skill_list.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from("reservation-launch-planning"),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let budget = Budget::new(
+        BudgetId::from("budget-launch-planning"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(4),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    facts.budgets.push(budget.clone());
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("ledger-launch-planning-estimate"),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("ledger-launch-planning-reserve"),
             budget: budget.id,
             reservation: job.reservation.clone(),
             kind: LedgerKind::Reserve,

@@ -14,6 +14,8 @@ pub mod wp10_core;
 pub mod wp13;
 pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(windows)]
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -193,11 +195,15 @@ pub fn run_wrapper(
         )
     })?;
     if !output.status.success() {
+        let captured_stderr = String::from_utf8_lossy(&output.stderr);
+        let wrapper_stderr = fs::read_to_string(runtime_dir.join("wrapper.stderr.log"))
+            .unwrap_or_else(|error| format!("<wrapper stderr unavailable: {error}>"));
         return Err(io::Error::other(format!(
-            "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}",
+            "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}\nwrapper.stderr.log:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            captured_stderr,
+            wrapper_stderr
         )));
     }
     thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
@@ -212,6 +218,13 @@ pub(super) fn wrapper_child_command(
     #[cfg(not(windows))]
     let _ = config;
     let mut command = Command::new(std::env::current_exe()?);
+    let runtime_dir = launch_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launch path has no parent"))?;
+    let wrapper_stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(runtime_dir.join("wrapper.stderr.log"))?;
     command
         .args([
             "--exact",
@@ -221,9 +234,15 @@ pub(super) fn wrapper_child_command(
         .env_clear()
         .env("THALA_WRAPPER_CHILD_LAUNCH", launch_path)
         .env("THALA_WRAPPER_CHILD_CONFIG", config_path)
+        .env(
+            "THALA_WRAPPER_CHILD_SPAWN_NONCE_FINGERPRINT",
+            nonce_fingerprint(&launch.nonce),
+        )
         .env("HOME", &launch.job_home)
         .env("USERPROFILE", &launch.job_home)
-        .env("PATH", minimal_system_path());
+        .env("PATH", minimal_system_path())
+        .stderr(std::process::Stdio::from(wrapper_stderr));
+    add_git_to_command_path(&mut command);
     if launch
         .env
         .get("TEST_REAPER_FAILURE")
@@ -284,6 +303,7 @@ pub(super) fn run_gate(
         .env("HOME", &launch.job_home)
         .env("USERPROFILE", &launch.job_home)
         .env("PATH", minimal_system_path());
+    add_git_to_command_path(&mut command);
     #[cfg(windows)]
     for key in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATHEXT"] {
         if let Some(value) = inherited_environment_value(config, key) {
@@ -405,6 +425,107 @@ pub(super) fn minimal_system_path() -> String {
     }
 }
 
+/// Program name of git as the launch path runs it. Windows looks for `git.exe` only.
+#[cfg(windows)]
+const GIT_PROGRAM: &str = "git.exe";
+#[cfg(not(windows))]
+const GIT_PROGRAM: &str = "git";
+
+/// Directory of the test process's git: the first PATH entry that holds [`GIT_PROGRAM`].
+///
+/// Children that run the launch path resolve `git` on their own PATH, and the minimal PATHs these
+/// helpers give them omit the Git directory. On Windows a missing `git.exe` panics, because a child
+/// without git cannot run the launch path. Other platforms return `None` when git is absent, so their
+/// child environments stay as they were.
+pub(super) fn git_directory() -> Option<PathBuf> {
+    let program = find_executable(GIT_PROGRAM);
+    #[cfg(windows)]
+    if program.is_none() {
+        panic!(
+            "git.exe was not found on the test process PATH: the launch path runs `git --version` in \
+             child processes, so install Git for Windows and put its directory on PATH before running \
+             these tests"
+        );
+    }
+    let directory = program?.parent()?.to_path_buf();
+    #[cfg(windows)]
+    {
+        Some(
+            thala_daemon::config::canonical_windows_path_for_display(&directory).unwrap_or_else(
+                |error| {
+                    panic!(
+                        "git directory {} cannot be canonicalized: {error}",
+                        directory.display()
+                    )
+                },
+            ),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Some(directory)
+    }
+}
+
+/// Appends `directory` to a Windows PATH value with `;`, unless the value already lists it. Entries
+/// are compared the way Windows compares directories: case-insensitively, ignoring trailing separators.
+#[cfg(windows)]
+fn path_with_directory(path: &OsStr, directory: &Path) -> OsString {
+    let normalize = |text: &str| text.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let wanted = normalize(&directory.to_string_lossy());
+    if std::env::split_paths(path).any(|entry| normalize(&entry.to_string_lossy()) == wanted) {
+        return path.to_os_string();
+    }
+    let mut value = path.to_os_string();
+    if !value.is_empty() {
+        value.push(";");
+    }
+    value.push(directory);
+    value
+}
+
+/// Lets git resolve in a child process that is started with an explicit environment (Windows only).
+///
+/// Windows looks `git` up on the PATH of the process that runs it, and the minimal PATHs these helpers
+/// set on daemons, launch children and gate runners contain no Git directory. This appends
+/// [`git_directory`] to the PATH the command passes on. The existing PATH key is reused whatever its
+/// case, so the environment never gains a second `PATH` key; a command that sets no PATH gets only the
+/// Git directory. Call it after `env_clear()` and the explicit variables. A command that keeps the
+/// inherited environment already reaches git through the test process PATH, so it must not be passed here.
+pub(super) fn add_git_to_command_path(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        let explicit = command
+            .get_envs()
+            .find(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)));
+        let (key, base) = match explicit {
+            Some((key, base)) => (key, base.unwrap_or_default()),
+            None => (OsString::from("PATH"), OsString::new()),
+        };
+        let directory = git_directory().expect("git_directory returns a directory on Windows");
+        command.env(key, path_with_directory(&base, &directory));
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// Short fingerprint of a launch nonce for diagnostics. It is a truncated SHA-256 of the nonce, so
+/// two spawn sites can be compared without printing the nonce itself.
+pub(super) fn nonce_fingerprint(nonce: &str) -> String {
+    Digest::of(nonce).to_string().chars().take(16).collect()
+}
+
+/// Shell command that echoes `text` on the gate shell of this platform: `printf` on bash and
+/// `Write-Output` on PowerShell (`printf` is not a PowerShell command).
+pub fn echo_command(text: &str) -> String {
+    if cfg!(windows) {
+        format!("Write-Output {text}")
+    } else {
+        format!("printf {text}")
+    }
+}
+
 pub fn canonical_path_for_display(path: &Path) -> io::Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -432,6 +553,23 @@ fn ci_wrapper_child_runs_wrapper() {
                 spawn_path_diagnostic(&launch_path)
             )
         });
+    // The spawner fixed this child's nonce before it started. If launch.json now carries another
+    // nonce, the file was replaced after spawn; run_wrapper would then write config_invalid for a
+    // launch this child was never spawned for, so stop here and name the launch instead.
+    if let Some(spawn_fingerprint) = std::env::var_os("THALA_WRAPPER_CHILD_SPAWN_NONCE_FINGERPRINT")
+    {
+        let spawn_fingerprint = spawn_fingerprint.to_string_lossy().into_owned();
+        let file_fingerprint = nonce_fingerprint(&launch.nonce);
+        if spawn_fingerprint != file_fingerprint {
+            panic!(
+                "launch.json was replaced after the wrapper child was spawned (spawn nonce fingerprint {spawn_fingerprint}, launch.json nonce fingerprint {file_fingerprint}; job {}@{}, runtime_instance_id {}, {})",
+                launch.job.job,
+                launch.job.attempt,
+                launch.runtime_instance_id,
+                spawn_path_diagnostic(&launch_path)
+            );
+        }
+    }
     #[cfg(unix)]
     thala_daemon::platform::unix::authorize_test_wrapper_reaper(&launch.nonce);
     #[cfg(unix)]
@@ -449,6 +587,26 @@ fn ci_wrapper_child_runs_wrapper() {
             spawn_path_diagnostic(&config_path)
         )
     });
+    // run_wrapper reads launch.json again. A replacement between the two reads would give this
+    // child an argument nonce that differs from the file it validates, so check for it here.
+    let reread: LaunchRecord =
+        thala_daemon::envelope_io::read_json(&launch_path).unwrap_or_else(|error| {
+            panic!(
+                "re-read launch {}: {error}",
+                spawn_path_diagnostic(&launch_path)
+            )
+        });
+    assert!(
+        reread.nonce == launch.nonce,
+        "launch.json changed while the wrapper child was starting (job {}@{}, runtime_instance_id {} -> {}, nonce fingerprint {} -> {}, {})",
+        launch.job.job,
+        launch.job.attempt,
+        launch.runtime_instance_id,
+        reread.runtime_instance_id,
+        nonce_fingerprint(&launch.nonce),
+        nonce_fingerprint(&reread.nonce),
+        spawn_path_diagnostic(&launch_path)
+    );
     let args = wrapper_args(&launch_path, &launch.nonce);
     thala_daemon::wrapper::run_wrapper(&launch_path, &config, &args).unwrap_or_else(|error| {
         panic!(
@@ -624,11 +782,9 @@ impl TestRuntime {
         let _ = repo_fixture.root;
 
         let monitor_endpoint = if cfg!(windows) {
-            format!(
-                r"\\.\pipe\thala-test-{}-{}",
-                std::process::id(),
-                root_path.file_name().unwrap_or_default().to_string_lossy()
-            )
+            let state_dir = state.to_string_lossy().into_owned();
+            let digest = Digest::of(&state_dir).to_string();
+            format!(r"\\.\pipe\thala-monitor-{}", &digest[..8])
         } else {
             state.join("monitor.sock").to_string_lossy().into_owned()
         };
@@ -722,7 +878,8 @@ impl TestRuntime {
         scenario: &Path,
     ) -> io::Result<Vec<(String, String)>> {
         let mut path_entries = vec![self.fake_harness_dir.clone()];
-        for name in ["git", "python3", "python"] {
+        path_entries.extend(git_directory());
+        for name in ["python3", "python"] {
             if let Some(path) = find_executable(name) {
                 if let Some(parent) = path.parent() {
                     path_entries.push(parent.to_path_buf());
@@ -992,6 +1149,15 @@ fn add_windows_system_environment(
     environment
 }
 
+/// Job shell for fixtures that launch the real wrapper on the current platform.
+pub fn platform_shell() -> Shell {
+    if cfg!(windows) {
+        Shell::PowerShell
+    } else {
+        Shell::Bash
+    }
+}
+
 pub(super) fn launch_record(
     runtime: &TestRuntime,
     kind: LaunchKind,
@@ -1065,11 +1231,7 @@ pub(super) fn launch_record(
         persona: Persona::Builder,
         kind,
         agent_model,
-        shell: if cfg!(windows) {
-            Shell::PowerShell
-        } else {
-            Shell::Bash
-        },
+        shell: platform_shell(),
         shell_program: if cfg!(windows) {
             find_executable("pwsh")
                 .unwrap_or_else(|| PathBuf::from("pwsh"))

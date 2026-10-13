@@ -1068,7 +1068,7 @@ fn c8_unreadable_launched_job_confirm_absent_only_rechecks() {
         })
         .unwrap();
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::cli::ProcessTree::new();
     let mut wrappers = Vec::new();
@@ -1201,7 +1201,7 @@ fn s11_cancel_keeps_worktree_until_process_exit_is_confirmed() {
         })
         .expect("fixture has Codex discovery");
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::cli::ProcessTree::new();
     let mut wrappers = Vec::new();

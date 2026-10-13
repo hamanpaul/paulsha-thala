@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::io::Read;
 use std::process::{Child, Command};
 use thala_daemon::platform::{LaunchError, ProcessTreePort};
 use thala_domain::job::{
@@ -686,10 +685,6 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         1_800_000_000,
     )
     .unwrap();
-    config.paths.monitor_endpoint = std::path::Path::new(&config.paths.state_dir)
-        .join("monitor.sock")
-        .to_string_lossy()
-        .into_owned();
     let scenario_path = config
         .inherited_env
         .get("THALA_FAKE_SCENARIO")
@@ -709,8 +704,16 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     });
     let core_runtime = std::path::Path::new(&runtime.paths.state_dir).join("core-runtime.json");
     let core_lock = std::path::Path::new(&runtime.paths.state_dir).join("core.lock");
+    std::fs::write(&core_lock, b"{ partial diagnostic only").unwrap();
+    let core_lock_holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&core_lock)
+        .unwrap();
+    core_lock_holder.try_lock().unwrap();
     thala_daemon::envelope_io::write_json_atomic(&core_runtime, &core_identity).unwrap();
-    std::fs::write(&core_lock, serde_json::to_vec(&core_identity).unwrap()).unwrap();
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     let discovery = facts
         .snapshots
@@ -725,7 +728,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         .unwrap();
     let mut wrappers = Vec::new();
     #[cfg(unix)]
-    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::launch::TestProcessTree::new();
     thala_daemon::launch::launch_ready_jobs(
@@ -752,6 +755,7 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     wait_for_c8_daemon_ready(&mut daemon.0, &runtime);
     first_core.0.kill().unwrap();
     first_core.0.wait().unwrap();
+    drop(core_lock_holder);
     let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let current: serde_json::Value =
@@ -767,9 +771,11 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
     }
     assert!(daemon.0.try_wait().unwrap().is_none());
     #[cfg(unix)]
-    let live_facts = thala_daemon::platform::unix::process_tree_port().probe(&runtime_before);
+    let live_facts =
+        thala_daemon::platform::unix::process_tree_port(Default::default()).probe(&runtime_before);
     #[cfg(windows)]
-    let live_facts = thala_daemon::platform::windows::process_tree_port().probe(&runtime_before);
+    let live_facts = thala_daemon::platform::windows::process_tree_port(Default::default())
+        .probe(&runtime_before);
     assert_eq!(
         thala_domain::job::inspect_outcome(&live_facts),
         InspectOutcome::Alive,
@@ -795,11 +801,32 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let outcome = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
-    assert!(matches!(
-        outcome,
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
+    // The restarted Core is the real thala-core, which collects the completed job itself. The test
+    // waits for that collection and does not harvest on the Core's behalf.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let collected = thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.r#ref == job.r#ref
+                    && matches!(
+                        row.state,
+                        thala_domain::job::JobState::Terminal {
+                            collected: true,
+                            ..
+                        }
+                    )
+            });
+        if collected {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restarted real Core did not collect the completed job"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let rows = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
     assert_eq!(
         rows.len(),
@@ -807,18 +834,9 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         "Core restart must not create another attempt"
     );
     assert_eq!(rows[0].r#ref, job.r#ref);
-    assert!(matches!(
-        rows[0].state,
-        thala_domain::job::JobState::Terminal {
-            collected: true,
-            ..
-        }
-    ));
-    let second = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
-    assert!(matches!(
-        second,
-        thala_store::write::HarvestOutcome::AlreadyCollected
-    ));
+    assert_eq!(rows[0].generation, job.generation);
+    // Collected exactly once: a later tick of the real Core must not add a second result.
+    std::thread::sleep(std::time::Duration::from_millis(300));
     let result_count: i64 = connection
         .query_row(
             "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
@@ -827,13 +845,30 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         )
         .unwrap();
     assert_eq!(result_count, 1);
-    assert_eq!(rows[0].generation, job.generation);
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim).unwrap()[0].state,
+        thala_domain::job::JobState::Terminal {
+            collected: true,
+            ..
+        }
+    ));
     assert!(!std::fs::read(runtime_dir.join("stdout.log"))
         .unwrap()
         .is_empty());
+    stop_real_core(&runtime, &mut daemon.0);
 }
 
-struct RunningDaemon(Child);
+/// Stops the real Core that the daemon started for this test. The daemon is killed first so that
+/// nothing restarts the Core. The shared helper then stops the Core and waits until core.lock is free;
+/// that holds even when the exited Core is never reaped.
+fn stop_real_core(runtime: &common::TestRuntime, daemon: &mut Child) {
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    common::daemon::stop_real_core(std::path::Path::new(&runtime.paths.state_dir))
+        .unwrap_or_else(|reason| panic!("{reason}"));
+}
+
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
@@ -846,11 +881,13 @@ fn wait_for_c8_runtime(runtime: &common::TestRuntime, job: &thala_domain::job::J
     let path = std::path::Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("runtime.json");
+    let runtime_dir = path.parent().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !path.is_file() {
         assert!(
             std::time::Instant::now() < deadline,
-            "wrapper did not write runtime.json"
+            "wrapper did not write runtime.json; {}",
+            common::wp7::runtime_directory_diagnostic(runtime_dir)
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -865,13 +902,7 @@ fn wait_for_c8_daemon_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
             return;
         }
         if let Some(status) = daemon.try_wait().unwrap() {
-            let mut stderr = String::new();
-            daemon
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
+            let stderr = common::daemon::stderr_text(daemon);
             panic!("daemon exited before ready ({status}): {stderr}");
         }
         assert!(

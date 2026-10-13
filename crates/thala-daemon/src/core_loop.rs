@@ -475,15 +475,14 @@ fn derive_core_step(
         .actions()
         .iter()
         .filter_map(|action| match action {
-            NextAction::ReadyJob(ready) => facts
-                .plan
-                .as_ref()
-                .and_then(|plan| plan.stages.iter().find(|stage| stage.id == ready.stage))
-                .filter(|stage| {
-                    !stage.required_skill_digests.is_empty()
-                        || !stage.required_skill_names.is_empty()
-                })
-                .map(|stage| (stage, ready.agent_model.clone())),
+            NextAction::ReadyJob(ready) => {
+                thala_domain::next_step::stage_for_ready_job(facts, &ready.stage)
+                    .filter(|stage| {
+                        !stage.required_skill_digests.is_empty()
+                            || !stage.required_skill_names.is_empty()
+                    })
+                    .map(|stage| (stage, ready.agent_model.clone()))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -751,10 +750,9 @@ fn dispatch_ready(
     ready: &thala_domain::next_step::ReadyJob,
     now: u64,
 ) -> io::Result<()> {
-    let stage = facts
-        .plan
-        .as_ref()
-        .and_then(|plan| plan.stages.iter().find(|stage| stage.id == ready.stage))
+    // Same resolution as the daemon's launch (m3-wp10-r2-rulings): a planning ReadyJob without a
+    // valid plan resolves to the bootstrap planner instead of failing the dispatch.
+    let stage = thala_domain::next_step::stage_for_ready_job(facts, &ready.stage)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ReadyJob stage 不存在"))?;
     let identity = Digest::of(&(&facts.claim.id, &ready.stage, ready.stage_contract_digest));
     let job_id = core_generated_job_id(&identity);
@@ -882,20 +880,38 @@ fn run_git_operation(
         GitOperationIntent::CreateCandidateRef {
             candidate,
             source_commit,
-        } => GitOperation {
-            id: operation_id,
-            claim: facts.claim.id.clone(),
-            kind: GitOperationKind::CreateCandidateRef,
-            expected_source: Some(source_commit.clone()),
-            expected_target: None,
-            strategy: None,
-            expected_result: None,
-            ship_candidate: None,
-            candidate: Some(candidate.clone()),
-            child_candidate: None,
-            requested_seq: seq,
-            result: None,
-        },
+        } => {
+            // The 0003 guard requires the result tree that the candidate row records, so the
+            // operation carries the tree of this candidate's own identity.
+            let tree = facts
+                .candidates
+                .iter()
+                .find(|record| &record.id == candidate)
+                .and_then(|record| match &record.identity {
+                    CandidateIdentity::Git { tree, .. } => Some(tree.clone()),
+                    CandidateIdentity::Blob { .. } => None,
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "candidate ref 需要 Git candidate 的 result tree",
+                    )
+                })?;
+            GitOperation {
+                id: operation_id,
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::CreateCandidateRef,
+                expected_source: Some(source_commit.clone()),
+                expected_target: None,
+                strategy: None,
+                expected_result: Some(ExpectedResult::ResultTree(tree)),
+                ship_candidate: None,
+                candidate: Some(candidate.clone()),
+                child_candidate: None,
+                requested_seq: seq,
+                result: None,
+            }
+        }
         GitOperationIntent::FormShipCandidate {
             source,
             source_commit,

@@ -70,9 +70,9 @@ impl thala_daemon::platform::ProcessTreePort for ProcessTree {
 
     fn probe(&self, runtime: &thala_domain::job::RuntimeRecord) -> thala_domain::job::ProcessFacts {
         #[cfg(unix)]
-        let port = thala_daemon::platform::unix::process_tree_port();
+        let port = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let port = thala_daemon::platform::windows::process_tree_port();
+        let port = thala_daemon::platform::windows::process_tree_port(Default::default());
         thala_daemon::platform::ProcessTreePort::probe(&port, runtime)
     }
 
@@ -82,9 +82,9 @@ impl thala_daemon::platform::ProcessTreePort for ProcessTree {
         launch: &thala_domain::job::LaunchRecord,
     ) -> Option<bool> {
         #[cfg(unix)]
-        let port = thala_daemon::platform::unix::process_tree_port();
+        let port = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let port = thala_daemon::platform::windows::process_tree_port();
+        let port = thala_daemon::platform::windows::process_tree_port(Default::default());
         thala_daemon::platform::ProcessTreePort::nonce_process_exists(&port, nonce, launch)
     }
 
@@ -94,9 +94,9 @@ impl thala_daemon::platform::ProcessTreePort for ProcessTree {
         grace_secs: u64,
     ) -> Result<(), thala_daemon::platform::LaunchError> {
         #[cfg(unix)]
-        let port = thala_daemon::platform::unix::process_tree_port();
+        let port = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let port = thala_daemon::platform::windows::process_tree_port();
+        let port = thala_daemon::platform::windows::process_tree_port(Default::default());
         thala_daemon::platform::ProcessTreePort::kill_tree(&port, runtime, grace_secs)
     }
 
@@ -106,9 +106,9 @@ impl thala_daemon::platform::ProcessTreePort for ProcessTree {
         grace_secs: u64,
     ) -> Result<(), thala_daemon::platform::LaunchError> {
         #[cfg(unix)]
-        let port = thala_daemon::platform::unix::process_tree_port();
+        let port = thala_daemon::platform::unix::process_tree_port(Default::default());
         #[cfg(windows)]
-        let port = thala_daemon::platform::windows::process_tree_port();
+        let port = thala_daemon::platform::windows::process_tree_port(Default::default());
         thala_daemon::platform::ProcessTreePort::kill_by_nonce(&port, launch, grace_secs)
     }
 }

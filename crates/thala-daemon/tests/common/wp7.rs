@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
+use std::path::Path;
 
 use thala_domain::agent::DiscoveryRecord;
 use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
@@ -8,6 +10,189 @@ use thala_domain::ids::{BudgetId, BuildId, CommitId, JobId, LedgerEntryId, Reser
 use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
 use thala_domain::persona::Persona;
 use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+/// Include the runtime artifacts and wrapper-visible logs when launch integration tests time out.
+pub fn runtime_directory_diagnostic(runtime_dir: &Path) -> String {
+    let mut entries = match fs::read_dir(runtime_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            return format!(
+                "runtime_dir={} read_dir_error={error}{}",
+                runtime_dir.display(),
+                parent_subprocess_diagnostic(runtime_dir)
+            );
+        }
+    };
+    entries.sort();
+    let mut diagnostic = format!("runtime_dir={} contents:", runtime_dir.display());
+    for path in entries {
+        match fs::metadata(&path) {
+            Ok(metadata) => diagnostic.push_str(&format!(
+                "\n{} ({} bytes)",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                metadata.len()
+            )),
+            Err(error) => diagnostic.push_str(&format!(
+                "\n{} (metadata error: {error})",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )),
+        }
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(
+                "wrapper.stderr.log"
+                    | "stdout.log"
+                    | "stderr.log"
+                    | "runtime.json"
+                    | "terminal.json"
+            )
+        ) {
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let shown = &bytes[..bytes.len().min(8 * 1024)];
+                    diagnostic.push_str(&format!(
+                        "\n--- {} ---\n{}",
+                        path.file_name().unwrap_or_default().to_string_lossy(),
+                        String::from_utf8_lossy(shown)
+                    ));
+                    if bytes.len() > shown.len() {
+                        diagnostic.push_str("\n<truncated>");
+                    }
+                }
+                Err(error) => diagnostic.push_str(&format!("\nread error: {error}")),
+            }
+        }
+        if matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("launch.json" | "daemon-config.json")
+        ) {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if path.file_name().and_then(|name| name.to_str()) == Some("launch.json") {
+                        let argv0 = value
+                            .get("argv")
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|argv| argv.first())
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("<missing>");
+                        let shell = value
+                            .get("shell_program")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("<missing>");
+                        let cwd = value
+                            .get("worktree_path")
+                            .and_then(serde_json::Value::as_str)
+                            .or_else(|| value.get("job_home").and_then(serde_json::Value::as_str))
+                            .unwrap_or("<missing>");
+                        diagnostic.push_str(&format!(
+                            "\nlaunch argv[0]={argv0} shell_program={shell} cwd={cwd}"
+                        ));
+                    } else if let Some(endpoint) = value
+                        .pointer("/paths/monitor_endpoint")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        diagnostic.push_str(&format!("\nmonitor_endpoint={endpoint}"));
+                    }
+                }
+            }
+        }
+    }
+    diagnostic.push_str(&parent_subprocess_diagnostic(runtime_dir));
+    diagnostic
+}
+
+/// The crash-launch helper writes its output and no-crash report into the runtime root that holds
+/// `runtime_dir`; append them so a parent failure shows what the helper saw.
+fn parent_subprocess_diagnostic(runtime_dir: &Path) -> String {
+    runtime_dir
+        .parent()
+        .map(super::launch_recovery::subprocess_diagnostic)
+        .unwrap_or_default()
+}
+
+/// Launch-side state for a timed-out wait on a job (or on any job when `job` is None): every runtime
+/// directory and every directory launch isolated under the isolation root, each with its
+/// wrapper.stderr.log. When a wrapper never writes runtime.json and is no longer in its Job Object,
+/// launch moves the runtime directory to `launch-abandoned-<job>@<attempt>-*` (isolate_unlaunched), so
+/// the job's directory is looked up in both roots.
+pub fn launch_tree_diagnostic(
+    paths: &thala_daemon::config::RuntimePaths,
+    job: Option<&JobRef>,
+) -> String {
+    let runtime_name = job.map(|job| format!("job-{}@{}", job.job, job.attempt));
+    let isolated_prefix = job.map(|job| format!("launch-abandoned-{}@{}-", job.job, job.attempt));
+    let mut diagnostic = String::new();
+    append_directory_listing(
+        &mut diagnostic,
+        "runtime_root",
+        &paths.runtime_root,
+        |name| {
+            runtime_name
+                .as_deref()
+                .map_or(true, |wanted| name == wanted)
+        },
+    );
+    append_directory_listing(
+        &mut diagnostic,
+        "isolation_root",
+        &paths.isolation_root,
+        |name| {
+            isolated_prefix
+                .as_deref()
+                .map_or(true, |prefix| name.starts_with(prefix))
+        },
+    );
+    diagnostic
+}
+
+fn append_directory_listing(
+    diagnostic: &mut String,
+    label: &str,
+    root: &str,
+    wanted: impl Fn(&str) -> bool,
+) {
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            let mut dirs = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(&wanted)
+                })
+                .collect::<Vec<_>>();
+            dirs.sort();
+            diagnostic.push_str(&format!("{label}={root} entries={}", dirs.len()));
+            for dir in dirs {
+                diagnostic.push('\n');
+                diagnostic.push_str(&runtime_directory_diagnostic(&dir));
+            }
+        }
+        Err(error) => diagnostic.push_str(&format!("{label}={root} read_dir_error={error}")),
+    }
+    diagnostic.push('\n');
+}
+
+/// Harness executables as the daemon will run them, with whether each exists. A missing or
+/// misplaced fake harness is the first thing to rule out when a job never starts.
+pub fn harness_executable_diagnostic(
+    harness_executables: &BTreeMap<thala_domain::agent::HarnessKind, String>,
+) -> String {
+    harness_executables
+        .iter()
+        .map(|(kind, path)| {
+            format!(
+                "harness {kind:?}: {path} (exists={})",
+                Path::new(path).is_file()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 /// Add a uniquely named Ready builder claim to a shared test store for WP7 capacity fixtures.
 #[allow(clippy::too_many_arguments)]
@@ -32,7 +217,7 @@ pub fn install_ready_builder_claim(
         discovery,
         global_capacity,
         expected_build,
-        Shell::Bash,
+        super::platform_shell(),
     )
 }
 

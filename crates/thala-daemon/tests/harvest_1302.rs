@@ -348,6 +348,7 @@ fn c4_1302_live_target_dir_inside_worktree_gives_build_id() {
         "c4-1302-live-target",
         GateRunnerKind::CargoTest,
     );
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     let result = fixture.result();
@@ -375,6 +376,7 @@ fn c4_1302_live_shared_target_dir_is_history_only() {
             .unwrap()[0]
             .path = "../shared-target/debug/deps/fixture-test".into();
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(fixture.result().binding.actual_build, None);
@@ -388,6 +390,7 @@ fn c4_1302_live_shared_target_dir_is_history_only() {
 fn c4_1302_live_ship_candidate_uses_temp_ref_integration_tree() {
     let fixture =
         common::harvest::CoreHarvestFixture::ship_candidate_gate("c4-1302-ship-integration");
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(
@@ -423,6 +426,7 @@ fn c4_1302_preseeded_ignored_artifact_is_history_only() {
             .unwrap()
             .worktree_fresh_at_launch = false;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(fixture.result().binding.actual_build, None);
@@ -442,6 +446,7 @@ fn c4_1302_tracked_change_during_run_is_history_only() {
             .unwrap()
             .tracked_matches_baseline = false;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(fixture.result().binding.actual_build, None);
@@ -464,6 +469,7 @@ fn c4_1302_cargo_config_target_dir_overridden_by_env() {
             .unwrap()[0]
             .path = "target/debug/deps/fixture-test".into();
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(
@@ -486,6 +492,7 @@ fn c4_1302_measured_with_isolated_git_env() {
             .unwrap()
             .measured_with_isolated_git = true;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(
@@ -498,6 +505,7 @@ fn c4_1302_measured_with_isolated_git_env() {
 #[test]
 fn c4_1302_reviewer_result_measured_and_applied() {
     let fixture = common::harvest::CoreHarvestFixture::reviewer("c4-1302-reviewer-measured");
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(
@@ -511,6 +519,7 @@ fn c4_1302_reviewer_result_measured_and_applied() {
 #[test]
 fn c4_1302_live_installed_binary_on_path_is_history_only() {
     let fixture = common::harvest::CoreHarvestFixture::unmeasured_gate("c4-1302-installed-binary");
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(fixture.result().binding.actual_build, None);
@@ -527,6 +536,7 @@ fn c4_1302_non_current_harvest_does_not_raise() {
             .unwrap()
             .tracked_matches_baseline = false;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(persisted_acceptance(&fixture).0, "history_only");
@@ -552,6 +562,7 @@ fn c4_1302_crlf_checkout_unmodified_is_not_flagged() {
         location.tracked_matches_baseline = true;
         location.worktree_fresh_at_launch = true;
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(
@@ -573,6 +584,7 @@ fn c4_1302_cargo_partial_artifacts_with_compile_failure_is_not_pass() {
         location.gate_build_succeeded = Some(false);
         location.executed_artifacts = Some(Vec::new());
     });
+    common::wp10_harvest::confirm_synthetic_exit(&failed_build);
     failed_build.collect_with_real_core();
 
     assert_eq!(
@@ -598,6 +610,7 @@ fn c4_1302_cargo_partial_artifacts_with_compile_failure_is_not_pass() {
         location.gate_build_succeeded = Some(false);
         location.executed_artifacts = Some(Vec::new());
     });
+    common::wp10_harvest::confirm_synthetic_exit(&false_success);
     false_success.collect_with_real_core();
 
     assert_eq!(
@@ -613,6 +626,7 @@ fn c4_1302_worktree_exec_tracked_script_with_package_in_worktree_binds_build() {
         "c4-1302-worktree-exec-local",
         GateRunnerKind::WorktreeExec,
     );
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(
@@ -632,6 +646,7 @@ fn c4_1302_worktree_exec_installed_package_loaded_outside_worktree_is_history_on
         let location = terminal.build_location.as_mut().unwrap();
         location.artifacts_verified = Some(false);
     });
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
     assert_eq!(fixture.result().binding.actual_build, None);
@@ -655,6 +670,7 @@ fn c4_1302_worktree_exec_unloaded_or_child_process_package_is_history_only() {
                 terminal.build_location.as_mut().unwrap().artifacts_verified = Some(false);
             });
         }
+        common::wp10_harvest::confirm_synthetic_exit(&fixture);
         fixture.collect_with_real_core();
         if verified {
             assert_eq!(

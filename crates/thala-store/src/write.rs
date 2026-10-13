@@ -1970,89 +1970,114 @@ pub fn insert_candidate_ref(
     connection: &rusqlite::Connection,
     record: &CandidateRefRecord,
 ) -> Result<(), StoreError> {
-    immediate(connection, |tx| {
-        if record.ref_name
-            != format!(
-                "refs/thala/candidates/{}/{}",
-                record.claim, record.candidate
-            )
-        {
-            return Err(StoreError::InvalidData(
-                "candidate ref 名稱非 canonical 路徑".into(),
-            ));
+    immediate(connection, |tx| insert_candidate_ref_tx(tx, record))
+}
+
+fn insert_candidate_ref_tx(
+    tx: &Transaction<'_>,
+    record: &CandidateRefRecord,
+) -> Result<(), StoreError> {
+    if record.ref_name
+        != format!(
+            "refs/thala/candidates/{}/{}",
+            record.claim, record.candidate
+        )
+    {
+        return Err(StoreError::InvalidData(
+            "candidate ref 名稱非 canonical 路徑".into(),
+        ));
+    }
+    let (operation_kind, operation_candidate, child_candidate): (
+        String,
+        Option<String>,
+        Option<String>,
+    ) = tx.query_row(
+        "SELECT kind, candidate_id, child_candidate_id
+         FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
+        params![record.created_by.as_ref(), record.claim.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let (expected_result_kind, expected_result_id, result_kind, result_candidate): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = tx.query_row(
+        "SELECT expected_result_kind, expected_result_id, result_kind, result_candidate_id
+         FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
+        params![record.created_by.as_ref(), record.claim.as_ref()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let identity_matches = match operation_kind.as_str() {
+        "create_candidate_ref" => {
+            require_successful_operation_tx(
+                tx,
+                &record.created_by,
+                "create_candidate_ref",
+                &record.claim,
+            )?;
+            operation_candidate.as_deref() == Some(record.candidate.as_ref())
         }
-        let (operation_kind, operation_candidate, child_candidate): (
-            String,
-            Option<String>,
-            Option<String>,
-        ) = tx.query_row(
-            "SELECT kind, candidate_id, child_candidate_id
-             FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
-            params![record.created_by.as_ref(), record.claim.as_ref()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let (expected_result_kind, expected_result_id, result_kind, result_candidate): (
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = tx.query_row(
-            "SELECT expected_result_kind, expected_result_id, result_kind, result_candidate_id
-             FROM git_operations WHERE operation_id = ?1 AND claim_id = ?2",
-            params![record.created_by.as_ref(), record.claim.as_ref()],
+        "resync" => {
+            result_kind.as_deref() == Some("succeeded")
+                && child_candidate.as_deref() == Some(record.candidate.as_ref())
+                && result_candidate.as_deref() == Some(record.candidate.as_ref())
+        }
+        _ => false,
+    };
+    if !identity_matches {
+        return Err(StoreError::InvalidData(
+            "git operation candidate 與 CandidateRefRecord 不一致".into(),
+        ));
+    }
+    if expected_result_kind.as_deref() != Some("result_tree") {
+        return Err(StoreError::InvalidData(
+            "create_candidate_ref operation 必須宣告 result tree".into(),
+        ));
+    }
+    let candidate_tree: Option<String> = tx.query_row(
+        "SELECT tree_id FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2",
+        params![record.candidate.as_ref(), record.claim.as_ref()],
+        |row| row.get(0),
+    )?;
+    if candidate_tree
+        .as_deref()
+        .is_some_and(|tree| Some(tree) != expected_result_id.as_deref())
+    {
+        return Err(StoreError::InvalidData(
+            "create_candidate_ref result tree 與 candidate identity 不一致".into(),
+        ));
+    }
+    if record.recycled_by.is_some() {
+        return Err(StoreError::InvalidData(
+            "新 candidate ref 不可預先帶 recycled_by".into(),
+        ));
+    }
+    let existing: Option<(String, String, Option<String>, Option<i64>)> = tx
+        .query_row(
+            "SELECT candidate_id, created_by, recycled_by, retain_until_unix
+             FROM candidate_refs WHERE ref_name = ?1 AND claim_id = ?2",
+            params![record.ref_name, record.claim.as_ref()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        let identity_matches = match operation_kind.as_str() {
-            "create_candidate_ref" => {
-                require_successful_operation_tx(
-                    tx,
-                    &record.created_by,
-                    "create_candidate_ref",
-                    &record.claim,
-                )?;
-                operation_candidate.as_deref() == Some(record.candidate.as_ref())
-            }
-            "resync" => {
-                result_kind.as_deref() == Some("succeeded")
-                    && child_candidate.as_deref() == Some(record.candidate.as_ref())
-                    && result_candidate.as_deref() == Some(record.candidate.as_ref())
-            }
-            _ => false,
-        };
-        if !identity_matches {
-            return Err(StoreError::InvalidData(
-                "git operation candidate 與 CandidateRefRecord 不一致".into(),
-            ));
-        }
-        if expected_result_kind.as_deref() != Some("result_tree") {
-            return Err(StoreError::InvalidData(
-                "create_candidate_ref operation 必須宣告 result tree".into(),
-            ));
-        }
-        let candidate_tree: Option<String> = tx.query_row(
-            "SELECT tree_id FROM candidates WHERE candidate_id = ?1 AND claim_id = ?2",
-            params![record.candidate.as_ref(), record.claim.as_ref()],
-            |row| row.get(0),
-        )?;
-        if candidate_tree
-            .as_deref()
-            .is_some_and(|tree| Some(tree) != expected_result_id.as_deref())
+        )
+        .optional()?;
+    if let Some((candidate, created_by, recycled_by, retain_until_unix)) = existing {
+        if candidate == record.candidate.as_ref()
+            && created_by == record.created_by.as_ref()
+            && recycled_by.as_deref() == record.recycled_by.as_ref().map(OperationId::as_ref)
+            && retain_until_unix == record.retain_until_unix
         {
-            return Err(StoreError::InvalidData(
-                "create_candidate_ref result tree 與 candidate identity 不一致".into(),
-            ));
+            return Ok(());
         }
-        if record.recycled_by.is_some() {
-            return Err(StoreError::InvalidData(
-                "新 candidate ref 不可預先帶 recycled_by".into(),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by, recycled_by, retain_until_unix) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-            params![record.ref_name, record.claim.as_ref(), record.candidate.as_ref(), record.created_by.as_ref(), record.retain_until_unix],
-        )?;
-        Ok(())
-    })
+        return Err(StoreError::InvalidData(
+            "candidate ref 已存在但其建立身分不一致".into(),
+        ));
+    }
+    tx.execute(
+        "INSERT INTO candidate_refs(ref_name, claim_id, candidate_id, created_by, recycled_by, retain_until_unix) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        params![record.ref_name, record.claim.as_ref(), record.candidate.as_ref(), record.created_by.as_ref(), record.retain_until_unix],
+    )?;
+    Ok(())
 }
 
 /// Recycle a candidate ref only after the domain retention/reference checks pass.
@@ -3366,6 +3391,31 @@ pub fn record_git_operation_result(
             |row| row.get::<_, String>(0),
         )?);
         record_git_operation_result_tx(tx, operation, result)?;
+        if let GitOperationResult::Succeeded { .. } = result {
+            let create_candidate: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT claim_id, candidate_id FROM git_operations
+                     WHERE operation_id = ?1 AND kind = 'create_candidate_ref'",
+                    [operation.as_ref()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((claim_id, candidate_id)) = create_candidate {
+                let claim = ClaimId::from(claim_id);
+                let candidate = CandidateId::from(candidate_id);
+                insert_candidate_ref_tx(
+                    tx,
+                    &CandidateRefRecord {
+                        claim: claim.clone(),
+                        candidate: candidate.clone(),
+                        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
+                        created_by: operation.clone(),
+                        recycled_by: None,
+                        retain_until_unix: None,
+                    },
+                )?;
+            }
+        }
         insert_notification_tx(
             tx,
             Some(&claim),

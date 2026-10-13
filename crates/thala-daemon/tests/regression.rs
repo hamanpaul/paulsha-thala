@@ -3,7 +3,6 @@
 mod common;
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -581,14 +580,7 @@ fn c3_1307_long_job_does_not_block_control_plane() {
             break;
         }
         if let Some(status) = daemon.0.try_wait().unwrap() {
-            let mut stderr = String::new();
-            daemon
-                .0
-                .stderr
-                .take()
-                .expect("daemon stderr is captured")
-                .read_to_string(&mut stderr)
-                .unwrap();
+            let stderr = common::daemon::stderr_text(&daemon.0);
             panic!("daemon exited before both jobs launched ({status}): {stderr}");
         }
         assert!(

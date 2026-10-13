@@ -22,6 +22,7 @@ use thala_domain::next_step::{
 };
 use thala_domain::ports::{DeterministicFallback, GitOperationPort};
 use thala_domain::projection::TickStatsView;
+use thala_domain::ship_candidate::{ShipCandidate, TargetTip};
 use thala_domain::skill::SkillListSnapshot;
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_git::cli::GitCli;
@@ -168,6 +169,12 @@ fn run_tick(
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
+        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
+            eprintln!(
+                "Core could not resume planner adoption for {}: {error}",
+                claim.id
+            );
+        }
         if let Err(error) = process_claim(
             connection,
             config,
@@ -182,7 +189,26 @@ fn run_tick(
         }
     }
     request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
-    harvest_ready_jobs(connection, config, runtime_instance_id, git, now)?;
+    #[cfg(unix)]
+    let process_tree = crate::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let process_tree = crate::platform::windows::process_tree_port(config.inherited_env.clone());
+    harvest_ready_jobs(
+        connection,
+        config,
+        runtime_instance_id,
+        git,
+        &process_tree,
+        now,
+    )?;
+    for claim in &open_claims {
+        if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
+            eprintln!(
+                "Core could not resume planner adoption for {}: {error}",
+                claim.id
+            );
+        }
+    }
     Ok(())
 }
 
@@ -325,6 +351,15 @@ fn process_claim(
             return Ok(());
         }
     };
+    if reconcile_pending_git_operations(connection, git, &facts)? {
+        facts = match load_claim_facts_for_tick(connection, claim, runtime_instance_id, now) {
+            Ok(facts) => facts,
+            Err(error) => {
+                persist_facts_unavailable_view(connection, claim, now, &error)?;
+                return Ok(());
+            }
+        };
+    }
     let mut derivation = derive_core_step(&facts, git, &config.harness_tables);
     let mut step = match derivation {
         Derivation::Continue(step) => step,
@@ -847,7 +882,7 @@ fn run_git_operation(
     facts: &ClaimFacts,
     intent: &GitOperationIntent,
 ) -> io::Result<()> {
-    let seq = next_facts_seq(connection)?;
+    let mut seq = next_facts_seq(connection)?;
     let operation_digest = Digest::of(&(&facts.claim.id, intent, seq)).to_string();
     let operation_id = OperationId::from(format!("go-{}", &operation_digest[..16]));
     let mut operation = match intent {
@@ -917,29 +952,372 @@ fn run_git_operation(
             source_commit,
             target,
             strategy,
-        } => GitOperation {
-            id: operation_id,
-            claim: facts.claim.id.clone(),
-            kind: GitOperationKind::FormShipCandidate,
-            expected_source: Some(source_commit.clone()),
-            expected_target: Some(target.clone()),
-            strategy: Some(*strategy),
-            expected_result: None,
-            ship_candidate: None,
-            candidate: Some(source.clone()),
-            child_candidate: None,
-            requested_seq: seq,
-            result: None,
-        },
+        } => {
+            let source_candidate = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == source)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "FormShipCandidate source 不存在")
+                })?;
+            let Some(tree) = git
+                .form_ship_candidate_preview(source_commit, &target.commit)
+                .map_err(|error| io::Error::other(error.to_string()))?
+            else {
+                eprintln!(
+                    "FormShipCandidate merge conflict for claim {}",
+                    facts.claim.id
+                );
+                return Ok(());
+            };
+            let target_tip = TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: target.commit.clone(),
+            };
+            let ship_candidate = ShipCandidate::new(
+                facts.claim.id.clone(),
+                source_candidate.id.clone(),
+                target_tip.clone(),
+                *strategy,
+                tree.clone(),
+                None,
+                seq,
+            );
+            ensure_ship_candidate(connection, &ship_candidate)?;
+            // The ship-candidate fact and the Git operation are distinct immutable rows. Reserve
+            // the next sequence after persisting the candidate so the operation follows it.
+            seq = next_facts_seq(connection)?;
+            GitOperation {
+                id: operation_id,
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::FormShipCandidate,
+                expected_source: Some(source_commit.clone()),
+                expected_target: Some(target_tip),
+                strategy: Some(*strategy),
+                expected_result: Some(ExpectedResult::ResultTree(tree)),
+                ship_candidate: Some(ship_candidate.id),
+                candidate: Some(source.clone()),
+                child_candidate: None,
+                requested_seq: seq,
+                result: None,
+            }
+        }
         _ => return Ok(()),
     };
+    if operation.kind == GitOperationKind::CreateCandidateRef {
+        crate::crash_point::crash_point(
+            crate::crash_point::CrashPoint::CoreCandidateAcceptedBeforeRefIntent,
+        );
+    }
     thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
     if let Ok(result) = git.execute(&operation) {
+        if operation.kind == GitOperationKind::CreateCandidateRef
+            && matches!(
+                result,
+                thala_domain::git_operation::GitOperationResult::Succeeded { .. }
+            )
+        {
+            crate::crash_point::crash_point(
+                crate::crash_point::CrashPoint::GitAfterRefUpdateBeforeResult,
+            );
+        }
         operation.result = Some(result.clone());
         thala_store::write::record_git_operation_result(connection, &operation.id, &result)
             .map_err(store_error)?;
     }
     Ok(())
+}
+
+fn ensure_ship_candidate(connection: &Connection, candidate: &ShipCandidate) -> io::Result<()> {
+    let facts =
+        thala_store::facts::load_claim_facts(connection, &candidate.claim).map_err(store_error)?;
+    if let Some(existing) = facts
+        .ship_candidates
+        .iter()
+        .find(|existing| existing.id == candidate.id)
+    {
+        if existing.source == candidate.source
+            && existing.expected_target == candidate.expected_target
+            && existing.strategy == candidate.strategy
+            && existing.result_tree == candidate.result_tree
+        {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ShipCandidate id 已存在但其內容不一致",
+        ));
+    }
+    thala_store::write::insert_ship_candidate(connection, candidate).map_err(store_error)
+}
+
+/// Reconcile Core-owned operations whose intent was committed without a result. The Core inspects
+/// only the requested canonical ref and records a definitive result; it never re-executes an
+/// ambiguous Git operation.
+fn reconcile_pending_git_operations(
+    connection: &Connection,
+    git: &GitCli,
+    facts: &ClaimFacts,
+) -> io::Result<bool> {
+    let mut changed = false;
+    for operation in facts
+        .git_operations
+        .iter()
+        .filter(|operation| operation.result.is_none())
+    {
+        let Some(result) = reconcile_git_operation(connection, git, facts, operation)? else {
+            continue;
+        };
+        thala_store::write::record_git_operation_result(connection, &operation.id, &result)
+            .map_err(store_error)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn reconcile_git_operation(
+    connection: &Connection,
+    git: &GitCli,
+    facts: &ClaimFacts,
+    operation: &GitOperation,
+) -> io::Result<Option<thala_domain::git_operation::GitOperationResult>> {
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperationFailure, GitOperationResult, ResyncReceipt,
+    };
+
+    let completed_seq = || -> io::Result<Seq> { next_facts_seq(connection) };
+    let failure = |code: &str, message: &str| -> io::Result<GitOperationResult> {
+        Ok(GitOperationResult::Failed {
+            failure: GitOperationFailure::ProviderRejected {
+                code: code.to_owned(),
+                message: message.to_owned(),
+            },
+            completed_seq: completed_seq()?,
+        })
+    };
+
+    match operation.kind {
+        GitOperationKind::CreateCandidateRef => {
+            let Some(candidate) = operation.candidate.as_ref() else {
+                return Ok(Some(failure(
+                    "core-reconcile-invalid-intent",
+                    "CreateCandidateRef intent 缺少 candidate",
+                )?));
+            };
+            let Some(expected_commit) = operation.expected_source.as_ref() else {
+                return Ok(Some(failure(
+                    "core-reconcile-invalid-intent",
+                    "CreateCandidateRef intent 缺少 source commit",
+                )?));
+            };
+            let reference = format!("refs/thala/candidates/{}/{}", operation.claim, candidate);
+            let actual = commit_at_ref(git, &reference)?;
+            let expected_tree = match operation.expected_result.as_ref() {
+                Some(ExpectedResult::ResultTree(tree)) => Some(tree),
+                _ => None,
+            };
+            let actual_tree = git
+                .candidate_identity_of(&operation.claim, expected_commit, expected_commit)
+                .map_err(git_error)?;
+            let actual_tree = match actual_tree {
+                CandidateIdentity::Git { tree, .. } => tree,
+                CandidateIdentity::Blob { .. } => unreachable!("git adapter returned Git identity"),
+            };
+            if actual.as_ref() == Some(expected_commit)
+                && expected_tree.is_some_and(|expected| expected == &actual_tree)
+            {
+                Ok(Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: completed_seq()?,
+                }))
+            } else {
+                Ok(Some(failure(
+                    "core-ref-not-observed",
+                    "CreateCandidateRef canonical ref 未指向請求的 commit/tree；不重送操作",
+                )?))
+            }
+        }
+        GitOperationKind::FormShipCandidate => {
+            let (Some(ship_candidate), Some(expected_source), Some(target)) = (
+                operation.ship_candidate.as_ref(),
+                operation.expected_source.as_ref(),
+                operation.expected_target.as_ref(),
+            ) else {
+                return Ok(Some(failure(
+                    "core-reconcile-invalid-intent",
+                    "FormShipCandidate intent 身分欄位不完整",
+                )?));
+            };
+            let reference = format!("refs/thala/ship/{}/{}", operation.claim, ship_candidate);
+            let actual = commit_at_ref(git, &reference)?;
+            let expected_tree = match operation.expected_result.as_ref() {
+                Some(ExpectedResult::ResultTree(tree)) => Some(tree),
+                _ => None,
+            };
+            let actual_tree = actual
+                .as_ref()
+                .map(|commit| git.candidate_identity_of(&operation.claim, commit, &target.commit))
+                .transpose()
+                .map_err(git_error)?
+                .and_then(|identity| match identity {
+                    CandidateIdentity::Git { tree, .. } => Some(tree),
+                    CandidateIdentity::Blob { .. } => None,
+                });
+            let actual_parents = actual
+                .as_ref()
+                .and_then(|commit| thala_domain::ports::GitHistoryPort::parents(git, commit));
+            let expected_parents = match operation.strategy {
+                Some(thala_domain::ship_candidate::MergeStrategy::MergeCommit) => operation
+                    .expected_target
+                    .as_ref()
+                    .map(|target| vec![target.commit.clone(), expected_source.clone()]),
+                Some(
+                    thala_domain::ship_candidate::MergeStrategy::Squash
+                    | thala_domain::ship_candidate::MergeStrategy::Rebase,
+                ) => operation
+                    .expected_target
+                    .as_ref()
+                    .map(|target| vec![target.commit.clone()]),
+                None => None,
+            };
+            if actual.is_some()
+                && expected_tree.is_some_and(|expected| actual_tree.as_ref() == Some(expected))
+                && actual_parents == expected_parents
+            {
+                Ok(Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: Some(ship_candidate.clone()),
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: completed_seq()?,
+                }))
+            } else {
+                Ok(Some(failure(
+                    "core-ref-not-observed",
+                    "FormShipCandidate canonical ref 未指向請求的 result tree；不重送操作",
+                )?))
+            }
+        }
+        GitOperationKind::Resync => {
+            let (Some(source), Some(source_commit), Some(target), Some(child)) = (
+                operation.candidate.as_ref(),
+                operation.expected_source.as_ref(),
+                operation.expected_target.as_ref(),
+                operation.child_candidate.as_ref(),
+            ) else {
+                return Ok(Some(failure(
+                    "core-reconcile-invalid-intent",
+                    "Resync intent 身分欄位不完整",
+                )?));
+            };
+            let reference = format!("refs/thala/candidates/{}/{}", operation.claim, child);
+            let actual = commit_at_ref(git, &reference)?;
+            let Some(commit) = actual else {
+                return Ok(Some(failure(
+                    "core-ref-not-observed",
+                    "Resync child ref 未建立；不重送操作",
+                )?));
+            };
+            let Some(source_candidate) = facts
+                .candidates
+                .iter()
+                .find(|candidate| &candidate.id == source)
+            else {
+                return Ok(Some(failure(
+                    "core-reconcile-invalid-intent",
+                    "Resync source candidate 不存在",
+                )?));
+            };
+            let (source_base, expected_work_diff) = match &source_candidate.identity {
+                CandidateIdentity::Git {
+                    base, work_diff, ..
+                } => (base, work_diff),
+                CandidateIdentity::Blob { .. } => {
+                    return Ok(Some(failure(
+                        "core-reconcile-invalid-intent",
+                        "Resync source candidate 不是 Git candidate",
+                    )?));
+                }
+            };
+            let (preview_tree, preview_work_diff, merge_base) = git
+                .resync_preview(source_commit, &target.commit)
+                .map_err(git_error)?;
+            if &merge_base != source_base {
+                return Ok(Some(failure(
+                    "core-reconcile-base-mismatch",
+                    &resync_base_mismatch_diagnostic(&merge_base, source_base),
+                )?));
+            }
+            let identity = git
+                .candidate_identity_of(&operation.claim, &commit, &target.commit)
+                .map_err(git_error)?;
+            let parents = thala_domain::ports::GitHistoryPort::parents(git, &commit);
+            let CandidateIdentity::Git {
+                tree, work_diff, ..
+            } = identity
+            else {
+                return Ok(Some(failure(
+                    "core-ref-not-observed",
+                    "Resync child ref 的 commit identity 無效；不重送操作",
+                )?));
+            };
+            let expected_tree = match operation.expected_result.as_ref() {
+                Some(ExpectedResult::ResultTree(tree)) => Some(tree),
+                _ => None,
+            };
+            if expected_tree != Some(&tree)
+                || expected_tree != Some(&preview_tree)
+                || expected_work_diff != &work_diff
+                || expected_work_diff != &preview_work_diff
+                || parents != Some(vec![target.commit.clone()])
+            {
+                return Ok(Some(failure(
+                    "core-ref-not-observed",
+                    "Resync child ref 的 tree/work_diff 與請求不符；不重送操作",
+                )?));
+            }
+            let receipt = ResyncReceipt {
+                commit: commit.clone(),
+                tree,
+                work_diff,
+                touched_paths: git
+                    .touched_paths(&commit, &target.commit)
+                    .map_err(git_error)?,
+            };
+            Ok(Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: Some(receipt),
+                archive: None,
+                completed_seq: completed_seq()?,
+            }))
+        }
+        GitOperationKind::CreatePullRequest
+        | GitOperationKind::Merge
+        | GitOperationKind::CloseIssue
+        | GitOperationKind::Archive
+        | GitOperationKind::RecycleCandidateRef
+        | GitOperationKind::DeleteBranch => Ok(None),
+    }
+}
+
+fn commit_at_ref(git: &GitCli, reference: &str) -> io::Result<Option<thala_domain::ids::CommitId>> {
+    Ok(git
+        .for_each_ref(reference)
+        .map_err(git_error)?
+        .into_iter()
+        .find_map(|(name, commit)| (name == reference).then_some(commit)))
+}
+
+fn git_error(error: thala_git::cli::GitCliError) -> io::Error {
+    io::Error::other(error)
 }
 
 fn prepare_resync_operation(
@@ -1637,6 +2015,230 @@ mod tests {
             resync_base_mismatch_diagnostic(&base, &target_commit),
             format!("merge base 與 candidate base 不符：{base} != {target_commit}")
         );
+    }
+
+    #[test]
+    fn m3_wp10_form_ship_candidate_persists_identity_and_dispatches_integration_gate() {
+        use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+        use thala_domain::candidate::CandidateIdentity;
+        use thala_domain::ids::{BranchName, BudgetId};
+        use thala_domain::next_step::GitOperationIntent;
+        use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        let repository = tempfile::tempdir().expect("temporary Git repository");
+        git_output(repository.path(), &["init", "--quiet"]);
+        git_output(repository.path(), &["config", "user.name", "Core Test"]);
+        git_output(
+            repository.path(),
+            &["config", "user.email", "core-test@example.invalid"],
+        );
+        std::fs::write(repository.path().join("README.md"), "accepted source\n")
+            .expect("write accepted source");
+        git_output(repository.path(), &["add", "--all"]);
+        git_output(
+            repository.path(),
+            &["commit", "--quiet", "-m", "accepted source"],
+        );
+        git_output(repository.path(), &["branch", "-m", "main"]);
+        let mut git = GitCli::open(repository.path()).expect("open temporary Git repository");
+        let target = git
+            .head_commit(repository.path())
+            .expect("read target commit")
+            .expect("target commit exists");
+        let tree = git
+            .head_tree(repository.path())
+            .expect("read target tree")
+            .expect("target tree exists");
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate(tree.as_ref(), target.as_ref())
+            .build();
+        facts.claim.target_branch = BranchName::from("main");
+        facts.merge_queue.current_tip = target.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = target.clone());
+        let target_snapshot = facts
+            .snapshots
+            .get(&SnapshotKind::GitTargetTip)
+            .expect("fixture target-tip snapshot")
+            .clone();
+        let SnapshotBody::GitTargetTip(mut target_body) = target_snapshot.body else {
+            panic!("fixture target-tip snapshot has the declared body");
+        };
+        target_body.commit = target.clone();
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            thala_domain::snapshot::Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                target_snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(target_body),
+            )
+            .expect("updated target snapshot is valid"),
+        );
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from("m3-wp10-form-ship-budget"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("valid claim budget"),
+        );
+        facts
+            .authorization
+            .allowed_git_operations
+            .insert(GitOperationKind::FormShipCandidate);
+        let candidate = facts.candidates[0].clone();
+        assert!(matches!(candidate.identity, CandidateIdentity::Git { .. }));
+
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).expect("persist accepted source facts");
+        let intent = GitOperationIntent::FormShipCandidate {
+            source: candidate.id.clone(),
+            source_commit: target.clone(),
+            target: TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: target.clone(),
+            },
+            strategy: MergeStrategy::MergeCommit,
+        };
+        run_git_operation(&connection, &mut git, &facts, &intent)
+            .expect("Core forms a ship candidate with a previewed result tree");
+
+        let loaded = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let ship = loaded
+            .ship_candidates
+            .iter()
+            .find(|ship| ship.source == candidate.id)
+            .expect("Core persists the M2 ShipCandidate identity");
+        let operation = loaded
+            .git_operations
+            .iter()
+            .find(|operation| operation.kind == GitOperationKind::FormShipCandidate)
+            .expect("Core persists the FormShipCandidate operation");
+        assert_eq!(operation.ship_candidate.as_ref(), Some(&ship.id));
+        assert!(matches!(
+            operation.expected_result,
+            Some(ExpectedResult::ResultTree(ref tree)) if tree == &ship.result_tree
+        ));
+        assert!(matches!(
+            operation.result,
+            Some(thala_domain::git_operation::GitOperationResult::Succeeded {
+                ship_candidate: Some(ref id), ..
+            }) if id == &ship.id
+        ));
+        assert!(git
+            .for_each_ref("refs/thala/ship/")
+            .unwrap()
+            .iter()
+            .any(|(name, _)| name == &format!("refs/thala/ship/{}/{}", facts.claim.id, ship.id)));
+
+        let tables = crate::agents::load_harness_command_tables(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/harness"
+        ))
+        .expect("load harness command tables");
+        let Derivation::Continue(step) = derive_core_step(&loaded, &mut git, &tables) else {
+            panic!("claim unexpectedly closed after ship candidate formation");
+        };
+        assert!(
+            step.actions().iter().any(|action| matches!(
+                action,
+                NextAction::ReadyJob(ready)
+                    if ready.stage.as_ref() == "integration-gate"
+                        && ready.input.ship_candidate_input.as_ref() == Some(&ship.id)
+            )),
+            "Core must dispatch the integration gate against the formed ship candidate: {step:#?}"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_intent_written_before_execution_reconciles_without_replaying_ref() {
+        use thala_domain::candidate::CandidateIdentity;
+        use thala_domain::git_operation::{ExpectedResult, GitOperation};
+        use thala_domain::ids::OperationId;
+        use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+        let repository = tempfile::tempdir().expect("temporary Git repository");
+        git_output(repository.path(), &["init", "--quiet"]);
+        git_output(repository.path(), &["config", "user.name", "Core Test"]);
+        git_output(
+            repository.path(),
+            &["config", "user.email", "core-test@example.invalid"],
+        );
+        std::fs::write(repository.path().join("README.md"), "candidate source\n")
+            .expect("write source tree");
+        git_output(repository.path(), &["add", "--all"]);
+        git_output(repository.path(), &["commit", "--quiet", "-m", "source"]);
+        git_output(repository.path(), &["branch", "-m", "main"]);
+        let git = GitCli::open(repository.path()).expect("open temporary Git repository");
+        let source_commit = git
+            .head_commit(repository.path())
+            .expect("read source commit")
+            .expect("source commit exists");
+        let source_tree = git
+            .head_tree(repository.path())
+            .expect("read source tree")
+            .expect("source tree exists");
+        let facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate(source_tree.as_ref(), source_commit.as_ref())
+            .build();
+        let candidate = facts.candidates[0].clone();
+        let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+            panic!("fixture candidate is a Git identity");
+        };
+        let connection = thala_store::connection::open_in_memory().unwrap();
+        write_claim_facts_fixture(&connection, &facts).expect("persist candidate facts");
+        let requested_seq = next_facts_seq(&connection).unwrap();
+        let intent = GitOperation {
+            id: OperationId::from("wp10-intent-before-execution"),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(source_commit),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(tree.clone())),
+            ship_candidate: None,
+            candidate: Some(candidate.id),
+            child_candidate: None,
+            requested_seq,
+            result: None,
+        };
+        thala_store::write::insert_git_operation(&connection, &intent).unwrap();
+        let pending = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+
+        assert!(reconcile_pending_git_operations(&connection, &git, &pending).unwrap());
+        let persisted = thala_store::facts::load_claim_facts(&connection, &facts.claim.id).unwrap();
+        let operation = persisted
+            .git_operations
+            .iter()
+            .find(|operation| operation.id == intent.id)
+            .unwrap();
+        assert!(matches!(
+            operation.result,
+            Some(thala_domain::git_operation::GitOperationResult::Failed { .. })
+        ));
+        assert!(git
+            .for_each_ref("refs/thala/candidates/")
+            .unwrap()
+            .is_empty());
+        let candidate_ref_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM candidate_refs WHERE claim_id = ?1",
+                [facts.claim.id.as_ref()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(candidate_ref_count, 0);
+        assert!(!reconcile_pending_git_operations(&connection, &git, &persisted).unwrap());
+        assert!(git
+            .for_each_ref("refs/thala/candidates/")
+            .unwrap()
+            .is_empty());
     }
 
     fn git_output(directory: &std::path::Path, arguments: &[&str]) -> String {

@@ -78,6 +78,24 @@ impl GitCli {
         Ok((tree, work_diff, merge_base))
     }
 
+    /// Preview the result tree of a ship candidate without creating a commit or changing refs.
+    /// `None` means the source and target conflict.
+    pub fn form_ship_candidate_preview(
+        &self,
+        source_commit: &CommitId,
+        target_commit: &CommitId,
+    ) -> Result<Option<TreeId>, GitCliError> {
+        match self.merge_tree(target_commit, source_commit) {
+            Ok(MergeTreeOutcome::Tree(tree)) => Ok(Some(tree)),
+            Ok(MergeTreeOutcome::Conflict) => Ok(None),
+            Ok(MergeTreeOutcome::Error(error)) => Err(GitCliError::Parse(error)),
+            Err(error) => Err(GitCliError::Command {
+                command: "merge-tree --write-tree".into(),
+                stderr: format!("git outcome unknown: {error:?}"),
+            }),
+        }
+    }
+
     fn unique_merge_base(
         &self,
         source_commit: &CommitId,

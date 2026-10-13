@@ -45,6 +45,12 @@ fn arm_core_crash_point_from_environment() {
             "core_dispatch_after_commit" => {
                 Some(thala_daemon::crash_point::CrashPoint::CoreDispatchAfterCommit)
             }
+            "git_after_ref_update_before_result" => {
+                Some(thala_daemon::crash_point::CrashPoint::GitAfterRefUpdateBeforeResult)
+            }
+            "core_candidate_accepted_before_ref_intent" => {
+                Some(thala_daemon::crash_point::CrashPoint::CoreCandidateAcceptedBeforeRefIntent)
+            }
             _ => None,
         }
     });

@@ -859,6 +859,7 @@ fn install_adopted_builder_claim(
     connection: &thala_store::connection::Connection,
     claim_id: &str,
     closing: std::collections::BTreeSet<thala_domain::git_operation::GitOperationKind>,
+    global_capacity: u32,
 ) -> thala_domain::job::Job {
     let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
         .expect("open fixture repository")
@@ -867,6 +868,8 @@ fn install_adopted_builder_claim(
         .expect("fixture repository has an initial commit");
     let mut facts = thala_testkit::builders::ClaimFactsBuilder::new(claim_id).build();
     facts.authorization.same_uid_opt_in = true;
+    facts.authorization.max_concurrent_jobs_global = global_capacity;
+    facts.authorization.max_concurrent_jobs_per_subscription = global_capacity;
     facts
         .authorization
         .allowed_git_operations
@@ -966,6 +969,7 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
 
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
     let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.worktree_capacity = 16;
     let scenario = runtime
         .write_scenario(&serde_json::json!({"paid_call": false}))
         .expect("write non-paid fake harness scenario");
@@ -979,6 +983,7 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
         &connection,
         "claim-wp10-r2-candidate-ref",
         BTreeSet::from([GitOperationKind::CreateCandidateRef]),
+        8,
     );
     let runtime_instance = thala_store::write::record_runtime_instance(
         &connection,
@@ -1015,11 +1020,135 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     assert_eq!(wrappers.len(), 1);
     assert!(wrappers.remove(0).wait().unwrap().success());
 
+    config.inherited_env.insert(
+        "THALA_TEST_CRASH_AT".into(),
+        "core_candidate_accepted_before_ref_intent".into(),
+    );
+    let mut accepted_without_intent =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core with candidate-accepted-before-intent crash point");
+    accepted_without_intent
+        .wait_for_runtime_identity()
+        .expect("Core publishes runtime identity before collecting the builder");
+    assert!(
+        !accepted_without_intent
+            .wait()
+            .expect("Core exits after accepting the candidate")
+            .success(),
+        "the crash point interrupts Core after candidate acceptance but before ref intent"
+    );
+    config.inherited_env.remove("THALA_TEST_CRASH_AT");
+    wait_for_job_collection(&connection, &job.r#ref);
+
+    let (accepted_candidates, candidate_refs, candidate_ref_operations): (i64, i64, i64) =
+        connection
+            .query_row(
+                "SELECT (SELECT count(*) FROM candidates WHERE claim_id = ?1),
+                        (SELECT count(*) FROM candidate_refs WHERE claim_id = ?1),
+                        (SELECT count(*) FROM git_operations
+                         WHERE claim_id = ?1 AND kind = 'create_candidate_ref')",
+                rusqlite::params![job.claim.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+    assert_eq!(
+        accepted_candidates, 1,
+        "harvest accepts the builder candidate once"
+    );
+    assert_eq!(candidate_refs, 0, "the ref has not been created yet");
+    assert_eq!(
+        candidate_ref_operations, 0,
+        "the crash preceded the ref intent"
+    );
+
+    config.inherited_env.insert(
+        "THALA_TEST_CRASH_AT".into(),
+        "git_after_ref_update_before_result".into(),
+    );
+    let mut interrupted =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn Core with K7 result-write crash point");
+    interrupted
+        .wait_for_runtime_identity()
+        .expect("Core publishes runtime identity before harvesting");
+    assert!(
+        !interrupted
+            .wait()
+            .expect("K7 Core exits at crash point")
+            .success(),
+        "K7 interrupts Core after ref update and before result persistence"
+    );
+    config.inherited_env.remove("THALA_TEST_CRASH_AT");
+
+    let candidate_ref_before_reconcile: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM candidate_refs WHERE claim_id = ?1",
+            rusqlite::params![job.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(candidate_ref_before_reconcile, 0);
+    let operation_without_result: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM git_operations
+             WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind IS NULL",
+            rusqlite::params![job.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(operation_without_result, 1);
+    connection
+        .execute_batch(
+            "CREATE TRIGGER fail_wp10_candidate_ref_result
+             BEFORE INSERT ON candidate_refs
+             BEGIN SELECT RAISE(FAIL, 'injected candidate ref result transaction failure'); END;",
+        )
+        .unwrap();
+
     let mut core =
         common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
-            .expect("spawn real Core to collect builder output");
+            .expect("spawn replacement Core to reconcile K7");
     core.wait_for_runtime_identity()
-        .expect("Core publishes runtime identity");
+        .expect("replacement Core publishes runtime identity");
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    let previous_tick_unix = fs::read(&tick_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|tick| tick.get("tick_unix").and_then(serde_json::Value::as_u64));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current_tick_unix = fs::read(&tick_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|tick| tick.get("tick_unix").and_then(serde_json::Value::as_u64));
+        if current_tick_unix.is_some() && current_tick_unix != previous_tick_unix {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replacement Core did not publish its first reconciliation tick"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (failed_result_count, candidate_ref_count): (i64, i64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM git_operations WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind IS NOT NULL),
+                    (SELECT count(*) FROM candidate_refs WHERE claim_id = ?1)",
+            rusqlite::params![job.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        failed_result_count, 0,
+        "the injected result transaction rolled back"
+    );
+    assert_eq!(
+        candidate_ref_count, 0,
+        "candidate_refs shares the result transaction"
+    );
+    connection
+        .execute_batch("DROP TRIGGER fail_wp10_candidate_ref_result;")
+        .unwrap();
     wait_for_job_collection(&connection, &job.r#ref);
 
     let runtime_dir = Path::new(&config.paths.runtime_root)
@@ -1035,7 +1164,14 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     let candidate = facts
         .candidates
         .first()
-        .expect("harvest accepted the builder candidate");
+        .unwrap_or_else(|| {
+            panic!(
+                "harvest accepted the builder candidate; jobs={:#?}; pending_results={:#?}; diagnostic={}",
+                facts.jobs,
+                facts.pending_results,
+                claim_derivation_diagnostic(&connection, &job.claim)
+            )
+        });
     let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
         panic!("the builder candidate has a Git identity");
     };
@@ -1073,13 +1209,122 @@ fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() 
     assert_eq!(operation.0.as_deref(), Some("result_tree"));
     assert_eq!(operation.1.as_deref(), Some(tree.as_str()));
     assert_eq!(operation.2.as_deref(), Some("succeeded"));
+    let candidate_ref: Option<(String, String, String)> = connection
+        .query_row(
+            "SELECT ref_name, candidate_id, created_by FROM candidate_refs WHERE claim_id = ?1",
+            rusqlite::params![job.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap();
+    assert_eq!(
+        candidate_ref,
+        Some((
+            format!("refs/thala/candidates/{}/{}", job.claim, candidate.id),
+            candidate.id.to_string(),
+            connection
+                .query_row(
+                    "SELECT operation_id FROM git_operations WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind = 'succeeded'",
+                    rusqlite::params![job.claim.as_ref()],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+        )),
+        "candidate ref ownership must be committed with the successful Git operation"
+    );
     let refs = git.for_each_ref("refs/thala/candidates/").unwrap();
     assert!(
         refs.iter().any(|(_, commit)| commit == &builder_head),
         "the candidate ref points at the builder commit; refs={refs:?}"
     );
 
-    core.request_stop().expect("stop Core");
+    let reviewer_scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake reviewer scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("claude", &reviewer_scenario)
+            .unwrap(),
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let reviewer_model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "claude")
+        .expect("builder fixture authorizes a Claude reviewer")
+        .model
+        .clone();
+    let existing_capability = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .expect("fixture has a capability snapshot");
+    let (mut available, mut discovered) = match &existing_capability.body {
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        } => (available.clone(), discovered.clone()),
+        _ => panic!("fixture capability snapshot has the right body"),
+    };
+    available.push(thala_domain::authorization::AgentModel {
+        harness: "claude".into(),
+        model: reviewer_model,
+    });
+    discovered.push(DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec!["haiku".into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs()
+            .saturating_sub(60),
+        login_failure_valid_until_unix: None,
+    });
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        },
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs(),
+    )
+    .expect("add a fake Claude discovery for the reviewer stage");
+
+    let reviewer = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+            if let Some(reviewer) = facts.jobs.iter().find(|candidate_job| {
+                candidate_job.persona == thala_domain::persona::Persona::Reviewer
+                    && candidate_job.agent_model.harness == "claude"
+                    && candidate_job.input.candidate_input.as_ref() == Some(&candidate.id)
+                    && matches!(candidate_job.state, thala_domain::job::JobState::Ready)
+            }) {
+                break reviewer.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Core did not dispatch a CurrentCandidate reviewer job; {}",
+                claim_derivation_diagnostic(&connection, &job.claim)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(reviewer.input.candidate_input.as_ref(), Some(&candidate.id));
+    assert_eq!(reviewer.stage.as_ref(), "review");
+    core.request_stop()
+        .expect("stop Core after deriving reviewer job");
     assert!(core.wait().expect("Core shutdown").success());
 }
 
@@ -1107,6 +1352,7 @@ fn m3_wp10_r6_uncommitted_builder_records_candidate_not_retained_and_retries() {
         &connection,
         "claim-wp10-r6-not-retained",
         BTreeSet::new(),
+        2,
     );
     let runtime_instance = thala_store::write::record_runtime_instance(
         &connection,

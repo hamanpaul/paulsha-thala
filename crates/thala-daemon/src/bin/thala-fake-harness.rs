@@ -97,6 +97,9 @@ fn run() -> io::Result<i32> {
     if launch && scenario.get("paid_call").and_then(Value::as_bool) != Some(false) {
         increment_counter("THALA_FAKE_PAID_COUNT")?;
     }
+    if launch && scenario.get("panic_on_launch").and_then(Value::as_bool) == Some(true) {
+        panic!("fake harness panic requested by scenario");
+    }
 
     if launch {
         if let Some(path) = scenario

@@ -493,6 +493,7 @@ fn ci_crash_point_enabled_aborts_child_process() {
                 config_path.to_string_lossy().as_ref(),
             )
             .env("THALA_CRASH_POINT", serde_json::to_string(&point).unwrap());
+        common::add_git_to_command_path(&mut command);
         #[cfg(windows)]
         for key in ["SystemRoot", "TEMP", "TMP", "PATHEXT"] {
             if let Some(value) = common::inherited_environment_value(&config, key) {
@@ -505,9 +506,29 @@ fn ci_crash_point_enabled_aborts_child_process() {
         assert!(!status.success(), "armed crash point returned successfully");
         let target = runtime_dir.join(format!("{name}.json"));
         assert!(!target.exists(), "crashed .tmp was visible as {name}.json");
-        assert!(target.with_extension("json.tmp").is_file());
+        let leftovers = temporaries_of(&target);
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "crashed temporary beside {name}.json: {leftovers:?}"
+        );
+        assert!(leftovers[0].is_file());
         assert!(read_json::<RuntimeEnvelope>(&target).is_err());
     }
+}
+
+/// Temporaries a write to `target` may leave beside it, named `<target>.<...>.tmp`.
+fn temporaries_of(target: &std::path::Path) -> Vec<PathBuf> {
+    let directory = target.parent().unwrap();
+    let prefix = format!("{}.", target.file_name().unwrap().to_string_lossy());
+    fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(prefix.as_str()) && name.ends_with(".tmp")
+        })
+        .collect()
 }
 
 #[test]
@@ -536,6 +557,53 @@ fn s11_5_stale_temporary_file_does_not_block_atomic_write() {
 
     assert_eq!(read_json::<RuntimeEnvelope>(&target).unwrap(), envelope);
     assert!(!target.with_extension("json.tmp").exists());
+}
+
+#[test]
+fn s11_5_concurrent_atomic_writers_share_one_target_safely() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const WRITERS: usize = 8;
+    const ROUNDS: usize = 20;
+    const BODY_BYTES: usize = 32 * 1024;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("cancel.json");
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let target = target.clone();
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || -> std::io::Result<()> {
+                barrier.wait();
+                for round in 0..ROUNDS {
+                    let value = serde_json::json!({
+                        "writer": writer,
+                        "round": round,
+                        "body": "x".repeat(BODY_BYTES),
+                    });
+                    write_json_atomic(&target, &value)?;
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap().unwrap();
+    }
+
+    // The surviving document is one complete payload from one writer, never a mix of two.
+    let survivor: serde_json::Value = read_json(&target).unwrap();
+    assert!(survivor["writer"].as_u64().unwrap() < WRITERS as u64);
+    assert!(survivor["round"].as_u64().unwrap() < ROUNDS as u64);
+    assert_eq!(survivor["body"].as_str().unwrap().len(), BODY_BYTES);
+    // Every temporary was renamed onto the target or removed, so only the target remains.
+    let names: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["cancel.json".to_owned()]);
 }
 
 #[test]
@@ -714,16 +782,17 @@ fn logs_continue_after_launcher_kill(command_text: &str) {
     let config_path = runtime.root.path().join("launcher-death-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let log = runtime_dir.join("stdout.log");
-    let mut launcher = Command::new(std::env::current_exe().unwrap())
+    let mut launcher_command = Command::new(std::env::current_exe().unwrap());
+    launcher_command
         .args(["--exact", "ci_launcher_child_runs_wrapper"])
         .env_clear()
         .env("THALA_LAUNCHER_DEATH_LAUNCH", &launch_path)
         .env("THALA_LAUNCHER_DEATH_CONFIG", &config_path)
         .env("HOME", &runtime.paths.credential_source_home)
         .env("USERPROFILE", &runtime.paths.credential_source_home)
-        .env("PATH", "/usr/bin:/bin")
-        .spawn()
-        .unwrap();
+        .env("PATH", "/usr/bin:/bin");
+    common::add_git_to_command_path(&mut launcher_command);
+    let mut launcher = launcher_command.spawn().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let initial_bytes = loop {
         if let Ok(bytes) = fs::read(&log) {

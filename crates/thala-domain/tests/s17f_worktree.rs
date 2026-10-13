@@ -1096,7 +1096,13 @@ fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
         "/tmp/worktrees",
     );
     assert_eq!(intent.branch, Some(BranchName::from("thala/claim/build/2")));
-    assert_eq!(intent.path, "/tmp/worktrees/claim/builder/2");
+    // m3-wp7-r8-rulings (a): the intent path is joined per component, so the expected value
+    // uses the platform separator (identical to the old string on Unix).
+    let expected_path = std::path::Path::new("/tmp/worktrees")
+        .join("claim")
+        .join("builder")
+        .join("2");
+    assert_eq!(intent.path, expected_path.to_string_lossy());
     let intended = WorktreeRecord {
         intent: intent.clone(),
         events: Vec::new(),
@@ -1106,6 +1112,64 @@ fn s17f_worktree_intent_is_registered_before_create_and_builder_owned() {
     assert!(!intended.is_created());
     let created = intended.apply(Seq(2), WorktreeEvent::Created).unwrap();
     assert!(created.is_created());
+}
+
+fn m3_wp7_r8_builder_stage() -> Stage {
+    Stage {
+        id: StageId::from("build"),
+        persona: Persona::Builder,
+        inputs: vec![StageInput::Spec],
+        outputs: vec![StageOutput::Candidate],
+        required_skill_digests: BTreeSet::new(),
+        required_skill_names: BTreeSet::new(),
+    }
+}
+
+// domain 純函式的 purity lint 禁止 src 內出現平台 cfg，因此平台相關的路徑測試放在 integration test。
+#[cfg(unix)]
+#[test]
+fn m3_wp7_r8_worktree_intent_path_keeps_linux_string_layout() {
+    let job = JobRef {
+        job: "builder".into(),
+        attempt: 2,
+    };
+    for (root, expected) in [
+        ("/tmp/worktrees", "/tmp/worktrees/claim/builder/2"),
+        ("/tmp/worktrees/", "/tmp/worktrees/claim/builder/2"),
+        ("/", "/claim/builder/2"),
+    ] {
+        let intent = worktree_intent_for(
+            &job,
+            &m3_wp7_r8_builder_stage(),
+            &ClaimId::from("claim"),
+            None,
+            root,
+        );
+        assert_eq!(intent.path, expected, "worktree root {root:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn m3_wp7_r8_worktree_intent_path_uses_only_backslashes_on_windows() {
+    let job = JobRef {
+        job: "builder".into(),
+        attempt: 2,
+    };
+    for root in ["C:\\thala\\worktrees", "C:\\thala\\worktrees\\"] {
+        let intent = worktree_intent_for(
+            &job,
+            &m3_wp7_r8_builder_stage(),
+            &ClaimId::from("claim"),
+            None,
+            root,
+        );
+        assert_eq!(
+            intent.path, "C:\\thala\\worktrees\\claim\\builder\\2",
+            "worktree root {root:?}"
+        );
+        assert!(!intent.path.contains('/'), "{}", intent.path);
+    }
 }
 
 #[test]

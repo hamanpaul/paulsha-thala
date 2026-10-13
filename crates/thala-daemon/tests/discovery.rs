@@ -1181,6 +1181,66 @@ fn s9_1_discover_skill_support_gates_eligibility() {
 }
 
 #[test]
+fn s11_12_argv_log_skips_per_invocation_records_still_being_written() {
+    let runtime = TestRuntime::new().unwrap();
+    let directory = runtime.root.path().join("argv-records");
+    fs::create_dir_all(&directory).unwrap();
+    runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_dir": directory,
+            "discovery_log_per_invocation": true,
+        }))
+        .unwrap();
+    fs::write(
+        directory.join("codex-1.json"),
+        r#"{"harness":"codex","argv":["--version"]}"#,
+    )
+    .unwrap();
+    // A record file exists before its first byte lands, and it is a prefix while it is written.
+    fs::write(directory.join("codex-2.json"), "").unwrap();
+    fs::write(
+        directory.join("codex-3.json"),
+        r#"{"harness":"codex","argv":["login","sta"#,
+    )
+    .unwrap();
+    assert_eq!(
+        argv_log(&runtime).unwrap(),
+        vec![json!({"harness": "codex", "argv": ["--version"]})]
+    );
+    // A complete document that does not parse is corruption, not an unfinished write.
+    fs::write(directory.join("codex-3.json"), r#"{"harness" "codex"}"#).unwrap();
+    assert!(argv_log(&runtime).is_err());
+}
+
+#[test]
+fn s11_12_argv_log_skips_unterminated_last_line_but_not_terminated_garbage() {
+    let runtime = TestRuntime::new().unwrap();
+    let home = runtime.root.path().join("job-homes/job-test");
+    fs::create_dir_all(&home).unwrap();
+    let log = home.join("argv.log");
+    fs::write(
+        &log,
+        "{\"harness\":\"codex\",\"argv\":[\"--version\"]}\n{\"harness\":\"codex\",\"argv\":[\"login\",\"sta",
+    )
+    .unwrap();
+    assert_eq!(
+        argv_log(&runtime).unwrap(),
+        vec![json!({"harness": "codex", "argv": ["--version"]})]
+    );
+    // A newline-terminated line that does not parse is an error, even as the last line.
+    fs::write(
+        &log,
+        "{\"harness\":\"codex\",\"argv\":[\"--version\"]}\n{\"harness\" \"codex\"}\n",
+    )
+    .unwrap();
+    assert!(argv_log(&runtime).is_err());
+    // An unterminated last line that is not truncated is corruption, not an unfinished write.
+    fs::write(&log, "{\"harness\" \"codex\"}").unwrap();
+    assert!(argv_log(&runtime).is_err());
+}
+
+#[test]
 fn s11_12_status_agents_equal_availability_table() {
     let cases = [
         (

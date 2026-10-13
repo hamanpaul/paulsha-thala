@@ -56,7 +56,11 @@ use crate::connection::StoreError;
 use crate::merge_queue;
 use crate::seq::next_seq;
 
-const IMMEDIATE_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+/// 無進度期限：等待寫鎖時，其他連線在這段時間內都沒有提交，才視為卡死並回傳 BUSY。
+/// 高負載下單筆交易（持鎖期間的 fsync 與排程）可停滯數十秒，30 秒會誤判為卡死。
+const IMMEDIATE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// 單次等待的總上限（即使其他連線持續提交也不超過）；只作為失控時的保底。
+const IMMEDIATE_MAX_WAIT: Duration = Duration::from_secs(600);
 static BUSY_RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0x6a09_e667_f3bc_c909);
 
 /// Store outcome for atomic capacity checked dispatch.
@@ -117,36 +121,75 @@ fn immediate<T>(
     with_immediate_retry(connection, operation)
 }
 
-/// Run a fresh immediate transaction with the same bounded BUSY/LOCKED retry contract used by
-/// ordinary store writes. Kept crate-visible for the migration and merge-queue entry points.
+/// Run a fresh immediate transaction with the bounded BUSY/LOCKED retry contract used by ordinary store
+/// writes. A waiting writer gives up only after `IMMEDIATE_STALL_TIMEOUT` without any commit by another
+/// connection, or after `IMMEDIATE_MAX_WAIT` in total. Kept crate-visible for the migration and
+/// merge-queue entry points.
 pub(crate) fn with_immediate_retry<T>(
     connection: &rusqlite::Connection,
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    immediate_with_retry_timeout(connection, IMMEDIATE_RETRY_TIMEOUT, operation)
+    immediate_with_retry_timeout(
+        connection,
+        IMMEDIATE_STALL_TIMEOUT,
+        IMMEDIATE_MAX_WAIT,
+        operation,
+    )
 }
 
 fn immediate_with_retry_timeout<T>(
     connection: &rusqlite::Connection,
-    retry_timeout: Duration,
+    stall_timeout: Duration,
+    max_wait: Duration,
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
-    immediate_with_retry_timeout_and_busy_hook(connection, retry_timeout, || {}, operation)
+    immediate_with_retry_timeout_and_busy_hook(
+        connection,
+        stall_timeout,
+        max_wait,
+        || {},
+        operation,
+    )
 }
 
 fn immediate_with_retry_timeout_and_busy_hook<T>(
     connection: &rusqlite::Connection,
-    retry_timeout: Duration,
+    stall_timeout: Duration,
+    max_wait: Duration,
+    on_busy: impl FnMut(),
+    operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    retry_immediate(
+        connection,
+        stall_timeout,
+        max_wait,
+        || observed_commit_version(connection),
+        on_busy,
+        operation,
+    )
+}
+
+/// Retry `BEGIN IMMEDIATE` until it succeeds or the wait ends. The stall deadline restarts whenever the
+/// observed commit version moves (another connection committed); `max_wait` caps the whole wait.
+fn retry_immediate<T>(
+    connection: &rusqlite::Connection,
+    stall_timeout: Duration,
+    max_wait: Duration,
+    mut observe_commits: impl FnMut() -> Option<i64>,
     mut on_busy: impl FnMut(),
     operation: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
     let configured_timeout_ms: i64 =
         connection.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     let configured_timeout = Duration::from_millis(configured_timeout_ms.max(0) as u64);
-    let deadline = Instant::now() + retry_timeout;
+    let started = Instant::now();
+    let hard_deadline = started + max_wait;
+    let mut stall_deadline = started + stall_timeout;
+    let mut observed = observe_commits();
     let mut last_busy = None;
 
     loop {
+        let deadline = stall_deadline.min(hard_deadline);
         let now = Instant::now();
         if now >= deadline {
             if let Some(error) = last_busy.take() {
@@ -165,6 +208,13 @@ fn immediate_with_retry_timeout_and_busy_hook<T>(
                 return Ok(result);
             }
             Err(error) if is_busy_or_locked(&error) => {
+                // 其他連線仍在提交代表佇列在前進：停滯期限順延；總上限 hard_deadline 不受影響。
+                let current = observe_commits();
+                if current.is_some() && current != observed {
+                    observed = current;
+                    stall_deadline = Instant::now() + stall_timeout;
+                }
+                let deadline = stall_deadline.min(hard_deadline);
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     connection.busy_timeout(configured_timeout)?;
@@ -180,6 +230,13 @@ fn immediate_with_retry_timeout_and_busy_hook<T>(
             }
         }
     }
+}
+
+/// `PRAGMA data_version` 只在其他連線提交後改變；讀取失敗時視為沒有進度資訊。
+fn observed_commit_version(connection: &rusqlite::Connection) -> Option<i64> {
+    connection
+        .pragma_query_value(None, "data_version", |row| row.get(0))
+        .ok()
 }
 
 fn is_busy_or_locked(error: &rusqlite::Error) -> bool {
@@ -224,10 +281,15 @@ mod immediate_retry_tests {
             .expect("hold the SQLite write lock");
 
         let operation_ran = std::cell::Cell::new(false);
-        let result = immediate_with_retry_timeout(&writer, Duration::from_millis(60), |_| {
-            operation_ran.set(true);
-            Ok(())
-        });
+        let result = immediate_with_retry_timeout(
+            &writer,
+            Duration::from_millis(60),
+            IMMEDIATE_MAX_WAIT,
+            |_| {
+                operation_ran.set(true);
+                Ok(())
+            },
+        );
 
         let error = result.expect_err("writer deadline should return the SQLite busy error");
         assert!(
@@ -301,6 +363,7 @@ mod immediate_retry_tests {
             immediate_with_retry_timeout_and_busy_hook(
                 &writer,
                 Duration::from_secs(10),
+                IMMEDIATE_MAX_WAIT,
                 || {
                     busy_sender.send(()).expect("notify first BUSY retry");
                     release_receiver
@@ -335,6 +398,105 @@ mod immediate_retry_tests {
             .pragma_query_value(None, "busy_timeout", |row| row.get(0))
             .expect("read restored busy timeout");
         assert_eq!(configured, 137);
+    }
+
+    #[test]
+    fn immediate_retry_budget_extends_while_other_connections_commit() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("busy-progress.db");
+        drop(crate::connection::open_path(&path).expect("create state database"));
+        let holder = crate::connection::open_path(&path).expect("open lock holder");
+        let writer = crate::connection::open_path(&path).expect("open writer");
+        writer
+            .busy_timeout(Duration::ZERO)
+            .expect("disable SQLite's internal busy wait");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the SQLite write lock");
+
+        // 停滯期限遠短於整體等待：前 PROGRESS_POLLS 次 BUSY 都觀測到其他連線提交（版本前進），之後才釋放鎖。
+        // 只按牆鐘計時的預算會在前進期間逾時，這裡必須成功。
+        const STALL: Duration = Duration::from_millis(250);
+        const PROGRESS_POLLS: u64 = 300;
+        const RELEASE_AFTER_PROGRESS: u64 = 10;
+        let mut observations = 0_u64;
+        let observe = move || {
+            observations += 1;
+            Some(observations.min(PROGRESS_POLLS) as i64)
+        };
+        let mut busy_calls = 0_u64;
+        let on_busy = move || {
+            busy_calls += 1;
+            if busy_calls == PROGRESS_POLLS + RELEASE_AFTER_PROGRESS {
+                holder
+                    .execute_batch("ROLLBACK")
+                    .expect("release the SQLite write lock");
+            }
+        };
+        let writer_thread = thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let result =
+                retry_immediate(&writer, STALL, IMMEDIATE_MAX_WAIT, observe, on_busy, |_| {
+                    Ok(())
+                });
+            (result, started.elapsed())
+        });
+        let (result, elapsed) = writer_thread.join().expect("writer thread completes");
+        result.expect("a writer whose wait keeps making progress must not time out");
+        assert!(
+            elapsed > STALL,
+            "the wait must outlast the stall budget to exercise progress (elapsed {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn immediate_retry_budget_never_exceeds_max_wait_even_while_progressing() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let path = directory.path().join("busy-max-wait.db");
+        drop(crate::connection::open_path(&path).expect("create state database"));
+        let holder = crate::connection::open_path(&path).expect("open lock holder");
+        let writer = crate::connection::open_path(&path).expect("open writer");
+        writer
+            .busy_timeout(Duration::ZERO)
+            .expect("disable SQLite's internal busy wait");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the SQLite write lock");
+
+        let mut version = 0_i64;
+        let started = std::time::Instant::now();
+        let result = retry_immediate(
+            &writer,
+            Duration::from_secs(10),
+            Duration::from_millis(60),
+            move || {
+                version += 1;
+                Some(version)
+            },
+            || {},
+            |_| Ok(()),
+        );
+        let elapsed = started.elapsed();
+
+        let error =
+            result.expect_err("the total wait is capped even while other connections commit");
+        assert!(matches!(
+            error,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked,
+                    ..
+                },
+                _
+            ))
+        ));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the capped wait returned in {elapsed:?}"
+        );
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("release the SQLite write lock");
     }
 }
 

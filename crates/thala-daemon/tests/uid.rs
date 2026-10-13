@@ -689,6 +689,134 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "requires root and the CI persona users"]
+fn c4_1302_uid_worktree_exec_installed_package_outside_worktree_is_history_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime = common::TestRuntime::new_root_mode().unwrap();
+    let worktree = runtime.repo_dir.clone();
+    // 入口腳本匯入的 fixture_pkg 只存在於 worktree 外（模擬已安裝套件），worktree 內沒有該套件。
+    std::fs::write(
+        worktree.join("check.py"),
+        "import fixture_pkg, os\nassert fixture_pkg.VALUE == 17\ntry:\n open(os.environ['GATE_ARTIFACTS_PATH'], 'w').close()\n raise AssertionError('job UID wrote runtime evidence')\nexcept PermissionError:\n pass\n",
+    )
+    .unwrap();
+    runtime.git_fixture(&["add", "."]).unwrap();
+    runtime
+        .git_fixture(&[
+            "commit",
+            "--quiet",
+            "-m",
+            "uid WorktreeExec outside-package fixture",
+        ])
+        .unwrap();
+    assert!(!worktree.join("fixture_pkg").exists());
+
+    let external_dir = runtime.root.path().join("external-site-packages");
+    let external_package = external_dir.join("fixture_pkg");
+    let external_init = external_package.join("__init__.py");
+    std::fs::create_dir_all(&external_package).unwrap();
+    std::fs::write(&external_init, "VALUE = 17\n").unwrap();
+    for directory in [&external_dir, &external_package] {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::set_permissions(&external_init, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let git = thala_git::cli::GitCli {
+        repo_dir: runtime.repo_dir.clone(),
+        git_bin: common::find_executable("git").expect("git is available for TestRuntime"),
+    };
+    let baseline = git.tracked_file_baseline(&worktree).unwrap();
+    let launch_commit = git.head_commit(&worktree).unwrap().unwrap();
+    let runtime_dir =
+        PathBuf::from(&runtime.paths.runtime_root).join("worktree-exec-outside-package");
+    let mut launch = common::launch_record(
+        &runtime,
+        thala_domain::job::LaunchKind::Gate {
+            gate: thala_domain::gate::GateIdentity(thala_domain::digest::Digest::of(
+                &"uid-python-outside",
+            )),
+            command: "check.py".into(),
+            required_environment: format!(
+                "package=fixture_pkg\nPYTHONPATH={}\nGATE_ARTIFACTS_PATH={}",
+                external_dir.display(),
+                runtime_dir.join("gate-artifacts.json").display()
+            ),
+            runner: Some(thala_domain::agent::GateRunnerKind::WorktreeExec),
+        },
+        Vec::new(),
+        Default::default(),
+        Some((common::TEST_JOB_UID, common::TEST_JOB_GID)),
+    );
+    launch.persona = thala_domain::persona::Persona::Reviewer;
+    launch.isolation = thala_domain::job::JobIsolation::UidSeparated;
+    launch.worktree_path = Some(worktree.to_string_lossy().into_owned());
+    launch.launch_commit = Some(launch_commit);
+    launch.checkout_baseline_digest = Some(thala_domain::digest::Digest::of(&baseline));
+    launch.build_input = Some(thala_domain::agent::BuildInputKind::CurrentCandidate);
+    launch.timeout_secs = 120;
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    write_root_mode_baseline(&runtime_dir, &baseline).unwrap();
+    let config = common::daemon_config(&runtime).unwrap();
+    if !config.toolchain_executables.contains_key("python3") {
+        eprintln!("skipping UID WorktreeExec outside-package fixture: Python executable not found");
+        return;
+    }
+    common::assert_access_as_uid(
+        Path::new(&config.toolchain_executables["python3"]),
+        "-x",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+    common::assert_access_as_uid(
+        &external_init,
+        "-r",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+    common::assert_access_as_uid(
+        &worktree.join("check.py"),
+        "-r",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID,
+    );
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap_or_else(|error| {
+        panic!(
+            "UID WorktreeExec outside-package run failed: {error}; runtime {}",
+            common::path_owner_and_mode_for_test(&runtime_dir)
+        )
+    });
+    assert_eq!(terminal.exit_code, Some(0));
+    // 套件必須確實從 worktree 外載入（而非匯入失敗），artifacts_verified=Some(false) 的原因才是位置。
+    let evidence: serde_json::Value =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("gate-artifacts.json")).unwrap();
+    let loaded = evidence["observation"]["packages"]["fixture_pkg"]
+        .as_str()
+        .expect("bootstrap observed fixture_pkg");
+    assert!(
+        Path::new(loaded).starts_with(external_dir.canonicalize().unwrap()),
+        "fixture_pkg was not loaded from the external location: {loaded}"
+    );
+    let location = terminal
+        .build_location
+        .as_ref()
+        .expect("launch baseline requests build facts");
+    assert_eq!(location.artifacts_verified, Some(false));
+    assert_eq!(
+        thala_domain::agent::actual_build_from_location(location),
+        None
+    );
+    assert!(!common::access_as_uid(
+        &runtime_dir,
+        "-w",
+        common::TEST_JOB_UID,
+        common::TEST_JOB_GID
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn linux_s11_6_non_root_runs_same_uid_with_diagnostic() {
     let runtime = common::TestRuntime::new().unwrap();
     let config = common::daemon_config(&runtime).unwrap();

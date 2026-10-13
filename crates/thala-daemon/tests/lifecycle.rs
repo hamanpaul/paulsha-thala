@@ -446,7 +446,8 @@ fn wait_for_fake_harness_start(config: &thala_daemon::config::DaemonConfig) {
         .inherited_env
         .get("THALA_FAKE_EXEC_COUNT")
         .expect("fixture injects a fake harness count path");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Waits for a positive event only; Windows pwsh cold starts can take several seconds.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while fs::read_to_string(count)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())

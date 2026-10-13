@@ -216,6 +216,7 @@ fn run_daemon() -> io::Result<()> {
 
     ensure_state_directory(Path::new(&config.paths.state_dir))?;
     let _lock = acquire_daemon_lock(Path::new(&config.paths.state_dir))?;
+    let _runtime_lock = acquire_runtime_lock(Path::new(&config.paths.runtime_root))?;
     let ready_cleanup_path = Path::new(&config.paths.state_dir).join("daemon-ready.json");
     #[cfg(unix)]
     thala_daemon::platform::unix::install_daemon_shutdown_handlers(&ready_cleanup_path)?;
@@ -706,6 +707,24 @@ fn acquire_daemon_lock(state_dir: &Path) -> io::Result<File> {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             "daemon.lock is held by another daemon",
+        ));
+    }
+    Ok(file)
+}
+
+/// m3-wp7-r14-rulings: one daemon owns a runtime_root. The lock is taken after daemon.lock and before any
+/// runtime_root scan or launch, and the file is held until the process exits, like daemon.lock. The file
+/// is never written or read. A missing runtime_root is created with the same call that launch uses.
+fn acquire_runtime_lock(runtime_root: &Path) -> io::Result<File> {
+    fs::create_dir_all(runtime_root)?;
+    let file = open_lock_file(&runtime_root.join("runtime.lock"))?;
+    if !try_lock(&file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!(
+                "runtime_root {} is already used by another daemon (runtime.lock is held)",
+                runtime_root.display()
+            ),
         ));
     }
     Ok(file)

@@ -13,6 +13,7 @@ use thala_domain::projection::{MonitorProtocolVersion, MonitorQuery, MonitorRequ
 /// Stderr log file of every child started by [`spawn_with_stderr_log`], keyed by process id.
 static STDERR_LOGS: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
 static STDERR_LOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+static CONFIG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 /// Spawns `command` with its stderr written to a new file under the test runtime root.
 ///
@@ -141,9 +142,16 @@ pub fn spawn_daemon_with_env(
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
 ) -> io::Result<Child> {
-    let _connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
+    // The database this daemon opens. It is not always the runtime's default one: a second daemon with its
+    // own state_db must not open the first daemon's database.
+    let _connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let config_path = runtime.root.path().join("daemon-test-config.json");
+    // One file per spawn: a second daemon on the same runtime must not overwrite the first one's config.
+    let sequence = CONFIG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let config_path = runtime
+        .root
+        .path()
+        .join(format!("daemon-test-config-{sequence}.json"));
     fs::write(&config_path, serde_json::to_vec(config)?)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
     command

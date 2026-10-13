@@ -272,7 +272,7 @@ fn handle_command(
         } => {
             if let Some(job) = confirm_absent {
                 let reason = reason.ok_or(CliError::Input("confirm-absent 需要 --reason"))?;
-                confirm_absent_job(config, &job, &reason, output.text)
+                confirm_absent_job(config, &job, &reason, output.text, environment)
             } else {
                 if reason.is_some() {
                     return Err(CliError::Input("--reason 只能搭配 --confirm-absent"));
@@ -843,7 +843,10 @@ fn confirm_absent_job(
     value: &str,
     reason: &str,
     text: bool,
+    environment: &BTreeMap<String, String>,
 ) -> Result<String, CliError> {
+    #[cfg(not(feature = "test-support"))]
+    let _ = environment;
     if reason.trim().is_empty() {
         return Err(CliError::Input("confirm-absent 需要非空的 --reason"));
     }
@@ -904,11 +907,27 @@ fn confirm_absent_job(
     } else {
         if matches!(stored_job.state, JobState::Ready) {
             let launch = launch.ok_or(CliError::Rejected("找不到可重查的 launch"))?;
-            return match crate::platform::ProcessTreePort::nonce_process_exists(
+            #[cfg(feature = "test-support")]
+            let nonce_scan = if environment
+                .get("THALA_TEST_CONFIRM_ABSENT_SCAN")
+                .map(String::as_str)
+                == Some("unreadable")
+            {
+                None
+            } else {
+                crate::platform::ProcessTreePort::nonce_process_exists(
+                    &process_tree_port(),
+                    &launch.nonce,
+                    &launch,
+                )
+            };
+            #[cfg(not(feature = "test-support"))]
+            let nonce_scan = crate::platform::ProcessTreePort::nonce_process_exists(
                 &process_tree_port(),
                 &launch.nonce,
                 &launch,
-            ) {
+            );
+            return match nonce_scan {
                 Some(false) => confirm_absent_message(&reference, reason, text),
                 Some(true) | None => Err(CliError::Rejected("程序仍存活或無法判定")),
             };
@@ -923,6 +942,23 @@ fn confirm_absent_job(
             launch.as_ref(),
         )
     };
+    #[cfg(feature = "test-support")]
+    let facts = if environment
+        .get("THALA_TEST_CONFIRM_ABSENT_SCAN")
+        .map(String::as_str)
+        == Some("unreadable")
+    {
+        thala_domain::job::ProcessFacts {
+            readable: false,
+            leader_present: false,
+            leader_start_time_matches: None,
+            nonce_matches: None,
+            tree_member_count: None,
+        }
+    } else {
+        crate::platform::ProcessTreePort::probe(&process_tree_port(), &runtime)
+    };
+    #[cfg(not(feature = "test-support"))]
     let facts = crate::platform::ProcessTreePort::probe(&process_tree_port(), &runtime);
     if thala_domain::job::inspect_outcome(&facts) != InspectOutcome::Exited {
         return Err(CliError::Rejected("程序樹仍存活或無法判定"));
@@ -1379,4 +1415,61 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod wp13_render_tests {
+    use super::*;
+
+    #[test]
+    fn m3_doctor_fixed_labels_cover_every_kind_without_rust_identifiers() {
+        let kinds = [
+            DoctorKind::SkillInvalid,
+            DoctorKind::AgentUnavailable,
+            DoctorKind::WorktreeKept,
+            DoctorKind::WorktreeIsolated,
+            DoctorKind::WorktreeCleanupFailed,
+            DoctorKind::WorktreeAddFailed,
+            DoctorKind::LocalBranchResidual,
+            DoctorKind::TemporaryRefResidual,
+            DoctorKind::CandidateRefCount,
+            DoctorKind::UidSeparationUnavailable,
+            DoctorKind::CredentialNotCopied,
+            DoctorKind::SharedArtifactDir,
+            DoctorKind::JobUndetermined,
+            DoctorKind::CoreRestartsExhausted,
+            DoctorKind::TickSlow,
+            DoctorKind::SnapshotIsolated,
+        ];
+        let doctor = DoctorView {
+            entries: kinds
+                .into_iter()
+                .map(|kind| DoctorEntry {
+                    kind,
+                    claim: None,
+                    job: None,
+                    detail: String::new(),
+                })
+                .collect(),
+            orphan_worktrees: 0,
+            residual_local_branches: 0,
+            temporary_refs: 0,
+            candidate_refs: 0,
+        };
+        let rendered = render_doctor_text(&doctor);
+        assert!(rendered.starts_with("系統診斷"));
+        for name in thala_domain::naming::EXACT_WHITELIST {
+            assert!(!rendered.contains(name), "doctor rendered Rust name {name}");
+        }
+        for line in rendered.lines().skip(5) {
+            let label = line.strip_prefix("- ").unwrap();
+            assert!(label
+                .chars()
+                .any(|character| ('\u{4e00}'..='\u{9fff}').contains(&character)));
+            assert!(
+                !label.contains('_'),
+                "doctor label must not expose snake_case: {label}"
+            );
+        }
+    }
 }

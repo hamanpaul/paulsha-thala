@@ -1117,3 +1117,52 @@ mod wp5_projection_tests {
         assert_eq!(after_total, before_total);
     }
 }
+
+#[cfg(test)]
+mod wp13_submit_claim_id_tests {
+    use super::{validate_submit, SubmitRecord};
+    use crate::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use crate::ids::{BudgetId, ClaimId};
+    use crate::workflow::WorkflowKind;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    fn record(claim: &str) -> SubmitRecord {
+        let facts = ClaimFactsBuilder::new("submit-claim-id-template").build();
+        let spec = serde_json::from_value(serde_json::to_value(facts.spec).unwrap()).unwrap();
+        let authorization =
+            serde_json::from_value(serde_json::to_value(facts.authorization).unwrap()).unwrap();
+        SubmitRecord {
+            claim: ClaimId::from(claim),
+            issue: None,
+            repo: facts.claim.repo.as_ref().to_owned(),
+            target_branch: facts.claim.target_branch.as_ref().to_owned(),
+            spec,
+            authorization,
+            budget: Budget::new(
+                BudgetId::from("budget-submit-claim-id"),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(ClaimId::from(claim)),
+                Units(100),
+            )
+            .unwrap(),
+            workflow: WorkflowKind::SatisfyUntilDone,
+        }
+    }
+
+    #[test]
+    fn m3_wp7_r9_submit_claim_id_accepts_only_the_safe_ascii_boundary() {
+        for claim in ["a", "A9._-", &"a".repeat(128)] {
+            assert!(
+                validate_submit(&record(claim)).is_ok(),
+                "accepted ID: {claim:?}"
+            );
+        }
+        for claim in ["", ".a", "../outside", "a/b", "a b", "é"] {
+            assert!(
+                validate_submit(&record(claim)).is_err(),
+                "rejected ID: {claim:?}"
+            );
+        }
+        assert!(validate_submit(&record(&"a".repeat(129))).is_err());
+    }
+}

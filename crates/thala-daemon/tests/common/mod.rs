@@ -11,6 +11,7 @@ pub mod monitor;
 pub mod skills;
 pub mod worktree;
 pub mod wp10_core;
+pub mod wp13;
 pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

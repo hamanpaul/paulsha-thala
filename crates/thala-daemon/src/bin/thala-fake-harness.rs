@@ -45,8 +45,21 @@ fn run() -> io::Result<i32> {
         return Ok(0);
     }
 
-    let harness = std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into());
     let mut scenario = read_scenario()?;
+    let harness = if scenario
+        .get("harness_from_executable")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        std::env::current_exe()?
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|name| matches!(*name, "codex" | "claude" | "agy"))
+            .unwrap_or("codex")
+            .to_owned()
+    } else {
+        std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into())
+    };
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
     if scenario
         .get("discovery_log_per_invocation")
@@ -229,6 +242,7 @@ fn run() -> io::Result<i32> {
                 .spawn()?;
             fs::write(pid_file, child.id().to_string())?;
         }
+        write_discovery_marker(&scenario, &harness, &argv)?;
         wait_at_discovery_gate(&scenario, &harness, &argv)?;
         let output = match command {
             "--version" | "version" => scenario
@@ -370,6 +384,13 @@ fn write_codex_rollout(scenario: &Value, home: &Path, thread_id: &str) -> io::Re
 
 fn wait_at_discovery_gate(scenario: &Value, harness: &str, argv: &[String]) -> io::Result<()> {
     if scenario
+        .get("discovery_gate_harness")
+        .and_then(Value::as_str)
+        .is_some_and(|expected| expected != harness)
+    {
+        return Ok(());
+    }
+    if scenario
         .get("discovery_gate_command")
         .and_then(Value::as_str)
         .is_some_and(|expected| argv.first().map(String::as_str) != Some(expected))
@@ -420,6 +441,39 @@ fn wait_at_discovery_gate(scenario: &Value, harness: &str, argv: &[String]) -> i
         thread::sleep(Duration::from_millis(10));
     }
     Ok(())
+}
+
+fn write_discovery_marker(scenario: &Value, harness: &str, argv: &[String]) -> io::Result<()> {
+    let Some(directory) = scenario
+        .get("discovery_marker_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+    else {
+        return Ok(());
+    };
+    fs::create_dir_all(&directory)?;
+    let command = argv
+        .first()
+        .map(|value| {
+            value
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() {
+                        character
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "empty".into());
+    fs::write(
+        directory.join(format!(
+            "{harness}-{command}-{}.started",
+            std::process::id()
+        )),
+        std::process::id().to_string(),
+    )
 }
 
 fn run_git_actions(scenario: &Value) -> io::Result<()> {

@@ -95,6 +95,11 @@ fn s7_2_submit_creates_claim_and_first_next_step_nonempty() {
 }
 
 #[test]
+fn c3_1170_status_shows_exactly_admittable_actions() {
+    common::wp13::run_status_admission_property();
+}
+
+#[test]
 fn s7_submit_rejects_unsafe_claim_id_at_cli_boundary() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let config = common::cli::config(&runtime).expect("build injected CLI config");
@@ -116,6 +121,46 @@ fn s7_submit_rejects_unsafe_claim_id_at_cli_boundary() {
         .unwrap()
         .join("escape")
         .exists());
+}
+
+#[test]
+fn s7_submit_enforces_claim_id_ascii_length_and_leading_dot_rules() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let config = common::cli::config(&runtime).expect("build injected CLI config");
+    let _connection = common::launch::open_test_store(&runtime).expect("initialize isolated store");
+
+    let valid = format!("{}._-", "a".repeat(125));
+    let input = common::cli::write_submit(&runtime, &valid, true).unwrap();
+    let accepted = common::cli::run(
+        &runtime,
+        &config,
+        &["submit", "--file", input.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(
+        accepted.status.success(),
+        "128-byte safe claim ID: {accepted:?}"
+    );
+
+    for (index, claim) in [
+        ".leading",
+        "has/slash",
+        "has space",
+        "非ASCII",
+        &"a".repeat(129),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = common::cli::write_submit(&runtime, claim, true).unwrap();
+        let rejected = common::cli::run(
+            &runtime,
+            &config,
+            &["submit", "--file", input.to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(rejected.status.code(), Some(2), "case {index}: {claim:?}");
+    }
 }
 
 #[test]
@@ -856,13 +901,32 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
             |row| row.get(0),
         )
         .unwrap();
+    let job_ref = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+    let unreadable = common::wp13::run_cli_with_env(
+        &runtime,
+        &config,
+        &[
+            "doctor",
+            "--confirm-absent",
+            &job_ref,
+            "--reason",
+            "確認沒有 wrapper",
+        ],
+        &[("THALA_TEST_CONFIRM_ABSENT_SCAN", "unreadable")],
+    )
+    .unwrap();
+    assert_eq!(
+        unreadable.status.code(),
+        Some(3),
+        "unreadable nonce scan is rejected without human override"
+    );
     let output = common::cli::run(
         &runtime,
         &config,
         &[
             "doctor",
             "--confirm-absent",
-            &format!("{}@{}", job.r#ref.job, job.r#ref.attempt),
+            &job_ref,
             "--reason",
             "確認沒有 wrapper",
         ],
@@ -878,7 +942,7 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
         &[
             "doctor",
             "--confirm-absent",
-            &format!("{}@{}", job.r#ref.job, job.r#ref.attempt),
+            &job_ref,
             "--reason",
             "確認沒有 wrapper",
             "--accept-overlap-risk",
@@ -903,6 +967,205 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
         })
         .unwrap();
     assert_eq!(exits, 0, "daemon owns the exit observation");
+
+    let old_nonce = launch.nonce.clone();
+    drop(connection);
+    fs::write(
+        scenario_path,
+        serde_json::to_vec(&serde_json::json!({"paid_call": false, "sleep_secs": 30})).unwrap(),
+    )
+    .unwrap();
+    let mut daemon = common::daemon::spawn_daemon_with_env(
+        &runtime,
+        &config,
+        &[("THALA_TEST_DAEMON_TICK_INTERVAL_MS", "20")],
+    )
+    .expect("daemon mechanically reconciles the recovered Ready launch");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let recovered_launch = loop {
+        let mut found = None;
+        for entry in fs::read_dir(&config.paths.runtime_root).unwrap().flatten() {
+            let Ok(launch) = thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
+                entry.path().join("launch.json"),
+            ) else {
+                continue;
+            };
+            if launch.claim == job.claim && launch.nonce != old_nonce {
+                found = Some(launch);
+                break;
+            }
+        }
+        if let Some(launch) = found {
+            break launch;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not relaunch with a fresh nonce"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_ne!(recovered_launch.nonce, old_nonce);
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let launch_pending: Option<i64> = connection
+        .query_row(
+            "SELECT launch_pending_seq FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        launch_pending, None,
+        "mechanical AbandonUnlaunched clears launch_pending"
+    );
+    let exits: i64 = connection
+        .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        exits, 0,
+        "Ready launch recovery never writes a process exit row"
+    );
+    drop(connection);
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn c8_unreadable_launched_job_confirm_absent_only_rechecks() {
+    use std::collections::BTreeMap;
+    use thala_domain::agent::HarnessKind;
+    use thala_domain::job::{JobIsolation, RuntimeRecord};
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let scenario_path = runtime.root.path().join("confirm-unreadable-scenario.json");
+    let release_path = runtime.root.path().join("confirm-unreadable-release");
+    fs::write(
+        &scenario_path,
+        serde_json::to_vec(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release_path,
+            "wait_timeout_ms": 60_000
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    config
+        .inherited_env
+        .extend(runtime.fake_harness_env("codex", &scenario_path).unwrap());
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .unwrap();
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree;
+    #[cfg(windows)]
+    let process_tree = common::cli::ProcessTree::new();
+    let mut wrappers = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        "ri-cli-confirm-unreadable",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut Vec::new(),
+        &mut wrappers,
+        &process_tree,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1);
+    let runtime_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("runtime.json");
+    let runtime_record: RuntimeRecord =
+        thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+    let sequence_before: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let reference = format!("{}@{}", job.r#ref.job, job.r#ref.attempt);
+    let rejected = common::wp13::run_cli_with_env(
+        &runtime,
+        &config,
+        &[
+            "doctor",
+            "--confirm-absent",
+            &reference,
+            "--reason",
+            "重查程序樹",
+        ],
+        &[("THALA_TEST_CONFIRM_ABSENT_SCAN", "unreadable")],
+    )
+    .unwrap();
+    assert_eq!(rejected.status.code(), Some(3));
+    let unchanged = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(unchanged.jobs.iter().any(|stored| {
+        stored.r#ref == job.r#ref
+            && matches!(stored.state, thala_domain::job::JobState::Launched(_))
+            && stored.current
+    }));
+    let sequence_after: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        sequence_after, sequence_before,
+        "confirm-absent does not write facts"
+    );
+    let exits: i64 = connection
+        .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(exits, 0);
+    let unsupported = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "doctor",
+            "--confirm-absent",
+            &reference,
+            "--reason",
+            "重查程序樹",
+            "--accept-overlap-risk",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        unsupported.status.code(),
+        Some(2),
+        "no manual assumption flag exists"
+    );
+    assert_eq!(
+        thala_domain::job::inspect_outcome(&thala_daemon::platform::ProcessTreePort::probe(
+            &process_tree,
+            &runtime_record
+        )),
+        thala_domain::job::InspectOutcome::Alive,
+        "an unreadable CLI scan leaves the launched process running"
+    );
+
+    fs::write(&release_path, b"release")
+        .expect("release the fake harness after the CLI-only assertions");
+    for child in wrappers {
+        common::wait_for_child(child, Duration::from_secs(10)).unwrap();
+    }
 }
 
 #[test]

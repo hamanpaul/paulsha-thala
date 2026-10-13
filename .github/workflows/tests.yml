@@ -65,6 +65,8 @@ jobs:
           fi
           echo "Executed platform tests: $count"
       - name: root-mode uid tests
+        # One test at a time with a per-executable timeout, so a hung test is named in its log.
+        timeout-minutes: 60
         shell: bash
         run: |
           set -uo pipefail
@@ -123,17 +125,17 @@ jobs:
           # Let the isolated persona UID traverse /home/runner to reach it.
           sudo chmod o+x "$HOME"
           uid_status=0
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty > root-uid.log 2>&1 || uid_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_exe" --ignored --format pretty --test-threads=1 > root-uid.log 2>&1 || uid_status=$?
           uid_daemon_status=0
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --format pretty > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$uid_daemon_exe" --ignored --format pretty --test-threads=1 > root-uid-daemon.log 2>&1 || uid_daemon_status=$?
           trust_status=0
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty > root-trust.log 2>&1 || trust_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$trust_exe" --ignored --format pretty --test-threads=1 > root-trust.log 2>&1 || trust_status=$?
           worktree_status=0
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$worktree_exe" --ignored --format pretty > root-worktree.log 2>&1 || worktree_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$worktree_exe" --ignored --format pretty --test-threads=1 > root-worktree.log 2>&1 || worktree_status=$?
           skills_status=0
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$skills_exe" --ignored --format pretty > root-skills.log 2>&1 || skills_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$skills_exe" --ignored --format pretty --test-threads=1 > root-skills.log 2>&1 || skills_status=$?
           monitor_status=0
-          sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$monitor_exe" --ignored --format pretty > root-monitor.log 2>&1 || monitor_status=$?
+          timeout --kill-after=30 900 sudo env -u SUDO_UID -u SUDO_GID -u SUDO_USER RUSTUP_HOME="$RUSTUP_HOME" "$monitor_exe" --ignored --format pretty --test-threads=1 > root-monitor.log 2>&1 || monitor_status=$?
           cat root-uid.log
           cat root-uid-daemon.log
           cat root-trust.log

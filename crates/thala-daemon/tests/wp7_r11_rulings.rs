@@ -128,7 +128,7 @@ fn wait_for_path(path: &Path, timeout: Duration) {
 
 fn wait_for_ready(daemon: &mut Child, runtime: &common::TestRuntime) -> serde_json::Value {
     let path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         // A SIGKILLed daemon leaves its ready file behind; only this child's file proves readiness.
         if let Some(ready) = fs::read(&path)

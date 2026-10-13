@@ -2213,8 +2213,57 @@ print(json.dumps({{"reason":"build-finished","success":True,"runtime_write_denie
         .env("USERPROFILE", &runtime.paths.credential_source_home)
         .env("PATH", "/usr/bin:/bin");
     thala_daemon::platform::unix::install_session_leader(&mut child);
-    let status = child.status().unwrap();
-    assert!(status.success(), "wrapper child failed: {status}");
+    // The child is itself a test binary. Its harness output must not reach this test's stdout: under
+    // `--test-threads=1` it would split this test's `test ... ok` line that CI counts.
+    let child_log_path = runtime.root.path().join("cargo-straggler-child.log");
+    let child_log = fs::File::create(&child_log_path).unwrap();
+    child
+        .stdout(child_log.try_clone().unwrap())
+        .stderr(child_log);
+    let mut child = child.spawn().unwrap();
+    // A wrapper that never finishes must fail this test with evidence instead of hanging CI.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let processes = std::process::Command::new("ps")
+                .args(["-eo", "pid,ppid,pgid,sid,uid,stat,etime,args"])
+                .output()
+                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                .unwrap_or_else(|error| format!("<ps failed: {error}>"));
+            let listing = fs::read_dir(&runtime_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let stderr = fs::read_to_string(runtime_dir.join("stderr.log")).unwrap_or_default();
+            let wrapper_stderr =
+                fs::read_to_string(runtime_dir.join("wrapper.stderr.log")).unwrap_or_default();
+            let build =
+                fs::read_to_string(runtime_dir.join("gate-build.jsonl")).unwrap_or_default();
+            // The child is a session leader, so its process group holds the wrapper's descendants.
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{}", child.id())])
+                .status();
+            let _ = child.wait();
+            panic!(
+                "wrapper child did not finish within 300 s\nruntime dir: {listing}\nstderr.log: {stderr}\nwrapper.stderr.log: {wrapper_stderr}\ngate-build.jsonl: {build}\nchild output: {}\nprocesses:\n{processes}",
+                fs::read_to_string(&child_log_path).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(
+        status.success(),
+        "wrapper child failed: {status}; child output: {}",
+        fs::read_to_string(&child_log_path).unwrap_or_default()
+    );
 
     let terminal: thala_domain::job::TerminalRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json")).unwrap();

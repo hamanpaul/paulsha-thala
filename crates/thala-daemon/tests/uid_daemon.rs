@@ -306,6 +306,25 @@ fn m3_wp7_r11_core_lock_owned_by_core_uid_and_reused_after_daemon_restart() {
         !core_lock.exists(),
         "the daemon must create core.lock itself"
     );
+    // The daemon only enters UID-separated mode when the shared git layout is Core-owned
+    // (`root_git_layout_valid`); a fresh repository has no `worktrees/` (or `logs/`) until first use.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let git_dir = Path::new(&config.repo_dir).join(".git");
+        for shared in ["worktrees", "logs"] {
+            let path = git_dir.join(shared);
+            if !path.exists() {
+                fs::create_dir(&path).unwrap();
+            }
+            thala_daemon::platform::unix::set_owner(
+                &path,
+                common::TEST_CORE_UID,
+                common::TEST_CORE_GID,
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+    }
 
     let mut first =
         RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());

@@ -23,6 +23,9 @@ const REQUEST_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SUBSCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Longest single sleep while a subscription waits for events. The stop flag is observed between
+/// slices, so a long injected poll interval cannot delay shutdown (m3-wp7-r12-rulings (b)).
+const SUBSCRIBE_STOP_SLICE: Duration = Duration::from_millis(50);
 const EVENT_PAGE_SIZE: u32 = 1000;
 
 #[derive(Clone, Copy)]
@@ -513,8 +516,24 @@ fn subscribe<C: MonitorConnection>(
             return Ok(());
         }
         if page_is_empty {
-            thread::sleep(limits.subscribe_poll_interval);
+            sleep_observing_stop(limits.subscribe_poll_interval, stop);
         }
+    }
+}
+
+/// Sleeps for `duration` in slices of at most `SUBSCRIBE_STOP_SLICE`, returning early once `stop`
+/// is set. The caller's loop checks `stop` again on return.
+fn sleep_observing_stop(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        thread::sleep(remaining.min(SUBSCRIBE_STOP_SLICE));
     }
 }
 

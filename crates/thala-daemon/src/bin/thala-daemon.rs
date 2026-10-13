@@ -235,6 +235,7 @@ fn run_daemon() -> io::Result<()> {
     let mut runtime_instance = previous.clone();
     let mut launch_enabled = isolation_ready;
     let mut startup_doctor_entries = Vec::new();
+    let mut isolated_orphans = Vec::new();
     if previous.as_ref().map_or(true, |record| {
         record.source != instance_source || record.epoch != epoch
     }) {
@@ -255,11 +256,20 @@ fn run_daemon() -> io::Result<()> {
     }
     let mut runtime_instance =
         runtime_instance.ok_or_else(|| invalid_data("runtime instance is unavailable"))?;
+    let epoch_gate_closed =
+        runtime_instance.source != instance_source || runtime_instance.epoch != epoch;
 
     rediscover_uncollected_jobs(
         &config,
         &connection,
         &runtime_instance.runtime_instance_id,
+        epoch_gate_closed,
+        &mut startup_doctor_entries,
+    )?;
+    rediscover_orphan_runtime_directories(
+        &config,
+        &connection,
+        &mut isolated_orphans,
         &mut startup_doctor_entries,
     )?;
     #[cfg(unix)]
@@ -385,10 +395,19 @@ fn run_daemon() -> io::Result<()> {
         } else if !launch_enabled && isolation_ready {
             launch_enabled = true;
         }
+        let epoch_gate_closed =
+            runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch;
         rediscover_uncollected_jobs(
             &config,
             &connection,
             &runtime_instance.runtime_instance_id,
+            epoch_gate_closed,
+            &mut doctor_entries,
+        )?;
+        rediscover_orphan_runtime_directories(
+            &config,
+            &connection,
+            &mut isolated_orphans,
             &mut doctor_entries,
         )?;
         #[cfg(unix)]
@@ -905,6 +924,10 @@ fn read_boot_epoch() -> io::Result<String> {
     Ok(epoch)
 }
 
+/// Epoch gate (§6.1.1 step 4, §6.8). Before a new runtime instance is recorded, every launched job of
+/// the previous instance and every Ready job adopted under it must be confirmed absent. All candidates
+/// are probed first; exit rows (`runtime_instance_changed`) are written only when none is alive or
+/// unreadable. A closed gate writes no row and is retried on the next tick.
 fn old_instance_jobs_exited(
     config: &DaemonConfig,
     connection: &rusqlite::Connection,
@@ -936,6 +959,8 @@ fn old_instance_jobs_exited(
         &adoption_tree,
     )?;
     let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
+    // Exit rows wait until every candidate is confirmed absent (m3-wp7-r12-rulings (d)).
+    let mut confirmed_exits = Vec::new();
     for job in jobs {
         let JobState::Launched(envelope) = &job.state else {
             continue;
@@ -998,14 +1023,7 @@ fn old_instance_jobs_exited(
                     .probe(&runtime);
             match inspect_outcome(&process_facts) {
                 InspectOutcome::Exited | InspectOutcome::ForeignProcess => {
-                    thala_daemon::rediscover::record_confirmed_exit(
-                        connection,
-                        &job.r#ref,
-                        &runtime,
-                        InspectOutcome::Exited,
-                        "runtime_instance_changed",
-                    )
-                    .map_err(store_io)?;
+                    confirmed_exits.push((job.r#ref.clone(), runtime));
                 }
                 InspectOutcome::Alive | InspectOutcome::Unreadable => {
                     doctor_entries.push(undetermined_job(
@@ -1105,6 +1123,18 @@ fn old_instance_jobs_exited(
             }
         }
     }
+    // Every candidate is confirmed absent. Only now are the exit rows written, so a gate that does not
+    // pass leaves no row behind (m3-wp7-r12-rulings (d); §6.8).
+    for (job, runtime) in confirmed_exits {
+        thala_daemon::rediscover::record_confirmed_exit(
+            connection,
+            &job,
+            &runtime,
+            InspectOutcome::Exited,
+            "runtime_instance_changed",
+        )
+        .map_err(store_io)?;
+    }
     Ok(true)
 }
 
@@ -1121,10 +1151,128 @@ fn undetermined_job(
     }
 }
 
+/// The job reference named by a runtime directory `job-<job id>@<attempt>`.
+fn runtime_directory_job(name: &str) -> Option<thala_domain::job::JobRef> {
+    let (job, attempt) = name.strip_prefix("job-")?.rsplit_once('@')?;
+    Some(thala_domain::job::JobRef {
+        job: thala_domain::ids::JobId::from(job.to_owned()),
+        attempt: attempt.parse().ok()?,
+    })
+}
+
+fn orphan_runtime_entry(
+    job: &thala_domain::job::JobRef,
+    detail: &str,
+) -> thala_domain::projection::DoctorEntry {
+    thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::JobUndetermined,
+        claim: None,
+        job: Some(job.clone()),
+        detail: detail.to_owned(),
+    }
+}
+
+/// Runtime directories named `job-<id>@<attempt>` that have no jobs row (§6.1.1 step 5; table 6-2 #2
+/// and #3). A live or unreadable process tree named by runtime.json keeps the directory for Doctor:
+/// nothing is killed or moved. A confirmed-absent tree, or a directory without runtime.json, is moved
+/// to the isolation root. Neither case writes SQLite. Runs at startup and on every tick.
+/// `isolated` keeps the entries of directories moved during this daemon's life, because the doctor
+/// snapshot is rewritten on every tick and a moved directory is no longer found by the scan.
+fn rediscover_orphan_runtime_directories(
+    config: &DaemonConfig,
+    connection: &rusqlite::Connection,
+    isolated: &mut Vec<thala_domain::projection::DoctorEntry>,
+    doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
+) -> io::Result<()> {
+    use thala_domain::job::{InspectOutcome, RuntimeRecord};
+
+    let entries = match fs::read_dir(&config.paths.runtime_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            doctor_entries.extend(isolated.iter().cloned());
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    let process_tree =
+        thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+    #[cfg(windows)]
+    let process_tree =
+        thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+    for entry in entries {
+        let entry = entry?;
+        let Some(job) = entry.file_name().to_str().and_then(runtime_directory_job) else {
+            continue;
+        };
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let has_row: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE job_id = ?1 AND attempt = ?2)",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+                |row| row.get(0),
+            )
+            .map_err(store_io)?;
+        if has_row {
+            continue;
+        }
+        let directory = entry.path();
+        let verdict = match thala_daemon::envelope_io::read_json::<RuntimeRecord>(
+            directory.join("runtime.json"),
+        ) {
+            Ok(runtime) if runtime.job != job => Err("runtime.json names another job"),
+            Ok(runtime) => {
+                match thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime) {
+                    InspectOutcome::Exited | InspectOutcome::ForeignProcess => Ok(()),
+                    InspectOutcome::Alive => Err("runtime.json names a live process tree"),
+                    InspectOutcome::Unreadable => Err("runtime.json process tree is unreadable"),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("runtime.json is unreadable"),
+        };
+        match verdict {
+            Ok(()) => {
+                match thala_daemon::launch::isolate_orphan_runtime_directory(
+                    config, &job, &directory,
+                ) {
+                    Ok(()) => {
+                        eprintln!(
+                            "{} warn orphan runtime directory isolated {}@{}",
+                            unix_now(),
+                            job.job,
+                            job.attempt
+                        );
+                        isolated.push(orphan_runtime_entry(
+                            &job,
+                            "runtime directory without a jobs row was isolated after its process tree was confirmed absent",
+                        ));
+                    }
+                    Err(error) => doctor_entries.push(orphan_runtime_entry(
+                        &job,
+                        &format!(
+                            "runtime directory without a jobs row could not be isolated: {error}"
+                        ),
+                    )),
+                }
+            }
+            Err(reason) => doctor_entries.push(orphan_runtime_entry(
+                &job,
+                &format!("runtime directory without a jobs row is kept: {reason}"),
+            )),
+        }
+    }
+    doctor_entries.extend(isolated.iter().cloned());
+    Ok(())
+}
+
 fn rediscover_uncollected_jobs(
     config: &DaemonConfig,
     connection: &rusqlite::Connection,
     current_instance: &str,
+    epoch_gate_closed: bool,
     doctor_entries: &mut Vec<thala_domain::projection::DoctorEntry>,
 ) -> io::Result<()> {
     use rusqlite::OptionalExtension;
@@ -1301,17 +1449,32 @@ fn rediscover_uncollected_jobs(
                 job.r#ref.attempt
             );
         }
-        thala_daemon::rediscover::record_outcome(
-            connection,
-            &job.claim,
-            &job.r#ref,
-            facts.runtime.as_ref(),
-            outcome.clone(),
-            facts.inspect,
-            current_instance,
-            doctor_entries,
-        )
-        .map_err(store_io)?;
+        // m3-wp7-r12-rulings (d): while the epoch gate is closed, a dead launch of the current (previous)
+        // instance is left to the gate, which records it as runtime_instance_changed. Recording
+        // tree_exited here would fix the reason first, and the gate's row would never take effect.
+        let same_instance_runtime = facts
+            .runtime
+            .as_ref()
+            .is_some_and(|record| record.envelope.runtime_instance_id == current_instance);
+        let defer_exit_record = epoch_gate_closed
+            && same_instance_runtime
+            && matches!(
+                outcome,
+                RediscoverOutcome::Harvestable | RediscoverOutcome::ExitedWithoutTerminal
+            );
+        if !defer_exit_record {
+            thala_daemon::rediscover::record_outcome(
+                connection,
+                &job.claim,
+                &job.r#ref,
+                facts.runtime.as_ref(),
+                outcome.clone(),
+                facts.inspect,
+                current_instance,
+                doctor_entries,
+            )
+            .map_err(store_io)?;
+        }
         match outcome {
             RediscoverOutcome::Reattach => {}
             RediscoverOutcome::Adopt(_) | RediscoverOutcome::AbandonUnlaunched => {

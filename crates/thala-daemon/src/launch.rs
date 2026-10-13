@@ -14,9 +14,9 @@ use thala_domain::agent::{BuildInputKind, HarnessKind, SkillSupport};
 use thala_domain::budget::LedgerKind;
 use thala_domain::facts::ClaimFacts;
 use thala_domain::job::{
-    rediscover_decision, CancelIntent, CancelReason, InputManifest, Job, JobIsolation, JobState,
-    JobStateKind, LaunchKind, LaunchRecord, RediscoverFacts, RediscoverOutcome, RuntimeRecord,
-    TerminalRecord,
+    rediscover_decision, CancelIntent, CancelReason, InputManifest, Job, JobIsolation, JobRef,
+    JobState, JobStateKind, LaunchKind, LaunchRecord, RediscoverFacts, RediscoverOutcome,
+    RuntimeRecord, TerminalRecord,
 };
 use thala_domain::plan::{Stage, StageInput, StageOutput};
 use thala_domain::projection::DoctorEntry;
@@ -1566,18 +1566,41 @@ fn isolate_unlaunched(
     job: &Job,
     paths: &[&Path],
 ) -> io::Result<()> {
+    isolate_paths(
+        config,
+        &format!("launch-abandoned-{}@{}", job.r#ref.job, job.r#ref.attempt),
+        paths,
+    )
+}
+
+/// Moves a `job-*` runtime directory that has no jobs row into the isolation root, under the same
+/// unique-name rule as launch recovery. The caller has confirmed that the directory's runtime.json
+/// names no live process tree (m3-wp7-r12-rulings (c); table 6-2 #3).
+pub fn isolate_orphan_runtime_directory(
+    config: &crate::config::DaemonConfig,
+    job: &JobRef,
+    directory: &Path,
+) -> io::Result<()> {
+    isolate_paths(
+        config,
+        &format!("runtime-orphan-{}@{}", job.job, job.attempt),
+        &[directory],
+    )
+}
+
+fn isolate_paths(
+    config: &crate::config::DaemonConfig,
+    label: &str,
+    paths: &[&Path],
+) -> io::Result<()> {
     fs::create_dir_all(&config.paths.isolation_root)?;
     let nonce = random_nonce()?;
     for (index, path) in paths.iter().enumerate() {
         if !path_exists_without_following(path)? {
             continue;
         }
-        let destination = Path::new(&config.paths.isolation_root).join(format!(
-            "launch-abandoned-{}@{}-{index}-{}-{nonce}",
-            job.r#ref.job,
-            job.r#ref.attempt,
-            std::process::id()
-        ));
+        let destination = Path::new(&config.paths.isolation_root)
+            .join(format!("{label}-{index}-{}-{nonce}", std::process::id()));
         #[cfg(unix)]
         let original_permissions = {
             use std::os::unix::fs::PermissionsExt;

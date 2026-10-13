@@ -46,20 +46,7 @@ fn run() -> io::Result<i32> {
     }
 
     let mut scenario = read_scenario()?;
-    let harness = if scenario
-        .get("harness_from_executable")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        std::env::current_exe()?
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|name| matches!(*name, "codex" | "claude" | "agy"))
-            .unwrap_or("codex")
-            .to_owned()
-    } else {
-        std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into())
-    };
+    let harness = selected_harness(&scenario);
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
     if scenario
         .get("discovery_log_per_invocation")
@@ -85,6 +72,27 @@ fn run() -> io::Result<i32> {
     }
     if launch {
         increment_counter("THALA_FAKE_EXEC_COUNT")?;
+        if let Some(directory) = scenario.get("exec_count_dir").and_then(Value::as_str) {
+            let job = std::env::var("THALA_JOB").map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "THALA_JOB is required when exec_count_dir is configured",
+                )
+            })?;
+            if job.is_empty()
+                || !job.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'@')
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "THALA_JOB is not a safe execution-count key",
+                ));
+            }
+            let directory = PathBuf::from(directory);
+            fs::create_dir_all(&directory)?;
+            increment_counter_path(&directory.join(format!("{job}.count")))?;
+        }
     }
     if launch && scenario.get("paid_call").and_then(Value::as_bool) != Some(false) {
         increment_counter("THALA_FAKE_PAID_COUNT")?;
@@ -124,15 +132,19 @@ fn run() -> io::Result<i32> {
                 write_codex_rollout(&scenario, &home_for_fake_harness()?, thread_id)?;
             }
         }
-        if scenario.get("payload").is_some()
+        if scenario_value_for_harness(&scenario, "payload_by_harness", &harness, "payload")
+            .is_some()
+            || scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                .is_some()
+            || scenario.get("payload").is_some()
             || scenario.get("model").is_some()
             || scenario.get("used_skills").is_some()
             || scenario.get("skill_usage_reported").is_some()
         {
-            let payload = scenario
-                .get("payload")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let payload =
+                scenario_value_for_harness(&scenario, "payload_by_harness", &harness, "payload")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
             let home = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
@@ -140,7 +152,10 @@ fn run() -> io::Result<i32> {
             fs::create_dir_all(&home)?;
             let mut payload = payload.clone();
             if let Some(object) = payload.as_object_mut() {
-                if let Some(model) = scenario.get("model").and_then(Value::as_str) {
+                if let Some(model) =
+                    scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                        .and_then(Value::as_str)
+                {
                     object.insert(
                         "observed_agent_model".into(),
                         json!({"harness": harness, "model": model}),
@@ -158,11 +173,18 @@ fn run() -> io::Result<i32> {
                 serde_json::to_vec(&payload).map_err(invalid_data)?,
             )?;
         }
-        if let Some(path) = scenario.get("write_file").and_then(Value::as_str) {
-            let content = scenario
-                .get("write_content")
+        if let Some(path) =
+            scenario_value_for_harness(&scenario, "write_file_by_harness", &harness, "write_file")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
+        {
+            let content = scenario_value_for_harness(
+                &scenario,
+                "write_content_by_harness",
+                &harness,
+                "write_content",
+            )
+            .and_then(Value::as_str)
+            .unwrap_or_default();
             fs::write(path, content)?;
         }
         if let Some(seconds) = scenario
@@ -193,7 +215,9 @@ fn run() -> io::Result<i32> {
                 fs::write(ready_path, child.id().to_string())?;
             }
         }
-        run_git_actions(&scenario)?;
+        run_git_actions(&scenario, &harness)?;
+        wait_after_git_actions(&scenario)?;
+        run_git_actions_after_wait(&scenario)?;
         rewrite_skill_mount(&scenario)?;
     }
 
@@ -272,7 +296,10 @@ fn run() -> io::Result<i32> {
             println!("{output}");
         }
     } else {
-        if let Some(model) = scenario.get("model").and_then(Value::as_str) {
+        if let Some(model) =
+            scenario_value_for_harness(&scenario, "model_by_harness", &harness, "model")
+                .and_then(Value::as_str)
+        {
             println!(
                 "{}",
                 json!({
@@ -479,8 +506,11 @@ fn write_discovery_marker(scenario: &Value, harness: &str, argv: &[String]) -> i
     )
 }
 
-fn run_git_actions(scenario: &Value) -> io::Result<()> {
-    let Some(actions) = scenario.get("git_actions").and_then(Value::as_array) else {
+fn run_git_actions(scenario: &Value, harness: &str) -> io::Result<()> {
+    let Some(actions) =
+        scenario_value_for_harness(scenario, "git_actions_by_harness", harness, "git_actions")
+            .and_then(Value::as_array)
+    else {
         return Ok(());
     };
     for action in actions {
@@ -502,6 +532,89 @@ fn run_git_actions(scenario: &Value) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn wait_after_git_actions(scenario: &Value) -> io::Result<()> {
+    let Some(sync) = scenario.get("sync_after_git_actions") else {
+        return Ok(());
+    };
+    let marker = sync
+        .get("marker_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sync_after_git_actions.marker_path is required",
+            )
+        })?;
+    let release = sync
+        .get("release_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sync_after_git_actions.release_path is required",
+            )
+        })?;
+    fs::write(marker, b"git actions complete")?;
+    let deadline = std::time::Instant::now()
+        + Duration::from_millis(
+            sync.get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(30_000),
+        );
+    while !Path::new(release).exists() {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "git action synchronization was not released",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn run_git_actions_after_wait(scenario: &Value) -> io::Result<()> {
+    let Some(actions) = scenario
+        .get("git_actions_after_wait")
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    run_git_actions(&json!({"git_actions": actions}), "codex")
+}
+
+fn selected_harness(scenario: &Value) -> String {
+    let configured = || std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into());
+    if scenario
+        .get("harness_from_executable")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return configured();
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .filter(|harness| matches!(harness.as_str(), "codex" | "claude" | "agy"))
+        .unwrap_or_else(configured)
+}
+
+fn scenario_value_for_harness<'a>(
+    scenario: &'a Value,
+    map_key: &str,
+    harness: &str,
+    fallback_key: &str,
+) -> Option<&'a Value> {
+    scenario
+        .get(map_key)
+        .and_then(|values| values.get(harness))
+        .or_else(|| scenario.get(fallback_key))
 }
 
 fn rewrite_skill_mount(scenario: &Value) -> io::Result<()> {
@@ -659,8 +772,11 @@ fn increment_counter(environment: &str) -> io::Result<()> {
     let Some(path) = std::env::var_os(environment) else {
         return Ok(());
     };
-    let path = PathBuf::from(path);
-    let current = fs::read_to_string(&path)
+    increment_counter_path(&PathBuf::from(path))
+}
+
+fn increment_counter_path(path: &Path) -> io::Result<()> {
+    let current = fs::read_to_string(path)
         .ok()
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);

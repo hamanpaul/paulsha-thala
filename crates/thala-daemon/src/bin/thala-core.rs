@@ -38,17 +38,22 @@ fn arm_core_crash_point_from_environment() {
         std::env::var("THALA_CRASH_POINT").or_else(|_| std::env::var("THALA_TEST_CRASH_AT"));
     let point = configured.ok().and_then(|configured| {
         let name = serde_json::from_str::<String>(&configured).unwrap_or(configured);
-        match name.as_str() {
-            "core_harvest_before_commit" => {
-                Some(thala_daemon::crash_point::CrashPoint::CoreHarvestBeforeCommit)
-            }
-            "core_dispatch_after_commit" => {
-                Some(thala_daemon::crash_point::CrashPoint::CoreDispatchAfterCommit)
-            }
-            _ => None,
-        }
+        parse_core_crash_point(&name)
     });
     thala_daemon::crash_point::arm(point);
+}
+
+fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint> {
+    use thala_daemon::crash_point::CrashPoint as C;
+    match name {
+        "core_harvest_before_commit" => Some(C::CoreHarvestBeforeCommit),
+        "core_dispatch_after_commit" => Some(C::CoreDispatchAfterCommit),
+        "git_after_ref_update_before_result" => Some(C::GitAfterRefUpdateBeforeResult),
+        "core_candidate_accepted_before_ref_intent" => {
+            Some(C::CoreCandidateAcceptedBeforeRefIntent)
+        }
+        _ => None,
+    }
 }
 
 fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
@@ -85,4 +90,22 @@ fn parse_args() -> std::io::Result<(PathBuf, String, String)> {
 
 fn invalid_input(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_core_crash_point;
+    use thala_daemon::crash_point::CrashPoint;
+
+    #[test]
+    fn wp12b_core_candidate_crash_points_are_accepted() {
+        assert_eq!(
+            parse_core_crash_point("git_after_ref_update_before_result"),
+            Some(CrashPoint::GitAfterRefUpdateBeforeResult)
+        );
+        assert_eq!(
+            parse_core_crash_point("core_candidate_accepted_before_ref_intent"),
+            Some(CrashPoint::CoreCandidateAcceptedBeforeRefIntent)
+        );
+    }
 }

@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1566,4 +1567,1157 @@ fn s9_6_baseline_fails_closed_when_tracked_tree_contains_gitlink() {
             && entry.detail.contains("tracked tree 含 gitlink")
             && entry.detail.contains("m3-wp5-r1-rulings (a)")
     }));
+}
+
+#[test]
+fn s17f_k2_index_lock_keeps_intent_uncreated() {
+    assert_k2_index_incomplete("index-lock");
+}
+
+#[test]
+fn s17f_k2_index_tree_mismatch_keeps_intent_uncreated() {
+    assert_k2_index_incomplete("index-tree-mismatch");
+}
+
+#[test]
+fn s17f_k2_nonzero_index_stage_keeps_intent_uncreated() {
+    assert_k2_index_incomplete("nonzero-stage");
+}
+
+fn assert_k2_index_incomplete(case: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let target = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let intent = intent(&job, &target);
+    let connection = seeded_connection(&job);
+    seed_intent(&connection, &intent);
+    let checkout = checkout(&runtime);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    git.worktree_add(&target, &checkout, None).unwrap();
+    let gitdir = fs::read_to_string(target.join(".git")).unwrap();
+    let admin = PathBuf::from(gitdir.trim().strip_prefix("gitdir: ").unwrap());
+
+    match case {
+        "index-lock" => fs::write(admin.join("index.lock"), b"held by another writer").unwrap(),
+        "index-tree-mismatch" => {
+            fs::write(target.join("README.md"), "staged but not committed\n").unwrap();
+            git.run_with_timeout_in_worktree(&target, ["add", "README.md"], Duration::from_secs(5))
+                .unwrap();
+        }
+        "nonzero-stage" => {
+            let blob = git
+                .run_with_timeout_in_worktree(
+                    &target,
+                    ["rev-parse", "HEAD:README.md"],
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            let blob = String::from_utf8(blob.stdout).unwrap().trim().to_owned();
+            let mut child = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&target)
+                .args(["update-index", "--index-info"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "0 {}\tREADME.md\n100644 {blob} 1\tREADME.md",
+                "0".repeat(40)
+            )
+            .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "git update-index failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut doctor = Vec::new();
+    let result = create(
+        &runtime,
+        &connection,
+        &job,
+        &intent,
+        &checkout,
+        &mut diagnostics,
+        &mut doctor,
+    )
+    .unwrap();
+
+    assert!(result.is_none(), "{case} must not be adopted as Created");
+    assert_eq!(event_kinds(&connection, &intent.id), ["intended"]);
+    assert!(doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeAddFailed));
+}
+
+#[test]
+fn s17f_2_reconcile_moves_only_orphans_under_worktree_root() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let main_head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    let outside_active = runtime.root.path().join("user-worktree");
+    common::worktree_cleanup::add_worktree(&runtime, &outside_active).unwrap();
+    let outside_prunable = runtime.root.path().join("removed-user-worktree");
+    common::worktree_cleanup::add_worktree(&runtime, &outside_prunable).unwrap();
+    fs::remove_dir_all(&outside_prunable).unwrap();
+
+    let managed_orphan =
+        common::worktree_cleanup::managed_orphan(&runtime, "orphan-before").unwrap();
+    let first_doctor =
+        common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_010).unwrap();
+
+    assert!(runtime.repo_dir.join("README.md").is_file());
+    assert_eq!(
+        git.head_commit(&runtime.repo_dir).unwrap().unwrap(),
+        main_head
+    );
+    assert!(outside_active.join("README.md").is_file());
+    assert!(
+        first_doctor.iter().any(|entry| {
+            entry.kind == DoctorKind::WorktreeKept
+                && entry.detail.contains("管理範圍外的 worktree，未處理")
+                && entry
+                    .detail
+                    .contains(&outside_active.to_string_lossy().to_string())
+        }),
+        "doctor entries: {first_doctor:?}"
+    );
+    assert!(first_doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("管理範圍外有可清除的 worktree 紀錄，未執行 prune")
+            && entry
+                .detail
+                .contains(&outside_prunable.to_string_lossy().to_string())
+    }));
+    let isolated_path = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().ends_with("-1"))
+        .expect("managed orphan was moved under isolation_root");
+    assert!(isolated_path.join("README.md").is_file());
+    assert!(!managed_orphan.exists());
+    assert!(git
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .any(|record| { record.prunable && record.path.contains("removed-user-worktree") }));
+    assert!(git.worktree_list().unwrap().iter().any(|record| {
+        thala_daemon::worktree::worktree_path_matches(&record.path, &outside_active)
+            && !record.prunable
+    }));
+
+    // The operator removes the external stale record; the next round may prune managed metadata.
+    git.worktree_prune().unwrap();
+    let second_orphan = common::worktree_cleanup::managed_orphan(&runtime, "orphan-after").unwrap();
+    let second_raw = common::worktree_cleanup::normalized(&second_orphan);
+    let second_doctor =
+        common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_011).unwrap();
+    assert!(second_doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeIsolated));
+    assert!(
+        git.worktree_list()
+            .unwrap()
+            .iter()
+            .all(|record| !record.path.contains("orphan-after")),
+        "second orphan's stale Git metadata should be pruned: {second_raw}"
+    );
+    assert!(outside_active.join("README.md").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn s17f_2_reconcile_keeps_unsafe_registered_symlink_path() {
+    use std::os::unix::fs::symlink;
+
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let root = PathBuf::from(&runtime.paths.worktree_root);
+    let link = root
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join("1");
+    let outside = runtime.root.path().join("outside");
+    fs::create_dir_all(outside.join("nested")).unwrap();
+    fs::write(outside.join("nested/keep.txt"), "outside data").unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(&outside, &link).unwrap();
+    let intent = intent(&job, &link);
+    seed_intent(&connection, &intent);
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_020).unwrap();
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        fs::read_to_string(outside.join("nested/keep.txt")).unwrap(),
+        "outside data"
+    );
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("unsafe registered worktree path kept")
+    }));
+}
+
+#[test]
+fn s17f_2_unregistered_directory_reconcile_isolated_not_deleted() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let orphan = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join("loose-directory")
+        .join("1");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(
+        orphan.join("keep.txt"),
+        "must remain available for diagnosis",
+    )
+    .unwrap();
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_030).unwrap();
+    assert!(!orphan.exists());
+    let isolated = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("keep.txt"))
+        .find(|path| path.is_file())
+        .expect("orphan directory is retained in isolation_root");
+    assert_eq!(
+        fs::read_to_string(isolated).unwrap(),
+        "must remain available for diagnosis"
+    );
+    assert!(doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeIsolated));
+}
+
+#[test]
+fn s17f_2_reconcile_keeps_registered_parent_component_path() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let outside = runtime
+        .root
+        .path()
+        .join("outside")
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "outside data").unwrap();
+    let root = PathBuf::from(&runtime.paths.worktree_root);
+    let path = format!(
+        "{}/../outside/{}/{}/{}",
+        root.display(),
+        job.claim,
+        job.r#ref.job,
+        job.r#ref.attempt
+    );
+    let mut intent = intent(&job, &outside);
+    intent.path = path;
+    seed_intent(&connection, &intent);
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_031).unwrap();
+    assert!(outside.join("keep.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "outside data"
+    );
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("unsafe registered worktree path kept")
+    }));
+}
+
+#[test]
+fn s17f_2_reconcile_does_not_move_parent_of_four_component_registered_worktree() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let root = PathBuf::from(&runtime.paths.worktree_root);
+    let path = root
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join("1")
+        .join("nested");
+    common::worktree_cleanup::add_worktree(&runtime, &path).unwrap();
+    let intent = intent(&job, &path);
+    seed_intent(&connection, &intent);
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_032).unwrap();
+
+    assert!(
+        path.join("README.md").is_file(),
+        "the unsafe four-component registered worktree must remain in place"
+    );
+    assert!(
+        fs::read_dir(&runtime.paths.isolation_root)
+            .unwrap()
+            .next()
+            .is_none(),
+        "reconcile must not move the three-component parent of the unsafe worktree"
+    );
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("unsafe registered worktree path kept")
+    }));
+    assert!(thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .any(|record| record.path == path.to_string_lossy()));
+}
+
+#[test]
+fn s17f_2_reconcile_keeps_registered_two_component_worktree_path() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let path = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref());
+    common::worktree_cleanup::add_worktree(&runtime, &path).unwrap();
+    let intent = intent(&job, &path);
+    seed_intent(&connection, &intent);
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_033).unwrap();
+
+    assert!(path.join("README.md").is_file());
+    assert!(fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("unsafe registered worktree path kept")
+    }));
+}
+
+#[test]
+fn s17f_6_cleanup_zero_after_real_claim_close() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let path = PathBuf::from(&runtime.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let checkout = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    git.worktree_add(&path, &checkout, None).unwrap();
+    let branch = format!("thala/{}/build/1", job.claim);
+    let temporary_ref = format!("refs/thala/ship/{}/cleanup-fixture", job.claim);
+    git.run_with_timeout(
+        [
+            "update-ref",
+            &format!("refs/heads/{branch}"),
+            checkout.as_ref(),
+        ],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    git.run_with_timeout(
+        ["update-ref", &temporary_ref, checkout.as_ref()],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let intent = thala_domain::worktree::WorktreeIntent {
+        id: thala_domain::ids::WorktreeId(format!("{}@{}", job.r#ref.job, job.r#ref.attempt)),
+        job: job.r#ref.clone(),
+        claim: job.claim.clone(),
+        path: path.to_string_lossy().replace('\\', "/"),
+        branch: Some(thala_domain::ids::BranchName::from(branch.clone())),
+        temp_ref: Some(temporary_ref.clone()),
+    };
+    thala_store::write::insert_worktree_intent(&connection, &intent).unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    thala_store::write::insert_decision(
+        &connection,
+        &thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("cleanup-zero-not-retained"),
+            claim: Some(job.claim.clone()),
+            kind: thala_domain::decision::DecisionKind::CandidateNotRetained {
+                commit: checkout,
+                job: job.r#ref.clone(),
+                reason: thala_domain::ids::NonEmptyString::new("cleanup fixture has no output")
+                    .unwrap(),
+            },
+            seq: thala_domain::ids::Seq(facts.observed_seq.0 + 1),
+        },
+    )
+    .unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted,
+    )
+    .unwrap();
+    thala_store::write::cancel_claim(&connection, &job.claim, "cleanup fixture", 1_800_000_300, 0)
+        .unwrap();
+
+    let first_doctor =
+        common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_301).unwrap();
+    assert!(!path.exists());
+    assert!(first_doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::LocalBranchResidual));
+
+    thala_daemon::core_loop::cleanup_for_test(
+        &connection,
+        &config,
+        "ri-cleanup-zero-test",
+        1_800_000_302,
+    )
+    .unwrap();
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_303).unwrap();
+    assert!(!git
+        .local_branches(&format!("thala/{}/", job.claim))
+        .unwrap()
+        .iter()
+        .any(|reference| reference.as_ref() == branch));
+    assert!(git
+        .for_each_ref(&format!("refs/thala/ship/{}/", job.claim))
+        .unwrap()
+        .is_empty());
+    assert!(!doctor.iter().any(|entry| {
+        matches!(
+            entry.kind,
+            DoctorKind::WorktreeKept
+                | DoctorKind::LocalBranchResidual
+                | DoctorKind::TemporaryRefResidual
+        )
+    }));
+
+    let events = {
+        let mut statement = connection
+            .prepare("SELECT seq, kind FROM worktree_events WHERE worktree_id = ?1 ORDER BY seq")
+            .unwrap();
+        statement
+            .query_map([intent.id.0.as_str()], |row| {
+                let seq: i64 = row.get(0)?;
+                let kind: String = row.get(1)?;
+                Ok((seq, kind))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+    .into_iter()
+    .map(|(seq, kind)| {
+        let event = match kind.as_str() {
+            "intended" => thala_domain::worktree::WorktreeEvent::Intended,
+            "created" => thala_domain::worktree::WorktreeEvent::Created,
+            "deleted" => thala_domain::worktree::WorktreeEvent::Deleted,
+            other => panic!("unexpected worktree event {other}"),
+        };
+        (thala_domain::ids::Seq(u64::try_from(seq).unwrap()), event)
+    })
+    .collect();
+    let worktree_facts = thala_domain::worktree::WorktreeFacts {
+        worktrees: vec![thala_domain::worktree::WorktreeRecord { intent, events }],
+        local_branches: git
+            .local_branches(&format!("thala/{}/", job.claim))
+            .unwrap()
+            .into_iter()
+            .collect(),
+        temporary_refs: git
+            .for_each_ref(&format!("refs/thala/ship/{}/", job.claim))
+            .unwrap()
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect(),
+    };
+    assert_eq!(
+        thala_domain::worktree::cleanup_zero(&worktree_facts),
+        Ok(())
+    );
+
+    cleanup_zero_after_real_builder_reviewer_gate_flow();
+}
+
+fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
+    use std::thread;
+    use std::time::Instant;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::Seq;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let (runtime, mut config, connection, builder) =
+        common::worktree_cleanup::ready_builder_fixture();
+    config.tick_interval_ms = 10;
+    config.worktree_capacity = 4;
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &builder.claim).unwrap();
+    let reviewer_model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "claude")
+        .cloned()
+        .expect("fixture authorizes a distinct Claude reviewer model");
+    let capability = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .expect("builder fixture has a Codex capability snapshot");
+    let SnapshotBody::AgentCapability {
+        mut available,
+        mut discovered,
+    } = capability.body.clone()
+    else {
+        panic!("agent capability snapshot has its declared body");
+    };
+    if !available.iter().any(|model| model == &reviewer_model) {
+        available.push(reviewer_model.clone());
+    }
+    discovered.retain(|record| record.harness != HarnessKind::Claude);
+    discovered.push(DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec![reviewer_model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time is after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    });
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+        SnapshotBody::AgentCapability {
+            available: available
+                .into_iter()
+                .map(|model| AgentModel {
+                    harness: model.harness,
+                    model: model.model,
+                })
+                .collect(),
+            discovered,
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &snapshot).unwrap();
+
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("builder fixture has an injected fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["paid_call"] = serde_json::json!(false);
+    scenario["harness_from_executable"] = serde_json::json!(true);
+    scenario["model_by_harness"] = serde_json::json!({
+        "codex": builder.agent_model.model,
+        "claude": reviewer_model.model
+    });
+    scenario["payload_by_harness"] = serde_json::json!({"codex": {}, "claude": {"findings": []}});
+    scenario["write_file_by_harness"] = serde_json::json!({"codex": "wp12b-cleanup-output.txt"});
+    scenario["write_content_by_harness"] =
+        serde_json::json!({"codex": "builder candidate for Cleanup Zero\n"});
+    scenario["git_actions_by_harness"] = serde_json::json!({
+        "codex": [
+            ["add", "wp12b-cleanup-output.txt"],
+            ["commit", "--quiet", "-m", "builder candidate for Cleanup Zero"],
+            ["commit", "--allow-empty", "--quiet", "-m", "second builder commit"]
+        ]
+    });
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
+        .expect("start real daemon with its guarded real Core child");
+    let collect_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let collected = connection
+            .query_row(
+                "SELECT count(DISTINCT stage_id) FROM jobs
+                 WHERE claim_id = ?1 AND stage_id IN ('build', 'review', 'unit-gate')
+                   AND terminal_collected = 1",
+                [builder.claim.as_ref()],
+                |row| row.get::<_, i64>(0),
+            )
+            .is_ok_and(|count| count == 3);
+        if collected {
+            break;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!(
+                "real daemon exited before collecting builder, reviewer, and local gate jobs: {status}; {}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        assert!(
+            Instant::now() < collect_deadline,
+            "real daemon/Core did not collect builder, reviewer, and local gate jobs"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let flow_facts = thala_store::facts::load_claim_facts(&connection, &builder.claim).unwrap();
+    let job_refs = flow_facts
+        .jobs
+        .iter()
+        .map(|job| job.r#ref.clone())
+        .collect::<Vec<_>>();
+    assert!(flow_facts.candidates.iter().any(|candidate| {
+        matches!(
+            candidate.lineage.origin,
+            thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                if flow_facts.jobs.iter().any(|job| job.r#ref == *origin && job.stage.as_ref() == "build")
+        ) && candidate.accepted.is_some()
+    }));
+    assert!(flow_facts.evidence.iter().any(|evidence| matches!(
+        evidence.producer,
+        thala_domain::evidence::EvidenceProducer::Reviewer { .. }
+    )));
+    let produced_commits = flow_facts
+        .git_operations
+        .iter()
+        .filter(|operation| {
+            operation.kind == thala_domain::git_operation::GitOperationKind::CreateCandidateRef
+                && operation.result.is_some()
+        })
+        .filter_map(|operation| operation.expected_source.clone())
+        .collect::<Vec<_>>();
+
+    thala_store::write::cancel_claim(
+        &connection,
+        &builder.claim,
+        "WP12b builder reviewer gate Cleanup Zero fixture",
+        1_800_000_010,
+        0,
+    )
+    .unwrap();
+    let cleanup_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let cleanup_zero = thala_store::facts::load_claim_facts(&connection, &builder.claim)
+            .ok()
+            .is_some_and(|facts| {
+                let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+                let local_branches = git
+                    .local_branches(&format!("thala/{}/", builder.claim))
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                let temporary_refs = git
+                    .for_each_ref(&format!("refs/thala/ship/{}/", builder.claim))
+                    .unwrap()
+                    .into_iter()
+                    .map(|(reference, _)| reference)
+                    .collect();
+                thala_domain::worktree::cleanup_zero(&thala_domain::worktree::WorktreeFacts {
+                    worktrees: facts.worktrees,
+                    local_branches,
+                    temporary_refs,
+                }) == Ok(())
+            });
+        if cleanup_zero {
+            break;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!(
+                "real daemon exited before reaching Cleanup Zero: {status}; {}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "daemon startup/tick worktree_reconcile did not reach Cleanup Zero after close"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(daemon);
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &builder.claim,
+        &job_refs,
+        &produced_commits,
+        &[],
+    );
+}
+
+#[test]
+fn fake_harness_scenario_selects_role_by_executable_for_builder_and_reviewer() {
+    use std::process::Command;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario_path = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "harness_from_executable": true,
+            "model_by_harness": {
+                "codex": "codex-test-model",
+                "claude": "claude-test-model"
+            },
+            "payload_by_harness": {
+                "codex": {"builder": true},
+                "claude": {"findings": []}
+            }
+        }))
+        .unwrap();
+    for (harness, configured, expected_harness, args, expected_payload, expected_model) in [
+        (
+            thala_domain::agent::HarnessKind::Codex,
+            "claude",
+            "codex",
+            vec!["exec", "builder fixture"],
+            serde_json::json!({"builder": true}),
+            "codex-test-model",
+        ),
+        (
+            thala_domain::agent::HarnessKind::Claude,
+            "codex",
+            "claude",
+            vec!["-p", "review fixture"],
+            serde_json::json!({"findings": []}),
+            "claude-test-model",
+        ),
+    ] {
+        let job_home = runtime.root.path().join(format!("{harness:?}-job-home"));
+        fs::create_dir_all(&job_home).unwrap();
+        let executable = runtime.harness_executables.get(&harness).unwrap();
+        let status = Command::new(executable)
+            .args(args)
+            .env_clear()
+            .env("THALA_FAKE_AS", configured)
+            .env("THALA_FAKE_SCENARIO", &scenario_path)
+            .env("HOME", &job_home)
+            .env("USERPROFILE", &job_home)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(job_home.join("payload.json")).unwrap()).unwrap();
+        assert_eq!(payload["observed_agent_model"]["harness"], expected_harness);
+        assert_eq!(
+            payload["observed_agent_model"]["model"],
+            serde_json::json!(expected_model)
+        );
+        for (key, value) in expected_payload.as_object().unwrap() {
+            assert_eq!(&payload[key], value);
+        }
+    }
+}
+
+#[test]
+fn s17f_4_cleanup_failure_history_is_not_current_doctor_state() {
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let worktree_id = thala_domain::ids::WorktreeId("cleanup-history@1".into());
+    connection
+        .execute(
+            "INSERT INTO worktrees(worktree_id, job_id, attempt, claim_id, path, branch, temp_ref, created_seq, deleted_seq)
+             VALUES (?1, ?2, ?3, ?4, '/tmp/cleanup-history', NULL, NULL, 3, 4)",
+            rusqlite::params![
+                worktree_id.0,
+                job.r#ref.job.as_ref(),
+                job.r#ref.attempt,
+                job.claim.as_ref()
+            ],
+        )
+        .unwrap();
+    thala_store::write::record_worktree_cleanup_failed(
+        &connection,
+        &worktree_id,
+        "injected remove failure",
+    )
+    .unwrap();
+
+    let failure_events: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM worktree_events WHERE worktree_id = ?1 AND kind = 'cleanup_failed'",
+            [worktree_id.0.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        failure_events, 0,
+        "Deleted records cannot gain CleanupFailed"
+    );
+    let doctor = thala_store::facts::load_doctor_facts(&connection).unwrap();
+    assert!(
+        !doctor
+            .entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed),
+        "historical failure rows must not be presented as a current daemon doctor condition"
+    );
+}
+
+#[test]
+fn s17f_4_remove_failure_after_deleted_is_retried_after_restart() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let path = PathBuf::from(&runtime.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let checkout = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+    git.worktree_add(&path, &checkout, None).unwrap();
+
+    let mut intent = intent(&job, &path);
+    intent.branch = None;
+    seed_intent(&connection, &intent);
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Created,
+    )
+    .unwrap();
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    thala_store::write::insert_decision(
+        &connection,
+        &thala_domain::decision::Decision {
+            id: thala_domain::ids::DecisionId::from("cleanup-retry-not-retained"),
+            claim: Some(job.claim.clone()),
+            kind: thala_domain::decision::DecisionKind::CandidateNotRetained {
+                commit: checkout,
+                job: job.r#ref.clone(),
+                reason: thala_domain::ids::NonEmptyString::new("cleanup fixture has no output")
+                    .unwrap(),
+            },
+            seq: thala_domain::ids::Seq(facts.observed_seq.0 + 1),
+        },
+    )
+    .unwrap();
+    thala_store::write::append_worktree_event(
+        &connection,
+        &intent.id,
+        &thala_domain::worktree::WorktreeEvent::Deleted,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    let original_parent_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = path.parent().unwrap();
+        let mode = fs::metadata(parent).unwrap().permissions().mode();
+        fs::set_permissions(parent, fs::Permissions::from_mode(mode & !0o222)).unwrap();
+        mode
+    };
+    #[cfg(windows)]
+    let locked_file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file_path = path.join("cleanup-lock.bin");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(file_path)
+            .unwrap()
+    };
+
+    let mut first_daemon = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    loop {
+        let failures: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+                [intent.id.0.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if failures == 1 {
+            break;
+        }
+        if let Some(status) = first_daemon.try_wait().unwrap() {
+            panic!("daemon exited before recording the remove failure: {status}");
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        path.exists(),
+        "failed remove retains the worktree directory"
+    );
+    if first_daemon.try_wait().unwrap().is_none() {
+        first_daemon.kill().unwrap();
+    }
+    let _ = first_daemon.wait().unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            path.parent().unwrap(),
+            fs::Permissions::from_mode(original_parent_mode),
+        )
+        .unwrap();
+    }
+    #[cfg(windows)]
+    drop(locked_file);
+    assert!(!event_kinds(&connection, &intent.id).contains(&"cleanup_failed".into()));
+    assert!(!thala_store::facts::load_doctor_facts(&connection)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed));
+
+    let mut restarted = common::daemon::spawn_daemon(&runtime, &config).unwrap();
+    while path.exists() {
+        if let Some(status) = restarted.try_wait().unwrap() {
+            use std::io::Read;
+            let mut stderr = String::new();
+            if let Some(mut stream) = restarted.stderr.take() {
+                let _ = stream.read_to_string(&mut stderr);
+            }
+            let failure_count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM worktree_cleanup_failures WHERE worktree_id = ?1",
+                    [intent.id.0.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let failures: Vec<String> = connection
+                .prepare(
+                    "SELECT reason FROM worktree_cleanup_failures WHERE worktree_id = ?1 ORDER BY attempt_no",
+                )
+                .unwrap()
+                .query_map([intent.id.0.as_str()], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            panic!(
+                "restarted daemon exited before retrying removal: {status}: {stderr}; cleanup failures={failure_count} {failures:?}; events={:?}",
+                event_kinds(&connection, &intent.id),
+            );
+        }
+        std::thread::yield_now();
+    }
+    if restarted.try_wait().unwrap().is_none() {
+        restarted.kill().unwrap();
+    }
+    let _ = restarted.wait().unwrap();
+    assert!(
+        !path.exists(),
+        "daemon restart completes the worktree removal"
+    );
+    assert!(!thala_store::facts::load_doctor_facts(&connection)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeCleanupFailed));
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
+}
+
+#[test]
+fn s17f_2_reconcile_preserves_external_worktree_metadata_and_head_bitwise() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let main_head_path = runtime.repo_dir.join(".git/HEAD");
+    let main_head_bytes = fs::read(&main_head_path).unwrap();
+    let main_head = git.head_commit(&runtime.repo_dir).unwrap().unwrap();
+
+    let outside_active = runtime.root.path().join("user-worktree-live");
+    common::worktree_cleanup::add_worktree(&runtime, &outside_active).unwrap();
+    let active_admin = worktree_admin_directory(&outside_active);
+    let active_tree_before = filesystem_snapshot(&outside_active);
+    let active_admin_before = filesystem_snapshot(&active_admin);
+    let active_head = git.head_commit(&outside_active).unwrap().unwrap();
+
+    let outside_prunable = runtime.root.path().join("user-worktree-prunable");
+    common::worktree_cleanup::add_worktree(&runtime, &outside_prunable).unwrap();
+    let prunable_admin = worktree_admin_directory(&outside_prunable);
+    fs::remove_dir_all(&outside_prunable).unwrap();
+    let prunable_admin_before = filesystem_snapshot(&prunable_admin);
+
+    let orphan = common::worktree_cleanup::managed_orphan(&runtime, "f-w11-bitwise").unwrap();
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_500).unwrap();
+    assert!(doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeIsolated));
+    assert!(!orphan.exists());
+    assert_eq!(filesystem_snapshot(&outside_active), active_tree_before);
+    assert_eq!(filesystem_snapshot(&active_admin), active_admin_before);
+    assert_eq!(filesystem_snapshot(&prunable_admin), prunable_admin_before);
+    assert_eq!(fs::read(&main_head_path).unwrap(), main_head_bytes);
+    assert_eq!(
+        git.head_commit(&runtime.repo_dir).unwrap().unwrap(),
+        main_head
+    );
+    assert_eq!(
+        git.head_commit(&outside_active).unwrap().unwrap(),
+        active_head
+    );
+    assert!(git.worktree_list().unwrap().iter().any(|record| {
+        thala_daemon::worktree::worktree_path_matches(&record.path, &outside_active)
+            && !record.prunable
+    }));
+    assert!(git
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .any(|record| { record.prunable && record.path.contains("user-worktree-prunable") }));
+
+    git.worktree_prune().unwrap();
+    let second_orphan =
+        common::worktree_cleanup::managed_orphan(&runtime, "f-w11-bitwise-2").unwrap();
+    let second_doctor =
+        common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_501).unwrap();
+    assert!(second_doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeIsolated));
+    assert!(!second_orphan.exists());
+    assert_eq!(filesystem_snapshot(&outside_active), active_tree_before);
+    assert_eq!(filesystem_snapshot(&active_admin), active_admin_before);
+    assert_eq!(fs::read(&main_head_path).unwrap(), main_head_bytes);
+    assert_eq!(
+        git.head_commit(&runtime.repo_dir).unwrap().unwrap(),
+        main_head
+    );
+    assert!(git
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .all(|record| { !record.path.contains("f-w11-bitwise-2") }));
+}
+
+fn worktree_admin_directory(worktree: &Path) -> PathBuf {
+    let contents = fs::read_to_string(worktree.join(".git")).unwrap();
+    let admin = PathBuf::from(contents.trim().strip_prefix("gitdir: ").unwrap());
+    if admin.is_absolute() {
+        admin
+    } else {
+        worktree.join(admin)
+    }
+}
+
+fn filesystem_snapshot(root: &Path) -> BTreeMap<PathBuf, (u8, u32, Vec<u8>)> {
+    fn visit(root: &Path, current: &Path, snapshot: &mut BTreeMap<PathBuf, (u8, u32, Vec<u8>)>) {
+        let metadata = fs::symlink_metadata(current).unwrap();
+        let kind = if metadata.file_type().is_symlink() {
+            3
+        } else if metadata.is_dir() {
+            1
+        } else {
+            2
+        };
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode()
+        };
+        #[cfg(not(unix))]
+        let mode = u32::from(metadata.permissions().readonly());
+        let bytes = if kind == 1 {
+            Vec::new()
+        } else if kind == 3 {
+            fs::read_link(current)
+                .unwrap()
+                .to_string_lossy()
+                .as_bytes()
+                .to_vec()
+        } else {
+            fs::read(current).unwrap()
+        };
+        snapshot.insert(
+            current.strip_prefix(root).unwrap().to_path_buf(),
+            (kind, mode, bytes),
+        );
+        if kind == 1 {
+            let mut entries = fs::read_dir(current)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                visit(root, &entry.path(), snapshot);
+            }
+        }
+    }
+
+    let mut snapshot = BTreeMap::new();
+    visit(root, root, &mut snapshot);
+    snapshot
+}
+
+#[test]
+fn s17f_assert_no_loss_no_orphan_checks_closed_claim_invariants() {
+    let (runtime, _, connection, job) = common::launch_recovery::ready_launch_fixture();
+
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
+}
+
+#[test]
+fn s17f_fake_harness_records_execution_count_per_job_attempt() {
+    let runtime = TestRuntime::new().unwrap();
+    let count_dir = runtime.root.path().join("exec-counts");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "exec_count_dir": count_dir,
+        }))
+        .unwrap();
+    let launch = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+    let runtime_dir = Path::new(&runtime.paths.runtime_root)
+        .join(format!("job-{}@{}", launch.job.job, launch.job.attempt));
+    let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
+    let config = daemon_config(&runtime).unwrap();
+
+    let terminal = common::run_wrapper(&launch_path, &config).unwrap();
+
+    assert_eq!(terminal.exit_code, Some(0));
+    let count_path = count_dir.join(format!("{}@{}.count", launch.job.job, launch.job.attempt));
+    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
 }

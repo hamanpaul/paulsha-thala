@@ -10,6 +10,7 @@ pub mod launch_recovery;
 pub mod monitor;
 pub mod skills;
 pub mod worktree;
+pub mod worktree_cleanup;
 pub mod wp10_core;
 pub mod wp13;
 pub mod wp7;

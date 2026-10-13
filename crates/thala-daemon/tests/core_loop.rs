@@ -2975,24 +2975,24 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
                 .join(format!("release-capacity-{index}"))
         })
         .collect::<Vec<_>>();
+    // Each builder completes without a new commit, so its collected output is recorded as not
+    // retained and its worktree is released without creating candidate-stage Ready rows.
     let scenario = runtime
         .write_scenario(&serde_json::json!({
             "paid_call": false,
             "wait_for_release_file": release_paths[0],
-            "wait_timeout_ms": 30_000,
-            "write_file": "capacity-output.txt",
-            "write_content": "capacity fixture output\n",
-            "git_actions": [
-                ["add", "capacity-output.txt"],
-                ["commit", "--quiet", "-m", "capacity fixture output"]
-            ]
+            "wait_timeout_ms": 30_000
         }))
         .expect("write isolated fake harness scenario");
     let mut config = common::daemon_config(&runtime).expect("injected daemon config");
     config.tick_interval_ms = 10;
-    // 容量由全域預留（授權收緊為 1）擋住第四張，而非 worktree 容量：收取後 worktree 仍為 live（刪除序列屬 WP12b），
-    // 故 worktree 容量多留一格，使最後一次收取後第四張的 dispatch 只受預留總量約束（F-CAP3）。
-    config.worktree_capacity = u32::try_from(job_count + 1).expect("small worktree capacity");
+    // 收取後由 WP12b 刪除 worktree，容量恢復後第四張才可派工（F-CAP3）。
+    config.worktree_capacity = u32::try_from(job_count).expect("small worktree capacity");
+    assert_eq!(
+        config.worktree_capacity,
+        u32::try_from(job_count).expect("small worktree capacity"),
+        "F-CAP3 must count the live worktrees that are released after collection"
+    );
     common::launch::add_fake_harness_environment(
         &mut config,
         runtime
@@ -3023,11 +3023,13 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        // 盤點時戳必須不晚於現在，否則 launch 前新鮮度會把它當成過期而略過 job。
+        // 盤點時戳必須早於 launch 時的現在：新鮮度把晚於現在的時戳視為過期而靜默略過 job，而 WSL2 時鐘
+        // 可能回跳，故退後一段餘裕（新鮮度窗口為 3600 秒）。
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock after Unix epoch")
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let mut jobs = Vec::<Job>::new();
@@ -3081,6 +3083,10 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
             .authorization;
         authorization.version += 1;
         authorization.max_concurrent_jobs_global = 1;
+        // A collected builder that left no commit counts as one retry (CandidateNotRetained). With
+        // retry_limit 1 the Core does not re-dispatch the stage once the released worktree frees
+        // capacity, so the fourth claim's probe is not raced by a retry Ready row.
+        authorization.retry_limit = 1;
         thala_store::write::insert_authorization_version(
             &connection,
             &job.claim,
@@ -3235,6 +3241,7 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         )
         .expect("decode fake scenario");
         scenario_value["wait_for_release_file"] = serde_json::json!(release_path);
+        scenario_value["model"] = serde_json::json!(expected_job.agent_model.model);
         fs::write(
             config
                 .inherited_env
@@ -3321,6 +3328,29 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
             );
         }
         assert_wp10_capacity_rows_preserved(&connection, &jobs);
+        // The daemon's worktree_reconcile rounds release this collected builder's worktree once its
+        // output is recorded as not retained (§10.2 condition (3)). Rounds repeat until that happens.
+        let worktree = Path::new(&config.paths.worktree_root)
+            .join(expected_job.claim.as_ref())
+            .join(expected_job.r#ref.job.as_ref())
+            .join(expected_job.r#ref.attempt.to_string());
+        assert!(
+            common::poll_until(Duration::from_secs(30), || {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock after Unix epoch")
+                    .as_secs();
+                let doctor = thala_daemon::worktree::worktree_reconcile(&config, &connection, now);
+                assert!(
+                    !doctor.iter().any(|entry| entry.kind
+                        == thala_domain::projection::DoctorKind::WorktreeCleanupFailed),
+                    "{doctor:?}"
+                );
+                !worktree.exists()
+            }),
+            "collected builder worktree was not released by daemon reconcile rounds: {}",
+            worktree.display()
+        );
 
         if let Some(dispatch) = fourth_dispatch.as_ref() {
             let expected = if index + 1 == jobs.len() {

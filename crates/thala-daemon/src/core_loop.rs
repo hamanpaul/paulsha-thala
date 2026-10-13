@@ -183,6 +183,7 @@ fn run_tick(
     }
     request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
     harvest_ready_jobs(connection, config, runtime_instance_id, git, now)?;
+    cleanup::run(connection, config, runtime_instance_id, now)?;
     Ok(())
 }
 
@@ -935,6 +936,16 @@ fn run_git_operation(
     };
     thala_store::write::insert_git_operation(connection, &operation).map_err(store_error)?;
     if let Ok(result) = git.execute(&operation) {
+        if operation.kind == GitOperationKind::CreateCandidateRef
+            && matches!(
+                result,
+                thala_domain::git_operation::GitOperationResult::Succeeded { .. }
+            )
+        {
+            crate::crash_point::crash_point(
+                crate::crash_point::CrashPoint::GitAfterRefUpdateBeforeResult,
+            );
+        }
         operation.result = Some(result.clone());
         thala_store::write::record_git_operation_result(connection, &operation.id, &result)
             .map_err(store_error)?;
@@ -1688,3 +1699,306 @@ mod tests {
         assert!(view.questions.is_empty());
     }
 }
+
+mod cleanup {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use thala_domain::digest::Digest;
+    use thala_domain::git_operation::{GitOperation, GitOperationKind};
+    use thala_domain::ids::{OperationId, Seq};
+    use thala_domain::ports::GitOperationPort;
+    use thala_domain::ship_candidate::TargetTip;
+    use thala_git::cli::GitCli;
+    use thala_store::connection::Connection;
+
+    use crate::config::DaemonConfig;
+    use crate::worktree::safe_managed_worktree_path;
+
+    #[cfg(feature = "test-support")]
+    pub fn run_for_test(
+        connection: &Connection,
+        config: &DaemonConfig,
+        runtime_instance_id: &str,
+        now_unix: u64,
+    ) -> io::Result<()> {
+        run(connection, config, runtime_instance_id, now_unix)
+    }
+
+    /// Apply Core-owned Git operations after the daemon has durably retired and removed a worktree.
+    pub(super) fn run(
+        connection: &Connection,
+        config: &DaemonConfig,
+        runtime_instance_id: &str,
+        now_unix: u64,
+    ) -> io::Result<()> {
+        let claims = {
+            let mut statement = connection
+                .prepare("SELECT DISTINCT claim_id FROM worktrees WHERE deleted_seq IS NOT NULL ORDER BY claim_id")
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| io::Error::other(error.to_string()))?
+        };
+        let mut git = GitCli::open(PathBuf::from(&config.repo_dir))
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        reconcile_pending_candidate_refs(connection, &mut git)?;
+        register_succeeded_candidate_refs(connection)?;
+        for claim in claims {
+            let claim = thala_domain::ids::ClaimId::from(claim);
+            let facts = match thala_store::facts::load_claim_facts_with_runtime(
+                connection,
+                &claim,
+                runtime_instance_id,
+                now_unix,
+            ) {
+                Ok(facts) => facts,
+                Err(error) => {
+                    eprintln!("Core could not load worktree cleanup facts for {claim}: {error}");
+                    continue;
+                }
+            };
+            for record in &facts.worktrees {
+                if !record.is_deleted() {
+                    continue;
+                }
+                if safe_managed_worktree_path(
+                    Path::new(&config.paths.worktree_root),
+                    &record.intent.path,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let path = safe_managed_worktree_path(
+                    Path::new(&config.paths.worktree_root),
+                    &record.intent.path,
+                )
+                .map_err(|error| io::Error::other(error.to_string()))?;
+                if !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                let Some(branch) = record.intent.branch.as_ref() else {
+                    continue;
+                };
+                let prefix = format!("thala/{}/", record.intent.claim);
+                if !branch.as_ref().starts_with(&prefix) {
+                    continue;
+                }
+                let matching_operations = facts
+                    .git_operations
+                    .iter()
+                    .filter(|operation| {
+                        operation.kind == GitOperationKind::DeleteBranch
+                            && operation
+                                .expected_target
+                                .as_ref()
+                                .is_some_and(|target| target.branch == *branch)
+                    })
+                    .collect::<Vec<_>>();
+                let prior = matching_operations.last().copied();
+                if prior.is_some_and(|operation| operation.result.is_some()) {
+                    continue;
+                }
+                let reference = format!("refs/heads/{branch}");
+                let current = git
+                    .for_each_ref(&reference)
+                    .map_err(|error| io::Error::other(error.to_string()))?
+                    .into_iter()
+                    .find_map(|(name, commit)| (name == reference).then_some(commit));
+                if let Some(operation) = prior {
+                    if current.is_none() {
+                        let completed_seq = next_facts_seq(connection)?;
+                        let result = thala_domain::git_operation::GitOperationResult::Succeeded {
+                            receipt: None,
+                            ship_candidate: None,
+                            pr_number: None,
+                            resync: None,
+                            archive: None,
+                            completed_seq,
+                        };
+                        thala_store::write::record_git_operation_result(
+                            connection,
+                            &operation.id,
+                            &result,
+                        )
+                        .map_err(store_error)?;
+                    } else {
+                        execute_delete_branch(connection, &mut git, (*operation).clone())?;
+                    }
+                    continue;
+                }
+                let Some(commit) = current else {
+                    continue;
+                };
+                let requested_seq = next_facts_seq(connection)?;
+                let digest = Digest::of(&(
+                    &record.intent.claim,
+                    &record.intent.id,
+                    branch,
+                    requested_seq,
+                ))
+                .to_string();
+                let operation = GitOperation {
+                    id: OperationId::from(format!("go-{}", &digest[..16])),
+                    claim: record.intent.claim.clone(),
+                    kind: GitOperationKind::DeleteBranch,
+                    expected_source: None,
+                    expected_target: Some(TargetTip {
+                        repo: facts.claim.repo.clone(),
+                        branch: branch.clone(),
+                        commit,
+                    }),
+                    strategy: None,
+                    expected_result: None,
+                    ship_candidate: None,
+                    candidate: None,
+                    child_candidate: None,
+                    requested_seq,
+                    result: None,
+                };
+                thala_store::write::insert_git_operation(connection, &operation)
+                    .map_err(store_error)?;
+                execute_delete_branch(connection, &mut git, operation)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the candidate-ref facts aligned with already successful operations. This closes the
+    /// result-persisted/ref-row crash window without changing the existing WP10 operation path.
+    fn register_succeeded_candidate_refs(connection: &Connection) -> io::Result<()> {
+        let claims = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT claim_id FROM git_operations
+                     WHERE kind = 'create_candidate_ref' AND result_kind = 'succeeded'
+                     ORDER BY claim_id",
+                )
+                .map_err(store_error)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(store_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(store_error)?
+        };
+        for claim in claims {
+            let claim = thala_domain::ids::ClaimId::from(claim);
+            let facts =
+                thala_store::facts::load_claim_facts(connection, &claim).map_err(store_error)?;
+            let mut registered_candidates = facts
+                .candidate_refs
+                .iter()
+                .map(|record| record.candidate.as_ref().to_owned())
+                .collect::<BTreeSet<_>>();
+            for operation in facts.git_operations.iter().filter(|operation| {
+                operation.kind == GitOperationKind::CreateCandidateRef
+                    && matches!(
+                        operation.result,
+                        Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
+                    )
+            }) {
+                let Some(candidate) = operation.candidate.as_ref() else {
+                    continue;
+                };
+                if !registered_candidates.insert(candidate.as_ref().to_owned()) {
+                    continue;
+                }
+                thala_store::write::insert_candidate_ref(
+                    connection,
+                    &thala_domain::candidate::CandidateRefRecord {
+                        claim: claim.clone(),
+                        candidate: candidate.clone(),
+                        ref_name: format!("refs/thala/candidates/{claim}/{candidate}"),
+                        created_by: operation.id.clone(),
+                        recycled_by: None,
+                        retain_until_unix: None,
+                    },
+                )
+                .map_err(store_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a candidate-ref intent whose Git update may have completed before Core persisted
+    /// its result. GitCli re-reads the canonical ref and returns Succeeded when it already points
+    /// at the expected source commit, so replay never creates a second ref.
+    fn reconcile_pending_candidate_refs(
+        connection: &Connection,
+        git: &mut GitCli,
+    ) -> io::Result<()> {
+        let claims = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT claim_id FROM git_operations
+                     WHERE kind = 'create_candidate_ref' AND result_kind IS NULL
+                     ORDER BY claim_id",
+                )
+                .map_err(store_error)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(store_error)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(store_error)?
+        };
+        for claim in claims {
+            let claim = thala_domain::ids::ClaimId::from(claim);
+            let facts =
+                thala_store::facts::load_claim_facts(connection, &claim).map_err(store_error)?;
+            for operation in facts.git_operations.iter().filter(|operation| {
+                operation.kind == GitOperationKind::CreateCandidateRef && operation.result.is_none()
+            }) {
+                match git.execute(operation) {
+                    Ok(result) => {
+                        thala_store::write::record_git_operation_result(
+                            connection,
+                            &operation.id,
+                            &result,
+                        )
+                        .map_err(store_error)?;
+                    }
+                    Err(error) => eprintln!(
+                        "Core candidate-ref outcome remains unknown for {}: {error:?}",
+                        operation.id
+                    ),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_delete_branch(
+        connection: &Connection,
+        git: &mut GitCli,
+        operation: GitOperation,
+    ) -> io::Result<()> {
+        match git.execute(&operation) {
+            Ok(result) => {
+                thala_store::write::record_git_operation_result(connection, &operation.id, &result)
+                    .map_err(store_error)
+            }
+            Err(error) => {
+                eprintln!(
+                    "Core DeleteBranch outcome unknown for {}: {error:?}",
+                    operation.id
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn next_facts_seq(connection: &Connection) -> io::Result<Seq> {
+        super::next_facts_seq(connection)
+    }
+
+    fn store_error(error: impl std::fmt::Display) -> io::Error {
+        io::Error::other(error.to_string())
+    }
+}
+
+#[cfg(feature = "test-support")]
+pub use cleanup::run_for_test as cleanup_for_test;

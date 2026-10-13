@@ -185,6 +185,47 @@ fn s7_submit_embeds_all_eight_workflow_fixture_identities() {
 fn m3_status_and_doctor_render_without_rust_identifiers() {
     let fixture = common::monitor::Fixture::new();
     let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+
+    common::skills::create_skill_with_manifest(
+        Path::new(&config.paths.skills_root),
+        "wp13-invalid-skill",
+        "---\ndescription: missing name\n---\n",
+    )
+    .expect("create isolated invalid skill");
+    let refresh = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &["refresh", "--skills", "--json"],
+    )
+    .expect("refresh isolated skills");
+    assert!(refresh.status.success());
+    let connection = fixture.open_database();
+    thala_store::write::record_launch_refusals(
+        &connection,
+        &fixture.job,
+        &[thala_domain::job::LaunchRefusal::AuthorizationDoesNotApply],
+    )
+    .expect("persist launch refusal for text rendering");
+    fs::write(
+        Path::new(&config.paths.state_dir).join("daemon-ready.json"),
+        serde_json::json!({
+            "runtime_instance_id": "ri-cli-text-render",
+            "isolation": "uid_separated"
+        })
+        .to_string(),
+    )
+    .expect("write isolated daemon readiness fixture");
+    fs::write(
+        Path::new(&config.paths.state_dir).join("daemon-doctor.json"),
+        serde_json::to_vec(&[thala_domain::projection::DoctorEntry {
+            kind: thala_domain::projection::DoctorKind::WorktreeKept,
+            claim: Some(fixture.claim.clone()),
+            job: Some(fixture.job.clone()),
+            detail: "程序樹尚未確認退出，保留此 worktree".to_owned(),
+        }])
+        .expect("serialize fixed doctor detail"),
+    )
+    .expect("write isolated doctor detail fixture");
     let _server = fixture.start_server();
 
     let status =
@@ -271,6 +312,17 @@ fn m3_status_and_doctor_render_without_rust_identifiers() {
     }
     assert!(status_text.contains("狀態"));
     assert!(doctor_text.contains("診斷"));
+    assert!(status_text.contains("wp13-invalid-skill"));
+    assert!(status_text.contains("缺名稱"));
+    assert!(status_text.contains("清單摘要："));
+    assert!(status_text.contains("授權不適用"));
+    assert!(status_text.contains("UID 分離"));
+    assert!(doctor_text.contains("程序樹尚未確認退出，保留此 worktree"));
+    assert!(status_text.contains("無效 skill：wp13-invalid-skill，原因：缺名稱"));
+    assert!(status_text.contains("清單摘要："));
+    assert!(status_text.contains("拒絕啟動：授權不適用"));
+    assert!(status_text.contains("信任等級：UID 分離"));
+    assert!(doctor_text.contains("說明：程序樹尚未確認退出，保留此 worktree"));
 }
 
 fn to_snake_case(value: &str) -> String {
@@ -401,6 +453,82 @@ fn s7_status_missing_monitor_falls_back_to_read_only_database() {
     assert_eq!(rendered["degraded"], true);
     assert_eq!(rendered["claims"][0]["claim"], fixture.claim.as_ref());
     assert!(fs::metadata(common::cli::state_db(&config)).is_ok());
+}
+
+#[test]
+fn s15_monitor_and_fallback_status_and_doctor_share_the_same_assembly() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let _server = fixture.start_server();
+    let mut offline_config = config.clone();
+    offline_config.paths.monitor_endpoint = fixture
+        .runtime
+        .root
+        .path()
+        .join("monitor-that-is-not-running")
+        .to_string_lossy()
+        .into_owned();
+
+    for command in ["status", "doctor"] {
+        let online = common::cli::run(&fixture.runtime, &config, &[command, "--json"])
+            .expect("query reachable monitor");
+        let offline = common::cli::run(&fixture.runtime, &offline_config, &[command, "--json"])
+            .expect("query read-only fallback");
+        assert!(online.status.success(), "reachable {command}: {online:?}");
+        assert!(offline.status.success(), "fallback {command}: {offline:?}");
+        let mut online: serde_json::Value = serde_json::from_slice(&online.stdout).unwrap();
+        let mut offline: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+        if command == "status" {
+            assert_eq!(online["degraded"], false);
+            assert_eq!(offline["degraded"], true);
+            online["degraded"] = serde_json::json!(false);
+            offline["degraded"] = serde_json::json!(false);
+        }
+        assert_eq!(
+            online, offline,
+            "reachable and fallback {command} must match"
+        );
+    }
+}
+
+#[test]
+fn s15_fallback_status_treats_empty_daemon_ready_instance_as_unavailable() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let ready = Path::new(&config.paths.state_dir).join("daemon-ready.json");
+
+    for bytes in [
+        None,
+        Some(&b"{not json"[..]),
+        Some(&br#"{"runtime_instance_id":"  "}"#[..]),
+    ] {
+        match bytes {
+            Some(bytes) => fs::write(&ready, bytes).expect("write daemon readiness fixture"),
+            None => {
+                let _ = fs::remove_file(&ready);
+            }
+        }
+        let output = common::cli::run(&fixture.runtime, &config, &["status", "--json"])
+            .expect("run fallback status");
+        assert!(output.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(status["degraded"].as_bool().unwrap());
+        assert!(status["runtime"]["runtime_instance_id"].is_null());
+        assert!(status["runtime"]["isolation"].is_null());
+    }
+}
+
+#[test]
+fn s10_7_doctor_does_not_count_main_checkout_nested_in_worktree_root() {
+    let fixture = common::monitor::Fixture::new();
+    let mut config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    config.paths.worktree_root = fixture.runtime.root.path().to_string_lossy().into_owned();
+
+    let output = common::cli::run(&fixture.runtime, &config, &["doctor", "--json"])
+        .expect("run doctor with the main checkout inside worktree_root");
+    assert!(output.status.success());
+    let doctor: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["orphan_worktrees"], 0);
 }
 
 #[test]

@@ -29,30 +29,196 @@ pub fn run_cli_with_env(
     command.output()
 }
 
-/// Persist Core's effective derived view, query it through the real CLI, and
-/// verify every rendered action is accepted by the same effective NextStep.
+/// Let a real Core tick create the derived view, then verify the CLI projection
+/// and the structured actions accepted by the effective step.
 pub fn assert_status_actions_admitted(
     runtime: &super::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
     connection: &thala_store::connection::Connection,
     claim: &ClaimId,
 ) {
+    assert_status_actions_admitted_with_pending_rewrite(runtime, config, connection, claim, false);
+}
+
+pub fn assert_pending_ready_status_actions_admitted(
+    runtime: &super::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &thala_store::connection::Connection,
+    claim: &ClaimId,
+) {
+    assert_status_actions_admitted_with_pending_rewrite(runtime, config, connection, claim, true);
+}
+
+/// A Core-valid pending Ready builder whose gate sources match the temporary repository HEAD.
+pub fn pending_ready_projection_fixture() -> (
+    super::TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    Job,
+) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{DecisionId, Seq};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = super::TestRuntime::new().expect("isolated pending Ready runtime");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write fake harness scenario");
+    let mut config = super::daemon_config(&runtime).expect("injected daemon config");
+    super::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake Codex environment"),
+    );
+    let head = live_repo_head(&runtime);
+    let mut facts = ClaimFactsBuilder::new("claim-wp13-pending-ready")
+        .queue_position(0, &[])
+        .build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.merge_queue.current_tip = head.clone();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = super::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = super::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        discovery,
+        None,
+    )
+    .expect("install Ready builder fixture");
+    let plan = facts.plan.as_ref().expect("fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let decision_id = DecisionId::from("decision-wp13-pending-ready-adopt");
+    thala_store::write::insert_decision(
+        &connection,
+        &Decision {
+            id: decision_id.clone(),
+            claim: Some(job.claim.clone()),
+            kind: DecisionKind::PlanAdopted {
+                plan: plan.id.clone(),
+                revision: plan.revision,
+                plan_review: None,
+            },
+            seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+        },
+    )
+    .expect("record plan adoption decision");
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision_id, &|_| {
+        true
+    })
+    .expect("adopt pending Ready plan");
+    (runtime, config, connection, job)
+}
+
+fn assert_status_actions_admitted_with_pending_rewrite(
+    runtime: &super::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &thala_store::connection::Connection,
+    claim: &ClaimId,
+    require_pending_rewrite: bool,
+) {
     use thala_domain::next_step::{
         BlockedReason, Derivation, NextAction, NextStep, WaitingCondition,
     };
-    use thala_domain::projection::{derived_view_for, next_step_view};
+    use thala_domain::projection::next_step_view;
 
-    let facts = thala_store::facts::load_claim_facts(connection, claim).unwrap();
+    let before = thala_store::facts::load_claim_facts(connection, claim).unwrap();
+    let before_git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
+    let before_step = continue_step(thala_domain::next_step::derive_next_step(
+        &before,
+        &before_git,
+        &thala_domain::ports::DeterministicFallback,
+    ));
+    let pending_attempt_rewrite = before.jobs.iter().any(|job| {
+        job.current
+            && matches!(job.state, thala_domain::job::JobState::Ready)
+            && before_step.actions().iter().any(|action| {
+                matches!(action, NextAction::ReadyJob(ready)
+                    if ready.stage == job.stage && ready.attempt != job.r#ref.attempt)
+            })
+    });
+    if require_pending_rewrite {
+        assert!(
+            pending_attempt_rewrite,
+            "pending Ready fixture must derive a different attempt before Core reconciles it"
+        );
+    }
+
+    let mut core = super::core_loop::spawn_core(
+        runtime,
+        config,
+        &format!("ri-wp13-status-{}", claim.as_ref()),
+    )
+    .expect("start real Core for the status projection fixture");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    let database = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .expect("open Core output read-only");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let view = loop {
+        let current_seq: i64 = database
+            .query_row(
+                "SELECT next - 1 FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read current facts watermark");
+        if let Some(view) = thala_store::facts::load_derived_view(&database, claim).unwrap() {
+            if view.facts_seq.0 >= u64::try_from(current_seq).unwrap() {
+                break view;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Core did not publish a current derived view for {}",
+            claim
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let facts = thala_store::facts::load_claim_facts(&database, claim).unwrap();
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
-    let step = match thala_domain::next_step::derive_next_step(
+    let step = continue_step(thala_domain::next_step::derive_next_step(
         &facts,
         &git,
         &thala_domain::ports::DeterministicFallback,
-    ) {
-        Derivation::Continue(step) => step,
-        Derivation::Close(closure) => panic!("test claim unexpectedly closed: {closure:?}"),
-    };
-    let binding_actions = if facts
+    ));
+    let mut actions = step.actions().to_vec();
+    let mut binding_actions = if facts
         .jobs
         .iter()
         .any(|job| job.current && matches!(job.state, thala_domain::job::JobState::Ready))
@@ -64,32 +230,80 @@ pub fn assert_status_actions_admitted(
             &thala_domain::ports::DeterministicFallback,
         ) {
             Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
-            Derivation::Close(_) => step.actions().to_vec(),
+            Derivation::Close(_) => actions.clone(),
         }
     } else {
-        step.actions().to_vec()
+        actions.clone()
     };
-    let reconciled =
-        thala_domain::job::reconcile_pending_ready(&facts, step.actions(), &binding_actions);
-    for superseded in &reconciled.supersede {
-        thala_store::write::supersede_ready_job(connection, superseded, 1_800_000_000).unwrap();
+    if !facts
+        .latest_authorization
+        .as_ref()
+        .unwrap_or(&facts.authorization)
+        .same_uid_opt_in
+    {
+        for action in actions.iter_mut().chain(binding_actions.iter_mut()) {
+            if matches!(action, NextAction::ReadyJob(_)) {
+                *action = NextAction::Blocked {
+                    reason: BlockedReason::NoEligibleAgentModel,
+                };
+            }
+        }
     }
-    let mut actions = reconciled.effective_actions;
-    if actions.is_empty() {
-        actions.push(NextAction::Blocked {
+    let reconciled = thala_domain::job::reconcile_pending_ready(&facts, &actions, &binding_actions);
+    let mut effective_actions = reconciled.effective_actions;
+    if effective_actions.is_empty() {
+        effective_actions.push(NextAction::Blocked {
             reason: BlockedReason::NoLegalPath {
                 diagnostics: step.diagnostics.clone(),
             },
         });
     }
     let effective = NextStep::new(
-        actions[0].clone(),
-        actions[1..].to_vec(),
+        effective_actions[0].clone(),
+        effective_actions[1..].to_vec(),
         step.diagnostics,
         step.trace,
     );
-    let view = derived_view_for(&effective, &facts, &facts.workflow, 1_800_000_000);
-    thala_store::write::persist_derived_view(connection, &view).unwrap();
+    let expected = next_step_view(&effective);
+    assert_eq!(
+        view.rendered, expected,
+        "Core-persisted projection must match its structured effective actions"
+    );
+    if require_pending_rewrite {
+        let durable = facts
+            .jobs
+            .iter()
+            .find(|job| job.current && matches!(job.state, thala_domain::job::JobState::Ready))
+            .expect("Core must retain the valid pending Ready fixture");
+        let raw = actions
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(ready) if ready.stage == durable.stage => Some(ready),
+                _ => None,
+            })
+            .expect("Core tick derives the pending Ready action");
+        let effective_ready = effective
+            .actions()
+            .iter()
+            .find_map(|action| match action {
+                NextAction::ReadyJob(ready) if ready.stage == durable.stage => Some(ready),
+                _ => None,
+            })
+            .expect("effective Core action preserves the pending Ready job");
+        assert_eq!(Some(effective_ready.attempt), Some(durable.r#ref.attempt));
+        assert_ne!(raw.attempt, durable.r#ref.attempt);
+        assert_ne!(raw.attempt, effective_ready.attempt);
+        assert!(thala_domain::projection::admit(
+            &effective,
+            &Ok(Box::new(NextAction::ReadyJob(effective_ready.clone())))
+        )
+        .is_ok());
+        assert!(thala_domain::projection::admit(
+            &effective,
+            &Ok(Box::new(NextAction::ReadyJob(raw.clone())))
+        )
+        .is_err());
+    }
 
     let output = super::cli::run(
         runtime,
@@ -102,7 +316,6 @@ pub fn assert_status_actions_admitted(
     let rendered = status["claims"][0]["rendered"]["actions"]
         .as_array()
         .unwrap();
-    let expected = next_step_view(&effective).actions;
     for action in effective.actions() {
         assert!(
             thala_domain::projection::admit(&effective, &Ok(Box::new(action.clone()))).is_ok(),
@@ -113,7 +326,7 @@ pub fn assert_status_actions_admitted(
         .iter()
         .map(|value| value.as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    let mut expected = expected;
+    let mut expected = expected.actions;
     rendered.sort();
     expected.sort();
     assert_eq!(
@@ -126,14 +339,30 @@ pub fn assert_status_actions_admitted(
         attempt: 1,
     }));
     assert!(thala_domain::projection::admit(&effective, &Ok(Box::new(absent))).is_err());
+    core.request_stop()
+        .expect("stop Core after status assertion");
+    assert!(core
+        .wait()
+        .expect("Core exits after status assertion")
+        .success());
+}
+
+fn continue_step(
+    derivation: thala_domain::next_step::Derivation,
+) -> thala_domain::next_step::NextStep {
+    match derivation {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(closure) => {
+            panic!("test claim unexpectedly closed: {closure:?}")
+        }
+    }
 }
 
 pub fn run_status_admission_property() {
     use proptest::prelude::*;
     use thala_testkit::builders::ClaimFactsBuilder;
 
-    let (runtime, config, base_connection, pending_job) =
-        super::launch_recovery::ready_launch_fixture();
+    let (runtime, config, base_connection, pending_job) = pending_ready_projection_fixture();
     let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
         cases: 8,
         failure_persistence: None,
@@ -144,15 +373,15 @@ pub fn run_status_admission_property() {
         .run(
             &(0_u8..8, any::<bool>(), any::<bool>(), any::<bool>()),
             |(position, accepted_candidate, same_uid_opt_in, pending_ready)| {
-                if pending_ready {
-                    assert_status_actions_admitted(
+                let index = case_index.fetch_add(1, Ordering::Relaxed);
+                if pending_ready || index == 0 {
+                    assert_pending_ready_status_actions_admitted(
                         &runtime,
                         &config,
                         &base_connection,
                         &pending_job.claim,
                     );
                 } else {
-                    let index = case_index.fetch_add(1, Ordering::Relaxed);
                     let claim_name = format!("claim-wp13-property-{index}");
                     let ahead = (0..position)
                         .map(|index| format!("ahead-{index}"))

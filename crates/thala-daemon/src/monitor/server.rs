@@ -613,7 +613,7 @@ fn bounded_events_after(
     Ok((events, cursor))
 }
 
-fn query(
+pub(crate) fn query(
     connection: &Connection,
     request: &MonitorQuery,
     state_dir: &Path,
@@ -1230,6 +1230,53 @@ mod tests {
             MonitorReply::Status(status)
                 if !status.claims[0].view_stale
                     && status.claims[0].pending_answers == 1
+        ));
+    }
+
+    #[test]
+    fn s15_1_status_watermark_and_concurrent_cancel_share_one_read_snapshot() {
+        let (root, _setup, claim, view) = fixture();
+        let database_path = root.path().join("state.sqlite");
+        let reader = open_read_only(&database_path).expect("open monitor read-only connection");
+        let writer = open_path(&database_path).expect("open concurrent cancel writer");
+        let request = MonitorQuery::Status {
+            claim: Some(claim.clone()),
+        };
+        let reply = query_with_after_watermark(
+            &reader,
+            &request,
+            Path::new("/missing-monitor-state"),
+            Path::new("/missing-monitor-runtime"),
+            || {
+                thala_store::write::cancel_claim(
+                    &writer,
+                    &claim,
+                    "monitor snapshot cancellation fixture",
+                    1_800_000_001,
+                    0,
+                )
+                .expect("commit cancel while monitor holds its read snapshot");
+            },
+        );
+        assert!(matches!(
+            reply,
+            MonitorReply::Status(status)
+                if status.claims.len() == 1
+                    && status.claims[0].facts_seq == view.facts_seq
+                    && !status.claims[0].view_stale
+                    && !status.claims[0].closed
+        ));
+        assert!(matches!(
+            query(
+                &reader,
+                &request,
+                Path::new("/missing-monitor-state"),
+                Path::new("/missing-monitor-runtime"),
+            ),
+            MonitorReply::Status(status)
+                if status.claims.len() == 1
+                    && status.claims[0].view_stale
+                    && !status.claims[0].closed
         ));
     }
 

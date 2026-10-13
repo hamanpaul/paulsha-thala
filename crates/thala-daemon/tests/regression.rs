@@ -705,96 +705,10 @@ fn core_and_cli_do_not_call_runtime_writer_entry_points() {
 
 #[test]
 fn c3_1170_live_status_shows_exactly_admittable_actions() {
-    use thala_domain::next_step::{
-        BlockedReason, Derivation, NextAction, NextStep, WaitingCondition,
-    };
-    use thala_domain::projection::{derived_view_for, next_step_view};
     use thala_testkit::builders::ClaimFactsBuilder;
 
-    fn check_status_actions(
-        runtime: &common::TestRuntime,
-        config: &thala_daemon::config::DaemonConfig,
-        connection: &thala_store::connection::Connection,
-        claim: &thala_domain::ids::ClaimId,
-    ) {
-        let facts = thala_store::facts::load_claim_facts(connection, claim).unwrap();
-        let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
-        let step = match thala_domain::next_step::derive_next_step(
-            &facts,
-            &git,
-            &thala_domain::ports::DeterministicFallback,
-        ) {
-            Derivation::Continue(step) => step,
-            Derivation::Close(closure) => panic!("test claim unexpectedly closed: {closure:?}"),
-        };
-        let binding_actions = if facts
-            .jobs
-            .iter()
-            .any(|job| job.current && matches!(job.state, thala_domain::job::JobState::Ready))
-        {
-            let neutral = thala_domain::job::capacity_neutral_facts(&facts);
-            match thala_domain::next_step::derive_next_step(
-                &neutral,
-                &git,
-                &thala_domain::ports::DeterministicFallback,
-            ) {
-                Derivation::Continue(neutral_step) => neutral_step.actions().to_vec(),
-                Derivation::Close(_) => step.actions().to_vec(),
-            }
-        } else {
-            step.actions().to_vec()
-        };
-        let reconciled =
-            thala_domain::job::reconcile_pending_ready(&facts, step.actions(), &binding_actions);
-        for superseded in &reconciled.supersede {
-            thala_store::write::supersede_ready_job(connection, superseded, 1_800_000_000).unwrap();
-        }
-        let mut actions = reconciled.effective_actions;
-        if actions.is_empty() {
-            actions.push(NextAction::Blocked {
-                reason: BlockedReason::NoLegalPath {
-                    diagnostics: step.diagnostics.clone(),
-                },
-            });
-        }
-        let effective = NextStep::new(
-            actions[0].clone(),
-            actions[1..].to_vec(),
-            step.diagnostics,
-            step.trace,
-        );
-        let view = derived_view_for(&effective, &facts, &facts.workflow, 1_800_000_000);
-        thala_store::write::persist_derived_view(connection, &view).unwrap();
-
-        let output = common::cli::run(
-            runtime,
-            config,
-            &["status", "--claim", claim.as_ref(), "--json"],
-        )
-        .unwrap();
-        assert!(output.status.success(), "status failed: {output:?}");
-        let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let rendered = &status["claims"][0]["rendered"]["actions"];
-        assert_eq!(
-            rendered,
-            &serde_json::to_value(next_step_view(&effective).actions).unwrap(),
-            "status must render the same effective action list that Core stores"
-        );
-        for action in effective.actions() {
-            assert!(
-                thala_domain::projection::admit(&effective, &Ok(Box::new(action.clone()))).is_ok(),
-                "status exposed a non-admittable action: {action:?}"
-            );
-        }
-        let absent = NextAction::Waiting(WaitingCondition::RunningJob(thala_domain::job::JobRef {
-            job: thala_domain::ids::JobId::from(format!("j-absent-{}", claim.as_ref())),
-            attempt: 1,
-        }));
-        assert!(thala_domain::projection::admit(&effective, &Ok(Box::new(absent))).is_err());
-    }
-
-    // Ten independently seeded derivations cover queue position and candidate state. The eleventh
-    // case below exercises Core's effective attempt rewrite for a durable pending Ready job.
+    // Ten independently seeded Core ticks cover queue position, candidate state, and
+    // same-UID authorization. The eleventh fixture forces pending Ready attempt rewriting.
     for index in 0..10 {
         let runtime = common::TestRuntime::new().unwrap();
         let config = common::cli::config(&runtime).unwrap();
@@ -809,11 +723,21 @@ fn c3_1170_live_status_shows_exactly_admittable_actions() {
         }
         let facts = builder.build();
         thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
-        check_status_actions(&runtime, &config, &connection, &facts.claim.id);
+        common::wp13::assert_status_actions_admitted(
+            &runtime,
+            &config,
+            &connection,
+            &facts.claim.id,
+        );
     }
 
-    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    check_status_actions(&runtime, &config, &connection, &job.claim);
+    let (runtime, config, connection, job) = common::wp13::pending_ready_projection_fixture();
+    common::wp13::assert_pending_ready_status_actions_admitted(
+        &runtime,
+        &config,
+        &connection,
+        &job.claim,
+    );
 }
 
 #[test]

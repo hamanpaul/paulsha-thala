@@ -17,9 +17,8 @@ use thala_domain::job::{
     RuntimeRecord,
 };
 use thala_domain::projection::{
-    ClaimStatusView, DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion,
-    MonitorQuery, MonitorReply, MonitorRequest, RuntimeStatusView, StatusView, SubmitRecord,
-    TickStatsView,
+    DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion, MonitorQuery,
+    MonitorReply, MonitorRequest, StatusView, SubmitRecord,
 };
 use thala_domain::resource::SubscriptionAvailability;
 use thala_domain::skill::SkillListSnapshot;
@@ -592,101 +591,23 @@ fn status_fallback(
 ) -> Result<StatusView, CliError> {
     let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .map_err(|_| CliError::Store)?;
-    let current_seq = connection
-        .query_row(
-            "SELECT next - 1 FROM sequence WHERE name = 'facts'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(|_| CliError::Store)?;
-    let current_seq = u64::try_from(current_seq).map_err(|_| CliError::Store)?;
-    let views = if let Some(claim) = requested_claim {
-        vec![thala_store::facts::load_derived_view(&connection, claim)
-            .map_err(|_| CliError::Store)?
-            .ok_or(CliError::Rejected("找不到指定 claim 的 status"))?]
-    } else {
-        thala_store::facts::load_derived_views(&connection).map_err(|_| CliError::Store)?
+    let request = MonitorQuery::Status {
+        claim: requested_claim.cloned(),
     };
-    let mut claims = Vec::with_capacity(views.len());
-    for view in views {
-        claims.push(load_claim_status(&connection, view, current_seq)?);
-    }
-    let mut runtime = thala_store::facts::load_runtime_status(&connection, unix_now())
-        .map_err(|_| CliError::Store)?;
-    read_runtime_status_files(&mut runtime, Path::new(&config.paths.state_dir));
-    Ok(StatusView {
-        claims,
-        runtime,
-        degraded: true,
-    })
-}
-
-fn load_claim_status(
-    connection: &Connection,
-    view: thala_domain::projection::DerivedViewRecord,
-    current_seq: u64,
-) -> Result<ClaimStatusView, CliError> {
-    let jobs =
-        thala_store::facts::load_jobs(connection, &view.claim).map_err(|_| CliError::Store)?;
-    let running_jobs = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Launched(_)))
-        .map(|job| job.r#ref.clone())
-        .collect();
-    let pending_launch = jobs
-        .iter()
-        .filter(|job| matches!(job.state, JobState::Ready) && job.current)
-        .map(|job| job.r#ref.clone())
-        .collect();
-    let launch_refusals = thala_store::facts::load_launch_refusals(connection, &view.claim)
-        .map_err(|_| CliError::Store)?;
-    let pending_answers = u32::try_from(
-        thala_store::facts::load_pending_answer_requests(connection, &view.claim)
-            .map_err(|_| CliError::Store)?
-            .len(),
-    )
-    .map_err(|_| CliError::Store)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT outcome FROM answer_requests WHERE claim_id = ?1 AND outcome IS NOT NULL
-             ORDER BY requested_seq DESC, request_id DESC",
-        )
-        .map_err(|_| CliError::Store)?;
-    let recent_answer_outcomes = statement
-        .query_map([view.claim.as_ref()], |row| row.get::<_, String>(0))
-        .map_err(|_| CliError::Store)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| CliError::Store)?;
-    Ok(ClaimStatusView {
-        claim: view.claim,
-        closed: view.closed,
-        rendered: view.rendered,
-        facts_seq: view.facts_seq,
-        view_stale: view.facts_seq.0 < current_seq,
-        derived_unix: view.derived_unix,
-        running_jobs,
-        pending_launch,
-        launch_refusals,
-        pending_answers,
-        recent_answer_outcomes,
-    })
-}
-
-fn read_runtime_status_files(runtime: &mut RuntimeStatusView, state_dir: &Path) {
-    if let Ok(bytes) = fs::read(state_dir.join("core-tick.json")) {
-        runtime.tick = serde_json::from_slice::<TickStatsView>(&bytes).ok();
-    }
-    if let Ok(bytes) = fs::read(state_dir.join("daemon-ready.json")) {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            runtime.runtime_instance_id = value
-                .get("runtime_instance_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            runtime.isolation = value
-                .get("isolation")
-                .cloned()
-                .and_then(|value| serde_json::from_value(value).ok());
+    match crate::monitor::server::query(
+        &connection,
+        &request,
+        Path::new(&config.paths.state_dir),
+        Path::new(&config.paths.runtime_root),
+    ) {
+        MonitorReply::Status(mut status) => {
+            status.degraded = true;
+            Ok(status)
         }
+        MonitorReply::Error(MonitorError::NotFound) => {
+            Err(CliError::Rejected("找不到指定 claim 的 status"))
+        }
+        _ => Err(CliError::Store),
     }
 }
 
@@ -701,7 +622,15 @@ fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
             let connection =
                 thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
                     .map_err(|_| CliError::Store)?;
-            thala_store::facts::load_doctor_facts(&connection).map_err(|_| CliError::Store)
+            match crate::monitor::server::query(
+                &connection,
+                &MonitorQuery::Doctor,
+                Path::new(&config.paths.state_dir),
+                Path::new(&config.paths.runtime_root),
+            ) {
+                MonitorReply::Doctor(view) => Ok(view),
+                _ => Err(CliError::Store),
+            }
         }
     }
 }
@@ -745,7 +674,7 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
             live_worktrees.insert(path_key(&canonical));
         }
     }
-    scan_worktree_directories(root, &mut live_worktrees)?;
+    scan_worktree_directories(root, &canonical_root, &main_checkout, &mut live_worktrees)?;
     let orphan_worktrees = live_worktrees
         .iter()
         .filter(|path| !registered_paths.contains(*path))
@@ -788,6 +717,8 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
 
 fn scan_worktree_directories(
     root: &Path,
+    canonical_root: &Path,
+    main_checkout: &Path,
     live_worktrees: &mut BTreeSet<String>,
 ) -> Result<(), CliError> {
     if !root.is_dir() {
@@ -795,6 +726,12 @@ fn scan_worktree_directories(
     }
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
+        let canonical_directory = canonical_or_original(&directory);
+        if !path_is_within(&canonical_directory, canonical_root)
+            || path_is_within(&canonical_directory, main_checkout)
+        {
+            continue;
+        }
         let entries = fs::read_dir(&directory).map_err(|_| CliError::Io)?;
         for entry in entries {
             let entry = entry.map_err(|_| CliError::Io)?;
@@ -803,8 +740,14 @@ fn scan_worktree_directories(
                 continue;
             }
             let path = entry.path();
+            let canonical = canonical_or_original(&path);
+            if !path_is_within(&canonical, canonical_root)
+                || path_is_within(&canonical, main_checkout)
+            {
+                continue;
+            }
             if path.join(".git").exists() {
-                live_worktrees.insert(path_key(&canonical_or_original(&path)));
+                live_worktrees.insert(path_key(&canonical));
             } else {
                 pending.push(path);
             }
@@ -1288,6 +1231,17 @@ fn render_status_text(status: &StatusView) -> String {
         for outcome in &claim.recent_answer_outcomes {
             lines.push(format!("  最近回答：{}", answer_outcome_label(outcome)));
         }
+        for (job, refusals) in &claim.launch_refusals {
+            let reasons = refusals
+                .iter()
+                .map(|refusal| launch_refusal_label(*refusal))
+                .collect::<Vec<_>>()
+                .join("、");
+            lines.push(format!(
+                "  job {}@{} 拒絕啟動：{reasons}",
+                job.job, job.attempt
+            ));
+        }
     }
     for agent in &status.runtime.agents {
         let freshness = agent
@@ -1312,14 +1266,29 @@ fn render_status_text(status: &StatusView) -> String {
                 .scanned_unix
                 .map_or_else(|| "尚未盤點".to_owned(), age_label);
             lines.push(format!(
-                "skill 清單：有效 {} 項、無效 {} 項，{}",
+                "skill 清單：有效 {} 項、無效 {} 項，{}；清單摘要：{}",
                 skills.valid.len(),
                 skills.invalid.len(),
                 freshness,
+                skills.list_digest,
             ));
+            for (name, digest) in &skills.valid {
+                lines.push(format!("  有效 skill：{name}，內容摘要：{digest}"));
+            }
+            for (name, reason) in &skills.invalid {
+                lines.push(format!("  無效 skill：{name}，原因：{reason}"));
+            }
         }
         None => lines.push("skill 清單：尚未盤點".to_owned()),
     }
+    lines.push(format!(
+        "信任等級：{}",
+        match status.runtime.isolation {
+            Some(JobIsolation::UidSeparated) => "UID 分離",
+            Some(JobIsolation::SameUidOptIn) => "同 UID（已明確授權）",
+            None => "未知",
+        }
+    ));
     if let Some(instance) = &status.runtime.runtime_instance_id {
         lines.push(format!("執行個體：{instance}"));
     }
@@ -1348,9 +1317,40 @@ fn render_doctor_text(doctor: &DoctorView) -> String {
         if let Some(job) = &entry.job {
             line.push_str(&format!("，job {}@{}", job.job, job.attempt));
         }
+        line.push_str(&format!("，說明：{}", doctor_detail_text(&entry.detail)));
         lines.push(line);
     }
     lines.join("\n")
+}
+
+fn launch_refusal_label(refusal: thala_domain::job::LaunchRefusal) -> &'static str {
+    match refusal {
+        thala_domain::job::LaunchRefusal::JobNotCurrent => "job 已非目前版本",
+        thala_domain::job::LaunchRefusal::AuthorizationDoesNotApply => "授權不適用",
+        thala_domain::job::LaunchRefusal::AgentModelIneligible => "agent 或模型不符合條件",
+        thala_domain::job::LaunchRefusal::ReservationInvalid => "預留額度無效",
+        thala_domain::job::LaunchRefusal::PinnedSnapshotMissing => "缺少綁定的 snapshot",
+    }
+}
+
+fn doctor_detail_text(detail: &str) -> String {
+    match detail {
+        "Launched job process tree cannot be determined safely" => {
+            "無法安全判定已啟動 job 的程序樹狀態".to_owned()
+        }
+        "Core exceeded the restart limit" => "Core 重新啟動次數已達上限".to_owned(),
+        "terminal appeared without a matching runtime record after timeout" => {
+            "等待逾時後出現 terminal，但找不到相符的 runtime 紀錄".to_owned()
+        }
+        "Ready launch preparation has no safely adoptable runtime" => {
+            "Ready job 的啟動準備沒有可安全接管的 runtime".to_owned()
+        }
+        "Ready launch preparation produced an inconsistent rediscovery state" => {
+            "Ready job 的啟動準備產生不一致的重新盤點狀態".to_owned()
+        }
+        "gitlink baseline unavailable" => "無法建立含 gitlink 的基準".to_owned(),
+        _ => detail.to_owned(),
+    }
 }
 
 fn doctor_kind_label(kind: DoctorKind) -> &'static str {

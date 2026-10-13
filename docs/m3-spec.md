@@ -130,7 +130,7 @@
 | B-OB | 【評審 3】chaos 時觀察面存活 | monitor 在 daemon thread；monitor 不可達時 `thala status` 降級為唯讀 SQLite 直讀 `derived_views` 與 snapshots，輸出標 `degraded=true`、各 claim 照實 `view_stale`。測試 `s15_cli_status_degrades_to_read_only_sqlite_when_monitor_down` | §10.7.4、§11.3 |
 | B-CAP | 【評審 3】八張 claim 平行的容量與公平性未量化 | 設定 `worktree_capacity`（預設 8；供 M2 `workspace_capacity` 推導上限）；Core 每 tick 寫 `<state_dir>/core-tick.json`（`TickStatsView`：tick 耗時、最慢 claim 載入耗時、open claim 數、live job 數、live worktree 數），status 顯示、超過門檻（tick > 5 s）進 doctor `TickSlow`；交易內禁 process／git I/O（lint）；雙寫者壓力測試 `s5_dual_writer_stress_no_busy_error`；容量觀測 smoke `c6_eight_claims_parallel_tick_budget`（非出關） | §7.1、§11.4、§12.1 |
 | B-UNI | 【評審 3】三份互相矛盾須統一 | (a) cancel 結果：每個已 launch 的 attempt 恰一列結果——有 terminal 照收，無 terminal 合成 `Failed(ProcessCrash)`；non-current 一律 HistoryOnly；`Timeout` 取消的 job 仍 current，合成 `Failed(Timeout)` → Retry。(b) runtime 目錄：`job-<job_id>@<attempt>`。(c) CLI 寫入：直接經 store 交易入口寫 SQLite（無 Core endpoint）。(d) gate stage：`LaunchKind::Gate`，不經 harness。(e) Archive：not-implemented（B-4） | §6.2、§6.10、§7.9、§10.7 |
-| B-DW | 【評審 3】兩個 SQLite 寫入者鎖競爭 | 寫入者分工表（§5.4）＋lint；全部入口 `BEGIN IMMEDIATE`、`busy_timeout=5000`、交易內不得做 process／git I/O；`s5_dual_writer_stress_no_busy_error` | §5.4 |
+| B-DW | 【評審 3】兩個 SQLite 寫入者鎖競爭 | 寫入者分工表（§5.4）＋lint；全部入口 `BEGIN IMMEDIATE`、`busy_timeout=5000`（重試採無進度期限，§5.4）、交易內不得做 process／git I/O；`s5_dual_writer_stress_no_busy_error` | §5.4 |
 
 ### 0.5 計畫內部衝突與對編排者預設的偏離（記錄，不翻案）
 
@@ -279,6 +279,7 @@ M3 出關＝E1～E7＋E8（astra r1-Y1，編排者暫定）。§11.12 L1016「�
 - **monitor 完整八項中的 ListAttention、InspectCandidate、InspectEvidence 的獨立查詢名**：不做（§15.1 六項為最小；inspect 以 `InspectTarget` 涵蓋 job／candidate／evidence，Q-08）。
 - **不得新增** `FailureClass` 變體、`SnapshotKind` 變體、`LaunchRefusal` 變體或任何「需要人工」類的 `BlockedReason` 變體（DDL CHECK、m2 §1.4 L152、命名黑名單）。
 - **不改 M1 推導**（`next_step.rs`）：pending Ready 與派工禁止條件的處置在 Core 端以新純函式完成（§7.2.2、Q-38、Q-41）。例外一：m3-todo-03 必須把 `next_step.rs` 私有 `input_manifest` 與 `job.rs` `input_manifest_covers_stage` 的 skill digest 呼叫點改為 `stage_required_skill_digests_with_adopted`（`adopted == None` 時逐值等同 M2；§4.7、§13.2 第 2 列，需編排者授權）。例外二（astra r1-19，編排者暫定）：本機 gate stage 不經選模與訂閱可用性判定，以 additive 方式改 M1 選模（§7.5、§13.2 第 13 列、Q-29）。例外三（編排者裁決 2026-10-10）：推導判定 stage s 的 claim 預算時，不重複扣 s 自己 current Ready 列的預留（計畫 L2192「budget／額度不可重複扣」；§13.2 第 14 列、§14.6 m3-wp1-budget-self）。
+- **M1 推導的 builder 產出者規則（例外四；§14.6 m3-wp10-r6-rulings (a)(b)，§13.2 第 15 列）**：workflow kind 為 SatisfyUntilDone 或 CrossValidation、`current_source` 為 None、且有 Missing 驗收標準時，plan 的 builder stage 為產出者；builder job 完成卻沒有留下 candidate（`CandidateNotRetained`）計為該 stage 的一次失敗並計入 retry。
 - **重建任何既有表**：不做（0004 全部 additive，§5.0）。
 
 ---
@@ -1811,7 +1812,7 @@ pub enum CrashPoint {
     WorktreeAfterAdd,
     LaunchAfterLaunchJson,
     LaunchAfterSpawn,
-    /// wrapper 已寫 runtime.json.tmp、rename 前（F-H4）。
+    /// wrapper 已寫 runtime.json 的暫存檔、rename 前（F-H4）。
     WrapperRuntimeTmpWritten,
     WrapperAfterRuntimeJson,
     /// daemon 已見 runtime.json、`launch_job` 交易前（F-L3）。
@@ -2235,7 +2236,7 @@ BEGIN SELECT RAISE(ABORT, 'm2-adv-08: 只有 resync 可預先指派子代 candid
 | 寫入者 | 入口（全部自開 `BEGIN IMMEDIATE`、同交易寫 outbox hint；交易內不得做 process／git I/O） |
 |---|---|
 | daemon（runtime 事實） | `record_runtime_instance`、`begin_launch`、`clear_launch_pending`（spawn 前登記／解除 launch 中，astra threat-A 1）、`launch_job`（含競態時同交易寫一列取消要求，見下表）、`record_process_tree_exit`（只有 daemon 寫）、`insert_snapshot_if_changed`（只限 agent_capability／quota）、`record_launch_refusals`、`insert_worktree_intent`、`append_worktree_event`、`classify_worktree_directory`、`record_worktree_cleanup_failed` |
-| Core（authority） | `dispatch_job`、`supersede_ready_job`、`harvest_job_result`、`request_job_cancel`（origin `core`）、`persist_derived_view`、`apply_answer_request`、`isolate_snapshot`、`insert_git_operation`／`record_git_operation_result`、`close_claim`、`insert_gate`、`adopt_plan`、`insert_snapshot_if_changed`（skill_list 掃描，§9.1；真實 job 回寫，§8.5） |
+| Core（authority） | `dispatch_job`、`supersede_ready_job`、`harvest_job_result`、`request_job_cancel`（origin `core`）、`persist_derived_view`、`apply_answer_request`、`isolate_snapshot`、`insert_git_operation`／`record_git_operation_result`（對成功的 `CreateCandidateRef` 同交易插入 `candidate_refs`，§7.10；§14.6 m3-wp10-r7 (a)）、`close_claim`、`insert_gate`、`adopt_plan`、`insert_snapshot_if_changed`（skill_list 掃描，§9.1；真實 job 回寫，§8.5） |
 | CLI（主 agent 入口） | `submit_claim`、`request_answer`、`cancel_claim`、`insert_spec`／`insert_authorization_version`（修訂）、`insert_snapshot_if_changed`（僅 `thala refresh`：agent_capability／quota／skill_list，§8.7、§9.1） |
 | monitor（唯讀） | `open_read_only`、`load_derived_view(s)`、`events_after`、`load_runtime_status`、`load_doctor_facts`、`load_claim_facts`（Inspect 用）、`load_launchable_jobs`／`load_launch_refusals`（status 的 pending launch 與拒絕理由）、`load_pending_answer_requests` |
 
@@ -2273,7 +2274,7 @@ lint `daemon_calls_only_runtime_writer_entry_points`（`src/{launch,rediscover,c
 - `pending_results` 維持全量（domain reconcile 冪等）；「已收取」由 `jobs.terminal_collected` 表達。
 - `persist_derived_view`、`insert_notification_tx`、`record_launch_refusals` 不前進 facts 序號（它們不是 facts）；`request_answer`／`apply_answer_request` 的 answer_requests 也不屬 facts（decision 寫入才前進）。
 - ledger 全部寫入（dispatch、supersede、launch、harvest、close）都以 M1 `ledger_apply` 驗證；store 測試 `ledger_chain_dispatch_supersede_close_pass_ledger_apply` 對「dispatch → supersede」「dispatch → launch → harvest」「dispatch → close（cancel）」「dispatch → supersede → 競態 launch → harvest」四條鏈逐筆以 `ledger_apply` 重放皆 Ok。
-- 雙寫者：Core 與 daemon（與短命 CLI）都只經 `BEGIN IMMEDIATE` 寫；`busy_timeout=5000`；monitor 只開唯讀連線（`PRAGMA query_only=1`）。壓力測試 `s5_dual_writer_stress_no_busy_error`（daemon 入口與 Core 入口各 1000 筆交易交錯，無 `SQLITE_BUSY` 外漏、無遺失）。
+- 雙寫者：Core 與 daemon（與短命 CLI）都只經 `BEGIN IMMEDIATE` 寫；`busy_timeout=5000`（單次等待）；store 的 `BEGIN IMMEDIATE` 重試採無進度期限：以 `PRAGMA data_version` 觀察其他連線的提交，有提交即順延；連續 120 秒無任何提交才回 BUSY，另設總上限 600 秒；嚴重鎖競爭時 tick 可能延後（已知限制；§14.6 m3-wp10-int (a)、m3-wp10-r7 (g)）；monitor 只開唯讀連線（`PRAGMA query_only=1`）。壓力測試 `s5_dual_writer_stress_no_busy_error`（daemon 入口與 Core 入口各 1000 筆交易交錯，無 `SQLITE_BUSY` 外漏、無遺失）。
 
 ### 5.5 load-or-create 與 C8 的 SQL 證明
 - C8-A：Core 被殺時，任何交易不是全提交就是全回滾；Core 重啟後 `launched AND terminal_collected=0` 的 job 照常被收取（reattach＝續收），runtime 五欄與 generation 由 trigger 擋改寫。
@@ -2303,16 +2304,16 @@ lint `daemon_calls_only_runtime_writer_entry_points`（`src/{launch,rediscover,c
 | F-SH2 `s11_2_daemon_holds_no_workflow_state` | grep `crates/thala-daemon/src/{launch,rediscover,cancel,worktree}.rs` | 不 import `derive_next_step`、不寫 decisions／plans／evidence 表 | daemon 模組呼叫推導或寫 authority 表 | 共同（lint） | — |
 
 #### 6.1.1 daemon 啟動序列（每一步都可被 kill；重啟後同序列冪等完成）
-0. 單例：以 `create_new` 取得 `<state_dir>/daemon.lock`（pid＋start time＋nonce）；持有者存活 → 拒絕啟動（非零退出碼、stderr 理由）；已死 → 取代（`s11_2_second_daemon_refuses_to_start`）。
+0. 單例：以 `create_new` 取得 `<state_dir>/daemon.lock`（pid＋start time＋nonce）；持有者存活 → 拒絕啟動（非零退出碼、stderr 理由）；已死 → 取代（`s11_2_second_daemon_refuses_to_start`）。取得 daemon.lock 之後、任何 runtime_root 掃描或 launch 之前，以 OS 檔案鎖取得 `<runtime_root>/runtime.lock` 並持有到程序結束（只持鎖不寫內容，Unix 開檔 `O_NOFOLLOW`，語意比照 daemon.lock）；取不到 → 拒絕啟動，stderr 寫明 runtime_root 已被另一個 daemon 使用。runtime_root 由單一 daemon 獨佔（§14.6 m3-wp7-r14）。
 1. 讀 `DaemonConfig`（`--config` 或 `THALA_CONFIG`；缺 → 拒絕啟動，不猜預設路徑——只有 `skills_root`／`credential_source_home` 在設定檔省略時由 bin main 以 `$HOME` 展開，§9.1）。harness 命令表通過 §8.2 的靜態檢查才載入。
 2. 信任模式判定（§6.9）：Linux 且 `geteuid()==0` 且 `persona_uids`／`core_uid` 齊全且 §6.9.4 的 `.git` 權限檢查通過 → `UidSeparated`；否則若 `same_uid_execution_enabled`（daemon 能力）→ `SameUidOptIn`（逐 claim 再看最新授權的 `same_uid_opt_in`，§6.9.2）；否則觀察模式（不 launch）。root 模式下驗 state db owner（B-2）。信任模式在 spawn Core 時以參數 `--isolation <uid_separated|same_uid_opt_in|observe>` 傳入（Core 無狀態，每次啟動重收；`cancel_targets` 與投影據此判定，astra threat-A 9）。
 3. `open_path(state_db)` 並 migrate（root 模式先 `ensure_db_sidecar_ownership`）。
 4. runtime instance：`RuntimeEpochPort::epoch()` → 與最新列比對；相同 → 沿用；不同 → 先完成 §6.8 閘門（probe 前一 instance 的 launched 未收取 job、寫 `runtime_instance_changed` 退出列）才 `record_runtime_instance`；閘門未通過 → 沿用舊 id、本次啟動不 launch（觀察模式＋doctor），每輪重試閘門。
-5. job rediscovery：掃 `runtime_root/job-*` ∪ `load_uncollected_launched_jobs` ∪ Ready 列（§6.7）。
+5. job rediscovery：掃 `runtime_root/job-*` ∪ `load_uncollected_launched_jobs` ∪ Ready 列（§6.7）。沒有 jobs 列的 `job-*` 目錄（§14.6 m3-wp7-r12 (c)、m3-wp7-r13 (a)）：有 runtime.json 時，process 為 Alive／Unreadable → `KeepForDoctor`（不 kill），已死 → 搬隔離目錄並列入 `daemon-doctor.json`（不寫 SQLite）；沒有 runtime.json 但有 launch.json → 以其 nonce 掃描 wrapper，找到 process 或掃描失敗 → `KeepForDoctor`，確定沒有 → 搬隔離目錄；兩者皆無 → 搬隔離目錄（launch.json 先於 spawn 寫入，沒有它代表從未 spawn）。
 6. worktree 對帳：§10.3。
 7. 啟動盤點：把三 harness 的免費命令排入 discovery 工作（有限併發、各自 timeout；**不等待結果**即繼續下一步，§8.1）。skill 掃描不在 daemon（由 Core 與 `thala refresh --skills` 執行，§9.1）。
 8. 開 monitor endpoint（§11.3）。
-9. Core lifecycle：讀 `core.lock`／`core-runtime.json`，Core 存活 → 沿用（不 spawn 第二個）；否則 spawn（§6.7.1）。
+9. Core lifecycle：讀 `core.lock`／`core-runtime.json`，Core 存活 → 沿用（不 spawn 第二個）；否則 spawn（§6.7.1）。UID 分離模式下 `core.lock` 由 daemon 建立（或首次開啟）後，在同一個 file handle 上改為 Core UID 擁有、權限 0600，不得刪除後重建，Core 以讀寫開啟；`daemon.lock` 維持 daemon 擁有（§14.6 m3-wp7-r11 (b)）。
 10. 原子寫 `<state_dir>/daemon-ready.json`（runtime instance id、daemon pid、start time、monitor endpoint、信任模式）＝就緒訊號。
 
 #### 6.1.2 優雅關閉、就緒與 log（B-SD；供 M4 thala-init 接手）
@@ -2338,12 +2339,12 @@ lint `daemon_calls_only_runtime_writer_entry_points`（`src/{launch,rediscover,c
 
 #### 6.2.1 wrapper 序列
 1. 讀 `launch.json`、驗版本與 nonce（不符 → 寫 `terminal.json{failure_markers:{ConfigInvalid}}` 後結束）。
-2. Windows：**第一個動作**以名稱 `OpenJobObjectW` 開啟 daemon 建立的 Job Object，`AssignProcessToJobObject(job, GetCurrentProcess())`（Windows 8 起支援巢狀 job）並自持 handle；失敗 → 寫 `terminal.json{ConfigInvalid}` 後結束、不 spawn shell（§6.6.2）。Linux：自身已於 `pre_exec` 成為 session／group leader，並呼叫 `prctl(PR_SET_CHILD_SUBREAPER, 1)`。
-3. 讀自身 start time；寫 `runtime.json.tmp`〔`CrashPoint::WrapperRuntimeTmpWritten`〕→ rename 為 `runtime.json`。〔`CrashPoint::WrapperAfterRuntimeJson`〕
+2. Windows：**第一個動作**以名稱 `OpenJobObjectW` 開啟 daemon 建立的 Job Object，`AssignProcessToJobObject(job, GetCurrentProcess())`（Windows 8 起支援巢狀 job）並自持 handle；失敗 → 寫 `terminal.json{ConfigInvalid}` 後結束、不 spawn shell（§6.6.2）。（§14.6 m3-wp3-spike：WP3 實測主方案的 reopen 條件未通過，實作採 §6.6.3 第一備援——handle 以可繼承旗標持有並由 shell 繼承，使 job 內 process 持有 handle、名稱隨 job 存續。）Linux：自身已於 `pre_exec` 成為 session／group leader，並呼叫 `prctl(PR_SET_CHILD_SUBREAPER, 1)`。
+3. 讀自身 start time；寫 `runtime.json` 的暫存檔（`<name>.<pid>.<seq>.tmp`，§6.2 原子寫入規則）〔`CrashPoint::WrapperRuntimeTmpWritten`〕→ rename 為 `runtime.json`。〔`CrashPoint::WrapperAfterRuntimeJson`〕
 4. 以 `OpenOptions::create(true).append(true)` 開 `stdout.log`／`stderr.log`。
-5. spawn shell：cwd＝worktree（無則 job HOME）；env＝`launch.env`（`HOME`／`USERPROFILE` 指 job HOME、`PATH` 依 §7.4.2 組成、凡 `expected_build` 為 Some 的 job 強制 `CARGO_TARGET_DIR=<worktree>/target`、`PYTHONDONTWRITEBYTECODE=1`、`THALA_JOB`、`THALA_SKILLS_DIR`（＝`skill_mount`）；不繼承 daemon 其餘環境）；root 模式以 `CommandExt::uid/gid` 降為 job UID（子 shell 與 wrapper 同 session／同 Job Object）。gate job 且 `runner` 為 Some 時，本步改由 gate runner 執行（§7.4.2）：build 階段（job UID）→ 等 tree 只剩 wrapper → 驗證並記產物 digest → run 階段直接啟動各產物（job UID）；兩階段的 stdout／stderr 同樣寫入 runtime 目錄的 log。
+5. spawn shell：cwd＝worktree（無則 job HOME）；env＝`launch.env`（`HOME`／`USERPROFILE` 指 job HOME、`PATH` 依 §7.4.2 組成、凡 `expected_build` 為 Some 的 job 強制 `CARGO_TARGET_DIR=<worktree>/target`、`PYTHONDONTWRITEBYTECODE=1`、`THALA_JOB`、`THALA_SKILLS_DIR`（＝`skill_mount`）；不繼承 daemon 其餘環境）；root 模式以 `CommandExt::uid/gid` 降為 job UID（子 shell 與 wrapper 同 session／同 Job Object）。harness 程序的 stdin 為 wrapper 以唯讀方式開啟的 `<runtime_dir>/prompt.md`（UID 分離模式下由 root wrapper 開檔、job 繼承該 handle，job 不需要 runtime 目錄的讀權限；prompt 不進 argv；§14.6 m3-wp8-r4-rulings (a)）。gate job 且 `runner` 為 Some 時，本步改由 gate runner 執行（§7.4.2）：build 階段（job UID）→ 等 tree 只剩 wrapper → 驗證並記產物 digest → run 階段直接啟動各產物（job UID）；兩階段的 stdout／stderr 同樣寫入 runtime 目錄的 log。
 6. 等待 shell 結束；之後等待 tree（Linux：sid＝wrapper pid 的 session 成員＋經 subreaper 改掛到 wrapper 下的子孫；Windows：Job Object 成員）其餘成員退出至 `straggler_grace_secs`，逾時 TERM→KILL（除自己外）並計數 `stragglers_killed`（§6.2.3）；期間持續 `waitpid(-1, WNOHANG)` 回收 zombie。若 `cancel.json` 存在且原因為 `Timeout` → `timed_out = true`。
-7. 讀 harness 輸出：`stdout.log`／`stderr.log`（runtime 目錄、root 擁有）照常讀，實際 model 只由 `stdout.log` 的原生協定事件解析（identity_pointer，§7.5）；`<job_home>/payload.json` 以 `openat(job_home_fd, "payload.json", O_RDONLY|O_NOFOLLOW)`＋`fstat` 驗「一般檔、owner＝job UID、大小 ≤ 4 MiB」後讀取（不符 → 視同無 payload、加 `OutputUnparseable` 標記）；再交 `AgentPort::collect`（gate job：不 collect，`observed_agent_model=None`、payload None）。Windows 以 `FILE_FLAG_OPEN_REPARSE_POINT` 開檔並拒絕 reparse point。
+7. 讀 harness 輸出：`stdout.log`／`stderr.log`（runtime 目錄、root 擁有）照常讀，實際 model 只由 harness 原生協定輸出解析（identity_pointer，§7.5、§8.2；codex 的 rollout 檔經 `thread.started.thread_id` 連結，§14.6 m3-wp8-r1-rulings (a)）；`<job_home>/payload.json` 以 `openat(job_home_fd, "payload.json", O_RDONLY|O_NOFOLLOW)`＋`fstat` 驗「一般檔、owner＝job UID、大小 ≤ 4 MiB」後讀取（不符 → 視同無 payload、加 `OutputUnparseable` 標記）；再交 `AgentPort::collect`（gate job：不 collect，`observed_agent_model=None`、payload None）。Windows 以 `FILE_FLAG_OPEN_REPARSE_POINT` 開檔並拒絕 reparse point。
 8. 量測（tree 已空後；fork 子程序並降權為 Core UID（UID 分離模式；同 UID 模式為同 UID），以 §6.9.4 的防護參數執行 git，結果經 pipe 交回 wrapper）：凡 `expected_build` 為 Some 的 job 的 `BuildLocationFacts`（§7.4.2；含與 `baseline.json` 的逐檔比對與 gate runner 的產物紀錄）；builder job 的 `WorkspaceCheckFacts`（§10.4）。所有 job 的 `skills_after`（§9.4；以 `O_NOFOLLOW` 全量列舉 `skill_mount`，遇 symlink、擁有者或執行位不符即記為不等）。
 9. 原子寫 `terminal.json`（不含 MAC：UID 分離模式由 runtime 目錄權限保證寫入者，同 UID 模式不宣稱防偽，astra r1-Y2）。〔`CrashPoint::WrapperTerminalTmpWritten` 在 tmp 已寫、rename 前〕
 10. 結束（wrapper 自己的 exit code 不承載語意，L1756：退出碼由 terminal.json 記錄；daemon 以 `try_wait()` 回收 wrapper 只為清 zombie，不讀其 exit code）。
@@ -2368,7 +2369,7 @@ lint `daemon_calls_only_runtime_writer_entry_points`（`src/{launch,rediscover,c
 | fixture | 輸入 | 期望 | 反例 | 平台 | 重啟者 |
 |---|---|---|---|---|---|
 | F-H0 `s11_3_envelope_five_files_written_durably` | fake harness 正常完成 | 五檔存在且可解析；`runtime.json` 八欄齊全（L948）；目錄與檔案權限如上 | 任何檔缺；runtime.json 缺 nonce 或 start time | 兩平台 | — |
-| F-H1 `s11_5_terminal_json_half_write_is_never_read` | `CrashPoint::WrapperTerminalTmpWritten` abort | 目錄中只有 `terminal.json.tmp`；rediscover 視為「無 terminal」→ Exited → `ExitedWithoutTerminal` → 合成 `ProcessCrash` | 讀到半檔 panic；把 tmp 當 terminal 收取 | 兩平台 | daemon |
+| F-H1 `s11_5_terminal_json_half_write_is_never_read` | `CrashPoint::WrapperTerminalTmpWritten` abort | 目錄中只有 `terminal.json` 的暫存檔（`terminal.json.<pid>.<seq>.tmp`，§14.6 m3-wp7-r12 (a)）；rediscover 視為「無 terminal」→ Exited → `ExitedWithoutTerminal` → 合成 `ProcessCrash` | 讀到半檔 panic；把 tmp 當 terminal 收取 | 兩平台 | daemon |
 | F-H2 `s11_5_corrupt_terminal_json_is_output_invalid` | 手寫壞 JSON／未知 `format_version` 的 `terminal.json` | `job_result_from_terminal` → `Failed(OutputInvalid)`；Core 不 panic；monitor 查詢正常 | harvest 迴圈 crash；整個 Core 退出 | 共同 | — |
 | F-H3 `s11_5_harvest_twice_writes_once` | 同一 terminal 被兩個 Core 實例（先後）收取 | 第二次回 `AlreadyCollected`；`job_results` 一列；ledger 一筆 settle | 兩筆結果或兩筆 settle（L1162 冪等） | 共同 | Core |
 | F-H4 `s11_5_runtime_json_half_write` | `CrashPoint::WrapperRuntimeTmpWritten`（tmp 已寫、rename 前）abort | 無 `runtime.json`；nonce 掃描 → 無 process → `AbandonUnlaunched`；目錄搬隔離目錄；job 仍 Ready、下一輪以新 nonce 重新 launch（runtime 目錄以 create_new 新建，§6.3） | 把半檔當 envelope；兩個活 process | 兩平台 | daemon |
@@ -2376,7 +2377,7 @@ lint `daemon_calls_only_runtime_writer_entry_points`（`src/{launch,rediscover,c
 | F-T3 `c8_harvest_never_while_tree_alive` | fake harness 結束前 fork 一個 sleep 30 的背景子行程 | wrapper 等待寬限後 kill 子行程、`stragglers_killed=1` 再寫 terminal；在此之前 rediscover 恆為 `Reattach` | leader 退出即收取；背景行程殘留 | 兩平台 | — |
 | F-PT5 `s11_2_linux_setpgid_child_keeps_tree_alive_and_is_killed` | fake harness 以 `timeout 30 sleep 30`（GNU timeout 預設 setpgid）啟動子孫後退出；另一案在 cancel 時仍存活 | 子孫結束或被殺之前不寫 terminal、不量測；cancel 後 session 內全部成員消失 | 以 pgrp 判空而提早收取；cancel 留下孤兒 | Linux | — |
 
-原子寫入規則（wrapper 與 daemon 共用 `write_atomic(path, bytes)`）：寫 `<name>.tmp` → `fsync(file)` → `rename` → Linux 另 `fsync(dir)`；Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`。reader 只讀確切檔名，忽略 `*.tmp`。
+原子寫入規則（wrapper 與 daemon 共用 `write_atomic(path, bytes)`）：寫同目錄的 `<name>.<pid>.<seq>.tmp`（每次寫入唯一；`<seq>` 為程序內單調計數，§14.6 m3-wp7-r12 (a)）→ `fsync(file)` → `rename` → Linux 另 `fsync(dir)`；Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`。reader 只讀確切檔名，忽略 `*.tmp`；crash 留下的暫存檔 M3 不自動清除、也不被讀取（§14.6 m3-wp7-merge 後續 (2)）。
 
 ### 6.3 launch 序列與 launch 前重查（L964、L1066、L1138）
 
@@ -2449,6 +2450,8 @@ WP3 spike 以三條測試在 windows-latest 實測：
 
 決策：(a) 第一條（與 self-assign）通過 → 採 §6.6.2 主方案；(b) 第一條不通過 → **第一備援**（預先授權）：wrapper 以可繼承旗標持有 Job Object handle，spawn shell 時讓 shell 繼承（job 內 process 持有 handle，名稱隨 job 存續），並在 `s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name` 加「wrapper 先被殺」變體；(c) 仍不通過 → **不預先授權任何非 Job Object 方案**：S2（L2102）、E5（L2128）與 L1032 皆寫 Job Object，以 PID＋creation time＋Toolhelp 走訪的方案無法滿足 F-PT3（parent 先退出的孫行程會脫離走訪），故 WP6 停下、在 §14.6 記一列計畫衝突交 owner 裁決，不得以該方案宣稱 E5 通過（§0.5-26）。
 
+**實測結果**（§14.6 m3-wp3-spike）：第一條 `spike_windows_job_object_reopen_by_name_after_creator_exit` 未通過（windows-latest run 38037424668：建立者與 wrapper 退出後以名稱重開回 ERROR_FILE_NOT_FOUND），依 (b) 採第一備援；第一備援由 `m3-windows-job-fallback` 實作，經 windows-latest 驗證通過（run 38039298724：重開、wrapper 先被殺變體、全部結束後名稱消失皆綠；名稱消失檢查以輪詢判定）。WP6 依第一備援實作 wrapper（§6.2.1 第 2 步）。
+
 | fixture | 輸入 | 期望 | 反例 | 平台 | 重啟者 |
 |---|---|---|---|---|---|
 | F-PT1 `s11_2_linux_process_group_kill_reaches_grandchildren` | fake harness 再 fork 兩層 sleep | `kill_tree` 後 session 內全部 process 消失（WP6 斷言）；端到端 `process_tree_exits` 寫入在 WP7 驗（§12.2 標兩半） | 孫行程殘留；kill 到 session 外 | Linux | — |
@@ -2490,7 +2493,7 @@ nonce 載體選 argv 而非環境變數：`/proc/<pid>/cmdline` 可跨 UID 讀�
 | 9 | Launched | 任意 | Some | 是 | 同 | 死 | — | `Harvestable` |
 | 10 | Launched | 任意 | Some | 否（缺或壞） | 同 | 死 | — | `ExitedWithoutTerminal` |
 | 11 | Launched | 任意 | Some | 任意 | 不同 | 死 | — | `ConfirmedAbsent`（舊 process 經 PID＋start time＋nonce 確認不在） |
-| 12 | Ready | 任意 | Some | 任意 | 不同 | 死 | — | `AbandonUnlaunched`（從未記為 launched、舊 runtime 確認不在；不 bump generation） |
+| 12 | Ready | 任意 | None（沒有 runtime.json） | 任意 | 不同 | 死 | — | `AbandonUnlaunched`（從未記為 launched、舊 runtime 確認不在；不 bump generation；適用範圍限定為沒有 runtime.json，§14.6 m3-wp7-r11 (a)） |
 | 13 | Ready | 是 | None | — | — | — | 找到 | `KeepForDoctor`（wrapper 在跑但沒寫 runtime.json：不 kill、不重派、本輪不 launch；下一輪若 runtime.json 出現則轉 #5；該列已非 current（claim 結案或被 supersede）時 daemon 以 nonce 身分終止該 wrapper，之後轉 #14，§6.10；astra threat-A 12） |
 | 14 | Ready | 是 | None | — | — | — | 未找到 | `AbandonUnlaunched` |
 | 15 | Ready | 是 | None | — | — | — | 掃描失敗 | `KeepForDoctor` |
@@ -2561,7 +2564,7 @@ nonce 載體選 argv 而非環境變數：`/proc/<pid>/cmdline` 可跨 UID 讀�
 ### 6.8 runtime instance（S3；§17C.8 L1805；§22.3 L2807；Q-18；B-RI）
 - 來源優先序：(1) 環境變數 `THALA_RUNTIME_INSTANCE_ID`（supervisor 注入，只在 bin main 讀取，`source = Injected`、`epoch = 注入值`）；(2) 開機 epoch（Linux `/proc/sys/kernel/random/boot_id`；Windows 登錄檔 `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters` 的 `BootId`（開機計數 DWORD，以 `RegGetValueW` 讀取），`source = BootEpoch`；不用 now−uptime 推算的開機時間——NTP 校時或睡眠會讓四捨五入值在同一次開機內翻轉；讀不到且無注入 → daemon 拒絕啟動）。M4 容器以 container start token 經 (1) 注入（容器內 boot_id 與主機相同，不能當判準）。
 - `record_runtime_instance` → `runtime_instance_for(prev, source, epoch, now)`：同 (source, epoch) 沿用（daemon／Core 單獨重啟不改）；不同 → 新 id（`ri-` ＋ hex16 digest，確定性）＋hint `runtime_instance_changed`。
-- **閘門（§0.5-19；C8-C L308、L1799、L1032）**：epoch 與最新列不同時，daemon 先對「其他 instance 的全部 launched 且 `terminal_collected=0` 的 job」以各自 envelope probe：全部為死（Exited／ForeignProcess tree 0）→ 逐一 `record_process_tree_exit(reason='runtime_instance_changed')` → 才 `record_runtime_instance` 寫新 id；任一 `Alive`／`Unreadable` → 不寫新 id（Core 繼續以舊 id 推導，舊 job 依表 6-2 #5／#7 保留）、daemon 不 launch、doctor `JobUndetermined`（detail「runtime epoch 改變但舊 job 未確認結束」），每輪重試；出口為舊 job 自然結束（可識別且存活者也可經取消終止）、probe 恢復可讀後的機械確認，或還原注入值（M3 無人工解除，§6.7.2；astra threat-A）。不在閘門中 kill 任何 process（epoch 改變不是取消理由）。
+- **閘門（§0.5-19；C8-C L308、L1799、L1032）**：epoch 與最新列不同時，daemon 先對「其他 instance 的全部 launched 且 `terminal_collected=0` 的 job」以各自 envelope probe：一經確認死亡（Exited／ForeignProcess tree 0）即逐一 `record_process_tree_exit(reason='runtime_instance_changed')`，不等待其他 job；全部舊 instance 的 launched 未收取 job 都已有退出列後才 `record_runtime_instance` 寫新 id（§14.6 m3-wp7-r13 (b)）；寫新 id 之前先以舊 instance 對帳 Ready 列：nonce 相符的 runtime.json → 依表 6-2 第 8 列 adopt（以舊 instance 寫 Launched），process 已退出則持久化退出列（有 terminal.json 正常收取，沒有則 `ExitedWithoutTerminal`）；只有沒有 runtime.json 的準備殘留才依第 12 列 `AbandonUnlaunched` 回收（§14.6 m3-wp7-r11 (a)）；任一 `Alive`／`Unreadable` → 不寫新 id（Core 繼續以舊 id 推導，舊 job 依表 6-2 #5／#7 保留）、daemon 不 launch、doctor `JobUndetermined`（detail「runtime epoch 改變但舊 job 未確認結束」），每輪重試；出口為舊 job 自然結束（可識別且存活者也可經取消終止）、probe 恢復可讀後的機械確認，或還原注入值（M3 無人工解除，§6.7.2；astra threat-A）。不在閘門中 kill 任何 process（epoch 改變不是取消理由）。
 - Core 每 tick 以 `load_runtime_instance` 取最新 id 注入 `load_claim_facts_with_runtime`；`ClaimFacts.current_runtime_instance_id` 不再為空字串。因閘門保證「新 id 寫入時舊 job 皆已有退出列」，M1 `liveness` 對 instance 不同回 `Impossible` 的規則不必翻案，Core 的收取條件（§7.1 第 8 步）也必然被退出列觸發。
 
 | fixture | 輸入 | 期望 | 反例 | 平台 |
@@ -2579,7 +2582,8 @@ nonce 載體選 argv 而非環境變數：`/proc/<pid>/cmdline` 可跨 UID 讀�
 - 不可偽造性（寫入者邊界；在威脅模型 A 的範圍內，§1.0）：runtime 目錄 root:core 0750、`launch.json` 0640 → job UID 不可讀不可寫；`stdout.log`／`stderr.log` 由 wrapper 開檔、job 只持 fd；`terminal.json`、`baseline.json`、`gate-artifacts.json` 只由 root wrapper 寫（HMAC 已刪除：寫入者由目錄權限保證，astra r1-Y2）。job 無法 signal root wrapper（不同 UID）。job HOME 與 worktree（工作樹檔案與該 worktree 的 `.git/worktrees/<id>/`）chown 給 job UID：builder 可在自己的 worktree 內提交，gate／reviewer 可寫工作樹，改動由收取時的 tracked 比對與 E7 檢查發現（owner 裁決 A 刪除 astra r2-2 的 gate／reviewer 唯讀與 r2-3 的 HEAD 唯讀）；materialized skills 在 job HOME 之外的 `skill_mount_root` 下（§9.4；祖先鏈保護依裁決刪除）。另依賴 §6.9.4：job 不能在共用 `.git` 植入會被 thala 端 git 執行的 hook、外部 diff 或 config，也不能寫共用 ref 與 worktree 登記。
 - 已知限制：gate／reviewer 在執行中改候選來源或產物後還原、同 UID 的其他 job 預先持有產物的可寫 fd 等刻意規避不在 M3 範圍（§1.0）；#1302 由 §7.4.2 的「launch 前乾淨＋受信任 checkout 基準＋受信任 gate runner＋產物 digest＋收取時 tracked 比對」防誤用。共用 `objects/` 對所有 job 可寫（同一 persona UID 的 job 之間可替換彼此的 loose object 檔），M3 不防，M4 容器以獨立 object store／alternates 補（§14.4）。
 
-#### 6.9.2 同 UID 模式（非 root 或 Windows；B-U）
+#### 6.9.2 同 UID 模式（非 root、Windows，或 root 執行但 git 布局不合格時退回；B-U）
+- root 退回（§14.6 m3-wp7-merge 後續 (3)）：root 執行但 `root_git_layout_valid` 不成立時依 §6.1.1 退回 `SameUidOptIn`／觀測模式，stderr 警告並記 doctor `UidSeparationUnavailable`；doctor 目前未指出具體原因（例如缺 `.git/worktrees`），補具體原因與全新 repo 的布局初始化列為 M4 thala-init 項目。
 - `DaemonConfig.same_uid_execution_enabled == false`（預設）：**觀察模式**——daemon 照常 discover、掃 skill、rediscover、提供 monitor；`launch_ready_jobs` 不執行；doctor `UidSeparationUnavailable`；derived view diagnostic「多 UID 未啟用，未派工」。
 - `same_uid_execution_enabled == true`：daemon **具備**同 UID 執行能力，但這不是授權本身——owner 裁決 3 要求「Authorization 明確 opt-in 才派工」，故逐 claim 另看最新授權（`facts.latest_authorization`，無則 `facts.authorization`）的 `Authorization.same_uid_opt_in`（§4.5；預設 false＝拒絕；astra threat-A 9）。**兩者皆真才派工**，重查落點：
   1. **派工（Core）**：信任模式（daemon spawn Core 時以 `--isolation` 傳入，§6.1.1）為 `SameUidOptIn` 而該 claim 未 opt-in → §7.1 第 4 步的同 UID 授權閘先把推導 actions 與 `binding_actions` 中的每個 `ReadyJob` 換成 `Blocked(BlockedReason::NoEligibleAgentModel)`（去重；diagnostic 固定文字「同 UID 執行未經授權 opt-in，未派工」）再交 `reconcile_pending_ready`——不建新列、不佔 slot 與 reservation，既有 current Ready 列依一般規則 supersede（釋放），status 照實顯示；授權修訂為 opt-in 後下一 tick 照常推導派工。不新增 `BlockedReason` 變體（既有 `NoEligibleAgentModel`：此 claim 沒有可執行的 agent＋model 身分）。
@@ -2658,7 +2662,7 @@ Core 是無狀態迴圈（每 tick 預設 1 s，或 SQLite `data_version` 變動
 5. **投影**：`derived_view_for(&effective_step, facts, …)` → `persist_derived_view`（下一步／問題／進度的唯一來源，G1）。
 6. **處置**：`Close` → `close_claim`；effective actions 中的 `dispatch` 集合非空時，先做 **skill 掃描**（同第 1 步規則）：`list_digest` 改變 → 重新載入 facts 並重做第 3～5 步一次（使新 ReadyJob 的 `skill_list_digest` 為最新，E4-2）；之後 `ReadyJob`（`dispatch` 集合）與 `GitOperation` 逐一先 `store::admit(conn, &facts, &effective_step, &Ok(action))`（同源 admission，#1170），再執行：`ReadyJob` → §7.2（`dispatch_job` 回 `CapacityFull` 或 `StageOccupied` → 不派、下一 tick 重推導；astra threat-A 1）；`GitOperation` → §7.10。待處理的 answer_requests（`load_pending_answer_requests(claim)`）逐筆：effective actions 含 `AskMainAgent(request.question)`（以值比對）→ `decision_for_answer(question, answer, &facts)` → Ok 則經 `store::admit(conn, &facts, &effective_step, &Ok(AskMainAgent(question)))` 的同一路徑由 `apply_answer_request(applied, decision)` 寫入，Err 則寫對應 outcome；不含 → outcome `question_not_open`（§10.7.3）。`Waiting`／`Blocked` 不動作（已在投影中）。
 7. **逾時與取消**：對每個 launched current job，`now − launched_unix > timeout_secs`（persona 預設 builder 3600／reviewer 1800／planner 900；gate 3600）→ `request_job_cancel(Timeout)`；`cancel_targets` 列出的 `AuthorizationTightened`／`StaleAttempt` → `request_job_cancel`。
-8. **harvest**（§7.4）：對 `load_uncollected_launched_jobs` 的每一列（**不論 claim 是否已結案**）且（terminal.json 存在且 rediscover 為 `Harvestable`，或 `process_tree_exits` 有列，或 `liveness(job.envelope, current) == Impossible`）執行收取；無可用 terminal 時兩種退出列（`tree_exited`／`runtime_instance_changed`）皆合成 `ProcessCrash`（astra r2-9；astra threat-A 刪除 `manual_recovery` 列）。builder job 收取前，Core 把 daemon 在其 runtime 目錄寫下的 `unregistered-worktrees.json`（隔離前的未登記 worktree 觀測，§10.3、§10.4）併入 `workspace_check.worktrees_after` 後才交 `job_result_from_terminal`（以合併後的 `TerminalRecord` 副本，不改 terminal.json；純函式不變；astra threat-A 6）。
+8. **harvest**（§7.4）：對 `load_uncollected_launched_jobs` 的每一列（**不論 claim 是否已結案**）且（terminal.json 存在且 rediscover 為 `Harvestable`，或 `process_tree_exits` 有列，或 `liveness(job.envelope, current) == Impossible`）執行收取；收取前必須有此機械退出確認，terminal.json 存在本身不代替退出確認，wrapper 仍存活時不收取、不收帳，wrapper 結束後收取一次（§14.6 m3-wp10-r7 (e)）；無可用 terminal 時兩種退出列（`tree_exited`／`runtime_instance_changed`）皆合成 `ProcessCrash`（astra r2-9；astra threat-A 刪除 `manual_recovery` 列）。builder job 收取前，Core 把 daemon 在其 runtime 目錄寫下的 `unregistered-worktrees.json`（隔離前的未登記 worktree 觀測，§10.3、§10.4）併入 `workspace_check.worktrees_after` 後才交 `job_result_from_terminal`（以合併後的 `TerminalRecord` 副本，不改 terminal.json；純函式不變；astra threat-A 6）。
 9. **真實 job 結果回寫可用性**（§8.5）。
 10. **worktree 清理決策**（§10.2；同樣涵蓋已結案 claim 的 worktree）。
 11. 原子寫 `<state_dir>/core-tick.json`（`TickStatsView`；B-CAP）；tick 耗時 > 5 s 連續 3 次 → doctor `TickSlow`。
@@ -2812,7 +2816,7 @@ Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度�
 
 model 名稱比對（`c5_model_matches`）：觀測名與選定名**全等**，或 `(選定名, 觀測名)` 命中命令表 `model_aliases` 才算相等；其餘一律 mismatch，不做前綴、大小寫或日期後綴的模糊比對。adapter 在 `collect()` 中以別名表把觀測名正規化為選定名後才填 `observed_agent_model`；別名表為資料，屬技術事實（由 WP8 以已安裝 CLI 的實際輸出查明，查不到則留空、帶日期後綴的觀測名一律 mismatch），允許使用哪些 model 才是 owner 政策（§14.5）。
 
-**實際 model 的可信來源**（astra r1-7；編排者暫定）：`observed_agent_model` 只能來自 harness 原生協定中的可信欄位——wrapper 擷取到 runtime 目錄（job 不可替換）的 `stdout.log` 中、由 harness CLI 本身輸出的結構化事件（例：`codex exec --json` 的事件流、`claude -p --output-format json` 的結果物件、`agy -p --output-format json`），位置由命令表 `identity_pointer` 指定；**不得**取自 LLM 可控的語意 payload（job HOME 的 `payload.json` 或 payload 內任何 model 欄）。不可觀測 → §7.4.1 第 9 列 ContractViolation。各 harness 的 `identity_pointer` 是技術事實，由 WP8 以已安裝 CLI 查明（不是 owner 輸入），WP8 驗收附查明證據（命令、版本、輸出樣本片段，帳號識別遮蔽）。殘餘：agent 執行的工具命令若能寫入 harness 自己的 stdout fd 而偽造頂層協定事件，屬 harness 的協定隔離問題，M3 以「只解析協定層欄位、忽略訊息內文」縮小，不宣稱完全防偽。
+**實際 model 的可信來源**（astra r1-7；編排者暫定）：`observed_agent_model` 只能來自 harness 原生協定中的可信欄位——wrapper 擷取到 runtime 目錄（job 不可替換）的 `stdout.log` 中、由 harness CLI 本身輸出的結構化事件（例：codex 的 rollout 檔（經 stdout 的 `thread.started.thread_id` 連結）、claude `stream-json` 的 `assistant` 事件、agy `-p --output-format json` 的結果物件；codex 與 claude 的具體位置見 §8.2。C5 放寬：codex 身分來源為 harness 寫入的 rollout 檔而非 stdout，待 owner 覆核，§14.6 m3-wp8-r1-rulings (a)、m3-wp8-merge 後續 (2)），位置由命令表 `identity_pointer` 指定；**不得**取自 LLM 可控的語意 payload（job HOME 的 `payload.json` 或 payload 內任何 model 欄）。不可觀測 → §7.4.1 第 9 列 ContractViolation。各 harness 的 `identity_pointer` 是技術事實，由 WP8 以已安裝 CLI 查明（不是 owner 輸入），WP8 驗收附查明證據（命令、版本、輸出樣本片段，帳號識別遮蔽）。殘餘：agent 執行的工具命令若能寫入 harness 自己的 stdout fd 而偽造頂層協定事件，屬 harness 的協定隔離問題，M3 以「只解析協定層欄位、忽略訊息內文」縮小，不宣稱完全防偽。
 
 ModelMismatch 與 ContractViolation 的分界（Q-28）：harness 在**產出任何 candidate／evidence 前**明確拒絕或回報無法使用指定 model → `ModelUnavailable` → Reassign；**有產出**而實際 model ≠ 選定 → C5 contract violation。adapter 不直接產生 `FailureClass::ModelMismatch`（保留 M1 表，不翻案）。
 
@@ -2869,7 +2873,7 @@ gate job（`LaunchKind::Gate`）：不呼叫任何 harness、沒有 model 產出
 | F-G3 `s8_2_gate_job_runs_command_without_harness` | gate stage launch（一案無 `runner=`、一案 `runner=worktree-exec`）：前者 argv 為 shell＋gate 命令、後者由 runner 以 toolchain python3（`-B`＋受信任 bootstrap，一般執行並記錄宣告 package 的載入位置）啟動 worktree 內 tracked 腳本；fake harness 執行計數為 0；evidence verdict 依 exit；`agent_model == AgentModel::local_gate()` | 呼叫 agent harness | 兩平台 |
 
 ### 7.10 git 操作接線（Resync、CreateCandidateRef、DeleteBranch、FormShipCandidate）
-- Core 處置 `GitOperation` intent：`insert_git_operation` → `GitOperationPort::execute`（thala-git）→ `record_git_operation_result`；`OutcomeUnknown` → 下一 tick 依 M1 reconcile 規則對帳，不重送。git 操作在交易外執行（交易內不得 spawn）。
+- Core 處置 `GitOperation` intent：`insert_git_operation` → `GitOperationPort::execute`（thala-git）→ `record_git_operation_result`；`OutcomeUnknown` → 下一 tick 依 M1 reconcile 規則對帳，不重送。每 tick 對帳未完成的 git 操作（有 intent 無結果，或 `OutcomeUnknown`）：依 M1 reconcile 規則核對實際 ref／commit／tree 與請求，補寫 Succeeded 或 Failed 與相關 facts，不得直接重送（§14.6 m3-wp10-r7 (c)）。`record_git_operation_result` 對成功的 `CreateCandidateRef` 同交易插入 `candidate_refs`（created_by 為該操作，比照 Resync；既有「操作成功但缺登記」由對帳補登，冪等；§14.6 m3-wp10-r7 (a)）。git 操作在交易外執行（交易內不得 spawn）。
 - Resync（m2 §13.3 L1655；m2-adv-08；§14.6 m3-wp4-resync-child）：子代 id 必須是 M1 身分（`Digest(claim, tree, base)`，`Candidate::new`），而 tree 在執行前未知，故 Core 在 intent 時先以 thala-git 的唯讀 `resync_preview(source_commit, new_base)` 取得子代 tree、work_diff 與所用的 merge base（`git merge-base --all <source_commit> <new_base>` 必須恰好一個，否則不可 Resync；`git merge-tree --write-tree <new_base> <source_commit>`，git ≥ 2.38、不帶 `--merge-base`；只寫 tree 物件、不動 ref 與工作樹；衝突 → 不發 Resync，依 M2 衝突規則處理），且 **preview 回報的 merge base 必須等於 candidate 身分的 base**，不等即依保守規則不發 Resync、依 M2 規則處理（可能原因：目標分支被改寫，或目標已含 candidate 的部分提交；相等也不代表目標未改寫，只代表三方合併以 candidate base 為基準；astra WP5 第 3 輪），再以 `Candidate::new` 算出子代 id，寫入 `child_candidate` 與 `expected_result = ResultTree(tree)`；thala-git `execute(Resync)` 以同一函式（同樣的 merge-base 檢查與 merge-tree 命令，不以直接 parent 代替 merge base）產生 commit，tree 與 `expected_result` 不符 → Failed（不建 ref），相符 → 同一次 `execute` 內以 CAS 建立 `refs/thala/candidates/<claim>/<child>`（ref 建立失敗 → 整個操作 Failed，不留無 ref 的子代；重試時既有 ref 指向同一 commit 則沿用）；store `record_git_operation_result` 以 receipt 建子代 Candidate，驗證其 id 等於請求的 `child_candidate`（不符 → 交易拒絕、`InvalidData`），同交易寫子代與 `candidate_refs`（§5.3 放寬的 insert guard）。測試 `m2_adv_08_resync_child_ref_written_in_same_operation`（gc 後讀回）。
 - Merge（Q-16；astra r1-Y1，編排者暫定）：**不在 M3**。本機受保護 ref update、`MergeReceipt` 保存與 live `reconcile_merge`（V8）延至 M4（L2152「live merge queue CAS、V8 actual tree reconcile」）；M3 的 `Merge` 仍回 `Failed{ProviderRejected{code:"m2-not-implemented"}}`，`git_unimplemented_operations_are_rejected_not_unknown` 不改。推導走到 Merge 的 claim 依 M1／M2 規則呈現（下一步非空），M3 的端到端 claim 以 `thala cancel` 結案。
 - `CreatePullRequest`／`CloseIssue`／`Archive`：仍回 `Failed{ProviderRejected{code:"m2-not-implemented"}}`（Q-16、Q-37）。Archive 的子代 ref（m2-adv-08 後半）隨 Archive live 再推。
@@ -2889,11 +2893,11 @@ gate job（`LaunchKind::Gate`）：不呼叫任何 harness、沒有 model 產出
 
 | harness | 執行檔（可注入 env） | Version（樣本） | LoginStatus（樣本） | FreeQuota | `models`（宣告清單，owner 10-08 裁決） | identity_pointer | skill 交付／usage 回報 | credential_files | dispatch_enabled |
 |---|---|---|---|---|---|---|---|---|---|
-| codex | `THALA_CODEX_BIN`（預設 `codex`） | `["--version"]`（`codex-cli 0.161.0`） | `["login","status"]`（純文字 `Logged in using ChatGPT` → LoggedIn；未登入樣本由 WP8 以 temp HOME 取得） | 無命令 → `quota_readable=false` → `AvailableQuotaUnknown`（§17.2） | `gpt-6-luna`（builder，effort xhigh）、`gpt-6-astra`（對抗審查） | WP8 查明（`codex exec --json` 事件流中的 model 欄） | WP8 查明；未查明 → `Unknown`／`false`（有 required skill 的 stage 不合格） | `.codex/auth.json`（相對 `credential_source_home`；owner 裁決 2026-10-10） | true |
-| claude | `THALA_CLAUDE_BIN`（預設 `claude`） | `["--version"]`（`2.1.296 (Claude Code)`） | `["auth","status"]`（JSON；adapter 只取 `loggedIn`、`authMethod`、`subscriptionType`，其餘欄忽略） | 無命令（只有互動 session 內的 `/usage`，不可用）→ 同上 | `claude-haiku-5-5`（builder）、`claude-sonnet-5-5`（reviewer） | WP8 查明（`-p --output-format json` 結果物件中的 model 欄） | 同上 | `.claude/.credentials.json`（owner 裁決 2026-10-10；只在 OS keychain 時以指向取代複製並記 doctor `CredentialNotCopied`，§9.4） | true |
+| codex | `THALA_CODEX_BIN`（預設 `codex`） | `["--version"]`（`codex-cli 0.161.0`） | `["login","status"]`（純文字 `Logged in using ChatGPT` → LoggedIn；未登入樣本由 WP8 以 temp HOME 取得） | 無命令 → `quota_readable=false` → `AvailableQuotaUnknown`（§17.2） | `gpt-6-luna`（builder，effort xhigh）、`gpt-6-astra`（對抗審查） | `codex-rollout:turn_context.payload.model`：經 stdout 的 `thread.started.thread_id` 連結 job HOME 下 `CODEX_HOME`（預設 `<job HOME>/.codex`）的 `sessions/YYYY/MM/DD/rollout-*-<thread_id>.jsonl`；所有 `turn_context` 紀錄的 `payload.model` 必須一致，缺檔、多檔或不一致即不可觀測（§14.6 m3-wp8-r1-rulings (a)） | WP8 查明；未查明 → `Unknown`／`false`（有 required skill 的 stage 不合格） | `.codex/auth.json`（相對 `credential_source_home`；owner 裁決 2026-10-10） | true |
+| claude | `THALA_CLAUDE_BIN`（預設 `claude`） | `["--version"]`（`2.1.296 (Claude Code)`） | `["auth","status"]`（JSON；adapter 只取 `loggedIn`、`authMethod`、`subscriptionType`，其餘欄忽略） | 無命令（只有互動 session 內的 `/usage`，不可用）→ 同上 | `claude-haiku-5-5`（builder）、`claude-sonnet-5-5`（reviewer） | `assistant:/message/model`：`stream-json` 主迴圈 `assistant` 事件（無 `parent_tool_use_id`）的 `message.model`，全部一致才採用；`system/init.model` 只作設定值對照（§14.6 m3-wp8-r1-rulings (b)） | 同上 | `.claude/.credentials.json`（owner 裁決 2026-10-10；只在 OS keychain 時以指向取代複製並記 doctor `CredentialNotCopied`，§9.4） | true |
 | agy | `THALA_AGY_BIN`（預設 `agy`） | `["--version"]`（`1.3.2`） | 無命令（`--help` 未列）→ `LoginState::Unknown`（計畫 §17.2：視同可用並標「登入未知」） | 無命令 → 同上 | 不宣告（M3 不派工） | 未定 | 未定 | 無（不派工） | **false**：M3 只 discover、不派工（owner 裁決 2026-10-10，§14.5） |
 
-非互動執行（`launch_argv` 範本的技術事實，WP8 定稿）：codex `exec … -m {model} --json`；claude `-p --model {model} --output-format json`；agy `-p --model {model} --output-format json`。付費旗標／子命令黑名單（§8.2 規則 (4)）：codex `exec`、`e`、`review`；claude `-p`、`--print`、`--prompt`；agy `-p`、`--print`、`--prompt`（agy `models` 列舉需連線且不屬 L1014 四種免費訊號，不使用，§0.5-23）。
+非互動執行（`launch_argv` 範本，WP8 定稿；§14.6 m3-wp8-r4-rulings (a)(b)）：codex `exec --json -m {model} --skip-git-repo-check -`；claude `-p --model {model} --output-format stream-json --verbose`（兩者 prompt 一律經 stdin 交付，`-` 或未給 prompt 參數時從 stdin 讀；prompt 不進 argv）；agy `-p --model {model} --output-format json`（M3 不派工）。`{prompt}` 佔位符展開為 prompt 檔的絕對路徑（不讀內容）；`dispatch_enabled` 為 true 的出貨表不得含 `{prompt}`，載入時靜態檢查並由 F-Z3 覆蓋。付費旗標／子命令黑名單（§8.2 規則 (4)）：codex `exec`、`e`、`review`；claude `-p`、`--print`、`--prompt`；agy `-p`、`--print`、`--prompt`（agy `models` 列舉需連線且不屬 L1014 四種免費訊號，不使用，§0.5-23）。
 
 規則（fail-closed、不猜）：
 - 執行檔不存在 → `cli_present=false`，其餘欄 unknown／空 → `decide_availability` = `UnavailableDoctor`。
@@ -2954,7 +2958,7 @@ harvest 得到下列結果時，Core 同交易寫新 snapshot（`quota_after_job
 
 | fixture | 輸入 | 期望 | 反例 | 平台 |
 |---|---|---|---|---|
-| F-R5 `s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch` | codex fake 的 LoginStatus 與 FreeQuota 命令 sleep 60 s（timeout 10 s）；同時 claim A（codex）需要 launch 前重讀、claim B（claude）有 Ready job、claim C 執行中；期間 `thala status`、`thala cancel C` | status 在 `status_budget`（測試參數，預設 2 s）內回 durable snapshot 並標 codex 鮮度；C 的取消在下一輪 daemon 迴圈完成；B 在 codex 命令逾時前已 launch；A 待重讀逾時（記不可讀 → AvailableQuotaUnknown）後才 launch；daemon 迴圈間隔不超過 `tick_gap_budget` | status、cancel 或 B 的 launch 等待 codex 的 timeout | 兩平台 |
+| F-R5 `s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch` | codex fake 表內定義的全部免費命令（codex 表無 FreeQuota 命令；LoginStatus 為其一，§14.6 m3-wp13-r1 (a)）sleep 60 s（timeout 10 s）；同時 claim A（codex）需要 launch 前重讀、claim B（claude）有 Ready job、claim C 執行中；期間 `thala status`、`thala cancel C` | status 在 `status_budget`（測試參數，預設 2 s）內回 durable snapshot 並標 codex 鮮度；C 的取消在下一輪 daemon 迴圈完成；B 在 codex 命令逾時前已 launch；A 待重讀逾時（記不可讀 → AvailableQuotaUnknown）後才 launch；daemon 迴圈間隔不超過 `tick_gap_budget` | status、cancel 或 B 的 launch 等待 codex 的 timeout | 兩平台 |
 
 ---
 
@@ -3042,7 +3046,7 @@ harvest 得到下列結果時，Core 同交易寫新 snapshot（`quota_after_job
 
 ### 10.1 兩階段登記（§17F.2 L1677–1683；m2 §13.3 L1653）
 1. daemon launch 前：`worktree_intent_for(job, stage, claim, ship_candidate, worktree_root)`（**五參數**；§13.6）→ `insert_worktree_intent`（寫 `intended`）。〔`CrashPoint::WorktreeAfterIntent`（K1）〕
-2. `git worktree add`：builder → `--detach <path> <candidate base>`（builder 在此 detached HEAD 上提交；不得寫共用 ref、不得另開 worktree。收取時經 §10.4 檢查後由 Core 以 `update_ref_cas` 為其 HEAD commit 建立／更新 `refs/heads/thala/<claim>/<stage>/<attempt>`，再經 `CandidateChecks` 接受（§7.4.4），之後 `DeleteBranch` 照舊；owner 裁決 A 撤回 astra r2-3 的 Core 代為形成 commit）；唯讀（CurrentCandidate 輸入）→ `--detach <path> <candidate commit>`；ShipCandidate 輸入 → `--detach <path> <temp_ref>`。〔`CrashPoint::WorktreeAfterAdd`（K2）〕
+2. `git worktree add`：builder → `--detach <path> <candidate base>`（builder 在此 detached HEAD 上提交；不得寫共用 ref、不得另開 worktree。收取時經 §10.4 檢查後由 Core 以 `update_ref_cas` 為其 HEAD commit 建立／更新 `refs/heads/thala/<claim>/<stage>/<attempt>`，再經 `CandidateChecks` 接受（§7.4.4），之後 `DeleteBranch` 照舊；owner 裁決 A 撤回 astra r2-3 的 Core 代為形成 commit）；CurrentCandidate 輸入 → 以 thala-git 唯讀解析該 candidate 的 live ref（`candidate_refs`）取得 commit 後 `--detach <path> <commit>`；解析失敗或無 live ref → 不 launch、doctor `WorktreeAddFailed`（detail 寫明 candidate ref 無法解析；§14.6 m3-wp12b-r6 (a)；gate／reviewer 工作樹不唯讀，見 §14.5 第 6 項）；ShipCandidate 輸入 → `--detach <path> <temp_ref>`。〔`CrashPoint::WorktreeAfterAdd`（K2）〕
 3. `append_worktree_event(Created)`。UID 分離模式的擁有權（§6.9.4 第 3 點；owner 裁決 A 撤回 astra r2-2／r2-3 的唯讀布局）：工作樹檔案與該 worktree 的 git 私有目錄 `.git/worktrees/<id>/`（HEAD、index、logs）一律 chown 給 job UID（builder 可提交、gate／reviewer 可寫工作樹；改動由收取時的 tracked 比對與 E7 檢查發現）；共用 `refs/`、`packed-refs`、`worktrees/` 目錄本身、config、hooks、info 仍屬 Core UID；之後 thala 端對它的 git 呼叫一律帶 §6.9.4 的 `safe.directory`／hooksPath 參數（git ≥ 2.35.2 對擁有者 ≠ euid 的 repo 報 dubious ownership）。daemon 以 root 執行 `git worktree add` 時同樣帶這些參數（CI 以 sudo 跑時 `SUDO_UID` 會遮蔽此問題，測試須清除 `SUDO_UID`，F-U8）。
 4. **`git worktree add` 非 crash 失敗**（G12）：Created 前不可寫 `CleanupFailed`（M2 狀態機），故 intent 保留；目錄若部分存在 → 搬隔離目錄；`record_launch_refusals`（hint `launch_refused`）、`Diagnostic::ResourcePolicy`（既有變體，對外字串「worktree 建立失敗」）、doctor `WorktreeAddFailed`；job 列維持 Ready（不合成假結果、不新增 `BlockedReason` 變體）；daemon 下一輪重試補完同一 intent（K1 規則，同一 attempt 不能再登記第二個 intent，m2 `worktrees` UNIQUE(job_id, attempt)），連續 3 次失敗後停止重試並維持 doctor，主 agent 可 `thala cancel`。
 
@@ -3057,13 +3061,13 @@ Core 以 `load_claim_facts_with_runtime` 載 facts → `worktree_condition_with_
 - (3) 依 m2-adv-07：已接受 candidate → 必有未回收的 candidate ref；無 accepted candidate 的產出 → `CandidateNotRetained`；唯讀 job 恆 true。
 - (4) 無 current job 的 candidate／ship 輸入（含 ship source）與 child ChildOutput 指向該 job 產出。
 
-刪除序列：`worktree_cleanup == Delete` → 確認 `CreateCandidateRef` 結果已寫回（trigger `worktree_events_deleted_requires_preserved` 強制）〔K9：ref 已寫回、deleted 事件前〕→ `append_worktree_event(Deleted)`（同交易 `deleted_seq`）〔K10：deleted 事件後、remove 前〕→ `git worktree remove --force <path>` → builder 分支 `DeleteBranch`（CAS）。remove 失敗 → **保留 M2 狀態機**（Deleted 之後不得再寫 `CleanupFailed` 事件，`crates/thala-domain/src/worktree.rs:104` 只允許 `has_created && !has_deleted`）：`record_worktree_cleanup_failed` 只寫獨立的清理觀測表 `worktree_cleanup_failures`（每次嘗試一列，§5.2）＋doctor `WorktreeCleanupFailed`（L1705）；`Deleted` 事件本身就是 durable 刪除意圖，daemon 每輪與重啟後依 §10.3 第 3 步重試（astra r1-16，編排者暫定）。property `s17f_4_condition_with_exit_matches_m2_on_234`（(2)(3)(4) 與 `worktree_condition` 逐欄相同；`exited_process_trees` 空時整體相同）；store 測試 `s17f_4_live_condition_one_from_daemon_exit_record`。
+刪除序列（由 daemon 的 `worktree_reconcile` 執行；Core 只對 builder 分支發 `DeleteBranch`，§14.6 m3-wp12b-r1 (5)）：`worktree_cleanup == Delete` → 確認 `CreateCandidateRef` 結果已寫回（trigger `worktree_events_deleted_requires_preserved` 強制）〔K9：ref 已寫回、deleted 事件前〕→ `append_worktree_event(Deleted)`（同交易 `deleted_seq`）〔K10：deleted 事件後、remove 前〕→ `git worktree remove --force <path>` → builder 分支 `DeleteBranch`（CAS）。remove 失敗 → **保留 M2 狀態機**（Deleted 之後不得再寫 `CleanupFailed` 事件，`crates/thala-domain/src/worktree.rs:104` 只允許 `has_created && !has_deleted`）：`record_worktree_cleanup_failed` 只寫獨立的清理觀測表 `worktree_cleanup_failures`（每次嘗試一列，§5.2）；doctor `WorktreeCleanupFailed`（L1705）由 daemon 的 `worktree_reconcile` 寫入 `daemon-doctor.json` 快照（目錄於 remove 失敗後仍存在時列出，remove 成功即不再列出；`worktree_cleanup_failures` 只作嘗試歷史，§14.6 m3-wp12b-r1 (4)）；`Deleted` 事件本身就是 durable 刪除意圖，daemon 每輪與重啟後依 §10.3 第 3 步重試（astra r1-16，編排者暫定）。property `s17f_4_condition_with_exit_matches_m2_on_234`（(2)(3)(4) 與 `worktree_condition` 逐欄相同；`exited_process_trees` 空時整體相同）；store 測試 `s17f_4_live_condition_one_from_daemon_exit_record`。
 
 ### 10.3 啟動對帳與 prune（§17F.4 L1697、L1703）
 daemon 啟動與每輪 `worktree_reconcile`（自動處理的管理範圍只有 `RuntimePaths.worktree_root` 之下；astra threat-A 5）：
 1. 盤點：`git worktree list --porcelain -z` ∪ `worktree_root` 目錄掃描 vs SQLite 登記；每筆以 canonicalize 後的路徑經 `path_within` 分三類：(a) **主 checkout**（`DaemonConfig.repo_dir`，即 `worktree list` 的主 worktree）——永遠不動、不列為孤兒、不回報；(b) **管理範圍外**（不在 `worktree_root` 之下且不在 SQLite 登記中；含 daemon 啟動前就存在的使用者 worktree，以及之後在範圍外新開者）——不搬、不刪、不 prune、不改其 metadata，只以 doctor `WorktreeKept`（detail「管理範圍外的 worktree，未處理」）回報、不計入 `orphan_worktrees`；在 builder job 執行窗內新出現者另由 §10.4 的收取時比對判 E7；(c) **管理範圍內**（`worktree_root` 之下）——依第 2～5 步處理。
 2. 每個 intent：`classify_directory` → 補 Created；**目錄不存在時先依 K1 規則補做 `git worktree add`**，失敗才採用回收（Deleted）結論（m2 domain 函式不改，daemon 層先補完，§13.6）。
-3. Deleted 但目錄仍在（K10 後 crash，或先前 remove 失敗）→ 重做 `git worktree remove`；失敗再記一列 `worktree_cleanup_failures`，成功後 doctor 不再列出。
+3. Deleted 但目錄仍在（K10 後 crash，或先前 remove 失敗）→ 重做 `git worktree remove`；失敗再記一列 `worktree_cleanup_failures`，成功後 doctor 不再列出（doctor 項目來自 daemon 的快照，§10.2；§14.6 m3-wp12b-r1 (4)）。
 4. 管理範圍內、無 intent 的目錄或 worktree（孤兒；例：builder 以 `git worktree add ../x` 在 `worktree_root` 下另開）→ **先持久化證據再搬**（astra threat-A 6）：對每個執行中的 builder job（launched、`terminal_collected=0`、runtime 目錄尚無 terminal.json，且該路徑不在其 `launch.json` 的 `worktrees_before`）以 tmp＋fsync＋rename 追加寫 `<runtime_dir>/unregistered-worktrees.json`（觀測到的路徑與 unix 時間）；全部寫入成功後才搬到 `<isolation_root>/<unix>-<basename>/`、`classify_worktree_directory` 寫 `worktree_not_registered` hint、doctor `WorktreeIsolated`；**不刪**。任一寫入失敗 → 本輪不搬、不 prune（下一輪重試），使證據永遠先於移除持久化；Core 收取時併入（§7.1 第 8 步、§10.4）。
 5. `git worktree prune`（清失效 metadata）只在 `worktree list` 標為 prunable 的每一筆都位於 `worktree_root` 之下時執行（`git worktree prune` 無路徑篩選，範圍外有 prunable 紀錄時執行會改動使用者的 worktree metadata）；否則本輪不 prune、doctor 列出（「管理範圍外有可清除的 worktree 紀錄，未執行 prune」）；prune 失敗 → doctor。
 
@@ -3081,7 +3085,7 @@ daemon 啟動與每輪 `worktree_reconcile`（自動處理的管理範圍只有 
 - builder job 且（`check.head_branch != check.registered_branch`，或 `check.head_commit` 為 None，或 `!check.head_descends_from_launch`）→ `BranchMutation`（builder 以 detached HEAD checkout，`registered_branch` 為 None；收取時 HEAD 指向任何 branch、或 detached 到不是 launch commit 本身或其後代的 commit 即違規；在 detached HEAD 上的提交是預期行為，owner 裁決 A）。
 - `check.worktrees_after − launch.worktrees_before` 含任何不在 `registered_worktrees`（Core 收取時由 SQLite 登記集合傳入）的路徑 → `BranchMutation`；其中 `check.worktrees_after` 是 wrapper 量測值與 daemon 隔離前寫入該 job runtime 目錄的 `unregistered-worktrees.json` 的聯集（Core 合併後才交純函式，§7.1 第 8 步；astra threat-A 6：daemon 先隔離並 prune 時，wrapper 的量測已看不到該 worktree，證據由觀測檔保存）；同一 repo 有重疊執行窗的多個 builder job 時，全部標記（fail-closed；Q-34）。
 - `check.seed_digests_after != launch.seed_digests` → `InputMutation`（seed 範圍含 seed／control metadata 檔，以及共用 `.git` 的 `config`、`hooks/`、`info/` 三處，§6.9.4 第 3 點）。
-- 越過 allowed mutation scope 沿 M2 `CandidateChecks.within_allowed_scope`（candidate 接受時檢查），不重做。
+- 越過 allowed mutation scope 沿 M2 `CandidateChecks.within_allowed_scope`（candidate 接受時檢查），不重做。M3 的 `Spec.scope` 是給 agent 的自然語言指示、不做機械判定：Core 建 candidate 時 `within_allowed_scope` 恆為 true，範圍保證來自收取時的既有檢查（HEAD 承接、E7 收取時一致、lineage、branch 規則）與 gate／reviewer stage；細粒度機械判定列為 M4 已知限制（§14.6 m3-wp10-r1 (a)）。
 - 未登記 worktree 目錄同時依 §10.3 第 4 步搬隔離目錄（只限 `worktree_root` 之下，且先把觀測寫入執行中 builder job 的 runtime 目錄再搬；範圍外者不搬、只回報，E7 仍由收取時比對判定）。
 - recovery 依 M1：`BranchMutation`／`InputMutation` → Semantic（不重試同 attempt、不自動改派、不接受 candidate／evidence）。agent 輸出的 commit 不自動成為 accepted candidate（L1038）。
 - 觀測由 wrapper fork 的 Core UID 量測子程序在 tree 已空後以隔離 git＋plumbing 執行（`WorkspaceCheckFacts`；`head_descends_from_launch` 以 `merge-base --is-ancestor` 判定；§6.9.4），job 無法改寫觀測結果（UID 分離模式）。
@@ -3479,6 +3483,7 @@ M3 的 minimal C6 通過不等於 M4 的「C6 execution subset」（L2162，容�
 | 12 | （**條件式，只在 owner 對 Q-43 裁定採行時**）`crates/thala-domain/src/job.rs` `accept_job_result`（:278–284）與 0002 trigger `job_results_build_id_mismatch_is_history_only` | BuildId 判定限定 `outcome='completed'`（trigger 以 0004 DROP＋重建，只改 WHEN）；未裁定前不動，依 §7.4.1 末段的 M2 既有路徑（合成結果只在機械確認退出後產生，派工安全由 `stage_dispatch_holds` 保證，不依賴本列；astra threat-A 刪除 manual_recovery） | WP1／WP2（若採行） |
 | 13 | （astra r1-19；Q-29，編排者暫定）`crates/thala-domain/src/authorization.rs`（additive `AgentModel::local_gate()`）、`crates/thala-domain/src/next_step.rs` 選模段（agent＋model 選擇與 `resource_capacity_wait` 的呼叫點，`:4799` 附近；WP1 再 grep）、M1／M2 其他以 `allowed_agent_models` 驗 `job.agent_model` 的點 | 對「outputs 全為 `StageOutput::Evidence{gate}`」的 stage 以 `AgentModel::local_gate()` 產出 ReadyJob：不呼叫可用性判定、不查 quota、不檢查逐訂閱容量（全域容量照查）、`allowed_agent_models` 檢查對其例外；非 gate stage 逐值不變（回歸 property `s7_5_non_gate_stage_selection_unchanged`）；這是 §1.4「不改 M1 推導」的第二個例外；8 個 workflow identity hex 不變 | WP1 |
 | 14 | （編排者裁決 2026-10-10；§14.6 m3-wp1-budget-self）`crates/thala-domain/src/next_step.rs` 的 claim 預算判定呼叫點（`balance(budget, &facts.ledger).remaining` 檢查，`:3156` 附近；WP1 再 grep） | 判定 stage s 的預算時，排除 s 自己 current 且 state=Ready 的列所持 `job.reservation` 的整條帳目；其他 stage 的 pending Ready 與所有 Launched 照計；無 current Ready 列時逐值不變（M2 全部既有情境）；新增 property `s7_2_budget_self_reservation_not_double_counted`（budget＝1、自身 Reserve＝1 仍推出同綁定 ReadyJob；另一 stage 被該預留擋成 BudgetExhausted）；§1.4 第三個例外 | WP1 |
+| 15 | （編排者裁決，§14.6 m3-wp10-r6-rulings (a)(b)；屬 M1／M2 推導缺陷修正）`crates/thala-domain/src/next_step.rs`（builder 產出者規則的加法式判定，與 `CandidateNotRetained` 計入 retry 的計數）；對應 domain 測試 | 只在 SatisfyUntilDone／CrossValidation、無 current candidate、有 Missing 驗收標準時以 builder 為產出者（不另派 gate／review）；`CandidateNotRetained` 計為該 builder stage 的一次失敗並計入 retry（達 retry_limit 依既有規則 RetryExhausted）；M1／M2 既有 fixture 期望不改（改變即回報 spec_gap） | WP10 |
 
 ### 13.3 工作包表（16 包；astra r1-Y1 刪除 WP14 走查）
 
@@ -3515,6 +3520,7 @@ WP0 前：Q-20（crate 切法）、Q-21（不引入 Tokio）、Q-25（unsafe 策
 - `naming.rs` 對 `JobSkillUsage` 的 SQLite 位置標註（snapshots(kind='skill_list')）與實際（job_results.used_skills_json）不一致（§9.6）。
 - M1 `next_step.rs` 的 `latest_stage_failure`（:4127 起）與 Blocked 類失敗過濾（:2999–3003）不讀 `BlockedResolved`：任何 recovery 為 Blocked 的失敗一旦是該 stage 最新結果，回答 `ResolveBlocked` 後仍無法繼續（astra r2-9）。M3 已不再合成 Blocked 類失敗（§6.7.2），但 harness 回報的真實 `ExecutorConfig`／`Auth` 等仍受此限；是否在 M1 補「綁定 stage／JobRef 的恢復決定解除失敗過濾」屬 M1 規則變更，請編排者交 owner（不由 M3 自授權）。
 - 範圍筆記附錄 A 對 `crates/thala-domain/src/job.rs` 的行號已過期約 +20，本規格以 2026-10-10 grep 為準，WP0 再 grep。
+- M1 §6.5 與 M2 §6.4（第 4 段 `find_producers`）的字面（builder 在 SatisfyUntilDone／CrossValidation 無 candidate 時以 Spec 輸入派出）與 §13.2 第 15 列的 builder 產出者規則不一致；M1／M2 規格文字的修改需 owner 同意，本輪未修改（§14.6 m3-wp10-r6-rulings (a)）。
 
 ---
 

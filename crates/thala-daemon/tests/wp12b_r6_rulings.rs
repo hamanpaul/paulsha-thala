@@ -1,0 +1,646 @@
+#![cfg(feature = "test-support")]
+// m3-wp12b-r6-rulings，WP7 後續修正（(a) 與 (b)；(d) 的 fixture 時戳改在各測試檔）。
+// (a) 以 CurrentCandidate 為輸入的 job，worktree 以 candidate 自己的 commit 建立（--detach <commit>），
+//     驗證比對該 commit。candidate 的 live ref 在 store 或 Git 中無法解析時，job 維持 Ready，寫 doctor
+//     WorktreeAddFailed（detail 寫明 candidate ref 無法解析），不 spawn。
+// (b) daemon 的 rediscovery 對所有 launched job（含已由 Core 收取者）且尚無退出列者，於 process tree
+//     確認退出後寫 tree_exited 退出列，且只寫一次。
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Child;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+use thala_domain::candidate::CandidateRefRecord;
+use thala_domain::git_operation::{
+    ExpectedResult, GitOperation, GitOperationKind, GitOperationResult,
+};
+use thala_domain::ids::{
+    BudgetId, CandidateId, CommitId, JobId, LedgerEntryId, OperationId, ReservationId, Seq, TreeId,
+};
+use thala_domain::job::{InputManifest, Job, JobIsolation, JobRef, JobState};
+use thala_domain::persona::Persona;
+use thala_domain::projection::{DoctorEntry, DoctorKind};
+use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+use thala_git::cli::GitCli;
+use thala_testkit::builders::ClaimFactsBuilder;
+
+/// 測試用 discovery 快照：盤點時戳取「現在減 60 秒」（m3-wp12b-r6-rulings (d)）。
+fn discovery_observed_a_minute_back() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(60)
+}
+
+fn git_stdout(git: &GitCli, args: &[&str]) -> String {
+    let output = git
+        .run_with_timeout(args.iter().copied(), Duration::from_secs(60))
+        .unwrap();
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn job_state(connection: &thala_store::connection::Connection, job: &Job) -> JobState {
+    thala_store::facts::load_jobs(connection, &job.claim)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.r#ref == job.r#ref)
+        .expect("the job row exists")
+        .state
+}
+
+/// Stops the wrappers a launch started. A wrapper that already exited is only reaped.
+struct RunningWrappers(Vec<Child>);
+
+impl Drop for RunningWrappers {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// 一個以 candidate 為輸入的 Ready reviewer job（stage `review`）。candidate 是 accepted build 的產物，
+/// 其 commit 是 repo tip 的子 commit（同一 tree、不同 commit），使 worktree HEAD 能區分 candidate 與 tip。
+struct CandidateFixture {
+    runtime: common::TestRuntime,
+    config: thala_daemon::config::DaemonConfig,
+    connection: thala_store::connection::Connection,
+    job: Job,
+    discovery: DiscoveryRecord,
+    worktree: PathBuf,
+    candidate_commit: CommitId,
+    tip: CommitId,
+}
+
+/// `store_ref`：candidate 的 live ref 是否登記在 store；`git_ref`：Git 中是否真的存在該 ref。
+fn candidate_reviewer_fixture(store_ref: bool, git_ref: bool) -> CandidateFixture {
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut config = common::daemon_config(&runtime).unwrap();
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let tip_text = git
+        .head_commit(&runtime.repo_dir)
+        .unwrap()
+        .unwrap()
+        .to_string();
+    let tree_text = git_stdout(&git, &["rev-parse", &format!("{tip_text}^{{tree}}")]);
+    let candidate_text = git_stdout(
+        &git,
+        &[
+            "commit-tree",
+            &tree_text,
+            "-p",
+            &tip_text,
+            "-m",
+            "m3-wp12b-r6 candidate",
+        ],
+    );
+    let tip = CommitId::from(tip_text.as_str());
+    let candidate_commit = CommitId::from(candidate_text.as_str());
+
+    let mut facts = ClaimFactsBuilder::new("claim-wp12b-r6-a")
+        .with_same_uid_opt_in(true)
+        .accepted_candidate(&tree_text, &tip_text)
+        .build();
+    let candidate: CandidateId = facts.candidates[0].id.clone();
+    let ref_name = format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate);
+    if git_ref {
+        assert!(git
+            .update_ref_cas(&ref_name, &candidate_commit, None)
+            .unwrap());
+    }
+    if store_ref {
+        let operation = OperationId::from("op-wp12b-r6-create-candidate-ref");
+        facts.git_operations.push(GitOperation {
+            id: operation.clone(),
+            claim: facts.claim.id.clone(),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(candidate_commit.clone()),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from(tree_text.as_str()))),
+            ship_candidate: None,
+            candidate: Some(candidate.clone()),
+            child_candidate: None,
+            requested_seq: Seq(facts.observed_seq.0 + 20),
+            result: Some(GitOperationResult::Succeeded {
+                receipt: None,
+                ship_candidate: None,
+                pr_number: None,
+                resync: None,
+                archive: None,
+                completed_seq: Seq(facts.observed_seq.0 + 21),
+            }),
+        });
+        facts.candidate_refs.push(CandidateRefRecord {
+            claim: facts.claim.id.clone(),
+            candidate: candidate.clone(),
+            ref_name,
+            created_by: operation,
+            recycled_by: None,
+            retain_until_unix: None,
+        });
+    }
+
+    let review = facts
+        .plan
+        .as_ref()
+        .unwrap()
+        .stages
+        .iter()
+        .find(|stage| stage.id.as_ref() == "review")
+        .cloned()
+        .unwrap();
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .cloned()
+        .unwrap();
+    let skill_list = match facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .map(|s| &s.body)
+    {
+        Some(SnapshotBody::SkillList(list)) => list.clone(),
+        _ => panic!("the fixture carries a skill list"),
+    };
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: discovery_observed_a_minute_back(),
+        login_failure_valid_until_unix: None,
+    };
+    facts.merge_queue.current_tip = tip.clone();
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            facts.observed_seq,
+            SnapshotBody::AgentCapability {
+                available: vec![model.clone()],
+                discovered: vec![discovery.clone()],
+            },
+        )
+        .unwrap(),
+    );
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from("job-wp12b-r6-review"),
+            attempt: 1,
+        },
+        claim: facts.claim.id.clone(),
+        stage: review.id.clone(),
+        persona: Persona::Reviewer,
+        agent_model: model,
+        shell: common::platform_shell(),
+        stage_contract_digest: review.contract_digest(),
+        input: InputManifest {
+            skill_list_digest: skill_list.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(candidate),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from("reservation-wp12b-r6-review"),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let budget = Budget::new(
+        BudgetId::from("budget-wp12b-r6-review"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(4),
+    )
+    .unwrap();
+    facts.budgets.push(budget.clone());
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("ledger-wp12b-r6-review-estimate"),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("ledger-wp12b-r6-review-reserve"),
+            budget: budget.id,
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 2),
+        },
+    ]);
+    facts.jobs.push(job.clone());
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+
+    let worktree = PathBuf::from(
+        thala_domain::worktree::worktree_intent_for(
+            &job.r#ref,
+            &review,
+            &job.claim,
+            None,
+            &config.paths.worktree_root,
+        )
+        .path,
+    );
+    CandidateFixture {
+        runtime,
+        config,
+        connection,
+        job,
+        discovery,
+        worktree,
+        candidate_commit,
+        tip,
+    }
+}
+
+/// Runs one in-process launch pass for the fixture job; returns the wrapper spawns and the doctor entries.
+fn launch_candidate_job(fixture: &CandidateFixture) -> (usize, Vec<DoctorEntry>) {
+    let process_tree = common::launch::TestProcessTree::new();
+    let mut wrappers = RunningWrappers(Vec::new());
+    let mut doctor = Vec::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &fixture.config,
+        &fixture.connection,
+        "ri-wp12b-r6-a",
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, fixture.discovery.clone())]),
+        &mut doctor,
+        &mut wrappers.0,
+        &process_tree,
+    )
+    .unwrap();
+    (process_tree.spawn_count(), doctor)
+}
+
+#[test]
+fn m3_wp12b_r6_a_candidate_input_launches_at_candidate_commit() {
+    let fixture = candidate_reviewer_fixture(true, true);
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+
+    assert_eq!(
+        spawns, 1,
+        "a reviewer on a current candidate must launch; doctor: {doctor:?}"
+    );
+    assert!(
+        !doctor
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::WorktreeAddFailed),
+        "{doctor:?}"
+    );
+    assert!(matches!(
+        job_state(&fixture.connection, &fixture.job),
+        JobState::Launched(_)
+    ));
+    let head = GitCli::open(fixture.runtime.repo_dir.clone())
+        .unwrap()
+        .head_commit(&fixture.worktree)
+        .unwrap();
+    assert_eq!(
+        head,
+        Some(fixture.candidate_commit.clone()),
+        "the worktree must be detached at the candidate commit, not at the tip {}",
+        fixture.tip
+    );
+}
+
+#[test]
+fn m3_wp12b_r6_a_candidate_without_live_ref_is_doctor_and_not_launched() {
+    let fixture = candidate_reviewer_fixture(false, true);
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+
+    assert_eq!(spawns, 0, "an unresolvable candidate ref must not launch");
+    let entry = doctor
+        .iter()
+        .find(|entry| {
+            entry.kind == DoctorKind::WorktreeAddFailed
+                && entry.job.as_ref() == Some(&fixture.job.r#ref)
+        })
+        .unwrap_or_else(|| panic!("no WorktreeAddFailed entry: {doctor:?}"));
+    assert!(
+        entry.detail.contains("candidate ref 無法解析"),
+        "{}",
+        entry.detail
+    );
+    assert!(matches!(
+        job_state(&fixture.connection, &fixture.job),
+        JobState::Ready
+    ));
+    assert!(!fixture.worktree.exists(), "no worktree may be created");
+}
+
+#[test]
+fn m3_wp12b_r6_a_candidate_ref_missing_in_git_is_doctor_and_not_launched() {
+    let fixture = candidate_reviewer_fixture(true, false);
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+
+    assert_eq!(spawns, 0, "a candidate ref absent from Git must not launch");
+    let entry = doctor
+        .iter()
+        .find(|entry| {
+            entry.kind == DoctorKind::WorktreeAddFailed
+                && entry.job.as_ref() == Some(&fixture.job.r#ref)
+        })
+        .unwrap_or_else(|| panic!("no WorktreeAddFailed entry: {doctor:?}"));
+    assert!(
+        entry.detail.contains("candidate ref 無法解析") && entry.detail.contains("不存在"),
+        "{}",
+        entry.detail
+    );
+    assert!(matches!(
+        job_state(&fixture.connection, &fixture.job),
+        JobState::Ready
+    ));
+    assert!(!fixture.worktree.exists(), "no worktree may be created");
+}
+
+/// The process-tree exit row of one job: (reason, runtime_instance_id, observed_seq).
+#[cfg(unix)]
+fn exit_row(
+    connection: &thala_store::connection::Connection,
+    job: &JobRef,
+) -> Option<(String, String, i64)> {
+    use rusqlite::OptionalExtension;
+    connection
+        .query_row(
+            "SELECT reason, runtime_instance_id, observed_seq FROM process_tree_exits
+             WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.job.as_ref(), job.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn wait_for_ready(daemon: &mut Child, runtime: &common::TestRuntime) {
+    use std::{fs, path::Path, thread, time::Instant};
+    let path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // A SIGKILLed daemon leaves its ready file behind; only this child's file proves readiness.
+        let ready = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        if ready.is_some_and(|ready| ready["daemon_pid"] == daemon.id()) {
+            return;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!(
+                "daemon exited before ready ({status}): {}",
+                common::daemon::stderr_text(daemon)
+            );
+        }
+        assert!(Instant::now() < deadline, "daemon did not become ready");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+/// (b) 的 fixture：一個 launched job，其 process tree 已不存在、尚無退出列，並已由 Core 收取
+/// （`state = terminal`、`terminal_collected = 1`）。`with_runtime_json` 為假時，收取後 runtime.json 即被移除，
+/// 模擬 runtime 目錄已不可辨識的情形。
+#[cfg(unix)]
+struct CollectedLaunch {
+    runtime: common::TestRuntime,
+    config: thala_daemon::config::DaemonConfig,
+    connection: thala_store::connection::Connection,
+    job: Job,
+    instance_id: String,
+}
+
+#[cfg(unix)]
+fn collected_absent_launch(with_runtime_json: bool) -> CollectedLaunch {
+    use std::fs;
+    use thala_domain::job::{
+        LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeInstanceSource, RuntimeRecord,
+        TerminalRecord,
+    };
+
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp7-test",
+        1_800_000_000,
+    )
+    .unwrap();
+
+    // A launch whose process tree is already gone. Every identity field matches what the launch wrote,
+    // so the daemon accepts runtime.json and terminal.json as this job's own records.
+    const ABSENT_PID: u64 = 2_147_418_112;
+    let envelope = RuntimeEnvelope {
+        runtime_instance_id: instance.runtime_instance_id.clone(),
+        pid: ABSENT_PID,
+        process_start_time: 1,
+        process_group_id: ABSENT_PID,
+        nonce: "wp12b-r6-b-nonce".into(),
+    };
+    let runtime_dir = PathBuf::from(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .unwrap();
+    let mut launch: LaunchRecord = common::daemon::prompt_launch(&runtime, &scenario).unwrap();
+    launch.job = job.r#ref.clone();
+    launch.claim = job.claim.clone();
+    launch.stage = job.stage.clone();
+    launch.persona = job.persona;
+    launch.agent_model = job.agent_model.clone();
+    launch.stage_contract_digest = job.stage_contract_digest;
+    launch.input_manifest_digest = job.input.digest();
+    launch.skill_list_digest = job.input.skill_list_digest;
+    launch.runtime_instance_id = envelope.runtime_instance_id.clone();
+    launch.nonce = envelope.nonce.clone();
+    launch.isolation = JobIsolation::SameUidOptIn;
+    common::write_launch(&runtime_dir, &launch).unwrap();
+    let runtime_path = runtime_dir.join("runtime.json");
+    thala_daemon::envelope_io::write_json_atomic(
+        &runtime_path,
+        &RuntimeRecord {
+            format_version: 1,
+            job: job.r#ref.clone(),
+            envelope: envelope.clone(),
+            resolved_agent_model: job.agent_model.clone(),
+            process_tree: ProcessTreeRef::ProcessGroup {
+                pgid: envelope.process_group_id,
+            },
+            isolation: JobIsolation::SameUidOptIn,
+            launched_unix: 1_800_000_000,
+        },
+    )
+    .unwrap();
+    thala_daemon::envelope_io::write_json_atomic(
+        runtime_dir.join("terminal.json"),
+        &TerminalRecord {
+            format_version: 1,
+            job: job.r#ref.clone(),
+            runtime_instance_id: envelope.runtime_instance_id.clone(),
+            nonce: envelope.nonce.clone(),
+            exit_code: Some(0),
+            timed_out: false,
+            stragglers_killed: 0,
+            rate_limit_retry_after_secs: None,
+            observed_agent_model: None,
+            payload: None,
+            failure_markers: BTreeSet::new(),
+            used_skills: Vec::new(),
+            skill_usage_reported: false,
+            skills_after: Vec::new(),
+            build_location: None,
+            workspace_check: None,
+        },
+    )
+    .unwrap();
+    thala_store::write::launch_job(&connection, &job.r#ref, &envelope, 1_800_000_000).unwrap();
+    // Core collects the terminal first. Harvest reads runtime.json, so it is removed only afterwards.
+    common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    if !with_runtime_json {
+        fs::remove_file(&runtime_path).unwrap();
+    }
+    assert!(
+        exit_row(&connection, &job.r#ref).is_none(),
+        "the fixture starts without an exit row"
+    );
+    CollectedLaunch {
+        runtime,
+        config,
+        connection,
+        job,
+        instance_id: instance.runtime_instance_id,
+    }
+}
+
+#[cfg(unix)]
+fn spawn_daemon_for(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+) -> common::daemon::DaemonProcess {
+    common::daemon::DaemonProcess::new(
+        common::daemon::spawn_daemon_with_env(
+            runtime,
+            config,
+            &common::daemon::FAST_CORE_RESTART_ENV,
+        )
+        .unwrap(),
+    )
+}
+
+/// (b) 已收取的 launched job、process tree 已不存在、尚無退出列：daemon 跑一輪 rediscovery 後寫入
+/// tree_exited，之後的輪次不重複寫入。
+#[cfg(unix)]
+#[test]
+fn m3_wp12b_r6_b_collected_job_without_exit_row_gets_tree_exited_once() {
+    use std::{thread, time::Instant};
+
+    let CollectedLaunch {
+        runtime,
+        config,
+        connection,
+        job,
+        instance_id,
+    } = collected_absent_launch(true);
+    let mut daemon = spawn_daemon_for(&runtime, &config);
+    wait_for_ready(daemon.child(), &runtime);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        if let Some(row) = exit_row(&connection, &job.r#ref) {
+            break row;
+        }
+        assert!(
+            daemon.child().try_wait().unwrap().is_none(),
+            "daemon exited before recording the exit: {}",
+            common::daemon::stderr_text(daemon.child())
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the daemon did not record a tree exit for the collected job"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(first.0, "tree_exited");
+    assert_eq!(first.1, instance_id);
+
+    // Several more rounds run. The row must neither change nor be written again.
+    thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(
+        exit_row(&connection, &job.r#ref),
+        Some(first),
+        "a later round must not rewrite the exit row"
+    );
+    let rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert!(
+        daemon.child().try_wait().unwrap().is_none(),
+        "daemon exited: {}",
+        common::daemon::stderr_text(daemon.child())
+    );
+}
+
+/// (b) 已收取的 job 若 runtime.json 已不存在，daemon 略過它：沒有 process tree 可探測，不寫退出列，
+/// daemon 持續運作。
+#[cfg(unix)]
+#[test]
+fn m3_wp12b_r6_b_collected_job_without_runtime_json_is_skipped() {
+    use std::thread;
+
+    let CollectedLaunch {
+        runtime,
+        config,
+        connection,
+        job,
+        ..
+    } = collected_absent_launch(false);
+    let mut daemon = spawn_daemon_for(&runtime, &config);
+    wait_for_ready(daemon.child(), &runtime);
+
+    // The ready file is written after the startup rediscovery. The pause covers several later rounds.
+    thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(
+        exit_row(&connection, &job.r#ref),
+        None,
+        "a collected job without runtime.json must not get an exit row"
+    );
+    assert!(
+        daemon.child().try_wait().unwrap().is_none(),
+        "daemon exited: {}",
+        common::daemon::stderr_text(daemon.child())
+    );
+}

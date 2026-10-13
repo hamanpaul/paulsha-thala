@@ -641,6 +641,7 @@ fn launch_one_inner(
     ) {
         return Ok(());
     }
+    let mut resolved_checkout = None;
     if needs_worktree {
         let intent = thala_domain::worktree::worktree_intent_for(
             &job.r#ref,
@@ -661,6 +662,22 @@ fn launch_one_inner(
                 detail,
             });
             return Ok(());
+        }
+        // m3-wp12b-r6-rulings (a)：checkout 在建立任何 per-job 目錄之前解析。candidate ref 無法解析時與不安全
+        // 路徑相同處理：job 維持 Ready、不 spawn、不逐 tick 建立並隔離目錄，只寫 doctor WorktreeAddFailed。
+        match checkout_for_job(config, initial_facts, job) {
+            Ok(checkout) => resolved_checkout = Some(checkout),
+            Err(detail) => {
+                thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
+                    .map_err(store_io)?;
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::WorktreeAddFailed,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail,
+                });
+                return Ok(());
+            }
         }
     }
     let skill_list = skills.expect("successful launch recheck requires the pinned skill list");
@@ -713,7 +730,9 @@ fn launch_one_inner(
             .into_iter()
             .map(|record| record.path)
             .collect();
-        let checkout = checkout_for_job(initial_facts, job)?;
+        let checkout = resolved_checkout
+            .take()
+            .ok_or_else(|| invalid_data("worktree checkout was not resolved before launch"))?;
         let ship_candidate = job.input.ship_candidate_input.as_ref();
         let intent = thala_domain::worktree::worktree_intent_for(
             &job.r#ref,
@@ -1162,20 +1181,30 @@ fn gate_launch_kind(facts: &ClaimFacts, stage: &Stage) -> io::Result<LaunchKind>
     })
 }
 
-fn checkout_for_job(facts: &ClaimFacts, job: &Job) -> io::Result<thala_domain::ids::CommitId> {
-    if let Some(candidate_id) = &job.input.candidate_input {
-        let reference = facts
-            .candidate_refs
-            .iter()
-            .find(|reference| {
-                &reference.candidate == candidate_id && reference.recycled_by.is_none()
-            })
-            .ok_or_else(|| invalid_data("candidate input has no live ref"))?;
-        return Ok(thala_domain::ids::CommitId::from(
-            reference.ref_name.clone(),
-        ));
-    }
-    Ok(facts.merge_queue.current_tip.clone())
+/// The commit a worktree job checks out (m3-wp12b-r6-rulings (a)). A CurrentCandidate input checks out
+/// the candidate's own commit: its live ref recorded in the store is resolved read-only through
+/// thala-git, so the worktree HEAD is the commit that `worktree_record_matches` compares. Other inputs
+/// keep the current tip. The error text is the doctor detail; the job then stays Ready.
+fn checkout_for_job(
+    config: &crate::config::DaemonConfig,
+    facts: &ClaimFacts,
+    job: &Job,
+) -> Result<thala_domain::ids::CommitId, String> {
+    let Some(candidate_id) = &job.input.candidate_input else {
+        return Ok(facts.merge_queue.current_tip.clone());
+    };
+    let reference = facts
+        .candidate_refs
+        .iter()
+        .find(|reference| &reference.candidate == candidate_id && reference.recycled_by.is_none())
+        .ok_or_else(|| format!("candidate ref 無法解析：candidate {candidate_id} 沒有 live ref"))?;
+    let unresolved =
+        |reason: String| format!("candidate ref 無法解析：{}：{reason}", reference.ref_name);
+    let git = thala_git::cli::GitCli::open(PathBuf::from(&config.repo_dir))
+        .map_err(|error| unresolved(error.to_string()))?;
+    git.resolve_ref(&reference.ref_name)
+        .map_err(|error| unresolved(error.to_string()))?
+        .ok_or_else(|| unresolved("git 中不存在該 ref".to_owned()))
 }
 
 fn reservation_is_open(facts: &ClaimFacts, job: &Job) -> bool {

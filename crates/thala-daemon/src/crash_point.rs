@@ -34,11 +34,51 @@ pub fn arm(point: Option<CrashPoint>) {
 
 pub fn crash_point(point: CrashPoint) {
     #[cfg(feature = "test-support")]
-    if ARMED.get().copied().flatten() == Some(point) {
-        std::process::abort();
+    {
+        pause_at_cut_if_requested(point);
+        if ARMED.get().copied().flatten() == Some(point) {
+            std::process::abort();
+        }
     }
     #[cfg(not(feature = "test-support"))]
     let _ = (point, &ARMED);
+}
+
+/// Test-only two-process cut-point handshake. With neither variable set, crash injection keeps
+/// its existing behavior. A matching point publishes `<point>.paused` and waits up to 30 seconds
+/// for `<point>.release`; a missing/invalid handshake aborts so tests cannot silently pass.
+#[cfg(feature = "test-support")]
+fn pause_at_cut_if_requested(point: CrashPoint) {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    const PAUSE_TIMEOUT: Duration = Duration::from_secs(30);
+    let Ok(configured) = std::env::var("THALA_TEST_PAUSE_AT") else {
+        return;
+    };
+    let point_name = serde_json::to_value(point)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned));
+    if point_name.as_deref() != Some(configured.as_str()) {
+        return;
+    }
+    let Ok(directory) = std::env::var("THALA_TEST_PAUSE_DIR") else {
+        std::process::abort();
+    };
+    let directory = PathBuf::from(directory);
+    let paused = directory.join(format!("{configured}.paused"));
+    let release = directory.join(format!("{configured}.release"));
+    if fs::create_dir_all(&directory).is_err() || fs::write(&paused, b"paused").is_err() {
+        std::process::abort();
+    }
+    let deadline = Instant::now() + PAUSE_TIMEOUT;
+    while !release.is_file() {
+        if Instant::now() >= deadline {
+            std::process::abort();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(all(test, not(feature = "test-support")))]

@@ -1532,6 +1532,65 @@ pub fn append_worktree_event(
     })
 }
 
+/// Recheck live cleanup facts and append Deleted in one immediate transaction. A stale daemon
+/// precheck cannot delete a worktree after a concurrent dispatch starts using its output.
+pub fn append_worktree_deleted_if_deletable(
+    connection: &rusqlite::Connection,
+    worktree: &WorktreeId,
+    now_unix: u64,
+) -> Result<WorktreeOutcome, StoreError> {
+    immediate(connection, |tx| {
+        let claim = ClaimId::from(tx.query_row(
+            "SELECT claim_id FROM worktrees WHERE worktree_id = ?1",
+            [worktree.0.as_str()],
+            |row| row.get::<_, String>(0),
+        )?);
+        let runtime = crate::facts::load_runtime_instance(tx)?.ok_or_else(|| {
+            StoreError::InvalidData("worktree Deleted 缺少 daemon runtime instance".into())
+        })?;
+        let facts = crate::facts::load_claim_facts_with_runtime_in_transaction(
+            tx,
+            &claim,
+            &runtime.runtime_instance_id,
+            now_unix,
+        )?;
+        let record = facts
+            .worktrees
+            .iter()
+            .find(|record| record.intent.id == *worktree)
+            .ok_or_else(|| StoreError::InvalidData(format!("worktree 未登記：{}", worktree.0)))?;
+        let condition = thala_domain::worktree::worktree_condition_with_exit(&facts, record);
+        let outcome = thala_domain::worktree::worktree_cleanup(record, &condition);
+        if matches!(outcome, WorktreeOutcome::Delete) {
+            let seq_value = allocate_seq(tx)?;
+            let seq = Seq(u64::try_from(seq_value)
+                .map_err(|_| StoreError::InvalidData("worktree seq 為負值".into()))?);
+            record
+                .apply(seq, WorktreeEvent::Deleted)
+                .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+            insert_worktree_event_tx(tx, worktree, &WorktreeEvent::Deleted, seq_value)?;
+            let changed = tx.execute(
+                "UPDATE worktrees SET deleted_seq = ?1 WHERE worktree_id = ?2 AND deleted_seq IS NULL",
+                params![seq_value, worktree.0],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::InvalidData(format!(
+                    "worktree Deleted 狀態競態：{}",
+                    worktree.0
+                )));
+            }
+            insert_notification_tx(
+                tx,
+                Some(&claim),
+                NotificationKind::NextStepChanged,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+        }
+        Ok(outcome)
+    })
+}
+
 /// Classify a directory against this claim's registered worktrees and record the doctor hint for
 /// an unregistered directory without creating a worktree row.
 pub fn classify_worktree_directory(

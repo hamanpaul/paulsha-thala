@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::TestRuntime;
-use thala_domain::ids::{ClaimId, CommitId};
+use thala_domain::ids::{ClaimId, CommitId, TreeId};
 use thala_domain::job::JobRef;
 use thala_domain::ports::GitHistoryPort;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
@@ -418,16 +418,6 @@ fn assert_no_loss_no_orphan_inner(
                 .expect("read output commit tree before garbage collection")
         })
         .collect::<Vec<_>>();
-    git.run_with_timeout(["gc", "--prune=now"], Duration::from_secs(30))
-        .expect("prune unreachable Git objects");
-    for tree in &expected_trees {
-        git.run_with_timeout(
-            ["cat-file", "-e", &format!("{}^{{tree}}", tree.as_ref())],
-            Duration::from_secs(10),
-        )
-        .expect("accepted output tree remains readable after git gc --prune=now");
-    }
-
     for path in uncompleted_workspaces {
         assert!(
             path.is_dir(),
@@ -548,6 +538,11 @@ fn assert_no_loss_no_orphan_inner(
         );
     }
 
+    assert!(
+        produced_trees_readable_after_gc(&git, &expected_trees),
+        "accepted output trees remain readable after cleanup and git gc --prune=now"
+    );
+
     for job in jobs {
         let applied: i64 = connection
             .query_row(
@@ -594,4 +589,18 @@ fn assert_no_loss_no_orphan_inner(
             job.attempt
         );
     }
+}
+
+/// Run the shared post-cleanup tree-retention check. Returning false for an absent expected tree
+/// makes the negative fixture prove that removing its final retained ref is detected.
+pub fn produced_trees_readable_after_gc(git: &GitCli, expected_trees: &[TreeId]) -> bool {
+    git.run_with_timeout(["gc", "--prune=now"], Duration::from_secs(30))
+        .expect("prune unreachable Git objects after cleanup");
+    expected_trees.iter().all(|tree| {
+        git.run_with_timeout(
+            ["cat-file", "-e", &format!("{}^{{tree}}", tree.as_ref())],
+            Duration::from_secs(10),
+        )
+        .is_ok()
+    })
 }

@@ -14,7 +14,7 @@ use thala_domain::ids::CommitId;
 use thala_domain::job::{Job, JobIsolation, JobState};
 use thala_domain::next_step::Diagnostic;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
-use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeRecord};
+use thala_domain::worktree::{WorktreeEvent, WorktreeIntent, WorktreeOutcome, WorktreeRecord};
 use thala_git::cli::{GitCli, GitCliError};
 use thala_store::connection::StoreError;
 use thala_store::write::{append_worktree_event, insert_worktree_intent, record_launch_refusals};
@@ -1283,10 +1283,23 @@ fn reconcile_worktrees(
     connection: &Connection,
     now_unix: u64,
 ) -> io::Result<Vec<DoctorEntry>> {
-    let root = Path::new(&config.paths.worktree_root);
-    fs::create_dir_all(root)?;
-    let root = root.canonicalize()?;
+    let configured_root = Path::new(&config.paths.worktree_root);
+    let root = canonicalize_allow_missing(configured_root)?;
     let repo = PathBuf::from(&config.repo_dir).canonicalize()?;
+    if path_is_within(&repo, &root) || path_is_within(&root, &repo) {
+        return Ok(vec![worktree_doctor(
+            DoctorKind::WorktreeKept,
+            None,
+            None,
+            format!(
+                "repo_dir 與 worktree_root 有包含關係，設定不合理；未執行盤點、刪除、隔離或 prune：repo_dir={} worktree_root={}",
+                repo.display(),
+                root.display()
+            ),
+        )]);
+    }
+    fs::create_dir_all(&root)?;
+    let root = root.canonicalize()?;
     let git = GitCli::open(PathBuf::from(&config.repo_dir)).map_err(git_io)?;
     let mut doctor = Vec::new();
     let records = load_all_worktree_records(connection)?;
@@ -1662,8 +1675,23 @@ fn mark_eligible_worktrees_deleted(
             crate::crash_point::crash_point(
                 crate::crash_point::CrashPoint::WorktreeAfterRefPersistedBeforeDeleted,
             );
-            append_worktree_event(connection, &record.intent.id, &WorktreeEvent::Deleted)
-                .map_err(store_io)?;
+            match thala_store::write::append_worktree_deleted_if_deletable(
+                connection,
+                &record.intent.id,
+                now_unix,
+            )
+            .map_err(store_io)?
+            {
+                WorktreeOutcome::Delete => {}
+                WorktreeOutcome::Keep { reasons } => doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeKept,
+                    Some(record.intent.claim.clone()),
+                    Some(record.intent.job.clone()),
+                    format!(
+                        "worktree deletion conditions changed during recheck; kept: {reasons:?}"
+                    ),
+                )),
+            }
         }
     }
     Ok(())
@@ -1836,10 +1864,16 @@ fn persist_unregistered_worktree_observation(
             paths.push(path.to_owned());
             observations.push(serde_json::json!({"path": path, "observed_unix": observed_unix}));
         }
-        crate::envelope_io::write_json_atomic(
-            observations_path,
-            &serde_json::json!({"paths": paths, "observations": observations}),
-        )?;
+        let updated = serde_json::json!({"paths": paths, "observations": observations});
+        let encoded = serde_json::to_vec(&updated)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if encoded.len() > 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unregistered worktree observation would exceed the 1 MiB read limit",
+            ));
+        }
+        crate::envelope_io::write_json_atomic(observations_path, &updated)?;
     }
     Ok(())
 }

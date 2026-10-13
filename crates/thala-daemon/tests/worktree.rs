@@ -1854,6 +1854,75 @@ fn s17f_2_reconcile_keeps_registered_parent_component_path() {
 }
 
 #[test]
+fn s17f_2_reconcile_does_not_move_parent_of_four_component_registered_worktree() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let root = PathBuf::from(&runtime.paths.worktree_root);
+    let path = root
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref())
+        .join("1")
+        .join("nested");
+    common::worktree_cleanup::add_worktree(&runtime, &path).unwrap();
+    let intent = intent(&job, &path);
+    seed_intent(&connection, &intent);
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_032).unwrap();
+
+    assert!(
+        path.join("README.md").is_file(),
+        "the unsafe four-component registered worktree must remain in place"
+    );
+    assert!(
+        fs::read_dir(&runtime.paths.isolation_root)
+            .unwrap()
+            .next()
+            .is_none(),
+        "reconcile must not move the three-component parent of the unsafe worktree"
+    );
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("unsafe registered worktree path kept")
+    }));
+    assert!(thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .unwrap()
+        .worktree_list()
+        .unwrap()
+        .iter()
+        .any(|record| record.path == path.to_string_lossy()));
+}
+
+#[test]
+fn s17f_2_reconcile_keeps_registered_two_component_worktree_path() {
+    let runtime = TestRuntime::new().unwrap();
+    let job = job(None);
+    let connection = seeded_connection(&job);
+    let path = PathBuf::from(&runtime.paths.worktree_root)
+        .join("claim-worktree")
+        .join(job.r#ref.job.as_ref());
+    common::worktree_cleanup::add_worktree(&runtime, &path).unwrap();
+    let intent = intent(&job, &path);
+    seed_intent(&connection, &intent);
+
+    let doctor = common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_033).unwrap();
+
+    assert!(path.join("README.md").is_file());
+    assert!(fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(doctor.iter().any(|entry| {
+        entry.kind == DoctorKind::WorktreeKept
+            && entry
+                .detail
+                .contains("unsafe registered worktree path kept")
+    }));
+}
+
+#[test]
 fn s17f_6_cleanup_zero_after_real_claim_close() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     let path = PathBuf::from(&runtime.paths.worktree_root)

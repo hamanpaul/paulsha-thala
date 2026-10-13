@@ -636,6 +636,16 @@ fn s11_7_synthetic_crash_after_launch_json_recovery() {
 
 #[test]
 fn s11_7_crash_after_launch_json_relaunches_once() {
+    let _ = run_s11_7_crash_after_launch_json_relaunches_once();
+}
+
+fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
+    common::TestRuntime,
+    thala_store::connection::Connection,
+    thala_domain::ids::ClaimId,
+    Vec<thala_domain::job::JobRef>,
+    Vec<PathBuf>,
+) {
     use std::collections::BTreeMap;
     use thala_domain::agent::HarnessKind;
     use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -705,27 +715,60 @@ fn s11_7_crash_after_launch_json_relaunches_once() {
         .map(Path::new)
         .unwrap();
     assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+    let worktree_path = Path::new(&config.paths.worktree_root)
+        .join(job.claim.as_ref())
+        .join(job.r#ref.job.as_ref())
+        .join(job.r#ref.attempt.to_string());
+    (
+        runtime,
+        connection,
+        job.claim,
+        vec![job.r#ref],
+        vec![worktree_path],
+    )
 }
 
 #[test]
 fn s17f_k3_crash_after_launch_json_relaunches_once() {
-    s11_7_crash_after_launch_json_relaunches_once();
+    let (runtime, connection, claim, jobs, uncompleted_workspaces) =
+        run_s11_7_crash_after_launch_json_relaunches_once();
+    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+        &runtime,
+        &connection,
+        &claim,
+        &jobs,
+        &[],
+        &uncompleted_workspaces,
+    );
 }
 
 #[test]
 fn s11_7_crash_after_spawn_adopts_running_wrapper() {
-    assert_real_launch_crash_is_adopted(thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn);
+    let _ = assert_real_launch_crash_is_adopted(
+        thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn,
+    );
 }
 
 #[test]
 fn s17f_k4_crash_after_spawn_adopts_running_wrapper() {
-    s11_7_crash_after_spawn_adopts_running_wrapper();
+    let (runtime, connection, claim, jobs) = assert_real_launch_crash_is_adopted(
+        thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn,
+    );
+    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+        &runtime,
+        &connection,
+        &claim,
+        &jobs,
+        &[],
+        &[],
+    );
 }
 
 #[test]
 fn s17f_k1_intent_crash_restarts_launch_without_duplicate_intent() {
     run_worktree_intent_crash_recovery(
         thala_daemon::crash_point::CrashPoint::WorktreeAfterIntent,
+        false,
         false,
     );
 }
@@ -735,12 +778,23 @@ fn s17f_k2_add_crash_restarts_launch_without_duplicate_creation() {
     run_worktree_intent_crash_recovery(
         thala_daemon::crash_point::CrashPoint::WorktreeAfterAdd,
         true,
+        false,
+    );
+}
+
+#[test]
+fn s17f_k2_add_crash_restarts_launch_without_duplicate_creation_other_process() {
+    run_worktree_intent_crash_recovery(
+        thala_daemon::crash_point::CrashPoint::WorktreeAfterAdd,
+        true,
+        true,
     );
 }
 
 fn run_worktree_intent_crash_recovery(
     point: thala_daemon::crash_point::CrashPoint,
     directory_exists_after_crash: bool,
+    kill_other_process_at_cut: bool,
 ) {
     use std::collections::BTreeMap;
     use std::thread;
@@ -763,20 +817,71 @@ fn run_worktree_intent_crash_recovery(
         serde_json::json!(Path::new(&config.paths.runtime_root).join("fake-execution-counts"));
     fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
-    let discovery = facts
+    let capability = facts
         .snapshots
         .get(&SnapshotKind::AgentCapability)
-        .and_then(|snapshot| match &snapshot.body {
-            SnapshotBody::AgentCapability { discovered, .. } => discovered
-                .iter()
-                .find(|record| record.harness == HarnessKind::Codex)
-                .cloned(),
-            _ => None,
-        })
+        .expect("fixture has an agent capability snapshot");
+    let SnapshotBody::AgentCapability {
+        available,
+        discovered,
+    } = &capability.body
+    else {
+        panic!("fixture agent capability snapshot has its declared body");
+    };
+    let discovery = discovered
+        .iter()
+        .find(|record| record.harness == HarnessKind::Codex)
+        .cloned()
         .expect("fixture has Codex discovery");
+    let saved_available = available.clone();
+    let mut other_core = if kill_other_process_at_cut {
+        thala_store::write::insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::AgentCapability,
+            SnapshotBody::AgentCapability {
+                available: Vec::new(),
+                discovered: discovered.clone(),
+            },
+            1_800_000_004,
+        )
+        .expect("temporarily keep the idle Core from dispatching the K2 job");
+        let mut core =
+            common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+                .expect("spawn the other process before the K2 cut point");
+        core.wait_for_runtime_identity()
+            .expect("other Core publishes its process identity");
+        Some(core)
+    } else {
+        None
+    };
     let status = wp12b_crash_launch_at(&runtime, &config, &discovery, point)
         .expect("launch child reaches the configured worktree crash point");
     assert!(!status.success(), "crashed launcher exits unsuccessfully");
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGABRT),
+        "K1/K2 launcher must reach its armed crash point"
+    );
+    if let Some(mut other_core) = other_core.take() {
+        other_core
+            .kill()
+            .expect("externally kill the other K2 Core process");
+        assert!(
+            !other_core.wait().unwrap().success(),
+            "the other Core must be terminated at the observed K2 cut point"
+        );
+        thala_store::write::insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::AgentCapability,
+            SnapshotBody::AgentCapability {
+                available: saved_available,
+                discovered: discovered.clone(),
+            },
+            1_800_000_005,
+        )
+        .expect("restore the fixture's available agent model after K2");
+    }
 
     let worktree_path = Path::new(&config.paths.worktree_root)
         .join(job.claim.as_ref())
@@ -893,6 +998,14 @@ fn run_worktree_intent_crash_recovery(
         .join("fake-execution-counts")
         .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
     assert_eq!(fs::read_to_string(count).unwrap().trim(), "1");
+    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        std::slice::from_ref(&worktree_path),
+    );
 }
 
 fn wp12b_crash_launch_at(
@@ -1144,13 +1257,30 @@ fn s17f_k5_core_restart_treats_terminal_tmp_as_process_crash() {
 
 #[test]
 fn s17f_k11_crash_after_sqlite_launch_reattaches_without_redispatch() {
-    assert_real_launch_crash_is_adopted(
+    let (runtime, connection, claim, jobs) = assert_real_launch_crash_is_adopted(
         thala_daemon::crash_point::CrashPoint::LaunchAfterSqliteLaunch,
+    );
+    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+        &runtime,
+        &connection,
+        &claim,
+        &jobs,
+        &[],
+        &[],
     );
 }
 
 #[test]
 fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
+    run_k6_core_crash_mid_harvest(false);
+}
+
+#[test]
+fn s17f_k6_core_crash_mid_harvest_retries_atomically_other_process() {
+    run_k6_core_crash_mid_harvest(true);
+}
+
+fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1162,12 +1292,31 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
     let mut scenario: serde_json::Value =
         serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
     scenario["model"] = serde_json::json!(job.agent_model.model);
+    let release = runtime.root.path().join("k6-harness-release");
+    if kill_daemon_at_cut {
+        scenario["wait_for_release_file"] = serde_json::json!(release);
+    }
     fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
     let mut wrappers =
         common::core_loop::launch_fake_ready_job(&config, &connection, "ri-wp12b-cleanup", &job)
             .expect("launch fake harness");
     assert_eq!(wrappers.len(), 1);
-    assert!(wrappers.remove(0).wait().unwrap().success());
+    let mut wrapper = wrappers.remove(0);
+    if kill_daemon_at_cut {
+        let count_path = config
+            .inherited_env
+            .get("THALA_FAKE_EXEC_COUNT")
+            .map(Path::new)
+            .unwrap();
+        assert!(
+            common::poll_until(Duration::from_secs(10), || {
+                fs::read_to_string(count_path)
+                    .ok()
+                    .is_some_and(|contents| contents.trim() == "1")
+            }),
+            "fake harness did not reach its release synchronization point"
+        );
+    }
     let worktree_path = Path::new(&config.paths.worktree_root)
         .join(job.claim.as_ref())
         .join(job.r#ref.job.as_ref())
@@ -1181,10 +1330,48 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
     let mut crashing = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
         .expect("spawn Core with K6 crash point");
     crashing.wait_for_runtime_identity().unwrap();
+    let mut daemon_config = config.clone();
+    daemon_config.inherited_env.remove("THALA_TEST_CRASH_AT");
+    daemon_config.harness_tables.clear();
+    daemon_config.harness_executables.clear();
+    let mut daemon = if kill_daemon_at_cut {
+        let daemon = common::daemon::spawn_daemon(&runtime, &daemon_config)
+            .expect("spawn daemon while the K6 Core process owns core.lock");
+        assert!(
+            common::poll_until(Duration::from_secs(10), || {
+                Path::new(&config.paths.state_dir)
+                    .join("daemon-ready.json")
+                    .is_file()
+            }),
+            "daemon did not publish its ready marker while Core was held at the harness gate"
+        );
+        Some(daemon)
+    } else {
+        None
+    };
+    if kill_daemon_at_cut {
+        fs::write(&release, b"continue to K6 harvest").unwrap();
+    }
+    assert!(wrapper.wait().unwrap().success());
+    let crash_status = crashing.wait().unwrap();
     assert!(
-        !crashing.wait().unwrap().success(),
+        !crash_status.success(),
         "Core must abort inside the harvest transaction"
     );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&crash_status),
+        Some(libc::SIGABRT),
+        "K6 must stop at the configured Core cut point"
+    );
+    if let Some(mut daemon_child) = daemon.take() {
+        daemon_child
+            .kill()
+            .expect("externally kill the other daemon process at the K6 cut point");
+        assert!(!daemon_child.wait().unwrap().success());
+        common::worktree_cleanup::terminate_recorded_core(&runtime)
+            .expect("reap any Core child owned by the killed test daemon");
+    }
 
     let (collected, results): (bool, i64) = connection
         .query_row(
@@ -1200,38 +1387,59 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
         "aborted harvest retains the worktree"
     );
     config.inherited_env.remove("THALA_TEST_CRASH_AT");
-    let mut replacement =
-        common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup").expect("restart Core");
-    replacement.wait_for_runtime_identity().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let (terminal_collected, candidate_count, candidate_ref_count): (bool, i64, i64) =
-            connection
-            .query_row(
-                "SELECT j.terminal_collected,
-                        (SELECT count(*) FROM candidates WHERE claim_id = j.claim_id),
-                        (SELECT count(*) FROM candidate_refs WHERE claim_id = j.claim_id AND recycled_by IS NULL)
-                 FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
-                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        if terminal_collected {
-            assert_eq!(candidate_count, 0, "no-commit builder has no candidate");
-            assert_eq!(
-                candidate_ref_count, 0,
-                "no-commit builder has no candidate ref"
-            );
-            break;
-        }
+    if kill_daemon_at_cut {
+        let mut restarted = common::daemon::spawn_daemon(&runtime, &daemon_config)
+            .expect("restart the killed daemon to complete K6 recovery");
         assert!(
-            Instant::now() < deadline,
-            "replacement Core did not collect the terminal result: terminal={terminal_collected}, candidates={candidate_count}, refs={candidate_ref_count}"
+            common::poll_until(Duration::from_secs(10), || {
+                connection
+                    .query_row(
+                        "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                        rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+            }),
+            "restarted daemon did not collect the K6 terminal result"
         );
-        thread::sleep(Duration::from_millis(10));
+        restarted.kill().expect("stop restarted test daemon");
+        let _ = restarted.wait().unwrap();
+        common::worktree_cleanup::terminate_recorded_core(&runtime)
+            .expect("reap the restarted daemon's test-owned Core");
+    } else {
+        let mut replacement = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+            .expect("restart Core");
+        replacement.wait_for_runtime_identity().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (terminal_collected, candidate_count, candidate_ref_count): (bool, i64, i64) =
+                connection
+                    .query_row(
+                        "SELECT j.terminal_collected,
+                                (SELECT count(*) FROM candidates WHERE claim_id = j.claim_id),
+                                (SELECT count(*) FROM candidate_refs WHERE claim_id = j.claim_id AND recycled_by IS NULL)
+                         FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+                        rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .unwrap();
+            if terminal_collected {
+                assert_eq!(candidate_count, 0, "no-commit builder has no candidate");
+                assert_eq!(
+                    candidate_ref_count, 0,
+                    "no-commit builder has no candidate ref"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replacement Core did not collect the terminal result: terminal={terminal_collected}, candidates={candidate_count}, refs={candidate_ref_count}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        replacement.request_stop().unwrap();
+        assert!(replacement.wait().unwrap().success());
     }
-    replacement.request_stop().unwrap();
-    assert!(replacement.wait().unwrap().success());
     let results: i64 = connection
         .query_row(
             "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
@@ -1258,6 +1466,14 @@ fn s17f_k6_core_crash_mid_harvest_retries_atomically() {
     assert!(registered
         .iter()
         .any(|record| Path::new(&record.path) == worktree_path));
+    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        std::slice::from_ref(&worktree_path),
+    );
 }
 
 #[test]
@@ -1449,6 +1665,14 @@ fn s17f_k8_core_crash_after_candidate_acceptance_precedes_ref_intent() {
         .join("fake-execution-counts")
         .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
     assert_eq!(fs::read_to_string(execution_count).unwrap().trim(), "1");
+    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        std::slice::from_ref(&output_commit),
+        std::slice::from_ref(&worktree_path),
+    );
 }
 
 #[test]
@@ -1548,6 +1772,15 @@ fn s17f_k10_crash_after_deleted_before_remove_retries_remove_on_startup() {
 
 #[test]
 fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
+    run_k9_crash_after_candidate_ref_before_deleted(false);
+}
+
+#[test]
+fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion_other_process() {
+    run_k9_crash_after_candidate_ref_before_deleted(true);
+}
+
+fn run_k9_crash_after_candidate_ref_before_deleted(kill_core_at_cut: bool) {
     use thala_domain::candidate::{
         AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
     };
@@ -1698,6 +1931,16 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         "candidate output remains available before cleanup"
     );
 
+    let mut other_core = if kill_core_at_cut {
+        let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+            .expect("spawn the other Core before daemon K9 reconciliation");
+        core.wait_for_runtime_identity()
+            .expect("other Core publishes its process identity");
+        Some(core)
+    } else {
+        None
+    };
+
     let config_path = runtime.root.path().join("k9-reconcile-config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let mut crashing_daemon = common::daemon::spawn_daemon_with_env(
@@ -1724,6 +1967,15 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         path.is_dir(),
         "K9 leaves the worktree intact before Deleted"
     );
+    if let Some(mut other_core) = other_core.take() {
+        other_core
+            .kill()
+            .expect("externally kill the other Core process at the K9 cut point");
+        assert!(
+            !other_core.wait().unwrap().success(),
+            "the other Core must be terminated at the observed K9 cut point"
+        );
+    }
 
     let mut restarted = common::daemon::spawn_daemon(&runtime, &config)
         .expect("restart the daemon with the same RuntimePaths");
@@ -1742,6 +1994,8 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         restarted.kill().unwrap();
     }
     let _ = restarted.wait().unwrap();
+    common::worktree_cleanup::terminate_recorded_core(&runtime)
+        .expect("reap a Core child owned by the restarted test daemon");
     assert!(!path.exists(), "restarted daemon completes K9 deletion");
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     let record = facts
@@ -1758,6 +2012,15 @@ fn s17f_k9_crash_after_candidate_ref_before_deleted_retries_deletion() {
         std::slice::from_ref(&source_commit),
         &[],
     );
+    if kill_core_at_cut {
+        let mut replacement = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+            .expect("restart the killed Core after K9 daemon recovery");
+        replacement
+            .wait_for_runtime_identity()
+            .expect("replacement Core publishes its process identity");
+        replacement.request_stop().unwrap();
+        assert!(replacement.wait().unwrap().success());
+    }
 }
 
 #[test]
@@ -1776,7 +2039,7 @@ fn s17f_k9_crash_child() {
 
 #[test]
 fn s11_7_crash_after_runtime_json_before_sqlite() {
-    assert_real_launch_crash_is_adopted(
+    let _ = assert_real_launch_crash_is_adopted(
         thala_daemon::crash_point::CrashPoint::LaunchAfterRuntimeObservedBeforeSqlite,
     );
 }
@@ -1826,7 +2089,14 @@ fn s11_7_synthetic_crash_after_runtime_json_recovery() {
     assert_eq!(recovered.state, JobState::Launched(runtime_record.envelope));
 }
 
-fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPoint) {
+fn assert_real_launch_crash_is_adopted(
+    point: thala_daemon::crash_point::CrashPoint,
+) -> (
+    common::TestRuntime,
+    thala_store::connection::Connection,
+    thala_domain::ids::ClaimId,
+    Vec<thala_domain::job::JobRef>,
+) {
     use std::time::{Duration, Instant};
     use thala_domain::agent::HarnessKind;
     use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
@@ -1912,6 +2182,7 @@ fn assert_real_launch_crash_is_adopted(point: thala_daemon::crash_point::CrashPo
         common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
         thala_store::write::HarvestOutcome::AlreadyCollected
     );
+    (runtime, connection, job.claim, vec![job.r#ref])
 }
 
 #[test]

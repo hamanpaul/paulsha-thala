@@ -294,23 +294,74 @@ fn e7_builder_unregistered_worktree_is_branch_mutation_and_isolated() {
 
 #[test]
 fn e7_builder_seed_metadata_edit_is_input_mutation() {
-    let runtime = common::TestRuntime::new().unwrap();
-    let job = common::worktree::job(None);
-    let mut launch = launch_for(&runtime, &job);
-    launch
-        .seed_digests
-        .insert("seed.json".into(), Digest::of(&"before"));
-    let changed = check(
-        None,
-        Some(common::worktree::checkout(&runtime)),
-        true,
-        [],
-        BTreeMap::from([("seed.json".into(), Digest::of(&"after"))]),
-    );
-    assert_eq!(
-        thala_domain::agent::workspace_violation(&launch, Some(&changed), &BTreeSet::new()),
-        Some(thala_domain::job::FailureClass::InputMutation)
-    );
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let seed_digest = thala_git::worktree::raw_bytes_digest(b"temporary repository fixture\n");
+    let (runtime, config, connection, job) =
+        common::worktree_cleanup::ready_builder_fixture_with_seed_inputs(BTreeMap::from([(
+            "README.md".into(),
+            seed_digest,
+        )]));
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    scenario["write_file"] = serde_json::json!("README.md");
+    scenario["write_content"] = serde_json::json!("builder changed seed metadata\n");
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let runtime_instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .unwrap();
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .unwrap();
+    core.wait_for_runtime_identity().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = loop {
+        if let Some(result) = thala_store::facts::load_job_results(&connection, &job.claim)
+            .unwrap()
+            .into_iter()
+            .find(|result| result.binding.job == job.r#ref)
+        {
+            break result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect mutated seed input"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().unwrap();
+    assert!(core.wait().unwrap().success());
+
+    assert!(matches!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::InputMutation)
+    ));
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts.candidates.iter().all(|candidate| {
+        !matches!(
+            candidate.lineage.origin,
+            thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                if origin == &job.r#ref
+        )
+    }));
+    assert!(facts.candidate_refs.is_empty());
 }
 
 #[test]

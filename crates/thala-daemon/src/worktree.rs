@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
@@ -1291,20 +1291,28 @@ fn reconcile_worktrees(
     let mut doctor = Vec::new();
     let records = load_all_worktree_records(connection)?;
     let mut registered = BTreeMap::new();
+    let mut unsafe_registered_ancestors = BTreeSet::new();
     for record in &records {
         match safe_managed_worktree_path(&root, &record.intent.path) {
             Ok(path) => {
                 registered.insert(path, record);
             }
-            Err(error) => doctor.push(worktree_doctor(
-                DoctorKind::WorktreeKept,
-                Some(record.intent.claim.clone()),
-                Some(record.intent.job.clone()),
-                format!(
-                    "unsafe registered worktree path kept: {} ({error})",
-                    record.intent.path
-                ),
-            )),
+            Err(error) => {
+                if let Some(ancestor) =
+                    managed_depth_ancestor_for_unsafe_path(&root, &record.intent.path)
+                {
+                    unsafe_registered_ancestors.insert(ancestor);
+                }
+                doctor.push(worktree_doctor(
+                    DoctorKind::WorktreeKept,
+                    Some(record.intent.claim.clone()),
+                    Some(record.intent.job.clone()),
+                    format!(
+                        "unsafe registered worktree path kept: {} ({error})",
+                        record.intent.path
+                    ),
+                ));
+            }
         }
     }
 
@@ -1370,7 +1378,10 @@ fn reconcile_worktrees(
     }
 
     for path in managed_worktree_directories(&root)? {
-        if paths_equal(&path, &repo) || registered.contains_key(&path) {
+        if paths_equal(&path, &repo)
+            || registered.contains_key(&path)
+            || unsafe_registered_ancestors.contains(&path)
+        {
             continue;
         }
         orphan_paths
@@ -1696,6 +1707,33 @@ fn load_all_worktree_records(connection: &Connection) -> io::Result<Vec<Worktree
             })
         })
         .collect()
+}
+
+/// An unsafe registered worktree may be nested below a directory that the orphan scanner would
+/// otherwise mistake for a three-component orphan. Protect that containing path from isolation.
+fn managed_depth_ancestor_for_unsafe_path(root: &Path, requested: &str) -> Option<PathBuf> {
+    let requested_path = PathBuf::from(requested.replace('\\', "/"));
+    let candidate = if requested_path.is_absolute() {
+        requested_path
+    } else {
+        root.join(requested_path)
+    };
+    let lexical = lexical_normalize(&candidate).ok()?;
+    let relative = strip_worktree_root_prefix(&lexical, root)?;
+    let components = relative.components().collect::<Vec<_>>();
+    if components.len() <= 3
+        || components
+            .iter()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let ancestor = components[..3]
+        .iter()
+        .fold(root.to_path_buf(), |path, component| {
+            path.join(component.as_os_str())
+        });
+    safe_managed_worktree_path(root, &ancestor.to_string_lossy()).ok()
 }
 
 fn managed_worktree_directories(root: &Path) -> io::Result<Vec<PathBuf>> {

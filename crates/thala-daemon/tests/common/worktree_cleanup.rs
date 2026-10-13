@@ -32,6 +32,17 @@ pub fn ready_builder_fixture() -> (
     thala_store::connection::Connection,
     thala_domain::job::Job,
 ) {
+    ready_builder_fixture_with_seed_inputs(std::collections::BTreeMap::new())
+}
+
+pub fn ready_builder_fixture_with_seed_inputs(
+    seed_inputs: std::collections::BTreeMap<String, thala_domain::digest::Digest>,
+) -> (
+    TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+) {
     use std::time::{SystemTime, UNIX_EPOCH};
     use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
     use thala_domain::git_operation::GitOperationKind;
@@ -114,12 +125,12 @@ pub fn ready_builder_fixture() -> (
         login_failure_valid_until_unix: None,
     };
     let connection = super::launch::open_test_store(&runtime).expect("open fixture store");
-    let job = super::launch::install_ready_builder_fixture(
+    let job = install_ready_builder_fixture_with_seed_inputs(
         &connection,
         &mut facts,
         head,
         discovery,
-        None,
+        seed_inputs,
     )
     .expect("install ready builder fixture");
 
@@ -159,6 +170,127 @@ pub fn ready_builder_fixture() -> (
     (runtime, config, connection, job)
 }
 
+fn install_ready_builder_fixture_with_seed_inputs(
+    connection: &thala_store::connection::Connection,
+    facts: &mut thala_domain::facts::ClaimFacts,
+    head: CommitId,
+    discovery: thala_domain::agent::DiscoveryRecord,
+    seed_inputs: std::collections::BTreeMap<String, thala_domain::digest::Digest>,
+) -> io::Result<thala_domain::job::Job> {
+    use std::collections::BTreeSet;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
+    use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::persona::Persona;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let stage = facts
+        .plan
+        .as_ref()
+        .and_then(|plan| {
+            plan.stages
+                .iter()
+                .find(|stage| stage.id.as_ref() == "build")
+        })
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "builder stage is missing"))?;
+    let skill_list = facts
+        .snapshots
+        .get(&SnapshotKind::SkillList)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::SkillList(list) => Some(list.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "skill list is missing"))?;
+    facts.merge_queue.current_tip = head.clone();
+    facts.snapshots.insert(
+        SnapshotKind::AgentCapability,
+        Snapshot::new(
+            SnapshotKind::AgentCapability,
+            facts.observed_seq,
+            SnapshotBody::AgentCapability {
+                available: discovery
+                    .available_models
+                    .iter()
+                    .map(|model| thala_domain::authorization::AgentModel {
+                        harness: "codex".into(),
+                        model: model.clone(),
+                    })
+                    .collect(),
+                discovered: vec![discovery],
+            },
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    );
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "codex model is not allowed"))?;
+    let job = Job {
+        r#ref: JobRef {
+            job: JobId::from("job-launch-e2e"),
+            attempt: 1,
+        },
+        claim: facts.claim.id.clone(),
+        stage: stage.id.clone(),
+        persona: Persona::Builder,
+        agent_model: model,
+        shell: Shell::Bash,
+        stage_contract_digest: stage.contract_digest(),
+        input: InputManifest {
+            skill_list_digest: skill_list.list_digest(),
+            required_skill_digests: BTreeSet::new(),
+            seed_inputs,
+            candidate_input: None,
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: None,
+        },
+        reservation: ReservationId::from("reservation-launch-e2e"),
+        generation: 1,
+        state: JobState::Ready,
+        last_runtime_envelope: None,
+        current: true,
+    };
+    let budget = Budget::new(
+        BudgetId::from("budget-launch-e2e"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(facts.claim.id.clone()),
+        Units(4),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    facts.budgets.push(budget.clone());
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("ledger-launch-e2e-estimate"),
+            budget: budget.id.clone(),
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 1),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("ledger-launch-e2e-reserve"),
+            budget: budget.id,
+            reservation: job.reservation.clone(),
+            kind: LedgerKind::Reserve,
+            amount: Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(facts.observed_seq.0 + 2),
+        },
+    ]);
+    facts.jobs.push(job.clone());
+    thala_testkit::builders::write_claim_facts_fixture(connection, facts)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(job)
+}
+
 pub fn add_worktree(runtime: &TestRuntime, path: &Path) -> io::Result<CommitId> {
     fs::create_dir_all(path.parent().expect("worktree has parent"))?;
     let git = GitCli::open(runtime.repo_dir.clone()).map_err(io::Error::other)?;
@@ -186,6 +318,48 @@ pub fn normalized(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Terminate only the Core process whose PID and start time are recorded in this isolated runtime.
+/// This is used to reap a Core child when a crash fixture intentionally kills its test-owned
+/// daemon parent.
+pub fn terminate_recorded_core(runtime: &TestRuntime) -> io::Result<()> {
+    let identity_path = Path::new(&runtime.paths.state_dir).join("core-runtime.json");
+    let identity: serde_json::Value = match fs::read(&identity_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Some(pid) = identity.get("pid").and_then(serde_json::Value::as_u64) else {
+        return Ok(());
+    };
+    let Some(start_time) = identity
+        .get("process_start_time")
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return Ok(());
+    };
+    let pid = u32::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Core pid is out of range"))?;
+    if thala_daemon::platform::process_start_time(pid).ok() != Some(start_time) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let status = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()?;
+    #[cfg(windows)]
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status()?;
+    if !status.success() && thala_daemon::platform::process_start_time(pid).ok() == Some(start_time)
+    {
+        return Err(io::Error::other(format!(
+            "failed to terminate test-owned Core process {pid}: {status}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn assert_no_loss_no_orphan(
     runtime: &TestRuntime,
     connection: &rusqlite::Connection,
@@ -193,6 +367,48 @@ pub fn assert_no_loss_no_orphan(
     jobs: &[JobRef],
     produced_commits: &[CommitId],
     uncompleted_workspaces: &[PathBuf],
+) {
+    assert_no_loss_no_orphan_inner(
+        runtime,
+        connection,
+        claim,
+        jobs,
+        produced_commits,
+        uncompleted_workspaces,
+        true,
+    );
+}
+
+/// Apply the shared K-fixture invariants that remain meaningful while WP10 blocks Cleanup Zero.
+/// Remaining worktrees must still be registered and non-prunable; this does not waive the other
+/// loss, doctor, or exactly-once assertions.
+pub fn assert_no_loss_no_orphan_without_cleanup_zero(
+    runtime: &TestRuntime,
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    jobs: &[JobRef],
+    produced_commits: &[CommitId],
+    uncompleted_workspaces: &[PathBuf],
+) {
+    assert_no_loss_no_orphan_inner(
+        runtime,
+        connection,
+        claim,
+        jobs,
+        produced_commits,
+        uncompleted_workspaces,
+        false,
+    );
+}
+
+fn assert_no_loss_no_orphan_inner(
+    runtime: &TestRuntime,
+    connection: &rusqlite::Connection,
+    claim: &ClaimId,
+    jobs: &[JobRef],
+    produced_commits: &[CommitId],
+    uncompleted_workspaces: &[PathBuf],
+    require_cleanup_zero: bool,
 ) {
     let git = GitCli::open(runtime.repo_dir.clone()).expect("open fixture repository");
     let expected_trees = produced_commits
@@ -284,7 +500,9 @@ pub fn assert_no_loss_no_orphan(
         local_branches,
         temporary_refs,
     });
-    assert_eq!(cleanup, Ok(()), "Cleanup Zero must hold after cancellation");
+    if require_cleanup_zero {
+        assert_eq!(cleanup, Ok(()), "Cleanup Zero must hold after cancellation");
+    }
 
     let managed_root = PathBuf::from(&runtime.paths.worktree_root)
         .canonicalize()
@@ -294,6 +512,9 @@ pub fn assert_no_loss_no_orphan(
         .canonicalize()
         .expect("canonicalize main checkout");
     let worktrees = git.worktree_list().expect("list Git worktrees");
+    let registered = thala_store::facts::load_claim_facts(connection, claim)
+        .expect("reload claim worktree facts")
+        .worktrees;
     let mut observed = Vec::new();
     for record in worktrees {
         assert!(
@@ -311,12 +532,21 @@ pub fn assert_no_loss_no_orphan(
             "unexpected worktree exists outside the managed root: {}",
             path.display()
         );
+        assert!(
+            registered.iter().any(|record| {
+                thala_daemon::worktree::worktree_path_matches(&record.intent.path, &path)
+            }),
+            "unregistered managed worktree remains: {}",
+            path.display()
+        );
         observed.push(normalized(&path));
     }
-    assert!(
-        observed.is_empty(),
-        "unregistered or undeleted managed worktrees remain: {observed:?}"
-    );
+    if require_cleanup_zero {
+        assert!(
+            observed.is_empty(),
+            "unregistered or undeleted managed worktrees remain: {observed:?}"
+        );
+    }
 
     for job in jobs {
         let applied: i64 = connection

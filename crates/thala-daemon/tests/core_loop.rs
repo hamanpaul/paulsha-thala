@@ -2990,9 +2990,13 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         .expect("write isolated fake harness scenario");
     let mut config = common::daemon_config(&runtime).expect("injected daemon config");
     config.tick_interval_ms = 10;
-    // 容量由全域預留（授權收緊為 1）擋住第四張，而非 worktree 容量：收取後 worktree 仍為 live（刪除序列屬 WP12b），
-    // 故 worktree 容量多留一格，使最後一次收取後第四張的 dispatch 只受預留總量約束（F-CAP3）。
-    config.worktree_capacity = u32::try_from(job_count + 1).expect("small worktree capacity");
+    // 收取後由 WP12b 刪除 worktree，容量恢復後第四張才可派工（F-CAP3）。
+    config.worktree_capacity = u32::try_from(job_count).expect("small worktree capacity");
+    assert_eq!(
+        config.worktree_capacity,
+        u32::try_from(job_count).expect("small worktree capacity"),
+        "F-CAP3 must count the live worktrees that are released after collection"
+    );
     common::launch::add_fake_harness_environment(
         &mut config,
         runtime

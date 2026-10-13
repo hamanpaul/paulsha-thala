@@ -140,6 +140,11 @@ fn f_w4_builder_without_commit_has_no_candidate_or_ref() {
     ));
 
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(facts.decisions.iter().any(|decision| matches!(
+        decision.kind,
+        thala_domain::decision::DecisionKind::CandidateNotRetained { job: ref recorded, .. }
+            if recorded == &job.r#ref
+    )));
     assert!(facts.candidates.iter().all(|candidate| {
         !matches!(
             candidate.lineage.origin,
@@ -170,6 +175,18 @@ fn f_w4_builder_without_commit_has_no_candidate_or_ref() {
         .unwrap()
         .iter()
         .all(|record| !record.prunable));
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        &[],
+        &[],
+    );
+    assert!(
+        !worktree_path.exists(),
+        "no-commit worktree is cleanable after claim close"
+    );
 }
 
 #[derive(Clone, Copy)]

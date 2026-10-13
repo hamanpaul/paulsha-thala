@@ -2065,6 +2065,284 @@ fn s17f_6_cleanup_zero_after_real_claim_close() {
         thala_domain::worktree::cleanup_zero(&worktree_facts),
         Ok(())
     );
+
+    cleanup_zero_after_real_builder_reviewer_gate_flow();
+}
+
+fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
+    use std::thread;
+    use std::time::Instant;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::ids::Seq;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let (runtime, mut config, connection, builder) =
+        common::worktree_cleanup::ready_builder_fixture();
+    config.tick_interval_ms = 10;
+    config.worktree_capacity = 4;
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &builder.claim).unwrap();
+    let reviewer_model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "claude")
+        .cloned()
+        .expect("fixture authorizes a distinct Claude reviewer model");
+    let capability = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .expect("builder fixture has a Codex capability snapshot");
+    let SnapshotBody::AgentCapability {
+        mut available,
+        mut discovered,
+    } = capability.body.clone()
+    else {
+        panic!("agent capability snapshot has its declared body");
+    };
+    if !available.iter().any(|model| model == &reviewer_model) {
+        available.push(reviewer_model.clone());
+    }
+    discovered.retain(|record| record.harness != HarnessKind::Claude);
+    discovered.push(DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec![reviewer_model.model.clone()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time is after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    });
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let snapshot = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+        SnapshotBody::AgentCapability {
+            available: available
+                .into_iter()
+                .map(|model| AgentModel {
+                    harness: model.harness,
+                    model: model.model,
+                })
+                .collect(),
+            discovered,
+        },
+    )
+    .unwrap();
+    thala_store::write::insert_snapshot(&connection, &snapshot).unwrap();
+
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("builder fixture has an injected fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["paid_call"] = serde_json::json!(false);
+    scenario["harness_from_executable"] = serde_json::json!(true);
+    scenario["model_by_harness"] = serde_json::json!({
+        "codex": builder.agent_model.model,
+        "claude": reviewer_model.model
+    });
+    scenario["payload_by_harness"] = serde_json::json!({"codex": {}, "claude": {"findings": []}});
+    scenario["write_file_by_harness"] = serde_json::json!({"codex": "wp12b-cleanup-output.txt"});
+    scenario["write_content_by_harness"] =
+        serde_json::json!({"codex": "builder candidate for Cleanup Zero\n"});
+    scenario["git_actions_by_harness"] = serde_json::json!({
+        "codex": [
+            ["add", "wp12b-cleanup-output.txt"],
+            ["commit", "--quiet", "-m", "builder candidate for Cleanup Zero"],
+            ["commit", "--allow-empty", "--quiet", "-m", "second builder commit"]
+        ]
+    });
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
+        .expect("start real daemon with its guarded real Core child");
+    let collect_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let collected = connection
+            .query_row(
+                "SELECT count(DISTINCT stage_id) FROM jobs
+                 WHERE claim_id = ?1 AND stage_id IN ('build', 'review', 'unit-gate')
+                   AND terminal_collected = 1",
+                [builder.claim.as_ref()],
+                |row| row.get::<_, i64>(0),
+            )
+            .is_ok_and(|count| count == 3);
+        if collected {
+            break;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!(
+                "real daemon exited before collecting builder, reviewer, and local gate jobs: {status}; {}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        assert!(
+            Instant::now() < collect_deadline,
+            "real daemon/Core did not collect builder, reviewer, and local gate jobs"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let flow_facts = thala_store::facts::load_claim_facts(&connection, &builder.claim).unwrap();
+    let job_refs = flow_facts
+        .jobs
+        .iter()
+        .map(|job| job.r#ref.clone())
+        .collect::<Vec<_>>();
+    assert!(flow_facts.candidates.iter().any(|candidate| {
+        matches!(
+            candidate.lineage.origin,
+            thala_domain::candidate::CandidateOrigin::JobOutput(ref origin)
+                if flow_facts.jobs.iter().any(|job| job.r#ref == *origin && job.stage.as_ref() == "build")
+        ) && candidate.accepted.is_some()
+    }));
+    assert!(flow_facts.evidence.iter().any(|evidence| matches!(
+        evidence.producer,
+        thala_domain::evidence::EvidenceProducer::Reviewer { .. }
+    )));
+    let produced_commits = flow_facts
+        .git_operations
+        .iter()
+        .filter(|operation| {
+            operation.kind == thala_domain::git_operation::GitOperationKind::CreateCandidateRef
+                && operation.result.is_some()
+        })
+        .filter_map(|operation| operation.expected_source.clone())
+        .collect::<Vec<_>>();
+
+    thala_store::write::cancel_claim(
+        &connection,
+        &builder.claim,
+        "WP12b builder reviewer gate Cleanup Zero fixture",
+        1_800_000_010,
+        0,
+    )
+    .unwrap();
+    let cleanup_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let cleanup_zero = thala_store::facts::load_claim_facts(&connection, &builder.claim)
+            .ok()
+            .is_some_and(|facts| {
+                let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+                let local_branches = git
+                    .local_branches(&format!("thala/{}/", builder.claim))
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                let temporary_refs = git
+                    .for_each_ref(&format!("refs/thala/ship/{}/", builder.claim))
+                    .unwrap()
+                    .into_iter()
+                    .map(|(reference, _)| reference)
+                    .collect();
+                thala_domain::worktree::cleanup_zero(&thala_domain::worktree::WorktreeFacts {
+                    worktrees: facts.worktrees,
+                    local_branches,
+                    temporary_refs,
+                }) == Ok(())
+            });
+        if cleanup_zero {
+            break;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!(
+                "real daemon exited before reaching Cleanup Zero: {status}; {}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        assert!(
+            Instant::now() < cleanup_deadline,
+            "daemon startup/tick worktree_reconcile did not reach Cleanup Zero after close"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(daemon);
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &builder.claim,
+        &job_refs,
+        &produced_commits,
+        &[],
+    );
+}
+
+#[test]
+fn fake_harness_scenario_selects_role_by_executable_for_builder_and_reviewer() {
+    use std::process::Command;
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let scenario_path = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "harness_from_executable": true,
+            "model_by_harness": {
+                "codex": "codex-test-model",
+                "claude": "claude-test-model"
+            },
+            "payload_by_harness": {
+                "codex": {"builder": true},
+                "claude": {"findings": []}
+            }
+        }))
+        .unwrap();
+    for (harness, configured, expected_harness, args, expected_payload, expected_model) in [
+        (
+            thala_domain::agent::HarnessKind::Codex,
+            "claude",
+            "codex",
+            vec!["exec", "builder fixture"],
+            serde_json::json!({"builder": true}),
+            "codex-test-model",
+        ),
+        (
+            thala_domain::agent::HarnessKind::Claude,
+            "codex",
+            "claude",
+            vec!["-p", "review fixture"],
+            serde_json::json!({"findings": []}),
+            "claude-test-model",
+        ),
+    ] {
+        let job_home = runtime.root.path().join(format!("{harness:?}-job-home"));
+        fs::create_dir_all(&job_home).unwrap();
+        let executable = runtime.harness_executables.get(&harness).unwrap();
+        let status = Command::new(executable)
+            .args(args)
+            .env_clear()
+            .env("THALA_FAKE_AS", configured)
+            .env("THALA_FAKE_SCENARIO", &scenario_path)
+            .env("HOME", &job_home)
+            .env("USERPROFILE", &job_home)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let payload: serde_json::Value =
+            serde_json::from_slice(&fs::read(job_home.join("payload.json")).unwrap()).unwrap();
+        assert_eq!(payload["observed_agent_model"]["harness"], expected_harness);
+        assert_eq!(
+            payload["observed_agent_model"]["model"],
+            serde_json::json!(expected_model)
+        );
+        for (key, value) in expected_payload.as_object().unwrap() {
+            assert_eq!(&payload[key], value);
+        }
+    }
 }
 
 #[test]

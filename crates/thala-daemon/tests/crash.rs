@@ -1005,7 +1005,7 @@ fn run_worktree_intent_crash_recovery(
         .join("fake-execution-counts")
         .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
     assert_eq!(fs::read_to_string(count).unwrap().trim(), "1");
-    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+    common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
         &job.claim,
@@ -1066,6 +1066,24 @@ fn s17f_wp12b_launch_crash_child() {
     )
     .expect("launcher exits through configured worktree crash point");
     panic!("launcher returned without reaching {point:?}");
+}
+
+fn terminal_temporary_file(runtime_dir: &Path) -> PathBuf {
+    let temporaries = fs::read_dir(runtime_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("terminal.json."))
+                && path.extension().is_some_and(|extension| extension == "tmp")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        temporaries.len(),
+        1,
+        "the interrupted terminal write leaves exactly one unique temporary"
+    );
+    temporaries.into_iter().next().unwrap()
 }
 
 #[test]
@@ -1130,10 +1148,11 @@ fn s17f_k5_crash_after_terminal_tmp_keeps_tmp_unharvestable() {
         !status.success(),
         "K5 child must abort before terminal rename"
     );
-    assert!(runtime_dir.join("terminal.json.tmp").is_file());
+    let terminal_temporary = terminal_temporary_file(&runtime_dir);
+    assert!(terminal_temporary.is_file());
     assert!(!runtime_dir.join("terminal.json").exists());
     let temporary: thala_domain::job::TerminalRecord =
-        thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json.tmp")).unwrap();
+        thala_daemon::envelope_io::read_json(terminal_temporary).unwrap();
     assert_eq!(temporary.job, launch.job);
 }
 
@@ -1198,7 +1217,8 @@ fn s17f_k5_core_restart_treats_terminal_tmp_as_process_crash() {
         !status.success(),
         "K5 wrapper aborts before terminal rename"
     );
-    assert!(runtime_dir.join("terminal.json.tmp").is_file());
+    let terminal_temporary = terminal_temporary_file(&runtime_dir);
+    assert!(terminal_temporary.is_file());
     assert!(!runtime_dir.join("terminal.json").exists());
     let runtime_record: RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
@@ -1251,7 +1271,7 @@ fn s17f_k5_core_restart_treats_terminal_tmp_as_process_crash() {
         collected,
         "Core restart commits the recovered process-crash result"
     );
-    assert!(runtime_dir.join("terminal.json.tmp").is_file());
+    assert!(terminal_temporary_file(&runtime_dir).is_file());
     common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
@@ -1473,7 +1493,7 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
     assert!(registered
         .iter()
         .any(|record| Path::new(&record.path) == worktree_path));
-    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+    common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
         &job.claim,
@@ -1564,6 +1584,72 @@ fn s17f_f_w4_builder_branch_ref_replay_after_harvest_crash_is_idempotent() {
     assert_eq!(fs::read_to_string(execution_count).unwrap().trim(), "1");
 }
 
+#[test]
+fn s17f_k7_ref_update_outcome_unknown_is_reconciled_after_core_restart() {
+    use std::time::Duration;
+    use thala_domain::git_operation::{GitOperationKind, GitOperationResult};
+
+    let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
+    let (worktree_path, output_commit) =
+        wp12b_launch_builder_output(&runtime, &config, &connection, &job, "k7-output.txt");
+
+    wp12b_crash_core_at(&runtime, &mut config, "git_after_ref_update_before_result");
+
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let operation = facts
+        .git_operations
+        .iter()
+        .find(|operation| operation.kind == GitOperationKind::CreateCandidateRef)
+        .expect("K7 persists the candidate ref intent before touching Git");
+    assert!(
+        operation.result.is_none(),
+        "K7 leaves the operation outcome unknown"
+    );
+    let candidate = operation.candidate.as_ref().unwrap();
+    let reference = format!("refs/thala/candidates/{}/{}", job.claim, candidate);
+    let git = thala_git::cli::GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let refs = git
+        .for_each_ref(&format!("refs/thala/candidates/{}/", job.claim))
+        .unwrap();
+    assert_eq!(refs, vec![(reference.clone(), output_commit.clone())]);
+
+    let mut replacement = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+        .expect("restart Core to reconcile K7's unknown Git outcome");
+    replacement.wait_for_runtime_identity().unwrap();
+    assert!(
+        common::poll_until(Duration::from_secs(10), || {
+            thala_store::facts::load_claim_facts(&connection, &job.claim)
+                .ok()
+                .and_then(|facts| {
+                    facts.git_operations.into_iter().find(|candidate| candidate.id == operation.id)
+                })
+                .is_some_and(|operation| {
+                    matches!(operation.result, Some(GitOperationResult::Succeeded { .. }))
+                })
+        }),
+        "replacement Core leaves GitAfterRefUpdateBeforeResult as OutcomeUnknown instead of succeeding"
+    );
+    replacement.request_stop().unwrap();
+    assert!(replacement.wait().unwrap().success());
+
+    assert_eq!(
+        git.for_each_ref(&format!("refs/thala/candidates/{}/", job.claim))
+            .unwrap(),
+        vec![(reference, output_commit.clone())],
+        "reconciliation re-reads the existing expected ref and creates no duplicate"
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert_eq!(facts.candidate_refs.len(), 1);
+    common::worktree_cleanup::assert_no_loss_no_orphan(
+        &runtime,
+        &connection,
+        &job.claim,
+        std::slice::from_ref(&job.r#ref),
+        std::slice::from_ref(&output_commit),
+        std::slice::from_ref(&worktree_path),
+    );
+}
+
 fn wp12b_launch_builder_output(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
@@ -1623,6 +1709,7 @@ fn wp12b_crash_core_at(
 
 #[test]
 fn s17f_k8_core_crash_after_candidate_acceptance_precedes_ref_intent() {
+    use thala_domain::git_operation::GitOperationKind;
     use thala_domain::ports::GitHistoryPort;
 
     let (runtime, mut config, connection, job) = common::worktree_cleanup::ready_builder_fixture();
@@ -1647,6 +1734,7 @@ fn s17f_k8_core_crash_after_candidate_acceptance_precedes_ref_intent() {
         })
         .expect("K8 commits candidate acceptance before the crash");
     assert!(accepted.accepted.is_some());
+    let accepted_candidate = accepted.id.clone();
     assert!(
         facts.candidate_refs.is_empty(),
         "K8 has no candidate ref yet"
@@ -1672,7 +1760,51 @@ fn s17f_k8_core_crash_after_candidate_acceptance_precedes_ref_intent() {
         .join("fake-execution-counts")
         .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
     assert_eq!(fs::read_to_string(execution_count).unwrap().trim(), "1");
-    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+
+    common::worktree_cleanup::reconcile(&runtime, &connection, 1_800_000_010).unwrap();
+    let before_ref = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(
+        worktree_path.is_dir(),
+        "condition (3) is false before the candidate ref exists"
+    );
+    assert!(before_ref
+        .worktrees
+        .iter()
+        .filter(|record| record.intent.job == job.r#ref)
+        .all(|record| !record.is_deleted()));
+
+    let mut replacement = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
+        .expect("restart Core to derive the missing K8 candidate-ref operation");
+    replacement.wait_for_runtime_identity().unwrap();
+    assert!(
+        common::poll_until(std::time::Duration::from_secs(10), || {
+            thala_store::facts::load_claim_facts(&connection, &job.claim)
+                .ok()
+                .is_some_and(|facts| {
+                    facts.candidate_refs.iter().any(|record| {
+                        record.candidate == accepted_candidate && record.recycled_by.is_none()
+                    }) && facts.git_operations.iter().any(|operation| {
+                        operation.kind == GitOperationKind::CreateCandidateRef
+                            && matches!(
+                                operation.result,
+                                Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
+                            )
+                    })
+                })
+        }),
+        "replacement Core derives and persists K8's candidate-ref operation"
+    );
+    replacement.request_stop().unwrap();
+    assert!(replacement.wait().unwrap().success());
+    let candidate_prefix = format!("refs/thala/candidates/{}/", job.claim);
+    assert_eq!(
+        git.for_each_ref(&candidate_prefix).unwrap(),
+        vec![(
+            format!("{candidate_prefix}{accepted_candidate}"),
+            output_commit.clone()
+        )]
+    );
+    common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
         &job.claim,
@@ -2021,13 +2153,23 @@ fn run_k9_crash_after_candidate_ref_before_deleted(kill_core_at_cut: bool) {
         &[],
     );
     if kill_core_at_cut {
+        // The previous daemon's identity remains after its Core is killed. Clear it so the
+        // CoreProcess helper cannot mistake that stale identity for the replacement process.
+        let core_identity_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+        if core_identity_path.exists() {
+            fs::remove_file(core_identity_path).unwrap();
+        }
         let mut replacement = common::core_loop::spawn_core(&runtime, &config, "ri-wp12b-cleanup")
             .expect("restart the killed Core after K9 daemon recovery");
         replacement
             .wait_for_runtime_identity()
             .expect("replacement Core publishes its process identity");
         replacement.request_stop().unwrap();
-        assert!(replacement.wait().unwrap().success());
+        let status = replacement.wait().unwrap();
+        assert!(
+            status.success(),
+            "replacement Core exited unsuccessfully: {status}"
+        );
     }
 }
 

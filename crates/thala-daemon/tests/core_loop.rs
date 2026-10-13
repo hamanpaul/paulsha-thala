@@ -2163,6 +2163,10 @@ fn s12_reserve_not_duplicated_on_refused_launch() {
         })
         .expect("first Core tick dispatches a Codex Ready job");
     let quota_snapshot = |seq, exhausted| {
+        let observed_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs();
         Snapshot::new(
             SnapshotKind::Quota,
             Seq(seq),
@@ -2176,8 +2180,8 @@ fn s12_reserve_not_duplicated_on_refused_launch() {
                 cli_present: true,
                 weekly_reset_unix: None,
                 five_hour_reset_unix: None,
-                observed_unix: Some(1_800_000_000),
-                valid_until_unix: Some(1_800_003_600),
+                observed_unix: Some(observed_unix),
+                valid_until_unix: Some(observed_unix.saturating_add(3600)),
             }),
         )
         .expect("quota snapshot identity")
@@ -2359,7 +2363,11 @@ fn core_loop_open_claim_fixture(
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        observed_unix: 1_800_000_000,
+        // 盤點時戳必須不晚於現在：launch 前新鮮度把未來時戳視為過期（§6.3 第 2 步）。
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
         login_failure_valid_until_unix: None,
     };
     facts.snapshots.insert(
@@ -2440,7 +2448,9 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         .expect("write isolated fake harness scenario");
     let mut config = common::daemon_config(&runtime).expect("injected daemon config");
     config.tick_interval_ms = 10;
-    config.worktree_capacity = u32::try_from(job_count).expect("small worktree capacity");
+    // 容量由全域預留（授權收緊為 1）擋住第四張，而非 worktree 容量：收取後 worktree 仍為 live（刪除序列屬 WP12b），
+    // 故 worktree 容量多留一格，使最後一次收取後第四張的 dispatch 只受預留總量約束（F-CAP3）。
+    config.worktree_capacity = u32::try_from(job_count + 1).expect("small worktree capacity");
     common::launch::add_fake_harness_environment(
         &mut config,
         runtime
@@ -2471,7 +2481,11 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        observed_unix: 1_800_000_000,
+        // 盤點時戳必須不晚於現在，否則 launch 前新鮮度會把它當成過期而略過 job。
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
         login_failure_valid_until_unix: None,
     };
     let mut jobs = Vec::<Job>::new();
@@ -2748,7 +2762,10 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
                 "fourth claim stays blocked until the three original Ready jobs are collected"
             );
         }
-        assert_wp10_capacity_projection(&config, &connection, &jobs);
+        // 最後一列 launch 後已無待 launch 的 Ready job；投影斷言只在仍有未執行的 Ready 列時成立。
+        if index + 1 < jobs.len() {
+            assert_wp10_capacity_projection(&config, &connection, &jobs);
+        }
 
         fs::write(release_path, b"continue").expect("release fake harness");
         wait_for_job_collection(&connection, &expected_job.r#ref);

@@ -4,49 +4,114 @@ mod common;
 
 use std::fs;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+use thala_domain::decision::{Decision, DecisionKind};
+use thala_domain::ids::{ClaimId, DecisionId, Seq};
 use thala_testkit::builders::ClaimFactsBuilder;
+
+/// The Core dispatches only from an adopted plan, so a Ready row whose plan is not adopted is revoked
+/// before it can launch (the same rule as regression.rs `adopt_fixture_plan`).
+fn adopt_fixture_plan(
+    connection: &thala_store::connection::Connection,
+    claim: &ClaimId,
+    decision: &str,
+) {
+    let facts =
+        thala_store::facts::load_claim_facts(connection, claim).expect("load fixture claim");
+    let plan = facts.plan.as_ref().expect("fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let decision_id = DecisionId::from(decision);
+    thala_store::write::insert_decision(
+        connection,
+        &Decision {
+            id: decision_id.clone(),
+            claim: Some(claim.clone()),
+            kind: DecisionKind::PlanAdopted {
+                plan: plan.id.clone(),
+                revision: plan.revision,
+                plan_review: None,
+            },
+            seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+        },
+    )
+    .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &decision_id, &|_| true)
+        .expect("adopt the fixture plan for Core dispatch");
+}
 
 #[test]
 fn c6_eight_claims_parallel_tick_budget() {
-    let (runtime, mut config, connection, initial_job) =
-        common::launch_recovery::ready_launch_fixture();
+    let runtime = common::TestRuntime::new().expect("isolated capacity runtime");
+    // Only launches wait here, so the jobs stay live for the tick. A `sleep_secs` scenario would also
+    // delay the daemon's own Codex discovery (--version, login, quota) and no job would ever launch.
+    let release = runtime.root.path().join("c6-capacity-release");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release,
+            "wait_timeout_ms": 60_000
+        }))
+        .expect("write isolated fake harness scenario");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
     config.tick_interval_ms = 10;
     config.worktree_capacity = 8;
-    let initial_facts = thala_store::facts::load_claim_facts(&connection, &initial_job.claim)
-        .expect("load initial Ready claim");
-    let discovery = initial_facts
-        .snapshots
-        .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
-        .and_then(|snapshot| match &snapshot.body {
-            thala_domain::snapshot::SnapshotBody::AgentCapability { discovered, .. } => discovered
-                .iter()
-                .find(|record| record.harness == thala_domain::agent::HarnessKind::Codex),
-            _ => None,
-        })
-        .cloned()
-        .expect("initial Ready claim contains a Codex discovery");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake Codex environment"),
+    );
     let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
         .expect("open injected repository")
         .head_commit(&runtime.repo_dir)
         .expect("read injected repository head")
         .expect("test repository has a commit");
-    let scenario_path = config
-        .inherited_env
-        .get("THALA_FAKE_SCENARIO")
-        .expect("Ready fixture supplies fake harness scenario");
-    fs::write(
-        scenario_path,
-        serde_json::to_vec(&serde_json::json!({"paid_call": false, "sleep_secs": 60})).unwrap(),
-    )
-    .unwrap();
-    let mut seeded_jobs = vec![initial_job.clone()];
-    for index in 0..7 {
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let model = ClaimFactsBuilder::new("claim-c6-capacity-model")
+        .build()
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        // 盤點時戳必須不晚於現在，否則 launch 前新鮮度會把它當成過期而略過 job。
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let mut seeded_jobs = Vec::new();
+    for index in 0..8 {
         let mut facts = ClaimFactsBuilder::new(&format!("claim-c6-capacity-{index}"))
             .queue_position(0, &[])
             .build();
         facts.authorization.max_concurrent_jobs_per_subscription = 8;
+        // The Core treats a plan whose gate sources are not on the target HEAD as invalid, so every
+        // claim's gate sources and merge tip point at the fixture HEAD (regression.rs c3_1307).
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
         let job = common::wp7::install_ready_builder_claim(
             &connection,
             &mut facts,
@@ -59,6 +124,11 @@ fn c6_eight_claims_parallel_tick_budget() {
             None,
         )
         .expect("seed one independent, launchable Ready job");
+        adopt_fixture_plan(
+            &connection,
+            &job.claim,
+            &format!("decision-c6-capacity-adopt-{index}"),
+        );
         seeded_jobs.push(job);
     }
     drop(connection);
@@ -83,7 +153,7 @@ fn c6_eight_claims_parallel_tick_budget() {
                     .expect("read durable eight-job snapshot");
                     let launched: i64 = connection
                         .query_row(
-                            "SELECT count(*) FROM jobs WHERE state = 'launched' AND current = 1",
+                            "SELECT count(*) FROM jobs WHERE state = 'launched' AND is_current = 1",
                             [],
                             |row| row.get(0),
                         )
@@ -113,7 +183,7 @@ fn c6_eight_claims_parallel_tick_budget() {
     );
     let ready: i64 = connection
         .query_row(
-            "SELECT count(*) FROM jobs WHERE state = 'ready' AND current = 1",
+            "SELECT count(*) FROM jobs WHERE state = 'ready' AND is_current = 1",
             [],
             |row| row.get(0),
         )
@@ -123,9 +193,11 @@ fn c6_eight_claims_parallel_tick_budget() {
         "the capacity batch must not leave duplicate or undispatched Ready jobs"
     );
     let current: i64 = connection
-        .query_row("SELECT count(*) FROM jobs WHERE current = 1", [], |row| {
-            row.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM jobs WHERE is_current = 1",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(current, 8, "every claim has exactly one current attempt");
     for job in &seeded_jobs {

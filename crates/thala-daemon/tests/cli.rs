@@ -227,16 +227,20 @@ fn m3_status_and_doctor_render_without_rust_identifiers() {
             !doctor_text.contains(name),
             "doctor contains Rust name {name}"
         );
+        // A single-word identifier's snake form is its unified display term (`Claim` is "claim" in
+        // thala_domain::naming::UNIFIED_NAMES), which the CLI prints by design. Only a multi-word
+        // snake form is an identifier leak.
         let snake = to_snake_case(name);
-        assert!(snake.contains('_'));
-        assert!(
-            !status_text.contains(&snake),
-            "status contains Rust name {snake}"
-        );
-        assert!(
-            !doctor_text.contains(&snake),
-            "doctor contains Rust name {snake}"
-        );
+        if snake.contains('_') {
+            assert!(
+                !status_text.contains(&snake),
+                "status contains Rust name {snake}"
+            );
+            assert!(
+                !doctor_text.contains(&snake),
+                "doctor contains Rust name {snake}"
+            );
+        }
     }
     for forbidden in [
         "skill_invalid",
@@ -970,9 +974,18 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
 
     let old_nonce = launch.nonce.clone();
     drop(connection);
+    // Only launches wait for the release file, so the relaunched job stays live while the daemon's
+    // own Codex discovery runs at full speed. A `sleep_secs` scenario would delay that discovery and
+    // no relaunch could happen within the wait below.
+    let release_path = runtime.root.path().join("confirm-absent-release");
     fs::write(
         scenario_path,
-        serde_json::to_vec(&serde_json::json!({"paid_call": false, "sleep_secs": 30})).unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release_path,
+            "wait_timeout_ms": 60_000
+        }))
+        .unwrap(),
     )
     .unwrap();
     let mut daemon = common::daemon::spawn_daemon_with_env(
@@ -1030,6 +1043,8 @@ fn c8_confirm_absent_ready_launch_only_abandons() {
     drop(connection);
     let _ = daemon.kill();
     let _ = daemon.wait();
+    // Release the relaunched harness so it exits now rather than after its wait timeout.
+    let _ = fs::write(&release_path, b"release");
 }
 
 #[test]

@@ -830,8 +830,9 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     use thala_domain::job::JobIsolation;
     use thala_testkit::builders::ClaimFactsBuilder;
 
-    let (runtime, mut config, connection, running_job) =
-        common::launch_recovery::ready_launch_fixture();
+    // gates are global in the store, so the first claim fixes every gate source: use the aligned
+    // fixture (gate sources on the fixture HEAD) instead of the plain Ready launch fixture.
+    let (runtime, mut config, connection, running_job) = c3_1307_ready_fixture();
     let initial_refresh = common::cli::run(&runtime, &config, &["refresh", "--agents"]).unwrap();
     assert!(
         initial_refresh.status.success(),
@@ -865,6 +866,10 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     config.tick_interval_ms = 10;
     config.launch_quota_max_age_secs = 60;
     config.worktree_capacity = 8;
+    // The spec's default discovery pool (m3-spec §8.1, `discovery_concurrency` default 3). The shared
+    // fixture uses one thread, so a stuck Codex command would also hold the Claude discovery that B
+    // needs; B must launch before the Codex command's 10 s timeout (F-R5).
+    config.discovery_concurrency = 3;
 
     let initial_facts =
         thala_store::facts::load_claim_facts(&connection, &running_job.claim).unwrap();
@@ -884,11 +889,24 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::cli::ProcessTree::new();
+    // The daemon adopts the runtime instance derived from its own environment, so the job launched
+    // here must belong to it (see F-R3); a foreign id makes the daemon refuse to start.
+    let daemon_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp7-test",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+    )
+    .expect("record the runtime instance the daemon will adopt");
+    let runtime_instance_id = daemon_instance.runtime_instance_id;
     let mut running_wrappers = Vec::new();
     thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,
-        "ri-r5-stuck-harness",
+        &runtime_instance_id,
         Some(JobIsolation::SameUidOptIn),
         &std::collections::BTreeMap::from([(HarnessKind::Codex, codex_discovery.clone())]),
         &mut Vec::new(),
@@ -905,16 +923,20 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         .queue_position(0, &[])
         .build();
     claim_a.authorization.max_concurrent_jobs_per_subscription = 8;
-    let job_a = common::wp13::install_ready_job_from_template(
+    claim_a
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let job_a = common::wp7::install_ready_builder_claim(
         &connection,
         &mut claim_a,
-        &running_job,
-        running_job.agent_model.clone(),
-        codex_discovery,
         "job-r5-codex",
         "reservation-r5-codex",
         "budget-r5-codex",
         head.clone(),
+        codex_discovery,
+        8,
+        None,
     )
     .unwrap();
 
@@ -935,6 +957,19 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     let mut claim_b = ClaimFactsBuilder::new("claim-r5-claude")
         .queue_position(0, &[])
         .build();
+    // B's own Ready row counts against its per-subscription cap; with the default cap of 1 the Core
+    // holds and revokes it (the same rule as claim A and c3_1307's second claim). The Core takes the
+    // builder model from the claim's allowed models in order, so B authorizes only its Claude model;
+    // otherwise it re-derives B as the Codex builder and revokes this Claude row.
+    claim_b.authorization.max_concurrent_jobs_per_subscription = 8;
+    claim_b.authorization.allowed_agent_models = vec![AgentModel {
+        harness: "claude".into(),
+        model: "haiku".into(),
+    }];
+    claim_b
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
     let job_b = common::wp13::install_ready_job_from_template(
         &connection,
         &mut claim_b,
@@ -950,6 +985,8 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         head,
     )
     .unwrap();
+    adopt_fixture_plan(&connection, &job_a.claim, "decision-r5-codex-adopt");
+    adopt_fixture_plan(&connection, &job_b.claim, "decision-r5-claude-adopt");
     drop(connection);
 
     let mut daemon = common::daemon::spawn_daemon_with_env(
@@ -960,7 +997,9 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     .expect("start daemon with discovery running independently");
     let command_deadline = Instant::now() + Duration::from_secs(20);
     let version_pid = loop {
-        if let Some(pid) = common::wp13::discovery_marker_pid(&marker_dir, "codex-__version__-") {
+        // The fake harness names its marker `{harness}-{command}-{pid}.started`, with each
+        // non-alphanumeric character of the command replaced by `_`: `--version` becomes `__version`.
+        if let Some(pid) = common::wp13::discovery_marker_pid(&marker_dir, "codex-__version-") {
             break pid;
         }
         assert!(
@@ -970,11 +1009,34 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         thread::sleep(Duration::from_millis(10));
     };
     assert!(common::wp13::process_is_alive(version_pid));
-    let claude_launch_path = Path::new(&config.paths.runtime_root)
-        .join(format!("job-{}@{}", job_b.r#ref.job, job_b.r#ref.attempt))
-        .join("runtime.json");
+    // A claim's launch is read from its current job. The Core may dispatch a claim's Ready binding again
+    // under a new job id once worktree capacity allows (its first tick does so here), so the fixture row
+    // id is not a stable identity for either claim.
+    let claim_launched = |claim: &thala_domain::ids::ClaimId| -> bool {
+        let Ok(connection) =
+            thala_store::connection::open_read_only(common::cli::state_db(&config))
+        else {
+            return false;
+        };
+        let mut statement = connection
+            .prepare("SELECT job_id, attempt FROM jobs WHERE claim_id = ?1 AND is_current = 1")
+            .unwrap();
+        let current = statement
+            .query_map([claim.as_ref()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        current.iter().any(|(job, attempt)| {
+            Path::new(&config.paths.runtime_root)
+                .join(format!("job-{job}@{attempt}"))
+                .join("runtime.json")
+                .is_file()
+        })
+    };
     let launch_deadline = Instant::now() + Duration::from_secs(20);
-    while !claude_launch_path.is_file() {
+    while !claim_launched(&job_b.claim) {
         assert!(
             common::wp13::process_is_alive(version_pid),
             "Codex command timed out before Claude B launched"
@@ -986,11 +1048,8 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(common::wp13::process_is_alive(version_pid));
-    let codex_launch_path = Path::new(&config.paths.runtime_root)
-        .join(format!("job-{}@{}", job_a.r#ref.job, job_a.r#ref.attempt))
-        .join("runtime.json");
     assert!(
-        !codex_launch_path.exists(),
+        !claim_launched(&job_a.claim),
         "Codex A waits for its pre-launch re-read"
     );
 
@@ -1044,18 +1103,25 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         cancel.status.success(),
         "cancel failed during blocked discovery: {cancel:?}"
     );
-    let connection =
-        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    // The next daemon loop kills the running tree. A cancelled job that writes terminal.json is
+    // harvested, not recorded as a daemon exit (process_tree_exits is only written for an exit without
+    // a terminal record), so the observable is the tree itself reaching Exited.
+    let running_record: thala_domain::job::RuntimeRecord = thala_daemon::envelope_io::read_json(
+        Path::new(&config.paths.runtime_root)
+            .join(format!(
+                "job-{}@{}",
+                running_job.r#ref.job, running_job.r#ref.attempt
+            ))
+            .join("runtime.json"),
+    )
+    .expect("running job has its runtime record");
     let cancel_deadline = cancel_started + tick_gap_budget;
     loop {
-        let observed: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
-                rusqlite::params![running_job.r#ref.job.as_ref(), running_job.r#ref.attempt],
-                |row| row.get(0),
-            )
-            .unwrap();
-        if observed == 1 {
+        let observation =
+            thala_daemon::platform::ProcessTreePort::probe(&process_tree, &running_record);
+        if thala_domain::job::inspect_outcome(&observation)
+            == thala_domain::job::InspectOutcome::Exited
+        {
             break;
         }
         assert!(
@@ -1064,7 +1130,6 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    drop(connection);
     assert!(cancel_started.elapsed() <= tick_gap_budget);
 
     fs::write(
@@ -1079,7 +1144,7 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
             "Codex version command exceeded its table timeout"
         );
         assert!(
-            !codex_launch_path.exists(),
+            !claim_launched(&job_a.claim),
             "Codex A cannot launch before the version timeout"
         );
         thread::sleep(Duration::from_millis(20));
@@ -1099,7 +1164,7 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
     };
     assert!(common::wp13::process_is_alive(login_pid));
     assert!(
-        !codex_launch_path.exists(),
+        !claim_launched(&job_a.claim),
         "Codex A waits for login-status timeout too"
     );
     let login_timeout_deadline = Instant::now() + Duration::from_secs(15);
@@ -1109,13 +1174,13 @@ fn s11_12_stuck_harness_does_not_delay_status_cancel_or_other_launch() {
             "Codex login command exceeded its table timeout"
         );
         assert!(
-            !codex_launch_path.exists(),
+            !claim_launched(&job_a.claim),
             "Codex A cannot launch during its blocked pre-read"
         );
         thread::sleep(Duration::from_millis(20));
     }
     let codex_launch_deadline = Instant::now() + Duration::from_secs(20);
-    while !codex_launch_path.is_file() {
+    while !claim_launched(&job_a.claim) {
         assert!(
             Instant::now() < codex_launch_deadline,
             "Codex A was not launched after unreadable quota re-read"
@@ -1227,11 +1292,25 @@ fn c3_1338_live_restart_always_has_exit() {
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
     let process_tree = common::cli::ProcessTree::new();
+    // The daemon adopts the runtime instance derived from its own environment (Injected, the
+    // THALA_RUNTIME_INSTANCE_ID it is spawned with). Jobs launched in-process here must belong to that
+    // instance: a foreign id leaves them unconfirmed, and the daemon then refuses to start over them.
+    let daemon_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp7-test",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+    )
+    .expect("record the runtime instance the daemon will adopt");
+    let runtime_instance_id = daemon_instance.runtime_instance_id;
     let mut wrappers = Vec::new();
     thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,
-        "ri-c3-1338-runtime",
+        &runtime_instance_id,
         Some(JobIsolation::SameUidOptIn),
         &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
         &mut Vec::new(),
@@ -1282,7 +1361,7 @@ fn c3_1338_live_restart_always_has_exit() {
     let refresh = thala_daemon::launch::launch_ready_jobs(
         &harvest_config,
         &connection,
-        "ri-c3-1338-runtime",
+        &runtime_instance_id,
         Some(JobIsolation::SameUidOptIn),
         &BTreeMap::from([(HarnessKind::Codex, discovery.clone())]),
         &mut harvest_doctor_entries,
@@ -1345,6 +1424,23 @@ fn c3_1338_live_restart_always_has_exit() {
         "running and waiting-harvest jobs are live or awaiting collection"
     );
 
+    // Freeze the real Core before the harvest job exits. A running Core re-ticks after every database
+    // write and would collect the exit at once; a stopped Core leaves the exit as the daemon's only
+    // durable change, which is the waiting-for-harvest state. The kill below still stops both together.
+    // Only unix can suspend a process here (SIGSTOP); on Windows this precondition is not held.
+    let core_identity_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    let first_core_identity: serde_json::Value =
+        serde_json::from_slice(&fs::read(&core_identity_path).unwrap()).unwrap();
+    let first_core_pid = first_core_identity["pid"].as_u64().unwrap() as u32;
+    #[cfg(unix)]
+    {
+        let frozen = std::process::Command::new("kill")
+            .args(["-STOP", &first_core_pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(frozen.success(), "the first Core must be frozen");
+    }
+
     fs::write(
         runtime.root.path().join("c3-1338-harvest-release"),
         b"allow the launched job to exit after Core's first tick",
@@ -1379,14 +1475,10 @@ fn c3_1338_live_restart_always_has_exit() {
         .unwrap();
     assert_eq!(
         harvested_before_restart, 0,
-        "Core is sleeping between ticks; harvest is pending"
+        "the frozen Core has not collected the exit; harvest is pending"
     );
     drop(connection);
 
-    let core_identity_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-    let first_core_identity: serde_json::Value =
-        serde_json::from_slice(&fs::read(&core_identity_path).unwrap()).unwrap();
-    let first_core_pid = first_core_identity["pid"].as_u64().unwrap() as u32;
     common::wp13::kill_daemon_and_core(&mut daemon, first_core_pid)
         .expect("test harness kills daemon and Core together");
     assert_eq!(

@@ -361,6 +361,115 @@ fn c3_1306_live_recoverable_failures_never_block() {
     // to the runtime-selected model and do not invent an observed model field.
 }
 
+/// Core 只依已採納的 plan 派工；fixture 的 Ready 列需要先採納 plan，否則 Core 會撤銷它們。
+fn adopt_fixture_plan(
+    connection: &thala_store::connection::Connection,
+    claim: &thala_domain::ids::ClaimId,
+    decision: &str,
+) {
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{DecisionId, Seq};
+
+    let facts =
+        thala_store::facts::load_claim_facts(connection, claim).expect("load fixture claim");
+    let plan = facts.plan.as_ref().expect("fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let decision_id = DecisionId::from(decision);
+    thala_store::write::insert_decision(
+        connection,
+        &Decision {
+            id: decision_id.clone(),
+            claim: Some(claim.clone()),
+            kind: DecisionKind::PlanAdopted {
+                plan: plan.id.clone(),
+                revision: plan.revision,
+                plan_review: None,
+            },
+            seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+        },
+    )
+    .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &decision_id, &|_| true)
+        .expect("adopt the fixture plan for Core dispatch");
+}
+
+/// 與 `common::launch_recovery::ready_launch_fixture` 相同的 Ready builder 列，但 gate 來源與 merge queue
+/// tip 指向 fixture HEAD（WP10 Core fixture 的同一做法）。未設定時 plan 的 gate 來源不在 target 上，
+/// Core 會判 plan 無效、改派 planning，並撤銷這兩列。
+fn c3_1307_ready_fixture() -> (
+    common::TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = common::TestRuntime::new().expect("isolated runtime");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write fake harness scenario");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake Codex environment"),
+    );
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open fixture repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let mut facts = ClaimFactsBuilder::new("claim-ready-launch-recovery").build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.merge_queue.current_tip = head.clone();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        discovery,
+        None,
+    )
+    .expect("install Ready builder fixture");
+    (runtime, config, connection, job)
+}
+
 #[test]
 fn c3_1307_long_job_does_not_block_control_plane() {
     use std::sync::mpsc;
@@ -371,8 +480,7 @@ fn c3_1307_long_job_does_not_block_control_plane() {
     };
     use thala_testkit::builders::ClaimFactsBuilder;
 
-    let (runtime, mut config, connection, first_job) =
-        common::launch_recovery::ready_launch_fixture();
+    let (runtime, mut config, connection, first_job) = c3_1307_ready_fixture();
     let release = runtime.root.path().join("f-r2-long-job-release");
     let scenario_path = config
         .inherited_env
@@ -422,6 +530,14 @@ fn c3_1307_long_job_does_not_block_control_plane() {
         .unwrap()
         .unwrap();
     let mut second_facts = ClaimFactsBuilder::new("claim-c3-1307-control-plane-b").build();
+    second_facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    // 同訂閱（codex）下 A 已佔一格；launch_capacity_ok 以 B 自己的最新授權判斷，B 的逐訂閱上限也須允許並行。
+    second_facts
+        .authorization
+        .max_concurrent_jobs_per_subscription = 2;
     let second_job = common::wp7::install_ready_builder_claim(
         &connection,
         &mut second_facts,
@@ -434,6 +550,16 @@ fn c3_1307_long_job_does_not_block_control_plane() {
         None,
     )
     .unwrap();
+    adopt_fixture_plan(
+        &connection,
+        &first_job.claim,
+        "decision-c3-1307-plan-adopt-a",
+    );
+    adopt_fixture_plan(
+        &connection,
+        &second_job.claim,
+        "decision-c3-1307-plan-adopt-b",
+    );
     config.tick_interval_ms = 10;
     drop(connection);
 

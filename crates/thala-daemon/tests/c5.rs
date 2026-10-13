@@ -81,7 +81,7 @@ fn run_builder_through_real_core_with_failure_and_marker(
     fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
 
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
-    let discovery = facts
+    let mut discovery = facts
         .snapshots
         .get(&thala_domain::snapshot::SnapshotKind::AgentCapability)
         .and_then(|snapshot| match &snapshot.body {
@@ -92,6 +92,14 @@ fn run_builder_through_real_core_with_failure_and_marker(
             _ => None,
         })
         .expect("fixture has Codex discovery");
+    // Launch treats an observation later than its own clock as stale and skips the job silently.
+    // The clock can step back (WSL2 follows the host clock), so the fixture's observation time sits
+    // a margin in the past instead of at the wall-clock instant it was taken.
+    discovery.observed_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
     let mut wrappers = Vec::new();
     let mut doctor = Vec::new();
     thala_daemon::launch::launch_ready_jobs(

@@ -1361,9 +1361,19 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
     daemon_config.inherited_env.remove("THALA_TEST_CRASH_AT");
     daemon_config.harness_tables.clear();
     daemon_config.harness_executables.clear();
+    // The fixture records its runtime instance with the epoch "ri-wp12b-cleanup". The daemon must
+    // restart under that same epoch; otherwise it treats the live gated job as belonging to an old
+    // instance and refuses to record the new one. Restarts within one boot keep the same epoch.
+    let k6_epoch_file = runtime.root.path().join("k6-runtime-epoch.txt");
+    fs::write(&k6_epoch_file, b"ri-wp12b-cleanup").unwrap();
+    let k6_epoch_path = k6_epoch_file.to_string_lossy().into_owned();
     let mut daemon = if kill_daemon_at_cut {
-        let daemon = common::daemon::spawn_daemon(&runtime, &daemon_config)
-            .expect("spawn daemon while the K6 Core process owns core.lock");
+        let daemon = common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &daemon_config,
+            &[("THALA_TEST_RUNTIME_EPOCH_FILE", k6_epoch_path.as_str())],
+        )
+        .expect("spawn daemon while the K6 Core process owns core.lock");
         assert!(
             common::poll_until(Duration::from_secs(10), || {
                 Path::new(&config.paths.state_dir)
@@ -1415,8 +1425,12 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
     );
     config.inherited_env.remove("THALA_TEST_CRASH_AT");
     if kill_daemon_at_cut {
-        let mut restarted = common::daemon::spawn_daemon(&runtime, &daemon_config)
-            .expect("restart the killed daemon to complete K6 recovery");
+        let mut restarted = common::daemon::spawn_daemon_with_env(
+            &runtime,
+            &daemon_config,
+            &[("THALA_TEST_RUNTIME_EPOCH_FILE", k6_epoch_path.as_str())],
+        )
+        .expect("restart the killed daemon to complete K6 recovery");
         assert!(
             common::poll_until(Duration::from_secs(10), || {
                 connection

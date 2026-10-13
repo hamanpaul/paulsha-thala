@@ -24,6 +24,8 @@ use std::fmt;
 #[serde(deny_unknown_fields)]
 pub struct NextStepView {
     pub actions: Vec<String>,
+    #[serde(default)]
+    pub action_attempts: Vec<Option<u32>>,
 }
 
 pub type RequestedAction = Result<Box<NextAction>, NonEmptyString>;
@@ -106,6 +108,14 @@ pub enum WorkflowProgress {
 pub fn next_step_view(step: &NextStep) -> NextStepView {
     NextStepView {
         actions: step.actions().iter().map(action_label).collect(),
+        action_attempts: step
+            .actions()
+            .iter()
+            .map(|action| match action {
+                NextAction::ReadyJob(ready) => Some(ready.attempt),
+                _ => None,
+            })
+            .collect(),
     }
 }
 

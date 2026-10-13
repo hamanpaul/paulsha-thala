@@ -1453,6 +1453,61 @@ fn derived_view_for_uses_effective_step_and_claim_facts() {
 }
 
 #[test]
+fn derived_view_action_attempts_follow_ready_jobs_and_default_legacy_json() {
+    use thala_domain::job::InputManifest;
+    use thala_domain::next_step::{NextAction, ReadyJob, WaitingCondition};
+    use thala_domain::projection::NextStepView;
+
+    let facts = ClaimFactsBuilder::t0();
+    let git = facts_git_for_test(&facts);
+    let template = match derive_next_step(&facts, &git, &DeterministicFallback) {
+        Derivation::Continue(step) => step,
+        Derivation::Close(closure) => panic!("fixture should remain open: {closure:?}"),
+    };
+    let input = || InputManifest {
+        skill_list_digest: Digest([1; 32]),
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    let ready = |stage: &str, attempt| {
+        NextAction::ReadyJob(ReadyJob {
+            stage: StageId::from(stage),
+            persona: Persona::Builder,
+            attempt,
+            agent_model: model(),
+            input: input(),
+            stage_contract_digest: Digest([2; 32]),
+            estimated_units: Units(1),
+        })
+    };
+    let step = thala_domain::next_step::NextStep::new(
+        ready("build", 7),
+        vec![
+            NextAction::Waiting(WaitingCondition::AgentCapacity),
+            ready("review", 11),
+        ],
+        template.diagnostics.clone(),
+        template.trace.clone(),
+    );
+
+    let view = derived_view_for(&step, &facts, &facts.workflow, 1236);
+    let rendered = serde_json::to_value(view.rendered).unwrap();
+    assert_eq!(
+        rendered["action_attempts"],
+        serde_json::json!([7, null, 11])
+    );
+
+    let legacy: NextStepView =
+        serde_json::from_value(serde_json::json!({"actions": ["舊版下一步"]})).unwrap();
+    let legacy = serde_json::to_value(legacy).unwrap();
+    assert_eq!(legacy["action_attempts"], serde_json::json!([]));
+}
+
+#[test]
 fn validate_submit_keeps_existing_domain_error_variant_for_invalid_values() {
     let facts = ClaimFactsBuilder::t0();
     let budget = Budget::new(

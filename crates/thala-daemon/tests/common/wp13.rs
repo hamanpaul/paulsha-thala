@@ -210,6 +210,8 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
+    let persisted_projection = serde_json::to_value(&view.rendered)
+        .expect("serialize the projection produced by the real Core tick");
     let facts = thala_store::facts::load_claim_facts(&database, claim).unwrap();
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).unwrap();
     let step = continue_step(thala_domain::next_step::derive_next_step(
@@ -265,6 +267,28 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         step.trace,
     );
     let expected = next_step_view(&effective);
+    let persisted_attempts = persisted_projection["action_attempts"]
+        .as_array()
+        .expect("Core-persisted projection includes action attempts");
+    assert_eq!(
+        persisted_attempts.len(),
+        effective.actions().len(),
+        "attempt entries stay aligned with the persisted action order"
+    );
+    for (index, action) in effective.actions().iter().enumerate() {
+        let expected_attempt = match action {
+            NextAction::ReadyJob(ready) => serde_json::json!(ready.attempt),
+            _ => serde_json::Value::Null,
+        };
+        assert_eq!(
+            persisted_attempts[index], expected_attempt,
+            "persisted action attempt at index {index} must match its structured action"
+        );
+        assert!(
+            thala_domain::projection::admit(&effective, &Ok(Box::new(action.clone()))).is_ok(),
+            "persisted action at index {index} must be admitted by the effective step"
+        );
+    }
     assert_eq!(
         view.rendered, expected,
         "Core-persisted projection must match its structured effective actions"
@@ -290,7 +314,20 @@ fn assert_status_actions_admitted_with_pending_rewrite(
                 _ => None,
             })
             .expect("effective Core action preserves the pending Ready job");
+        let effective_ready_index = effective
+            .actions()
+            .iter()
+            .position(|action| {
+                matches!(action,
+                NextAction::ReadyJob(ready) if ready.stage == durable.stage)
+            })
+            .expect("effective Ready action has a stable projection index");
         assert_eq!(Some(effective_ready.attempt), Some(durable.r#ref.attempt));
+        assert_eq!(
+            persisted_attempts[effective_ready_index],
+            serde_json::json!(durable.r#ref.attempt),
+            "Core-persisted attempt is the durable pending Ready attempt"
+        );
         assert_ne!(raw.attempt, durable.r#ref.attempt);
         assert_ne!(raw.attempt, effective_ready.attempt);
         assert!(thala_domain::projection::admit(
@@ -313,6 +350,10 @@ fn assert_status_actions_admitted_with_pending_rewrite(
     .unwrap();
     assert!(output.status.success(), "status failed: {output:?}");
     let status: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        status["claims"][0]["rendered"]["action_attempts"], persisted_projection["action_attempts"],
+        "CLI status must expose the same persisted action attempts"
+    );
     let rendered = status["claims"][0]["rendered"]["actions"]
         .as_array()
         .unwrap();

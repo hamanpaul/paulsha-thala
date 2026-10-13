@@ -1099,6 +1099,7 @@ mod tests {
             facts_seq: Seq(facts_seq as u64),
             rendered: NextStepView {
                 actions: vec!["已保存的下一步".to_owned()],
+                action_attempts: vec![None],
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {

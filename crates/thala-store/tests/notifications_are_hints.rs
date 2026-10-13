@@ -82,6 +82,7 @@ fn v7_delete_notifications_leaves_query_unchanged_m3() {
             facts_seq: Seq(1),
             rendered: NextStepView {
                 actions: vec!["loader fixture".into()],
+                action_attempts: vec![None],
             },
             questions: Vec::new(),
             progress: WorkflowProgress::Criteria {

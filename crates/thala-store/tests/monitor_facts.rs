@@ -30,6 +30,7 @@ fn derived_view(
         facts_seq: Seq(facts_seq),
         rendered: NextStepView {
             actions: actions.iter().map(|value| (*value).to_owned()).collect(),
+            action_attempts: vec![None; actions.len()],
         },
         questions: Vec::new(),
         progress: WorkflowProgress::Criteria {

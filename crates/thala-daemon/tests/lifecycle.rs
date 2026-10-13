@@ -409,6 +409,25 @@ fn configure_harness_sleep(config: &thala_daemon::config::DaemonConfig, millisec
     fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+/// Holds the fake job until the test writes the returned release file. The timeout only bounds a
+/// leaked job after a failed test, and is far longer than any window in which the job must live.
+fn configure_job_release_gate(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+) -> PathBuf {
+    let release = runtime.root.path().join("release-fake-harness");
+    let scenario = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture must point at the fake harness scenario");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
+    value["wait_for_release_file"] = serde_json::json!(release);
+    value["wait_timeout_ms"] = serde_json::json!(60_000);
+    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
+    release
+}
+
 fn disable_background_discovery(config: &mut thala_daemon::config::DaemonConfig) {
     config.harness_tables.clear();
     config.harness_executables.clear();
@@ -2043,7 +2062,7 @@ fn s11_2_second_shutdown_signal_exits_immediately() {
 
 fn s11_2_daemon_shutdown_leaves_jobs_running() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 4_000);
+    let release = configure_job_release_gate(&runtime, &config);
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
@@ -2097,10 +2116,17 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
         "daemon shutdown leaves the launched job process tree running"
     );
 
-    let mut restarted = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    // The restarted daemon gets a passive Core stub, as the first daemon had. A real Core would
+    // collect the terminal record by itself, and the daemon would then never record the exit.
+    let passive = PassiveCore::new(&runtime);
+    let mut restarted = RunningDaemon(
+        spawn_daemon_for_shutdown_with_env(&runtime, &config, &passive.env()).unwrap(),
+    );
     wait_for_ready(&mut restarted.0, &runtime);
+    // Release the job only after the restarted daemon is ready, so that daemon observes the exit.
+    fs::write(&release, b"release").unwrap();
     let terminal_path = runtime_dir.join("terminal.json");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !terminal_path.is_file() {
         assert!(
             Instant::now() < deadline,

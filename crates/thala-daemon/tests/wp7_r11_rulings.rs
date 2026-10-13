@@ -200,6 +200,12 @@ fn codex_discovery(connection: &thala_store::connection::Connection, job: &Job) 
         .expect("the fixture stores a Codex discovery record")
 }
 
+/// The daemon runs this test as its passive Core stub (see `common::daemon::PassiveCore`).
+#[test]
+fn c8_core_lock_stub_process_child() {
+    common::daemon::run_passive_core_stub();
+}
+
 /// A launch that crashed after its wrapper spawned and before SQLite recorded it, under the runtime
 /// instance the daemon held at that time. The job finishes while the daemon is down, then the daemon
 /// restarts under a new epoch. The adopted launch is recorded and collected once; the attempt is not
@@ -249,14 +255,14 @@ fn m3_wp7_r11_spawned_launch_is_adopted_under_previous_instance_across_epoch_cha
     let epoch_file = runtime.root.path().join("wp7-r11-epoch.txt");
     fs::write(&epoch_file, b"ri-wp7-r11-next").unwrap();
     let epoch_path = epoch_file.to_string_lossy().into_owned();
-    let mut daemon = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &[("THALA_TEST_RUNTIME_EPOCH_FILE", epoch_path.as_str())],
-        )
-        .unwrap(),
+    // The Core is the passive stub: the test harvests the adopted launch itself at the end.
+    let passive = common::daemon::PassiveCore::new(&runtime);
+    let stub_env = common::daemon::passive_core_env(
+        &passive,
+        &[("THALA_TEST_RUNTIME_EPOCH_FILE", epoch_path.as_str())],
     );
+    let mut daemon =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     let ready = wait_for_ready(&mut daemon.0, &runtime);
     let next = thala_store::facts::load_runtime_instance(&connection)
         .unwrap()

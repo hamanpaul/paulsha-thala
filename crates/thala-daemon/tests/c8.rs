@@ -801,11 +801,32 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let outcome = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
-    assert!(matches!(
-        outcome,
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
+    // The restarted Core is the real thala-core, which collects the completed job itself. The test
+    // waits for that collection and does not harvest on the Core's behalf.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let collected = thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.r#ref == job.r#ref
+                    && matches!(
+                        row.state,
+                        thala_domain::job::JobState::Terminal {
+                            collected: true,
+                            ..
+                        }
+                    )
+            });
+        if collected {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "restarted real Core did not collect the completed job"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let rows = thala_store::facts::load_jobs(&connection, &job.claim).unwrap();
     assert_eq!(
         rows.len(),
@@ -813,18 +834,9 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         "Core restart must not create another attempt"
     );
     assert_eq!(rows[0].r#ref, job.r#ref);
-    assert!(matches!(
-        rows[0].state,
-        thala_domain::job::JobState::Terminal {
-            collected: true,
-            ..
-        }
-    ));
-    let second = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
-    assert!(matches!(
-        second,
-        thala_store::write::HarvestOutcome::AlreadyCollected
-    ));
+    assert_eq!(rows[0].generation, job.generation);
+    // Collected exactly once: a later tick of the real Core must not add a second result.
+    std::thread::sleep(std::time::Duration::from_millis(300));
     let result_count: i64 = connection
         .query_row(
             "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2",
@@ -833,10 +845,59 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         )
         .unwrap();
     assert_eq!(result_count, 1);
-    assert_eq!(rows[0].generation, job.generation);
+    assert!(matches!(
+        thala_store::facts::load_jobs(&connection, &job.claim).unwrap()[0].state,
+        thala_domain::job::JobState::Terminal {
+            collected: true,
+            ..
+        }
+    ));
     assert!(!std::fs::read(runtime_dir.join("stdout.log"))
         .unwrap()
         .is_empty());
+    stop_real_core(&runtime, &mut daemon.0);
+}
+
+/// Stops the real Core that the daemon started for this test. The daemon is killed first so that
+/// nothing restarts the Core. The Core is then asked to stop, and the test waits until core.lock is
+/// free. That holds even when the exited Core is never reaped.
+#[allow(clippy::incompatible_msrv)]
+fn stop_real_core(runtime: &common::TestRuntime, daemon: &mut Child) {
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let state_dir = std::path::Path::new(&runtime.paths.state_dir);
+    #[cfg(unix)]
+    {
+        let identity: serde_json::Value =
+            thala_daemon::envelope_io::read_json(state_dir.join("core-runtime.json")).unwrap();
+        let pid = identity["pid"]
+            .as_u64()
+            .expect("Core identity carries its pid");
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to ask the real Core to stop");
+    }
+    // The Windows Core stops on its core-stop flag file (see `stop_requested`).
+    #[cfg(windows)]
+    std::fs::write(state_dir.join("core-stop"), b"stop").unwrap();
+    let lock_path = state_dir.join("core.lock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .try_lock()
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "real Core kept core.lock after SIGTERM"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 struct RunningDaemon(Child);

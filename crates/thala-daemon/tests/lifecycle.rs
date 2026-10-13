@@ -2,6 +2,10 @@
 
 mod common;
 
+use common::daemon::{
+    passive_core_env, PassiveCore, CORE_LOCK_ACQUIRED_FILE, CORE_LOCK_BARRIER_FILE,
+};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -112,7 +116,12 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
     );
     drop(common::launch::open_test_store(&runtime).unwrap());
 
-    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    // The Core is the passive stub. The real Core cannot load this claim, which has no target-branch
+    // snapshot, and this test checks only the daemon's own launch-time discovery.
+    let passive = PassiveCore::new(&runtime);
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &passive.env()).unwrap(),
+    );
     wait_for_ready(&mut daemon.0, &runtime);
     let has_startup_inventory = |logs: &[Value]| {
         [
@@ -752,6 +761,8 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
 #[test]
 fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // The Core is the passive stub: a real Core would derive and harvest this job itself.
+    let passive = PassiveCore::new(&runtime);
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
@@ -772,27 +783,16 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let before: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
 
-    let mut first = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    let stub_env = passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
+    let mut first =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut first.0, &runtime);
     first.0.kill().unwrap();
     first.0.wait().unwrap();
     remove_stale_unix_monitor_endpoint(&config);
 
-    let mut restarted = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    let mut restarted =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut restarted.0, &runtime);
     let after: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
@@ -929,6 +929,8 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     use thala_domain::job::{CancelIntent, CancelReason};
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // The Core is the passive stub: a real Core would derive and harvest this job itself.
+    let passive = PassiveCore::new(&runtime);
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
@@ -968,14 +970,9 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
     clear_scenario_delay_after_job_start(&config);
 
-    let mut restarted = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    let stub_env = passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
+    let mut restarted =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut restarted.0, &runtime);
     wrappers.0.remove(0).wait().unwrap();
     assert!(runtime_dir.join("terminal.json").is_file());
@@ -1614,11 +1611,8 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     assert_eq!(fs::read(&core_lock_path).unwrap(), b"");
 }
 
-/// Barrier files beside the stop file. The test arms `CORE_LOCK_BARRIER_FILE` before the daemon
-/// spawns the stub; the stub writes `CORE_LOCK_ACQUIRED_FILE` once it holds core.lock, then waits
-/// until the test removes the barrier before it publishes its identity.
-const CORE_LOCK_ACQUIRED_FILE: &str = "core-lock-acquired";
-const CORE_LOCK_BARRIER_FILE: &str = "core-lock-barrier";
+// The test arms the barrier file before the daemon spawns the stub. The stub side of this handshake
+// is `common::daemon::run_passive_core_stub`.
 
 struct CoreLockStubStopGuard(PathBuf);
 
@@ -1667,54 +1661,10 @@ fn c8_fake_core_process_child() {
     }
 }
 
+/// The daemon runs this test as its passive Core stub (see `common::daemon::PassiveCore`).
 #[test]
-#[allow(clippy::incompatible_msrv)]
 fn c8_core_lock_stub_process_child() {
-    let Some(lock_path) = std::env::var_os("THALA_TEST_CORE_LOCK_PATH") else {
-        return;
-    };
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .unwrap();
-    // Liveness is the OS lock alone; core.lock content is never written (m3-wp7-r6-rulings).
-    lock.try_lock().unwrap();
-
-    let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
-    if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
-        use std::io::Write;
-        let mut spawns = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(spawn_path)
-            .unwrap();
-        spawns.write_all(b"spawn\n").unwrap();
-    }
-
-    let barrier = stop.with_file_name(CORE_LOCK_BARRIER_FILE);
-    if barrier.exists() {
-        fs::write(stop.with_file_name(CORE_LOCK_ACQUIRED_FILE), b"locked").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        while barrier.exists() && !stop.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    let identity = serde_json::json!({
-        "pid": std::process::id(),
-        "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
-        "nonce": "0123456789abcdef0123456789abcdef",
-        "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
-    });
-    let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
-    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while !stop.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
+    common::daemon::run_passive_core_stub();
 }
 
 #[test]
@@ -1890,6 +1840,11 @@ fn read_core_identity(path: &Path) -> Option<serde_json::Value> {
 #[test]
 fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // This test needs the Core to die so that the daemon restarts it under backoff. The passive stub
+    // exits right after it publishes its identity, and it derives nothing that could interfere with
+    // the job.
+    let passive = PassiveCore::new(&runtime);
+    passive.exit_on_spawn();
     let release = runtime.root.path().join("release-fake-harness");
     let scenario_path = config
         .inherited_env
@@ -1903,9 +1858,9 @@ fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
     config.tick_interval_ms = 20;
     drop(connection);
 
-    let mut daemon = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(&runtime, &config, &PINNED_CORE_RESTART_ENV).unwrap(),
-    );
+    let stub_env = passive_core_env(&passive, &PINNED_CORE_RESTART_ENV);
+    let mut daemon =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut daemon.0, &runtime);
     wait_for_fake_harness_start(&config);
     let state_dir = Path::new(&runtime.paths.state_dir);

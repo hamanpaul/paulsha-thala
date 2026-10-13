@@ -174,11 +174,11 @@ pub fn stop_daemon_and_read_stderr(child: &mut Child) -> String {
     stderr_text(child)
 }
 
-/// Daemon-process environment that shortens the Core restart backoff for fixtures whose Core is a stub.
+/// Daemon-process environment that shortens the Core restart backoff for fixtures that kill or
+/// replace their Core.
 ///
-/// `thala-core` is still an empty binary (WP10), so each spawned Core exits at once. With the
-/// production backoff (1, 2, 4 ... s) the daemon's tick loop sleeps between restarts and does not
-/// rediscover job exits for seconds. Only test-support builds read these keys.
+/// With the production backoff (1, 2, 4 ... s) the daemon's tick loop sleeps between restarts and
+/// does not rediscover job exits for seconds. Only test-support builds read these keys.
 ///
 /// These must not go into `config.inherited_env`: that map becomes every job's `launch.env`, and the
 /// wrapper refuses `THALA_*` keys other than `THALA_FAKE_*`.
@@ -186,6 +186,122 @@ pub const FAST_CORE_RESTART_ENV: [(&str, &str); 2] = [
     ("THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS", "50"),
     ("THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS", "50"),
 ];
+
+/// Barrier files beside the stop file, used by [`run_passive_core_stub`]. A test binary that serves
+/// as the stub must also define a test named `c8_core_lock_stub_process_child`, which the daemon runs
+/// with `--exact`.
+pub const CORE_LOCK_ACQUIRED_FILE: &str = "core-lock-acquired";
+pub const CORE_LOCK_BARRIER_FILE: &str = "core-lock-barrier";
+
+/// Body of the passive Core stub. It takes core.lock, publishes a Core identity with a fresh nonce,
+/// and then only waits for the stop file. It never derives, dispatches or harvests, so a test that
+/// drives those steps itself is not raced by a real Core. Liveness is the OS lock alone; the lock
+/// content is never written (m3-wp7-r6-rulings).
+#[allow(clippy::incompatible_msrv)]
+pub fn run_passive_core_stub() {
+    let Some(lock_path) = std::env::var_os("THALA_TEST_CORE_LOCK_PATH") else {
+        return;
+    };
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
+    if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
+        use std::io::Write;
+        let mut spawns = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spawn_path)
+            .unwrap();
+        spawns.write_all(b"spawn\n").unwrap();
+    }
+
+    let barrier = stop.with_file_name(CORE_LOCK_BARRIER_FILE);
+    if barrier.exists() {
+        fs::write(stop.with_file_name(CORE_LOCK_ACQUIRED_FILE), b"locked").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while barrier.exists() && !stop.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).unwrap();
+    let identity = serde_json::json!({
+        "pid": std::process::id(),
+        "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
+        "nonce": nonce.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+        "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
+    });
+    let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
+    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !stop.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The passive stub as this test's Core. [`PassiveCore::env`] selects it for the daemon. Dropping
+/// the guard writes the stop file, so every stub this test started exits when the test ends.
+pub struct PassiveCore {
+    executable: String,
+    stop: PathBuf,
+    stop_text: String,
+}
+
+impl PassiveCore {
+    pub fn new(runtime: &TestRuntime) -> Self {
+        let stop = runtime.root.path().join("passive-core-stop");
+        let executable = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stop_text = stop.to_string_lossy().into_owned();
+        Self {
+            executable,
+            stop,
+            stop_text,
+        }
+    }
+
+    /// Creates the stop file before the daemon starts, so each stub exits right after it publishes
+    /// its identity. Used where the test needs the Core to die and be restarted.
+    pub fn exit_on_spawn(&self) {
+        fs::write(&self.stop, b"stop").unwrap();
+    }
+
+    /// Daemon-process variables that make the daemon start this stub instead of `thala-core`.
+    pub fn env(&self) -> [(&str, &str); 2] {
+        [
+            ("THALA_TEST_CORE_STUB_EXECUTABLE", self.executable.as_str()),
+            ("THALA_TEST_CORE_STUB_STOP_PATH", self.stop_text.as_str()),
+        ]
+    }
+}
+
+impl Drop for PassiveCore {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.stop, b"stop");
+    }
+}
+
+/// Daemon environment for a test whose Core is the passive stub, plus the test's own variables.
+pub fn passive_core_env<'a>(
+    passive: &'a PassiveCore,
+    extra: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    passive
+        .env()
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect()
+}
 
 pub fn prompt_launch(runtime: &TestRuntime, scenario: &Path) -> io::Result<LaunchRecord> {
     let environment = runtime

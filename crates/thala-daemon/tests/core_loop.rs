@@ -179,6 +179,169 @@ fn c8_second_real_core_exits_without_overwriting_runtime_identity() {
     assert!(owner.wait().expect("Core shutdown").success());
 }
 
+/// m3-wp7-r11-rulings (b), Core half: the real Core opens an existing core.lock read-write and keeps
+/// its content and inode, and it publishes its identity only after it holds the lock.
+#[test]
+fn m3_wp7_r11_real_core_opens_existing_core_lock_without_truncating_or_recreating_it() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let config = common::daemon_config(&runtime).expect("injected daemon config");
+    let lock_path = Path::new(&config.paths.state_dir).join("core.lock");
+    fs::write(&lock_path, b"prepared-by-daemon").expect("prepare core.lock");
+    #[cfg(unix)]
+    let inode_before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&lock_path).expect("stat core.lock").ino()
+    };
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-core-lock-keep")
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity after locking");
+    assert_eq!(
+        fs::read(&lock_path).expect("read core.lock"),
+        b"prepared-by-daemon",
+        "opening core.lock must not truncate it"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = fs::metadata(&lock_path).expect("stat core.lock");
+        assert_eq!(after.ino(), inode_before, "core.lock must not be recreated");
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+/// m3-wp10-r2-rulings: a claim without a plan has no planner stage in its facts. Core still
+/// dispatches the bootstrap planning job (persona planner, input Spec, output Plan, no required
+/// skills), and the daemon's launch resolves the same stage and renders an empty Required skills
+/// section. Unix only, like the fake-harness launch tests beside it.
+#[cfg(unix)]
+#[test]
+fn m3_wp10_r2_plan_less_claim_dispatches_and_launches_bootstrap_planner() {
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let (mut config, connection, claim) =
+        core_loop_open_claim_fixture_with(&runtime, "claim-wp10-r2-no-plan", |facts| {
+            facts.plan = None
+        });
+    let facts =
+        thala_store::facts::load_claim_facts(&connection, &claim).expect("load fixture facts");
+    assert!(facts.plan.is_none(), "the fixture claim has no plan");
+    let discovery = facts
+        .snapshots
+        .get(&SnapshotKind::AgentCapability)
+        .and_then(|snapshot| match &snapshot.body {
+            SnapshotBody::AgentCapability { discovered, .. } => discovered
+                .iter()
+                .find(|record| record.harness == HarnessKind::Codex)
+                .cloned(),
+            _ => None,
+        })
+        .expect("fixture has Codex discovery");
+    // The fixture's inventory time lies in the future, which launch treats as stale. Launch sees a
+    // freshly observed inventory, as the daemon would after its startup discovery.
+    let discovery = DiscoveryRecord {
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs()
+            .saturating_sub(60),
+        ..discovery
+    };
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({ "paid_call": false }))
+        .expect("write fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake Codex harness environment"),
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-r2-no-plan",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity");
+    let planning = wait_for_bootstrap_planning_job(&connection, &claim);
+    core.request_stop().expect("stop Core after dispatch");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    assert_eq!(planning.persona, thala_domain::persona::Persona::Planner);
+    assert!(planning.input.required_skill_digests.is_empty());
+
+    let mut wrappers = Vec::new();
+    let mut doctor = Vec::new();
+    let process_tree = common::launch::TestProcessTree::new();
+    thala_daemon::launch::launch_ready_jobs(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        Some(JobIsolation::SameUidOptIn),
+        &BTreeMap::from([(HarnessKind::Codex, discovery)]),
+        &mut doctor,
+        &mut wrappers,
+        &process_tree,
+    )
+    .expect("daemon launch resolves the bootstrap planning stage");
+    assert_eq!(
+        wrappers.len(),
+        1,
+        "the bootstrap planner launches once; doctor={doctor:?}"
+    );
+    let runtime_dir = Path::new(&config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        planning.r#ref.job, planning.r#ref.attempt
+    ));
+    let prompt =
+        fs::read_to_string(runtime_dir.join("prompt.md")).expect("launch wrote the prompt");
+    assert!(
+        prompt.starts_with("# Required skills\n無\n"),
+        "a planning job without required skills renders an empty section; prompt: {prompt}"
+    );
+    assert!(
+        prompt.contains("goal of claim-wp10-r2-no-plan"),
+        "the planner prompt is built from the Spec input"
+    );
+    assert!(wrappers
+        .remove(0)
+        .wait()
+        .expect("planner wrapper exits")
+        .success());
+}
+
+#[cfg(unix)]
+fn wait_for_bootstrap_planning_job(
+    connection: &thala_store::connection::Connection,
+    claim: &thala_domain::ids::ClaimId,
+) -> thala_domain::job::Job {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let planning = thala_store::facts::load_jobs(connection, claim)
+            .expect("load claim jobs")
+            .into_iter()
+            .find(|job| {
+                job.stage == thala_domain::ids::StageId::from(thala_domain::ids::StageId::PLANNING)
+                    && job.current
+                    && matches!(job.state, thala_domain::job::JobState::Ready)
+            });
+        if let Some(job) = planning {
+            return job;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not dispatch the bootstrap planning job"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn m3_wp11_real_core_tick_publishes_slow_tick_streak_for_doctor() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
@@ -652,6 +815,370 @@ fn c8_a_core_kill_reattaches_same_attempt_same_generation() {
         )
         .expect("count harvested results");
     assert_eq!(result_count, 1);
+}
+
+/// What Core derived and recorded for a claim, for a wait in a real-Core test that never completes.
+fn claim_derivation_diagnostic(
+    connection: &thala_store::connection::Connection,
+    claim: &thala_domain::ids::ClaimId,
+) -> String {
+    let jobs = thala_store::facts::load_jobs(connection, claim)
+        .map(|jobs| {
+            jobs.iter()
+                .map(|job| format!("{}@{}:{:?}", job.stage, job.r#ref.attempt, job.state))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|error| format!("<jobs unreadable: {error}>"));
+    let operations: Option<String> = connection
+        .query_row(
+            "SELECT group_concat(kind || '/' || ifnull(result_kind, '-') || '/' || ifnull(failure_json, '-'), ' | ')
+             FROM git_operations WHERE claim_id = ?1",
+            rusqlite::params![claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap_or(None);
+    let view: String = connection
+        .query_row(
+            "SELECT view_json FROM derived_views WHERE claim_id = ?1",
+            rusqlite::params![claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| format!("<view unreadable: {error}>"));
+    format!(
+        "jobs=[{jobs}]; git_operations=[{}]; view={view}",
+        operations.unwrap_or_default()
+    )
+}
+
+/// Installs a builder claim whose plan the real Core adopts, as `c8_no_expected_build_job_...` does,
+/// and returns its Ready builder job. `closing` is the plan's required closing operations, and the
+/// authorization allows each of them.
+fn install_adopted_builder_claim(
+    runtime: &common::TestRuntime,
+    connection: &thala_store::connection::Connection,
+    claim_id: &str,
+    closing: std::collections::BTreeSet<thala_domain::git_operation::GitOperationKind>,
+) -> thala_domain::job::Job {
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open fixture repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::new(claim_id).build();
+    facts.authorization.same_uid_opt_in = true;
+    facts
+        .authorization
+        .allowed_git_operations
+        .extend(closing.iter().cloned());
+    {
+        let plan = facts.plan.as_mut().expect("builder fixture has a plan");
+        plan.spec_version = facts.spec.version;
+        plan.required_closing_operations = closing;
+    }
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("builder fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        // A minute in the past: a wall-clock step on WSL2 must not leave the inventory future-dated.
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs()
+            .saturating_sub(60),
+        login_failure_valid_until_unix: None,
+    };
+    let job = common::launch::install_ready_builder_fixture(
+        connection, &mut facts, head, discovery, None,
+    )
+    .expect("install the builder fixture");
+    let plan = facts.plan.as_ref().expect("builder fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read next facts sequence");
+    let adoption = thala_domain::decision::Decision {
+        id: thala_domain::ids::DecisionId::from(format!("{claim_id}-plan-adoption")),
+        claim: Some(job.claim.clone()),
+        kind: thala_domain::decision::DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(u64::try_from(next_seq).expect("facts sequence is non-negative")),
+    };
+    thala_store::write::insert_decision(connection, &adoption)
+        .expect("persist plan adoption decision");
+    thala_store::write::adopt_plan(connection, &plan.id, plan.revision, &adoption.id, &|_| true)
+        .expect("adopt the builder plan for Core dispatch");
+    job
+}
+
+/// Rewrites the fake builder's scenario: the model it reports, and the git actions it runs in its
+/// detached worktree.
+fn set_builder_scenario(
+    config: &thala_daemon::config::DaemonConfig,
+    job: &thala_domain::job::Job,
+    git_actions: serde_json::Value,
+) {
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    scenario["git_actions"] = git_actions;
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+}
+
+/// m3-wp10-r2 item 5. A builder commits on its detached HEAD and is collected. Core then creates the
+/// candidate ref as a git operation. The operation carries the candidate's result tree, which the
+/// 0003 guard requires, and it succeeds.
+#[test]
+fn m3_wp10_r2_collected_builder_commit_creates_candidate_ref_with_result_tree() {
+    use rusqlite::OptionalExtension;
+    use std::collections::BTreeSet;
+    use thala_domain::candidate::CandidateIdentity;
+    use thala_domain::git_operation::GitOperationKind;
+    use thala_domain::job::LaunchRecord;
+    use thala_git::cli::GitCli;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = install_adopted_builder_claim(
+        &runtime,
+        &connection,
+        "claim-wp10-r2-candidate-ref",
+        BTreeSet::from([GitOperationKind::CreateCandidateRef]),
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-r2-candidate-ref",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    set_builder_scenario(
+        &config,
+        &job,
+        serde_json::json!([
+            ["add", "builder-output.txt"],
+            ["commit", "--quiet", "-m", "builder output"]
+        ]),
+    );
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["write_file"] = serde_json::json!("builder-output.txt");
+    scenario["write_content"] = serde_json::json!("candidate output\n");
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch builder in its detached worktree");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect builder output");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &job.r#ref);
+
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let launch: LaunchRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("launch.json")).unwrap();
+    let git = GitCli::open(&runtime.repo_dir).unwrap();
+    let builder_head = git
+        .head_commit(Path::new(launch.worktree_path.as_deref().unwrap()))
+        .unwrap()
+        .expect("builder worktree has a HEAD commit");
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let candidate = facts
+        .candidates
+        .first()
+        .expect("harvest accepted the builder candidate");
+    let CandidateIdentity::Git { tree, .. } = &candidate.identity else {
+        panic!("the builder candidate has a Git identity");
+    };
+    let tree = tree.to_string();
+
+    // Core creates the candidate ref on a later tick, recorded as a git operation.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let operation = loop {
+        let row = connection
+            .query_row(
+                "SELECT expected_result_kind, expected_result_id, result_kind
+                 FROM git_operations
+                 WHERE claim_id = ?1 AND kind = 'create_candidate_ref' AND result_kind IS NOT NULL",
+                rusqlite::params![job.claim.as_ref()],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .unwrap();
+        if let Some(row) = row {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not complete the candidate ref operation; {}",
+            claim_derivation_diagnostic(&connection, &job.claim)
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(operation.0.as_deref(), Some("result_tree"));
+    assert_eq!(operation.1.as_deref(), Some(tree.as_str()));
+    assert_eq!(operation.2.as_deref(), Some("succeeded"));
+    let refs = git.for_each_ref("refs/thala/candidates/").unwrap();
+    assert!(
+        refs.iter().any(|(_, commit)| commit == &builder_head),
+        "the candidate ref points at the builder commit; refs={refs:?}"
+    );
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+/// m3-wp10-r6-rulings (b) and §10.2 condition (3). A builder that leaves no new commit retains no
+/// candidate. Its collection records CandidateNotRetained and creates no candidate ref. The
+/// derivation counts the unretained output as one failed builder attempt, and Core dispatches the
+/// next attempt.
+#[test]
+fn m3_wp10_r6_uncommitted_builder_records_candidate_not_retained_and_retries() {
+    use std::collections::BTreeSet;
+    use thala_git::cli::GitCli;
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write non-paid fake harness scenario");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = install_adopted_builder_claim(
+        &runtime,
+        &connection,
+        "claim-wp10-r6-not-retained",
+        BTreeSet::new(),
+    );
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "ri-wp10-r6-not-retained",
+        1_800_000_000,
+    )
+    .expect("record runtime instance");
+    set_builder_scenario(&config, &job, serde_json::json!([]));
+
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &runtime_instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch builder that makes no commit");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut core =
+        common::core_loop::spawn_core(&runtime, &config, &runtime_instance.runtime_instance_id)
+            .expect("spawn real Core to collect builder output");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    wait_for_job_collection(&connection, &job.r#ref);
+
+    let not_retained: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM decisions
+             WHERE kind = 'candidate_not_retained' AND not_retained_job_id = ?1 AND not_retained_attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        not_retained, 1,
+        "collecting the builder records CandidateNotRetained once"
+    );
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    assert!(
+        facts.candidates.is_empty(),
+        "a builder without a new commit retains no candidate"
+    );
+    let git = GitCli::open(&runtime.repo_dir).unwrap();
+    assert!(
+        git.for_each_ref("refs/thala/candidates/")
+            .unwrap()
+            .is_empty(),
+        "no candidate ref is created for an unretained output"
+    );
+
+    // The unretained output counts as one failed builder attempt, so the next attempt is dispatched.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let retry_dispatched = thala_store::facts::load_jobs(&connection, &job.claim)
+            .unwrap()
+            .iter()
+            .any(|row| row.stage == job.stage && row.r#ref.attempt == job.r#ref.attempt + 1);
+        if retry_dispatched {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not dispatch the retry attempt after CandidateNotRetained; {}",
+            claim_derivation_diagnostic(&connection, &job.claim)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
 }
 
 #[test]
@@ -2311,6 +2838,20 @@ fn core_loop_open_claim_fixture(
     thala_store::connection::Connection,
     thala_domain::ids::ClaimId,
 ) {
+    core_loop_open_claim_fixture_with(runtime, claim_id, |_| {})
+}
+
+/// [`core_loop_open_claim_fixture`] with `customize` applied to the claim facts before they are
+/// persisted.
+fn core_loop_open_claim_fixture_with(
+    runtime: &common::TestRuntime,
+    claim_id: &str,
+    customize: impl FnOnce(&mut thala_domain::facts::ClaimFacts),
+) -> (
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::ids::ClaimId,
+) {
     let config = common::daemon_config(runtime).expect("injected daemon config");
     let connection = common::launch::open_test_store(runtime).expect("open fixture store");
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture repository");
@@ -2386,6 +2927,7 @@ fn core_loop_open_claim_fixture(
         )
         .expect("fixture claim budget"),
     );
+    customize(&mut facts);
     let claim = facts.claim.id.clone();
     thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
         .expect("persist initial open claim without dispatched jobs");

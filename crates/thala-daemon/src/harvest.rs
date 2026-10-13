@@ -161,8 +161,15 @@ fn harvest_job(
         }
     }
     (result, evidence) = prepare_harvest_evidence(result, evidence);
-    let (candidate, candidate_touched_paths) =
-        builder_candidate_at_harvest(git, &facts, job, &launch, terminal.as_ref(), &mut result)?;
+    let (candidate, candidate_touched_paths) = builder_candidate_at_harvest(
+        connection,
+        git,
+        &facts,
+        job,
+        &launch,
+        terminal.as_ref(),
+        &mut result,
+    )?;
     let planner_plan = planner_plan_output(&facts, job, &result);
     let (settle, release) = settlement_entries(connection, job)?;
     let quota = quota_after_job(&facts, &launch, terminal.as_ref(), &result, now);
@@ -207,9 +214,55 @@ fn harvest_job(
     Ok(())
 }
 
+/// Records that a builder job left no new commit, so it retains no candidate (m2-adv-07; §10.2
+/// condition (3); m3-wp10-r6-rulings (b)). The record is written before the harvest transaction. A
+/// Core that dies after the job is collected therefore cannot lose it. The decision id derives from
+/// the job and its commit, and an existing record is kept, so collecting again writes nothing.
+fn record_candidate_not_retained(
+    connection: &Connection,
+    job: &Job,
+    commit: &thala_domain::ids::CommitId,
+) -> io::Result<()> {
+    let id = DecisionId::from(format!(
+        "core-not-retained-{}",
+        &Digest::of(&(&job.claim, &job.r#ref, commit)).to_string()[..16]
+    ));
+    let recorded: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM decisions WHERE decision_id = ?1)",
+            rusqlite::params![id.as_ref()],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    if recorded {
+        return Ok(());
+    }
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(store_error)?;
+    let decision = Decision {
+        id,
+        claim: Some(job.claim.clone()),
+        kind: DecisionKind::CandidateNotRetained {
+            commit: commit.clone(),
+            job: job.r#ref.clone(),
+            reason: thala_domain::ids::NonEmptyString::new("builder 未留下新 commit")
+                .map_err(|error| invalid_data(&error.to_string()))?,
+        },
+        seq: Seq(u64::try_from(next_seq).map_err(|_| invalid_data("facts sequence 超出範圍"))?),
+    };
+    thala_store::write::insert_decision(connection, &decision).map_err(store_error)
+}
+
 /// Validate the builder's detached HEAD again at collection time, then persist its commit through
-/// a Core-owned branch ref and an accepted job-output candidate.
+/// a Core-owned branch ref and an accepted job-output candidate. A builder that left no new commit
+/// records `CandidateNotRetained` instead.
 fn builder_candidate_at_harvest(
+    connection: &Connection,
     git: &thala_git::cli::GitCli,
     facts: &thala_domain::facts::ClaimFacts,
     job: &Job,
@@ -242,6 +295,7 @@ fn builder_candidate_at_harvest(
         return Ok((None, None));
     };
     if head == base {
+        record_candidate_not_retained(connection, job, head)?;
         return Ok((None, None));
     }
 

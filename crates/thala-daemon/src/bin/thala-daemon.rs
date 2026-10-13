@@ -147,6 +147,11 @@ fn main() -> ExitCode {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
     }
+    #[cfg(feature = "test-support")]
+    if let Err(error) = arm_pause_from_environment() {
+        eprintln!("daemon error: {error}");
+        return ExitCode::FAILURE;
+    }
     let result = match std::env::args().nth(1).as_deref() {
         Some("job-wrapper") => run_wrapper_command(),
         _ => run_daemon(),
@@ -1684,6 +1689,22 @@ fn arm_crash_point_from_environment() -> io::Result<()> {
     let point =
         parse_crash_point(&name).ok_or_else(|| invalid_input("unknown THALA_CRASH_POINT value"))?;
     thala_daemon::crash_point::arm(Some(point));
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn arm_pause_from_environment() -> io::Result<()> {
+    let Some(name) = std::env::var_os("THALA_TEST_PAUSE_AT") else {
+        return Ok(());
+    };
+    let point = serde_json::from_value::<thala_daemon::crash_point::CrashPoint>(
+        serde_json::Value::String(name.to_string_lossy().into_owned()),
+    )
+    .map_err(|_| invalid_input("unknown THALA_TEST_PAUSE_AT value"))?;
+    let directory = std::env::var_os("THALA_TEST_PAUSE_DIR").ok_or_else(|| {
+        invalid_input("THALA_TEST_PAUSE_DIR is required with THALA_TEST_PAUSE_AT")
+    })?;
+    thala_daemon::crash_point::arm_pause(point, PathBuf::from(directory));
     Ok(())
 }
 

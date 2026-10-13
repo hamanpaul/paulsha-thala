@@ -17,6 +17,8 @@ fn main() -> ExitCode {
 fn run() -> std::io::Result<()> {
     let (config_path, isolation, runtime_instance_id) = parse_args()?;
     arm_core_crash_point_from_environment();
+    #[cfg(feature = "test-support")]
+    arm_core_pause_from_environment()?;
     let config = load_config(config_path)?;
     config.validate()?;
     let isolation = match isolation.as_str() {
@@ -41,6 +43,22 @@ fn arm_core_crash_point_from_environment() {
         parse_core_crash_point(&name)
     });
     thala_daemon::crash_point::arm(point);
+}
+
+#[cfg(feature = "test-support")]
+fn arm_core_pause_from_environment() -> std::io::Result<()> {
+    let Some(name) = std::env::var_os("THALA_TEST_PAUSE_AT") else {
+        return Ok(());
+    };
+    let point = serde_json::from_value::<thala_daemon::crash_point::CrashPoint>(
+        serde_json::Value::String(name.to_string_lossy().into_owned()),
+    )
+    .map_err(|_| invalid_input("unknown THALA_TEST_PAUSE_AT value"))?;
+    let directory = std::env::var_os("THALA_TEST_PAUSE_DIR").ok_or_else(|| {
+        invalid_input("THALA_TEST_PAUSE_DIR is required with THALA_TEST_PAUSE_AT")
+    })?;
+    thala_daemon::crash_point::arm_pause(point, PathBuf::from(directory));
+    Ok(())
 }
 
 fn parse_core_crash_point(name: &str) -> Option<thala_daemon::crash_point::CrashPoint> {

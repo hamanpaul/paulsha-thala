@@ -1096,6 +1096,17 @@ fn s17f_wp12b_launch_crash_child() {
     let runtime_instance_id = input["runtime_instance_id"].as_str().unwrap();
     let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db)).unwrap();
     thala_daemon::crash_point::arm(Some(point));
+    if let (Ok(pause_at), Some(pause_dir)) = (
+        std::env::var("THALA_TEST_PAUSE_AT"),
+        std::env::var_os("THALA_TEST_PAUSE_DIR"),
+    ) {
+        assert_eq!(
+            serde_point_name(point),
+            pause_at,
+            "pause point must match the armed crash point"
+        );
+        thala_daemon::crash_point::arm_pause(point, PathBuf::from(pause_dir));
+    }
     thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,

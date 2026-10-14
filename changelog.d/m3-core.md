@@ -1,8 +1,13 @@
 ### Added
 
-- M3 Bootstrap Execution 已合併工作包 WP0～WP12b（`feature/m3-core`，尚未出關）：新增 `thala-daemon`，包含 daemon 啟動序列與單例鎖、`runtime.lock`（runtime_root 單 daemon 獨佔）、runtime instance 閘門、job envelope 五檔與 wrapper、Linux process group 與 Windows Job Object 第一備援、受信任 gate runner（#1302）、launch／rediscover／cancel、skill 掃描與 job HOME materialization、Codex／Claude 命令表與 discovery（agy 只 discover、不派工）、monitor 查詢（Unix socket／Named Pipe）、worktree 建立與登記。
+- M3 Bootstrap Execution 已合併工作包 WP0～WP13（`feature/m3-core`，尚未出關）：新增 `thala-daemon`，包含 daemon 啟動序列與單例鎖、`runtime.lock`（runtime_root 單 daemon 獨佔）、runtime instance 閘門、job envelope 五檔與 wrapper、Linux process group 與 Windows Job Object 第一備援、受信任 gate runner（#1302）、launch／rediscover／cancel、skill 掃描與 job HOME materialization、Codex／Claude 命令表與 discovery（agy 只 discover、不派工）、monitor 查詢（Unix socket／Named Pipe）、worktree 建立與登記。
 - `thala-store` 新增 migration 0004（M3 additive 表與 trigger、寫入者分工、facts 載入）；`thala-git` 新增 worktree、refs 與 `commit_is_ancestor`、`resync_preview`、`update_ref_cas` 等 adapter 方法；`thala-domain` 新增 agent 型別與 M3 純函式（rediscover、pending Ready、stage 派工禁止、skill pinning）。
-- 尚未合併：CLI 與 doctor（WP13）【待填：合併後】。M3 出關條件尚未全數完成（E4 與 E8 未完成，見 `docs/m3-exit-report.md`）。
+- 已合併：CLI 與 doctor（WP13，`m3-wp13-merge`，合併 commit `235c88f`）。M3 出關條件尚未全數完成（E4 與 E8 未完成，見 `docs/m3-exit-report.md`）。
+- `thala status` 不自行推導，與 Core 降級路徑共用組裝。
+- `thala decide` 形狀預檢失敗退出碼 3 且不寫列；原樣帶問題所綁解決候選 R。
+- `thala refresh` 只執行命令表內的免費命令（argv 日誌驗證）。
+- `thala doctor` live 計數排除 canonical 主 checkout。
+- 盤點環境建構失敗不吞錯：refresh 退出碼 4「盤點環境不可用」，daemon 定期盤點保留上次快照。
 - C5 身分來源：codex 的 observed model 改取 harness 寫入的 rollout 檔（經 stdout 的 `thread.started.thread_id` 連結），claude 改用 `stream-json` 的 `assistant` 事件；payload 自報 model 忽略（待 owner 覆核）。
 - Prompt 經 stdin 交付（codex 以 `-`、claude 無 prompt 參數）；`dispatch_enabled` 的命令表不得含 `{prompt}`。
 - `within_allowed_scope` 在 M3 恆為 true；範圍保證來自收取時檢查、gate 與 reviewer stage。

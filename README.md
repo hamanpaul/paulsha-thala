@@ -10,11 +10,11 @@
 cargo build --workspace
 ```
 
-目前為 M3 開發階段（尚未出關）：`cargo build --workspace` 會產出 daemon 與各 bin；Core 與 CLI 的完整行為待 WP10、WP13 合併後才可用；替換安裝流程見計畫 §19。
+目前為 M3 開發階段（尚未出關）：`cargo build --workspace` 會產出 daemon 與各 bin；Core（WP10）與 CLI（WP13）已合併，M3 出關前仍有未完成項（見 `docs/m3-exit-report.md`）；替換安裝流程見計畫 §19。
 
 ## Usage
 
-本節說明 M3 的啟動方式與 CLI。M3 尚未出關：`thala-daemon` 可依設定檔前景執行；Core（`thala-core`）與 CLI（`thala`）的完整行為待 WP10、WP13 合併後才可用，合併前這兩個 bin 的 `main` 為空。
+本節說明 M3 的啟動方式與 CLI。M3 尚未出關：`thala-daemon` 可依設定檔前景執行；Core（`thala-core`）與 CLI（`thala`）已隨 WP10、WP13 合併，但 M3 實機驗收尚未執行（交 M4）。
 
 ### 元件
 
@@ -91,7 +91,7 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### thala 子命令
 
-全域選項為 `--config <PATH>`（或 `THALA_CONFIG`，`--config` 優先）。`--json`（預設）與 `--text` 是各子命令各自的選項，不是全域選項。各子命令的 `--help` 顯示完整說明。下表依 WP13 分支（`wt/m3-core/m3-cli-doctor`，tip `281ce09`）的 `cli.rs` 核對（2026-10-14），合併後需再核對。
+全域選項為 `--config <PATH>`（或 `THALA_CONFIG`，`--config` 優先）。`--json`（預設）與 `--text` 是各子命令各自的選項，不是全域選項。各子命令的 `--help` 顯示完整說明。下表依 `crates/thala-daemon/src/cli.rs` 的 clap 定義核對（2026-10-14，WP13 合併後，`235c88f`；與 `thala <子命令> --help` 實際輸出逐項比對）。
 
 | 子命令 | 說明 | 主要參數 |
 |---|---|---|
@@ -118,7 +118,7 @@ cargo test -p thala-domain --test naming_lint
 ### 已知限制
 
 - M3 尚未出關；E4 真實 harness 證據與 E8 第 4 項 Thala usage 未完成，M3 只以 fake harness 驗證，真 harness 由 M4 首次實跑時補（見 `docs/m3-exit-report.md`）。
-- store 寫入遇 busy 採無進度期限：連續 120 秒無任何提交才回 BUSY，總上限 600 秒（規格 §5.4）；目前 feature 內的實作仍為 30 秒常數，待 WP10 合併後生效。
+- store 寫入遇 busy 採無進度期限：連續 120 秒無任何提交才回 BUSY，總上限 600 秒（規格 §5.4）（WP10 已合併，實作即此行為）。
 - `runtime_root` 由 `runtime.lock` 限定單一 daemon。
 - root 執行但 git 布局不合格時退回同 UID 模式，doctor 寫 `UidSeparationUnavailable`，但未指出具體原因。
 - worktree add 與 candidate ref 解析的三次上限為 process 全域計數，daemon 重啟才重置。

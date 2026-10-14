@@ -9,6 +9,7 @@ pub mod launch_recovery;
 pub mod monitor;
 pub mod skills;
 pub mod worktree;
+pub mod worktree_cleanup;
 pub mod wp10_core;
 pub mod wp10_harvest;
 pub mod wp7;
@@ -605,6 +606,30 @@ pub(super) fn add_git_to_command_path(command: &mut Command) {
     let _ = command;
 }
 
+/// Adds the Git directory to the PATH of `config.inherited_env`, which the daemon hands to its real
+/// Core as the Core's whole environment. The Core runs `git` on that PATH, and [`daemon_config`]'s
+/// minimal PATH has no Git directory on Windows. Use it for every config whose real Core must run
+/// git. Only Windows changes anything.
+pub(super) fn add_git_to_inherited_path(config: &mut thala_daemon::config::DaemonConfig) {
+    #[cfg(windows)]
+    {
+        let key = config
+            .inherited_env
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .unwrap_or_else(|| "PATH".to_owned());
+        let base = OsString::from(config.inherited_env.get(&key).cloned().unwrap_or_default());
+        let directory = git_directory().expect("git_directory returns a directory on Windows");
+        let path = path_with_directory(&base, &directory)
+            .into_string()
+            .expect("the inherited PATH is valid Unicode");
+        config.inherited_env.insert(key, path);
+    }
+    #[cfg(not(windows))]
+    let _ = config;
+}
+
 /// Short fingerprint of a launch nonce for diagnostics. It is a truncated SHA-256 of the nonce, so
 /// two spawn sites can be compared without printing the nonce itself.
 pub(super) fn nonce_fingerprint(nonce: &str) -> String {
@@ -894,6 +919,21 @@ fn ci_gate_runner_child_runs() {
         .unwrap();
 }
 
+/// Parent directory for a test root. On Windows it is the canonical long form: `temp_dir()` can
+/// return an 8.3 short name such as `RUNNER~1`, while git prints worktree paths in long form, so a
+/// root given in short form would never match git's own paths.
+fn long_temp_parent() -> io::Result<PathBuf> {
+    let temp = std::env::temp_dir();
+    #[cfg(windows)]
+    {
+        thala_daemon::config::canonical_windows_path_for_display(&temp)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(temp)
+    }
+}
+
 impl TestRuntime {
     pub fn new() -> io::Result<Self> {
         Self::build(false)
@@ -913,10 +953,12 @@ impl TestRuntime {
     }
 
     fn build(root_mode: bool) -> io::Result<Self> {
-        let temp_parent = std::env::temp_dir();
-        let root = tempfile::tempdir().map_err(|error| {
-            Self::test_runtime_io_error("create temporary root", error, &[&temp_parent])
-        })?;
+        let temp_parent = long_temp_parent()?;
+        let root = tempfile::Builder::new()
+            .tempdir_in(&temp_parent)
+            .map_err(|error| {
+                Self::test_runtime_io_error("create temporary root", error, &[&temp_parent])
+            })?;
         let root_path = root.path();
         let home = root_path.join("home");
         let state = root_path.join("state");

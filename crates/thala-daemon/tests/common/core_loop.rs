@@ -25,6 +25,30 @@ impl CoreProcess {
         self.child.id()
     }
 
+    /// Waits until this generation of Core has completed at least one tick (core-tick.json exists);
+    /// a Core that exits first is reported with its status.
+    pub fn wait_for_first_tick(&mut self) -> io::Result<()> {
+        let path = self.state_dir.join("core-tick.json");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if path.is_file() {
+                return Ok(());
+            }
+            if let Some(status) = self.child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "Core exited before completing a tick: {status}"
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Core did not complete a tick",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     pub fn wait_for_runtime_identity(&mut self) -> io::Result<serde_json::Value> {
         let path = self.state_dir.join("core-runtime.json");
         let child_pid = u64::from(self.child.id());

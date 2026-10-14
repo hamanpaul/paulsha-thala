@@ -149,6 +149,11 @@ fn main() -> ExitCode {
         eprintln!("daemon error: {error}");
         return ExitCode::FAILURE;
     }
+    #[cfg(feature = "test-support")]
+    if let Err(error) = arm_pause_from_environment() {
+        eprintln!("daemon error: {error}");
+        return ExitCode::FAILURE;
+    }
     let result = match std::env::args().nth(1).as_deref() {
         Some("job-wrapper") => run_wrapper_command(),
         _ => run_daemon(),
@@ -232,12 +237,12 @@ fn run_daemon() -> io::Result<()> {
     let connection =
         thala_store::connection::open_path(Path::new(&config.paths.state_db)).map_err(store_io)?;
     ensure_db_sidecar_ownership(&config, trust_mode)?;
+    let mut startup_doctor_entries = Vec::new();
 
     let (instance_source, epoch) = runtime_epoch()?;
     let previous = load_runtime_instance(&connection).map_err(store_io)?;
     let mut runtime_instance = previous.clone();
     let mut launch_enabled = isolation_ready;
-    let mut startup_doctor_entries = Vec::new();
     let mut isolated_orphans = Vec::new();
     if previous.as_ref().map_or(true, |record| {
         record.source != instance_source || record.epoch != epoch
@@ -261,6 +266,12 @@ fn run_daemon() -> io::Result<()> {
         runtime_instance.ok_or_else(|| invalid_data("runtime instance is unavailable"))?;
     let epoch_gate_closed =
         runtime_instance.source != instance_source || runtime_instance.epoch != epoch;
+
+    startup_doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
+        &config,
+        &connection,
+        unix_now(),
+    ));
 
     rediscover_uncollected_jobs(
         &config,
@@ -400,6 +411,11 @@ fn run_daemon() -> io::Result<()> {
         }
         let epoch_gate_closed =
             runtime_instance.source != observed_source || runtime_instance.epoch != observed_epoch;
+        doctor_entries.extend(thala_daemon::worktree::worktree_reconcile(
+            &config,
+            &connection,
+            unix_now(),
+        ));
         rediscover_uncollected_jobs(
             &config,
             &connection,
@@ -1940,6 +1956,14 @@ fn spawn_core(
             .ok_or_else(|| invalid_data("core_uid is required"))?;
         command.uid(uid).gid(gid);
     }
+    // A core-stop flag left by an earlier Core generation would make the new Core exit right after it
+    // publishes its identity (Windows stop protocol), so the daemon clears it before every spawn.
+    if thala_daemon::core_loop::clear_stale_stop_flag(&config.paths.state_dir)? {
+        eprintln!(
+            "{} info removed stale core-stop flag before spawning Core",
+            unix_now()
+        );
+    }
     // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
     // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
     command.spawn()
@@ -2016,6 +2040,22 @@ fn arm_crash_point_from_environment() -> io::Result<()> {
     let point =
         parse_crash_point(&name).ok_or_else(|| invalid_input("unknown THALA_CRASH_POINT value"))?;
     thala_daemon::crash_point::arm(Some(point));
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn arm_pause_from_environment() -> io::Result<()> {
+    let Some(name) = std::env::var_os("THALA_TEST_PAUSE_AT") else {
+        return Ok(());
+    };
+    let point = serde_json::from_value::<thala_daemon::crash_point::CrashPoint>(
+        serde_json::Value::String(name.to_string_lossy().into_owned()),
+    )
+    .map_err(|_| invalid_input("unknown THALA_TEST_PAUSE_AT value"))?;
+    let directory = std::env::var_os("THALA_TEST_PAUSE_DIR").ok_or_else(|| {
+        invalid_input("THALA_TEST_PAUSE_DIR is required with THALA_TEST_PAUSE_AT")
+    })?;
+    thala_daemon::crash_point::arm_pause(point, PathBuf::from(directory));
     Ok(())
 }
 

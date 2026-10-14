@@ -1140,21 +1140,39 @@ pub fn load_claim_facts_with_runtime(
         ));
     }
     let transaction = connection.unchecked_transaction()?;
-    let mut facts = load_claim_facts_in_transaction(&transaction, id)?;
+    let facts = load_claim_facts_with_runtime_in_transaction(&transaction, id, instance, now_unix)?;
+    transaction.commit()?;
+    Ok(facts)
+}
+
+/// Load runtime-aware facts within a caller-owned transaction so a writer can validate and
+/// persist a transition against one SQLite snapshot.
+pub(crate) fn load_claim_facts_with_runtime_in_transaction(
+    connection: &Connection,
+    id: &ClaimId,
+    instance: &str,
+    now_unix: u64,
+) -> Result<ClaimFacts, StoreError> {
+    if instance.is_empty() {
+        return Err(StoreError::InvalidData(
+            "current runtime instance 不可為空".into(),
+        ));
+    }
+    let mut facts = load_claim_facts_in_transaction(connection, id)?;
     facts.current_runtime_instance_id = instance.to_owned();
-    facts.exited_process_trees = load_process_tree_exits(&transaction, id)?
+    facts.exited_process_trees = load_process_tree_exits(connection, id)?
         .into_keys()
         .collect();
-    facts.launch_pending_jobs = load_launch_pending_jobs(&transaction, id)?;
+    facts.launch_pending_jobs = load_launch_pending_jobs(connection, id)?;
     facts.adopted_skill_list = facts
         .plan
         .as_ref()
         .map(|plan| &plan.skill_list_digest)
-        .map(|digest| load_skill_list_by_digest(&transaction, digest))
+        .map(|digest| load_skill_list_by_digest(connection, digest))
         .transpose()?
         .flatten();
 
-    let usage = load_slot_usage(&transaction)?;
+    let usage = load_slot_usage(connection)?;
     let own_pending = facts
         .jobs
         .iter()
@@ -1179,8 +1197,7 @@ pub fn load_claim_facts_with_runtime(
         *count = count.saturating_add(pending.saturating_sub(own_count));
     }
     facts.resources.running_jobs_per_subscription = per_subscription;
-    facts.resources.subscriptions = load_runtime_subscriptions(&transaction, now_unix)?;
-    transaction.commit()?;
+    facts.resources.subscriptions = load_runtime_subscriptions(connection, now_unix)?;
     Ok(facts)
 }
 
@@ -1842,23 +1859,6 @@ pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreErr
         )?,
         "temporary reference",
     )?;
-    let cleanup_failures = {
-        let mut statement = connection.prepare(
-            "SELECT w.claim_id, w.job_id, w.attempt, f.reason FROM worktree_cleanup_failures f
-             JOIN worktrees w USING(worktree_id) ORDER BY f.observed_seq, f.worktree_id, f.attempt_no",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                ClaimId::from(row.get::<_, String>(0)?),
-                JobRef {
-                    job: JobId::from(row.get::<_, String>(1)?),
-                    attempt: row.get(2)?,
-                },
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
     let isolated = {
         let mut statement = connection.prepare(
             "SELECT snapshot_id, reason FROM isolated_snapshots ORDER BY isolated_seq, snapshot_id",
@@ -1868,15 +1868,7 @@ pub fn load_doctor_facts(connection: &Connection) -> Result<DoctorView, StoreErr
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    let mut entries = cleanup_failures
-        .into_iter()
-        .map(|(claim, job, detail)| DoctorEntry {
-            kind: DoctorKind::WorktreeCleanupFailed,
-            claim: Some(claim),
-            job: Some(job),
-            detail,
-        })
-        .collect::<Vec<_>>();
+    let mut entries = Vec::new();
     entries.extend(isolated.into_iter().map(|(snapshot, reason)| DoctorEntry {
         kind: DoctorKind::SnapshotIsolated,
         claim: None,
@@ -2122,12 +2114,14 @@ fn load_cleanup_candidate_references(
         "SELECT json_extract(j.input_manifest_json, '$.candidate_input')
          FROM jobs j
          WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
            AND json_type(j.input_manifest_json, '$.candidate_input') = 'text'
          UNION
          SELECT s.source_candidate_id
          FROM jobs j JOIN ship_candidates s
            ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
          WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
            AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
     )?;
     for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {

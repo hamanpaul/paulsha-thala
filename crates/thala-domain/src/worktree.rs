@@ -200,7 +200,12 @@ pub fn worktree_condition(facts: &ClaimFacts, record: &WorktreeRecord) -> Worktr
         .any(|candidate| facts.cleanup_candidate_references.contains(candidate));
     let not_referenced = !referenced_by_another_claim
         && !facts.jobs.iter().any(|current| {
+            // 依 m3-wp12b-r9-rulings (a)：已收取的 job 已消費其輸入，候選由 ref 保存，不再參照 builder worktree。
             current.current
+                && !matches!(
+                    &current.state,
+                    crate::job::JobState::Terminal { collected: true }
+                )
                 && (current
                     .input
                     .candidate_input

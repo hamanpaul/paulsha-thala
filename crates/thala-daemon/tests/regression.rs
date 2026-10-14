@@ -21,10 +21,17 @@ impl Drop for RegressionDaemon {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &self.0.id().to_string()])
             .status();
+        // Only the daemon process ends, as SIGTERM does on Unix. A tree kill (`/T`) would also end the
+        // job wrappers, which the tests expect to outlive the daemon and finish after their release.
+        // A panicking test still tears the whole tree down, so no wrapper outlives a failed run.
         #[cfg(windows)]
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
-            .status();
+        if std::thread::panicking() {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
+                .status();
+        } else {
+            let _ = self.0.kill();
+        }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.0.try_wait() {

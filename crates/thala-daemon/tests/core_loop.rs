@@ -1764,9 +1764,20 @@ fn c8_c_confirmed_absent_job_is_harvested_and_next_attempt_generation_plus_one()
                     format!("close: {closure:?}")
                 }
             };
+            let attempt_files = fs::read_dir(&runtime_dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let wrapper_stderr = fs::read_to_string(runtime_dir.join("wrapper.stderr.log"))
+                .unwrap_or_else(|error| format!("<unavailable: {error}>"));
             panic!(
-                "Core did not dispatch the next attempt; plan_stages={stages:?}; jobs={jobs:#?}; pending_results={:#?}; actions={actions}",
-                facts.pending_results
+                "Core did not dispatch the next attempt; plan_stages={stages:?}; jobs={jobs:#?}; pending_results={:#?}; actions={actions}\nplanner runtime files={attempt_files:?}\nplanner wrapper.stderr.log:\n{wrapper_stderr}\n{}",
+                facts.pending_results,
+                core.stderr_diagnostics()
             );
         }
         thread::sleep(Duration::from_millis(10));

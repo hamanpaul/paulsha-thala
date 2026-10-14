@@ -3292,3 +3292,44 @@ fn s17f_fake_harness_records_execution_count_per_job_attempt() {
     let count_path = count_dir.join(format!("{}@{}.count", launch.job.job, launch.job.attempt));
     assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
 }
+
+#[test]
+fn s17f_2_reconcile_isolates_orphan_when_worktree_root_is_inside_repo() {
+    let runtime = TestRuntime::new().unwrap();
+    let mut config = daemon_config(&runtime).unwrap();
+    let managed_root = runtime.repo_dir.join("worktrees");
+    config.paths.worktree_root = managed_root.to_string_lossy().into_owned();
+    let orphan = managed_root.join("unregistered-claim/job-orphan/1");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("keep.txt"), "preserve orphan data").unwrap();
+    let connection = common::launch::open_test_store(&runtime).unwrap();
+    let git = GitCli::open(runtime.repo_dir.clone()).unwrap();
+    let worktrees_before = git.worktree_list().unwrap();
+
+    let doctor = thala_daemon::worktree::worktree_reconcile(&config, &connection, 1_800_000_041);
+
+    assert!(
+        !orphan.exists(),
+        "orphan under repo/worktrees must be moved to isolation_root"
+    );
+    let isolated_data = fs::read_dir(&runtime.paths.isolation_root)
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|entry| entry.path().join("keep.txt"))
+        .find(|path| path.is_file())
+        .expect("isolated orphan data is preserved");
+    assert_eq!(
+        fs::read_to_string(isolated_data).unwrap(),
+        "preserve orphan data"
+    );
+    assert!(doctor
+        .iter()
+        .any(|entry| entry.kind == DoctorKind::WorktreeIsolated));
+    assert_eq!(git.worktree_list().unwrap(), worktrees_before);
+    assert!(
+        doctor
+            .iter()
+            .all(|entry| { !entry.detail.contains("管理範圍外的 worktree，未處理") }),
+        "canonical main checkout must not be reported: {doctor:?}"
+    );
+}

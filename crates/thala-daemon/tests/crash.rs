@@ -1471,8 +1471,6 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
             !daemon_child.wait().unwrap().success(),
             "the other daemon must be confirmed dead before releasing Core"
         );
-        common::worktree_cleanup::terminate_recorded_core(&runtime)
-            .expect("reap any Core child owned by the killed test daemon");
         fs::write(
             pause_release_path(
                 &pause_dir,
@@ -1493,6 +1491,10 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
         Some(libc::SIGABRT),
         "K6 must stop at the configured Core cut point"
     );
+    if kill_daemon_at_cut {
+        common::worktree_cleanup::terminate_recorded_core(&runtime)
+            .expect("reap any remaining Core child only after the paused Core has aborted");
+    }
     let (collected, results): (bool, i64) = connection
         .query_row(
             "SELECT terminal_collected, (SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = ?2) FROM jobs WHERE job_id = ?1 AND attempt = ?2",

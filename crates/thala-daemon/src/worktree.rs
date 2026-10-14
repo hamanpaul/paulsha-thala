@@ -1286,13 +1286,15 @@ fn reconcile_worktrees(
     let configured_root = Path::new(&config.paths.worktree_root);
     let root = canonicalize_allow_missing(configured_root)?;
     let repo = PathBuf::from(&config.repo_dir).canonicalize()?;
-    if path_is_within(&repo, &root) || path_is_within(&root, &repo) {
+    // A managed root under the main checkout is valid. Reject only a root that contains the
+    // checkout, because scanning it would put the checkout inside the managed range.
+    if path_is_within(&repo, &root) {
         return Ok(vec![worktree_doctor(
             DoctorKind::WorktreeKept,
             None,
             None,
             format!(
-                "repo_dir 與 worktree_root 有包含關係，設定不合理；未執行盤點、刪除、隔離或 prune：repo_dir={} worktree_root={}",
+                "worktree_root 包含主 checkout，設定不合理；未執行盤點、刪除、隔離或 prune：repo_dir={} worktree_root={}",
                 repo.display(),
                 root.display()
             ),

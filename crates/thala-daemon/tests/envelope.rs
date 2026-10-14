@@ -560,6 +560,27 @@ fn s11_5_stale_temporary_file_does_not_block_atomic_write() {
 }
 
 #[test]
+fn s11_5_transient_replace_error_codes_are_retried_on_windows() {
+    use thala_daemon::envelope_io::is_transient_replace_error;
+    // ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION are the codes a concurrent replacement
+    // of one target reports; they must be retried.
+    for code in [5, 32, 33] {
+        assert!(
+            is_transient_replace_error(code),
+            "code {code} must be transient"
+        );
+    }
+    // Persistent or unrelated failures fail at once: not found, path not found, invalid
+    // handle, disk full, and zero.
+    for code in [2, 3, 6, 112, 0] {
+        assert!(
+            !is_transient_replace_error(code),
+            "code {code} must not be transient"
+        );
+    }
+}
+
+#[test]
 fn s11_5_concurrent_atomic_writers_share_one_target_safely() {
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -590,7 +611,9 @@ fn s11_5_concurrent_atomic_writers_share_one_target_safely() {
         })
         .collect();
     for writer in writers {
-        writer.join().unwrap().unwrap();
+        if let Err(err) = writer.join().unwrap() {
+            panic!("concurrent atomic writer failed: {err:?}");
+        }
     }
 
     // The surviving document is one complete payload from one writer, never a mix of two.

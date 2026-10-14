@@ -72,6 +72,14 @@ fn create_unique_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
+/// Whether a failed `MoveFileExW` replacement is worth retrying on Windows. ACCESS_DENIED (5)
+/// is what a replacement reports while another replacement or deletion of the same target is in
+/// flight; SHARING_VIOLATION (32) and LOCK_VIOLATION (33) are a reader or scanner holding a file
+/// open. Other codes are not transient and fail at once.
+pub fn is_transient_replace_error(code: i32) -> bool {
+    matches!(code, 5 | 32 | 33)
+}
+
 pub fn rename_json_temporary(temporary: &Path, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {

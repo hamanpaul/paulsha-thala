@@ -4814,33 +4814,60 @@ pub fn apply_answer_request(
         let computed_outcome = if facts.claim.closure.is_some() {
             "claim_closed"
         } else {
-            let requested = Ok(Box::new(thala_domain::next_step::NextAction::AskMainAgent(
-                question.clone(),
-            )));
-            if thala_domain::projection::admit(step, &requested).is_err() {
-                "question_not_open"
+            let stale_conflict_scope_approval = matches!(
+                (&question, &answer),
+                (
+                    thala_domain::next_step::Question::ConflictScopeNeedsApproval {
+                        ship_candidate_id: bound_ship_candidate,
+                        resolution_candidate: bound_resolution_candidate,
+                    },
+                    AnswerRecord::Approve
+                ) if step.actions().iter().any(|action| matches!(
+                    action,
+                    thala_domain::next_step::NextAction::AskMainAgent(
+                        thala_domain::next_step::Question::ConflictScopeNeedsApproval {
+                            ship_candidate_id: current_ship_candidate,
+                            resolution_candidate: current_resolution_candidate,
+                        }
+                    ) if current_ship_candidate == bound_ship_candidate
+                        && current_resolution_candidate != bound_resolution_candidate
+                ))
+            );
+            if stale_conflict_scope_approval {
+                "answer_not_applicable"
             } else {
-                match decision_for_answer(&question, &answer, &facts) {
-                    Ok(kind) => {
-                        let decision = Decision {
-                            id: DecisionId::from(format!("answer-{request_id}")),
-                            claim: Some(claim.clone()),
-                            kind,
-                            seq: Seq(allocate_seq(tx)? as u64),
-                        };
-                        insert_decision_with_origin_tx(tx, &decision, Some(&enum_tag(&origin)?))?;
-                        insert_notification_tx(
-                            tx,
-                            Some(&claim),
-                            NotificationKind::DecisionRecorded,
-                            current_facts_seq(tx)?,
-                            current_unix_seconds(),
-                        )?;
-                        "applied"
+                let requested = Ok(Box::new(thala_domain::next_step::NextAction::AskMainAgent(
+                    question.clone(),
+                )));
+                if thala_domain::projection::admit(step, &requested).is_err() {
+                    "question_not_open"
+                } else {
+                    match decision_for_answer(&question, &answer, &facts) {
+                        Ok(kind) => {
+                            let decision = Decision {
+                                id: DecisionId::from(format!("answer-{request_id}")),
+                                claim: Some(claim.clone()),
+                                kind,
+                                seq: Seq(allocate_seq(tx)? as u64),
+                            };
+                            insert_decision_with_origin_tx(
+                                tx,
+                                &decision,
+                                Some(&enum_tag(&origin)?),
+                            )?;
+                            insert_notification_tx(
+                                tx,
+                                Some(&claim),
+                                NotificationKind::DecisionRecorded,
+                                current_facts_seq(tx)?,
+                                current_unix_seconds(),
+                            )?;
+                            "applied"
+                        }
+                        Err(AnswerError::QuestionNotOpen) => "question_not_open",
+                        Err(AnswerError::AnswerNotApplicable) => "answer_not_applicable",
+                        Err(AnswerError::Unsupported) => "unsupported",
                     }
-                    Err(AnswerError::QuestionNotOpen) => "question_not_open",
-                    Err(AnswerError::AnswerNotApplicable) => "answer_not_applicable",
-                    Err(AnswerError::Unsupported) => "unsupported",
                 }
             }
         };

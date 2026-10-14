@@ -105,6 +105,127 @@ pub fn ready_launch_fixture() -> (
     build_ready_launch_fixture(false)
 }
 
+/// Like [`ready_launch_fixture`], but the claim's gate configuration is valid for the real Core:
+/// gate sources and the target tip are the fixture repository's HEAD, ship-required gates are pinned
+/// with machine-gate criteria, and the skill list is the one the Core scans. Used by tests that need
+/// the claim's plan to be accepted, rather than planned again by the Core.
+pub fn ready_launch_fixture_with_valid_gates() -> (
+    TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+) {
+    build_ready_launch_fixture_with(false, true)
+}
+
+/// Makes `facts` carry a gate configuration the real Core accepts for the fixture repository.
+/// Gate sources and the target tip move to `head`; each ship-required gate gets a pin at its latest
+/// revision and a machine-gate criterion when missing; the skill list is rebuilt from the fixture's
+/// skill root so the claim, its plan, and the Core's rescan agree.
+pub fn make_gate_configuration_valid(
+    facts: &mut thala_domain::facts::ClaimFacts,
+    runtime: &TestRuntime,
+    head: &thala_domain::ids::CommitId,
+) -> io::Result<()> {
+    use thala_domain::gate::ship_required_gate_ids;
+    use thala_domain::ids::{AcceptanceCriterionId, Seq};
+    use thala_domain::plan::GatePin;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_domain::spec::{AcceptanceCriterion, VerificationKind};
+
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    facts.merge_queue.current_tip = head.clone();
+    if let Some(snapshot) = facts.snapshots.get(&SnapshotKind::GitTargetTip).cloned() {
+        let SnapshotBody::GitTargetTip(mut tip) = snapshot.body else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "target tip has wrong body",
+            ));
+        };
+        tip.commit = head.clone();
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                snapshot.observed_seq,
+                SnapshotBody::GitTargetTip(tip),
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+        );
+    }
+
+    super::skills::create_skill(Path::new(&runtime.paths.skills_root), "paulsha-conventions")?;
+    let scanned = thala_daemon::skills::scan_skill_root(
+        Path::new(&runtime.paths.skills_root),
+        Path::new(&runtime.paths.skill_cache_root),
+        Seq(0),
+    )
+    .map_err(|error| io::Error::other(format!("scan fixture skill root: {error}")))?;
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            scanned.scanned_seq,
+            SnapshotBody::SkillList(scanned.clone()),
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?,
+    );
+    let digest = scanned.list_digest();
+    if let Some(plan) = facts.plan.as_mut() {
+        plan.skill_list_digest = digest;
+        for stage in &mut plan.stages {
+            stage.required_skill_digests =
+                thala_domain::plan::resolve_required_skills(&stage.required_skill_names, &scanned)
+                    .map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
+                    })?;
+        }
+    }
+    for job in &mut facts.jobs {
+        job.input.skill_list_digest = digest;
+    }
+
+    let ship_ids = ship_required_gate_ids(&facts.gates);
+    for id in ship_ids {
+        let revision = facts
+            .gates
+            .iter()
+            .filter(|gate| gate.id == id)
+            .map(|gate| gate.revision)
+            .max()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ship gate has no revision")
+            })?;
+        let Some(plan) = facts.plan.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "claim has no plan",
+            ));
+        };
+        if !plan.gate_pins.iter().any(|pin| pin.gate == id) {
+            plan.gate_pins.push(GatePin {
+                gate: id.clone(),
+                revision,
+            });
+        }
+        let has_criterion = facts.spec.acceptance_criteria.iter().any(|criterion| {
+            matches!(&criterion.verification, VerificationKind::MachineGate { gate } if *gate == id)
+        });
+        if !has_criterion {
+            facts.spec.acceptance_criteria.push(AcceptanceCriterion {
+                id: AcceptanceCriterionId::from(format!("AC-ship-{id}")),
+                statement: format!("{id} gate passes"),
+                verification: VerificationKind::MachineGate { gate: id.clone() },
+                gherkin: Vec::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Minimal Core used by WP7 restart fixtures: collect the wrapper's durable terminal record once.
 pub fn stub_core_harvest(
     connection: &thala_store::connection::Connection,
@@ -534,15 +655,20 @@ fn build_ready_launch_fixture(
     thala_store::connection::Connection,
     thala_domain::job::Job,
 ) {
+    build_ready_launch_fixture_with(mark_pending, false)
+}
+
+fn build_ready_launch_fixture_with(
+    mark_pending: bool,
+    valid_gates: bool,
+) -> (
+    TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+) {
     let runtime = TestRuntime::new().unwrap();
-    let scenario = runtime
-        .write_scenario(&serde_json::json!({"paid_call": false}))
-        .unwrap();
     let mut config = super::daemon_config(&runtime).unwrap();
-    super::launch::add_fake_harness_environment(
-        &mut config,
-        runtime.fake_harness_env("codex", &scenario).unwrap(),
-    );
     let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
         .unwrap()
         .head_commit(&runtime.repo_dir)
@@ -550,6 +676,9 @@ fn build_ready_launch_fixture(
         .unwrap();
     let mut facts = ClaimFactsBuilder::new("claim-ready-launch-recovery").build();
     facts.authorization.same_uid_opt_in = true;
+    if valid_gates {
+        make_gate_configuration_valid(&mut facts, &runtime, &head).unwrap();
+    }
     let model = facts
         .authorization
         .allowed_agent_models
@@ -558,6 +687,20 @@ fn build_ready_launch_fixture(
         .unwrap()
         .model
         .clone();
+    // A harness job must report the model it ran and whether it reported skill usage; without them the
+    // Core classifies a successful run as a contract violation. The gate-valid variant is the only one
+    // that runs the job to completion, so it scripts that report.
+    let scenario = runtime
+        .write_scenario(&if valid_gates {
+            serde_json::json!({"paid_call": false, "model": model, "skill_usage_reported": true})
+        } else {
+            serde_json::json!({"paid_call": false})
+        })
+        .unwrap();
+    super::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
     let discovery = DiscoveryRecord {
         harness: HarnessKind::Codex,
         cli_present: true,

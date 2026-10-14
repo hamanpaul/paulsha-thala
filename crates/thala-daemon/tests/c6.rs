@@ -1019,6 +1019,15 @@ fn c6_7_ready_local_gate_runs_through_daemon_and_real_core_without_paid_cli_call
     daemon.wait().expect("wait for daemon shutdown");
 }
 
+/// The rendered view of a claim blocked by `NoEligibleAgentModel`: the blocked action, then the
+/// `ResolveBlocked` question the domain derives from the same reason.
+fn no_agent_model_actions() -> Vec<String> {
+    vec![
+        "目前受阻：沒有可用的 agent model".to_owned(),
+        "請主 agent 處理阻塞：沒有可用的 agent model".to_owned(),
+    ]
+}
+
 #[test]
 fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishes() {
     use std::thread;
@@ -1030,10 +1039,19 @@ fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishe
     use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
 
     let (runtime, config, connection, healthy_job) =
-        common::launch_recovery::ready_launch_fixture();
-    let mut blocked = ClaimFactsBuilder::development_m3().build();
+        common::launch_recovery::ready_launch_fixture_with_valid_gates();
+    let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
+        .expect("open fixture Git repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    // A scaffold claim: the gate records are store-wide, so a development plan's ship-required gates
+    // would reach the healthy claim too, and that plan has no pins for them.
+    let mut blocked = ClaimFactsBuilder::new("claim-c6-1-no-agent").build();
     blocked.authorization.allowed_agent_models.clear();
     blocked.authorization.same_uid_opt_in = true;
+    common::launch_recovery::make_gate_configuration_valid(&mut blocked, &runtime, &head)
+        .expect("blocked claim gets a valid gate configuration");
     blocked.observed_seq = Seq(blocked.observed_seq.0 + 100);
     blocked.snapshots = blocked
         .snapshots
@@ -1081,8 +1099,7 @@ fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishe
             },
         );
         if let Ok(MonitorReply::NextStep(view)) = response {
-            observed_blocked =
-                view.rendered.actions == ["目前受阻：沒有可用的 agent model".to_owned()];
+            observed_blocked = view.rendered.actions == no_agent_model_actions();
         }
         if collected && observed_blocked {
             break;
@@ -1115,7 +1132,7 @@ fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishe
     assert!(matches!(
         final_reply,
         MonitorReply::NextStep(view)
-            if view.rendered.actions == ["目前受阻：沒有可用的 agent model".to_owned()]
+            if view.rendered.actions == no_agent_model_actions()
     ));
     daemon.kill().expect("stop guarded daemon");
     daemon.wait().expect("wait for daemon shutdown");

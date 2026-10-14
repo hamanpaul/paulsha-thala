@@ -457,6 +457,9 @@ fn process_claim(
     for old in &reconciled.supersede {
         thala_store::write::supersede_ready_job(connection, old, now).map_err(store_error)?;
     }
+    // A kept pending Ready row already is the job for its stage. Its effective ReadyJob only
+    // carries the row's binding for the view, so dispatching it would add a second Ready row.
+    let kept_stages = kept_pending_stages(&facts.jobs, &reconciled.keep_pending);
     let mut effective_actions = reconciled.effective_actions;
     if effective_actions.is_empty() {
         effective_actions.push(NextAction::Blocked {
@@ -478,6 +481,9 @@ fn process_claim(
     for action in effective_step.actions() {
         match action {
             NextAction::ReadyJob(ready) => {
+                if kept_stages.contains(&ready.stage) {
+                    continue;
+                }
                 let requested = Ok(Box::new(action.clone()));
                 if thala_store::write::admit(connection, &facts, &effective_step, &requested)
                     .is_ok()
@@ -1956,6 +1962,17 @@ fn encode_hex(bytes: &[u8]) -> String {
     value
 }
 
+/// Stages whose existing pending Ready row reconciliation kept (the row is not superseded).
+fn kept_pending_stages(
+    jobs: &[Job],
+    keep_pending: &[JobRef],
+) -> std::collections::BTreeSet<thala_domain::ids::StageId> {
+    jobs.iter()
+        .filter(|job| keep_pending.contains(&job.r#ref))
+        .map(|job| job.stage.clone())
+        .collect()
+}
+
 fn store_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -2031,6 +2048,49 @@ mod tests {
         });
         polled_rx.recv().expect("Core checks for a stop request");
         assert!(!worker.join().unwrap(), "stop ends the wait before harvest");
+    }
+
+    #[test]
+    fn wp10_kept_pending_ready_stage_is_not_dispatched_again() {
+        let job = |job_id: &str, stage: &str| Job {
+            r#ref: JobRef {
+                job: JobId::from(job_id),
+                attempt: 1,
+            },
+            claim: thala_domain::ids::ClaimId::from("claim-kept"),
+            stage: StageId::from(stage),
+            persona: Persona::Builder,
+            agent_model: AgentModel {
+                harness: "local".into(),
+                model: "gate".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: Digest::of(&"contract"),
+            input: InputManifest {
+                skill_list_digest: Digest::of(&"skills"),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("r-test"),
+            generation: 0,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let jobs = vec![job("job-fixture", "unit-gate"), job("job-other", "review")];
+        let kept = vec![JobRef {
+            job: JobId::from("job-fixture"),
+            attempt: 1,
+        }];
+
+        let stages = kept_pending_stages(&jobs, &kept);
+
+        assert_eq!(stages, BTreeSet::from([StageId::from("unit-gate")]));
+        assert!(kept_pending_stages(&jobs, &[]).is_empty());
     }
 
     #[test]

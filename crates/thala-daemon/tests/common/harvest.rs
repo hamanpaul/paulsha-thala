@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::TestRuntime;
 use thala_daemon::config::DaemonConfig;
@@ -557,25 +557,15 @@ impl CoreHarvestFixture {
                 .expect("spawn real Core without daemon");
         core.wait_for_runtime_identity()
             .expect("Core publishes identity");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let collected = self
-                .connection
-                .query_row(
-                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                    rusqlite::params![self.job.r#ref.job.as_ref(), self.job.r#ref.attempt],
-                    |row| row.get::<_, bool>(0),
-                )
-                .expect("read terminal collection state");
-            if collected {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Core did not collect wrapper terminal"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        let state_dir = PathBuf::from(&self.config.paths.state_dir);
+        self.wait_for_core(
+            "collect wrapper terminal",
+            &state_dir,
+            &|| core.stderr_diagnostics(),
+            &|| self.terminal_collected(),
+            &mut || -> Option<String> { None },
+        )
+        .unwrap_or_else(|message| panic!("{message}"));
         core.request_stop().expect("stop Core");
         assert!(core.wait().expect("wait for Core").success());
     }
@@ -591,6 +581,9 @@ impl CoreHarvestFixture {
             serde_json::to_vec(&self.config).expect("serialize Core config"),
         )
         .expect("write isolated Core config");
+        // Core's stderr goes to a file (not a pipe) so the wait can observe its growth as progress.
+        let stderr_path = self.runtime.root.path().join("core-harvest-stderr.log");
+        let stderr_file = fs::File::create(&stderr_path).expect("create Core stderr capture");
         let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
         command
             .args([
@@ -607,54 +600,40 @@ impl CoreHarvestFixture {
             .current_dir(self.runtime.root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(stderr_file));
         // Core runs `git --version` at startup; see `core_loop::spawn_core` for the Windows PATH rule.
         super::add_git_to_command_path(&mut command);
         let mut child = command
             .spawn()
             .expect("spawn real Core with captured diagnostics");
-        let identity_path = Path::new(&self.config.paths.state_dir).join("core-runtime.json");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !identity_path.is_file() {
-            if let Some(status) = child.try_wait().expect("probe Core startup") {
-                let mut diagnostics = String::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut stderr, &mut diagnostics);
-                }
-                panic!(
-                    "Core exited before publishing identity: {status}\nCore stderr:\n{diagnostics}"
-                );
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Core did not publish runtime identity"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        loop {
-            let collected = self
-                .connection
-                .query_row(
-                    "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
-                    rusqlite::params![self.job.r#ref.job.as_ref(), self.job.r#ref.attempt],
-                    |row| row.get::<_, bool>(0),
-                )
-                .expect("read terminal collection state");
-            if collected {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Core did not collect wrapper terminal"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        #[cfg(windows)]
-        fs::write(
-            Path::new(&self.config.paths.state_dir).join("core-stop"),
-            b"stop",
+        let state_dir = PathBuf::from(&self.config.paths.state_dir);
+        let identity_path = state_dir.join("core-runtime.json");
+        let stderr_text = || fs::read_to_string(&stderr_path).unwrap_or_default();
+        self.wait_for_core(
+            "publish runtime identity",
+            &state_dir,
+            &stderr_text,
+            &|| identity_path.is_file(),
+            &mut || {
+                child.try_wait().expect("probe Core startup").map(|status| {
+                    format!(
+                        "Core exited before publishing identity: {status}\nCore stderr:\n{}",
+                        stderr_text()
+                    )
+                })
+            },
         )
-        .expect("request Core shutdown");
+        .unwrap_or_else(|message| panic!("{message}"));
+        self.wait_for_core(
+            "collect wrapper terminal",
+            &state_dir,
+            &stderr_text,
+            &|| self.terminal_collected(),
+            &mut || -> Option<String> { None },
+        )
+        .unwrap_or_else(|message| panic!("{message}"));
+        #[cfg(windows)]
+        fs::write(state_dir.join("core-stop"), b"stop").expect("request Core shutdown");
         #[cfg(unix)]
         {
             let status = Command::new("kill")
@@ -663,13 +642,96 @@ impl CoreHarvestFixture {
                 .expect("send SIGTERM to Core");
             assert!(status.success(), "SIGTERM to Core failed: {status}");
         }
-        let output = child.wait_with_output().expect("wait for Core shutdown");
-        assert!(
-            output.status.success(),
-            "Core shutdown failed: {}",
-            output.status
-        );
-        String::from_utf8(output.stderr).expect("Core diagnostics are UTF-8")
+        let status = child.wait().expect("wait for Core shutdown");
+        assert!(status.success(), "Core shutdown failed: {status}");
+        fs::read_to_string(&stderr_path).expect("Core diagnostics are UTF-8")
+    }
+
+    fn terminal_collected(&self) -> bool {
+        self.connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![self.job.r#ref.job.as_ref(), self.job.r#ref.attempt],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("read terminal collection state")
+    }
+
+    /// Progress-based wait for a real Core. It fails only after `CORE_WAIT_STALL_LIMIT` without any
+    /// observed progress (see `CoreObservation`), or after `CORE_WAIT_TOTAL_LIMIT` overall. `exited`
+    /// returns a full failure message once Core has already exited; it is checked after `ready`.
+    fn wait_for_core(
+        &self,
+        goal: &str,
+        state_dir: &Path,
+        stderr_text: &dyn Fn() -> String,
+        ready: &dyn Fn() -> bool,
+        exited: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<(), String> {
+        let started = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut latest = self.observe_core(state_dir, stderr_text);
+        loop {
+            if ready() {
+                return Ok(());
+            }
+            if let Some(message) = exited() {
+                return Err(message);
+            }
+            let now = self.observe_core(state_dir, stderr_text);
+            if now != latest {
+                last_progress = Instant::now();
+            }
+            latest = now;
+            let stalled = last_progress.elapsed() >= CORE_WAIT_STALL_LIMIT;
+            let overall = started.elapsed() >= CORE_WAIT_TOTAL_LIMIT;
+            if stalled || overall {
+                let reason = if stalled {
+                    format!("no progress for {CORE_WAIT_STALL_LIMIT:?}")
+                } else {
+                    format!("still waiting after {CORE_WAIT_TOTAL_LIMIT:?}")
+                };
+                return Err(format!(
+                    "Core did not {goal} ({reason})\nlast observed: {}\nCore stderr tail:\n{}",
+                    latest.describe(),
+                    tail_lines(&stderr_text(), 40)
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn observe_core(&self, state_dir: &Path, stderr_text: &dyn Fn() -> String) -> CoreObservation {
+        CoreObservation {
+            tick_modified: fs::metadata(state_dir.join("core-tick.json"))
+                .and_then(|meta| meta.modified())
+                .ok(),
+            facts_next: self
+                .connection
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    rusqlite::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok(),
+            job_results: self
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM job_results",
+                    rusqlite::params![],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok(),
+            job_row: self
+                .connection
+                .query_row(
+                    "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![self.job.r#ref.job.as_ref(), self.job.r#ref.attempt],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )
+                .ok(),
+            stderr_len: stderr_text().len(),
+        }
     }
 
     pub fn result(&self) -> thala_domain::job::JobResult {
@@ -687,6 +749,43 @@ impl CoreHarvestFixture {
             .into_iter()
             .find(|evidence| evidence.origin == self.job.r#ref)
     }
+}
+
+/// Without any observed progress for this long, a real-Core wait has failed.
+const CORE_WAIT_STALL_LIMIT: Duration = Duration::from_secs(30);
+/// Hard cap on a real-Core wait, whatever progress Core shows.
+const CORE_WAIT_TOTAL_LIMIT: Duration = Duration::from_secs(120);
+
+/// Everything `wait_for_core` treats as progress, plus what a timeout message reports.
+#[derive(Debug, PartialEq, Eq)]
+struct CoreObservation {
+    tick_modified: Option<SystemTime>,
+    facts_next: Option<i64>,
+    job_results: Option<i64>,
+    job_row: Option<(String, bool)>,
+    stderr_len: usize,
+}
+
+impl CoreObservation {
+    fn describe(&self) -> String {
+        let job = match &self.job_row {
+            Some((state, collected)) => format!("state={state} collected={collected}"),
+            None => "unreadable".to_owned(),
+        };
+        let tick = match self.tick_modified.and_then(|time| time.elapsed().ok()) {
+            Some(age) => format!("written {age:?} ago"),
+            None => "missing".to_owned(),
+        };
+        format!(
+            "jobs row: {job}; store sequence facts next={:?}; job_results rows={:?}; core-tick.json {tick}; Core stderr {} bytes",
+            self.facts_next, self.job_results, self.stderr_len
+        )
+    }
+}
+
+fn tail_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
 fn assert_safe_fixture_job_id(value: &str) {

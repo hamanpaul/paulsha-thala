@@ -74,3 +74,36 @@ fn commit_object_exists_rejects_non_commit_object_type() {
         "an object that is not a commit must be an error"
     );
 }
+
+#[test]
+fn commit_object_exists_reports_child_stderr_when_git_exits_without_reading_stdin() {
+    // 假 git 不讀 stdin 就以錯誤退出：寫入端可能拿到 EPIPE，但錯誤內容必須是子行程的 stderr。
+    let dir = tempfile::tempdir().expect("create fake git directory");
+    let script: PathBuf = dir.path().join("fake-git-exits-early");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'fake git refused the request\\n' >&2\nexit 3\n",
+    )
+    .expect("write fake git script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("make fake git executable");
+    let cli = GitCli {
+        repo_dir: dir.path().to_path_buf(),
+        git_bin: script,
+    };
+
+    for _ in 0..50 {
+        let error = cli
+            .commit_object_exists(&CommitId::from(COMMIT))
+            .expect_err("a failing git child must surface as an error");
+        let message = error.to_string();
+        assert!(
+            message.contains("fake git refused the request"),
+            "child stderr must be reported: {message}"
+        );
+        assert!(
+            !message.contains("Broken pipe"),
+            "stdin EPIPE must not mask the child's error: {message}"
+        );
+    }
+}

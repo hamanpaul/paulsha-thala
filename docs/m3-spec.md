@@ -2667,7 +2667,7 @@ Core 是無狀態迴圈（每 tick 預設 1 s，或 SQLite `data_version` 變動
 10. **worktree 清理決策**（§10.2；同樣涵蓋已結案 claim 的 worktree）。
 11. 原子寫 `<state_dir>/core-tick.json`（`TickStatsView`；B-CAP）；tick 耗時 > 5 s 連續 3 次 → doctor `TickSlow`。
 
-Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度都不影響 tick 時間（#1307，F-R2）。
+Core 不等待任何 job（無 waitpid、無阻塞讀），任何 job 的長度都不影響 tick 時間（#1307，F-R2）。Core 收到停止訊號後完成當前交易再退出；停止延遲上限為單一 git 命令時長，SQLite busy（120／600 秒）亦為例外（依 m3-wp10-r13-rulings）。
 
 ### 7.2 dispatch：ReadyJob → Job（決定性發號＋pending Ready 對帳）
 

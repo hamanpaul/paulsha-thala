@@ -1603,49 +1603,10 @@ fn reconcile_with_history(facts: &ClaimFacts, git: Option<&dyn GitHistoryPort>) 
     pending_git_ops.sort();
 
     let current_source = current_source_for(facts, &contract_violation_jobs);
-    let resolution_ship = current_source.as_ref().and_then(|source| {
-        lineage_ids(source, &facts.candidates)
-            .into_iter()
-            .filter_map(|candidate_id| {
-                facts
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.id == candidate_id)
-            })
-            .find_map(|candidate| match &candidate.lineage.origin {
-                CandidateOrigin::ConflictResolution { ship_candidate, .. } => {
-                    Some(ship_candidate.clone())
-                }
-                _ => None,
-            })
+    let active_ship = current_source.as_ref().and_then(|source| {
+        latest_ship_for_current_source(facts, source)
+            .or_else(|| nearest_unresolved_conflict_ship_for_source(facts, source))
     });
-    let active_ship = resolution_ship
-        .as_ref()
-        .and_then(|ship_id| {
-            facts.ship_candidates.iter().find(|ship| {
-                ship.id == *ship_id
-                    && ship.claim == facts.claim.id
-                    && ship.expected_target.commit == facts.merge_queue.current_tip
-            })
-        })
-        .cloned()
-        .or_else(|| {
-            current_source.as_ref().and_then(|source| {
-                let mut ships = facts
-                    .ship_candidates
-                    .iter()
-                    .filter(|ship| {
-                        ship.claim == facts.claim.id
-                            && ship.source == *source
-                            && ship.expected_target.commit == facts.merge_queue.current_tip
-                    })
-                    .collect::<Vec<_>>();
-                ships.sort_by(|left, right| {
-                    (left.created_seq, &left.id).cmp(&(right.created_seq, &right.id))
-                });
-                ships.last().map(|ship| (*ship).clone())
-            })
-        });
     let current_lineage = current_source
         .as_ref()
         .map(|source| lineage_ids(source, &facts.candidates))
@@ -3367,6 +3328,16 @@ fn find_producers_inner(
             plan.acceptance_mapping.get(&criterion.id),
             &criterion.id,
         );
+        if integration
+            && reconciled
+                .active_ship
+                .as_ref()
+                .is_some_and(|ship| ship.conflict.is_some())
+        {
+            // Integration evidence can only describe a conflict-free result tree. Resolve the
+            // ship's conflict first; the normal criterion path will run the gate on the new ship.
+            continue;
+        }
         if matches!(evaluation.verdict, CriterionVerdict::Unknown(_)) {
             producers.push(Producer::Stage {
                 stage: planner_stage(facts).id,
@@ -5943,6 +5914,56 @@ pub(crate) fn candidates_current_for_facts<'a>(
     candidates
 }
 
+fn latest_ship_for_current_source(
+    facts: &ClaimFacts,
+    source: &CandidateId,
+) -> Option<ShipCandidate> {
+    facts
+        .ship_candidates
+        .iter()
+        .filter(|ship| {
+            ship.claim == facts.claim.id
+                && ship.source == *source
+                && ship.expected_target.commit == facts.merge_queue.current_tip
+        })
+        .max_by(|left, right| (left.created_seq, &left.id).cmp(&(right.created_seq, &right.id)))
+        .cloned()
+}
+
+fn nearest_unresolved_conflict_ship_for_source(
+    facts: &ClaimFacts,
+    source: &CandidateId,
+) -> Option<ShipCandidate> {
+    let mut current = Some(source.clone());
+    let mut visited = BTreeSet::new();
+    while let Some(candidate_id) = current {
+        if !visited.insert(candidate_id.clone()) {
+            break;
+        }
+        let Some(candidate) = facts
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == candidate_id)
+        else {
+            break;
+        };
+        if let CandidateOrigin::ConflictResolution { ship_candidate, .. } =
+            &candidate.lineage.origin
+        {
+            if let Some(ship) = facts.ship_candidates.iter().find(|ship| {
+                ship.id == *ship_candidate
+                    && ship.claim == facts.claim.id
+                    && ship.expected_target.commit == facts.merge_queue.current_tip
+                    && ship.conflict.is_some()
+            }) {
+                return Some(ship.clone());
+            }
+        }
+        current = candidate.lineage.parent.clone();
+    }
+    None
+}
+
 fn current_source_for(
     facts: &ClaimFacts,
     contract_violation_jobs: &BTreeSet<JobRef>,
@@ -6333,6 +6354,49 @@ mod wp5_domain_rule_tests {
 
     fn candidate(facts: &ClaimFacts) -> Candidate {
         facts.candidates[0].clone()
+    }
+
+    fn accepted_conflict_resolution(
+        parent: &Candidate,
+        ship: &ShipCandidate,
+        target: &CommitId,
+        name: &str,
+        seq: u64,
+    ) -> Candidate {
+        Candidate::new(
+            parent.claim.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from(format!("{name}-tree")),
+                base: target.clone(),
+                work_diff: WorkDiffId::from(format!("{name}-diff")),
+            },
+            parent.spec_version,
+            Lineage {
+                parent: Some(parent.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: parent.id.clone(),
+                    ship_candidate: ship.id.clone(),
+                },
+            },
+            Some(
+                AcceptanceRecord::new(
+                    Some(crate::job::JobRef {
+                        job: JobId::from(format!("{name}-builder")),
+                        attempt: 1,
+                    }),
+                    None,
+                    Seq(seq),
+                    CandidateChecks {
+                        commit_exists: true,
+                        lineage_ok: true,
+                        within_allowed_scope: true,
+                        branch_rules_ok: true,
+                        terminal_collected: true,
+                    },
+                )
+                .expect("accepted conflict resolution has valid checks"),
+            ),
+        )
     }
 
     fn archive_child(parent: &Candidate) -> Candidate {
@@ -7182,6 +7246,175 @@ mod wp5_domain_rule_tests {
             producer,
             Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
         )), "the accepted conflict builder output must continue to conflict-scope derivation: {:#?}", producers.0);
+    }
+
+    #[test]
+    fn m3_wp10_r13_new_ship_on_current_resync_source_precedes_parent_conflict_ship() {
+        use crate::ship_candidate::MergeStrategy;
+
+        let mut facts = development_candidate();
+        let original = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let target_tip = || crate::ship_candidate::TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        };
+        let old_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            original.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-old-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 3,
+                }],
+            }),
+            Seq(400),
+        );
+        let resolution = accepted_conflict_resolution(
+            &original,
+            &old_ship,
+            &target,
+            "r13-parent-conflict-resolution",
+            401,
+        );
+        let current_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            resolution.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-new-integration-tree"),
+            None,
+            Seq(402),
+        );
+        facts
+            .ship_candidates
+            .extend([old_ship, current_ship.clone()]);
+        facts.candidates.push(resolution.clone());
+
+        let reconciled = reconcile_from_facts(&facts);
+
+        assert_eq!(reconciled.current_source, Some(resolution.id));
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|ship| &ship.id),
+            Some(&current_ship.id),
+            "the newest ship formed from the current source and target must supersede its parent conflict ship"
+        );
+    }
+
+    #[test]
+    fn m3_wp10_r13_current_conflict_resolution_uses_nearest_parent_ship() {
+        use crate::candidate::CandidateIdentity;
+        use crate::ship_candidate::{MergeStrategy, TargetTip};
+
+        let mut facts = development_candidate();
+        let original = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let target_tip = || TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: target.clone(),
+        };
+        let first_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            original.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-generation-one-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "one.rs".into(),
+                    start: 1,
+                    end: 2,
+                }],
+            }),
+            Seq(500),
+        );
+        let first_resolution = accepted_conflict_resolution(
+            &original,
+            &first_ship,
+            &target,
+            "r13-generation-one-resolution",
+            501,
+        );
+        let second_ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            first_resolution.id.clone(),
+            target_tip(),
+            MergeStrategy::MergeCommit,
+            TreeId::from("r13-generation-two-conflict-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "two.rs".into(),
+                    start: 4,
+                    end: 6,
+                }],
+            }),
+            Seq(502),
+        );
+        // Pick a canonical candidate identity whose ID sorts after the first resolution. This
+        // makes the old BTreeSet-based lineage scan deterministically select the wrong ship.
+        let second_resolution = (0..128)
+            .map(|suffix| {
+                Candidate::new(
+                    facts.claim.id.clone(),
+                    CandidateIdentity::Git {
+                        tree: TreeId::from(format!("r13-generation-two-resolution-{suffix}")),
+                        base: target.clone(),
+                        work_diff: WorkDiffId::from(format!(
+                            "r13-generation-two-resolution-diff-{suffix}"
+                        )),
+                    },
+                    facts.spec.version,
+                    Lineage {
+                        parent: Some(first_resolution.id.clone()),
+                        origin: CandidateOrigin::ConflictResolution {
+                            from: first_resolution.id.clone(),
+                            ship_candidate: second_ship.id.clone(),
+                        },
+                    },
+                    Some(
+                        AcceptanceRecord::new(
+                            Some(crate::job::JobRef {
+                                job: JobId::from(format!("r13-generation-two-builder-{suffix}")),
+                                attempt: 1,
+                            }),
+                            None,
+                            Seq(503),
+                            CandidateChecks {
+                                commit_exists: true,
+                                lineage_ok: true,
+                                within_allowed_scope: true,
+                                branch_rules_ok: true,
+                                terminal_collected: true,
+                            },
+                        )
+                        .expect("second resolution has valid checks"),
+                    ),
+                )
+            })
+            .find(|candidate| first_resolution.id < candidate.id)
+            .expect("find a canonical candidate ID ordered after the first resolution");
+
+        facts
+            .ship_candidates
+            .extend([first_ship, second_ship.clone()]);
+        facts
+            .candidates
+            .extend([first_resolution, second_resolution.clone()]);
+
+        let reconciled = reconcile_from_facts(&facts);
+
+        assert_eq!(reconciled.current_source, Some(second_resolution.id));
+        assert_eq!(
+            reconciled.active_ship.as_ref().map(|ship| &ship.id),
+            Some(&second_ship.id),
+            "a multi-generation conflict must resume at the nearest unresolved parent ship"
+        );
     }
 
     #[test]

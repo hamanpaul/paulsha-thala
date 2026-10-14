@@ -43,18 +43,22 @@ impl GitCli {
         commit: &thala_domain::ids::CommitId,
     ) -> Result<bool, GitCliError> {
         let object = format!("{}^{{commit}}", commit.as_ref());
-        let args = [
-            OsString::from("cat-file"),
-            OsString::from("-e"),
-            object.into(),
-        ];
-        let output = self.run_raw(args.iter())?;
-        if output.status.success() {
-            Ok(true)
-        } else if output.status.code() == Some(128) {
-            Ok(false)
-        } else {
-            Err(self.command_error(args.iter(), &output.stderr))
+        let args = [OsString::from("cat-file"), OsString::from("--batch-check")];
+        let input = format!("{object}\n");
+        let output = self.run_input(args.iter(), input.as_bytes())?;
+        if !output.status.success() {
+            return Err(self.command_error(args.iter(), &output.stderr));
+        }
+        let response = String::from_utf8(output.stdout)
+            .map_err(|error| GitCliError::Parse(format!("cat-file 回傳非 UTF-8 結果：{error}")))?;
+        let fields = response.split_whitespace().collect::<Vec<_>>();
+        match fields.as_slice() {
+            [_, "missing"] => Ok(false),
+            [_, "commit", _] => Ok(true),
+            _ => Err(GitCliError::Parse(format!(
+                "cat-file --batch-check 回傳非預期結果：{}",
+                response.trim()
+            ))),
         }
     }
 
@@ -782,6 +786,15 @@ enum MergeTreeOutcome {
 }
 
 fn parse_conflict_marker_hunks(file: &str, bytes: &[u8]) -> Result<Vec<ConflictHunk>, GitCliError> {
+    // Git treats a NUL byte in the first 8 KiB as a binary blob, even when the
+    // surrounding bytes happen to form valid UTF-8.
+    if bytes[..bytes.len().min(8_000)].contains(&0) {
+        return Ok(vec![ConflictHunk {
+            file: file.to_owned(),
+            start: 0,
+            end: 0,
+        }]);
+    }
     let text = match std::str::from_utf8(bytes) {
         Ok(text) => text,
         Err(_) => {
@@ -906,6 +919,20 @@ mod tests {
     fn binary_conflict_blob_uses_non_text_conflict_sentinel() {
         assert_eq!(
             parse_conflict_marker_hunks("binary.dat", &[0, 0xff, 0, 1])
+                .expect("binary conflicts are represented, not rejected"),
+            vec![ConflictHunk {
+                file: "binary.dat".into(),
+                start: 0,
+                end: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn binary_conflict_blob_with_utf8_nul_uses_non_text_conflict_sentinel() {
+        let bytes = b"<<<<<<< source\nvalid utf8\0 payload\n=======\n>>>>>>> target\n";
+        assert_eq!(
+            parse_conflict_marker_hunks("binary.dat", bytes)
                 .expect("binary conflicts are represented, not rejected"),
             vec![ConflictHunk {
                 file: "binary.dat".into(),

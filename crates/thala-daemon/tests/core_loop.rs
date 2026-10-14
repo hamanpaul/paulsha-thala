@@ -1350,34 +1350,24 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
 #[test]
 fn m3_wp10_real_core_tick_stats_are_read_by_monitor_doctor() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
-    let config = common::daemon_config(&runtime).expect("injected daemon config");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config
+        .inherited_env
+        .insert("THALA_TEST_CORE_TICK_ELAPSED_MS".into(), "6001".into());
     let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-core-doctor-tick-stats")
         .expect("spawn real Core binary");
     core.wait_for_runtime_identity()
         .expect("Core publishes identity after acquiring core.lock");
 
     let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let tick = loop {
-        if let Ok(bytes) = fs::read(&tick_path) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                break value;
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Core did not publish core-tick.json"
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    assert_eq!(tick["slow_tick_streak"].as_u64(), Some(0));
-    core.request_stop().expect("stop Core");
-    assert!(core.wait().expect("Core shutdown").success());
+    let first_tick = wait_for_core_tick_after(&tick_path, None);
+    let second_tick = wait_for_core_tick_after(&tick_path, Some(first_tick));
+    wait_for_core_tick_after(&tick_path, Some(second_tick));
+    let tick: serde_json::Value =
+        serde_json::from_slice(&fs::read(&tick_path).expect("read third Core tick statistics"))
+            .expect("parse third Core tick statistics");
+    assert_eq!(tick["slow_tick_streak"].as_u64(), Some(3));
 
-    let mut slow_tick = tick;
-    slow_tick["slow_tick_streak"] = serde_json::json!(3);
-    thala_daemon::envelope_io::write_json_atomic(&tick_path, &slow_tick)
-        .expect("inject a deterministic three-tick streak");
     let _monitor = common::wp10_core::RunningMonitor::start(&config.paths);
     let reply = common::wp10_core::request(
         &config.paths.monitor_endpoint,
@@ -1391,6 +1381,8 @@ fn m3_wp10_real_core_tick_stats_are_read_by_monitor_doctor() {
             .any(|entry| entry.kind == thala_domain::projection::DoctorKind::TickSlow)),
         other => panic!("Doctor reply expected, got {other:?}"),
     }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
 }
 
 #[test]

@@ -186,27 +186,37 @@ fn harvest_job(
     let unregistered_worktrees_error =
         merge_unregistered_worktrees(terminal.as_mut(), &runtime_dir).err();
     if let Some(terminal) = terminal.as_mut() {
+        comparable_workspace_worktrees(terminal);
         invalidate_unverified_baseline(terminal, &launch, &runtime_dir);
     }
 
     let cancel = load_cancel_intent(connection, &job.r#ref)?;
     let (aliases, skill_usage_declared) = harness_contract(config, &launch);
+    // `workspace_violation` compares the terminal's worktrees with the launch's and the store's
+    // paths as exact strings, so all three sides are put in one display form first.
+    let mut comparable_launch = launch.clone();
+    comparable_launch.worktrees_before = launch
+        .worktrees_before
+        .iter()
+        .map(|path| comparable_worktree_path(path))
+        .collect();
+    let registered_worktrees: BTreeSet<String> = facts
+        .worktrees
+        .iter()
+        .map(|worktree| comparable_worktree_path(&worktree.intent.path))
+        .collect();
     let mut result = if terminal_malformed {
         invalid_output_result(&launch, &runtime)
     } else {
         thala_domain::agent::job_result_from_terminal(
-            &launch,
+            &comparable_launch,
             &runtime,
             terminal.as_ref(),
             cancel.as_ref(),
             &job.input.required_skill_digests,
             skill_usage_declared,
             aliases,
-            &facts
-                .worktrees
-                .iter()
-                .map(|worktree| worktree.intent.path.clone())
-                .collect(),
+            &registered_worktrees,
             Seq(0),
         )
     };
@@ -781,6 +791,36 @@ fn merge_unregistered_worktrees(
         check.worktrees_after.insert(path);
     }
     Ok(())
+}
+
+/// The form in which a worktree path is compared with another one. On Windows the wrapper reports
+/// canonical display paths, while the launch record and the store keep the configured spelling,
+/// which can use 8.3 short names (`RUNNER~1`) and forward slashes. Each side is canonicalized
+/// first; a path that cannot be canonicalized keeps its text.
+fn comparable_worktree_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        crate::config::canonical_windows_path_for_display(Path::new(path))
+            .map(|canonical| canonical.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
+/// Puts the terminal's worktree set in the comparison form. Entries added from
+/// `unregistered-worktrees.json` arrive as the raw text the job wrote.
+fn comparable_workspace_worktrees(terminal: &mut TerminalRecord) {
+    let Some(check) = terminal.workspace_check.as_mut() else {
+        return;
+    };
+    check.worktrees_after = check
+        .worktrees_after
+        .iter()
+        .map(|path| comparable_worktree_path(path))
+        .collect();
 }
 
 /// A failed or unreadable trusted checkout baseline never counts as an unchanged tracked tree.

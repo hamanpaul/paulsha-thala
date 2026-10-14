@@ -753,6 +753,12 @@ fn s11_12_external_ready_binding_survives_daemon_launch_and_core_tick() {
         .expect("fixture repository has an initial commit");
     let mut facts =
         thala_testkit::builders::ClaimFactsBuilder::new("claim-r5-external-ready").build();
+    // The plan's gate sources must be commits on the live target branch (plan validation
+    // checks them against Git); the builder's placeholder commits are not in this repository.
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
     let model = facts
         .authorization
         .allowed_agent_models
@@ -1025,6 +1031,10 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
         )
         .expect("updated target-tip snapshot"),
     );
+    // The development plan's skill list and gate sources must match the fixture repository and the
+    // skill root the Core rescans; otherwise the Core plans again and the one codex slot is taken.
+    common::launch_recovery::make_gate_configuration_valid(&mut facts, &runtime, &target_commit)
+        .expect("conflict fixture gets a valid gate configuration");
     facts
         .authorization
         .allowed_git_operations
@@ -1088,6 +1098,13 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
         recycled_by: None,
         retain_until_unix: None,
     });
+    // The candidate's live ref must exist in Git: the builder checks out the candidate's commit
+    // through it (launch.rs checkout_for_job), and the candidate is the source commit.
+    git_output(&[
+        "update-ref",
+        &format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id),
+        source_commit.as_ref(),
+    ]);
     let form_ship_operation = OperationId::from("wp10-conflict-builder-form-ship");
     facts.git_operations.push(GitOperation {
         id: form_ship_operation,
@@ -1412,10 +1429,19 @@ fn e7_f_w4_builder_head_commit_creates_branch_ref_and_candidate() {
         .unwrap()
         .into_iter()
         .find_map(|(name, commit)| (name == branch).then_some(commit));
+    let interrupted_facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     assert!(
         branch_target.is_some(),
-        "Core installs the candidate ref before harvest commit; refs={:?}\n{}",
+        "Core installs the candidate ref before harvest commit; refs={:?}; launch worktree_path={:?}; \
+         intent worktree paths={:?}; job outcome records={:?}\n{}",
         git.for_each_ref("refs/heads/").unwrap_or_default(),
+        launch.worktree_path,
+        interrupted_facts
+            .worktrees
+            .iter()
+            .map(|record| (&record.intent.job, &record.intent.path, &record.intent.branch))
+            .collect::<Vec<_>>(),
+        interrupted_facts.pending_results,
         core.stderr_diagnostics()
     );
 

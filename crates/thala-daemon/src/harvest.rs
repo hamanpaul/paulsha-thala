@@ -47,6 +47,10 @@ pub(crate) fn harvest_ready_jobs(
     let jobs =
         thala_store::facts::load_uncollected_launched_jobs(connection).map_err(store_error)?;
     for job in jobs {
+        // A stop request ends the harvest at a job boundary; uncollected jobs wait for the next Core.
+        if crate::core_loop::stop_requested(&config.paths.state_dir) {
+            break;
+        }
         if let Err(error) = harvest_job(
             connection,
             config,
@@ -422,9 +426,19 @@ fn builder_candidate_at_harvest(
         None => launch_commit,
     };
 
+    // The LaunchRecord stores the display form of the worktree path (on Windows the canonical
+    // spelling), while the intent keeps the path it was created under. Compare both in one form.
+    let launch_worktree_display = launch
+        .worktree_path
+        .as_deref()
+        .map(comparable_worktree_path);
     let stored_worktree = facts.worktrees.iter().find(|record| {
         record.intent.job == job.r#ref
-            && Some(record.intent.path.as_str()) == launch.worktree_path.as_deref()
+            && launch_worktree_display
+                .as_deref()
+                .is_some_and(|launch_path| {
+                    comparable_worktree_path(&record.intent.path) == launch_path
+                })
     });
     let Some(branch) = stored_worktree.and_then(|record| record.intent.branch.as_ref()) else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);

@@ -192,6 +192,22 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
 
     let runtime = super::TestRuntime::new().expect("isolated local-gate runtime");
     let mut config = super::daemon_config(&runtime).expect("local-gate daemon config");
+    // The Core rescans skills_root and replaces the fixture's skill list, so the plan's required
+    // skill must exist on disk; the plan's stale digest is then skipped as adoption-time drift.
+    super::skills::create_skill(
+        std::path::Path::new(&runtime.paths.skills_root),
+        "paulsha-conventions",
+    )
+    .expect("install the plan's required skill for the live Core scan");
+    // The Ready gate row must carry the input the Core derives, so its skill-list digest is the
+    // digest of the list the Core scans from this same root.
+    let scanned_skills = thala_daemon::skills::scan_skill_root(
+        std::path::Path::new(&runtime.paths.skills_root),
+        std::path::Path::new(&runtime.paths.skill_cache_root),
+        thala_domain::ids::Seq(0),
+    )
+    .expect("scan the fixture skill root");
+    let scanned_skill_digest = scanned_skills.list_digest();
     config.tick_interval_ms = 10;
     let connection = super::launch::open_test_store(&runtime).expect("open local-gate store");
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture Git repository");
@@ -199,8 +215,12 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
         .head_commit(&runtime.repo_dir)
         .expect("read fixture HEAD")
         .expect("fixture repository has an initial commit");
+    // The accepted candidate must be a real commit on top of HEAD whose identity Git re-derives
+    // (tree, base, work diff); a placeholder work-diff id never matches a commit, so the Core
+    // could not form the ship candidate and superseded the Ready gate.
+    let candidate_commit = commit_candidate_change(&runtime, head.as_ref(), name);
     let tree_output = Command::new("git")
-        .args(["rev-parse", "HEAD^{tree}"])
+        .args(["rev-parse", &format!("{candidate_commit}^{{tree}}")])
         .current_dir(&runtime.repo_dir)
         .output()
         .expect("read fixture tree");
@@ -210,10 +230,25 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
             .expect("Git tree id is UTF-8")
             .trim(),
     );
+    let candidate_identity = git
+        .candidate_identity_of(
+            &thala_domain::ids::ClaimId::from(name),
+            &thala_domain::ids::CommitId::from(candidate_commit.as_str()),
+            &head,
+        )
+        .expect("derive the candidate identity from the real candidate commit");
     let mut facts = ClaimFactsBuilder::development_m3()
-        .accepted_candidate(tree.as_ref(), head.as_ref())
+        .accepted_candidate_identity(candidate_identity)
         .build();
     facts.authorization.same_uid_opt_in = true;
+    // The builder records a Pass for the unit gate on this candidate; the unit gate this fixture
+    // runs must still be pending, so that pre-recorded result is removed.
+    facts.evidence.retain(|evidence| {
+        !matches!(
+            evidence.producer,
+            thala_domain::evidence::EvidenceProducer::Gate { .. }
+        )
+    });
     facts.merge_queue.current_tip = head.clone();
     facts
         .gate_sources
@@ -245,7 +280,7 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
     let reference = format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id);
     let mut update_ref = Command::new("git");
     update_ref
-        .args(["update-ref", &reference, head.as_ref()])
+        .args(["update-ref", &reference, candidate_commit.as_str()])
         .current_dir(&runtime.repo_dir);
     let status = update_ref.status().expect("create fixture candidate ref");
     assert!(status.success(), "fixture candidate ref must be created");
@@ -308,13 +343,16 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
         },
         stage_contract_digest: stage.contract_digest(),
         input: InputManifest {
-            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            skill_list_digest: scanned_skill_digest,
             required_skill_digests: stage.required_skill_digests.clone(),
             seed_inputs: BTreeMap::new(),
             candidate_input: Some(candidate.id),
             ship_candidate_input: None,
             memory_bundle: None,
-            expected_build: None,
+            // The Core binds a Ready row to the build of its candidate; a row without it is superseded.
+            expected_build: Some(thala_domain::ids::BuildId::of_candidate(
+                &candidate.identity,
+            )),
         },
         reservation: reservation.clone(),
         generation: 1,
@@ -322,6 +360,19 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
         last_runtime_envelope: None,
         current: true,
     };
+    // The job's input must reference a stored skill-list snapshot with the scanned digest.
+    facts.snapshots.insert(
+        SnapshotKind::SkillList,
+        Snapshot::new(
+            SnapshotKind::SkillList,
+            scanned_skills.scanned_seq,
+            SnapshotBody::SkillList(scanned_skills.clone()),
+        )
+        .expect("scanned skill-list snapshot matches its kind"),
+    );
+    for existing in &mut facts.jobs {
+        existing.input.skill_list_digest = scanned_skill_digest;
+    }
     facts.jobs.push(job.clone());
     let budget = Budget::new(
         BudgetId::from(format!("budget-{name}")),
@@ -381,4 +432,53 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
         job,
         gate_command: gate_command.into(),
     }
+}
+
+/// Commits one file on top of `head` in the fixture repository and returns the commit id. The
+/// commit is made with a private index, so the fixture's working tree and branch stay untouched.
+fn commit_candidate_change(runtime: &super::TestRuntime, head: &str, name: &str) -> String {
+    use std::process::Command;
+    let repo = &runtime.repo_dir;
+    let index = runtime.root.path().join(format!("candidate-{name}.index"));
+    let candidate_file = runtime.root.path().join(format!("candidate-{name}.txt"));
+    std::fs::write(&candidate_file, format!("candidate {name}\n")).expect("write candidate file");
+    let run = |args: &[&str]| -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_AUTHOR_NAME", "thala-fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "thala-fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .expect("run git for the candidate commit");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git output is UTF-8")
+            .trim()
+            .to_owned()
+    };
+    run(&["read-tree", head]);
+    let candidate_path = candidate_file.to_string_lossy().into_owned();
+    let blob = run(&["hash-object", "-w", &candidate_path]);
+    run(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{blob},candidate.txt"),
+    ]);
+    let tree = run(&["write-tree"]);
+    run(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        head,
+        "-m",
+        "wp10 fixture candidate",
+    ])
 }

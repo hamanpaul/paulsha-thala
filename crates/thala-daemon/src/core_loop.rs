@@ -92,6 +92,9 @@ pub fn run_core(
     run_loop(config, runtime_instance_id, isolation, connection, git)
 }
 
+/// Longest time a stop request may go unnoticed while the tick loop sleeps.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 fn run_loop(
     config: DaemonConfig,
     runtime_instance_id: String,
@@ -151,9 +154,27 @@ fn run_loop(
         }
         previous_data_version = current_data_version;
         immediate_rounds = 0;
-        thread::sleep(interval);
+        if sleep_unless_stop_requested(&config.paths.state_dir, interval) {
+            break;
+        }
     }
     Ok(())
+}
+
+/// Sleeps for `duration` in short slices and returns `true` as soon as a stop request is seen.
+/// A stop request is therefore noticed within `STOP_POLL_INTERVAL`, never after a full tick interval.
+fn sleep_unless_stop_requested(state_dir: &str, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop_requested(state_dir) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(STOP_POLL_INTERVAL));
+    }
 }
 
 fn run_tick(
@@ -166,6 +187,9 @@ fn run_tick(
     let now = unix_now();
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     for claim in &open_claims {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
@@ -188,7 +212,13 @@ fn run_tick(
             eprintln!("Core could not reconcile claim {}: {error}", claim.id);
         }
     }
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
     request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
     #[cfg(feature = "test-support")]
     if let Some(pause_path) = config
         .inherited_env
@@ -215,6 +245,9 @@ fn run_tick(
         now,
     )?;
     for claim in &open_claims {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
             eprintln!(
                 "Core could not resume planner adoption for {}: {error}",
@@ -458,6 +491,9 @@ fn process_claim(
     for old in &reconciled.supersede {
         thala_store::write::supersede_ready_job(connection, old, now).map_err(store_error)?;
     }
+    // A kept pending Ready row already is the job for its stage. Its effective ReadyJob only
+    // carries the row's binding for the view, so dispatching it would add a second Ready row.
+    let kept_stages = kept_pending_stages(&facts.jobs, &reconciled.keep_pending);
     let mut effective_actions = reconciled.effective_actions;
     if effective_actions.is_empty() {
         effective_actions.push(NextAction::Blocked {
@@ -477,8 +513,14 @@ fn process_claim(
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
 
     for action in effective_step.actions() {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
         match action {
             NextAction::ReadyJob(ready) => {
+                if kept_stages.contains(&ready.stage) {
+                    continue;
+                }
                 let requested = Ok(Box::new(action.clone()));
                 if thala_store::write::admit(connection, &facts, &effective_step, &requested)
                     .is_ok()
@@ -1897,17 +1939,18 @@ fn open_core_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn stop_requested(_state_dir: &str) -> bool {
+/// Whether this Core was asked to stop: a SIGTERM/SIGINT flag on Linux, the `core-stop` flag file on
+/// Windows. Checked at every tick phase boundary and inside the tick sleep.
+pub(crate) fn stop_requested(state_dir: &str) -> bool {
     #[cfg(target_os = "linux")]
     if crate::platform::unix::shutdown_requested() {
         return true;
     }
     #[cfg(windows)]
-    if Path::new(_state_dir).join("core-stop").exists() {
+    if Path::new(state_dir).join("core-stop").exists() {
         return true;
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = _state_dir;
+    let _ = state_dir;
     false
 }
 
@@ -1955,6 +1998,17 @@ fn encode_hex(bytes: &[u8]) -> String {
         value.push(HEX[(byte & 0x0f) as usize] as char);
     }
     value
+}
+
+/// Stages whose existing pending Ready row reconciliation kept (the row is not superseded).
+fn kept_pending_stages(
+    jobs: &[Job],
+    keep_pending: &[JobRef],
+) -> std::collections::BTreeSet<thala_domain::ids::StageId> {
+    jobs.iter()
+        .filter(|job| keep_pending.contains(&job.r#ref))
+        .map(|job| job.stage.clone())
+        .collect()
 }
 
 fn store_error(error: impl std::fmt::Display) -> io::Error {
@@ -2032,6 +2086,49 @@ mod tests {
         });
         polled_rx.recv().expect("Core checks for a stop request");
         assert!(!worker.join().unwrap(), "stop ends the wait before harvest");
+    }
+
+    #[test]
+    fn wp10_kept_pending_ready_stage_is_not_dispatched_again() {
+        let job = |job_id: &str, stage: &str| Job {
+            r#ref: JobRef {
+                job: JobId::from(job_id),
+                attempt: 1,
+            },
+            claim: thala_domain::ids::ClaimId::from("claim-kept"),
+            stage: StageId::from(stage),
+            persona: Persona::Builder,
+            agent_model: AgentModel {
+                harness: "local".into(),
+                model: "gate".into(),
+            },
+            shell: Shell::Bash,
+            stage_contract_digest: Digest::of(&"contract"),
+            input: InputManifest {
+                skill_list_digest: Digest::of(&"skills"),
+                required_skill_digests: BTreeSet::new(),
+                seed_inputs: BTreeMap::new(),
+                candidate_input: None,
+                ship_candidate_input: None,
+                memory_bundle: None,
+                expected_build: None,
+            },
+            reservation: ReservationId::from("r-test"),
+            generation: 0,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let jobs = vec![job("job-fixture", "unit-gate"), job("job-other", "review")];
+        let kept = vec![JobRef {
+            job: JobId::from("job-fixture"),
+            attempt: 1,
+        }];
+
+        let stages = kept_pending_stages(&jobs, &kept);
+
+        assert_eq!(stages, BTreeSet::from([StageId::from("unit-gate")]));
+        assert!(kept_pending_stages(&jobs, &[]).is_empty());
     }
 
     #[test]

@@ -2414,6 +2414,10 @@ fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
         "codex": builder.agent_model.model,
         "claude": reviewer_model.model
     });
+    scenario["claude_assistant_identity"] = serde_json::json!(true);
+    // WP12b r9：未設 exec_count_dir 時 helper 退回全域 THALA_FAKE_EXEC_COUNT（builder＋reviewer 共計 2），
+    // 會把兩個不同 attempt 誤判為同一 attempt 重跑；改為每 job attempt 計數。
+    scenario["exec_count_dir"] = serde_json::json!(runtime.root.path().join("exec-counts"));
     scenario["payload_by_harness"] = serde_json::json!({"codex": {}, "claude": {"findings": []}});
     scenario["write_file_by_harness"] = serde_json::json!({"codex": "wp12b-cleanup-output.txt"});
     scenario["write_content_by_harness"] =

@@ -3657,6 +3657,44 @@ mod tests {
         );
     }
 
+    /// m3-wp10-r14-rulings (a): three observations inside the grace window must not expire the
+    /// operation. Dropping the elapsed-time condition makes the first assertion below fail.
+    #[test]
+    fn m3_wp10_r14_missing_ref_grace_holds_until_window_elapses() {
+        use thala_domain::git_operation::GitOperation;
+        use thala_domain::ids::OperationId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("core-git-reconciliation.json");
+        let operation = GitOperation {
+            id: OperationId::from("wp10-r14-grace-elapsed"),
+            claim: thala_domain::ids::ClaimId::from("claim-wp10-r14-grace"),
+            kind: GitOperationKind::CreateCandidateRef,
+            expected_source: Some(CommitId::from("expected-commit")),
+            expected_target: None,
+            strategy: None,
+            expected_result: Some(ExpectedResult::ResultTree(thala_domain::ids::TreeId::from(
+                "expected-tree",
+            ))),
+            ship_candidate: None,
+            candidate: Some(thala_domain::ids::CandidateId::from("candidate")),
+            child_candidate: None,
+            requested_seq: Seq(10),
+            result: None,
+        };
+        record_git_operation_requested(&path, &operation.id, 1_000).unwrap();
+
+        // The third observation reaches the attempt threshold at 1_010, but 120 s have not elapsed.
+        assert!(!missing_ref_grace_elapsed(&path, &operation, 1_010, 120).unwrap());
+        assert!(!missing_ref_grace_elapsed(&path, &operation, 1_050, 120).unwrap());
+        assert!(!missing_ref_grace_elapsed(&path, &operation, 1_120, 120).unwrap());
+        let state = load_git_reconciliation_state(&path).unwrap();
+        let entry = state.operations.get(operation.id.as_ref()).unwrap();
+        assert_eq!(entry.missing_ref_attempts, 3);
+
+        assert!(missing_ref_grace_elapsed(&path, &operation, 1_121, 120).unwrap());
+    }
+
     #[test]
     fn m3_wp10_r10_missing_ref_reconciliation_persists_grace_and_attempts() {
         use thala_domain::git_operation::GitOperation;

@@ -746,12 +746,18 @@ fn s7_2_core_loop_always_passes_git() {
 fn core_and_cli_do_not_call_runtime_writer_entry_points() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let files = ["core_loop.rs", "harvest.rs", "cli.rs"];
+    // m3-wp10-r14-rulings (d): the daemon-owned writers of spec §5.4 (daemon row) are all listed.
     let writers = [
         "launch_job",
         "record_runtime_instance",
         "begin_launch",
         "clear_launch_pending",
         "record_process_tree_exit",
+        "record_launch_refusals",
+        "insert_worktree_intent",
+        "append_worktree_event",
+        "classify_worktree_directory",
+        "record_worktree_cleanup_failed",
     ];
     for file in files {
         let path = source.join(file);

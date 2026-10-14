@@ -147,6 +147,45 @@ fn c8_real_core_holds_empty_os_lock_and_publishes_runtime_identity() {
     assert!(File::open(&lock_path).unwrap().try_lock().is_ok());
 }
 
+/// m3-wp10-r14-rulings (b): a real Core parked at the pre-harvest pause exits within the stop budget
+/// (1 s, plus the 2 s grace) instead of waiting for the tick to finish. The pause is entered before
+/// `core-tick.json` is written, so the tick is still open when the stop request arrives.
+#[test]
+fn m3_wp10_r14_stop_request_exits_core_parked_before_harvest() {
+    const STOP_BUDGET: Duration = Duration::from_secs(3);
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    let pause_path = runtime.root.path().join("pause-before-harvest-r14");
+    fs::write(&pause_path, b"pause").expect("park Core at the harvest boundary");
+    config.inherited_env.insert(
+        "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+        pause_path.to_string_lossy().into_owned(),
+    );
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-wp10-r14-stop")
+        .expect("spawn real Core binary");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity before the tick");
+
+    // Give the first tick time to reach the pause. An unfinished tick has not written core-tick.json.
+    thread::sleep(Duration::from_millis(300));
+    let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
+    assert!(
+        !tick_path.exists(),
+        "Core must still be inside the tick (parked before harvest) when the stop arrives"
+    );
+
+    let requested = Instant::now();
+    core.request_stop().expect("ask Core to stop while parked");
+    let status = core.wait().expect("Core exits after the stop request");
+    let elapsed = requested.elapsed();
+    assert!(status.success(), "Core exits cleanly: {status}");
+    assert!(
+        elapsed <= STOP_BUDGET,
+        "Core took {elapsed:?} to exit after a stop request while parked; budget {STOP_BUDGET:?}"
+    );
+}
+
 #[test]
 fn c8_second_real_core_exits_without_overwriting_runtime_identity() {
     let runtime = common::TestRuntime::new().expect("isolated Core runtime");
@@ -159,8 +198,10 @@ fn c8_second_real_core_exits_without_overwriting_runtime_identity() {
     let identity_bytes = fs::read(Path::new(&config.paths.state_dir).join("core-runtime.json"))
         .expect("read owner's runtime identity");
 
-    let mut duplicate = common::core_loop::spawn_core(&runtime, &config, "ri-core-duplicate")
-        .expect("spawn duplicate Core");
+    // The owner is alive, so its identity files must not be cleared before the probe starts.
+    let mut duplicate =
+        common::core_loop::spawn_core_beside_live_owner(&runtime, &config, "ri-core-duplicate")
+            .expect("spawn duplicate Core");
     let status = duplicate
         .wait()
         .expect("duplicate exits after lock conflict");

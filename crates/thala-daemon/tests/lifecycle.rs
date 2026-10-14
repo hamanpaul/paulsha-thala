@@ -667,6 +667,86 @@ fn s17c_8_runtime_instance_reused_across_daemon_restart() {
     assert_eq!(rows, 1, "same-epoch daemon restarts reuse one runtime row");
 }
 
+/// m3-wp10-r14-rulings (c): the epoch-gate waits fail only without progress, not at a fixed deadline.
+/// Progress is a changed mtime of core-tick.json, daemon-doctor.json or daemon-ready.json, a new facts
+/// row, or new daemon stderr. A wait fails after 30 s without progress, or after 120 s in total.
+const EPOCH_WAIT_STALL_LIMIT: Duration = Duration::from_secs(30);
+const EPOCH_WAIT_TOTAL_LIMIT: Duration = Duration::from_secs(120);
+
+type EpochWaitSignature = (
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    i64,
+    usize,
+);
+
+fn epoch_wait_signature(
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
+) -> EpochWaitSignature {
+    let state = Path::new(&runtime.paths.state_dir);
+    let modified = |name: &str| fs::metadata(state.join(name)).ok()?.modified().ok();
+    let facts_sequence = common::launch::open_test_store(runtime)
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+        })
+        .unwrap_or_default();
+    (
+        modified("core-tick.json"),
+        modified("daemon-doctor.json"),
+        modified("daemon-ready.json"),
+        facts_sequence,
+        common::daemon::stderr_text(daemon).len(),
+    )
+}
+
+struct ProgressWait {
+    started: Instant,
+    last_progress: Instant,
+    last_signature: Option<EpochWaitSignature>,
+}
+
+impl ProgressWait {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_progress: now,
+            last_signature: None,
+        }
+    }
+
+    /// Panics once the wait stalls or runs over its total budget; the message carries daemon stderr.
+    fn check(&mut self, runtime: &common::TestRuntime, daemon: &std::process::Child, what: &str) {
+        let signature = epoch_wait_signature(runtime, daemon);
+        if self.last_signature != Some(signature) {
+            self.last_signature = Some(signature);
+            self.last_progress = Instant::now();
+        }
+        let stalled = self.last_progress.elapsed() >= EPOCH_WAIT_STALL_LIMIT;
+        let overall = self.started.elapsed() >= EPOCH_WAIT_TOTAL_LIMIT;
+        if stalled || overall {
+            let reason = if stalled {
+                format!("no progress for {EPOCH_WAIT_STALL_LIMIT:?}")
+            } else {
+                format!("still waiting after {EPOCH_WAIT_TOTAL_LIMIT:?}")
+            };
+            panic!(
+                "{what} ({reason})\ndaemon stderr:\n{}",
+                common::daemon::stderr_text(daemon)
+            );
+        }
+    }
+}
+
 #[test]
 fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart() {
     use thala_domain::projection::DoctorKind;
@@ -708,7 +788,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         protocol: MonitorProtocolVersion(1),
         query: MonitorQuery::Doctor,
     };
-    let doctor_deadline = Instant::now() + Duration::from_secs(3);
+    let mut doctor_wait = ProgressWait::new();
     loop {
         let report =
             thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
@@ -718,9 +798,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         {
             break;
         }
-        assert!(
-            Instant::now() < doctor_deadline,
-            "epoch gate did not retain its Doctor entry"
+        doctor_wait.check(
+            &runtime,
+            &daemon.0,
+            "epoch gate did not retain its Doctor entry",
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -750,7 +831,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     fs::write(&release, b"release").unwrap();
 
     let expected_epoch = "ri-wp7-next";
-    let ready_deadline = Instant::now() + Duration::from_secs(8);
+    let mut ready_wait = ProgressWait::new();
     let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
     let updated = loop {
         let ready: serde_json::Value =
@@ -758,9 +839,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
             break ready;
         }
-        assert!(
-            Instant::now() < ready_deadline,
-            "daemon did not reopen the epoch gate after job exit"
+        ready_wait.check(
+            &runtime,
+            &daemon.0,
+            "daemon did not reopen the epoch gate after job exit",
         );
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
@@ -784,7 +866,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     assert_eq!(exit_reason, "runtime_instance_changed");
     // The Doctor snapshot is rewritten at the end of the tick that closes the gate, so it can
     // still name the job for one tick after daemon-ready.json has moved to the new instance.
-    let settle_deadline = Instant::now() + Duration::from_secs(8);
+    let mut settle_wait = ProgressWait::new();
     loop {
         let latest_doctor =
             thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
@@ -794,9 +876,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         {
             break;
         }
-        assert!(
-            Instant::now() < settle_deadline,
-            "Doctor kept the job entry after the epoch gate passed"
+        settle_wait.check(
+            &runtime,
+            &daemon.0,
+            "Doctor kept the job entry after the epoch gate passed",
         );
         assert!(
             daemon.0.try_wait().unwrap().is_none(),

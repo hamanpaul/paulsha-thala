@@ -81,6 +81,13 @@ struct CandidateFixture {
 
 /// `store_ref`：candidate 的 live ref 是否登記在 store；`git_ref`：Git 中是否真的存在該 ref。
 fn candidate_reviewer_fixture(store_ref: bool, git_ref: bool) -> CandidateFixture {
+    // The worktree add-failure counter is process-wide and keyed by `job@attempt`, so each fixture
+    // needs its own job id; otherwise failures recorded by one test leak into another.
+    static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let review_job = format!(
+        "job-wp12b-r6-review-{}",
+        FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     let runtime = common::TestRuntime::new().unwrap();
     let scenario = runtime
         .write_scenario(&serde_json::json!({"paid_call": false}))
@@ -206,7 +213,7 @@ fn candidate_reviewer_fixture(store_ref: bool, git_ref: bool) -> CandidateFixtur
     );
     let job = Job {
         r#ref: JobRef {
-            job: JobId::from("job-wp12b-r6-review"),
+            job: JobId::from(review_job.as_str()),
             attempt: 1,
         },
         claim: facts.claim.id.clone(),
@@ -386,6 +393,105 @@ fn m3_wp12b_r6_a_candidate_ref_missing_in_git_is_doctor_and_not_launched() {
     assert!(!fixture.worktree.exists(), "no worktree may be created");
 }
 
+/// Routes this test process's `git` calls through a logging wrapper (`THALA_GIT_BIN`).
+/// The script and log live in `CARGO_TARGET_TMPDIR`, so they outlive the test and concurrent tests never lose their git binary.
+#[cfg(unix)]
+fn route_git_calls_through_log() -> (std::path::PathBuf, Option<std::ffi::OsString>) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let script = dir.join(format!("git-call-log-{}.sh", std::process::id()));
+    let log = dir.join(format!("git-calls-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\t%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        ),
+    )
+    .expect("write git call log wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make git call log wrapper executable");
+    let previous = std::env::var_os("THALA_GIT_BIN");
+    std::env::set_var("THALA_GIT_BIN", &script);
+    (log, previous)
+}
+
+/// Number of logged `git` invocations whose working directory is `repo`.
+#[cfg(unix)]
+fn git_calls_in(log: &std::path::Path, repo: &std::path::Path) -> usize {
+    let repo = std::fs::canonicalize(repo).expect("canonicalize fixture repository");
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.split('\t')
+                .next()
+                .is_some_and(|cwd| std::path::Path::new(cwd) == repo)
+        })
+        .count()
+}
+
+#[cfg(unix)]
+#[test]
+fn m3_wp7_followup_a_parse_failures_stop_at_three_without_git() {
+    let fixture = candidate_reviewer_fixture(true, false);
+    let (log, previous) = route_git_calls_through_log();
+    let job_doctor = |doctor: &[DoctorEntry]| {
+        doctor
+            .iter()
+            .find(|entry| {
+                entry.kind == DoctorKind::WorktreeAddFailed
+                    && entry.job.as_ref() == Some(&fixture.job.r#ref)
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("no WorktreeAddFailed entry: {doctor:?}"))
+    };
+
+    for tick in 1..=3 {
+        let (spawns, doctor) = launch_candidate_job(&fixture);
+        assert_eq!(
+            spawns, 0,
+            "tick {tick}: an unresolvable candidate must not launch"
+        );
+        let entry = job_doctor(&doctor);
+        assert!(
+            entry.detail.contains("candidate ref 無法解析"),
+            "tick {tick}: {}",
+            entry.detail
+        );
+        assert!(matches!(
+            job_state(&fixture.connection, &fixture.job),
+            JobState::Ready
+        ));
+    }
+    let before = git_calls_in(&log, &fixture.runtime.repo_dir);
+    assert!(
+        before > 0,
+        "the wrapper must observe git calls on the failing ticks"
+    );
+
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+    assert_eq!(spawns, 0, "the fourth tick must not launch");
+    assert_eq!(
+        git_calls_in(&log, &fixture.runtime.repo_dir),
+        before,
+        "the fourth tick must not call git"
+    );
+    let entry = job_doctor(&doctor);
+    assert!(entry.detail.contains("停止解析與準備"), "{}", entry.detail);
+    assert!(matches!(
+        job_state(&fixture.connection, &fixture.job),
+        JobState::Ready
+    ));
+    assert!(!fixture.worktree.exists(), "no worktree may be created");
+
+    match previous {
+        Some(value) => std::env::set_var("THALA_GIT_BIN", value),
+        None => std::env::remove_var("THALA_GIT_BIN"),
+    }
+}
+
 /// The process-tree exit row of one job: (reason, runtime_instance_id, observed_seq).
 #[cfg(unix)]
 fn exit_row(
@@ -439,8 +545,10 @@ struct CollectedLaunch {
     instance_id: String,
 }
 
+/// `epoch` 是 launch 前已記錄的 runtime instance 的 epoch。與 daemon 注入的 epoch（`ri-wp7-test`）相同時為同一
+/// instance；不同時即跨 epoch（m3-wp7-followup-r2 (c)）。
 #[cfg(unix)]
-fn collected_absent_launch(with_runtime_json: bool) -> CollectedLaunch {
+fn collected_absent_launch(epoch: &str, with_runtime_json: bool) -> CollectedLaunch {
     use std::fs;
     use thala_domain::job::{
         LaunchRecord, ProcessTreeRef, RuntimeEnvelope, RuntimeInstanceSource, RuntimeRecord,
@@ -451,7 +559,7 @@ fn collected_absent_launch(with_runtime_json: bool) -> CollectedLaunch {
     let instance = thala_store::write::record_runtime_instance(
         &connection,
         RuntimeInstanceSource::Injected,
-        "ri-wp7-test",
+        epoch,
         1_800_000_000,
     )
     .unwrap();
@@ -556,27 +664,19 @@ fn spawn_daemon_for(
     )
 }
 
-/// (b) 已收取的 launched job、process tree 已不存在、尚無退出列：daemon 跑一輪 rediscovery 後寫入
-/// tree_exited，之後的輪次不重複寫入。
+/// 等待 daemon 寫入已收取 job 的退出列；daemon 先退出或逾時皆失敗。
 #[cfg(unix)]
-#[test]
-fn m3_wp12b_r6_b_collected_job_without_exit_row_gets_tree_exited_once() {
+fn wait_for_exit_row(
+    daemon: &mut common::daemon::DaemonProcess,
+    connection: &thala_store::connection::Connection,
+    job: &JobRef,
+) -> (String, String, i64) {
     use std::{thread, time::Instant};
 
-    let CollectedLaunch {
-        runtime,
-        config,
-        connection,
-        job,
-        instance_id,
-    } = collected_absent_launch(true);
-    let mut daemon = spawn_daemon_for(&runtime, &config);
-    wait_for_ready(daemon.child(), &runtime);
-
     let deadline = Instant::now() + Duration::from_secs(30);
-    let first = loop {
-        if let Some(row) = exit_row(&connection, &job.r#ref) {
-            break row;
+    loop {
+        if let Some(row) = exit_row(connection, job) {
+            return row;
         }
         assert!(
             daemon.child().try_wait().unwrap().is_none(),
@@ -588,7 +688,27 @@ fn m3_wp12b_r6_b_collected_job_without_exit_row_gets_tree_exited_once() {
             "the daemon did not record a tree exit for the collected job"
         );
         thread::sleep(Duration::from_millis(20));
-    };
+    }
+}
+
+/// (b) 已收取的 launched job、process tree 已不存在、尚無退出列：daemon 跑一輪 rediscovery 後寫入
+/// tree_exited，之後的輪次不重複寫入。
+#[cfg(unix)]
+#[test]
+fn m3_wp12b_r6_b_collected_job_without_exit_row_gets_tree_exited_once() {
+    use std::thread;
+
+    let CollectedLaunch {
+        runtime,
+        config,
+        connection,
+        job,
+        instance_id,
+    } = collected_absent_launch("ri-wp7-test", true);
+    let mut daemon = spawn_daemon_for(&runtime, &config);
+    wait_for_ready(daemon.child(), &runtime);
+
+    let first = wait_for_exit_row(&mut daemon, &connection, &job.r#ref);
     assert_eq!(first.0, "tree_exited");
     assert_eq!(first.1, instance_id);
 
@@ -614,6 +734,53 @@ fn m3_wp12b_r6_b_collected_job_without_exit_row_gets_tree_exited_once() {
     );
 }
 
+/// (c) 已收取的 launched job，其 launch envelope 屬於前一個 runtime instance（跨 epoch）：daemon 換入新 instance
+/// 後補寫退出列，reason 為 runtime_instance_changed，runtime_instance_id 為 launch envelope 的 instance，而非新 instance。
+#[cfg(unix)]
+#[test]
+fn m3_wp12b_r6_b_collected_job_from_previous_epoch_gets_runtime_instance_changed() {
+    use std::thread;
+
+    let previous_epoch = "ri-wp12b-r6-c-previous";
+    let CollectedLaunch {
+        runtime,
+        config,
+        connection,
+        job,
+        instance_id,
+    } = collected_absent_launch(previous_epoch, true);
+    let mut daemon = spawn_daemon_for(&runtime, &config);
+    wait_for_ready(daemon.child(), &runtime);
+
+    let first = wait_for_exit_row(&mut daemon, &connection, &job.r#ref);
+    assert_eq!(first.0, "runtime_instance_changed");
+    assert_eq!(
+        first.1, instance_id,
+        "the row names the launch envelope's instance, not the daemon's new instance"
+    );
+    let current = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .expect("the daemon recorded its runtime instance");
+    assert_ne!(
+        current.epoch, previous_epoch,
+        "the daemon must run under a new epoch"
+    );
+    assert_ne!(current.runtime_instance_id, instance_id);
+
+    // Later rounds must not rewrite the row.
+    thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(
+        exit_row(&connection, &job.r#ref),
+        Some(first),
+        "a later round must not rewrite the exit row"
+    );
+    assert!(
+        daemon.child().try_wait().unwrap().is_none(),
+        "daemon exited: {}",
+        common::daemon::stderr_text(daemon.child())
+    );
+}
+
 /// (b) 已收取的 job 若 runtime.json 已不存在，daemon 略過它：沒有 process tree 可探測，不寫退出列，
 /// daemon 持續運作。
 #[cfg(unix)]
@@ -627,7 +794,7 @@ fn m3_wp12b_r6_b_collected_job_without_runtime_json_is_skipped() {
         connection,
         job,
         ..
-    } = collected_absent_launch(false);
+    } = collected_absent_launch("ri-wp7-test", false);
     let mut daemon = spawn_daemon_for(&runtime, &config);
     wait_for_ready(daemon.child(), &runtime);
 

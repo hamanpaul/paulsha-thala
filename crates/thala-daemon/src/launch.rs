@@ -665,9 +665,24 @@ fn launch_one_inner(
         }
         // m3-wp12b-r6-rulings (a)：checkout 在建立任何 per-job 目錄之前解析。candidate ref 無法解析時與不安全
         // 路徑相同處理：job 維持 Ready、不 spawn、不逐 tick 建立並隔離目錄，只寫 doctor WorktreeAddFailed。
+        // 解析失敗與 worktree add 失敗共用同一 per-intent 計數。達到上限後不再解析（不呼叫 git），
+        // job 維持 Ready，每 tick 仍寫 doctor WorktreeAddFailed。
+        if crate::worktree::add_failure_count(&intent.id.0)
+            >= crate::worktree::MAX_CONSECUTIVE_ADD_FAILURES
+        {
+            doctor_entries.push(DoctorEntry {
+                kind: thala_domain::projection::DoctorKind::WorktreeAddFailed,
+                claim: Some(job.claim.clone()),
+                job: Some(job.r#ref.clone()),
+                detail: "連續三次 worktree 準備失敗（含 candidate ref 無法解析），停止解析與準備"
+                    .to_owned(),
+            });
+            return Ok(());
+        }
         match checkout_for_job(config, initial_facts, job) {
             Ok(checkout) => resolved_checkout = Some(checkout),
             Err(detail) => {
+                crate::worktree::note_add_failure(&intent.id.0);
                 thala_store::write::record_launch_refusals(connection, &job.r#ref, &[])
                     .map_err(store_io)?;
                 doctor_entries.push(DoctorEntry {

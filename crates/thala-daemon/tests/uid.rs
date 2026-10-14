@@ -639,10 +639,11 @@ fn c4_1302_uid_worktree_exec_bootstrap_via_evidence_pipe() {
     launch.timeout_secs = 120;
     write_root_mode_baseline(&runtime_dir, &baseline).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
-    if !config.toolchain_executables.contains_key("python3") {
-        eprintln!("skipping UID WorktreeExec fixture: Python executable not found");
-        return;
-    }
+    // m3-wp7-followup-r2 (b)：root fixture 缺 Python 必須失敗，不得 skip 後回報通過。
+    assert!(
+        config.toolchain_executables.contains_key("python3"),
+        "python3 is required on the CI runner; the root WorktreeExec fixture must fail, not skip"
+    );
     common::assert_access_as_uid(
         Path::new(&config.toolchain_executables["python3"]),
         "-x",
@@ -758,10 +759,11 @@ fn c4_1302_uid_worktree_exec_installed_package_outside_worktree_is_history_only(
     let launch_path = common::write_launch(&runtime_dir, &launch).unwrap();
     write_root_mode_baseline(&runtime_dir, &baseline).unwrap();
     let config = common::daemon_config(&runtime).unwrap();
-    if !config.toolchain_executables.contains_key("python3") {
-        eprintln!("skipping UID WorktreeExec outside-package fixture: Python executable not found");
-        return;
-    }
+    // m3-wp7-followup-r2 (b)：與上一個 root fixture 相同，缺 Python 時失敗而非 skip（否則 CI 以測試名計數會誤計通過）。
+    assert!(
+        config.toolchain_executables.contains_key("python3"),
+        "python3 is required on the CI runner; the root outside-package fixture must fail, not skip"
+    );
     common::assert_access_as_uid(
         Path::new(&config.toolchain_executables["python3"]),
         "-x",

@@ -755,9 +755,18 @@ fn final_approval_matches_candidate(
         crate::candidate::CandidateIdentity::Git { work_diff, .. }
             if work_diff == &approval.work_diff
     );
+    let ship_candidate_matches = match &approval.ship_candidate_id {
+        None => true,
+        Some(ship_candidate_id) => matches!(
+            &candidate.lineage.origin,
+            crate::candidate::CandidateOrigin::ConflictResolution { ship_candidate, .. }
+                if ship_candidate == ship_candidate_id
+        ),
+    };
     approval.source_candidate == candidate.id
         && approval.spec_version == spec_version
         && work_diff_matches
+        && ship_candidate_matches
 }
 
 fn derived_approval_is_valid(
@@ -1260,6 +1269,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: candidate.id,
+                ship_candidate_id: None,
             }),
             seq: Seq(1),
         }];
@@ -1938,6 +1948,7 @@ mod tests {
             work_diff: WorkDiffId::from("old-diff"),
             spec_version: 1,
             source_candidate: src.id.clone(),
+            ship_candidate_id: None,
         };
         assert_eq!(
             approval_applicability(&approval, &src, &[], 2, Ok(())),
@@ -1952,6 +1963,7 @@ mod tests {
             work_diff: WorkDiffId::from("diff"),
             spec_version: 1,
             source_candidate: ancestor.id.clone(),
+            ship_candidate_id: None,
         };
         let descendant = Candidate::new(
             ClaimId("claim".into()),
@@ -2022,6 +2034,7 @@ mod tests {
             work_diff: WorkDiffId::from("diff"),
             spec_version: 1,
             source_candidate: approved.id,
+            ship_candidate_id: None,
         };
         assert_eq!(
             approval_applicability(&approval, &unrelated_resync, &[unrelated_parent], 1, Ok(())),
@@ -2197,6 +2210,7 @@ mod tests {
             work_diff: WorkDiffId::from("diff"),
             spec_version: 1,
             source_candidate: src.id.clone(),
+            ship_candidate_id: None,
         };
         assert_eq!(
             approval_applicability(&approval, &src, &[], 1, Ok(())),
@@ -2941,6 +2955,7 @@ mod wp5_ship_eligibility_tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: source.id,
+                ship_candidate_id: None,
             }),
             seq: Seq(101),
         });

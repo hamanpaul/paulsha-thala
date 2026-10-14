@@ -42,11 +42,13 @@ impl GitCli {
         &self,
         commit: &thala_domain::ids::CommitId,
     ) -> Result<bool, GitCliError> {
-        let object = format!("{}^{{commit}}", commit.as_ref());
         let args = [OsString::from("cat-file"), OsString::from("--batch-check")];
-        let input = format!("{object}\n");
+        let input = format!("{}\n", commit.as_ref());
         let output = self.run_input(args.iter(), input.as_bytes())?;
         if !output.status.success() {
+            return Err(self.command_error(args.iter(), &output.stderr));
+        }
+        if !output.stderr.is_empty() {
             return Err(self.command_error(args.iter(), &output.stderr));
         }
         let response = String::from_utf8(output.stdout)
@@ -55,6 +57,9 @@ impl GitCli {
         match fields.as_slice() {
             [_, "missing"] => Ok(false),
             [_, "commit", _] => Ok(true),
+            [_, object_type, _] => Err(GitCliError::Parse(format!(
+                "預期 commit object，cat-file 回報 {object_type}"
+            ))),
             _ => Err(GitCliError::Parse(format!(
                 "cat-file --batch-check 回傳非預期結果：{}",
                 response.trim()
@@ -155,7 +160,7 @@ impl GitCli {
         if output.status.code() != Some(1) {
             return Err(self.command_error(args.iter(), &output.stderr));
         }
-        let mut stages: BTreeMap<String, [Option<String>; 3]> = BTreeMap::new();
+        let mut stages: BTreeMap<String, [Option<(String, String)>; 3]> = BTreeMap::new();
         for field in output.stdout.split(|byte| *byte == 0).skip(1) {
             let Ok(field) = std::str::from_utf8(field) else {
                 continue;
@@ -164,8 +169,8 @@ impl GitCli {
                 continue;
             };
             let mut parts = metadata.split_whitespace();
-            let (_mode, blob, stage) = (parts.next(), parts.next(), parts.next());
-            let (Some(blob), Some(stage)) = (blob, stage) else {
+            let (mode, blob, stage) = (parts.next(), parts.next(), parts.next());
+            let (Some(mode), Some(blob), Some(stage)) = (mode, blob, stage) else {
                 continue;
             };
             let Ok(index) = stage.parse::<usize>() else {
@@ -173,7 +178,7 @@ impl GitCli {
             };
             if (1..=3).contains(&index) {
                 stages.entry(path.to_owned()).or_insert([None, None, None])[index - 1] =
-                    Some(blob.to_owned());
+                    Some((mode.to_owned(), blob.to_owned()));
             }
         }
         if stages.is_empty() {
@@ -182,7 +187,20 @@ impl GitCli {
             ));
         }
         let mut hunks = Vec::new();
-        for file in stages.keys() {
+        for (file, file_stages) in &stages {
+            let non_text_mode = file_stages
+                .iter()
+                .flatten()
+                .any(|(mode, _)| !matches!(mode.as_str(), "100644" | "100755"));
+            let non_text_attribute = self.conflict_has_non_text_attributes(file)?;
+            if non_text_mode || non_text_attribute {
+                hunks.push(ConflictHunk {
+                    file: file.clone(),
+                    start: 0,
+                    end: 0,
+                });
+                continue;
+            }
             let object = format!("{}:{file}", tree.as_ref());
             let blob = self.run([
                 OsString::from("cat-file"),
@@ -205,6 +223,34 @@ impl GitCli {
             (&left.file, left.start, left.end).cmp(&(&right.file, right.start, right.end))
         });
         Ok((tree, Some(ConflictInfo { hunks })))
+    }
+
+    fn conflict_has_non_text_attributes(&self, file: &str) -> Result<bool, GitCliError> {
+        let output = self.run([
+            OsString::from("check-attr"),
+            OsString::from("-z"),
+            OsString::from("merge"),
+            OsString::from("text"),
+            OsString::from("--"),
+            OsString::from(file),
+        ])?;
+        let fields = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>();
+        for attributes in fields.chunks_exact(3) {
+            let attribute = std::str::from_utf8(attributes[1])
+                .map_err(|error| GitCliError::Parse(format!("check-attr attribute: {error}")))?;
+            let value = std::str::from_utf8(attributes[2])
+                .map_err(|error| GitCliError::Parse(format!("check-attr value: {error}")))?;
+            if (attribute == "merge" && value == "binary")
+                || (attribute == "text" && value == "unset")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn unique_merge_base(
@@ -940,6 +986,115 @@ mod tests {
                 end: 0,
             }]
         );
+    }
+
+    #[test]
+    fn merge_binary_conflict_with_incomplete_utf8_marker_uses_git_conflict_type() {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        fixture.commit_file(
+            ".gitattributes",
+            b"marker.txt merge=binary\n",
+            "set binary merge driver",
+        );
+        let base = fixture.commit_file("marker.txt", b"base\n", "base marker");
+        let source = git(
+            fixture.dir.path(),
+            &["switch", "--quiet", "-c", "source", base.as_ref()],
+        );
+        assert!(source.status.success());
+        let source = fixture.commit_file("marker.txt", b"source side\n", "source");
+        let target_switch = git(fixture.dir.path(), &["switch", "--quiet", "main"]);
+        assert!(target_switch.status.success());
+        let target = fixture.commit_file("marker.txt", b"<<<<<<< incomplete marker\n", "target");
+
+        let (_tree, conflict) = fixture
+            .cli
+            .form_ship_candidate_preview_with_conflicts(&source, &target)
+            .expect("a binary merge conflict is represented as facts");
+
+        let hunks = conflict.expect("Git reports a conflict").hunks;
+        assert_eq!(
+            hunks,
+            vec![ConflictHunk {
+                file: "marker.txt".into(),
+                start: 0,
+                end: 0,
+            }],
+            "merge=binary must be classified before parsing the legal UTF-8 marker-like content"
+        );
+    }
+
+    #[test]
+    fn commit_object_exists_rejects_ambiguous_short_object_id() {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        let mut prefixes = std::collections::BTreeMap::new();
+        let ambiguous = (0..10_000)
+            .find_map(|index| {
+                let content = format!("ambiguous object {index}");
+                let output = fixture
+                    .cli
+                    .run_input(["hash-object", "-w", "--stdin"], content.as_bytes())
+                    .expect("write real Git blob");
+                let id = String::from_utf8(output.stdout)
+                    .expect("Git object id is UTF-8")
+                    .trim()
+                    .to_owned();
+                let prefix = id[..4].to_owned();
+                prefixes.insert(prefix.clone(), id).map(|_| prefix)
+            })
+            .expect("find two real Git objects with the same four-character prefix");
+
+        let error = fixture
+            .cli
+            .commit_object_exists(&CommitId::from(ambiguous))
+            .expect_err("ambiguous object ids must remain retryable errors");
+        assert!(format!("{error}").contains("ambiguous"), "{error}");
+    }
+
+    #[test]
+    fn commit_object_exists_rejects_object_that_is_not_a_commit() {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        let blob = fixture
+            .cli
+            .run_input(["hash-object", "-w", "--stdin"], b"blob object")
+            .expect("write real Git blob");
+        let blob_id = String::from_utf8(blob.stdout)
+            .expect("Git object id is UTF-8")
+            .trim()
+            .to_owned();
+
+        let error = fixture
+            .cli
+            .commit_object_exists(&CommitId::from(blob_id))
+            .expect_err("a blob must not be treated as a missing commit");
+        assert!(format!("{error}").contains("blob"), "{error}");
+    }
+
+    #[test]
+    fn commit_object_exists_rejects_git_stderr_even_when_batch_check_says_missing() {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        let blob = fixture
+            .cli
+            .run_input(["hash-object", "-w", "--stdin"], b"corruptible blob")
+            .expect("write real Git blob");
+        let blob_id = String::from_utf8(blob.stdout)
+            .expect("Git object id is UTF-8")
+            .trim()
+            .to_owned();
+        let object_path = fixture
+            .dir
+            .path()
+            .join(".git/objects")
+            .join(&blob_id[..2])
+            .join(&blob_id[2..]);
+        fs::remove_file(&object_path).expect("remove real loose object");
+        fs::write(&object_path, b"corrupt object bytes").expect("corrupt real loose object");
+
+        let error = fixture
+            .cli
+            .commit_object_exists(&CommitId::from(blob_id))
+            .expect_err("Git stderr must not be converted to missing-object success");
+        assert!(format!("{error}").contains("inflate"), "{error}");
     }
 
     #[test]

@@ -3722,6 +3722,23 @@ fn find_producers_inner(
             );
         }
 
+        if conflict_scope_final_approval_matches(facts, ship, resolution) {
+            if let Some(producer) = form_ship_producer(facts, reconciled, git, &resolution.id) {
+                producers.push(producer);
+            } else {
+                diagnostics.push(Diagnostic::ResourcePolicy(
+                    "conflict resolution candidate commit is unavailable".into(),
+                ));
+            }
+            return (
+                producers,
+                queue_event,
+                derived_approval,
+                judgments,
+                diagnostics,
+            );
+        }
+
         let request = JudgmentRequest {
             point: JudgmentPoint::ConflictResolutionScope,
             claim: Some(facts.claim.id.clone()),
@@ -5930,6 +5947,37 @@ fn latest_ship_for_current_source(
         .cloned()
 }
 
+fn conflict_scope_final_approval_matches(
+    facts: &ClaimFacts,
+    ship: &ShipCandidate,
+    resolution: &Candidate,
+) -> bool {
+    let Some(decision) = facts
+        .decisions
+        .iter()
+        .filter(|decision| decision.claim.as_ref() == Some(&facts.claim.id))
+        .filter(|decision| matches!(decision.kind, DecisionKind::FinalApproval(_)))
+        .max_by_key(|decision| decision.seq)
+    else {
+        return false;
+    };
+    let DecisionKind::FinalApproval(approval) = &decision.kind else {
+        return false;
+    };
+    let CandidateIdentity::Git { work_diff, .. } = &resolution.identity else {
+        return false;
+    };
+    approval.source_candidate == resolution.id
+        && approval.ship_candidate_id.as_ref() == Some(&ship.id)
+        && approval.spec_version == facts.spec.version
+        && approval.work_diff == *work_diff
+        && matches!(
+            &resolution.lineage.origin,
+            CandidateOrigin::ConflictResolution { ship_candidate, .. }
+                if ship_candidate == &ship.id
+        )
+}
+
 fn nearest_unresolved_conflict_ship_for_source(
     facts: &ClaimFacts,
     source: &CandidateId,
@@ -7246,6 +7294,144 @@ mod wp5_domain_rule_tests {
             producer,
             Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
         )), "the accepted conflict builder output must continue to conflict-scope derivation: {:#?}", producers.0);
+    }
+
+    #[test]
+    fn m3_wp10_r15_conflict_scope_approval_binds_resolution_and_expires_on_newer_output() {
+        let mut facts = development_candidate();
+        let source = candidate(&facts);
+        let target = facts.merge_queue.current_tip.clone();
+        let ship = ship_candidate_with_gate_passes(
+            &mut facts,
+            &target,
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+        );
+        let resolution = accepted_conflict_resolution(
+            &source,
+            &ship,
+            &target,
+            "r15-resolution",
+            facts.observed_seq.0 + 2,
+        );
+        let copy_review_evidence =
+            |facts: &mut ClaimFacts, resolution: &Candidate, prefix: &str| {
+                let surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+                let copied = facts
+                    .evidence
+                    .iter()
+                    .filter(|evidence| {
+                        evidence.subject == EvidenceSubject::Candidate(source.id.clone())
+                    })
+                    .enumerate()
+                    .map(|(index, evidence)| {
+                        let mut evidence = evidence.clone();
+                        evidence.id = EvidenceId::from(format!("{prefix}-{index}"));
+                        evidence.subject = EvidenceSubject::Candidate(resolution.id.clone());
+                        evidence.required_surfaces = surfaces.clone();
+                        evidence
+                    })
+                    .collect::<Vec<_>>();
+                facts.evidence.extend(copied);
+            };
+        copy_review_evidence(&mut facts, &resolution, "r15-review-first");
+        facts.candidates.push(resolution.clone());
+
+        let question = Question::ConflictScopeNeedsApproval(ship.id.clone());
+        let approval = crate::decision::decision_for_answer(
+            &question,
+            &crate::decision::AnswerRecord::Approve,
+            &facts,
+        )
+        .expect("the current conflict-scope question accepts approval");
+        let encoded = serde_json::to_value(&approval).expect("serialize approval decision");
+        assert_eq!(
+            encoded["final_approval"]["source_candidate"],
+            resolution.id.as_ref(),
+            "approval must bind to the accepted resolution candidate, not the original source"
+        );
+        assert_eq!(
+            encoded["final_approval"]["ship_candidate_id"],
+            ship.id.as_ref(),
+            "approval must retain the conflicted ship candidate that scoped the question"
+        );
+
+        facts.decisions.push(Decision {
+            id: DecisionId::from("r15-conflict-resolution-approval"),
+            claim: Some(facts.claim.id.clone()),
+            kind: approval,
+            seq: Seq(facts.observed_seq.0 + 3),
+        });
+        let definitions = definitions_ok();
+        let git = TestGit {
+            tip: Some(target.clone()),
+            candidate_commits: vec![(
+                resolution.identity.clone(),
+                CommitId::from("r15-resolution-commit"),
+            )],
+            ..TestGit::default()
+        };
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions,
+            &evaluate_criteria(&facts, &reconciled, &definitions),
+            &git,
+            &DeterministicFallback,
+        );
+        assert!(producers.0.iter().any(|producer| matches!(
+            producer,
+            Producer::Git(GitOperationIntent::FormShipCandidate { source, target: ship_target, .. })
+                if source == &resolution.id
+                    && ship_target.commit == target
+        )), "effective approval of the resolution must form a ship from it at the unchanged target: {:#?}", producers.0);
+        assert!(
+            !producers.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Ask(Question::ConflictScopeNeedsApproval(_))
+            )),
+            "the approved conflict-scope question must disappear"
+        );
+
+        let newer_resolution = accepted_conflict_resolution(
+            &source,
+            &ship,
+            &target,
+            "r15-newer-resolution",
+            facts.observed_seq.0 + 4,
+        );
+        copy_review_evidence(&mut facts, &newer_resolution, "r15-review-newer");
+        facts.candidates.push(newer_resolution);
+        let reconciled = reconcile_from_facts(&facts);
+        let producers = find_producers_inner(
+            &facts,
+            &reconciled,
+            &definitions,
+            &evaluate_criteria(&facts, &reconciled, &definitions),
+            &git,
+            &DeterministicFallback,
+        );
+        assert!(
+            producers.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
+            )),
+            "a newer resolution invalidates the prior approval and reopens the question: {:#?}",
+            producers.0
+        );
+        assert!(
+            !producers.0.iter().any(|producer| matches!(
+                producer,
+                Producer::Git(GitOperationIntent::FormShipCandidate { .. })
+            )),
+            "the superseded resolution must not form a ship"
+        );
     }
 
     #[test]

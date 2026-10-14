@@ -1318,15 +1318,19 @@ fn linux_f_pt1_core_harvest_waits_for_grandchild_exit() {
     thala_daemon::envelope_io::write_json_atomic(&runtime_path, &runtime)
         .expect("persist parent runtime identity");
 
+    // The parent creates the PID file before it finishes writing the number, so wait until the
+    // content parses instead of only until the file exists.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !grandchild_pid_path.is_file() {
+    let grandchild_pid: u32 = loop {
+        if let Some(pid) = fs::read_to_string(&grandchild_pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
         assert!(Instant::now() < deadline, "parent did not start grandchild");
         thread::sleep(Duration::from_millis(5));
-    }
-    let grandchild_pid: u32 = fs::read_to_string(&grandchild_pid_path)
-        .expect("read grandchild PID")
-        .parse()
-        .expect("grandchild PID is numeric");
+    };
     assert!(Path::new("/proc").join(grandchild_pid.to_string()).exists());
 
     let mut core = common::core_loop::spawn_core(

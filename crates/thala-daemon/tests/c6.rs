@@ -266,6 +266,261 @@ fn c6_malformed_snapshot_is_not_persisted_and_projection_survives() {
 }
 
 #[test]
+fn c6_missing_cli_marks_doctor_other_harness_continues() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::authorization::AgentModel;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, Seq};
+    use thala_domain::resource::SubscriptionAvailability;
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let runtime = common::TestRuntime::new().expect("isolated Core runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 10;
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let head = thala_git::cli::GitCli::open(&runtime.repo_dir)
+        .expect("open fixture repository")
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture HEAD")
+        .expect("fixture repository has an initial commit");
+    let observed_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock follows Unix epoch")
+        .as_secs()
+        .saturating_sub(60);
+    let codex_missing = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: false,
+        version: None,
+        available_models: Vec::new(),
+        login: LoginState::Unknown,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    };
+    let claude_available = DiscoveryRecord {
+        harness: HarnessKind::Claude,
+        cli_present: true,
+        version: Some("fake-claude".into()),
+        available_models: vec!["claude-haiku-5-5".into()],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix,
+        login_failure_valid_until_unix: None,
+    };
+
+    let mut claims = Vec::new();
+    for (claim_id, harness, model_name, sequence_bump) in [
+        ("c6-missing-codex", "codex", "gpt-6-luna", 0),
+        ("c6-healthy-claude", "claude", "claude-haiku-5-5", 100),
+    ] {
+        let mut facts = ClaimFactsBuilder::new(claim_id).build();
+        let model = AgentModel {
+            harness: harness.into(),
+            model: model_name.into(),
+        };
+        facts.authorization.allowed_agent_models = vec![model.clone()];
+        facts.authorization.same_uid_opt_in = true;
+        facts.authorization.max_concurrent_jobs_global = 4;
+        facts.authorization.max_concurrent_jobs_per_subscription = 4;
+        facts.budgets.push(
+            Budget::new(
+                BudgetId::from(format!("budget-{claim_id}")),
+                BudgetScope::Claim,
+                BudgetOwner::Claim(facts.claim.id.clone()),
+                Units(100),
+            )
+            .expect("fixture claim budget"),
+        );
+        facts.merge_queue.current_tip = head.clone();
+        facts
+            .gate_sources
+            .values_mut()
+            .for_each(|source| *source = head.clone());
+        let target = facts
+            .snapshots
+            .get(&SnapshotKind::GitTargetTip)
+            .expect("fixture target snapshot");
+        let SnapshotBody::GitTargetTip(mut target_tip) = target.body.clone() else {
+            panic!("fixture target has declared snapshot body");
+        };
+        target_tip.commit = head.clone();
+        facts.snapshots.insert(
+            SnapshotKind::GitTargetTip,
+            Snapshot::new(
+                SnapshotKind::GitTargetTip,
+                Seq(target.observed_seq.0 + sequence_bump),
+                SnapshotBody::GitTargetTip(target_tip),
+            )
+            .expect("fixture target snapshot matches its kind"),
+        );
+        if sequence_bump > 0 {
+            facts.observed_seq = Seq(facts.observed_seq.0 + sequence_bump);
+            facts.snapshots = facts
+                .snapshots
+                .iter()
+                .map(|(kind, snapshot)| {
+                    (
+                        *kind,
+                        Snapshot::new(
+                            *kind,
+                            Seq(snapshot.observed_seq.0 + sequence_bump),
+                            snapshot.body.clone(),
+                        )
+                        .expect("claim snapshot has unique facts sequence"),
+                    )
+                })
+                .collect();
+        }
+        facts.snapshots.insert(
+            SnapshotKind::AgentCapability,
+            Snapshot::new(
+                SnapshotKind::AgentCapability,
+                Seq(facts.observed_seq.0 + 1),
+                SnapshotBody::AgentCapability {
+                    available: vec![model.clone()],
+                    discovered: vec![codex_missing.clone(), claude_available.clone()],
+                },
+            )
+            .expect("claim capability snapshot matches its kind"),
+        );
+        let claim = facts.claim.id.clone();
+        let plan = facts.plan.as_ref().expect("fixture has a plan").clone();
+        write_claim_facts_fixture(&connection, &facts).expect("persist claim fixture");
+        let next_seq: i64 = connection
+            .query_row(
+                "SELECT next FROM sequence WHERE name = 'facts'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read next facts sequence");
+        let adoption_id = thala_domain::ids::DecisionId::from(format!("{claim_id}-adopt"));
+        thala_store::write::insert_decision(
+            &connection,
+            &thala_domain::decision::Decision {
+                id: adoption_id.clone(),
+                claim: Some(claim.clone()),
+                kind: thala_domain::decision::DecisionKind::PlanAdopted {
+                    plan: plan.id.clone(),
+                    revision: plan.revision,
+                    plan_review: None,
+                },
+                seq: Seq(u64::try_from(next_seq).unwrap()),
+            },
+        )
+        .expect("persist plan adoption");
+        thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adoption_id, &|_| {
+            true
+        })
+        .expect("adopt plan for the Core");
+        claims.push((claim, model));
+    }
+
+    thala_store::write::insert_snapshot_if_changed(
+        &connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available: vec![claims[0].1.clone(), claims[1].1.clone()],
+            discovered: vec![codex_missing, claude_available],
+        },
+        observed_unix,
+    )
+    .expect("persist missing Codex and healthy Claude discovery");
+    for (model, credential_ok, cli_present, valid_until_unix) in [
+        (&claims[0].1, false, false, None),
+        (
+            &claims[1].1,
+            true,
+            true,
+            Some(observed_unix.saturating_sub(1)),
+        ),
+    ] {
+        thala_store::write::insert_snapshot_if_changed(
+            &connection,
+            SnapshotKind::Quota,
+            SnapshotBody::Quota(SubscriptionAvailability {
+                subscription: model.harness.clone(),
+                agent_model: model.clone(),
+                weekly_remaining_pct: None,
+                five_hour_exhausted: false,
+                rate_limited_retry_after_secs: None,
+                weekly_reset_unix: None,
+                five_hour_reset_unix: None,
+                credential_ok,
+                cli_present,
+                observed_unix: Some(observed_unix),
+                valid_until_unix,
+            }),
+            observed_unix,
+        )
+        .expect("persist harness availability");
+    }
+    thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "ri-c6-missing-cli",
+        observed_unix,
+    )
+    .expect("record Core runtime instance");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, "ri-c6-missing-cli")
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let codex_view = thala_store::facts::load_derived_view(&connection, &claims[0].0)
+            .expect("read Codex claim view");
+        let claude_jobs = thala_store::facts::load_jobs(&connection, &claims[1].0)
+            .expect("read Claude claim jobs");
+        if codex_view.as_ref().is_some_and(|view| {
+            view.rendered
+                .actions
+                .iter()
+                .any(|action| action.contains("目前受阻：沒有可用的 agent model"))
+        }) && claude_jobs.iter().any(|job| {
+            job.current
+                && job.agent_model.harness == "claude"
+                && matches!(job.state, thala_domain::job::JobState::Ready)
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not block the missing Codex claim while dispatching Claude; codex_view={codex_view:#?}; claude_jobs={claude_jobs:#?}; claude_view={:#?}; codex_resources={:#?}; codex_snapshots={:#?}",
+            thala_store::facts::load_derived_view(&connection, &claims[1].0)
+                .expect("read Claude claim view"),
+            thala_store::facts::load_claim_facts(&connection, &claims[0].0)
+                .expect("read Codex facts")
+                .resources,
+            thala_store::facts::load_claim_facts(&connection, &claims[0].0)
+                .expect("read Codex facts")
+                .snapshots
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let status = thala_store::facts::load_runtime_status(&connection, observed_unix)
+        .expect("load Core runtime status");
+    assert!(status.agents.iter().any(|agent| {
+        agent.agent_model.harness == "codex"
+            && agent.decision == thala_domain::resource::AvailabilityDecision::UnavailableDoctor
+    }));
+    assert!(status.agents.iter().any(|agent| {
+        agent.agent_model.harness == "claude"
+            && agent.decision == thala_domain::resource::AvailabilityDecision::AvailableQuotaUnknown
+    }));
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+}
+
+#[test]
 fn c6_malformed_global_snapshot_quarantined_all_claims_keep_next_step() {
     use std::thread;
     use std::time::{Duration, Instant};
@@ -391,4 +646,662 @@ fn c6_malformed_global_snapshot_quarantined_all_claims_keep_next_step() {
         )
         .expect("the following Core load skips the quarantined global snapshot");
     }
+}
+
+#[test]
+fn c6_executor_config_corruption_blocks_only_dependent_claim() {
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::ids::Seq;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.tick_interval_ms = 10;
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["stderr"] = serde_json::json!("config invalid");
+    scenario["exit_code"] = serde_json::json!(101);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "ri-c6-config-invalid",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch the fake Codex process");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let mut healthy = ClaimFactsBuilder::new("c6-healthy-after-config-invalid").build();
+    healthy.snapshots = healthy
+        .snapshots
+        .iter()
+        .map(|(kind, snapshot)| {
+            (
+                *kind,
+                thala_domain::snapshot::Snapshot::new(
+                    *kind,
+                    Seq(snapshot.observed_seq.0 + 100),
+                    snapshot.body.clone(),
+                )
+                .expect("healthy claim uses a unique snapshot sequence"),
+            )
+        })
+        .collect();
+    healthy.observed_seq = Seq(healthy.observed_seq.0 + 100);
+    healthy.authorization.allowed_agent_models.clear();
+    healthy.resources.subscriptions.clear();
+    let healthy_claim = healthy.claim.id.clone();
+    write_claim_facts_fixture(&connection, &healthy).expect("persist independent healthy claim");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, &instance.runtime_instance_id)
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its locked runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let healthy_view = thala_store::facts::load_derived_view(&connection, &healthy_claim)
+            .expect("read independent claim projection");
+        if collected && healthy_view.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not process both claims"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let (failure, acceptance): (Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT failure_class, acceptance FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read collected config-invalid result");
+    assert_eq!(failure.as_deref(), Some("executor_config"));
+    assert_eq!(acceptance.as_deref(), Some("applied"));
+    let dependent_view = thala_store::facts::load_derived_view(&connection, &job.claim)
+        .expect("read dependent claim projection")
+        .expect("dependent claim remains visible");
+    assert!(!dependent_view.rendered.actions.is_empty());
+    let retried: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE claim_id = ?1 AND stage_id = ?2
+             AND attempt > ?3 AND is_current = 1)",
+            rusqlite::params![job.claim.as_ref(), job.stage.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!retried, "executor configuration failure is not retried");
+    assert!(
+        !thala_store::facts::load_derived_view(&connection, &healthy_claim)
+            .expect("read healthy claim projection")
+            .expect("healthy claim remains visible")
+            .rendered
+            .actions
+            .is_empty()
+    );
+}
+
+#[test]
+fn c6_timeout_classified_timeout_not_unknown() {
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::persona::Persona;
+
+    let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    config.tick_interval_ms = 10;
+    config.job_timeout_secs.insert(Persona::Builder, 1);
+    let scenario_path = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture provides a fake harness scenario");
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["sleep_ms"] = serde_json::json!(2_000);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
+    let instance = thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "ri-c6-timeout",
+        1_800_000_000,
+    )
+    .expect("record Core runtime instance");
+    let mut wrappers = common::core_loop::launch_fake_ready_job(
+        &config,
+        &connection,
+        &instance.runtime_instance_id,
+        &job,
+    )
+    .expect("launch timeout fixture harness");
+    assert_eq!(wrappers.len(), 1);
+    assert!(wrappers.remove(0).wait().unwrap().success());
+
+    let runtime_dir = std::path::Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_record: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
+    thala_store::write::record_process_tree_exit(
+        &connection,
+        &job.r#ref,
+        &runtime_record.envelope.runtime_instance_id,
+        "tree_exited",
+    )
+    .expect("persist wrapper's confirmed process-tree exit");
+
+    let mut core = common::core_loop::spawn_core(&runtime, &config, &instance.runtime_instance_id)
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its locked runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect the timed-out wrapper"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let failure: Option<String> = connection
+        .query_row(
+            "SELECT failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("read timeout result");
+    assert_eq!(failure.as_deref(), Some("timeout"));
+}
+
+#[test]
+fn c6_local_gate_completes_when_all_subscriptions_unavailable() {
+    use std::path::Path;
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let mut fixture = common::harvest::CoreHarvestFixture::gate("c6-local-gate-unavailable");
+    let facts = thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+        .expect("load local-gate claim facts");
+    assert_eq!(
+        fixture.job.agent_model,
+        thala_domain::authorization::AgentModel::local_gate()
+    );
+    let discovered = [HarnessKind::Codex, HarnessKind::Claude, HarnessKind::Agy]
+        .into_iter()
+        .map(|harness| DiscoveryRecord {
+            harness,
+            cli_present: false,
+            version: None,
+            available_models: Vec::new(),
+            login: LoginState::Unknown,
+            quota_readable: false,
+            skill_support: SkillSupport::Unknown,
+            signals: Default::default(),
+            observed_unix: 1_800_000_001,
+            login_failure_valid_until_unix: None,
+        })
+        .collect();
+    let unavailable = Snapshot::new(
+        SnapshotKind::AgentCapability,
+        thala_domain::ids::Seq(facts.observed_seq.0.saturating_add(100)),
+        SnapshotBody::AgentCapability {
+            available: Vec::new(),
+            discovered,
+        },
+    )
+    .expect("all harnesses are unavailable");
+    thala_store::write::insert_snapshot(&fixture.connection, &unavailable)
+        .expect("persist unavailable harness observations");
+
+    let scenario = fixture
+        .runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write fake harness scenario");
+    let fake_exec_count = fixture
+        .runtime
+        .fake_harness_env("codex", &scenario)
+        .expect("build isolated fake environment")
+        .into_iter()
+        .find(|(key, _)| key == "THALA_FAKE_EXEC_COUNT")
+        .map(|(_, value)| value)
+        .expect("fake environment has an execution counter");
+    let fake_env = fixture
+        .runtime
+        .fake_harness_env("codex", &scenario)
+        .expect("build isolated fake environment");
+    common::launch::add_fake_harness_environment(&mut fixture.config, fake_env);
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+    fixture.collect_with_real_core();
+
+    let (outcome, failure): (String, Option<String>) = fixture
+        .connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read completed local-gate result");
+    assert_eq!(outcome, "completed");
+    assert_eq!(failure, None);
+    let evidence_count: i64 = fixture
+        .connection
+        .query_row(
+            "SELECT count(*) FROM evidence WHERE claim_id = ?1",
+            [fixture.job.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .expect("count local-gate evidence");
+    assert!(
+        evidence_count > 0,
+        "the local gate result produces evidence"
+    );
+    assert!(
+        !Path::new(&fake_exec_count).exists(),
+        "an unavailable harness must not run for a local gate"
+    );
+}
+
+#[test]
+fn c6_7_ready_local_gate_runs_through_daemon_and_real_core_without_paid_cli_calls() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut fixture = common::wp10_core::ready_local_gate_fixture("c6-7-real-local-gate");
+    let scenario = fixture
+        .runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write isolated fake CLI scenario");
+    let fake_env = fixture
+        .runtime
+        .fake_harness_env("codex", &scenario)
+        .expect("build fake CLI counters");
+    let exec_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_EXEC_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI execution counter");
+    let paid_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_PAID_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI paid-call counter");
+    common::launch::add_fake_harness_environment(&mut fixture.config, fake_env);
+    let mut daemon = common::daemon::spawn_daemon(&fixture.runtime, &fixture.config)
+        .expect("spawn real daemon with Core supervision");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate collection state");
+        let evidence_count: i64 = fixture
+            .connection
+            .query_row(
+                "SELECT count(*) FROM evidence WHERE origin_job_id = ?1 AND origin_attempt = ?2
+                   AND producer_kind = 'gate'",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate evidence count");
+        if collected && evidence_count > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon launch and Core harvest did not finish"
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!(
+                "daemon exited before local-gate harvest: {status}\n{}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (outcome, failure): (String, Option<String>) = fixture
+        .connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read local-gate result");
+    assert_eq!(outcome, "completed");
+    assert_eq!(failure, None);
+    assert!(
+        !std::path::Path::new(&exec_count).exists(),
+        "local gate must not launch a harness"
+    );
+    assert!(
+        !std::path::Path::new(&paid_count).exists(),
+        "local gate must not make a paid call"
+    );
+    daemon.kill().expect("stop the guarded daemon");
+    daemon.wait().expect("wait for daemon shutdown");
+}
+
+#[test]
+fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishes() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, Seq};
+    use thala_domain::projection::{MonitorQuery, MonitorReply};
+    use thala_domain::snapshot::Snapshot;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let (runtime, config, connection, healthy_job) =
+        common::launch_recovery::ready_launch_fixture();
+    let mut blocked = ClaimFactsBuilder::development_m3().build();
+    blocked.authorization.allowed_agent_models.clear();
+    blocked.authorization.same_uid_opt_in = true;
+    blocked.observed_seq = Seq(blocked.observed_seq.0 + 100);
+    blocked.snapshots = blocked
+        .snapshots
+        .iter()
+        .map(|(kind, snapshot)| {
+            (
+                *kind,
+                Snapshot::new(
+                    *kind,
+                    Seq(snapshot.observed_seq.0 + 100),
+                    snapshot.body.clone(),
+                )
+                .expect("blocked claim gets distinct snapshot identities"),
+            )
+        })
+        .collect();
+    blocked.budgets.push(
+        Budget::new(
+            BudgetId::from("budget-c6-1-no-agent"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(blocked.claim.id.clone()),
+            Units(100),
+        )
+        .expect("blocked claim has dispatch capacity"),
+    );
+    let blocked_claim = blocked.claim.id.clone();
+    write_claim_facts_fixture(&connection, &blocked).expect("persist unavailable-model claim");
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
+        .expect("spawn real daemon with Core and launch manager");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut observed_blocked = false;
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![healthy_job.r#ref.job.as_ref(), healthy_job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read independent job state");
+        let response = common::wp10_core::request(
+            &runtime.paths.monitor_endpoint,
+            MonitorQuery::NextStep {
+                claim: blocked_claim.clone(),
+            },
+        );
+        if let Ok(MonitorReply::NextStep(view)) = response {
+            observed_blocked =
+                view.rendered.actions == ["目前受阻：沒有可用的 agent model".to_owned()];
+        }
+        if collected && observed_blocked {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "healthy job or exact blocked view did not arrive"
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!("daemon exited before C6 isolation assertions: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (outcome, failure): (String, Option<String>) = connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![healthy_job.r#ref.job.as_ref(), healthy_job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("independent ready job produced a result");
+    assert!(matches!(outcome.as_str(), "completed" | "failed"));
+    assert!(failure.is_none() || failure.as_deref() == Some("output_invalid"));
+    let final_reply = common::wp10_core::request(
+        &runtime.paths.monitor_endpoint,
+        MonitorQuery::NextStep {
+            claim: blocked_claim,
+        },
+    )
+    .expect("monitor answers for the blocked claim");
+    assert!(matches!(
+        final_reply,
+        MonitorReply::NextStep(view)
+            if view.rendered.actions == ["目前受阻：沒有可用的 agent model".to_owned()]
+    ));
+    daemon.kill().expect("stop guarded daemon");
+    daemon.wait().expect("wait for daemon shutdown");
+}
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn c6_7_r11_argv_log_proves_local_gate_makes_no_harness_invocations() {
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::{HarnessCommandKind, HarnessKind};
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let mut fixture = common::wp10_core::ready_local_gate_fixture("c6-7-real-local-gate");
+    let expected_gate_command = if cfg!(windows) { "exit 0" } else { "true" };
+    assert_eq!(
+        fixture.gate_command, expected_gate_command,
+        "the local gate fixture uses a command supported by the platform shell"
+    );
+    let scenario = fixture
+        .runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "version": "wp10-c6-7-startup-discovery"
+        }))
+        .expect("write isolated fake CLI scenario");
+    let fake_env = fixture
+        .runtime
+        .fake_harness_env("codex", &scenario)
+        .expect("build fake CLI counters");
+    let exec_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_EXEC_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI execution counter");
+    let paid_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_PAID_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI paid-call counter");
+    let argv_log = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_ARGV_LOG")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI argv log");
+    std::fs::create_dir_all(Path::new(&argv_log).parent().unwrap())
+        .expect("create isolated argv log directory");
+    common::launch::add_fake_harness_environment(&mut fixture.config, fake_env);
+    let expected_startup_invocations = fixture
+        .config
+        .harness_tables
+        .iter()
+        .filter(|table| {
+            fixture
+                .config
+                .harness_executables
+                .contains_key(&table.harness)
+        })
+        .map(|table| {
+            table
+                .commands
+                .keys()
+                .filter(|kind| {
+                    matches!(
+                        **kind,
+                        HarnessCommandKind::Version
+                            | HarnessCommandKind::LoginStatus
+                            | HarnessCommandKind::FreeQuota
+                    )
+                })
+                .count()
+        })
+        .sum::<usize>();
+    assert!(
+        expected_startup_invocations > 0,
+        "fixture must exercise discovery"
+    );
+    let pause_path = fixture
+        .runtime
+        .root
+        .path()
+        .join("c6-7-pause-before-harvest");
+    fs::write(&pause_path, b"pause").expect("pause Core before harvesting the gate");
+    let pause_path = pause_path.to_string_lossy().into_owned();
+    fixture.config.inherited_env.insert(
+        "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+        pause_path.clone(),
+    );
+    let mut daemon = common::daemon::spawn_daemon(&fixture.runtime, &fixture.config)
+        .expect("spawn real daemon with Core supervision");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let invocations = fs::read_to_string(&argv_log).unwrap_or_default();
+        let invocation_count = invocations.lines().count();
+        let facts = thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+            .expect("read startup discovery snapshot");
+        let startup_discovery_persisted = facts
+            .snapshots
+            .get(&SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness == HarnessKind::Codex)
+                    .and_then(|record| record.version.as_deref()),
+                _ => None,
+            })
+            == Some("wp10-c6-7-startup-discovery");
+        if invocation_count == expected_startup_invocations && startup_discovery_persisted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "startup discovery did not finish before the local-gate check; {}",
+            common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!(
+                "daemon exited before startup discovery completed: {status}\n{}",
+                common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Startup discovery is complete. Clear its recorded calls and release the Core so only
+    // invocations caused by the local-gate path remain in this log.
+    fs::write(&argv_log, b"").expect("clear startup discovery argv records");
+    fs::remove_file(&pause_path).expect("release Core to harvest the local gate");
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate collection state");
+        let evidence_count: i64 = fixture
+            .connection
+            .query_row(
+                "SELECT count(*) FROM evidence WHERE origin_job_id = ?1 AND origin_attempt = ?2
+                   AND producer_kind = 'gate'",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate evidence count");
+        if collected && evidence_count > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon launch and Core harvest did not finish; {}",
+            common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!(
+                "daemon exited before local-gate harvest: {status}\n{}",
+                common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (outcome, failure): (String, Option<String>) = fixture
+        .connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read local-gate result");
+    assert_eq!(outcome, "completed");
+    assert_eq!(failure, None);
+    assert!(
+        !std::path::Path::new(&exec_count).exists(),
+        "local gate must not launch a harness"
+    );
+    assert!(
+        !std::path::Path::new(&paid_count).exists(),
+        "local gate must not make a paid call"
+    );
+    let invocations = fs::read_to_string(&argv_log).unwrap_or_default();
+    assert!(
+        invocations.trim().is_empty(),
+        "local gate must not invoke launch, quota, or discovery commands: {invocations}"
+    );
+    daemon.kill().expect("stop the guarded daemon");
+    daemon.wait().expect("wait for daemon shutdown");
 }

@@ -1,16 +1,18 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::TestRuntime;
+use super::{add_git_to_command_path, TestRuntime};
 use thala_daemon::config::DaemonConfig;
 
 pub struct CoreProcess {
     child: Child,
     state_dir: PathBuf,
+    stderr_path: PathBuf,
 }
 
 impl CoreProcess {
@@ -28,16 +30,33 @@ impl CoreProcess {
             }
             if let Some(status) = self.child.try_wait()? {
                 return Err(io::Error::other(format!(
-                    "Core exited before publishing identity: {status}"
+                    "Core exited before publishing identity: {status}\n{}",
+                    self.stderr_diagnostics()
                 )));
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Core did not publish core-runtime.json",
+                    format!(
+                        "Core did not publish core-runtime.json\n{}",
+                        self.stderr_diagnostics()
+                    ),
                 ));
             }
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Core's stderr, read from the file `spawn_core` redirected it to, for failure messages.
+    pub fn stderr_diagnostics(&self) -> String {
+        let name = self
+            .stderr_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        match fs::read_to_string(&self.stderr_path) {
+            Ok(text) => format!("Core stderr ({name}):\n{text}"),
+            Err(error) => format!("Core stderr ({name}) unavailable: {error}"),
         }
     }
 
@@ -71,7 +90,10 @@ impl CoreProcess {
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Core did not stop after its shutdown request",
+                    format!(
+                        "Core did not stop after its shutdown request\n{}",
+                        self.stderr_diagnostics()
+                    ),
                 ));
             }
             thread::sleep(Duration::from_millis(10));
@@ -91,8 +113,14 @@ pub fn spawn_core(
     config: &DaemonConfig,
     instance: &str,
 ) -> io::Result<CoreProcess> {
+    static NEXT_STDERR_LOG: AtomicU64 = AtomicU64::new(0);
     let config_path = runtime.root.path().join("core-loop-test-config.json");
     fs::write(&config_path, serde_json::to_vec(config)?)?;
+    // One stderr file per spawn: a test may start several Cores on the same runtime root.
+    let stderr_path = runtime.root.path().join(format!(
+        "core-stderr-{}.log",
+        NEXT_STDERR_LOG.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala-core"));
     command
         .args([
@@ -106,11 +134,16 @@ pub fn spawn_core(
         .env_clear()
         .envs(&config.inherited_env)
         .env("THALA_CONFIG", &config_path)
-        .current_dir(runtime.root.path());
+        .current_dir(runtime.root.path())
+        .stderr(Stdio::from(fs::File::create(&stderr_path)?));
+    // Core runs `git --version` while it opens the repository, and the explicit PATH above has no
+    // git directory on Windows, so the child must be given one.
+    add_git_to_command_path(&mut command);
     let child = command.spawn()?;
     Ok(CoreProcess {
         child,
         state_dir: Path::new(&config.paths.state_dir).to_path_buf(),
+        stderr_path,
     })
 }
 

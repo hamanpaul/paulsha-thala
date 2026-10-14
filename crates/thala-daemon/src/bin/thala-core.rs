@@ -18,6 +18,17 @@ fn run() -> std::io::Result<()> {
     let (config_path, isolation, runtime_instance_id) = parse_args()?;
     arm_core_crash_point_from_environment();
     let config = load_config(config_path)?;
+    #[cfg(feature = "test-support")]
+    let config = {
+        let mut config = config;
+        if let Some(path) = std::env::var_os("THALA_TEST_CORE_PAUSE_BEFORE_HARVEST") {
+            config.inherited_env.insert(
+                "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+                path.to_string_lossy().into_owned(),
+            );
+        }
+        config
+    };
     config.validate()?;
     let isolation = match isolation.as_str() {
         "uid_separated" => JobIsolation::UidSeparated,

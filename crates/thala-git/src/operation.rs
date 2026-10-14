@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use thala_domain::git_operation::{
@@ -6,7 +7,7 @@ use thala_domain::git_operation::{
 };
 use thala_domain::ids::{CandidateId, CommitId, TreeId};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
-use thala_domain::ship_candidate::MergeStrategy;
+use thala_domain::ship_candidate::{ConflictHunk, ConflictInfo, MergeStrategy};
 
 use crate::cli::{GitCli, GitCliError};
 use crate::identity::output_text;
@@ -76,6 +77,108 @@ impl GitCli {
         };
         let work_diff = self.work_diff_id_of(&merge_base, source_commit)?;
         Ok((tree, work_diff, merge_base))
+    }
+
+    /// Preview the result tree of a ship candidate without creating a commit or changing refs.
+    /// `None` means the source and target conflict.
+    pub fn form_ship_candidate_preview(
+        &self,
+        source_commit: &CommitId,
+        target_commit: &CommitId,
+    ) -> Result<Option<TreeId>, GitCliError> {
+        match self.merge_tree(target_commit, source_commit) {
+            Ok(MergeTreeOutcome::Tree(tree)) => Ok(Some(tree)),
+            Ok(MergeTreeOutcome::Conflict) => Ok(None),
+            Ok(MergeTreeOutcome::Error(error)) => Err(GitCliError::Parse(error)),
+            Err(error) => Err(GitCliError::Command {
+                command: "merge-tree --write-tree".into(),
+                stderr: format!("git outcome unknown: {error:?}"),
+            }),
+        }
+    }
+
+    /// Read-only FormShipCandidate preview that also returns the file and line ranges reported
+    /// by Git's merge-tree conflict stages. It does not create refs, commits, or worktree state.
+    pub fn form_ship_candidate_preview_with_conflicts(
+        &self,
+        source_commit: &CommitId,
+        target_commit: &CommitId,
+    ) -> Result<(TreeId, Option<ConflictInfo>), GitCliError> {
+        let args = [
+            OsString::from("-c"),
+            OsString::from("merge.conflictStyle=merge"),
+            OsString::from("merge-tree"),
+            OsString::from("--write-tree"),
+            OsString::from("-z"),
+            target_commit.as_ref().into(),
+            source_commit.as_ref().into(),
+        ];
+        let output = self.run_raw(args.iter())?;
+        let tree = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .next()
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| GitCliError::Parse("merge-tree returned no tree".into()))?;
+        let tree = TreeId::from(tree);
+        if output.status.success() {
+            return Ok((tree, None));
+        }
+        if output.status.code() != Some(1) {
+            return Err(self.command_error(args.iter(), &output.stderr));
+        }
+        let mut stages: BTreeMap<String, [Option<String>; 3]> = BTreeMap::new();
+        for field in output.stdout.split(|byte| *byte == 0).skip(1) {
+            let Ok(field) = std::str::from_utf8(field) else {
+                continue;
+            };
+            let Some((metadata, path)) = field.split_once('\t') else {
+                continue;
+            };
+            let mut parts = metadata.split_whitespace();
+            let (_mode, blob, stage) = (parts.next(), parts.next(), parts.next());
+            let (Some(blob), Some(stage)) = (blob, stage) else {
+                continue;
+            };
+            let Ok(index) = stage.parse::<usize>() else {
+                continue;
+            };
+            if (1..=3).contains(&index) {
+                stages.entry(path.to_owned()).or_insert([None, None, None])[index - 1] =
+                    Some(blob.to_owned());
+            }
+        }
+        if stages.is_empty() {
+            return Err(GitCliError::Parse(
+                "merge-tree reported conflict without file stages".into(),
+            ));
+        }
+        let mut hunks = Vec::new();
+        for file in stages.keys() {
+            let object = format!("{}:{file}", tree.as_ref());
+            let blob = self.run([
+                OsString::from("cat-file"),
+                OsString::from("blob"),
+                object.into(),
+            ])?;
+            let mut file_hunks = parse_conflict_marker_hunks(file, &blob.stdout)?;
+            if file_hunks.is_empty() {
+                // Binary and delete/modify conflicts have no textual marker range. Keep a
+                // non-covering sentinel so they cannot authorize an unrelated text edit.
+                file_hunks.push(ConflictHunk {
+                    file: file.clone(),
+                    start: 0,
+                    end: 0,
+                });
+            }
+            hunks.extend(file_hunks);
+        }
+        hunks.sort_by(|left, right| {
+            (&left.file, left.start, left.end).cmp(&(&right.file, right.start, right.end))
+        });
+        Ok((tree, Some(ConflictInfo { hunks })))
     }
 
     fn unique_merge_base(
@@ -509,10 +612,54 @@ impl GitCli {
                 return Ok(failed(operation, "git-command-failed", &error));
             }
             MergeTreeOutcome::Conflict => {
+                let Some(ExpectedResult::ResultTree(expected_tree)) =
+                    operation.expected_result.as_ref()
+                else {
+                    return Ok(failed(
+                        operation,
+                        "form-ship-conflict-preview-missing",
+                        "衝突的 FormShipCandidate intent 缺少 expected result tree",
+                    ));
+                };
+                let (actual_tree, conflict) =
+                    match self.form_ship_candidate_preview_with_conflicts(source, &target.commit) {
+                        Ok(preview) => preview,
+                        Err(error) => {
+                            return Ok(failed(
+                                operation,
+                                "form-ship-conflict-preview-failed",
+                                &error.to_string(),
+                            ));
+                        }
+                    };
+                if &actual_tree != expected_tree || conflict.is_none() {
+                    return Ok(failed(
+                        operation,
+                        "form-ship-conflict-preview-mismatch",
+                        &format!(
+                            "FormShipCandidate conflict preview changed: expected tree={expected_tree}, actual tree={actual_tree}, conflict={}",
+                            conflict.is_some()
+                        ),
+                    ));
+                }
+                let reference = format!("refs/thala/ship/{}/{}", operation.claim, ship_candidate);
+                let created = match self.update_ref_cas(&reference, source, None) {
+                    Ok(true) => true,
+                    Ok(false) | Err(_) => self
+                        .ref_target(&reference)
+                        .is_ok_and(|existing| existing.as_ref() == Some(source)),
+                };
+                if !created {
+                    return Ok(failed(
+                        operation,
+                        "git-ship-conflict-ref-failed",
+                        "衝突處理 ship ref 未建立或已指向不同 commit",
+                    ));
+                }
                 return Ok(GitOperationResult::Failed {
                     failure: GitOperationFailure::Conflict,
                     completed_seq: operation.requested_seq,
-                })
+                });
             }
             MergeTreeOutcome::Tree(tree) => tree,
         };
@@ -612,6 +759,40 @@ enum MergeTreeOutcome {
     Error(String),
 }
 
+fn parse_conflict_marker_hunks(file: &str, bytes: &[u8]) -> Result<Vec<ConflictHunk>, GitCliError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| GitCliError::Parse(format!("conflict blob is not UTF-8: {error}")))?;
+    let mut start = None;
+    let mut separator_seen = false;
+    let mut hunks = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        if start.is_none() {
+            if line.starts_with("<<<<<<<") {
+                start = Some(line_number);
+                separator_seen = false;
+            }
+            continue;
+        }
+        if !separator_seen && line.starts_with("=======") {
+            separator_seen = true;
+        } else if separator_seen && line.starts_with(">>>>>>>") {
+            hunks.push(ConflictHunk {
+                file: file.to_owned(),
+                start: start.take().expect("active conflict marker has a start"),
+                end: line_number,
+            });
+            separator_seen = false;
+        }
+    }
+    if start.is_some() {
+        return Err(GitCliError::Parse(format!(
+            "merge-tree conflict markers are incomplete in {file}"
+        )));
+    }
+    Ok(hunks)
+}
+
 fn candidate_ref_name(claim: &str, candidate: &CandidateId) -> String {
     format!("refs/thala/candidates/{claim}/{candidate}")
 }
@@ -660,4 +841,186 @@ fn run_operation_command<T>(
     output: Result<T, GitCliError>,
 ) -> Result<T, thala_domain::git_operation::OutcomeUnknown> {
     output.map_err(|_| thala_domain::git_operation::OutcomeUnknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::{Command, Output};
+
+    use super::*;
+
+    fn git(repo: &std::path::Path, args: &[&str]) -> Output {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("run Git fixture command");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn commit_id(repo: &std::path::Path) -> CommitId {
+        CommitId::from(
+            String::from_utf8(git(repo, &["rev-parse", "HEAD"]).stdout)
+                .expect("commit id is UTF-8")
+                .trim(),
+        )
+    }
+
+    #[test]
+    fn form_ship_conflict_hunks_exclude_non_conflicting_changes_between_conflicts() {
+        let repo = tempfile::tempdir().expect("temporary Git repository");
+        git(repo.path(), &["init", "--quiet", "--initial-branch=main"]);
+        git(repo.path(), &["config", "user.name", "Thala test"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "thala-test@example.invalid"],
+        );
+
+        let base = (1..=100)
+            .map(|line| format!("base-{line}\n"))
+            .collect::<String>();
+        let source = base
+            .lines()
+            .enumerate()
+            .map(|(index, line)| match index + 1 {
+                10 => "source-10\n".to_owned(),
+                50 => "source-50\n".to_owned(),
+                90 => "source-90\n".to_owned(),
+                _ => format!("{line}\n"),
+            })
+            .collect::<String>();
+        let target = base
+            .lines()
+            .enumerate()
+            .map(|(index, line)| match index + 1 {
+                10 => "target-10\n".to_owned(),
+                90 => "target-90\n".to_owned(),
+                _ => format!("{line}\n"),
+            })
+            .collect::<String>();
+
+        fs::write(repo.path().join("conflict.txt"), base).expect("write common base");
+        git(repo.path(), &["add", "conflict.txt"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+        git(repo.path(), &["checkout", "--quiet", "-b", "source"]);
+        fs::write(repo.path().join("conflict.txt"), source).expect("write source side");
+        git(repo.path(), &["commit", "--quiet", "-am", "source"]);
+        let source_commit = commit_id(repo.path());
+        git(repo.path(), &["checkout", "--quiet", "main"]);
+        fs::write(repo.path().join("conflict.txt"), target).expect("write target side");
+        git(repo.path(), &["commit", "--quiet", "-am", "target"]);
+        let target_commit = commit_id(repo.path());
+
+        let git_cli = GitCli::open(repo.path()).expect("open fixture repository");
+        let (result_tree, conflict) = git_cli
+            .form_ship_candidate_preview_with_conflicts(&source_commit, &target_commit)
+            .expect("preview conflict");
+        let conflict = conflict.expect("the two overlapping edits must conflict");
+        let source_tree = git_cli.tree_of(&source_commit).expect("source tree");
+        assert_ne!(
+            result_tree, source_tree,
+            "use merge-tree's conflict-marker tree"
+        );
+        let conflict_blob = git(
+            repo.path(),
+            &[
+                "cat-file",
+                "blob",
+                &format!("{}:conflict.txt", result_tree.as_ref()),
+            ],
+        );
+        let conflict_text = String::from_utf8(conflict_blob.stdout).expect("conflict blob UTF-8");
+        assert!(
+            conflict_text.contains("<<<<<<<"),
+            "result tree keeps conflict markers"
+        );
+
+        assert_eq!(conflict.hunks.len(), 2, "keep the two separate conflicts");
+        assert!(conflict
+            .hunks
+            .iter()
+            .all(|hunk| hunk.file == "conflict.txt"));
+        assert!(
+            conflict
+                .hunks
+                .iter()
+                .all(|hunk| !(hunk.start <= 50 && 50 <= hunk.end)),
+            "the source-only edit at line 50 must not be included: {:?}",
+            conflict.hunks
+        );
+        assert!(conflict.hunks[0].end < conflict.hunks[1].start);
+    }
+
+    #[test]
+    fn form_ship_candidate_conflict_creates_source_checkout_ref_after_intent() {
+        use thala_domain::git_operation::{GitOperation, GitOperationFailure, GitOperationKind};
+        use thala_domain::ids::{ClaimId, OperationId, Seq, ShipCandidateId};
+        use thala_domain::ports::GitOperationPort;
+        use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
+
+        let repo = tempfile::tempdir().expect("temporary Git repository");
+        git(repo.path(), &["init", "--quiet", "--initial-branch=main"]);
+        git(repo.path(), &["config", "user.name", "Thala test"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "thala-test@example.invalid"],
+        );
+        fs::write(repo.path().join("conflict.txt"), "base\n").expect("write common base");
+        git(repo.path(), &["add", "conflict.txt"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+        git(repo.path(), &["checkout", "--quiet", "-b", "source"]);
+        fs::write(repo.path().join("conflict.txt"), "source\n").expect("write source side");
+        git(repo.path(), &["commit", "--quiet", "-am", "source"]);
+        let source = commit_id(repo.path());
+        git(repo.path(), &["checkout", "--quiet", "main"]);
+        fs::write(repo.path().join("conflict.txt"), "target\n").expect("write target side");
+        git(repo.path(), &["commit", "--quiet", "-am", "target"]);
+        let target = commit_id(repo.path());
+
+        let mut cli = GitCli::open(repo.path()).expect("open fixture repository");
+        let (result_tree, conflict) = cli
+            .form_ship_candidate_preview_with_conflicts(&source, &target)
+            .expect("preview source and target");
+        assert!(conflict.is_some(), "fixture must contain a conflict");
+        let ship_candidate = ShipCandidateId::from("conflict-ship");
+        let operation = GitOperation {
+            id: OperationId::from("form-conflict-ship"),
+            claim: ClaimId::from("claim-conflict"),
+            kind: GitOperationKind::FormShipCandidate,
+            expected_source: Some(source.clone()),
+            expected_target: Some(TargetTip {
+                repo: thala_domain::ids::RepoId::from("repo-conflict"),
+                branch: thala_domain::ids::BranchName::from("main"),
+                commit: target,
+            }),
+            strategy: Some(MergeStrategy::MergeCommit),
+            expected_result: Some(ExpectedResult::ResultTree(result_tree)),
+            ship_candidate: Some(ship_candidate.clone()),
+            candidate: None,
+            child_candidate: None,
+            requested_seq: Seq(50),
+            result: None,
+        };
+
+        let result = cli.execute(&operation).expect("execute conflict operation");
+        assert!(matches!(
+            result,
+            GitOperationResult::Failed {
+                failure: GitOperationFailure::Conflict,
+                ..
+            }
+        ));
+        let reference = format!("refs/thala/ship/claim-conflict/{ship_candidate}");
+        assert_eq!(
+            cli.ref_target(&reference).expect("read ship ref"),
+            Some(source),
+            "conflict checkout ref must target the source candidate commit"
+        );
+    }
 }

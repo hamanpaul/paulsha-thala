@@ -1819,7 +1819,7 @@ fn normalize_monitor_endpoint(state_dir: &str, configured: &str, windows: bool) 
 }
 
 fn read_process_identity(path: &Path) -> io::Result<ProcessIdentity> {
-    let bytes = fs::read(path)?;
+    let bytes = thala_daemon::envelope_io::read_runtime_document(path)?;
     serde_json::from_slice(&bytes).map_err(|error| invalid_data(error.to_string()))
 }
 

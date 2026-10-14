@@ -92,6 +92,9 @@ pub fn run_core(
     run_loop(config, runtime_instance_id, isolation, connection, git)
 }
 
+/// Longest time a stop request may go unnoticed while the tick loop sleeps.
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 fn run_loop(
     config: DaemonConfig,
     runtime_instance_id: String,
@@ -151,9 +154,27 @@ fn run_loop(
         }
         previous_data_version = current_data_version;
         immediate_rounds = 0;
-        thread::sleep(interval);
+        if sleep_unless_stop_requested(&config.paths.state_dir, interval) {
+            break;
+        }
     }
     Ok(())
+}
+
+/// Sleeps for `duration` in short slices and returns `true` as soon as a stop request is seen.
+/// A stop request is therefore noticed within `STOP_POLL_INTERVAL`, never after a full tick interval.
+fn sleep_unless_stop_requested(state_dir: &str, duration: Duration) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop_requested(state_dir) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(STOP_POLL_INTERVAL));
+    }
 }
 
 fn run_tick(
@@ -166,6 +187,9 @@ fn run_tick(
     let now = unix_now();
     let open_claims = thala_store::facts::load_open_claims(connection).map_err(store_error)?;
     for claim in &open_claims {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
         if let Err(error) = bootstrap_gates(connection, git, &claim.id) {
             eprintln!("gate bootstrap failed for {}: {error}", claim.id);
         }
@@ -188,7 +212,13 @@ fn run_tick(
             eprintln!("Core could not reconcile claim {}: {error}", claim.id);
         }
     }
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
     request_job_cancellations(connection, config, runtime_instance_id, isolation, now);
+    if stop_requested(&config.paths.state_dir) {
+        return Ok(());
+    }
     #[cfg(feature = "test-support")]
     if let Some(pause_path) = config
         .inherited_env
@@ -215,6 +245,9 @@ fn run_tick(
         now,
     )?;
     for claim in &open_claims {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
         if let Err(error) = crate::harvest::resume_planner_adoptions(connection, git, &claim.id) {
             eprintln!(
                 "Core could not resume planner adoption for {}: {error}",
@@ -479,6 +512,9 @@ fn process_claim(
     thala_store::write::persist_derived_view(connection, &view).map_err(store_error)?;
 
     for action in effective_step.actions() {
+        if stop_requested(&config.paths.state_dir) {
+            return Ok(());
+        }
         match action {
             NextAction::ReadyJob(ready) => {
                 if kept_stages.contains(&ready.stage) {
@@ -1902,17 +1938,18 @@ fn open_core_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn stop_requested(_state_dir: &str) -> bool {
+/// Whether this Core was asked to stop: a SIGTERM/SIGINT flag on Linux, the `core-stop` flag file on
+/// Windows. Checked at every tick phase boundary and inside the tick sleep.
+pub(crate) fn stop_requested(state_dir: &str) -> bool {
     #[cfg(target_os = "linux")]
     if crate::platform::unix::shutdown_requested() {
         return true;
     }
     #[cfg(windows)]
-    if Path::new(_state_dir).join("core-stop").exists() {
+    if Path::new(state_dir).join("core-stop").exists() {
         return true;
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = _state_dir;
+    let _ = state_dir;
     false
 }
 

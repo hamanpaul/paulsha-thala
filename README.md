@@ -10,11 +10,11 @@
 cargo build --workspace
 ```
 
-目前為 M3 開發階段（尚未出關）：`cargo build --workspace` 會產出 daemon 與各 bin；Core 與 CLI 的完整行為待 WP10、WP13 合併後才可用；替換安裝流程見計畫 §19。
+目前為 M3 開發階段（尚未出關）：`cargo build --workspace` 會產出 daemon 與各 bin；Core（WP10）與 CLI（WP13）已合併，M3 出關前仍有未完成項（見 `docs/m3-exit-report.md`）；替換安裝流程見計畫 §19。
 
 ## Usage
 
-本節說明 M3 的啟動方式與 CLI。M3 尚未出關：`thala-daemon` 可依設定檔前景執行；Core（`thala-core`）與 CLI（`thala`）的完整行為待 WP10、WP13 合併後才可用，合併前這兩個 bin 的 `main` 為空。
+本節說明 M3 的啟動方式與 CLI。M3 尚未出關：`thala-daemon` 可依設定檔前景執行；Core（`thala-core`）與 CLI（`thala`）已隨 WP10、WP13 合併，但 M3 實機驗收尚未執行（交 M4）。
 
 ### 元件
 
@@ -91,14 +91,14 @@ target/debug/thala-daemon --config "$HOME/.config/thala/daemon.json"
 
 ### thala 子命令
 
-全域選項為 `--config <PATH>`（或 `THALA_CONFIG`），輸出格式為 `--json`（預設）或 `--text`。各子命令的 `--help` 顯示完整說明。下表依 WP13 分支 463e00d 的 `cli.rs`，合併後核對。
+全域選項為 `--config <PATH>`（或 `THALA_CONFIG`，`--config` 優先）。`--json`（預設）與 `--text` 是各子命令各自的選項，不是全域選項。各子命令的 `--help` 顯示完整說明。下表依 `crates/thala-daemon/src/cli.rs` 的 clap 定義核對（2026-10-14，WP13 合併後，`235c88f`；與 `thala <子命令> --help` 實際輸出逐項比對）。
 
 | 子命令 | 說明 | 主要參數 |
 |---|---|---|
 | `submit` | 提交 claim 或修訂 spec／授權 | `--file <PATH>`（SubmitRecord JSON）、`--revise-spec <CLAIM>`、`--revise-authorization <CLAIM>` |
 | `status` | 讀取 status | `--claim <CLAIM>` |
-| `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON） |
-| `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`、`--reason <TEXT>` |
+| `decide` | 回答目前開放的問題 | `--claim <CLAIM>`、`--question <INDEX>`、`--answer <PATH>`（AnswerRecord JSON）；三者皆必填 |
+| `cancel` | 結案並要求 daemon 取消執行中的 job | `<CLAIM>`（必填）、`--reason <TEXT>`（必填） |
 | `doctor` | 檢查持久狀態與本機資源 | `--confirm-absent <JOB@ATTEMPT>`（只重查程序樹，不寫入資料）、`--reason <TEXT>` |
 | `refresh` | 立即更新 agent 或 skill 清單 | `--agents`、`--skills` |
 
@@ -113,7 +113,15 @@ cargo test -p thala-domain --test naming_lint
 - `--features test-support` 會編譯 `thala-fake-harness` 並啟用測試注入點。
 - root 模式測試標為 `#[ignore]`（共 23 處），由 CI 的 root 步驟以 sudo 與 persona UID 執行；一般使用者的本機執行不會跑到這些測試。
 - 測試一律使用暫存目錄與空的 global git config，不讀寫使用者的設定或真實 `$HOME` 狀態。
-- `THALA_FAKE_*`、`THALA_TEST_*` 與 `THALA_CRASH_POINT` 是測試注入用變數，正式環境不得設定。
+- `THALA_FAKE_*`、`THALA_TEST_*` 與 `THALA_CRASH_POINT` 是測試注入用變數，正式環境不得設定。真流程 fixture 必須在 scenario 設定 `exec_count_dir`（該 key 已於 WP12b 合併），不依賴 fake harness 的全域 `THALA_FAKE_EXEC_COUNT` 退路；後者在多 job 共計時會誤判重跑。
+
+### 已知限制
+
+- M3 尚未出關；E4 真實 harness 證據與 E8 第 4 項 Thala usage 未完成，M3 只以 fake harness 驗證，真 harness 由 M4 首次實跑時補（見 `docs/m3-exit-report.md`）。
+- store 寫入遇 busy 採無進度期限：連續 120 秒無任何提交才回 BUSY，總上限 600 秒（規格 §5.4）（WP10 已合併，實作即此行為）。
+- `runtime_root` 由 `runtime.lock` 限定單一 daemon。
+- root 執行但 git 布局不合格時退回同 UID 模式，doctor 寫 `UidSeparationUnavailable`，但未指出具體原因。
+- worktree add 與 candidate ref 解析的三次上限為 process 全域計數，daemon 重啟才重置。
 
 ## Version
 

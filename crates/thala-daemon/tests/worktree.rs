@@ -2389,6 +2389,12 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
         (connection, outcome)
     });
     assert!(common::poll_until(Duration::from_secs(10), || marker.is_file()));
+    let paused = thala_store::write::worktree_deleted_observation_for_test(&worktree.intent.id)
+        .expect("cleanup records its pause observation before the marker is written");
+    assert!(
+        paused.in_transaction_at_pause,
+        "cleanup must hold its Deleted transaction (not autocommit) at the recheck pause"
+    );
     // 清理持有寫鎖並停在 recheck 之後、Deleted 寫入之前。第二連線的 dispatch 必須在寫鎖上等待，
     // 直到 Deleted 提交後才派工；這裡不拆開 recheck 與 Deleted 的原子交易。
     second_connection.busy_timeout(Duration::ZERO).unwrap();
@@ -2424,7 +2430,8 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
             1_800_000_053,
         );
         dispatch_finished_on_thread.store(true, std::sync::atomic::Ordering::SeqCst);
-        (second_connection, outcome)
+        let trace = thala_store::write::thread_tx_trace_for_test();
+        (second_connection, outcome, trace)
     });
     // 讓第二連線的 dispatch 有時間抵達寫鎖；它必須仍在等待，尚未完成派工。
     std::thread::sleep(Duration::from_millis(300));
@@ -2439,12 +2446,27 @@ fn s17f_4_deleted_append_keeps_recheck_and_write_in_one_immediate_transaction() 
 
     fs::write(&release, b"release").unwrap();
     let (connection, outcome) = delete_thread.join().unwrap();
+    // 暫停點之後到 Deleted 寫入之前，清理執行緒不得再 BEGIN 或 COMMIT（複查與 Deleted 同一交易）。
+    let done = thala_store::write::worktree_deleted_observation_for_test(&worktree.intent.id)
+        .expect("cleanup records the Deleted write boundary");
+    let deleted_write = done
+        .at_deleted_write
+        .expect("Deleted write was reached after the pause");
+    assert_eq!(
+        (deleted_write.begins, deleted_write.commits),
+        (paused.at_pause.begins, paused.at_pause.commits),
+        "no BEGIN or COMMIT may run between the recheck pause and the Deleted write"
+    );
     assert_eq!(
         outcome.unwrap(),
         thala_domain::worktree::WorktreeOutcome::Delete
     );
     assert!(event_kinds(&connection, &worktree.intent.id).contains(&"deleted".into()));
-    let (second_connection, dispatch_outcome) = dispatch_thread.join().unwrap();
+    let (second_connection, dispatch_outcome, dispatch_trace) = dispatch_thread.join().unwrap();
+    assert!(
+        dispatch_trace.busy_waits >= 1,
+        "the late dispatch must have hit the cleanup's write lock (SQLite busy callbacks)"
+    );
     assert_eq!(
         dispatch_outcome.unwrap(),
         thala_store::write::DispatchOutcome::Dispatched
@@ -2843,19 +2865,73 @@ fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
         vec![1],
         "unit gate must pass on attempt 1 without a SemanticRepair attempt 2"
     );
-    assert!(flow_facts.evidence.iter().any(|evidence| {
-        evidence.accepted
-            && matches!(
-                evidence.producer,
-                thala_domain::evidence::EvidenceProducer::Gate { .. }
+    let plan = flow_facts.plan.as_ref().expect("flow facts carry the plan");
+    let unit_gate_stage = plan
+        .stages
+        .iter()
+        .find(|stage| stage.id.as_ref() == "unit-gate")
+        .expect("plan has the unit-gate stage");
+    let unit_gate_id = unit_gate_stage
+        .outputs
+        .iter()
+        .find_map(|output| match output {
+            thala_domain::plan::StageOutput::Evidence { gate } => Some(gate.clone()),
+            _ => None,
+        })
+        .expect("unit-gate stage produces gate evidence");
+    let unit_gate_identity = flow_facts
+        .gates
+        .iter()
+        .find(|gate| gate.id == unit_gate_id)
+        .expect("unit gate record")
+        .identity();
+    let unit_gate_attempt_one = flow_facts
+        .jobs
+        .iter()
+        .find(|job| job.stage.as_ref() == "unit-gate" && job.r#ref.attempt == 1)
+        .expect("unit-gate attempt 1 job")
+        .r#ref
+        .clone();
+    assert!(
+        flow_facts.evidence.iter().any(|evidence| {
+            evidence.accepted
+                && evidence.verdict == thala_domain::evidence::EvidenceVerdict::Pass
+                && evidence.origin == unit_gate_attempt_one
+                && matches!(
+                    &evidence.producer,
+                    thala_domain::evidence::EvidenceProducer::Gate { identity }
+                        if *identity == unit_gate_identity
+                )
+        }),
+        "unit-gate attempt 1 must leave an accepted Pass gate evidence for the unit gate identity"
+    );
+    let review_criteria = plan
+        .acceptance_mapping
+        .iter()
+        .filter(|(_, producer)| {
+            matches!(
+                producer,
+                thala_domain::plan::AcceptanceProducer::Stage(stage) if stage.as_ref() == "review"
             )
-    }));
-    assert!(flow_facts.evidence.iter().any(|evidence| {
-        matches!(
-            evidence.producer,
-            thala_domain::evidence::EvidenceProducer::Reviewer { .. }
-        ) && !evidence.criteria.is_empty()
-    }));
+        })
+        .map(|(criterion, _)| criterion.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        !review_criteria.is_empty(),
+        "plan maps acceptance criteria to the review stage"
+    );
+    assert!(
+        flow_facts.evidence.iter().any(|evidence| {
+            evidence.accepted
+                && evidence.verdict == thala_domain::evidence::EvidenceVerdict::Pass
+                && matches!(
+                    evidence.producer,
+                    thala_domain::evidence::EvidenceProducer::Reviewer { .. }
+                )
+                && evidence.criteria == review_criteria
+        }),
+        "reviewer must leave an accepted Pass evidence covering exactly the review stage criteria"
+    );
     let produced_commits = flow_facts
         .git_operations
         .iter()

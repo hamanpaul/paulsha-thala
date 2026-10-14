@@ -2355,6 +2355,19 @@ fn open_core_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Removes a `core-stop` flag left in `state_dir` by an earlier Core generation and returns whether
+/// one was removed. Ownership: the flag asks one Core to stop, and whoever stops a Core writes it
+/// (the daemon at its own Windows shutdown, or a test helper). A flag found before a new Core spawns
+/// is therefore stale, and a Core that reads it publishes its identity and then exits at its first
+/// stop check. The daemon calls this before every Core spawn.
+pub fn clear_stale_stop_flag(state_dir: &str) -> io::Result<bool> {
+    match std::fs::remove_file(Path::new(state_dir).join("core-stop")) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether this Core was asked to stop: a SIGTERM/SIGINT flag on Linux, the `core-stop` flag file on
 /// Windows. Checked at every tick phase boundary and inside the tick sleep.
 pub(crate) fn stop_requested(state_dir: &str) -> bool {

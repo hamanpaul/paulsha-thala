@@ -246,6 +246,191 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
     assert_eq!(launch.job, job.r#ref);
 }
 
+/// Polls `probe` until it yields a value, with no fixed deadline. `probe` returns the value (or `None`)
+/// and a progress marker. A marker that changes restarts the stall window, so a slow runner keeps
+/// waiting while it still makes progress. The wait panics when `stall` passes without progress, or
+/// when `total` passes overall; the panic carries `what` and `diagnostic()`.
+fn wait_with_progress<T, P: PartialEq>(
+    what: &str,
+    stall: Duration,
+    total: Duration,
+    mut probe: impl FnMut() -> (Option<T>, P),
+    diagnostic: impl Fn() -> String,
+) -> T {
+    let started = Instant::now();
+    let mut marker: Option<P> = None;
+    let mut last_progress = started;
+    loop {
+        let (found, current) = probe();
+        if let Some(value) = found {
+            return value;
+        }
+        let now = Instant::now();
+        if marker.as_ref() != Some(&current) {
+            marker = Some(current);
+            last_progress = now;
+        }
+        let stalled = now.duration_since(last_progress) >= stall;
+        let overall = now.duration_since(started) >= total;
+        let limit = if stalled {
+            format!("no progress for {stall:?}")
+        } else {
+            format!("the {total:?} overall limit passed")
+        };
+        assert!(
+            !stalled && !overall,
+            "{what} timed out ({limit}): {}",
+            diagnostic()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Progress marker of a discovery wait: harness invocations logged so far, and the agent_capability
+/// snapshot count and newest sequence.
+fn discovery_progress(runtime: &common::TestRuntime) -> (usize, Option<(i64, i64)>) {
+    let invocations = common::discovery::argv_log(runtime).map_or(0, |logs| logs.len());
+    let snapshot = latest_agent_capability_snapshot(runtime).map(|(count, seq, _)| (count, seq));
+    (invocations, snapshot)
+}
+
+/// Diagnostic of a discovery wait that timed out: the snapshot rows, the fake harness argv log, and
+/// the daemon's stderr.
+fn discovery_wait_diagnostic(
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
+) -> String {
+    format!(
+        "{}\nfake harness argv log: {:?}\ndaemon stderr:\n{}",
+        discovery_store_diagnostic(runtime),
+        common::discovery::argv_log(runtime),
+        common::daemon::stderr_text(daemon)
+    )
+}
+
+/// A refused discovery pass (the environment cannot be built) at daemon startup must not overwrite the
+/// previous availability snapshot, must reach Doctor, and must leave the daemon serving.
+#[test]
+fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
+    use serde_json::json;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let discovery_log_dir = runtime.root.path().join("daemon-refusal-discovery-log");
+    fs::create_dir_all(&discovery_log_dir).unwrap();
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_dir": discovery_log_dir,
+            "discovery_log_per_invocation": true,
+        }))
+        .unwrap();
+    let mut config = daemon_config(&runtime);
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    common::add_git_to_inherited_path(&mut config);
+    drop(common::launch::open_test_store(&runtime).unwrap());
+
+    // First start: the healthy environment inventories the agents and persists a snapshot.
+    let previous = {
+        let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+        wait_for_ready(&mut daemon.0, &runtime);
+        wait_with_progress(
+            "first daemon persisting an agent snapshot",
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            || {
+                let found = latest_agent_capability_snapshot(&runtime)
+                    .filter(|(_, _, body)| body.to_ascii_lowercase().contains("codex"));
+                (found, discovery_progress(&runtime))
+            },
+            || discovery_wait_diagnostic(&runtime, &daemon.0),
+        )
+    };
+
+    // Second start: the discovery environment cannot be built, because the toolchain path is missing.
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        runtime
+            .root
+            .path()
+            .join("missing-toolchain")
+            .join("cargo")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    common::add_git_to_inherited_path(&mut config);
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+
+    // The daemon keeps ticking, so a discovery result it would persist late has time to appear.
+    thread::sleep(Duration::from_millis(
+        config.tick_interval_ms.saturating_mul(3),
+    ));
+    let after = latest_agent_capability_snapshot(&runtime).expect("previous snapshot survives");
+    assert_eq!(
+        after, previous,
+        "a refused discovery pass must not persist an empty or replacement agent snapshot"
+    );
+
+    // The refusal reaches Doctor through the daemon's own doctor file.
+    let doctor_path = Path::new(&runtime.paths.state_dir).join("daemon-doctor.json");
+    let is_refusal = |entry: &DoctorEntry| {
+        entry.kind == DoctorKind::AgentUnavailable && entry.detail.starts_with("盤點環境不可用")
+    };
+    wait_with_progress(
+        "refused startup discovery reaching daemon-doctor.json",
+        Duration::from_secs(30),
+        Duration::from_secs(120),
+        || {
+            let refused = fs::read(&doctor_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+                .is_some_and(|entries| entries.iter().any(is_refusal));
+            (refused.then_some(()), discovery_progress(&runtime))
+        },
+        || discovery_wait_diagnostic(&runtime, &daemon.0),
+    );
+
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::Doctor,
+    };
+    match thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)
+        .expect("monitor keeps serving after a refused discovery pass")
+    {
+        MonitorReply::Doctor(doctor) => assert!(
+            doctor.entries.iter().any(is_refusal),
+            "monitor Doctor lacks the discovery refusal: {:?}",
+            doctor.entries
+        ),
+        _ => panic!("monitor answered Doctor with an unexpected reply"),
+    }
+}
+
+/// Row count, newest sequence, and body of the agent_capability snapshots; `None` when unreadable.
+fn latest_agent_capability_snapshot(runtime: &common::TestRuntime) -> Option<(i64, i64, String)> {
+    let connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).ok()?;
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM snapshots WHERE kind = 'agent_capability'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let (seq, body): (i64, String) = connection
+        .query_row(
+            "SELECT observed_seq, body_json FROM snapshots WHERE kind = 'agent_capability' \
+             ORDER BY observed_seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    Some((count, seq, body))
+}
+
 /// Wall-clock whole seconds, the clock and unit launch uses to judge inventory age.
 fn unix_seconds() -> u64 {
     std::time::SystemTime::now()
@@ -513,7 +698,8 @@ fn clear_scenario_delay_after_job_start(config: &thala_daemon::config::DaemonCon
 #[test]
 fn s11_2_daemon_ready_file_round_trips_through_monitor_reader() {
     let runtime = common::TestRuntime::new().unwrap();
-    let config = daemon_config(&runtime);
+    let mut config = daemon_config(&runtime);
+    common::add_git_to_inherited_path(&mut config);
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     let _ready = wait_for_ready(&mut daemon.0, &runtime);
     let expected_runtime_instance_id = injected_runtime_instance(&runtime);
@@ -564,7 +750,8 @@ fn s17c_8_injected_runtime_instance_overrides_boot_epoch() {
     use thala_domain::job::runtime_instance_for;
 
     let runtime = common::TestRuntime::new().unwrap();
-    let config = daemon_config(&runtime);
+    let mut config = daemon_config(&runtime);
+    common::add_git_to_inherited_path(&mut config);
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     let ready = wait_for_ready(&mut daemon.0, &runtime);
     let connection =
@@ -594,6 +781,7 @@ fn s17c_8_injected_runtime_instance_overrides_boot_epoch() {
 fn s11_2_daemon_ready_file_after_startup() {
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = daemon_config(&runtime);
+    common::add_git_to_inherited_path(&mut config);
     config.same_uid_execution_enabled = false;
     let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
     let ready = wait_for_ready(&mut daemon.0, &runtime);
@@ -657,6 +845,7 @@ fn s11_2_second_daemon_refuses_to_start() {
     for lock_contents in [b"".as_slice(), b"{ half-written".as_slice()] {
         let runtime = common::TestRuntime::new().unwrap();
         let mut config = daemon_config(&runtime);
+        common::add_git_to_inherited_path(&mut config);
         config.same_uid_execution_enabled = false;
         let lock_path = Path::new(&runtime.paths.state_dir).join("daemon.lock");
         fs::write(&lock_path, lock_contents).unwrap();
@@ -681,7 +870,8 @@ fn s11_2_second_daemon_refuses_to_start() {
 #[test]
 fn s17c_8_runtime_instance_reused_across_daemon_restart() {
     let runtime = common::TestRuntime::new().unwrap();
-    let config = daemon_config(&runtime);
+    let mut config = daemon_config(&runtime);
+    common::add_git_to_inherited_path(&mut config);
     let mut identities = Vec::new();
 
     for _ in 0..3 {
@@ -2288,6 +2478,7 @@ fn s11_2_daemon_refuses_state_directory_with_group_or_other_permissions() {
 fn s11_2_monitor_serve_error_is_reported_by_daemon() {
     let runtime = common::TestRuntime::new().unwrap();
     let mut config = daemon_config(&runtime);
+    common::add_git_to_inherited_path(&mut config);
     let endpoint = std::path::Path::new(&config.paths.state_dir).join("monitor.sock");
     fs::write(&endpoint, b"occupied endpoint").unwrap();
     config.paths.monitor_endpoint = endpoint.to_string_lossy().into_owned();

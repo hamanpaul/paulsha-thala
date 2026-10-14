@@ -885,14 +885,19 @@ impl ClaimFactsBuilder {
     }
 
     /// 加入一個已採信的 Git candidate（tree／base 決定 identity），並附上 AC-1、AC-2 的 Pass evidence。
-    pub fn accepted_candidate(mut self, tree: &str, base: &str) -> Self {
-        self.candidate_count += 1;
-        let claim = self.facts.claim.id.clone();
+    pub fn accepted_candidate(self, tree: &str, base: &str) -> Self {
         let identity = CandidateIdentity::Git {
             tree: TreeId::from(tree),
             base: CommitId::from(base),
             work_diff: WorkDiffId::from(format!("wd-{tree}")),
         };
+        self.accepted_candidate_identity(identity)
+    }
+
+    /// 加入一個已採信的 candidate，identity 由呼叫端給定（例如由真實 commit 推得的 tree／base／work diff）。
+    pub fn accepted_candidate_identity(mut self, identity: CandidateIdentity) -> Self {
+        self.candidate_count += 1;
+        let claim = self.facts.claim.id.clone();
         let lineage = Lineage {
             parent: None,
             origin: CandidateOrigin::JobOutput(JobRef {
@@ -2595,6 +2600,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: source.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });
@@ -3871,6 +3877,7 @@ mod tests {
                 work_diff: work_diff.clone(),
                 spec_version: facts.spec.version,
                 source_candidate: parent.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 2),
         });
@@ -4008,7 +4015,7 @@ mod tests {
         let fallback = continue_step("scope judgment unavailable", &facts);
         assert!(fallback.actions().iter().any(|action| matches!(
             action,
-            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
         )));
         assert_eq!(fallback.trace.judgments.len(), 1);
         assert!(fallback.trace.derived_approval.is_none());
@@ -4102,6 +4109,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: parent.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });

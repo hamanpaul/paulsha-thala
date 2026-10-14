@@ -100,11 +100,16 @@ pub fn send_ctrl_break_to_process_group(process_group_id: u32) -> io::Result<()>
 
 const KILL_TREE_TERMINATION_EXIT_CODE: u32 = 0xE000_0001;
 
-/// How long a replacement keeps retrying while a reader holds the target open.
-const REPLACE_SHARING_RETRY_LIMIT: Duration = Duration::from_millis(500);
+/// Total time a replacement keeps retrying transient refusals while other writers or readers hold
+/// the target or the temporary. Eight writers replacing one target can starve each other well past
+/// 500 ms on a loaded runner, so the budget is 5 s.
+const REPLACE_TRANSIENT_RETRY_LIMIT: Duration = Duration::from_secs(5);
+/// First backoff between attempts; it doubles per attempt up to `REPLACE_TRANSIENT_BACKOFF_MAX`.
+const REPLACE_TRANSIENT_BACKOFF_START: Duration = Duration::from_millis(1);
+const REPLACE_TRANSIENT_BACKOFF_MAX: Duration = Duration::from_millis(50);
 
 pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+    use crate::envelope_io::is_transient_replace_error;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -121,10 +126,16 @@ pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
         .collect::<Vec<_>>();
     // A reader that holds the target without FILE_SHARE_DELETE (std::fs::read does) makes the
     // replacement fail with a sharing error until the reader closes the file, so the daemon's
-    // periodic writes of daemon-doctor.json race the monitor's Doctor reads. MoveFileExW either
-    // replaces the file or leaves it unchanged, so a refused attempt is retried for a bounded time.
-    let deadline = Instant::now() + REPLACE_SHARING_RETRY_LIMIT;
+    // periodic writes of daemon-doctor.json race the monitor's Doctor reads. Concurrent writers
+    // replacing the same target fail the same way, and MoveFileExW can report ACCESS_DENIED
+    // (5) rather than a sharing code while another replacement of that target is in flight.
+    // MoveFileExW either replaces the file or leaves it unchanged, so a refused attempt is
+    // retried for a bounded time.
+    let deadline = Instant::now() + REPLACE_TRANSIENT_RETRY_LIMIT;
+    let mut attempts: u32 = 0;
+    let mut backoff = REPLACE_TRANSIENT_BACKOFF_START;
     loop {
+        attempts += 1;
         // SAFETY: both paths are NUL-terminated and remain alive for the call.
         if unsafe {
             MoveFileExW(
@@ -137,14 +148,23 @@ pub fn replace_file_atomic(temporary: &Path, target: &Path) -> io::Result<()> {
             return Ok(());
         }
         let error = io::Error::last_os_error();
-        let sharing_refused = matches!(
-            error.raw_os_error(),
-            Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
-        );
-        if !sharing_refused || Instant::now() >= deadline {
+        let transient =
+            matches!(error.raw_os_error(), Some(code) if is_transient_replace_error(code));
+        if !transient {
             return Err(error);
         }
-        thread::sleep(Duration::from_millis(2));
+        if Instant::now() >= deadline {
+            let code = error.raw_os_error().unwrap_or_default();
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "replace still refused after {attempts} attempts over {:?}, last os error {code}: {error}",
+                    REPLACE_TRANSIENT_RETRY_LIMIT
+                ),
+            ));
+        }
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(REPLACE_TRANSIENT_BACKOFF_MAX);
     }
 }
 

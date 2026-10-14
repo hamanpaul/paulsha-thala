@@ -24,7 +24,7 @@ use thala_domain::projection::{
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// Stops the daemon when the test ends. A failing test also reports the daemon's stderr.
-struct RunningDaemon(Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {

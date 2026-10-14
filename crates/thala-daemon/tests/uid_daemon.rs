@@ -11,7 +11,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-struct RunningDaemon(std::process::Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
@@ -472,18 +472,15 @@ fn s11_6_same_uid_opt_in_results_marked() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
     assert!(config.same_uid_execution_enabled);
     drop(connection);
-    let mut daemon = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    // The Core is the passive stub, so the test plays Core and harvests the terminal record itself.
+    let passive = common::daemon::PassiveCore::new(&runtime);
+    let stub_env =
+        common::daemon::passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
+    let mut daemon =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut daemon.0, &runtime);
 
-    // The real Core is still a stub (WP10). Once the daemon records the fake job's tree exit,
-    // the test plays Core and harvests the terminal record.
+    // Once the daemon records the fake job's tree exit, the test harvests the terminal record.
     let runtime_dir = Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
     let exit_deadline = Instant::now() + Duration::from_secs(30);

@@ -647,6 +647,7 @@ fn s12_2_row_08_base_resync() {
         work_diff,
         spec_version: facts.spec.version,
         source_candidate: old.id,
+        ship_candidate_id: None,
     };
     assert!(matches!(
         approval_applicability(

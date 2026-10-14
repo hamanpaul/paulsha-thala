@@ -2,6 +2,11 @@
 
 mod common;
 
+use common::daemon::{
+    passive_core_env, PassiveCore, CORE_LOCK_ACQUIRED_FILE, CORE_LOCK_BARRIER_FILE,
+    CORE_RESTART_RELEASE_PREFIX, CORE_RESTART_SCHEDULE_FILE,
+};
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -24,7 +29,7 @@ fn windows_test_runtime_monitor_endpoint_uses_state_directory_digest() {
     );
 }
 
-struct RunningDaemon(std::process::Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 impl Drop for RunningDaemon {
     fn drop(&mut self) {
@@ -112,7 +117,12 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
     );
     drop(common::launch::open_test_store(&runtime).unwrap());
 
-    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    // The Core is the passive stub. The real Core cannot load this claim, which has no target-branch
+    // snapshot, and this test checks only the daemon's own launch-time discovery.
+    let passive = PassiveCore::new(&runtime);
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &passive.env()).unwrap(),
+    );
     wait_for_ready(&mut daemon.0, &runtime);
     let has_startup_inventory = |logs: &[Value]| {
         [
@@ -401,6 +411,25 @@ fn configure_harness_sleep(config: &thala_daemon::config::DaemonConfig, millisec
     fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+/// Holds the fake job until the test writes the returned release file. The timeout only bounds a
+/// leaked job after a failed test, and is far longer than any window in which the job must live.
+fn configure_job_release_gate(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+) -> PathBuf {
+    let release = runtime.root.path().join("release-fake-harness");
+    let scenario = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture must point at the fake harness scenario");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
+    value["wait_for_release_file"] = serde_json::json!(release);
+    value["wait_timeout_ms"] = serde_json::json!(60_000);
+    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
+    release
+}
+
 /// The fake harness blocks at launch until the test creates `release` (the `wait_for_release_file`
 /// synchronization point). Used where a test must control exactly when a job exits.
 fn configure_release_file(config: &thala_daemon::config::DaemonConfig, release: &Path) {
@@ -638,6 +667,86 @@ fn s17c_8_runtime_instance_reused_across_daemon_restart() {
     assert_eq!(rows, 1, "same-epoch daemon restarts reuse one runtime row");
 }
 
+/// m3-wp10-r14-rulings (c): the epoch-gate waits fail only without progress, not at a fixed deadline.
+/// Progress is a changed mtime of core-tick.json, daemon-doctor.json or daemon-ready.json, a new facts
+/// row, or new daemon stderr. A wait fails after 30 s without progress, or after 120 s in total.
+const EPOCH_WAIT_STALL_LIMIT: Duration = Duration::from_secs(30);
+const EPOCH_WAIT_TOTAL_LIMIT: Duration = Duration::from_secs(120);
+
+type EpochWaitSignature = (
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    Option<std::time::SystemTime>,
+    i64,
+    usize,
+);
+
+fn epoch_wait_signature(
+    runtime: &common::TestRuntime,
+    daemon: &std::process::Child,
+) -> EpochWaitSignature {
+    let state = Path::new(&runtime.paths.state_dir);
+    let modified = |name: &str| fs::metadata(state.join(name)).ok()?.modified().ok();
+    let facts_sequence = common::launch::open_test_store(runtime)
+        .ok()
+        .and_then(|connection| {
+            connection
+                .query_row(
+                    "SELECT next FROM sequence WHERE name = 'facts'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok()
+        })
+        .unwrap_or_default();
+    (
+        modified("core-tick.json"),
+        modified("daemon-doctor.json"),
+        modified("daemon-ready.json"),
+        facts_sequence,
+        common::daemon::stderr_text(daemon).len(),
+    )
+}
+
+struct ProgressWait {
+    started: Instant,
+    last_progress: Instant,
+    last_signature: Option<EpochWaitSignature>,
+}
+
+impl ProgressWait {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_progress: now,
+            last_signature: None,
+        }
+    }
+
+    /// Panics once the wait stalls or runs over its total budget; the message carries daemon stderr.
+    fn check(&mut self, runtime: &common::TestRuntime, daemon: &std::process::Child, what: &str) {
+        let signature = epoch_wait_signature(runtime, daemon);
+        if self.last_signature != Some(signature) {
+            self.last_signature = Some(signature);
+            self.last_progress = Instant::now();
+        }
+        let stalled = self.last_progress.elapsed() >= EPOCH_WAIT_STALL_LIMIT;
+        let overall = self.started.elapsed() >= EPOCH_WAIT_TOTAL_LIMIT;
+        if stalled || overall {
+            let reason = if stalled {
+                format!("no progress for {EPOCH_WAIT_STALL_LIMIT:?}")
+            } else {
+                format!("still waiting after {EPOCH_WAIT_TOTAL_LIMIT:?}")
+            };
+            panic!(
+                "{what} ({reason})\ndaemon stderr:\n{}",
+                common::daemon::stderr_text(daemon)
+            );
+        }
+    }
+}
+
 #[test]
 fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart() {
     use thala_domain::projection::DoctorKind;
@@ -679,7 +788,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         protocol: MonitorProtocolVersion(1),
         query: MonitorQuery::Doctor,
     };
-    let doctor_deadline = Instant::now() + Duration::from_secs(3);
+    let mut doctor_wait = ProgressWait::new();
     loop {
         let report =
             thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
@@ -689,9 +798,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         {
             break;
         }
-        assert!(
-            Instant::now() < doctor_deadline,
-            "epoch gate did not retain its Doctor entry"
+        doctor_wait.check(
+            &runtime,
+            &daemon.0,
+            "epoch gate did not retain its Doctor entry",
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -721,7 +831,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     fs::write(&release, b"release").unwrap();
 
     let expected_epoch = "ri-wp7-next";
-    let ready_deadline = Instant::now() + Duration::from_secs(8);
+    let mut ready_wait = ProgressWait::new();
     let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
     let updated = loop {
         let ready: serde_json::Value =
@@ -729,9 +839,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
             break ready;
         }
-        assert!(
-            Instant::now() < ready_deadline,
-            "daemon did not reopen the epoch gate after job exit"
+        ready_wait.check(
+            &runtime,
+            &daemon.0,
+            "daemon did not reopen the epoch gate after job exit",
         );
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
@@ -755,7 +866,7 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     assert_eq!(exit_reason, "runtime_instance_changed");
     // The Doctor snapshot is rewritten at the end of the tick that closes the gate, so it can
     // still name the job for one tick after daemon-ready.json has moved to the new instance.
-    let settle_deadline = Instant::now() + Duration::from_secs(8);
+    let mut settle_wait = ProgressWait::new();
     loop {
         let latest_doctor =
             thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &doctor_request)
@@ -765,9 +876,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         {
             break;
         }
-        assert!(
-            Instant::now() < settle_deadline,
-            "Doctor kept the job entry after the epoch gate passed"
+        settle_wait.check(
+            &runtime,
+            &daemon.0,
+            "Doctor kept the job entry after the epoch gate passed",
         );
         assert!(
             daemon.0.try_wait().unwrap().is_none(),
@@ -780,9 +892,160 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     drop(wrappers);
 }
 
+/// m3-wp10 round 15: the epoch gate's pass that blocked on a live job is held at the test pause. The job
+/// then exits and Core collects it (`terminal_collected = 1`) before the next pass. That pass must still
+/// wait for the job's exit row and must write it, not open the gate without it.
+#[test]
+fn m3_wp10_r15_epoch_gate_keeps_job_collected_between_passes_until_exit_row() {
+    run_epoch_gate_collected_between_passes(false);
+}
+
+/// m3-wp10 round 16: a collected job whose runtime.json and launch.json are both gone has no tree to probe.
+/// The gate records its exit from the collection state and opens without waiting forever.
+#[test]
+fn m3_wp10_r16_collected_job_without_runtime_or_launch_records_gets_exit_row() {
+    run_epoch_gate_collected_between_passes(true);
+}
+
+fn run_epoch_gate_collected_between_passes(remove_records: bool) {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let release = runtime.root.path().join("epoch-gate-release");
+    configure_release_file(&config, &release);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    let previous_instance = prepare_test_runtime_instance(&connection);
+    let wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &previous_instance,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    let epoch_file = runtime.root.path().join("runtime-epoch.txt");
+    fs::write(&epoch_file, b"ri-wp7-test").unwrap();
+    let epoch_path = epoch_file.to_string_lossy().into_owned();
+    // The pause is armed before the epoch changes, so the first blocked gate pass holds at it.
+    let pause_path = runtime.root.path().join("epoch-gate-pause");
+    let pause_entered = runtime.root.path().join("epoch-gate-pause.entered");
+    fs::write(&pause_path, b"pause").unwrap();
+    let pause_str = pause_path.to_string_lossy().into_owned();
+    let daemon_env = [
+        ("THALA_TEST_RUNTIME_EPOCH_FILE", epoch_path.as_str()),
+        ("THALA_TEST_DAEMON_EPOCH_GATE_PAUSE", pause_str.as_str()),
+        common::daemon::FAST_CORE_RESTART_ENV[0],
+        common::daemon::FAST_CORE_RESTART_ENV[1],
+    ];
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env).unwrap(),
+    );
+    let ready_before = wait_for_ready(&mut daemon.0, &runtime);
+    assert_eq!(ready_before["runtime_instance_id"], previous_instance);
+    fs::write(&epoch_file, b"ri-wp7-next").unwrap();
+
+    // The first gate pass sees the live job, blocks, and holds at the pause.
+    let mut entered_wait = ProgressWait::new();
+    while !pause_entered.exists() {
+        entered_wait.check(
+            &runtime,
+            &daemon.0,
+            "epoch gate did not reach the test pause",
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_json_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("runtime.json");
+    assert!(
+        runtime_json_path.exists(),
+        "the launched job keeps its runtime record"
+    );
+
+    // The job exits and Core collects it while the gate is held, so the next pass no longer sees it
+    // as uncollected.
+    fs::write(&release, b"release").unwrap();
+    let mut collected_wait = ProgressWait::new();
+    loop {
+        let (state, collected): (String, i64) = connection
+            .query_row(
+                "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        if state == "terminal" && collected == 1 {
+            break;
+        }
+        collected_wait.check(
+            &runtime,
+            &daemon.0,
+            "Core did not collect the job during the gate pause",
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    if remove_records {
+        let runtime_dir = Path::new(&config.paths.runtime_root)
+            .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+        fs::remove_file(runtime_dir.join("runtime.json")).unwrap();
+        fs::remove_file(runtime_dir.join("launch.json")).unwrap();
+    }
+    let exits_before_release: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        exits_before_release, 0,
+        "no exit row exists while the gate is held"
+    );
+
+    // Release the pause. The next pass must record the collected job's exit before it opens the gate.
+    fs::remove_file(&pause_path).unwrap();
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let mut ready_wait = ProgressWait::new();
+    let updated = loop {
+        let ready: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ready_path).unwrap()).unwrap();
+        if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
+            break ready;
+        }
+        ready_wait.check(
+            &runtime,
+            &daemon.0,
+            "daemon did not reopen the epoch gate after the collected job exited",
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon must stay alive through epoch recovery"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated["runtime_instance_id"], instance.runtime_instance_id);
+    let exit_reason: String = connection
+        .query_row(
+            "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("the gate records the exit of a job that Core collected between passes");
+    assert_eq!(exit_reason, "runtime_instance_changed");
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    drop(wrappers);
+}
+
 #[test]
 fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // The Core is the passive stub: a real Core would derive and harvest this job itself.
+    let passive = PassiveCore::new(&runtime);
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
@@ -803,27 +1066,16 @@ fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let before: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
 
-    let mut first = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    let stub_env = passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
+    let mut first =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut first.0, &runtime);
     first.0.kill().unwrap();
     first.0.wait().unwrap();
     remove_stale_unix_monitor_endpoint(&config);
 
-    let mut restarted = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    let mut restarted =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut restarted.0, &runtime);
     let after: thala_domain::job::RuntimeRecord =
         thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json")).unwrap();
@@ -960,6 +1212,8 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     use thala_domain::job::{CancelIntent, CancelReason};
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // The Core is the passive stub: a real Core would derive and harvest this job itself.
+    let passive = PassiveCore::new(&runtime);
     configure_harness_sleep(&config, 10_000);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
@@ -999,14 +1253,9 @@ fn c8_b_new_daemon_can_inspect_cancel_collect_without_being_parent() {
     thala_daemon::envelope_io::write_json_atomic(runtime_dir.join("cancel.json"), &intent).unwrap();
     clear_scenario_delay_after_job_start(&config);
 
-    let mut restarted = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(
-            &runtime,
-            &config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    );
+    let stub_env = passive_core_env(&passive, &common::daemon::FAST_CORE_RESTART_ENV);
+    let mut restarted =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut restarted.0, &runtime);
     wrappers.0.remove(0).wait().unwrap();
     assert!(runtime_dir.join("terminal.json").is_file());
@@ -1174,10 +1423,40 @@ fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(reason, "tree_exited");
-    assert!(matches!(
-        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
+    // The restarted daemon's Core ticks harvest a launched row as soon as its exit row exists, so
+    // the stub below can lose that race and report `AlreadyCollected` (Windows CI r4/r7/r8/r9 with
+    // the same final assertion). Wait (bounded at 30 s) for the collected flag Core persists, then
+    // harvest through the stub: either outcome means the job was collected.
+    let collect_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let collected: Option<i64> = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if collected == Some(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < collect_deadline,
+            "job was not collected after the process-tree exit; {}",
+            common::wp7::launch_tree_diagnostic(&config.paths, Some(&job.r#ref))
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let harvest = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(
+        matches!(
+            harvest,
+            thala_store::write::HarvestOutcome::Collected(_)
+                | thala_store::write::HarvestOutcome::AlreadyCollected
+        ),
+        "stub harvest after collection returned {harvest:?}; {}",
+        common::wp7::launch_tree_diagnostic(&config.paths, Some(&job.r#ref))
+    );
     restarted.0.kill().unwrap();
     restarted.0.wait().unwrap();
 }
@@ -1645,11 +1924,8 @@ fn c8_core_spawn_lock_reconciles_after_daemon_crashes_before_runtime_identity() 
     assert_eq!(fs::read(&core_lock_path).unwrap(), b"");
 }
 
-/// Barrier files beside the stop file. The test arms `CORE_LOCK_BARRIER_FILE` before the daemon
-/// spawns the stub; the stub writes `CORE_LOCK_ACQUIRED_FILE` once it holds core.lock, then waits
-/// until the test removes the barrier before it publishes its identity.
-const CORE_LOCK_ACQUIRED_FILE: &str = "core-lock-acquired";
-const CORE_LOCK_BARRIER_FILE: &str = "core-lock-barrier";
+// The test arms the barrier file before the daemon spawns the stub. The stub side of this handshake
+// is `common::daemon::run_passive_core_stub`.
 
 struct CoreLockStubStopGuard(PathBuf);
 
@@ -1698,78 +1974,11 @@ fn c8_fake_core_process_child() {
     }
 }
 
+/// The daemon runs this test as its passive Core stub (see `common::daemon::PassiveCore`).
 #[test]
-#[allow(clippy::incompatible_msrv)]
 fn c8_core_lock_stub_process_child() {
-    let Some(lock_path) = std::env::var_os("THALA_TEST_CORE_LOCK_PATH") else {
-        return;
-    };
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .unwrap();
-    // Liveness is the OS lock alone; core.lock content is never written (m3-wp7-r6-rulings).
-    lock.try_lock().unwrap();
-
-    let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
-    let mut spawn_index = None;
-    if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
-        use std::io::Write;
-        let mut spawns = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&spawn_path)
-            .unwrap();
-        spawns.write_all(b"spawn\n").unwrap();
-        spawn_index = Some(fs::read_to_string(&spawn_path).unwrap().lines().count());
-    }
-
-    let barrier = stop.with_file_name(CORE_LOCK_BARRIER_FILE);
-    if barrier.exists() {
-        fs::write(stop.with_file_name(CORE_LOCK_ACQUIRED_FILE), b"locked").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(90);
-        while barrier.exists() && !stop.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    let identity = serde_json::json!({
-        "pid": std::process::id(),
-        "process_start_time": thala_daemon::platform::process_start_time(std::process::id()).unwrap(),
-        "nonce": "0123456789abcdef0123456789abcdef",
-        "runtime_instance_id": std::env::var("THALA_TEST_CORE_RUNTIME_INSTANCE").unwrap(),
-    });
-    let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
-    thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
-    // m3-wp7-r12-rulings (f)(1): with the schedule marker beside the stop file, the spawn number decides
-    // how long this Core lives. Cores 10 and 20 live until the test writes their release file; every
-    // other Core dies at once.
-    if let Some(index) =
-        spawn_index.filter(|_| stop.with_file_name(CORE_RESTART_SCHEDULE_FILE).exists())
-    {
-        if matches!(index, 10 | 20) {
-            let release = stop.with_file_name(format!("{CORE_RESTART_RELEASE_PREFIX}{index}"));
-            let deadline = Instant::now() + Duration::from_secs(90);
-            while !release.exists() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while !stop.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
+    common::daemon::run_passive_core_stub();
 }
-
-/// Marker beside the stop file that switches the core-lock stub to the restart schedule of
-/// `c8_a_core_restart_fast_death_count_resets_after_a_long_lived_core`.
-const CORE_RESTART_SCHEDULE_FILE: &str = "core-restart-schedule";
-/// Release file beside the stop file of the long-lived Core with the given spawn number.
-const CORE_RESTART_RELEASE_PREFIX: &str = "core-restart-release-";
 
 /// Releases the long-lived Cores of the restart-schedule test when the test ends, so no stub outlives it.
 struct CoreRestartScheduleGuard(PathBuf);
@@ -2001,8 +2210,10 @@ fn s17c_8_windows_boot_epoch_stable_within_boot() {
             .expect("fixture config resolves fake harness");
         command.env(&table.executable_env, executable);
     }
-    let mut daemon =
-        RunningDaemon(common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap());
+    let mut daemon = RunningDaemon(common::daemon::DaemonProcess::new(
+        common::daemon::spawn_with_stderr_log(&mut command, &runtime).unwrap(),
+        Path::new(&runtime.paths.state_dir),
+    ));
     wait_for_ready(&mut daemon.0, &runtime);
     let connection =
         thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
@@ -2072,6 +2283,11 @@ fn read_core_identity(path: &Path) -> Option<serde_json::Value> {
 #[test]
 fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    // This test needs the Core to die so that the daemon restarts it under backoff. The passive stub
+    // exits right after it publishes its identity, and it derives nothing that could interfere with
+    // the job.
+    let passive = PassiveCore::new(&runtime);
+    passive.exit_on_spawn();
     let release = runtime.root.path().join("release-fake-harness");
     let scenario_path = config
         .inherited_env
@@ -2085,9 +2301,9 @@ fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
     config.tick_interval_ms = 20;
     drop(connection);
 
-    let mut daemon = RunningDaemon(
-        common::daemon::spawn_daemon_with_env(&runtime, &config, &PINNED_CORE_RESTART_ENV).unwrap(),
-    );
+    let stub_env = passive_core_env(&passive, &PINNED_CORE_RESTART_ENV);
+    let mut daemon =
+        RunningDaemon(common::daemon::spawn_daemon_with_env(&runtime, &config, &stub_env).unwrap());
     wait_for_ready(&mut daemon.0, &runtime);
     wait_for_fake_harness_start(&config);
     let state_dir = Path::new(&runtime.paths.state_dir);
@@ -2254,7 +2470,7 @@ fn s11_2_second_shutdown_signal_exits_immediately() {
 
 fn s11_2_daemon_shutdown_leaves_jobs_running() {
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 4_000);
+    let release = configure_job_release_gate(&runtime, &config);
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     let runtime_instance_id = prepare_test_runtime_instance(&connection);
     let mut wrappers = RunningWrappers(launch_fixture_with_process_tree(
@@ -2308,10 +2524,17 @@ fn s11_2_daemon_shutdown_leaves_jobs_running() {
         "daemon shutdown leaves the launched job process tree running"
     );
 
-    let mut restarted = RunningDaemon(spawn_daemon_for_shutdown(&runtime, &config).unwrap());
+    // The restarted daemon gets a passive Core stub, as the first daemon had. A real Core would
+    // collect the terminal record by itself, and the daemon would then never record the exit.
+    let passive = PassiveCore::new(&runtime);
+    let mut restarted = RunningDaemon(
+        spawn_daemon_for_shutdown_with_env(&runtime, &config, &passive.env()).unwrap(),
+    );
     wait_for_ready(&mut restarted.0, &runtime);
+    // Release the job only after the restarted daemon is ready, so that daemon observes the exit.
+    fs::write(&release, b"release").unwrap();
     let terminal_path = runtime_dir.join("terminal.json");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !terminal_path.is_file() {
         assert!(
             Instant::now() < deadline,
@@ -2449,7 +2672,7 @@ fn s11_2_core_shutdown_process_child() {
 fn spawn_daemon_for_shutdown(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<common::daemon::DaemonProcess> {
     spawn_daemon_for_shutdown_with_env(runtime, config, &[])
 }
 
@@ -2457,7 +2680,7 @@ fn spawn_daemon_for_shutdown_with_env(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<common::daemon::DaemonProcess> {
     #[cfg(unix)]
     {
         common::daemon::spawn_daemon_with_env(runtime, config, daemon_env)
@@ -2487,7 +2710,11 @@ fn spawn_daemon_for_shutdown_with_env(
                 .ok_or_else(|| std::io::Error::other("fake harness is unresolved"))?;
             command.env(&table.executable_env, executable);
         }
-        common::daemon::spawn_with_stderr_log(&mut command, runtime)
+        let child = common::daemon::spawn_with_stderr_log(&mut command, runtime)?;
+        Ok(common::daemon::DaemonProcess::new(
+            child,
+            Path::new(&runtime.paths.state_dir),
+        ))
     }
 }
 

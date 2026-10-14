@@ -728,14 +728,8 @@ fn spawn_daemon_for(
     runtime: &common::TestRuntime,
     config: &thala_daemon::config::DaemonConfig,
 ) -> common::daemon::DaemonProcess {
-    common::daemon::DaemonProcess::new(
-        common::daemon::spawn_daemon_with_env(
-            runtime,
-            config,
-            &common::daemon::FAST_CORE_RESTART_ENV,
-        )
-        .unwrap(),
-    )
+    common::daemon::spawn_daemon_with_env(runtime, config, &common::daemon::FAST_CORE_RESTART_ENV)
+        .unwrap()
 }
 
 /// 等待 daemon 寫入已收取 job 的退出列；daemon 先退出或逾時皆失敗。

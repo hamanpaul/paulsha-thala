@@ -823,6 +823,22 @@ pub fn load_git_operations(
                 ))
             }
         };
+        let operation_candidate = row.23.as_deref().map(CandidateId::from);
+        let ship_candidate = row.9.as_deref().map(ShipCandidateId::from).or_else(|| {
+            if row.1 != "form_ship_candidate" {
+                return None;
+            }
+            let source = operation_candidate.as_ref()?;
+            let target = expected_target.as_ref()?;
+            let strategy = strategy?;
+            // The frozen M1 DDL has an immediate FK from request ship_candidate_id to the
+            // result fact. Reconstruct the deterministic identity from the immutable request
+            // fields while the operation is pending; the result transaction later writes the
+            // ShipCandidate fact and result-side FK together.
+            Some(ShipCandidateId(
+                Digest::of(&(source, target, strategy)).to_string(),
+            ))
+        });
         let result = match row.11.as_deref() {
             None => None,
             Some("succeeded") => {
@@ -944,8 +960,8 @@ pub fn load_git_operations(
             expected_target,
             strategy,
             expected_result,
-            ship_candidate: row.9.map(ShipCandidateId::from),
-            candidate: row.23.map(CandidateId::from),
+            ship_candidate,
+            candidate: operation_candidate,
 
             child_candidate: row.24.map(CandidateId::from),
 
@@ -1225,6 +1241,64 @@ fn count_job_groups(
         }
     }
     Ok((total, by_subscription))
+}
+
+/// Load the latest non-isolated discovery and quota observations without applying expiry. Core
+/// uses the original failure deadlines to schedule the free re-inventory even after status has
+/// projected an expired failure as unknown.
+pub fn load_runtime_agent_observations(
+    connection: &Connection,
+) -> Result<(Vec<DiscoveryRecord>, Vec<SubscriptionAvailability>), StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'agent_capability' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut discoveries = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::AgentCapability { discovered, .. } = snapshot.body {
+            for record in discovered {
+                discoveries.insert(record.harness, record);
+            }
+        }
+    }
+
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'quota' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut quotas = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::Quota(value) = snapshot.body {
+            quotas.insert(
+                (value.subscription.clone(), value.agent_model.clone()),
+                value,
+            );
+        }
+    }
+    Ok((
+        discoveries.into_values().collect(),
+        quotas.into_values().collect(),
+    ))
 }
 
 fn load_runtime_subscriptions(
@@ -1850,6 +1924,22 @@ pub fn load_launched_jobs_without_exit(connection: &Connection) -> Result<Vec<Jo
              AND NOT EXISTS (
                 SELECT 1 FROM process_tree_exits e
                 WHERE e.job_id = jobs.job_id AND e.attempt = jobs.attempt))",
+    )
+}
+
+/// Launched rows that still lack a process-tree exit row, whatever Core's collection state is
+/// (m3-wp10 round 15). An uncollected launched row and a collected terminal row that keeps its runtime
+/// columns both qualify. Unlike `load_launched_jobs_without_exit`, a launched row that already has its
+/// exit row is excluded. The epoch gate uses this set, so a job harvested between two gate passes is
+/// still waited for and gets its row.
+pub fn load_launched_jobs_awaiting_exit(connection: &Connection) -> Result<Vec<Job>, StoreError> {
+    load_jobs_by_state(
+        connection,
+        "((state = 'launched') OR (state = 'terminal' AND terminal_collected = 1))
+         AND runtime_instance_id IS NOT NULL
+         AND NOT EXISTS (
+            SELECT 1 FROM process_tree_exits e
+            WHERE e.job_id = jobs.job_id AND e.attempt = jobs.attempt)",
     )
 }
 

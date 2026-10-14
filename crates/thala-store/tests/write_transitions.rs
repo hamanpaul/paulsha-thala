@@ -3611,6 +3611,7 @@ fn derived_approval_fixture() -> (
             work_diff,
             spec_version: facts.spec.version,
             source_candidate: source.id,
+            ship_candidate_id: None,
         }),
         seq: Seq(122),
     };

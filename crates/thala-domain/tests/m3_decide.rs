@@ -35,19 +35,31 @@ fn s7_decide_supported_mapping_rows() {
         thala_domain::candidate::CandidateIdentity::Git { work_diff, .. } => work_diff.clone(),
         _ => panic!("fixture candidate is a git candidate"),
     };
-    for question in [
-        Question::FinalApproval(ship.id.clone()),
-        Question::ConflictScopeNeedsApproval(ship.id.clone()),
-    ] {
-        assert_eq!(
-            decision_for_answer(&question, &AnswerRecord::Approve, &facts),
-            Ok(DecisionKind::FinalApproval(FinalApproval {
-                work_diff: work_diff.clone(),
-                spec_version: facts.spec.version,
-                source_candidate: candidate.id.clone(),
-            }))
-        );
-    }
+    assert_eq!(
+        decision_for_answer(
+            &Question::FinalApproval(ship.id.clone()),
+            &AnswerRecord::Approve,
+            &facts,
+        ),
+        Ok(DecisionKind::FinalApproval(FinalApproval {
+            work_diff: work_diff.clone(),
+            spec_version: facts.spec.version,
+            source_candidate: candidate.id.clone(),
+            ship_candidate_id: None,
+        }))
+    );
+    assert_eq!(
+        decision_for_answer(
+            &Question::ConflictScopeNeedsApproval {
+                ship_candidate_id: ship.id.clone(),
+                resolution_candidate: candidate.id.clone(),
+            },
+            &AnswerRecord::Approve,
+            &facts,
+        ),
+        Err(AnswerError::AnswerNotApplicable),
+        "conflict-scope approval requires a conflicted ship with an accepted resolution candidate"
+    );
 
     let considered = BTreeSet::from([candidate.id.clone()]);
     assert_eq!(

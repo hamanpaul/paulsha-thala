@@ -1,12 +1,16 @@
 #![allow(dead_code)]
 
+pub mod core_loop;
 pub mod daemon;
 pub mod discovery;
+pub mod harvest;
 pub mod launch;
 pub mod launch_recovery;
 pub mod monitor;
 pub mod skills;
 pub mod worktree;
+pub mod wp10_core;
+pub mod wp10_harvest;
 pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]
@@ -169,7 +173,12 @@ pub fn run_wrapper(
     )?;
     let mut command = wrapper_child_command(launch_path, &launch, config, &config_path)?;
     let wrapper_executable = PathBuf::from(command.get_program());
-    let output = command.output().map_err(|error| {
+    let argv = command
+        .get_args()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut child = command.spawn().map_err(|error| {
         let paths = [
             wrapper_executable.as_path(),
             launch_path,
@@ -189,19 +198,100 @@ pub fn run_wrapper(
             ),
         )
     })?;
-    if !output.status.success() {
-        let captured_stderr = String::from_utf8_lossy(&output.stderr);
-        let wrapper_stderr = fs::read_to_string(runtime_dir.join("wrapper.stderr.log"))
-            .unwrap_or_else(|error| format!("<wrapper stderr unavailable: {error}>"));
-        return Err(io::Error::other(format!(
-            "wrapper child failed with {}\nstdout:\n{}\nstderr:\n{}\nwrapper.stderr.log:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            captured_stderr,
-            wrapper_stderr
+    let status = wait_for_wrapper_child(&mut child, runtime_dir, &argv)?;
+    if !status.success() {
+        return Err(io::Error::other(wrapper_child_report(
+            &format!("wrapper child failed with {status}"),
+            runtime_dir,
+            &argv,
         )));
     }
     thala_daemon::envelope_io::read_json(runtime_dir.join("terminal.json"))
+}
+
+/// A wrapper child that produces no output for this long is stuck; it is killed and reported.
+const WRAPPER_CHILD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard upper bound for one wrapper child, regardless of output.
+const WRAPPER_CHILD_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bytes of each wrapper log kept in failure reports.
+const WRAPPER_LOG_TAIL_BYTES: usize = 4096;
+
+/// Waits for a wrapper child whose stdout and stderr are files in `runtime_dir`. Any growth of
+/// either file counts as progress and extends the stall deadline; the total deadline never extends.
+fn wait_for_wrapper_child(
+    child: &mut Child,
+    runtime_dir: &Path,
+    argv: &str,
+) -> io::Result<std::process::ExitStatus> {
+    let started = Instant::now();
+    let mut last_progress = started;
+    let mut last_lengths = wrapper_log_lengths(runtime_dir);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let lengths = wrapper_log_lengths(runtime_dir);
+        let now = Instant::now();
+        if lengths != last_lengths {
+            last_lengths = lengths;
+            last_progress = now;
+        }
+        let reason = if now.duration_since(last_progress) >= WRAPPER_CHILD_STALL_TIMEOUT {
+            Some(format!(
+                "no output for {}s",
+                WRAPPER_CHILD_STALL_TIMEOUT.as_secs()
+            ))
+        } else if now.duration_since(started) >= WRAPPER_CHILD_TOTAL_TIMEOUT {
+            Some(format!(
+                "exceeded {}s total",
+                WRAPPER_CHILD_TOTAL_TIMEOUT.as_secs()
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let _ = child.kill();
+            let status = child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                wrapper_child_report(
+                    &format!("wrapper child timed out ({reason}); killed, exit {status}"),
+                    runtime_dir,
+                    argv,
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wrapper_log_lengths(runtime_dir: &Path) -> (u64, u64) {
+    let length = |name: &str| {
+        fs::metadata(runtime_dir.join(name))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    };
+    (length("wrapper.stdout.log"), length("wrapper.stderr.log"))
+}
+
+fn log_tail(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let start = bytes.len().saturating_sub(WRAPPER_LOG_TAIL_BYTES);
+            let prefix = if start > 0 { "...(truncated)\n" } else { "" };
+            format!("{prefix}{}", String::from_utf8_lossy(&bytes[start..]))
+        }
+        Err(error) => format!("<unavailable: {error}>"),
+    }
+}
+
+fn wrapper_child_report(headline: &str, runtime_dir: &Path, argv: &str) -> String {
+    format!(
+        "{headline}\nargv: {argv}\nwrapper.stdout.log tail:\n{}\nwrapper.stderr.log tail:\n{}\nwrapper.child.diag.log:\n{}",
+        log_tail(&runtime_dir.join("wrapper.stdout.log")),
+        log_tail(&runtime_dir.join("wrapper.stderr.log")),
+        log_tail(&runtime_dir.join("wrapper.child.diag.log")),
+    )
 }
 
 pub(super) fn wrapper_child_command(
@@ -216,6 +306,10 @@ pub(super) fn wrapper_child_command(
     let runtime_dir = launch_path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "launch path has no parent"))?;
+    let wrapper_stdout = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(runtime_dir.join("wrapper.stdout.log"))?;
     let wrapper_stderr = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -233,9 +327,15 @@ pub(super) fn wrapper_child_command(
             "THALA_WRAPPER_CHILD_SPAWN_NONCE_FINGERPRINT",
             nonce_fingerprint(&launch.nonce),
         )
+        .env(
+            "THALA_WRAPPER_CHILD_PARENT_TEST",
+            std::thread::current().name().unwrap_or("<unnamed thread>"),
+        )
         .env("HOME", &launch.job_home)
         .env("USERPROFILE", &launch.job_home)
         .env("PATH", minimal_system_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(wrapper_stdout))
         .stderr(std::process::Stdio::from(wrapper_stderr));
     add_git_to_command_path(&mut command);
     if launch
@@ -532,6 +632,134 @@ pub fn canonical_path_for_display(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Runs only inside a wrapper child process. Records argv, parent pid, the test that spawned this
+/// child, and any panic into `wrapper.child.diag.log` beside the launch record, so a child that
+/// fails after its parent test has moved on can be traced back to that test.
+fn install_wrapper_child_diagnostics(launch_path: &Path) -> Option<WrapperChildExitMarker> {
+    let runtime_dir = launch_path.parent()?;
+    let exit_marker = WrapperChildExitMarker(wrapper_child_exit_marker_path(
+        runtime_dir,
+        std::process::id(),
+    ));
+    let diag_path = runtime_dir.join("wrapper.child.diag.log");
+    let parent_test = std::env::var("THALA_WRAPPER_CHILD_PARENT_TEST").unwrap_or_default();
+    let argv = std::env::args().collect::<Vec<_>>().join(" ");
+    #[cfg(unix)]
+    let ppid = std::os::unix::process::parent_id().to_string();
+    #[cfg(not(unix))]
+    let ppid = "unavailable".to_owned();
+    let header = format!(
+        "pid={} ppid={ppid} parent_test={parent_test} argv={argv} runtime_dir={}\n",
+        std::process::id(),
+        runtime_dir.display()
+    );
+    let _ = append_file(&diag_path, &header);
+    let previous = std::panic::take_hook();
+    let panic_diag_path = diag_path.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = append_file(
+            &panic_diag_path,
+            &format!("panic in wrapper child: {info}\n"),
+        );
+        previous(info);
+    }));
+    Some(exit_marker)
+}
+
+/// Written when a wrapper child process finishes, including by panic, so the parent can tell that
+/// the child no longer touches the runtime directory.
+struct WrapperChildExitMarker(PathBuf);
+
+impl Drop for WrapperChildExitMarker {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, b"exited\n");
+    }
+}
+
+fn wrapper_child_exit_marker_path(runtime_dir: &Path, child_pid: u32) -> PathBuf {
+    runtime_dir.join(format!("wrapper.child.{child_pid}.exited"))
+}
+
+/// Wrapper children that `TestProcessTree` spawned and handed to the daemon. The daemon keeps
+/// them only as detached `Child` handles, so a test can end while one is still running. Its
+/// `TestRuntime` must then not remove the runtime directory under it.
+struct SpawnedWrapperChild {
+    runtime_dir: PathBuf,
+    exit_marker: PathBuf,
+    parent_test: String,
+}
+
+static SPAWNED_WRAPPER_CHILDREN: std::sync::Mutex<Vec<SpawnedWrapperChild>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Upper bound for how long a finished test waits for its own wrapper children to exit.
+const WRAPPER_CHILD_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn register_spawned_wrapper_child(child: &Child, launch_path: &Path) {
+    let Some(runtime_dir) = launch_path.parent() else {
+        return;
+    };
+    let record = SpawnedWrapperChild {
+        runtime_dir: runtime_dir.to_path_buf(),
+        exit_marker: wrapper_child_exit_marker_path(runtime_dir, child.id()),
+        parent_test: std::thread::current()
+            .name()
+            .unwrap_or("<unnamed thread>")
+            .to_owned(),
+    };
+    SPAWNED_WRAPPER_CHILDREN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(record);
+}
+
+/// Waits, up to a bounded timeout, for wrapper children whose runtime directory lies under `root`
+/// to write their exit marker. Called from `TestRuntime::drop` before the root is removed.
+fn wait_for_spawned_wrapper_children(root: &Path) {
+    let mut pending = {
+        let mut registry = SPAWNED_WRAPPER_CHILDREN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (ours, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *registry)
+            .into_iter()
+            .partition(|record| record.runtime_dir.starts_with(root));
+        *registry = rest;
+        ours
+    };
+    let deadline = Instant::now() + WRAPPER_CHILD_DRAIN_TIMEOUT;
+    loop {
+        pending.retain(|record| !record.exit_marker.exists());
+        if pending.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    for record in &pending {
+        eprintln!(
+            "wrapper child still running after {}s when test runtime {} was dropped (parent test {}; runtime dir {})",
+            WRAPPER_CHILD_DRAIN_TIMEOUT.as_secs(),
+            root.display(),
+            record.parent_test,
+            record.runtime_dir.display()
+        );
+    }
+}
+
+impl Drop for TestRuntime {
+    fn drop(&mut self) {
+        wait_for_spawned_wrapper_children(self.root.path());
+    }
+}
+
+fn append_file(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())
+}
+
 #[test]
 fn ci_wrapper_child_runs_wrapper() {
     let (Some(launch_path), Some(config_path)) = (
@@ -541,6 +769,7 @@ fn ci_wrapper_child_runs_wrapper() {
         return;
     };
     let launch_path = PathBuf::from(launch_path);
+    let _exit_marker = install_wrapper_child_diagnostics(&launch_path);
     let launch: LaunchRecord =
         thala_daemon::envelope_io::read_json(&launch_path).unwrap_or_else(|error| {
             panic!(

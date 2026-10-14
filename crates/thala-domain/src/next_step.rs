@@ -1075,7 +1075,10 @@ pub enum Question {
     },
     ResolveBlocked(BlockedReason),
     FinalApproval(ShipCandidateId),
-    ConflictScopeNeedsApproval(ShipCandidateId),
+    ConflictScopeNeedsApproval {
+        ship_candidate_id: ShipCandidateId,
+        resolution_candidate: CandidateId,
+    },
     RejectOrAdjustAuthorization(crate::git_operation::GitOperationKind),
     JudgmentFallback(JudgmentPoint),
     ApproveChildClaim(ChildName),
@@ -3812,15 +3815,17 @@ fn find_producers_inner(
                 }
             } else {
                 judgments.push(judgment);
-                producers.push(Producer::Ask(Question::ConflictScopeNeedsApproval(
-                    ship.id.clone(),
-                )));
+                producers.push(Producer::Ask(Question::ConflictScopeNeedsApproval {
+                    ship_candidate_id: ship.id.clone(),
+                    resolution_candidate: resolution.id.clone(),
+                }));
             }
         } else {
             judgments.push(judgment);
-            producers.push(Producer::Ask(Question::ConflictScopeNeedsApproval(
-                ship.id.clone(),
-            )));
+            producers.push(Producer::Ask(Question::ConflictScopeNeedsApproval {
+                ship_candidate_id: ship.id.clone(),
+                resolution_candidate: resolution.id.clone(),
+            }));
         }
         return (
             producers,
@@ -7292,7 +7297,10 @@ mod wp5_domain_rule_tests {
         );
         assert!(producers.0.iter().any(|producer| matches!(
             producer,
-            Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
+            Producer::Ask(Question::ConflictScopeNeedsApproval {
+                ship_candidate_id,
+                resolution_candidate,
+            }) if ship_candidate_id == &ship.id && resolution_candidate == &resolution.id
         )), "the accepted conflict builder output must continue to conflict-scope derivation: {:#?}", producers.0);
     }
 
@@ -7342,7 +7350,10 @@ mod wp5_domain_rule_tests {
         copy_review_evidence(&mut facts, &resolution, "r15-review-first");
         facts.candidates.push(resolution.clone());
 
-        let question = Question::ConflictScopeNeedsApproval(ship.id.clone());
+        let question = Question::ConflictScopeNeedsApproval {
+            ship_candidate_id: ship.id.clone(),
+            resolution_candidate: resolution.id.clone(),
+        };
         let approval = crate::decision::decision_for_answer(
             &question,
             &crate::decision::AnswerRecord::Approve,
@@ -7394,7 +7405,7 @@ mod wp5_domain_rule_tests {
         assert!(
             !producers.0.iter().any(|producer| matches!(
                 producer,
-                Producer::Ask(Question::ConflictScopeNeedsApproval(_))
+                Producer::Ask(Question::ConflictScopeNeedsApproval { .. })
             )),
             "the approved conflict-scope question must disappear"
         );
@@ -7408,6 +7419,15 @@ mod wp5_domain_rule_tests {
         );
         copy_review_evidence(&mut facts, &newer_resolution, "r15-review-newer");
         facts.candidates.push(newer_resolution);
+        assert_eq!(
+            crate::decision::decision_for_answer(
+                &question,
+                &crate::decision::AnswerRecord::Approve,
+                &facts,
+            ),
+            Err(crate::decision::AnswerError::AnswerNotApplicable),
+            "an approval request for the earlier resolution must not be rebound to the newer candidate"
+        );
         let reconciled = reconcile_from_facts(&facts);
         let producers = find_producers_inner(
             &facts,
@@ -7420,7 +7440,11 @@ mod wp5_domain_rule_tests {
         assert!(
             producers.0.iter().any(|producer| matches!(
                 producer,
-                Producer::Ask(Question::ConflictScopeNeedsApproval(id)) if id == &ship.id
+                Producer::Ask(Question::ConflictScopeNeedsApproval {
+                    ship_candidate_id,
+                    resolution_candidate,
+                }) if ship_candidate_id == &ship.id
+                    && resolution_candidate == &facts.candidates.last().unwrap().id
             )),
             "a newer resolution invalidates the prior approval and reopens the question: {:#?}",
             producers.0

@@ -13,6 +13,8 @@ permissions:
 
 env:
   PROPTEST_CASES: "512"
+  # Linux runner 曾因 incremental 快取與 test-support 測試執行檔把磁碟吃滿（windows cross-check 時 ENOSPC）。
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   linux:
@@ -177,6 +179,13 @@ jobs:
           cargo test -p thala-daemon --release --no-default-features --lib crash_point::ci_crash_point_compiled_out_without_test_support -- --exact
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_enabled_aborts_child_process -- --exact
           cargo test -p thala-daemon --features test-support --test envelope ci_crash_point_uses_snake_case_wire_name -- --exact
+      - name: free Linux build artifacts before the Windows cross-checks
+        # Linux 測試已跑完；cross-check 用獨立的 target/x86_64-pc-windows-gnu，刪掉 host 的 debug 產物避免 runner 磁碟耗盡。
+        run: |
+          df -h /
+          du -sh target/debug target/no-test-support 2>/dev/null || true
+          rm -rf target/debug target/no-test-support
+          df -h /
       - name: windows cross-check
         run: cargo check --workspace --all-targets --target x86_64-pc-windows-gnu
       - name: daemon test-support Windows cross-check

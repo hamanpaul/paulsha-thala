@@ -478,6 +478,70 @@ fn s11_12_refresh_runs_only_free_commands_without_paid_calls() {
 }
 
 #[test]
+fn s11_12_refresh_refuses_unbuildable_discovery_environment() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let mut config = common::cli::config(&runtime).expect("build injected CLI config");
+    let argv_dir = runtime.root.path().join("refresh-argv");
+    let scenario = serde_json::json!({
+        "paid_call": true,
+        "discovery_log_per_invocation": true,
+        "discovery_log_dir": argv_dir,
+    });
+    common::cli::configure_fake_discovery(&runtime, &mut config, &scenario)
+        .expect("configure isolated fake harnesses");
+    // A toolchain executable that does not exist makes the discovery environment unbuildable.
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        runtime
+            .root
+            .path()
+            .join("missing-toolchain")
+            .join("cargo")
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    let refresh = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"])
+        .expect("run refresh");
+
+    assert_eq!(
+        refresh.status.code(),
+        Some(4),
+        "an unbuildable discovery environment must fail refresh, not report success: {refresh:?}"
+    );
+    let stderr = String::from_utf8_lossy(&refresh.stderr);
+    assert!(stderr.contains("盤點環境不可用"), "stderr: {stderr}");
+    assert!(
+        refresh.stdout.is_empty(),
+        "a refused refresh prints no success output"
+    );
+    assert!(
+        !argv_dir.exists(),
+        "a refused refresh must not run any harness"
+    );
+    let doctor = fs::read_to_string(Path::new(&config.paths.state_dir).join("daemon-doctor.json"))
+        .expect("the refusal is recorded in daemon-doctor.json");
+    assert!(doctor.contains("agent_unavailable"), "doctor: {doctor}");
+    assert!(doctor.contains("盤點環境不可用"), "doctor: {doctor}");
+    let connection = rusqlite::Connection::open_with_flags(
+        common::cli::state_db(&config),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open state read-only");
+    let snapshots: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM snapshots WHERE kind = 'agent_capability'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count agent capability snapshots");
+    assert_eq!(
+        snapshots, 0,
+        "a refused refresh must not persist an empty agent snapshot"
+    );
+}
+
+#[test]
 fn s9_6_1_status_skill_list_equals_directory() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let config = common::cli::config(&runtime).expect("build injected CLI config");

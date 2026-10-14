@@ -150,6 +150,11 @@ enum CliError {
         stage: &'static str,
         detail: String,
     },
+    /// The discovery environment or worker pool could not be built, so no harness was observed.
+    /// `detail` is printed on stderr; the refusal is also recorded as a doctor entry.
+    DiscoveryUnavailable {
+        detail: String,
+    },
 }
 
 impl CliError {
@@ -157,7 +162,7 @@ impl CliError {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) => 3,
-            Self::Store | Self::Io | Self::IoAt { .. } => 4,
+            Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
         }
     }
 
@@ -166,6 +171,7 @@ impl CliError {
             Self::Input(message) | Self::Rejected(message) => message,
             Self::Store => "資料庫操作失敗",
             Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
+            Self::DiscoveryUnavailable { .. } => "盤點環境不可用",
         }
     }
 }
@@ -216,6 +222,9 @@ pub fn run(
             eprintln!("{}", error.message());
             if let CliError::IoAt { stage, detail } = &error {
                 eprintln!("診斷：{stage}：{detail}");
+            }
+            if let CliError::DiscoveryUnavailable { detail } = &error {
+                eprintln!("診斷：盤點環境：{detail}");
             }
             error.exit_code()
         }
@@ -1036,7 +1045,7 @@ fn refresh_agent_snapshots(
         resolved.extend(config.harness_executables.clone());
         resolved
     };
-    let receiver = crate::discovery::queue_discovery(
+    let receiver = match crate::discovery::try_queue_discovery(
         tables.clone(),
         executables,
         config.inherited_env.clone(),
@@ -1044,7 +1053,15 @@ fn refresh_agent_snapshots(
         config.paths.state_dir.clone(),
         config.toolchain_executables.clone(),
         config.discovery_concurrency,
-    );
+    ) {
+        Ok(receiver) => receiver,
+        Err(detail) => {
+            // Refuse before persisting: the previous snapshot stays, and no empty observation is
+            // written in its place. The doctor entry is best effort; the refusal is the error.
+            let _ = record_discovery_unavailable(config, &detail);
+            return Err(CliError::DiscoveryUnavailable { detail });
+        }
+    };
     let expected = tables
         .iter()
         .map(|table| table.harness)
@@ -1061,6 +1078,26 @@ fn refresh_agent_snapshots(
     }
     persist_discovery_snapshots(connection, fresh)?;
     Ok(expected)
+}
+
+/// Append a doctor entry for a refused discovery pass to `daemon-doctor.json`, keeping entries that
+/// are already there. A missing or unreadable file starts from an empty list.
+fn record_discovery_unavailable(config: &DaemonConfig, detail: &str) -> Result<(), CliError> {
+    let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let mut entries = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+        .unwrap_or_default();
+    let entry = DoctorEntry {
+        kind: DoctorKind::AgentUnavailable,
+        claim: None,
+        job: None,
+        detail: format!("盤點環境不可用：{detail}"),
+    };
+    if !entries.contains(&entry) {
+        entries.push(entry);
+    }
+    crate::envelope_io::write_json_atomic(&path, &entries).map_err(|_| CliError::Io)
 }
 
 fn persist_discovery_snapshots(

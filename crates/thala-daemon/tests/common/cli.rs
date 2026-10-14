@@ -124,9 +124,12 @@ pub fn configure_fake_discovery(
 ) -> io::Result<PathBuf> {
     let scenario_path = runtime.write_scenario(scenario)?;
     for harness in ["codex", "claude", "agy"] {
-        config
-            .inherited_env
-            .extend(runtime.fake_harness_env(harness, &scenario_path)?);
+        // Replaces any case-variant spelling on Windows (see `add_fake_harness_environment`): a
+        // leftover `SYSTEMROOT` beside `SystemRoot` makes discovery drop both keys.
+        super::launch::add_fake_harness_environment(
+            config,
+            runtime.fake_harness_env(harness, &scenario_path)?,
+        );
     }
     Ok(scenario_path)
 }

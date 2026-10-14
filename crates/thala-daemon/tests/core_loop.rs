@@ -196,9 +196,19 @@ fn m3_wp7_r11_real_core_opens_existing_core_lock_without_truncating_or_recreatin
         .expect("spawn real Core");
     core.wait_for_runtime_identity()
         .expect("Core publishes identity after locking");
+    // Windows LockFileEx is mandatory: while Core holds core.lock, another handle cannot read its
+    // bytes (os error 33). The length still shows that opening did not truncate the file, and the
+    // content is compared once Core has released the lock.
+    #[cfg(unix)]
     assert_eq!(
         fs::read(&lock_path).expect("read core.lock"),
         b"prepared-by-daemon",
+        "opening core.lock must not truncate it"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        fs::metadata(&lock_path).expect("stat core.lock").len(),
+        b"prepared-by-daemon".len() as u64,
         "opening core.lock must not truncate it"
     );
     #[cfg(unix)]
@@ -209,6 +219,12 @@ fn m3_wp7_r11_real_core_opens_existing_core_lock_without_truncating_or_recreatin
     }
     core.request_stop().expect("stop Core");
     assert!(core.wait().expect("Core shutdown").success());
+    #[cfg(windows)]
+    assert_eq!(
+        fs::read(&lock_path).expect("read core.lock after Core released it"),
+        b"prepared-by-daemon",
+        "opening core.lock must not truncate it"
+    );
 }
 
 /// m3-wp10-r2-rulings: a claim without a plan has no planner stage in its facts. Core still
@@ -588,7 +604,9 @@ fn e7_f_w4_builder_head_commit_creates_branch_ref_and_candidate() {
         .find_map(|(name, commit)| (name == branch).then_some(commit));
     assert!(
         branch_target.is_some(),
-        "Core installs the candidate ref before harvest commit"
+        "Core installs the candidate ref before harvest commit; refs={:?}\n{}",
+        git.for_each_ref("refs/heads/").unwrap_or_default(),
+        core.stderr_diagnostics()
     );
 
     let mut core =
@@ -3083,10 +3101,13 @@ fn wait_for_core_tick_after(path: &Path, previous: Option<SystemTime>) -> System
                 return modified;
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "Core did not publish its next tick"
-        );
+        if Instant::now() >= deadline {
+            // The tick file's own stats separate a stopped Core (tick_unix stale) from a slow tick
+            // (large last_tick_ms) on platforms where this wait times out.
+            let stats =
+                fs::read_to_string(path).unwrap_or_else(|error| format!("<unreadable: {error}>"));
+            panic!("Core did not publish its next tick; core-tick.json={stats}");
+        }
         thread::sleep(Duration::from_millis(1));
     }
 }

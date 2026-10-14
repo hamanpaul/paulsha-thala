@@ -1,1 +1,1546 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::{load_config, resolve_harness_executables, DaemonConfig};
+use clap::{Args, Parser, Subcommand};
+use rusqlite::OptionalExtension;
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
+use thala_domain::authorization::{AgentModel, Authorization};
+use thala_domain::budget::{BudgetOwner, BudgetScope};
+use thala_domain::decision::{decision_for_answer, AnswerRecord, AnswerRequest, DecisionOrigin};
+use thala_domain::ids::{ClaimId, JobId, Seq};
+use thala_domain::job::{
+    InspectOutcome, JobIsolation, JobRef, JobState, LaunchRecord, ProcessTreeRef, RuntimeEnvelope,
+    RuntimeRecord,
+};
+use thala_domain::projection::{
+    DoctorEntry, DoctorKind, DoctorView, MonitorError, MonitorProtocolVersion, MonitorQuery,
+    MonitorReply, MonitorRequest, StatusView, SubmitRecord,
+};
+use thala_domain::resource::SubscriptionAvailability;
+use thala_domain::skill::SkillListSnapshot;
+use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+use thala_domain::workflow::{Workflow, WorkflowKind};
+use thala_store::connection::Connection;
+
+const WORKFLOW_FIXTURES: [(&str, &str); 8] = [
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/classify_children.json"),
+        "efc60c4f54b6b6f9da066eaf5719f35c0796de58b543039b90958ff928b8a760",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/multi_producer_integrate.json"),
+        "9b03b60e1a42e37921acbbf8ee0f811164a77211c93d60f8e0aea54b4361cc0c",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/cross_validation.json"),
+        "d12354a2c95d8f2110b01c6a9b52804cc1bfaa64136231d75848cf607da88847",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/generate_select.json"),
+        "dfca37d7f0abcfa0ad9faea4815fe1b2d09f90b70dd03cc3e05d88fdcb5834fb",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/compare_tournament.json"),
+        "aa423d7cd1cb97758e710476b8b34f81519148195a48e2393ae9de7734bb4419",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/satisfy_until_done.json"),
+        "7e1db61018c74c95892c213e62816edf6f2329c973b5a987e9c6d797bd1130e6",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/nested.json"),
+        "5da3bce93cdd5b0e7470d5a36e0b2ad8641e351f3ee9391cd8b3d5c44324db5f",
+    ),
+    (
+        include_str!("../../thala-domain/tests/fixtures/workflow/chained.json"),
+        "2bc8ee02c50de224ca5552c3e5239cefcf8894294e11e65027e876fdd5f25c5b",
+    ),
+];
+
+#[derive(Debug, Parser)]
+#[command(name = "thala", about = "Thala 工作管理介面")]
+struct Cli {
+    #[arg(long, global = true, value_name = "PATH", help = "設定檔路徑")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    #[command(about = "提交 claim 或修訂 spec／授權")]
+    Submit {
+        #[arg(long, value_name = "PATH", help = "SubmitRecord JSON 檔案")]
+        file: Option<PathBuf>,
+        #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的 spec")]
+        revise_spec: Option<String>,
+        #[arg(long, value_name = "CLAIM", help = "修訂指定 claim 的授權")]
+        revise_authorization: Option<String>,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+    #[command(about = "讀取 status")]
+    Status {
+        #[arg(long, value_name = "CLAIM", help = "只讀取指定 claim")]
+        claim: Option<String>,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+    #[command(about = "回答目前開放的問題")]
+    Decide {
+        #[arg(long, value_name = "CLAIM", help = "claim id")]
+        claim: String,
+        #[arg(long, value_name = "INDEX", help = "status 顯示的問題索引，從 0 起")]
+        question: usize,
+        #[arg(long, value_name = "PATH", help = "AnswerRecord JSON 檔案")]
+        answer: PathBuf,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+    #[command(about = "結案並要求 daemon 取消執行中的 job")]
+    Cancel {
+        #[arg(value_name = "CLAIM")]
+        claim: String,
+        #[arg(long, value_name = "TEXT", help = "結案原因")]
+        reason: String,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+    #[command(about = "檢查持久狀態與本機資源")]
+    Doctor {
+        #[arg(long, value_name = "JOB@ATTEMPT", help = "只重查程序樹，不寫入資料")]
+        confirm_absent: Option<String>,
+        #[arg(long, value_name = "TEXT", help = "重查原因")]
+        reason: Option<String>,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+    #[command(about = "立即更新 agent 或 skill 清單")]
+    Refresh {
+        #[arg(long, help = "更新 agent 觀測")]
+        agents: bool,
+        #[arg(long, help = "更新 skill 清單")]
+        skills: bool,
+        #[command(flatten)]
+        output: OutputOptions,
+    },
+}
+
+#[derive(Debug, Default, Args)]
+struct OutputOptions {
+    #[arg(long, conflicts_with = "text", help = "輸出 JSON（預設）")]
+    json: bool,
+    #[arg(long, conflicts_with = "json", help = "輸出固定文字")]
+    text: bool,
+}
+
+#[derive(Debug)]
+enum CliError {
+    Input(&'static str),
+    Rejected(&'static str),
+    Store,
+    Io,
+    /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
+    /// printed on stderr so a failing run can be diagnosed from its output alone.
+    IoAt {
+        stage: &'static str,
+        detail: String,
+    },
+    /// The discovery environment or worker pool could not be built, so no harness was observed.
+    /// `detail` is printed on stderr; the refusal is also recorded as a doctor entry.
+    DiscoveryUnavailable {
+        detail: String,
+    },
+}
+
+impl CliError {
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Input(_) => 2,
+            Self::Rejected(_) => 3,
+            Self::Store | Self::Io | Self::IoAt { .. } | Self::DiscoveryUnavailable { .. } => 4,
+        }
+    }
+
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Input(message) | Self::Rejected(message) => message,
+            Self::Store => "資料庫操作失敗",
+            Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
+            Self::DiscoveryUnavailable { .. } => "盤點環境不可用",
+        }
+    }
+}
+
+/// Run the CLI with arguments and process environment supplied by the bin main.
+pub fn run(
+    arguments: impl IntoIterator<Item = OsString>,
+    config_from_environment: Option<OsString>,
+    environment: BTreeMap<String, String>,
+) -> u8 {
+    let mut parse_arguments = vec![OsString::from("thala")];
+    parse_arguments.extend(arguments);
+    let cli = match Cli::try_parse_from(parse_arguments) {
+        Ok(cli) => cli,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+            let _ = error.print();
+            return 0;
+        }
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
+            let _ = error.print();
+            return 0;
+        }
+        Err(_) => {
+            eprintln!("參數格式錯誤");
+            return 2;
+        }
+    };
+    let config_path = cli
+        .config
+        .or_else(|| config_from_environment.map(PathBuf::from));
+    let Some(config_path) = config_path else {
+        eprintln!("缺少 --config 或 THALA_CONFIG");
+        return 2;
+    };
+    let config = match load_config(config_path) {
+        Ok(config) if config.validate().is_ok() => config,
+        _ => {
+            eprintln!("設定檔無法讀取或內容無效");
+            return 4;
+        }
+    };
+    match handle_command(&config, cli.command, &environment) {
+        Ok(output) => {
+            println!("{output}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{}", error.message());
+            if let CliError::IoAt { stage, detail } = &error {
+                eprintln!("診斷：{stage}：{detail}");
+            }
+            if let CliError::DiscoveryUnavailable { detail } = &error {
+                eprintln!("診斷：盤點環境：{detail}");
+            }
+            error.exit_code()
+        }
+    }
+}
+
+/// Turn a failed local read or Git query into [`CliError::IoAt`] for the named stage.
+fn io_at<E: std::fmt::Display>(stage: &'static str) -> impl FnOnce(E) -> CliError {
+    move |error| CliError::IoAt {
+        stage,
+        detail: error.to_string(),
+    }
+}
+
+/// Return the identity digests of the eight M1 workflow fixtures embedded in the CLI.
+pub fn built_in_workflow_identities() -> Vec<String> {
+    WORKFLOW_FIXTURES
+        .iter()
+        .map(|(source, _)| {
+            let workflow: Workflow =
+                serde_json::from_str(source).expect("embedded workflow fixture remains valid JSON");
+            serde_json::to_value(workflow.identity())
+                .expect("workflow identity serializes")
+                .as_str()
+                .expect("workflow identity serializes as text")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn handle_command(
+    config: &DaemonConfig,
+    command: Commands,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    match command {
+        Commands::Submit {
+            file,
+            revise_spec,
+            revise_authorization,
+            output,
+        } => submit(config, file, revise_spec, revise_authorization, output.text),
+        Commands::Status { claim, output } => {
+            if let Some(claim) = claim.as_deref() {
+                validate_claim_id(claim)?;
+            }
+            let claim = claim.map(ClaimId::from);
+            let status = status_view(config, claim.as_ref())?;
+            if output.text {
+                Ok(render_status_text(&status))
+            } else {
+                json_output(&status)
+            }
+        }
+        Commands::Decide {
+            claim,
+            question,
+            answer,
+            output,
+        } => decide(config, &claim, question, &answer, output.text),
+        Commands::Cancel {
+            claim,
+            reason,
+            output,
+        } => cancel(config, &claim, &reason, output.text),
+        Commands::Doctor {
+            confirm_absent,
+            reason,
+            output,
+        } => {
+            if let Some(job) = confirm_absent {
+                let reason = reason.ok_or(CliError::Input("confirm-absent 需要 --reason"))?;
+                confirm_absent_job(config, &job, &reason, output.text, environment)
+            } else {
+                if reason.is_some() {
+                    return Err(CliError::Input("--reason 只能搭配 --confirm-absent"));
+                }
+                let mut doctor = doctor_view(config)?;
+                add_live_doctor_counts(config, &mut doctor)?;
+                if output.text {
+                    Ok(render_doctor_text(&doctor))
+                } else {
+                    json_output(&doctor)
+                }
+            }
+        }
+        Commands::Refresh {
+            agents,
+            skills,
+            output,
+        } => {
+            let refresh_agents = agents || !skills;
+            let refresh_skills = skills || !agents;
+            let mut connection =
+                thala_store::connection::open_path(Path::new(&config.paths.state_db))
+                    .map_err(|_| CliError::Store)?;
+            let agent_count = if refresh_agents {
+                refresh_agent_snapshots(config, &mut connection, environment)?
+            } else {
+                0
+            };
+            let skill_count = if refresh_skills {
+                refresh_skill_snapshot(config, &connection)?
+            } else {
+                0
+            };
+            if output.text {
+                Ok(format!(
+                    "已完成刷新：agent 觀測 {agent_count} 筆，skill 清單 {skill_count} 項"
+                ))
+            } else {
+                json_output(&serde_json::json!({
+                    "訊息": "已完成刷新",
+                    "agent數量": agent_count,
+                    "skill數量": skill_count,
+                }))
+            }
+        }
+    }
+}
+
+fn submit(
+    config: &DaemonConfig,
+    file: Option<PathBuf>,
+    revise_spec_claim: Option<String>,
+    revise_authorization_claim: Option<String>,
+    text: bool,
+) -> Result<String, CliError> {
+    let file = file.ok_or(CliError::Input("submit 需要 --file"))?;
+    match (revise_spec_claim, revise_authorization_claim) {
+        (Some(claim), None) => return revise_spec(config, &claim, file, text),
+        (None, Some(claim)) => return revise_authorization(config, &claim, file, text),
+        (Some(_), Some(_)) => {
+            return Err(CliError::Input(
+                "--revise-spec 與 --revise-authorization 不可同時使用",
+            ))
+        }
+        (None, None) => {}
+    }
+    let input = read_json_file(&file)?;
+    let record: SubmitRecord =
+        serde_json::from_value(input).map_err(|_| CliError::Input("SubmitRecord 格式錯誤"))?;
+    validate_claim_id(record.claim.as_ref())?;
+    if record.spec.acceptance_criteria.is_empty() {
+        return Err(CliError::Input("spec 必須至少包含一項驗收標準"));
+    }
+    if thala_domain::projection::validate_submit(&record).is_err()
+        || record.spec.validate().is_err()
+        || record.authorization.validate().is_err()
+        || record.budget.scope != BudgetScope::Claim
+        || !matches!(&record.budget.owner, BudgetOwner::Claim(owner) if owner == &record.claim)
+    {
+        return Err(CliError::Input(
+            "提交資料不符合 claim、spec、授權或 budget 規則",
+        ));
+    }
+    let workflow = built_in_workflow(&record.workflow)?;
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    thala_store::write::submit_claim(&connection, &record, &workflow)
+        .map_err(|_| CliError::Store)?;
+    if text {
+        Ok(format!("已提交 claim：{}", record.claim))
+    } else {
+        json_output(&serde_json::json!({
+            "claim": record.claim,
+            "訊息": "已提交",
+        }))
+    }
+}
+
+fn revise_spec(
+    config: &DaemonConfig,
+    claim: &str,
+    file: PathBuf,
+    text: bool,
+) -> Result<String, CliError> {
+    validate_claim_id(claim)?;
+    let input = read_json_file(&file)?;
+    let spec: thala_domain::spec::Spec =
+        serde_json::from_value(input).map_err(|_| CliError::Input("spec 格式錯誤"))?;
+    if spec.validate().is_err() {
+        return Err(CliError::Input("spec 必須至少包含一項有效的驗收標準"));
+    }
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let current_spec: Option<(String, u32)> = connection
+        .query_row(
+            "SELECT spec_id, spec_version FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL",
+            [claim],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| CliError::Store)?;
+    let Some((spec_id, version)) = current_spec else {
+        return Err(CliError::Rejected("找不到可修訂的 claim"));
+    };
+    if spec.id.as_ref() != spec_id || spec.version <= version {
+        return Err(CliError::Input("修訂 spec 必須沿用 spec id 並提高版本"));
+    }
+    thala_store::write::insert_spec(&connection, &spec).map_err(|_| CliError::Store)?;
+    if text {
+        Ok(format!("已提交 claim {claim} 的 spec 修訂"))
+    } else {
+        json_output(&serde_json::json!({
+            "claim": claim,
+            "spec_version": spec.version,
+            "訊息": "已提交 spec 修訂",
+        }))
+    }
+}
+
+fn revise_authorization(
+    config: &DaemonConfig,
+    claim: &str,
+    file: PathBuf,
+    text: bool,
+) -> Result<String, CliError> {
+    validate_claim_id(claim)?;
+    let input = read_json_file(&file)?;
+    let authorization: Authorization =
+        serde_json::from_value(input).map_err(|_| CliError::Input("授權格式錯誤"))?;
+    authorization
+        .validate()
+        .map_err(|_| CliError::Input("授權含有重複的 agent model"))?;
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let current_version: Option<u32> = connection
+        .query_row(
+            "SELECT max(version) FROM authorization WHERE claim_id = ?1",
+            [claim],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| CliError::Store)?
+        .flatten();
+    let Some(current_version) = current_version else {
+        return Err(CliError::Rejected("找不到可修訂的 claim"));
+    };
+    if authorization.version <= current_version {
+        return Err(CliError::Input("修訂授權必須提高版本"));
+    }
+    thala_store::write::insert_authorization_version(
+        &connection,
+        &ClaimId::from(claim),
+        authorization.version,
+        &authorization,
+    )
+    .map_err(|_| CliError::Store)?;
+    if text {
+        Ok(format!("已提交 claim {claim} 的授權修訂"))
+    } else {
+        json_output(&serde_json::json!({
+            "claim": claim,
+            "authorization_version": authorization.version,
+            "訊息": "已提交授權修訂",
+        }))
+    }
+}
+
+fn built_in_workflow(kind: &WorkflowKind) -> Result<Workflow, CliError> {
+    let workflows = embedded_workflows()?;
+    workflows
+        .into_iter()
+        .find(|workflow| &workflow.kind == kind)
+        .ok_or(CliError::Input("找不到對應的內建 workflow"))
+}
+
+fn embedded_workflows() -> Result<Vec<Workflow>, CliError> {
+    WORKFLOW_FIXTURES
+        .iter()
+        .map(|(source, expected)| {
+            let workflow: Workflow = serde_json::from_str(source).map_err(|_| CliError::Store)?;
+            if workflow.validate().is_err() {
+                return Err(CliError::Store);
+            }
+            let identity =
+                serde_json::to_value(workflow.identity()).map_err(|_| CliError::Store)?;
+            if identity.as_str() != Some(*expected) {
+                return Err(CliError::Store);
+            }
+            Ok(workflow)
+        })
+        .collect()
+}
+
+fn decide(
+    config: &DaemonConfig,
+    claim: &str,
+    question_index: usize,
+    answer_path: &Path,
+    text: bool,
+) -> Result<String, CliError> {
+    validate_claim_id(claim)?;
+    let input = read_json_file(answer_path)?;
+    let answer: AnswerRecord =
+        serde_json::from_value(input).map_err(|_| CliError::Input("AnswerRecord 格式錯誤"))?;
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let claim = ClaimId::from(claim);
+    let view = thala_store::facts::load_derived_view(&connection, &claim)
+        .map_err(|_| CliError::Store)?
+        .ok_or(CliError::Rejected("目前沒有可回答的問題"))?;
+    let question = view
+        .questions
+        .get(question_index)
+        .cloned()
+        .ok_or(CliError::Rejected("問題索引不存在或已失效"))?;
+    let facts =
+        thala_store::facts::load_claim_facts(&connection, &claim).map_err(|_| CliError::Store)?;
+    if decision_for_answer(&question, &answer, &facts).is_err() {
+        return Err(CliError::Rejected("目前狀態不接受此回答"));
+    }
+    let request_id = thala_store::write::request_answer(
+        &connection,
+        &AnswerRequest {
+            claim: claim.clone(),
+            question,
+            answer,
+            origin: DecisionOrigin::MainAgentCli,
+        },
+    )
+    .map_err(|_| CliError::Store)?;
+    if text {
+        Ok(format!("回答要求 {request_id} 已送出，待 Core 處理"))
+    } else {
+        json_output(&serde_json::json!({
+            "request_id": request_id,
+            "訊息": "待處理",
+        }))
+    }
+}
+
+fn cancel(
+    config: &DaemonConfig,
+    claim: &str,
+    reason: &str,
+    text: bool,
+) -> Result<String, CliError> {
+    validate_claim_id(claim)?;
+    if reason.trim().is_empty() {
+        return Err(CliError::Input("cancel 需要非空的結案原因"));
+    }
+    let connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let is_open: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claims WHERE claim_id = ?1 AND closure_kind IS NULL)",
+            [claim],
+            |row| row.get(0),
+        )
+        .map_err(|_| CliError::Store)?;
+    if !is_open {
+        return Err(CliError::Rejected("找不到尚未結案的 claim"));
+    }
+    let now = i64::try_from(unix_now()).map_err(|_| CliError::Store)?;
+    let retention = i64::try_from(config.retention_secs).map_err(|_| CliError::Store)?;
+    thala_store::write::cancel_claim(&connection, &ClaimId::from(claim), reason, now, retention)
+        .map_err(|_| CliError::Store)?;
+    if text {
+        Ok(format!("已結案 claim：{claim}；daemon 將處理取消要求"))
+    } else {
+        json_output(&serde_json::json!({
+            "claim": claim,
+            "訊息": "已結案，取消要求已寫入",
+        }))
+    }
+}
+
+fn status_view(config: &DaemonConfig, claim: Option<&ClaimId>) -> Result<StatusView, CliError> {
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::Status {
+            claim: claim.cloned(),
+        },
+    };
+    match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(MonitorReply::Status(view)) => Ok(view),
+        Ok(MonitorReply::Error(MonitorError::NotFound)) => {
+            Err(CliError::Rejected("找不到指定 claim 或 status"))
+        }
+        Ok(MonitorReply::Error(_)) | Err(_) => status_fallback(config, claim),
+        Ok(_) => status_fallback(config, claim),
+    }
+}
+
+fn status_fallback(
+    config: &DaemonConfig,
+    requested_claim: Option<&ClaimId>,
+) -> Result<StatusView, CliError> {
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let request = MonitorQuery::Status {
+        claim: requested_claim.cloned(),
+    };
+    match crate::monitor::server::query(
+        &connection,
+        &request,
+        Path::new(&config.paths.state_dir),
+        Path::new(&config.paths.runtime_root),
+    ) {
+        MonitorReply::Status(mut status) => {
+            status.degraded = true;
+            Ok(status)
+        }
+        MonitorReply::Error(MonitorError::NotFound) => {
+            Err(CliError::Rejected("找不到指定 claim 的 status"))
+        }
+        _ => Err(CliError::Store),
+    }
+}
+
+fn doctor_view(config: &DaemonConfig) -> Result<DoctorView, CliError> {
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::Doctor,
+    };
+    match crate::monitor::client::request(&config.paths.monitor_endpoint, &request) {
+        Ok(MonitorReply::Doctor(view)) => Ok(view),
+        _ => {
+            let connection =
+                thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+                    .map_err(|_| CliError::Store)?;
+            match crate::monitor::server::query(
+                &connection,
+                &MonitorQuery::Doctor,
+                Path::new(&config.paths.state_dir),
+                Path::new(&config.paths.runtime_root),
+            ) {
+                MonitorReply::Doctor(view) => Ok(view),
+                _ => Err(CliError::Store),
+            }
+        }
+    }
+}
+
+fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Result<(), CliError> {
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let mut registered_paths = BTreeSet::new();
+    let mut registered_branches = BTreeSet::new();
+    {
+        let mut statement = connection
+            .prepare("SELECT path, branch FROM worktrees WHERE deleted_seq IS NULL")
+            .map_err(|_| CliError::Store)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|_| CliError::Store)?;
+        for row in rows {
+            let (path, branch) = row.map_err(|_| CliError::Store)?;
+            registered_paths.insert(path_key(&canonical_or_original(Path::new(&path))));
+            if let Some(branch) = branch {
+                registered_branches.insert(branch);
+            }
+        }
+    }
+    let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(io_at("打開 Git 倉庫"))?;
+    let root = Path::new(&config.paths.worktree_root);
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let main_checkout = Path::new(&config.repo_dir)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&config.repo_dir));
+    let main_git_metadata = canonical_or_original(&main_checkout.join(".git"));
+    let mut live_worktrees = BTreeSet::new();
+    for record in git.worktree_list().map_err(io_at("列出 worktree"))? {
+        let path = PathBuf::from(record.path);
+        let canonical = canonical_or_original(&path);
+        if canonical != main_checkout
+            && !path_is_within(&main_checkout, &canonical)
+            && !path_is_within(&canonical, &main_git_metadata)
+            && canonical.is_dir()
+            && path_is_within(&canonical, &canonical_root)
+        {
+            live_worktrees.insert(path_key(&canonical));
+        }
+    }
+    scan_worktree_directories(
+        root,
+        &canonical_root,
+        &main_checkout,
+        &main_git_metadata,
+        &mut live_worktrees,
+    )?;
+    let orphan_worktrees = live_worktrees
+        .iter()
+        .filter(|path| !registered_paths.contains(*path))
+        .count();
+    let local_branches = git
+        .local_branches("thala/")
+        .map_err(io_at("列出 thala 本地分支"))?;
+    let residual_branches = local_branches
+        .iter()
+        .filter(|branch| !registered_branches.contains(branch.as_ref()))
+        .count();
+    doctor.orphan_worktrees = u32::try_from(orphan_worktrees).unwrap_or(u32::MAX);
+    doctor.residual_local_branches = u32::try_from(residual_branches).unwrap_or(u32::MAX);
+    if doctor.orphan_worktrees > 0
+        && !doctor
+            .entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::WorktreeIsolated)
+    {
+        doctor.entries.push(DoctorEntry {
+            kind: DoctorKind::WorktreeIsolated,
+            claim: None,
+            job: None,
+            detail: "worktree_root 下有未登記目錄".into(),
+        });
+    }
+    if doctor.residual_local_branches > 0
+        && !doctor
+            .entries
+            .iter()
+            .any(|entry| entry.kind == DoctorKind::LocalBranchResidual)
+    {
+        doctor.entries.push(DoctorEntry {
+            kind: DoctorKind::LocalBranchResidual,
+            claim: None,
+            job: None,
+            detail: "存在未登記的 thala 本地分支".into(),
+        });
+    }
+    Ok(())
+}
+
+fn scan_worktree_directories(
+    root: &Path,
+    canonical_root: &Path,
+    main_checkout: &Path,
+    main_git_metadata: &Path,
+    live_worktrees: &mut BTreeSet<String>,
+) -> Result<(), CliError> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    if path_is_within(canonical_root, main_git_metadata) {
+        return Ok(());
+    }
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let canonical_directory = canonical_or_original(&directory);
+        if !path_is_within(&canonical_directory, canonical_root)
+            || canonical_directory == main_checkout
+            || path_is_within(&canonical_directory, main_git_metadata)
+        {
+            continue;
+        }
+        let entries = fs::read_dir(&directory).map_err(io_at("讀取 worktree_root"))?;
+        for entry in entries {
+            let entry = entry.map_err(io_at("讀取 worktree_root 項目"))?;
+            let kind = entry.file_type().map_err(io_at("讀取項目類型"))?;
+            if kind.is_symlink() || !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let canonical = canonical_or_original(&path);
+            if !path_is_within(&canonical, canonical_root)
+                || canonical == main_checkout
+                || path_is_within(&canonical, main_git_metadata)
+            {
+                continue;
+            }
+            if path.join(".git").exists() && !path_is_within(main_checkout, &canonical) {
+                live_worktrees.insert(path_key(&canonical));
+                continue;
+            }
+            pending.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn canonical_or_original(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn path_key(path: &Path) -> String {
+    let value = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        value.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        value
+    }
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let path = path_key(path);
+    let root = path_key(root);
+    path == root
+        || path
+            .strip_prefix(&root)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn confirm_absent_job(
+    config: &DaemonConfig,
+    value: &str,
+    reason: &str,
+    text: bool,
+    environment: &BTreeMap<String, String>,
+) -> Result<String, CliError> {
+    #[cfg(not(feature = "test-support"))]
+    let _ = environment;
+    if reason.trim().is_empty() {
+        return Err(CliError::Input("confirm-absent 需要非空的 --reason"));
+    }
+    let (job, attempt) = value
+        .rsplit_once('@')
+        .ok_or(CliError::Input("job ref 格式必須是 job@attempt"))?;
+    validate_claim_id(job)?;
+    let attempt = attempt
+        .parse::<u32>()
+        .map_err(|_| CliError::Input("job attempt 格式錯誤"))?;
+    let reference = JobRef {
+        job: JobId::from(job),
+        attempt,
+    };
+    let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+        .map_err(|_| CliError::Store)?;
+    let claim: Option<String> = connection
+        .query_row(
+            "SELECT claim_id FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![reference.job.as_ref(), reference.attempt],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| CliError::Store)?;
+    let Some(claim) = claim else {
+        return Err(CliError::Rejected("找不到指定 job"));
+    };
+    let stored_job = thala_store::facts::load_jobs(&connection, &ClaimId::from(claim))
+        .map_err(|_| CliError::Store)?
+        .into_iter()
+        .find(|stored| stored.r#ref == reference)
+        .ok_or(CliError::Rejected("找不到指定 job"))?;
+    let runtime_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", reference.job, reference.attempt))
+        .join("runtime.json");
+    let launch_path = runtime_path
+        .parent()
+        .ok_or(CliError::Rejected("runtime 路徑無效"))?
+        .join("launch.json");
+    let launch = fs::read(&launch_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LaunchRecord>(&bytes).ok())
+        .filter(|launch| launch.job == reference);
+    let runtime = match fs::read(&runtime_path) {
+        Ok(bytes) => {
+            let runtime: RuntimeRecord = serde_json::from_slice(&bytes)
+                .map_err(|_| CliError::Rejected("runtime 無法判定"))?;
+            if runtime.job != reference {
+                return Err(CliError::Rejected("runtime 身分不符"));
+            }
+            Some(runtime)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(CliError::Rejected("runtime 無法讀取")),
+    };
+    let runtime = if let Some(runtime) = runtime {
+        runtime
+    } else {
+        if matches!(stored_job.state, JobState::Ready) {
+            let launch = launch.ok_or(CliError::Rejected("找不到可重查的 launch"))?;
+            #[cfg(feature = "test-support")]
+            let nonce_scan = if environment
+                .get("THALA_TEST_CONFIRM_ABSENT_SCAN")
+                .map(String::as_str)
+                == Some("unreadable")
+            {
+                None
+            } else {
+                crate::platform::ProcessTreePort::nonce_process_exists(
+                    &process_tree_port(config),
+                    &launch.nonce,
+                    &launch,
+                )
+            };
+            #[cfg(not(feature = "test-support"))]
+            let nonce_scan = crate::platform::ProcessTreePort::nonce_process_exists(
+                &process_tree_port(config),
+                &launch.nonce,
+                &launch,
+            );
+            return match nonce_scan {
+                Some(false) => confirm_absent_message(&reference, reason, text),
+                Some(true) | None => Err(CliError::Rejected("程序仍存活或無法判定")),
+            };
+        }
+        let Some(envelope) = stored_job.last_runtime_envelope.clone() else {
+            return Err(CliError::Rejected("找不到可重查的 runtime"));
+        };
+        runtime_record_from_envelope(
+            &stored_job.agent_model,
+            &reference,
+            envelope,
+            launch.as_ref(),
+        )
+    };
+    #[cfg(feature = "test-support")]
+    let facts = if environment
+        .get("THALA_TEST_CONFIRM_ABSENT_SCAN")
+        .map(String::as_str)
+        == Some("unreadable")
+    {
+        thala_domain::job::ProcessFacts {
+            readable: false,
+            leader_present: false,
+            leader_start_time_matches: None,
+            nonce_matches: None,
+            tree_member_count: None,
+        }
+    } else {
+        crate::platform::ProcessTreePort::probe(&process_tree_port(config), &runtime)
+    };
+    #[cfg(not(feature = "test-support"))]
+    let facts = crate::platform::ProcessTreePort::probe(&process_tree_port(config), &runtime);
+    if thala_domain::job::inspect_outcome(&facts) != InspectOutcome::Exited {
+        return Err(CliError::Rejected("程序樹仍存活或無法判定"));
+    }
+    confirm_absent_message(&reference, reason, text)
+}
+
+fn runtime_record_from_envelope(
+    agent_model: &thala_domain::authorization::AgentModel,
+    job: &JobRef,
+    envelope: RuntimeEnvelope,
+    launch: Option<&LaunchRecord>,
+) -> RuntimeRecord {
+    #[cfg(unix)]
+    let process_tree = ProcessTreeRef::ProcessGroup {
+        pgid: envelope.process_group_id,
+    };
+    #[cfg(windows)]
+    let process_tree = ProcessTreeRef::JobObject {
+        name: windows_job_name(job, &envelope),
+    };
+    let isolation = launch.map_or(JobIsolation::UidSeparated, |launch| launch.isolation);
+    RuntimeRecord {
+        format_version: 1,
+        job: job.clone(),
+        envelope,
+        resolved_agent_model: agent_model.clone(),
+        process_tree,
+        isolation,
+        launched_unix: 0,
+    }
+}
+
+#[cfg(windows)]
+fn windows_job_name(job: &JobRef, envelope: &RuntimeEnvelope) -> String {
+    let safe = |value: &str| {
+        value
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+    };
+    format!(
+        r"Local\thala-{}-{}-{}",
+        safe(&envelope.runtime_instance_id),
+        safe(&format!("{}@{}", job.job, job.attempt)),
+        safe(&envelope.nonce)
+    )
+}
+
+fn confirm_absent_message(job: &JobRef, reason: &str, text: bool) -> Result<String, CliError> {
+    if text {
+        Ok(format!(
+            "已確認程序樹退出：{}@{}（原因：{reason}；daemon 將於下一輪處理）",
+            job.job, job.attempt
+        ))
+    } else {
+        json_output(&serde_json::json!({
+            "job": format!("{}@{}", job.job, job.attempt),
+            "reason": reason,
+            "訊息": "已確認程序樹退出，daemon 將於下一輪處理",
+        }))
+    }
+}
+
+#[cfg(unix)]
+fn process_tree_port(config: &DaemonConfig) -> impl crate::platform::ProcessTreePort {
+    crate::platform::unix::process_tree_port(config.inherited_env.clone())
+}
+
+#[cfg(windows)]
+fn process_tree_port(config: &DaemonConfig) -> impl crate::platform::ProcessTreePort {
+    crate::platform::windows::process_tree_port(config.inherited_env.clone())
+}
+
+fn refresh_agent_snapshots(
+    config: &DaemonConfig,
+    connection: &mut Connection,
+    environment: &BTreeMap<String, String>,
+) -> Result<usize, CliError> {
+    let tables = config.harness_tables.clone();
+    if tables.is_empty() {
+        return Err(CliError::Input("設定檔沒有 agent command table"));
+    }
+    let executables = if tables
+        .iter()
+        .all(|table| config.harness_executables.contains_key(&table.harness))
+    {
+        config.harness_executables.clone()
+    } else {
+        let mut resolved =
+            resolve_harness_executables(&tables, environment).map_err(|_| CliError::Io)?;
+        resolved.extend(config.harness_executables.clone());
+        resolved
+    };
+    let receiver = match crate::discovery::try_queue_discovery(
+        tables.clone(),
+        executables,
+        config.inherited_env.clone(),
+        config.paths.credential_source_home.clone(),
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    ) {
+        Ok(receiver) => receiver,
+        Err(detail) => {
+            // Refuse before persisting: the previous snapshot stays, and no empty observation is
+            // written in its place. The doctor entry is best effort; the refusal is the error.
+            let _ = record_discovery_unavailable(config, &detail);
+            return Err(CliError::DiscoveryUnavailable { detail });
+        }
+    };
+    let expected = tables
+        .iter()
+        .map(|table| table.harness)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut fresh = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
+    while fresh.len() < expected {
+        match receiver.recv() {
+            Ok(record) => {
+                fresh.insert(record.harness, record);
+            }
+            Err(_) => return Err(CliError::Io),
+        }
+    }
+    persist_discovery_snapshots(connection, fresh)?;
+    Ok(expected)
+}
+
+/// Append a doctor entry for a refused discovery pass to `daemon-doctor.json`, keeping entries that
+/// are already there. A missing or unreadable file starts from an empty list.
+fn record_discovery_unavailable(config: &DaemonConfig, detail: &str) -> Result<(), CliError> {
+    let path = Path::new(&config.paths.state_dir).join("daemon-doctor.json");
+    let mut entries = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+        .unwrap_or_default();
+    let entry = DoctorEntry {
+        kind: DoctorKind::AgentUnavailable,
+        claim: None,
+        job: None,
+        detail: format!("盤點環境不可用：{detail}"),
+    };
+    if !entries.contains(&entry) {
+        entries.push(entry);
+    }
+    crate::envelope_io::write_json_atomic(&path, &entries).map_err(|_| CliError::Io)
+}
+
+fn persist_discovery_snapshots(
+    connection: &Connection,
+    fresh: BTreeMap<HarnessKind, DiscoveryRecord>,
+) -> Result<(), CliError> {
+    let now = unix_now();
+    let previous = latest_discoveries(connection)?;
+    let merged = fresh
+        .into_iter()
+        .map(|(harness, record)| {
+            (
+                harness,
+                thala_domain::agent::merge_discovery(previous.get(&harness), record, now),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let records = merged.values().cloned().collect::<Vec<_>>();
+    let available = records
+        .iter()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record.available_models.iter().map(|model| AgentModel {
+                harness: harness_name(record.harness).to_owned(),
+                model: model.clone(),
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    thala_store::write::insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered: records,
+        },
+        now,
+    )
+    .map_err(|_| CliError::Store)?;
+
+    for mut quota in latest_quotas(connection)?.into_values() {
+        let Some(harness) = parse_harness(&quota.agent_model.harness) else {
+            continue;
+        };
+        let Some(discovery) = merged.get(&harness) else {
+            continue;
+        };
+        if let Some(updated) = thala_domain::agent::merge_quota_observation(
+            Some(&quota),
+            Some(quota.clone()),
+            discovery,
+            now,
+        ) {
+            quota = updated;
+            thala_store::write::insert_snapshot_if_changed(
+                connection,
+                SnapshotKind::Quota,
+                SnapshotBody::Quota(quota),
+                now,
+            )
+            .map_err(|_| CliError::Store)?;
+        }
+    }
+    Ok(())
+}
+
+fn latest_discoveries(
+    connection: &Connection,
+) -> Result<BTreeMap<HarnessKind, DiscoveryRecord>, CliError> {
+    let id = connection
+        .query_row(
+            "SELECT s.snapshot_id FROM snapshots s WHERE s.kind = 'agent_capability'
+             AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+             ORDER BY s.observed_seq DESC, s.snapshot_id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| CliError::Store)?;
+    let Some(id) = id else {
+        return Ok(BTreeMap::new());
+    };
+    let snapshot =
+        thala_store::facts::load_snapshot(connection, &thala_domain::ids::SnapshotId::from(id))
+            .map_err(|_| CliError::Store)?;
+    match snapshot.body {
+        SnapshotBody::AgentCapability { discovered, .. } => Ok(discovered
+            .into_iter()
+            .map(|record| (record.harness, record))
+            .collect()),
+        _ => Err(CliError::Store),
+    }
+}
+
+fn latest_quotas(
+    connection: &Connection,
+) -> Result<BTreeMap<(String, AgentModel), SubscriptionAvailability>, CliError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT s.snapshot_id FROM snapshots s WHERE s.kind = 'quota'
+             AND NOT EXISTS (SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id)
+             ORDER BY s.observed_seq, s.snapshot_id",
+        )
+        .map_err(|_| CliError::Store)?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|_| CliError::Store)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CliError::Store)?;
+    let mut quotas = BTreeMap::new();
+    for id in ids {
+        let snapshot =
+            thala_store::facts::load_snapshot(connection, &thala_domain::ids::SnapshotId::from(id))
+                .map_err(|_| CliError::Store)?;
+        if let SnapshotBody::Quota(quota) = snapshot.body {
+            quotas.insert(
+                (quota.subscription.clone(), quota.agent_model.clone()),
+                quota,
+            );
+        }
+    }
+    Ok(quotas)
+}
+
+fn refresh_skill_snapshot(
+    config: &DaemonConfig,
+    connection: &Connection,
+) -> Result<usize, CliError> {
+    let next: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| CliError::Store)?;
+    let next = u64::try_from(next).map_err(|_| CliError::Store)?;
+    let snapshot: SkillListSnapshot = crate::skills::scan_skill_root(
+        Path::new(&config.paths.skills_root),
+        Path::new(&config.paths.skill_cache_root),
+        Seq(next),
+    )
+    .map_err(|_| CliError::Io)?;
+    let count = snapshot.entries.len();
+    thala_store::write::insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::SkillList,
+        SnapshotBody::SkillList(snapshot),
+        unix_now(),
+    )
+    .map_err(|_| CliError::Store)?;
+    Ok(count)
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+    }
+}
+
+fn parse_harness(value: &str) -> Option<HarnessKind> {
+    match value {
+        "codex" => Some(HarnessKind::Codex),
+        "claude" => Some(HarnessKind::Claude),
+        "agy" => Some(HarnessKind::Agy),
+        _ => None,
+    }
+}
+
+fn render_status_text(status: &StatusView) -> String {
+    let mut lines = vec!["工作狀態".to_owned()];
+    if status.degraded {
+        lines.push("monitor 暫不可用，已降級讀取唯讀快照".to_owned());
+    }
+    for claim in &status.claims {
+        lines.push(format!(
+            "claim {}：{}，{}",
+            claim.claim,
+            if claim.closed {
+                "已結案"
+            } else {
+                "進行中"
+            },
+            if claim.view_stale {
+                "投影可能較舊"
+            } else {
+                "投影已更新"
+            },
+        ));
+        if claim.rendered.actions.is_empty() {
+            lines.push("  下一步：尚無".to_owned());
+        } else {
+            for action in &claim.rendered.actions {
+                lines.push(format!("  下一步：{action}"));
+            }
+        }
+        lines.push(format!("  執行中的 job：{}", claim.running_jobs.len()));
+        lines.push(format!("  等待啟動的 job：{}", claim.pending_launch.len()));
+        lines.push(format!("  待處理回答：{}", claim.pending_answers));
+        for outcome in &claim.recent_answer_outcomes {
+            lines.push(format!("  最近回答：{}", answer_outcome_label(outcome)));
+        }
+        for (job, refusals) in &claim.launch_refusals {
+            let reasons = refusals
+                .iter()
+                .map(|refusal| launch_refusal_label(*refusal))
+                .collect::<Vec<_>>()
+                .join("、");
+            lines.push(format!(
+                "  job {}@{} 拒絕啟動：{reasons}",
+                job.job, job.attempt
+            ));
+        }
+    }
+    for agent in &status.runtime.agents {
+        let freshness = agent
+            .observed_unix
+            .map_or_else(|| "尚未觀測".to_owned(), age_label);
+        lines.push(format!(
+            "agent {}/{}：{}，{}，{}",
+            agent.agent_model.harness,
+            agent.agent_model.model,
+            agent.label,
+            if agent.verified {
+                "已驗證"
+            } else {
+                "未驗證"
+            },
+            freshness,
+        ));
+    }
+    match &status.runtime.skills {
+        Some(skills) => {
+            let freshness = skills
+                .scanned_unix
+                .map_or_else(|| "尚未盤點".to_owned(), age_label);
+            lines.push(format!(
+                "skill 清單：有效 {} 項、無效 {} 項，{}；清單摘要：{}",
+                skills.valid.len(),
+                skills.invalid.len(),
+                freshness,
+                skills.list_digest,
+            ));
+            for (name, digest) in &skills.valid {
+                lines.push(format!("  有效 skill：{name}，內容摘要：{digest}"));
+            }
+            for (name, reason) in &skills.invalid {
+                lines.push(format!("  無效 skill：{name}，原因：{reason}"));
+            }
+        }
+        None => lines.push("skill 清單：尚未盤點".to_owned()),
+    }
+    lines.push(format!(
+        "信任等級：{}",
+        match status.runtime.isolation {
+            Some(JobIsolation::UidSeparated) => "UID 分離",
+            Some(JobIsolation::SameUidOptIn) => "同 UID（已明確授權）",
+            None => "未知",
+        }
+    ));
+    if let Some(instance) = &status.runtime.runtime_instance_id {
+        lines.push(format!("執行個體：{instance}"));
+    }
+    if let Some(tick) = &status.runtime.tick {
+        lines.push(format!(
+            "Core 循環：最近 {} 毫秒，開啟 claim {} 個，執行中 job {} 個",
+            tick.last_tick_ms, tick.open_claims, tick.live_jobs
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_doctor_text(doctor: &DoctorView) -> String {
+    let mut lines = vec![
+        "系統診斷".to_owned(),
+        format!("孤兒 worktree：{}", doctor.orphan_worktrees),
+        format!("殘留本地分支：{}", doctor.residual_local_branches),
+        format!("暫存 ref：{}", doctor.temporary_refs),
+        format!("candidate ref：{}", doctor.candidate_refs),
+    ];
+    for entry in &doctor.entries {
+        let mut line = format!("- {}", doctor_kind_label(entry.kind));
+        if let Some(claim) = &entry.claim {
+            line.push_str(&format!("，claim {claim}"));
+        }
+        if let Some(job) = &entry.job {
+            line.push_str(&format!("，job {}@{}", job.job, job.attempt));
+        }
+        line.push_str(&format!("，說明：{}", doctor_detail_text(&entry.detail)));
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn launch_refusal_label(refusal: thala_domain::job::LaunchRefusal) -> &'static str {
+    match refusal {
+        thala_domain::job::LaunchRefusal::JobNotCurrent => "job 已非目前版本",
+        thala_domain::job::LaunchRefusal::AuthorizationDoesNotApply => "授權不適用",
+        thala_domain::job::LaunchRefusal::AgentModelIneligible => "agent 或模型不符合條件",
+        thala_domain::job::LaunchRefusal::ReservationInvalid => "預留額度無效",
+        thala_domain::job::LaunchRefusal::PinnedSnapshotMissing => "缺少綁定的 snapshot",
+    }
+}
+
+fn doctor_detail_text(detail: &str) -> String {
+    match detail {
+        "Launched job process tree cannot be determined safely" => {
+            "無法安全判定已啟動 job 的程序樹狀態".to_owned()
+        }
+        "Core exceeded the restart limit" => "Core 重新啟動次數已達上限".to_owned(),
+        "terminal appeared without a matching runtime record after timeout" => {
+            "等待逾時後出現 terminal，但找不到相符的 runtime 紀錄".to_owned()
+        }
+        "Ready launch preparation has no safely adoptable runtime" => {
+            "Ready job 的啟動準備沒有可安全接管的 runtime".to_owned()
+        }
+        "Ready launch preparation produced an inconsistent rediscovery state" => {
+            "Ready job 的啟動準備產生不一致的重新盤點狀態".to_owned()
+        }
+        "gitlink baseline unavailable" => "無法建立含 gitlink 的基準".to_owned(),
+        _ => detail.to_owned(),
+    }
+}
+
+fn doctor_kind_label(kind: DoctorKind) -> &'static str {
+    match kind {
+        DoctorKind::SkillInvalid => "skill 無效",
+        DoctorKind::AgentUnavailable => "agent 不可用",
+        DoctorKind::WorktreeKept => "worktree 保留",
+        DoctorKind::WorktreeIsolated => "worktree 已隔離",
+        DoctorKind::WorktreeCleanupFailed => "worktree 清理失敗",
+        DoctorKind::WorktreeAddFailed => "worktree 建立失敗",
+        DoctorKind::LocalBranchResidual => "殘留本地分支",
+        DoctorKind::TemporaryRefResidual => "殘留暫存 ref",
+        DoctorKind::CandidateRefCount => "candidate ref 數量",
+        DoctorKind::UidSeparationUnavailable => "多 UID 分離未啟用",
+        DoctorKind::CredentialNotCopied => "憑證未複製",
+        DoctorKind::SharedArtifactDir => "共用產物目錄",
+        DoctorKind::JobUndetermined => "job 狀態無法判定",
+        DoctorKind::CoreRestartsExhausted => "Core 重啟次數耗盡",
+        DoctorKind::TickSlow => "Core 循環耗時過久",
+        DoctorKind::SnapshotIsolated => "snapshot 已隔離",
+    }
+}
+
+fn answer_outcome_label(value: &str) -> &'static str {
+    match value {
+        "applied" => "已套用",
+        "question_not_open" => "問題已不開放",
+        "answer_not_applicable" => "回答不適用",
+        "unsupported" => "目前不支援此回答",
+        "claim_closed" => "claim 已結案",
+        _ => "待 Core 處理",
+    }
+}
+
+fn age_label(observed_unix: u64) -> String {
+    format!("{} 秒前觀測", unix_now().saturating_sub(observed_unix))
+}
+
+fn validate_claim_id(claim: &str) -> Result<(), CliError> {
+    if claim.is_empty()
+        || claim.len() > 128
+        || claim.starts_with('.')
+        || !claim
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(CliError::Input("claim id 格式不安全"));
+    }
+    Ok(())
+}
+
+fn read_json_file(path: &Path) -> Result<serde_json::Value, CliError> {
+    let bytes = fs::read(path).map_err(|_| CliError::Input("輸入檔案無法讀取"))?;
+    serde_json::from_slice(&bytes).map_err(|_| CliError::Input("輸入 JSON 格式錯誤"))
+}
+
+fn json_output(value: &impl serde::Serialize) -> Result<String, CliError> {
+    serde_json::to_string_pretty(value).map_err(|_| CliError::Store)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+#[cfg(test)]
+mod wp13_render_tests {
+    use super::*;
+
+    #[test]
+    fn m3_doctor_fixed_labels_cover_every_kind_without_rust_identifiers() {
+        let kinds = [
+            DoctorKind::SkillInvalid,
+            DoctorKind::AgentUnavailable,
+            DoctorKind::WorktreeKept,
+            DoctorKind::WorktreeIsolated,
+            DoctorKind::WorktreeCleanupFailed,
+            DoctorKind::WorktreeAddFailed,
+            DoctorKind::LocalBranchResidual,
+            DoctorKind::TemporaryRefResidual,
+            DoctorKind::CandidateRefCount,
+            DoctorKind::UidSeparationUnavailable,
+            DoctorKind::CredentialNotCopied,
+            DoctorKind::SharedArtifactDir,
+            DoctorKind::JobUndetermined,
+            DoctorKind::CoreRestartsExhausted,
+            DoctorKind::TickSlow,
+            DoctorKind::SnapshotIsolated,
+        ];
+        let doctor = DoctorView {
+            entries: kinds
+                .into_iter()
+                .map(|kind| DoctorEntry {
+                    kind,
+                    claim: None,
+                    job: None,
+                    detail: String::new(),
+                })
+                .collect(),
+            orphan_worktrees: 0,
+            residual_local_branches: 0,
+            temporary_refs: 0,
+            candidate_refs: 0,
+        };
+        let rendered = render_doctor_text(&doctor);
+        assert!(rendered.starts_with("系統診斷"));
+        for name in thala_domain::naming::EXACT_WHITELIST {
+            assert!(!rendered.contains(name), "doctor rendered Rust name {name}");
+        }
+        for line in rendered.lines().skip(5) {
+            let label = line.strip_prefix("- ").unwrap();
+            assert!(label
+                .chars()
+                .any(|character| ('\u{4e00}'..='\u{9fff}').contains(&character)));
+            assert!(
+                !label.contains('_'),
+                "doctor label must not expose snake_case: {label}"
+            );
+        }
+    }
+}

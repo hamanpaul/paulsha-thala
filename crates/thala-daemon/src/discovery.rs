@@ -92,6 +92,44 @@ pub fn queue_discovery(
     toolchain_executables: BTreeMap<String, String>,
     concurrency: u32,
 ) -> Receiver<DiscoveryRecord> {
+    let harnesses = tables
+        .iter()
+        .map(|table| table.harness)
+        .collect::<BTreeSet<_>>();
+    match try_queue_discovery(
+        tables,
+        executables,
+        environment,
+        credential_source_home,
+        state_dir,
+        toolchain_executables,
+        concurrency,
+    ) {
+        Ok(receiver) => receiver,
+        Err(_) => {
+            // Compatibility path for callers that cannot report a refusal: an empty record reads as
+            // "no harness", so callers that must tell the two apart use `try_queue_discovery`.
+            let (result_sender, result_receiver) = mpsc::channel::<DiscoveryRecord>();
+            for harness in harnesses {
+                let _ = result_sender.send(empty_discovery(harness));
+            }
+            result_receiver
+        }
+    }
+}
+
+/// Queue one discovery pass per harness. When the discovery environment or the worker pool cannot be
+/// built, nothing is queued and the error text is returned, so the caller never mistakes a refused
+/// pass for an empty observation.
+pub fn try_queue_discovery(
+    tables: Vec<HarnessCommandTable>,
+    executables: BTreeMap<HarnessKind, String>,
+    environment: BTreeMap<String, String>,
+    credential_source_home: String,
+    state_dir: String,
+    toolchain_executables: BTreeMap<String, String>,
+    concurrency: u32,
+) -> Result<Receiver<DiscoveryRecord>, String> {
     let (result_sender, result_receiver) = mpsc::channel::<DiscoveryRecord>();
     let mut seen = BTreeSet::new();
     let unique_tables = tables
@@ -100,31 +138,17 @@ pub fn queue_discovery(
         .collect::<Vec<_>>();
     if unique_tables.is_empty() {
         drop(result_sender);
-        return result_receiver;
+        return Ok(result_receiver);
     }
-    let environment = match build_discovery_environment(
+    let environment = build_discovery_environment(
         environment,
         &toolchain_executables,
         &credential_source_home,
         &state_dir,
-    ) {
-        Ok(environment) => environment,
-        Err(_) => {
-            for table in unique_tables {
-                let _ = result_sender.send(empty_discovery(table.harness));
-            }
-            return result_receiver;
-        }
-    };
-    let pool = match discovery_pool(concurrency.max(1) as usize) {
-        Ok(pool) => pool,
-        Err(_) => {
-            for table in unique_tables {
-                let _ = result_sender.send(empty_discovery(table.harness));
-            }
-            return result_receiver;
-        }
-    };
+    )
+    .map_err(|error| format!("盤點環境建構失敗：{error}"))?;
+    let pool = discovery_pool(concurrency.max(1) as usize)
+        .map_err(|error| format!("盤點工作池啟動失敗：{error}"))?;
     let mut state = pool
         .state
         .lock()
@@ -149,7 +173,7 @@ pub fn queue_discovery(
     pool.available.notify_all();
     drop(state);
     drop(result_sender);
-    result_receiver
+    Ok(result_receiver)
 }
 
 struct ScopedCommandRunner {

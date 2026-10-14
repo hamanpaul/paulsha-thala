@@ -5676,7 +5676,8 @@ fn run_wp10_capacity_core_case(job_count: usize, core_first: bool) {
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        // Keep the fixture safely inside the freshness window despite a wall-clock step.
+        // 盤點時戳必須早於 launch 時的現在：新鮮度把晚於現在的時戳視為過期而靜默略過 job，而 WSL2 時鐘
+        // 可能回跳，故退後一段餘裕（新鮮度窗口為 3600 秒）。
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock after Unix epoch")

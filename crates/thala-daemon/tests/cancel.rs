@@ -514,6 +514,209 @@ fn s11_2_linux_process_group_kill_reaches_grandchildren_and_records_exit_fact() 
 }
 
 #[test]
+fn wp9_gap_05_cancel_running_job_terminates_tree_and_result_is_history_only() {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
+    use thala_domain::decision::{Decision, DecisionKind};
+    use thala_domain::ids::{DecisionId, Seq};
+    use thala_domain::worktree::WorktreeFacts;
+    use thala_testkit::builders::ClaimFactsBuilder;
+
+    let runtime = common::TestRuntime::new().expect("isolated cancellation runtime");
+    let release = runtime.root.path().join("wp13-cli-cancel-release");
+    let scenario = runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "wait_for_release_file": release,
+            "wait_timeout_ms": 60_000
+        }))
+        .expect("write isolated fake harness scenario");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime
+            .fake_harness_env("codex", &scenario)
+            .expect("fake Codex environment"),
+    );
+    let head = common::wp13::live_repo_head(&runtime);
+    let mut facts = ClaimFactsBuilder::new("claim-wp13-cli-cancel").build();
+    facts.authorization.same_uid_opt_in = true;
+    facts.merge_queue.current_tip = head.clone();
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = head.clone());
+    let model = facts
+        .authorization
+        .allowed_agent_models
+        .iter()
+        .find(|model| model.harness == "codex")
+        .expect("fixture authorizes Codex")
+        .model
+        .clone();
+    let discovery = DiscoveryRecord {
+        harness: HarnessKind::Codex,
+        cli_present: true,
+        version: Some("fake-codex".into()),
+        available_models: vec![model],
+        login: LoginState::LoggedIn,
+        quota_readable: false,
+        skill_support: SkillSupport::MaterializedDirectory,
+        signals: Default::default(),
+        observed_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_secs(),
+        login_failure_valid_until_unix: None,
+    };
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let job = common::launch::install_ready_builder_fixture(
+        &connection,
+        &mut facts,
+        head,
+        discovery,
+        None,
+    )
+    .expect("install launchable Ready builder");
+    let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let plan = facts.plan.as_ref().expect("fixture has a plan");
+    let next_seq: i64 = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let decision_id = DecisionId::from("decision-wp13-cli-cancel-adopt");
+    thala_store::write::insert_decision(
+        &connection,
+        &Decision {
+            id: decision_id.clone(),
+            claim: Some(job.claim.clone()),
+            kind: DecisionKind::PlanAdopted {
+                plan: plan.id.clone(),
+                revision: plan.revision,
+                plan_review: None,
+            },
+            seq: Seq(u64::try_from(next_seq).unwrap()),
+        },
+    )
+    .unwrap();
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &decision_id, &|_| {
+        true
+    })
+    .unwrap();
+    drop(connection);
+    config.tick_interval_ms = 10;
+    let mut daemon = common::daemon::spawn_daemon_with_env(
+        &runtime,
+        &config,
+        &[("THALA_TEST_DAEMON_TICK_INTERVAL_MS", "10")],
+    )
+    .expect("start real daemon and its real Core");
+    let runtime_dir = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
+    let runtime_path = runtime_dir.join("runtime.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let runtime_record: RuntimeRecord = loop {
+        if runtime_path.is_file() {
+            break thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real daemon did not launch the Ready builder; daemon={:?}; stderr={:?}; wrapper stderr={:?}; files={:?}",
+            daemon.try_wait(),
+            common::daemon::stderr_text(&daemon),
+            fs::read_to_string(runtime_dir.join("stderr.log")),
+            fs::read_dir(&runtime_dir).map(|entries| entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>())
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let output = common::cli::run(
+        &runtime,
+        &config,
+        &[
+            "cancel",
+            job.claim.as_ref(),
+            "--reason",
+            "測試取消執行中的 builder",
+        ],
+    )
+    .unwrap();
+    assert!(output.status.success(), "thala cancel failed: {output:?}");
+    let database =
+        thala_store::connection::open_read_only(Path::new(&config.paths.state_db)).unwrap();
+    let mut accepted_history_only = false;
+    let mut exit_row_count = 0_i64;
+    let mut cleanup = Err(vec!["daemon cleanup has not completed".to_owned()]);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline {
+        accepted_history_only = database
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_results WHERE job_id = ?1 AND attempt = ?2 AND acceptance = 'history_only')",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap();
+        exit_row_count = database
+            .query_row(
+                "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2 AND runtime_instance_id = ?3",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt, runtime_record.envelope.runtime_instance_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let collected = thala_store::facts::load_claim_facts(&database, &job.claim).unwrap();
+        let git = thala_git::cli::GitCli::open(&config.repo_dir).unwrap();
+        let branch_prefix = format!("thala/{}/", job.claim);
+        let local_branches = git
+            .local_branches(&branch_prefix)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let temporary_ref_prefix = format!("refs/thala/ship/{}/", job.claim);
+        let temporary_refs = git
+            .for_each_ref(&temporary_ref_prefix)
+            .unwrap()
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect::<BTreeSet<_>>();
+        cleanup = thala_domain::worktree::cleanup_zero(&WorktreeFacts {
+            worktrees: collected.worktrees,
+            local_branches,
+            temporary_refs,
+        });
+        if accepted_history_only && exit_row_count == 1 && cleanup == Ok(()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        exit_row_count, 1,
+        "daemon must durably observe the terminated process tree"
+    );
+    assert!(
+        accepted_history_only,
+        "real Core must collect the result as HistoryOnly"
+    );
+    // WP13 half: this Cleanup Zero assertion depends on WP12b's daemon worktree_reconcile loop.
+    assert_eq!(
+        cleanup,
+        Ok(()),
+        "daemon reconciliation must reach Cleanup Zero"
+    );
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}
+
+#[test]
 fn s11_cancel_unreadable_process_is_never_signalled() {
     let runtime = common::TestRuntime::new().unwrap();
     let (directory, record, intent, table) = runtime_record(&runtime);

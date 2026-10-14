@@ -44,6 +44,56 @@ fn model() -> AgentModel {
     }
 }
 
+fn submit_record_with_claim(claim: &str) -> SubmitRecord {
+    let facts = ClaimFactsBuilder::new("submit-claim-template").build();
+    SubmitRecord {
+        claim: ClaimId::from(claim),
+        issue: None,
+        repo: facts.claim.repo.as_ref().to_owned(),
+        target_branch: facts.claim.target_branch.as_ref().to_owned(),
+        spec: facts.spec,
+        authorization: facts.authorization,
+        budget: Budget::new(
+            BudgetId::from("submit-budget"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(ClaimId::from(claim)),
+            Units(100),
+        )
+        .expect("claim budget matches the submitted claim"),
+        workflow: facts.workflow.kind,
+    }
+}
+
+#[test]
+fn s7_submit_rejects_claim_ids_that_are_not_safe_single_path_components() {
+    for claim in [
+        "",
+        ".",
+        "..",
+        ".hidden",
+        "../escape",
+        "/absolute",
+        "C:drive",
+        "has space",
+        "含中文字",
+    ] {
+        assert!(
+            validate_submit(&submit_record_with_claim(claim)).is_err(),
+            "unsafe claim id must be rejected: {claim:?}"
+        );
+    }
+
+    let too_long = "a".repeat(129);
+    assert!(validate_submit(&submit_record_with_claim(&too_long)).is_err());
+    let maximum_length = "a".repeat(128);
+    for claim in ["a", "A._-9", maximum_length.as_str()] {
+        assert!(
+            validate_submit(&submit_record_with_claim(claim)).is_ok(),
+            "safe claim id must be accepted: {claim:?}"
+        );
+    }
+}
+
 fn discovery(login: LoginState, observed_unix: u64) -> DiscoveryRecord {
     DiscoveryRecord {
         harness: thala_domain::agent::HarnessKind::Codex,
@@ -1400,6 +1450,61 @@ fn derived_view_for_uses_effective_step_and_claim_facts() {
     let closed_view = derived_view_for(&ask, &closed_facts, &closed_facts.workflow, 1235);
     assert!(closed_view.closed);
     assert_eq!(closed_view.questions, vec![question]);
+}
+
+#[test]
+fn derived_view_action_attempts_follow_ready_jobs_and_default_legacy_json() {
+    use thala_domain::job::InputManifest;
+    use thala_domain::next_step::{NextAction, ReadyJob, WaitingCondition};
+    use thala_domain::projection::NextStepView;
+
+    let facts = ClaimFactsBuilder::t0();
+    let git = facts_git_for_test(&facts);
+    let template = match derive_next_step(&facts, &git, &DeterministicFallback) {
+        Derivation::Continue(step) => step,
+        Derivation::Close(closure) => panic!("fixture should remain open: {closure:?}"),
+    };
+    let input = || InputManifest {
+        skill_list_digest: Digest([1; 32]),
+        required_skill_digests: BTreeSet::new(),
+        seed_inputs: BTreeMap::new(),
+        candidate_input: None,
+        ship_candidate_input: None,
+        memory_bundle: None,
+        expected_build: None,
+    };
+    let ready = |stage: &str, attempt| {
+        NextAction::ReadyJob(ReadyJob {
+            stage: StageId::from(stage),
+            persona: Persona::Builder,
+            attempt,
+            agent_model: model(),
+            input: input(),
+            stage_contract_digest: Digest([2; 32]),
+            estimated_units: Units(1),
+        })
+    };
+    let step = thala_domain::next_step::NextStep::new(
+        ready("build", 7),
+        vec![
+            NextAction::Waiting(WaitingCondition::AgentCapacity),
+            ready("review", 11),
+        ],
+        template.diagnostics.clone(),
+        template.trace.clone(),
+    );
+
+    let view = derived_view_for(&step, &facts, &facts.workflow, 1236);
+    let rendered = serde_json::to_value(view.rendered).unwrap();
+    assert_eq!(
+        rendered["action_attempts"],
+        serde_json::json!([7, null, 11])
+    );
+
+    let legacy: NextStepView =
+        serde_json::from_value(serde_json::json!({"actions": ["舊版下一步"]})).unwrap();
+    let legacy = serde_json::to_value(legacy).unwrap();
+    assert_eq!(legacy["action_attempts"], serde_json::json!([]));
 }
 
 #[test]

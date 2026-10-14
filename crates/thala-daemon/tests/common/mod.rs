@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod cli;
 pub mod core_loop;
 pub mod daemon;
 pub mod discovery;
@@ -12,6 +13,7 @@ pub mod worktree;
 pub mod worktree_cleanup;
 pub mod wp10_core;
 pub mod wp10_harvest;
+pub mod wp13;
 pub mod wp7;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(windows)]

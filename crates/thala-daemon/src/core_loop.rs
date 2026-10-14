@@ -3353,7 +3353,7 @@ mod tests {
         let unreadable_git = repository.path().join("git-unreadable-object");
         std::fs::write(
             &unreadable_git,
-            "#!/bin/sh\nfor arg do if [ \"$arg\" = \"cat-file\" ]; then echo 'fatal: temporary object read error' >&2; exit 128; fi; done\nexec git \"$@\"\n",
+            "#!/bin/sh\nfor arg do if [ \"$arg\" = \"cat-file\" ]; then cat >/dev/null; echo 'fatal: temporary object read error' >&2; exit 128; fi; done\nexec git \"$@\"\n",
         )
         .expect("write Git object-read fault injector");
         let mut permissions = std::fs::metadata(&unreadable_git)

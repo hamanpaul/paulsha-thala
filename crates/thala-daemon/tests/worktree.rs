@@ -2655,7 +2655,7 @@ fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
     let (runtime, mut config, connection, builder) =
-        common::worktree_cleanup::ready_builder_fixture();
+        common::worktree_cleanup::ready_builder_cargo_fixture();
     config.tick_interval_ms = 10;
     config.worktree_capacity = 4;
 
@@ -2832,10 +2832,30 @@ fn cleanup_zero_after_real_builder_reviewer_gate_flow() {
                 if flow_facts.jobs.iter().any(|job| job.r#ref == *origin && job.stage.as_ref() == "build")
         ) && candidate.accepted.is_some()
     }));
-    assert!(flow_facts.evidence.iter().any(|evidence| matches!(
-        evidence.producer,
-        thala_domain::evidence::EvidenceProducer::Reviewer { .. }
-    )));
+    let unit_gate_attempts = flow_facts
+        .jobs
+        .iter()
+        .filter(|job| job.stage.as_ref() == "unit-gate")
+        .map(|job| job.r#ref.attempt)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        unit_gate_attempts,
+        vec![1],
+        "unit gate must pass on attempt 1 without a SemanticRepair attempt 2"
+    );
+    assert!(flow_facts.evidence.iter().any(|evidence| {
+        evidence.accepted
+            && matches!(
+                evidence.producer,
+                thala_domain::evidence::EvidenceProducer::Gate { .. }
+            )
+    }));
+    assert!(flow_facts.evidence.iter().any(|evidence| {
+        matches!(
+            evidence.producer,
+            thala_domain::evidence::EvidenceProducer::Reviewer { .. }
+        ) && !evidence.criteria.is_empty()
+    }));
     let produced_commits = flow_facts
         .git_operations
         .iter()

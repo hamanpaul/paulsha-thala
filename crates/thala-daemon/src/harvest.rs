@@ -1070,7 +1070,23 @@ fn build_evidence(
                     .map(|criterion| criterion.id.clone())
                     .collect()
             })?,
-        EvidenceProducer::Reviewer { .. } => BTreeSet::new(),
+        // A reviewer's evidence satisfies the Review criteria its stage is mapped to. An empty set
+        // leaves the criteria Missing forever, so the reviewer stage is dispatched again.
+        EvidenceProducer::Reviewer { .. } => facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .filter(|criterion| {
+                matches!(criterion.verification, VerificationKind::Review { .. })
+                    && facts.plan.as_ref().is_some_and(|plan| {
+                        plan.acceptance_mapping.get(&criterion.id)
+                            == Some(&thala_domain::plan::AcceptanceProducer::Stage(
+                                job.stage.clone(),
+                            ))
+                    })
+            })
+            .map(|criterion| criterion.id.clone())
+            .collect(),
     };
     let id = EvidenceId::from(format!(
         "e-{}",
@@ -1348,6 +1364,142 @@ mod tests {
             evidence.verdict,
             EvidenceVerdict::Fail { ref findings } if findings.is_empty()
         ));
+    }
+
+    #[test]
+    fn c6_reviewer_pass_evidence_carries_the_review_criteria_of_its_stage() {
+        use thala_domain::authorization::AgentModel;
+        use thala_domain::ids::{BuildId, JobId, ReservationId, StageId};
+        use thala_domain::job::{
+            InputManifest, JobIsolation, JobRef, JobResult, JobResultBinding, JobState, LaunchKind,
+            LaunchRecord, Shell,
+        };
+        use thala_domain::persona::Persona;
+        use thala_domain::spec::VerificationKind;
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("core-harvest-review", "T0")
+            .build();
+        let candidate = facts.candidates.first().expect("fixture candidate");
+        let stage = facts
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == StageId::from("review"))
+            .expect("fixture review stage")
+            .clone();
+        let review_criteria: BTreeSet<_> = facts
+            .spec
+            .acceptance_criteria
+            .iter()
+            .filter(|criterion| matches!(criterion.verification, VerificationKind::Review { .. }))
+            .filter(|criterion| {
+                facts
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .acceptance_mapping
+                    .get(&criterion.id)
+                    == Some(&thala_domain::plan::AcceptanceProducer::Stage(
+                        stage.id.clone(),
+                    ))
+            })
+            .map(|criterion| criterion.id.clone())
+            .collect();
+        assert!(
+            !review_criteria.is_empty(),
+            "fixture maps a review criterion to the review stage"
+        );
+        let job_ref = JobRef {
+            job: JobId::from("job-core-review-criteria"),
+            attempt: 1,
+        };
+        let model = AgentModel {
+            harness: "claude".into(),
+            model: "haiku".into(),
+        };
+        let input = InputManifest {
+            skill_list_digest: facts.plan.as_ref().unwrap().skill_list_digest,
+            required_skill_digests: stage.required_skill_digests.clone(),
+            seed_inputs: BTreeMap::new(),
+            candidate_input: Some(candidate.id.clone()),
+            ship_candidate_input: None,
+            memory_bundle: None,
+            expected_build: Some(BuildId::of_candidate(&candidate.identity)),
+        };
+        let job = Job {
+            r#ref: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Reviewer,
+            agent_model: model.clone(),
+            shell: if cfg!(windows) {
+                Shell::PowerShell
+            } else {
+                Shell::Bash
+            },
+            stage_contract_digest: stage.contract_digest(),
+            input: input.clone(),
+            reservation: ReservationId::from("reservation-core-review-criteria"),
+            generation: 1,
+            state: JobState::Ready,
+            last_runtime_envelope: None,
+            current: true,
+        };
+        let launch = LaunchRecord {
+            format_version: 1,
+            job: job_ref.clone(),
+            claim: facts.claim.id.clone(),
+            stage: stage.id.clone(),
+            persona: Persona::Reviewer,
+            kind: LaunchKind::Harness,
+            agent_model: model.clone(),
+            shell: job.shell,
+            shell_program: if cfg!(windows) { "pwsh" } else { "bash" }.into(),
+            stage_contract_digest: job.stage_contract_digest,
+            input_manifest_digest: input.digest(),
+            skill_list_digest: input.skill_list_digest,
+            materialized_skills: Vec::new(),
+            skill_mount: "skills".into(),
+            runtime_instance_id: "ri-core-review-criteria".into(),
+            nonce: "nonce-core-review-criteria".into(),
+            isolation: JobIsolation::SameUidOptIn,
+            worktree_path: Some("worktree".into()),
+            job_home: "home".into(),
+            argv: Vec::new(),
+            env: BTreeMap::new(),
+            uid_gid: None,
+            timeout_secs: 60,
+            launch_commit: None,
+            worktrees_before: BTreeSet::new(),
+            seed_digests: BTreeMap::new(),
+            checkout_baseline_digest: None,
+            build_input: Some(BuildInputKind::CurrentCandidate),
+        };
+        let result = JobResult {
+            binding: JobResultBinding {
+                job: job_ref,
+                stage_contract_digest: job.stage_contract_digest,
+                input_manifest_digest: input.digest(),
+                runtime_instance_id: launch.runtime_instance_id.clone(),
+                resolved_agent_model: model,
+                actual_build: None,
+            },
+            outcome: JobOutcome::Completed {
+                payload: serde_json::json!({"findings": []}),
+            },
+            used_skills: Vec::new(),
+            result_seq: Seq(0),
+            terminal_exit: Some(0),
+        };
+
+        let evidence = build_evidence(&facts, &job, &launch, &result)
+            .expect("completed reviewer result produces evidence");
+        assert!(matches!(evidence.verdict, EvidenceVerdict::Pass));
+        assert_eq!(evidence.criteria, review_criteria);
     }
 
     #[test]

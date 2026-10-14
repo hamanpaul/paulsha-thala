@@ -271,6 +271,60 @@ pub fn ready_builder_fixture_with_seed_inputs(
     thala_store::connection::Connection,
     thala_domain::job::Job,
 ) {
+    ready_builder_fixture_inner(seed_inputs, false)
+}
+
+/// Builder fixture whose unit gate is a real, buildable Cargo crate run through the
+/// `runner=cargo-test` path, so the measured build location can bind a BuildId (#1302).
+pub fn ready_builder_cargo_fixture() -> (
+    TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+) {
+    ready_builder_fixture_inner(std::collections::BTreeMap::new(), true)
+}
+
+/// Commit the minimal Cargo crate that the cargo-test unit gate builds. The crate has no
+/// dependencies, so the gate needs no network access.
+fn commit_cargo_crate_base(runtime: &TestRuntime) {
+    let home = PathBuf::from(&runtime.paths.credential_source_home);
+    let repo = super::RepoFixture {
+        root: runtime.repo_dir.clone(),
+    };
+    fs::write(
+        runtime.repo_dir.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n",
+    )
+    .expect("write fixture Cargo.toml");
+    fs::create_dir_all(runtime.repo_dir.join("src")).expect("create fixture src directory");
+    fs::write(runtime.repo_dir.join("src/lib.rs"), "#[test]\nfn ok() {}\n")
+        .expect("write fixture src/lib.rs");
+    repo.git(
+        &home,
+        &runtime.empty_git_config,
+        &runtime.xdg_config_dir,
+        &["add", "Cargo.toml", "src/lib.rs"],
+    )
+    .expect("stage fixture Cargo crate");
+    repo.git(
+        &home,
+        &runtime.empty_git_config,
+        &runtime.xdg_config_dir,
+        &["commit", "--quiet", "-m", "fixture cargo crate"],
+    )
+    .expect("commit fixture Cargo crate");
+}
+
+fn ready_builder_fixture_inner(
+    seed_inputs: std::collections::BTreeMap<String, thala_domain::digest::Digest>,
+    cargo_gate: bool,
+) -> (
+    TestRuntime,
+    thala_daemon::config::DaemonConfig,
+    thala_store::connection::Connection,
+    thala_domain::job::Job,
+) {
     use std::time::{SystemTime, UNIX_EPOCH};
     use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
     use thala_domain::git_operation::GitOperationKind;
@@ -280,6 +334,9 @@ pub fn ready_builder_fixture_with_seed_inputs(
     use thala_testkit::builders::ClaimFactsBuilder;
 
     let runtime = TestRuntime::new().expect("isolated WP12b runtime");
+    if cargo_gate {
+        commit_cargo_crate_base(&runtime);
+    }
     let scenario = runtime
         .write_scenario(&serde_json::json!({"paid_call": false}))
         .expect("write non-paid fake harness scenario");
@@ -297,6 +354,15 @@ pub fn ready_builder_fixture_with_seed_inputs(
         .expect("fixture repository has an initial commit");
     let mut facts = ClaimFactsBuilder::new("claim-wp12b-cleanup").build();
     facts.authorization.same_uid_opt_in = true;
+    if cargo_gate {
+        let unit = facts
+            .gates
+            .iter_mut()
+            .find(|gate| gate.id.as_ref() == "unit")
+            .expect("fixture unit gate");
+        unit.how_to_execute = "cargo test --lib".to_owned();
+        unit.required_environment = format!("{}\nrunner=cargo-test", unit.required_environment);
+    }
     facts
         .authorization
         .allowed_git_operations

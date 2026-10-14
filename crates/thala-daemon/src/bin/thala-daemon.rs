@@ -18,7 +18,7 @@ use thala_domain::projection::{
     MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
 };
 use thala_store::facts::{
-    load_launched_jobs_without_exit, load_runtime_instance, load_uncollected_launched_jobs,
+    load_launched_jobs_awaiting_exit, load_launched_jobs_without_exit, load_runtime_instance,
 };
 use thala_store::write::record_runtime_instance;
 
@@ -936,6 +936,28 @@ fn ensure_db_sidecar_ownership(_config: &DaemonConfig, _trust: TrustMode) -> io:
     Ok(())
 }
 
+/// Test-only pause (m3-wp10 round 15). While the file named by `THALA_TEST_DAEMON_EPOCH_GATE_PAUSE`
+/// exists, a gate pass that is blocked holds here before it returns, so a test can move a blocked job
+/// to collected before the next pass scans. The pass writes `<path>.entered` when it starts holding.
+/// The hold is bounded so a failing test cannot hang the daemon forever.
+#[cfg(feature = "test-support")]
+fn pause_epoch_gate_before_retry() {
+    let Some(path) = std::env::var_os("THALA_TEST_DAEMON_EPOCH_GATE_PAUSE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let entered = {
+        let mut name = path.clone().into_os_string();
+        name.push(".entered");
+        PathBuf::from(name)
+    };
+    let started = std::time::Instant::now();
+    while path.exists() && started.elapsed() < Duration::from_secs(30) {
+        let _ = fs::write(&entered, b"entered");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn runtime_epoch() -> io::Result<(RuntimeInstanceSource, String)> {
     #[cfg(feature = "test-support")]
     if let Some(path) = std::env::var_os("THALA_TEST_RUNTIME_EPOCH_FILE") {
@@ -1019,11 +1041,28 @@ fn old_instance_jobs_exited(
         doctor_entries,
         &adoption_tree,
     )?;
-    let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
+    // m3-wp10 round 15: the set is every launched job with no exit row, whether or not Core has
+    // collected it. Harvest can move a job that was blocked on an earlier pass to `terminal`
+    // (`terminal_collected = 1`) before the next pass. An uncollected-only set would then drop it
+    // and open the gate without its exit row.
+    let jobs = load_launched_jobs_awaiting_exit(connection).map_err(store_io)?;
     let mut launched_blocked = false;
     for job in jobs {
-        let JobState::Launched(envelope) = &job.state else {
-            continue;
+        let envelope = match &job.state {
+            JobState::Launched(envelope) => envelope,
+            JobState::Terminal { collected: true } => match job.last_runtime_envelope.as_ref() {
+                Some(envelope) => envelope,
+                None => {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "collected job has no runtime identity during runtime instance change",
+                    ));
+                    launched_blocked = true;
+                    continue;
+                }
+            },
+            JobState::Ready | JobState::Terminal { collected: false } => continue,
         };
         let directory = Path::new(&config.paths.runtime_root)
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -1108,6 +1147,8 @@ fn old_instance_jobs_exited(
         }
     }
     if launched_blocked {
+        #[cfg(feature = "test-support")]
+        pause_epoch_gate_before_retry();
         return Ok(false);
     }
 

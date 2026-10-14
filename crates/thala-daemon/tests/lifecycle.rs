@@ -892,6 +892,138 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     drop(wrappers);
 }
 
+/// m3-wp10 round 15: the epoch gate's pass that blocked on a live job is held at the test pause. The job
+/// then exits and Core collects it (`terminal_collected = 1`) before the next pass. That pass must still
+/// wait for the job's exit row and must write it, not open the gate without it.
+#[test]
+fn m3_wp10_r15_epoch_gate_keeps_job_collected_between_passes_until_exit_row() {
+    let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let release = runtime.root.path().join("epoch-gate-release");
+    configure_release_file(&config, &release);
+    #[cfg(unix)]
+    let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
+    #[cfg(windows)]
+    let process_tree = common::launch::TestProcessTree::new();
+    let previous_instance = prepare_test_runtime_instance(&connection);
+    let wrappers = RunningWrappers(launch_fixture_with_process_tree(
+        &config,
+        &connection,
+        &job,
+        &previous_instance,
+        &process_tree,
+    ));
+    wait_for_fake_harness_start(&config);
+    let epoch_file = runtime.root.path().join("runtime-epoch.txt");
+    fs::write(&epoch_file, b"ri-wp7-test").unwrap();
+    let epoch_path = epoch_file.to_string_lossy().into_owned();
+    // The pause is armed before the epoch changes, so the first blocked gate pass holds at it.
+    let pause_path = runtime.root.path().join("epoch-gate-pause");
+    let pause_entered = runtime.root.path().join("epoch-gate-pause.entered");
+    fs::write(&pause_path, b"pause").unwrap();
+    let pause_str = pause_path.to_string_lossy().into_owned();
+    let daemon_env = [
+        ("THALA_TEST_RUNTIME_EPOCH_FILE", epoch_path.as_str()),
+        ("THALA_TEST_DAEMON_EPOCH_GATE_PAUSE", pause_str.as_str()),
+        common::daemon::FAST_CORE_RESTART_ENV[0],
+        common::daemon::FAST_CORE_RESTART_ENV[1],
+    ];
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env).unwrap(),
+    );
+    let ready_before = wait_for_ready(&mut daemon.0, &runtime);
+    assert_eq!(ready_before["runtime_instance_id"], previous_instance);
+    fs::write(&epoch_file, b"ri-wp7-next").unwrap();
+
+    // The first gate pass sees the live job, blocks, and holds at the pause.
+    let mut entered_wait = ProgressWait::new();
+    while !pause_entered.exists() {
+        entered_wait.check(
+            &runtime,
+            &daemon.0,
+            "epoch gate did not reach the test pause",
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let runtime_json_path = Path::new(&config.paths.runtime_root)
+        .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
+        .join("runtime.json");
+    assert!(
+        runtime_json_path.exists(),
+        "the launched job keeps its runtime record"
+    );
+
+    // The job exits and Core collects it while the gate is held, so the next pass no longer sees it
+    // as uncollected.
+    fs::write(&release, b"release").unwrap();
+    let mut collected_wait = ProgressWait::new();
+    loop {
+        let (state, collected): (String, i64) = connection
+            .query_row(
+                "SELECT state, terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        if state == "terminal" && collected == 1 {
+            break;
+        }
+        collected_wait.check(
+            &runtime,
+            &daemon.0,
+            "Core did not collect the job during the gate pause",
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let exits_before_release: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        exits_before_release, 0,
+        "no exit row exists while the gate is held"
+    );
+
+    // Release the pause. The next pass must record the collected job's exit before it opens the gate.
+    fs::remove_file(&pause_path).unwrap();
+    let ready_path = Path::new(&runtime.paths.state_dir).join("daemon-ready.json");
+    let mut ready_wait = ProgressWait::new();
+    let updated = loop {
+        let ready: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ready_path).unwrap()).unwrap();
+        if ready["runtime_instance_id"] != ready_before["runtime_instance_id"] {
+            break ready;
+        }
+        ready_wait.check(
+            &runtime,
+            &daemon.0,
+            "daemon did not reopen the epoch gate after the collected job exited",
+        );
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon must stay alive through epoch recovery"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let instance = thala_store::facts::load_runtime_instance(&connection)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated["runtime_instance_id"], instance.runtime_instance_id);
+    let exit_reason: String = connection
+        .query_row(
+            "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("the gate records the exit of a job that Core collected between passes");
+    assert_eq!(exit_reason, "runtime_instance_changed");
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    drop(wrappers);
+}
+
 #[test]
 fn c8_b_daemon_sigkill_rediscovers_by_durable_identity() {
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();

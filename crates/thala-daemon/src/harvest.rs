@@ -24,7 +24,7 @@ use thala_domain::job::{
     CancelIntent, CancelReason, FailureClass, Job, JobOutcome, JobResult, JobResultBinding,
     JobStateKind, RediscoverFacts, RediscoverOutcome, RuntimeRecord, TerminalRecord,
 };
-use thala_domain::plan::Plan;
+use thala_domain::plan::{AcceptanceProducer, Plan, StageOutput};
 use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 use thala_domain::spec::VerificationKind;
 use thala_store::connection::Connection;
@@ -1104,7 +1104,27 @@ fn build_evidence(
                     .map(|criterion| criterion.id.clone())
                     .collect()
             })?,
-        EvidenceProducer::Reviewer { .. } => BTreeSet::new(),
+        EvidenceProducer::Reviewer { .. } => {
+            let plan = facts.plan.as_ref()?;
+            let stage = plan.stages.iter().find(|stage| {
+                stage.id == job.stage
+                    && stage.persona == job.persona
+                    && stage.outputs.contains(&StageOutput::Review)
+            })?;
+            facts
+                .spec
+                .acceptance_criteria
+                .iter()
+                .filter(|criterion| {
+                    matches!(criterion.verification, VerificationKind::Review { .. })
+                        && matches!(
+                            plan.acceptance_mapping.get(&criterion.id),
+                            Some(AcceptanceProducer::Stage(stage_id)) if stage_id == &stage.id
+                        )
+                })
+                .map(|criterion| criterion.id.clone())
+                .collect()
+        }
     };
     let id = EvidenceId::from(format!(
         "e-{}",
@@ -1144,17 +1164,6 @@ fn evidence_source(
         .as_ref()
         .unwrap_or(&facts.spec)
         .content_digest();
-    if let Some(id) = &job.input.candidate_input {
-        let candidate = facts
-            .candidates
-            .iter()
-            .find(|candidate| &candidate.id == id)?;
-        return Some((
-            EvidenceSubject::Candidate(id.clone()),
-            candidate.surfaces(spec_digest),
-            Some(candidate.lineage.origin.clone()),
-        ));
-    }
     if let Some(id) = &job.input.ship_candidate_input {
         let ship = facts.ship_candidates.iter().find(|ship| &ship.id == id)?;
         let candidate = facts
@@ -1164,6 +1173,17 @@ fn evidence_source(
         return Some((
             EvidenceSubject::ShipCandidate(id.clone()),
             ship.surfaces(candidate, spec_digest),
+            Some(candidate.lineage.origin.clone()),
+        ));
+    }
+    if let Some(id) = &job.input.candidate_input {
+        let candidate = facts
+            .candidates
+            .iter()
+            .find(|candidate| &candidate.id == id)?;
+        return Some((
+            EvidenceSubject::Candidate(id.clone()),
+            candidate.surfaces(spec_digest),
             Some(candidate.lineage.origin.clone()),
         ));
     }

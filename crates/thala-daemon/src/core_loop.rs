@@ -124,7 +124,7 @@ fn run_loop(
         if let Err(error) = tick {
             eprintln!("Core tick failed: {error}");
         }
-        let elapsed = started.elapsed();
+        let elapsed = tick_elapsed(started, &config);
         slow_tick_streak = next_slow_tick_streak(slow_tick_streak, elapsed);
         let slot_usage = thala_store::facts::load_slot_usage(&connection).map_err(store_error)?;
         let stats = TickStatsView {
@@ -379,6 +379,18 @@ fn next_slow_tick_streak(previous: u32, elapsed: Duration) -> u32 {
     } else {
         0
     }
+}
+
+fn tick_elapsed(started: Instant, _config: &DaemonConfig) -> Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(elapsed_ms) = _config
+        .inherited_env
+        .get("THALA_TEST_CORE_TICK_ELAPSED_MS")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(elapsed_ms);
+    }
+    started.elapsed()
 }
 
 fn process_claim(
@@ -3045,13 +3057,142 @@ mod tests {
         let Derivation::Continue(step) = derive_core_step(&loaded, &mut git, &tables) else {
             panic!("conflicted claim remains open");
         };
-        assert!(
-            step.actions().iter().any(|action| matches!(
-                action,
-                NextAction::ReadyJob(ready)
-                    if ready.input.ship_candidate_input.as_ref() == Some(&ship.id)
+        let conflict_job = step.actions().iter().find_map(|action| match action {
+            NextAction::ReadyJob(ready)
+                if ready.input.ship_candidate_input.as_ref() == Some(&ship.id) =>
+            {
+                Some(ready)
+            }
+            _ => None,
+        });
+        let conflict_job =
+            conflict_job.expect("Core dispatches a ShipCandidate job for the unresolved conflict");
+        assert_eq!(conflict_job.stage.as_ref(), "build");
+        let builder_stage = loaded
+            .plan
+            .as_ref()
+            .unwrap()
+            .stages
+            .iter()
+            .find(|stage| stage.id == conflict_job.stage)
+            .expect("conflict job stage exists in the plan");
+        assert_eq!(
+            builder_stage.persona,
+            thala_domain::persona::Persona::Builder
+        );
+        assert_eq!(
+            conflict_job.input.expected_build,
+            Some(thala_domain::ids::BuildId::of_integration_tree(
+                &source_tree
             )),
-            "Core must dispatch the conflict builder: {step:#?}"
+            "conflict builder is bound to the conflict ship's source tree"
+        );
+        assert!(
+            loaded.evidence.iter().all(|evidence| {
+                evidence.subject
+                    != thala_domain::evidence::EvidenceSubject::ShipCandidate(ship.id.clone())
+                    || !matches!(
+                        evidence.producer,
+                        thala_domain::evidence::EvidenceProducer::Gate { .. }
+                    )
+                    || !matches!(
+                        evidence.verdict,
+                        thala_domain::evidence::EvidenceVerdict::Pass
+                    )
+            }),
+            "conflict detection must not preseed a passing ship gate"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_m3_wp10_r13_target_advance_with_unreadable_old_object_stays_retryable() {
+        use std::os::unix::fs::PermissionsExt;
+        use thala_domain::git_operation::{ExpectedResult, GitOperation, GitOperationKind};
+        use thala_domain::ids::{
+            BranchName, CandidateId, ClaimId, OperationId, RepoId, Seq, ShipCandidateId, TreeId,
+        };
+        use thala_domain::ship_candidate::{MergeStrategy, TargetTip};
+
+        let repository = tempfile::tempdir().expect("temporary Git repository");
+        git_output(
+            repository.path(),
+            &["init", "--quiet", "--initial-branch=main"],
+        );
+        git_output(repository.path(), &["config", "user.name", "Core Test"]);
+        git_output(
+            repository.path(),
+            &["config", "user.email", "core-test@example.invalid"],
+        );
+        std::fs::write(repository.path().join("source.txt"), "original source\n")
+            .expect("write original source");
+        git_output(repository.path(), &["add", "--all"]);
+        git_output(
+            repository.path(),
+            &["commit", "--quiet", "-m", "original source"],
+        );
+        let old_commit = CommitId::from(git_output(repository.path(), &["rev-parse", "HEAD"]));
+        git_output(
+            repository.path(),
+            &[
+                "update-ref",
+                "refs/thala/candidates/claim-r13/candidate-r13",
+                old_commit.as_ref(),
+            ],
+        );
+        std::fs::write(repository.path().join("source.txt"), "advanced target\n")
+            .expect("write advanced target");
+        git_output(repository.path(), &["add", "--all"]);
+        git_output(
+            repository.path(),
+            &["commit", "--quiet", "-m", "advance target"],
+        );
+        let advanced_target = CommitId::from(git_output(repository.path(), &["rev-parse", "HEAD"]));
+        assert_ne!(
+            old_commit, advanced_target,
+            "target branch advanced in the fixture"
+        );
+
+        let unreadable_git = repository.path().join("git-unreadable-object");
+        std::fs::write(
+            &unreadable_git,
+            "#!/bin/sh\nfor arg do if [ \"$arg\" = \"cat-file\" ]; then echo 'fatal: temporary object read error' >&2; exit 128; fi; done\nexec git \"$@\"\n",
+        )
+        .expect("write Git object-read fault injector");
+        let mut permissions = std::fs::metadata(&unreadable_git)
+            .expect("read fault injector metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&unreadable_git, permissions)
+            .expect("make fault injector executable");
+        let git = GitCli {
+            repo_dir: repository.path().to_path_buf(),
+            git_bin: unreadable_git,
+        };
+        let operation = GitOperation {
+            id: OperationId::from("r13-unreadable-old-object"),
+            claim: ClaimId::from("claim-r13"),
+            kind: GitOperationKind::FormShipCandidate,
+            expected_source: Some(old_commit.clone()),
+            expected_target: Some(TargetTip {
+                repo: RepoId::from("repo-r13"),
+                branch: BranchName::from("main"),
+                commit: old_commit,
+            }),
+            strategy: Some(MergeStrategy::MergeCommit),
+            expected_result: Some(ExpectedResult::ResultTree(TreeId::from("tree-r13"))),
+            ship_candidate: Some(ShipCandidateId::from("ship-r13")),
+            candidate: Some(CandidateId::from("candidate-r13")),
+            child_candidate: None,
+            requested_seq: Seq(1),
+            result: None,
+        };
+
+        let error = missing_ship_preview_input(&git, &operation)
+            .expect_err("an unreadable object must remain retryable after the target advances");
+        assert!(
+            error.to_string().contains("temporary object read error"),
+            "the Git read error remains visible to reconciliation: {error}"
         );
     }
 

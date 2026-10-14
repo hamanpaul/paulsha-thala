@@ -1,10 +1,13 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState};
 use thala_domain::budget::{BudgetOwner, LedgerEntry, LedgerKind};
 use thala_domain::candidate::{Candidate, CandidateIdentity, CandidateOrigin, Lineage};
 use thala_domain::decision::DecisionOrigin;
@@ -108,12 +111,18 @@ fn run_loop(
     let mut slow_tick_streak = 0_u32;
     let mut previous_data_version = data_version(&connection)?;
     let mut immediate_rounds = 0_u8;
+    let mut discovery_work = CoreDiscoveryWork::default();
 
     loop {
         if stop_requested(&config.paths.state_dir) {
             break;
         }
         let started = Instant::now();
+        if let Err(error) =
+            service_due_discoveries(&connection, &config, &mut discovery_work, unix_now())
+        {
+            eprintln!("Core discovery scheduling failed: {error}");
+        }
         let tick = run_tick(
             &connection,
             &config,
@@ -174,6 +183,180 @@ fn sleep_unless_stop_requested(state_dir: &str, duration: Duration) -> bool {
             return false;
         }
         thread::sleep(remaining.min(STOP_POLL_INTERVAL));
+    }
+}
+
+#[derive(Default)]
+struct CoreDiscoveryWork {
+    pending: BTreeMap<HarnessKind, Receiver<DiscoveryRecord>>,
+    pending_deadlines: BTreeMap<HarnessKind, BTreeSet<u64>>,
+    serviced_deadlines: BTreeMap<HarnessKind, BTreeSet<u64>>,
+    completed: BTreeMap<HarnessKind, DiscoveryRecord>,
+    completed_deadlines: BTreeMap<HarnessKind, BTreeSet<u64>>,
+}
+
+/// Re-inventory expired failure observations without blocking the Core tick. Discovery workers
+/// run in the bounded pool from `discovery`; results become durable snapshots before the next
+/// claim derivation.
+fn service_due_discoveries(
+    connection: &Connection,
+    config: &DaemonConfig,
+    work: &mut CoreDiscoveryWork,
+    now_unix: u64,
+) -> io::Result<()> {
+    let mut disconnected = Vec::new();
+    let outcomes = work
+        .pending
+        .iter()
+        .map(|(harness, receiver)| (*harness, receiver.try_recv()))
+        .collect::<Vec<_>>();
+    for (harness, outcome) in outcomes {
+        match outcome {
+            Ok(record) => {
+                work.completed.insert(harness, record);
+                disconnected.push(harness);
+                if let Some(deadlines) = work.pending_deadlines.remove(&harness) {
+                    work.completed_deadlines.insert(harness, deadlines);
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                disconnected.push(harness);
+                work.pending_deadlines.remove(&harness);
+            }
+        }
+    }
+    for harness in disconnected {
+        work.pending.remove(&harness);
+    }
+
+    if !work.completed.is_empty() {
+        let (records, _) =
+            thala_store::facts::load_runtime_agent_observations(connection).map_err(store_error)?;
+        let mut records = records
+            .into_iter()
+            .map(|record| (record.harness, record))
+            .collect::<BTreeMap<_, _>>();
+        for fresh in work.completed.values().cloned() {
+            let merged =
+                thala_domain::agent::merge_discovery(records.get(&fresh.harness), fresh, now_unix);
+            records.insert(merged.harness, merged);
+        }
+        persist_core_discovery(&records, connection, now_unix)?;
+        for (harness, deadlines) in std::mem::take(&mut work.completed_deadlines) {
+            work.serviced_deadlines
+                .entry(harness)
+                .or_default()
+                .extend(deadlines);
+        }
+        work.completed.clear();
+    }
+
+    let (records, quotas) =
+        thala_store::facts::load_runtime_agent_observations(connection).map_err(store_error)?;
+    for harness in crate::discovery::rediscovery_due(&records, &quotas, now_unix) {
+        if work.pending.contains_key(&harness) {
+            continue;
+        }
+        let deadlines = due_rediscovery_deadlines(&records, &quotas, harness, now_unix);
+        if deadlines.is_empty()
+            || deadlines.iter().all(|deadline| {
+                work.serviced_deadlines
+                    .get(&harness)
+                    .is_some_and(|serviced| serviced.contains(deadline))
+            })
+        {
+            continue;
+        }
+        let Some(table) = config
+            .harness_tables
+            .iter()
+            .find(|table| table.harness == harness)
+        else {
+            continue;
+        };
+        let receiver = crate::discovery::queue_discovery(
+            vec![table.clone()],
+            config.harness_executables.clone(),
+            config.inherited_env.clone(),
+            config.paths.credential_source_home.clone(),
+            config.paths.state_dir.clone(),
+            config.toolchain_executables.clone(),
+            config.discovery_concurrency,
+        );
+        work.pending.insert(harness, receiver);
+        work.pending_deadlines.insert(harness, deadlines);
+    }
+    Ok(())
+}
+
+fn due_rediscovery_deadlines(
+    discoveries: &[DiscoveryRecord],
+    quotas: &[thala_domain::resource::SubscriptionAvailability],
+    harness: HarnessKind,
+    now_unix: u64,
+) -> BTreeSet<u64> {
+    let mut deadlines = discoveries
+        .iter()
+        .filter(|record| record.harness == harness && record.login == LoginState::LoggedOut)
+        .filter_map(|record| record.login_failure_valid_until_unix)
+        .filter(|deadline| *deadline <= now_unix)
+        .collect::<BTreeSet<_>>();
+    for quota in quotas {
+        let is_failure = quota.rate_limited_retry_after_secs.is_some()
+            || quota.five_hour_exhausted
+            || matches!(quota.weekly_remaining_pct, Some(pct) if pct < 10);
+        if is_failure && quota.agent_model.harness == harness_name(harness) {
+            if let Some(deadline) = quota
+                .valid_until_unix
+                .filter(|deadline| *deadline <= now_unix)
+            {
+                deadlines.insert(deadline);
+            }
+        }
+    }
+    deadlines
+}
+
+fn persist_core_discovery(
+    records: &BTreeMap<HarnessKind, DiscoveryRecord>,
+    connection: &Connection,
+    now_unix: u64,
+) -> io::Result<()> {
+    let discovered = records.values().cloned().collect::<Vec<_>>();
+    let available = discovered
+        .iter()
+        .filter(|record| record.cli_present && record.login != LoginState::LoggedOut)
+        .flat_map(|record| {
+            record
+                .available_models
+                .iter()
+                .map(|model| thala_domain::authorization::AgentModel {
+                    harness: harness_name(record.harness).to_owned(),
+                    model: model.clone(),
+                })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    thala_store::write::insert_snapshot_if_changed(
+        connection,
+        SnapshotKind::AgentCapability,
+        SnapshotBody::AgentCapability {
+            available,
+            discovered,
+        },
+        now_unix,
+    )
+    .map_err(store_error)?;
+    Ok(())
+}
+
+fn harness_name(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
     }
 }
 

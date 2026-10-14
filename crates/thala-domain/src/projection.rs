@@ -720,7 +720,12 @@ fn question_label(question: &Question) -> String {
             format!("請主 agent 處理阻塞：{}", blocked_label(reason))
         }
         Question::FinalApproval(id) => format!("請主 agent 核准 ship candidate {id}"),
-        Question::ConflictScopeNeedsApproval(id) => format!("請主 agent 核准衝突範圍 {id}"),
+        Question::ConflictScopeNeedsApproval {
+            ship_candidate_id,
+            resolution_candidate,
+        } => {
+            format!("請主 agent 核准衝突範圍 {ship_candidate_id} 的解決候選 {resolution_candidate}")
+        }
         Question::RejectOrAdjustAuthorization(kind) => {
             format!(
                 "請主 agent 拒絕或調整 git 操作授權：{}",

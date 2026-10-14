@@ -467,7 +467,7 @@ fn p4_resolution_surface_within_hunks() {
         .any(|judgment| judgment.request.point == JudgmentPoint::ConflictResolutionScope));
     assert!(step.actions().iter().any(|action| matches!(
         action,
-        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
     )));
 }
 
@@ -637,7 +637,7 @@ fn p4_conflict_scope_judgment_branches() {
     let failed_step = continue_step(&derivation);
     assert!(failed_step.actions().iter().any(|action| matches!(
         action,
-        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
     )));
 
     let failed_review = conflict_fixture(
@@ -688,7 +688,7 @@ fn p4_conflict_scope_judgment_branches() {
         .iter()
         .any(|action| matches!(
             action,
-            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
         )));
 }
 
@@ -720,7 +720,7 @@ fn p4_conflict_scope_judgment_key_mismatch_asks_main_agent() {
     let step = continue_step(&derivation);
     assert!(step.actions().iter().any(|action| matches!(
         action,
-        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+        NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
     )));
     match &step.trace.judgments[0].outcome {
         JudgmentOutcome::AskMainAgent(AskReason::KeyMismatch {

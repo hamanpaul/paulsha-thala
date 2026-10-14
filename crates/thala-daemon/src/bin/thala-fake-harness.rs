@@ -218,6 +218,9 @@ fn run() -> io::Result<i32> {
         run_git_actions(&scenario, &harness)?;
         wait_after_git_actions(&scenario)?;
         run_git_actions_after_wait(&scenario)?;
+        if let Some(target) = scenario.get("merge_target").and_then(Value::as_str) {
+            commit_with_second_parent(target)?;
+        }
         rewrite_skill_mount(&scenario)?;
     }
 
@@ -617,6 +620,36 @@ fn scenario_value_for_harness<'a>(
         .or_else(|| scenario.get(fallback_key))
 }
 
+fn commit_with_second_parent(target: &str) -> io::Result<()> {
+    let run = |args: &[&str]| -> io::Result<String> {
+        let output = Command::new("git").args(args).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "fake harness git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(String::from_utf8(output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .trim()
+            .to_owned())
+    };
+    run(&["add", "--all"])?;
+    let tree = run(&["write-tree"])?;
+    let commit = run(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        "HEAD",
+        "-p",
+        target,
+        "-m",
+        "fake harness merged target resolution",
+    ])?;
+    run(&["update-ref", "HEAD", &commit])?;
+    Ok(())
+}
+
 fn rewrite_skill_mount(scenario: &Value) -> io::Result<()> {
     let Some(rewrite) = scenario.get("rewrite_skill_mount") else {
         return Ok(());
@@ -704,7 +737,21 @@ fn apply_launch_sequence(scenario: &mut Value) -> io::Result<()> {
     let object = scenario
         .as_object_mut()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "scenario must be an object"))?;
-    for key in ["stdout", "stderr", "exit_code", "sleep_ms", "payload"] {
+    object.remove("model");
+    for key in [
+        "stdout",
+        "stderr",
+        "exit_code",
+        "sleep_ms",
+        "payload",
+        "model",
+        "write_file",
+        "write_content",
+        "git_actions",
+        "merge_target",
+        "used_skills",
+        "skill_usage_reported",
+    ] {
         if let Some(value) = entry.get(key) {
             object.insert(key.to_owned(), value.clone());
         }
@@ -716,7 +763,6 @@ fn apply_launch_sequence(scenario: &mut Value) -> io::Result<()> {
             .cloned()
             .unwrap_or_else(|| Value::String(status.replace('_', " "))),
     );
-    object.remove("model");
     fs::write(state_path, (index + 1).to_string())
 }
 

@@ -4015,7 +4015,7 @@ mod tests {
         let fallback = continue_step("scope judgment unavailable", &facts);
         assert!(fallback.actions().iter().any(|action| matches!(
             action,
-            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval(_))
+            NextAction::AskMainAgent(Question::ConflictScopeNeedsApproval { .. })
         )));
         assert_eq!(fallback.trace.judgments.len(), 1);
         assert!(fallback.trace.derived_approval.is_none());

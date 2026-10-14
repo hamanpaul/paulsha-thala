@@ -2143,3 +2143,302 @@ fn s7_decide_only_answers_current_question_and_records_origin() {
         .expect("Core exits after stale case")
         .success());
 }
+
+/// WP13：ConflictScopeNeedsApproval 的 CLI 回答必須原樣帶入問題所綁的 resolution candidate（R）。
+/// 在 facts 中建立一個 conflict ship 與已採信的 R，並把對應問題寫入 derived view，模擬 Core 已提問的狀態。
+fn wp13_conflict_scope_fixture() -> (
+    common::monitor::Fixture,
+    thala_daemon::config::DaemonConfig,
+    thala_domain::ids::ShipCandidateId,
+    thala_domain::ids::CandidateId,
+) {
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+    };
+    use thala_domain::ids::{CommitId, JobId, Seq, TreeId, WorkDiffId};
+    use thala_domain::job::JobRef;
+    use thala_domain::next_step::Question;
+    use thala_domain::ship_candidate::{
+        ConflictHunk, ConflictInfo, MergeStrategy, ShipCandidate, TargetTip,
+    };
+
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let connection = fixture.open_database();
+    let facts = thala_store::facts::load_claim_facts(&connection, &fixture.claim)
+        .expect("load fixture claim facts");
+    let source = facts.candidates[0].clone();
+    let ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        TargetTip {
+            repo: facts.claim.repo.clone(),
+            branch: facts.claim.target_branch.clone(),
+            commit: facts.merge_queue.current_tip.clone(),
+        },
+        MergeStrategy::MergeCommit,
+        TreeId::from("wp13-ship-tree"),
+        Some(ConflictInfo {
+            hunks: vec![ConflictHunk {
+                file: "src/lib.rs".into(),
+                start: 1,
+                end: 4,
+            }],
+        }),
+        Seq(facts.observed_seq.0 + 1),
+    );
+    thala_store::write::insert_ship_candidate(&connection, &ship)
+        .expect("persist conflicted ship candidate");
+
+    let accept_resolution = |tree: &str, job: &str, seq: u64| {
+        let candidate = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from(tree),
+                base: CommitId::from("wp13-conflict-base"),
+                work_diff: WorkDiffId::from(format!("wd-{tree}")),
+            },
+            facts.spec.version,
+            Lineage {
+                parent: Some(source.id.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: source.id.clone(),
+                    ship_candidate: ship.id.clone(),
+                },
+            },
+            None,
+        );
+        thala_store::write::insert_candidate(&connection, &candidate)
+            .expect("persist resolution candidate");
+        let acceptance = AcceptanceRecord::new(
+            Some(JobRef {
+                job: JobId::from(job),
+                attempt: 1,
+            }),
+            None,
+            Seq(seq),
+            CandidateChecks {
+                commit_exists: true,
+                lineage_ok: true,
+                within_allowed_scope: true,
+                branch_rules_ok: true,
+                terminal_collected: true,
+            },
+        )
+        .expect("all candidate checks are true");
+        thala_store::write::accept_candidate(&connection, &candidate.id, &acceptance)
+            .expect("accept resolution candidate");
+        candidate.id
+    };
+    let r1 = accept_resolution("wp13-r1-tree", "wp13-r1-job", facts.observed_seq.0 + 2);
+
+    let mut view = fixture.view.clone();
+    view.questions = vec![Question::ConflictScopeNeedsApproval {
+        ship_candidate_id: ship.id.clone(),
+        resolution_candidate: r1.clone(),
+    }];
+    thala_store::write::persist_derived_view(&connection, &view)
+        .expect("persist conflict-scope question for CLI input");
+    drop(connection);
+    (fixture, config, ship.id, r1)
+}
+
+fn wp13_answer_request_rows(
+    config: &thala_daemon::config::DaemonConfig,
+    claim: &str,
+) -> Vec<(String, String)> {
+    let connection = thala_store::connection::open_read_only(common::cli::state_db(config))
+        .expect("open state read-only");
+    let mut statement = connection
+        .prepare(
+            "SELECT question_json, answer_json FROM answer_requests WHERE claim_id = ?1 ORDER BY requested_seq",
+        )
+        .expect("prepare answer request query");
+    statement
+        .query_map([claim], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query answer requests")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read answer request rows")
+}
+
+#[test]
+fn wp13_decide_approve_carries_question_resolution_candidate_unchanged() {
+    use thala_domain::next_step::Question;
+
+    let (fixture, config, ship_id, r1) = wp13_conflict_scope_fixture();
+    let answer_path = fixture.runtime.root.path().join("wp13-approve.json");
+    fs::write(
+        &answer_path,
+        serde_json::to_vec(&serde_json::json!("approve")).unwrap(),
+    )
+    .unwrap();
+
+    let output = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            answer_path.to_str().unwrap(),
+        ],
+    )
+    .expect("run decide Approve for conflict-scope question");
+    assert!(output.status.success(), "decide failed: {output:?}");
+
+    let rows = wp13_answer_request_rows(&config, fixture.claim.as_ref());
+    assert_eq!(rows.len(), 1, "exactly one answer request is written");
+    let stored: Question = serde_json::from_str(&rows[0].0).expect("stored question parses");
+    assert_eq!(
+        stored,
+        Question::ConflictScopeNeedsApproval {
+            ship_candidate_id: ship_id,
+            resolution_candidate: r1,
+        },
+        "CLI forwards the question's resolution candidate without rewriting it"
+    );
+}
+
+#[test]
+fn wp13_decide_exposes_no_input_that_can_rewrite_resolution_candidate() {
+    let (fixture, config, _ship_id, _r1) = wp13_conflict_scope_fixture();
+    let before = wp13_answer_request_rows(&config, fixture.claim.as_ref());
+
+    // 沒有 CLI 旗標可指定 resolution candidate。
+    let flagged = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            "unused.json",
+            "--resolution-candidate",
+            "wp13-forged-candidate",
+        ],
+    )
+    .expect("run decide with a forged resolution flag");
+    assert_eq!(flagged.status.code(), Some(2), "unknown flag is refused");
+
+    // AnswerRecord 不接受附帶的 resolution candidate 欄位。
+    let answer_path = fixture.runtime.root.path().join("wp13-forged-answer.json");
+    fs::write(
+        &answer_path,
+        serde_json::to_vec(&serde_json::json!({
+            "approve": {"resolution_candidate": "wp13-forged-candidate"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let forged = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            answer_path.to_str().unwrap(),
+        ],
+    )
+    .expect("run decide with a forged resolution field in the answer");
+    assert_eq!(
+        forged.status.code(),
+        Some(2),
+        "forged answer shape is refused"
+    );
+
+    let after = wp13_answer_request_rows(&config, fixture.claim.as_ref());
+    assert_eq!(after, before, "refused inputs write no answer request");
+    assert!(
+        after
+            .iter()
+            .all(|(question, _)| !question.contains("wp13-forged-candidate")),
+        "no stored request carries the forged candidate"
+    );
+}
+
+#[test]
+fn wp13_decide_stale_conflict_scope_question_writes_no_request() {
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin, Lineage,
+    };
+    use thala_domain::ids::{CommitId, JobId, Seq, TreeId, WorkDiffId};
+    use thala_domain::job::JobRef;
+
+    let (fixture, config, ship_id, _r1) = wp13_conflict_scope_fixture();
+    // 持久化的問題仍綁 R1；之後 R2 被採信為新的解決候選，舊問題變為過期。
+    let connection = fixture.open_database();
+    let facts = thala_store::facts::load_claim_facts(&connection, &fixture.claim)
+        .expect("reload facts after R1");
+    let source = facts.candidates[0].clone();
+    let r2 = Candidate::new(
+        facts.claim.id.clone(),
+        CandidateIdentity::Git {
+            tree: TreeId::from("wp13-r2-tree"),
+            base: CommitId::from("wp13-conflict-base"),
+            work_diff: WorkDiffId::from("wd-wp13-r2-tree"),
+        },
+        facts.spec.version,
+        Lineage {
+            parent: Some(source.id.clone()),
+            origin: CandidateOrigin::ConflictResolution {
+                from: source.id.clone(),
+                ship_candidate: ship_id,
+            },
+        },
+        None,
+    );
+    thala_store::write::insert_candidate(&connection, &r2).expect("persist R2");
+    let acceptance = AcceptanceRecord::new(
+        Some(JobRef {
+            job: JobId::from("wp13-r2-job"),
+            attempt: 1,
+        }),
+        None,
+        Seq(facts.observed_seq.0 + 3),
+        CandidateChecks {
+            commit_exists: true,
+            lineage_ok: true,
+            within_allowed_scope: true,
+            branch_rules_ok: true,
+            terminal_collected: true,
+        },
+    )
+    .expect("all candidate checks are true");
+    thala_store::write::accept_candidate(&connection, &r2.id, &acceptance).expect("accept R2");
+    drop(connection);
+
+    let before = wp13_answer_request_rows(&config, fixture.claim.as_ref());
+    let answer_path = fixture.runtime.root.path().join("wp13-stale-approve.json");
+    fs::write(
+        &answer_path,
+        serde_json::to_vec(&serde_json::json!("approve")).unwrap(),
+    )
+    .unwrap();
+    let stale = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            answer_path.to_str().unwrap(),
+        ],
+    )
+    .expect("run decide against the stale conflict-scope question");
+    assert_eq!(stale.status.code(), Some(3), "stale question is rejected");
+    let after = wp13_answer_request_rows(&config, fixture.claim.as_ref());
+    assert_eq!(after, before, "stale rejection writes no answer request");
+}

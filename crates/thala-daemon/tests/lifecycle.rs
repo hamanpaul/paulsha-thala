@@ -1423,10 +1423,40 @@ fn s11_2_windows_job_object_survives_daemon_exit_and_reopens_by_name() {
         thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(reason, "tree_exited");
-    assert!(matches!(
-        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
+    // The restarted daemon's Core ticks harvest a launched row as soon as its exit row exists, so
+    // the stub below can lose that race and report `AlreadyCollected` (Windows CI r4/r7/r8/r9 with
+    // the same final assertion). Wait (bounded at 30 s) for the collected flag Core persists, then
+    // harvest through the stub: either outcome means the job was collected.
+    let collect_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let collected: Option<i64> = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        if collected == Some(1) {
+            break;
+        }
+        assert!(
+            Instant::now() < collect_deadline,
+            "job was not collected after the process-tree exit; {}",
+            common::wp7::launch_tree_diagnostic(&config.paths, Some(&job.r#ref))
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let harvest = common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap();
+    assert!(
+        matches!(
+            harvest,
+            thala_store::write::HarvestOutcome::Collected(_)
+                | thala_store::write::HarvestOutcome::AlreadyCollected
+        ),
+        "stub harvest after collection returned {harvest:?}; {}",
+        common::wp7::launch_tree_diagnostic(&config.paths, Some(&job.r#ref))
+    );
     restarted.0.kill().unwrap();
     restarted.0.wait().unwrap();
 }

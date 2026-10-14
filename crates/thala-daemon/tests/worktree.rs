@@ -3467,7 +3467,7 @@ fn s17f_delete_branch_retries_with_new_operation_after_ref_lock_is_released() {
         attempts[1].result,
         Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
     ));
-    assert!(GitCli::open(runtime.repo_dir)
+    assert!(GitCli::open(runtime.repo_dir.clone())
         .unwrap()
         .for_each_ref(&format!("refs/heads/{branch}"))
         .unwrap()
@@ -3512,7 +3512,7 @@ fn s17f_delete_branch_retry_recovers_after_core_restart() {
         attempts[1].result,
         Some(thala_domain::git_operation::GitOperationResult::Succeeded { .. })
     ));
-    assert!(GitCli::open(runtime.repo_dir)
+    assert!(GitCli::open(runtime.repo_dir.clone())
         .unwrap()
         .for_each_ref(&format!("refs/heads/{branch}"))
         .unwrap()

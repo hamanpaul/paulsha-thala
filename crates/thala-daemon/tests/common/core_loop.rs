@@ -142,11 +142,29 @@ impl Drop for CoreProcess {
     }
 }
 
+/// Files one Core generation leaves in the state directory that must not leak into the next one:
+/// a stale `core-stop` makes the replacement Core exit right after publishing its identity (the
+/// Windows stop protocol), and stale identity／tick files let waits return before the new Core ran.
+const GENERATION_MARKERS: [&str; 3] = ["core-stop", "core-runtime.json", "core-tick.json"];
+
+fn clear_generation_markers(state_dir: &Path) -> io::Result<()> {
+    for name in GENERATION_MARKERS {
+        match fs::remove_file(state_dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 pub fn spawn_core(
     runtime: &TestRuntime,
     config: &DaemonConfig,
     instance: &str,
 ) -> io::Result<CoreProcess> {
+    // Callers stop or kill the previous generation (and reap it) before spawning the next one.
+    clear_generation_markers(Path::new(&config.paths.state_dir))?;
     static NEXT_STDERR_LOG: AtomicU64 = AtomicU64::new(0);
     let config_path = runtime.root.path().join("core-loop-test-config.json");
     fs::write(&config_path, serde_json::to_vec(config)?)?;

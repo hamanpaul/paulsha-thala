@@ -1086,13 +1086,11 @@ fn old_instance_jobs_exited(
                         &job.r#ref,
                         "collected job's runtime and launch records are missing; exit recorded from collection state",
                     ));
-                    thala_store::write::record_process_tree_exit(
+                    thala_daemon::rediscover::record_exit_from_collection(
                         connection,
                         &job.r#ref,
                         &envelope.runtime_instance_id,
-                        "runtime_instance_changed",
-                    )
-                    .map_err(store_io)?;
+                    )?;
                     continue;
                 }
                 doctor_entries.push(undetermined_job(

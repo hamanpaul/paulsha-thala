@@ -134,10 +134,15 @@ fn f_w4_builder_without_commit_has_no_candidate_or_ref() {
     };
     core.request_stop().unwrap();
     assert!(core.wait().unwrap().success());
-    assert!(matches!(
+    assert!(
+        matches!(
+            result.outcome,
+            thala_domain::job::JobOutcome::Completed { .. }
+        ),
+        "outcome {:?}\n{}",
         result.outcome,
-        thala_domain::job::JobOutcome::Completed { .. }
-    ));
+        common::worktree_cleanup::job_stderr_diagnostic(&runtime, &job.r#ref)
+    );
 
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     assert!(facts.decisions.iter().any(|decision| matches!(
@@ -268,7 +273,9 @@ fn run_live_branch_mutation(mutation: LiveBranchMutation) {
     assert!(core.wait().unwrap().success());
     assert_eq!(
         result.outcome,
-        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation)
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::BranchMutation),
+        "{}",
+        common::worktree_cleanup::job_stderr_diagnostic(&runtime, &job.r#ref)
     );
 
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
@@ -562,7 +569,9 @@ fn e7_oversized_unregistered_observation_keeps_orphan_and_skips_prune() {
         .worktree_list()
         .unwrap()
         .iter()
-        .any(|record| record.prunable && std::path::Path::new(&record.path) == prunable);
+        .any(|record| {
+            record.prunable && common::worktree_cleanup::same_worktree_path(&record.path, &prunable)
+        });
     fs::write(release, b"continue").unwrap();
     assert!(wrappers.remove(0).wait().unwrap().success());
 

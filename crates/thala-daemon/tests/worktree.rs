@@ -1892,7 +1892,7 @@ fn s17f_2_reconcile_does_not_move_parent_of_four_component_registered_worktree()
         .worktree_list()
         .unwrap()
         .iter()
-        .any(|record| record.path == path.to_string_lossy()));
+        .any(|record| common::worktree_cleanup::same_worktree_path(&record.path, &path)));
 }
 
 #[test]

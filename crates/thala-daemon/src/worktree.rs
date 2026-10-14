@@ -943,6 +943,31 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
     }
 }
 
+/// Path text as an operator reads it. On Windows git prints `C:/x/y` and canonicalize returns the
+/// verbatim `\\?\C:\x\y`; this drops the verbatim prefix and uses backslashes.
+fn display_path_text(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        let stripped = path
+            .strip_prefix(r"\\?\UNC\")
+            .map(|tail| format!(r"\\{tail}"))
+            .or_else(|| path.strip_prefix(r"\\?\").map(str::to_owned))
+            .unwrap_or_else(|| path.to_owned());
+        stripped.replace('/', "\\")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_owned()
+    }
+}
+
+/// The text an unregistered-worktree observation stores: the display form with forward slashes,
+/// the spelling the observation file has always used. Without the verbatim prefix the same path
+/// reads `C:/...` here and in the test that names it.
+fn observation_path_text(path: &Path) -> String {
+    display_path_text(&path.to_string_lossy()).replace('\\', "/")
+}
+
 fn paths_equal(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -1376,7 +1401,7 @@ fn reconcile_worktrees(
                 if !git_record.prunable {
                     orphan_paths
                         .entry(path.clone())
-                        .or_insert_with(|| path.to_string_lossy().replace('\\', "/"));
+                        .or_insert_with(|| observation_path_text(&path));
                 }
             }
             Err(_) => {
@@ -1385,7 +1410,10 @@ fn reconcile_worktrees(
                         DoctorKind::WorktreeKept,
                         None,
                         None,
-                        format!("管理範圍外的 worktree，未處理：{}", git_record.path),
+                        format!(
+                            "管理範圍外的 worktree，未處理：{}",
+                            display_path_text(&git_record.path)
+                        ),
                     ));
                 }
             }

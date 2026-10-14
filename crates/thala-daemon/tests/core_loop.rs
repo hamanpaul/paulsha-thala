@@ -159,8 +159,9 @@ fn c8_second_real_core_exits_without_overwriting_runtime_identity() {
     let identity_bytes = fs::read(Path::new(&config.paths.state_dir).join("core-runtime.json"))
         .expect("read owner's runtime identity");
 
-    let mut duplicate = common::core_loop::spawn_core(&runtime, &config, "ri-core-duplicate")
-        .expect("spawn duplicate Core");
+    let mut duplicate =
+        common::core_loop::spawn_core_beside_live_owner(&runtime, &config, "ri-core-duplicate")
+            .expect("spawn duplicate Core");
     let status = duplicate
         .wait()
         .expect("duplicate exits after lock conflict");

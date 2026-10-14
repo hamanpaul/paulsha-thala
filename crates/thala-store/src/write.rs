@@ -138,23 +138,22 @@ static WORKTREE_DELETED_TEST_PAUSE: std::sync::OnceLock<
 #[cfg(debug_assertions)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
-pub struct WorktreeDeletedObservation {
+pub struct WorktreeDeletedTrace {
     pub in_transaction_at_pause: bool,
     pub at_pause: TxTrace,
     pub at_deleted_write: Option<TxTrace>,
 }
 
 #[cfg(debug_assertions)]
-static WORKTREE_DELETED_TEST_OBSERVATION: std::sync::Mutex<
-    Option<(String, WorktreeDeletedObservation)>,
-> = std::sync::Mutex::new(None);
+static WORKTREE_DELETED_TEST_OBSERVATION: std::sync::Mutex<Option<(String, WorktreeDeletedTrace)>> =
+    std::sync::Mutex::new(None);
 
 /// 讀取指定 worktree 最近一次暫停點觀測（僅供測試）。
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn worktree_deleted_observation_for_test(
     worktree: &WorktreeId,
-) -> Option<WorktreeDeletedObservation> {
+) -> Option<WorktreeDeletedTrace> {
     let guard = WORKTREE_DELETED_TEST_OBSERVATION.lock().ok()?;
     guard
         .as_ref()
@@ -1757,7 +1756,7 @@ fn pause_worktree_deleted_after_check_for_test(
         .map_err(|_| StoreError::InvalidData("worktree Deleted observation poisoned".into()))? =
         Some((
             worktree.0.clone(),
-            WorktreeDeletedObservation {
+            WorktreeDeletedTrace {
                 in_transaction_at_pause: !tx.is_autocommit(),
                 at_pause: thread_tx_trace_for_test(),
                 at_deleted_write: None,

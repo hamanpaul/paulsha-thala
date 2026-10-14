@@ -640,6 +640,33 @@ fn s11_7_crash_after_launch_json_relaunches_once() {
     let _ = run_s11_7_crash_after_launch_json_relaunches_once();
 }
 
+/// Reads a fake harness execution count. A count that was never written means the harness did not
+/// reach its counter, so the failure carries the wrapper's stderr and the job's runtime directory.
+fn read_fake_exec_count(count_path: &Path, runtime_dir: &Path) -> String {
+    match fs::read_to_string(count_path) {
+        Ok(text) => text.trim().to_owned(),
+        Err(error) => {
+            // The harness shares the wrapper's stderr.log (its "fake harness error" lines land
+            // there); wrapper.stderr.log holds the wrapper's own refusals.
+            let tail = |name: &str| {
+                let text = fs::read_to_string(runtime_dir.join(name))
+                    .unwrap_or_else(|read| format!("<unreadable: {read}>"));
+                let start = text.len().saturating_sub(4096);
+                let start = (start..=text.len())
+                    .find(|index| text.is_char_boundary(*index))
+                    .unwrap_or(text.len());
+                format!("--- {name} (tail) ---\n{}", &text[start..])
+            };
+            panic!(
+                "fake harness execution count is unreadable ({error})\n{}\n{}\n{}",
+                tail("stderr.log"),
+                tail("wrapper.stderr.log"),
+                common::wp7::runtime_directory_diagnostic(runtime_dir)
+            )
+        }
+    }
+}
+
 fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
     common::TestRuntime,
     thala_store::connection::Connection,
@@ -738,7 +765,7 @@ fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
         .get("THALA_FAKE_EXEC_COUNT")
         .map(Path::new)
         .unwrap();
-    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+    assert_eq!(read_fake_exec_count(count_path, &runtime_dir), "1");
     let worktree_path = Path::new(&config.paths.worktree_root)
         .join(job.claim.as_ref())
         .join(job.r#ref.job.as_ref())
@@ -1065,7 +1092,7 @@ fn run_worktree_intent_crash_recovery(
     assert!(records.iter().all(|record| !record.prunable));
     assert!(records
         .iter()
-        .any(|record| Path::new(&record.path) == worktree_path));
+        .any(|record| common::worktree_cleanup::same_worktree_path(&record.path, &worktree_path)));
     let count = Path::new(&config.paths.runtime_root)
         .join("fake-execution-counts")
         .join(format!("{}@{}.count", job.r#ref.job, job.r#ref.attempt));
@@ -1104,6 +1131,9 @@ fn wp12b_crash_launch_process(
         .env_clear()
         .env("THALA_WP12B_LAUNCH_CRASH_INPUT", input_path)
         .current_dir(runtime.root.path());
+    // The launch path runs `git --version`; with env_clear the child needs git's directory on PATH
+    // (on Windows a missing git makes every launch return early, before any crash point).
+    common::add_git_to_command_path(&mut command);
     if let Some(pause_dir) = pause_dir {
         command
             .env("THALA_TEST_PAUSE_AT", serde_point_name(point))
@@ -1193,18 +1223,19 @@ fn s17f_wp12b_launch_crash_child() {
         );
         thala_daemon::crash_point::arm_pause(point, PathBuf::from(pause_dir));
     }
+    let mut doctor_entries = Vec::new();
     thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,
         runtime_instance_id,
         Some(thala_domain::job::JobIsolation::SameUidOptIn),
         &std::collections::BTreeMap::from([(thala_domain::agent::HarnessKind::Codex, discovery)]),
-        &mut Vec::new(),
+        &mut doctor_entries,
         &mut Vec::new(),
         &common::launch::TestProcessTree::new(),
     )
     .expect("launcher exits through configured worktree crash point");
-    panic!("launcher returned without reaching {point:?}");
+    panic!("launcher returned without reaching {point:?}; doctor entries: {doctor_entries:?}");
 }
 
 fn terminal_temporary_file(runtime_dir: &Path) -> PathBuf {
@@ -1692,7 +1723,7 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
     assert!(registered.iter().all(|record| !record.prunable));
     assert!(registered
         .iter()
-        .any(|record| Path::new(&record.path) == worktree_path));
+        .any(|record| common::worktree_cleanup::same_worktree_path(&record.path, &worktree_path)));
     common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
@@ -2678,7 +2709,7 @@ fn assert_real_launch_crash_is_adopted(
         std::thread::sleep(Duration::from_millis(10));
     }
     let count_path = Path::new(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
-    assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
+    assert_eq!(read_fake_exec_count(count_path, &runtime_dir), "1");
     common::worktree_cleanup::harvest_with_core_at_cut(
         &runtime,
         &config,

@@ -612,6 +612,21 @@ pub fn normalized(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Whether a path text from `git worktree list` names `path`. Git prints forward slashes on
+/// Windows (`C:/x/y`), so a plain `Path` or string comparison with `C:\x\y` never matches there.
+pub fn same_worktree_path(git_text: &str, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        git_text
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&path.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(git_text) == path
+    }
+}
+
 /// Terminate only the Core process whose PID and start time are recorded in this isolated runtime.
 /// This is used to reap a Core child when a crash fixture intentionally kills its test-owned
 /// daemon parent.
@@ -896,4 +911,22 @@ pub fn produced_trees_readable_after_gc(git: &GitCli, expected_trees: &[TreeId])
         )
         .is_ok()
     })
+}
+
+/// The tail of a job's `stderr.log` and `wrapper.stderr.log` in the runtime root, for a failure
+/// message. The fake builder's own errors (for example a failed scenario git action) land in
+/// `stderr.log`, so an unexpected job outcome can be explained from the message alone.
+pub fn job_stderr_diagnostic(runtime: &TestRuntime, job: &JobRef) -> String {
+    let runtime_dir =
+        Path::new(&runtime.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt));
+    let tail = |name: &str| {
+        let text = fs::read_to_string(runtime_dir.join(name))
+            .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+        let mut start = text.len().saturating_sub(2048);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("--- {name} (tail) ---\n{}", &text[start..])
+    };
+    format!("{}\n{}", tail("stderr.log"), tail("wrapper.stderr.log"))
 }

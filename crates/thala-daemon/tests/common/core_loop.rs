@@ -190,6 +190,25 @@ pub fn spawn_core(
 ) -> io::Result<CoreProcess> {
     // Callers stop or kill the previous generation (and reap it) before spawning the next one.
     clear_generation_markers(Path::new(&config.paths.state_dir))?;
+    spawn_core_process(runtime, config, instance)
+}
+
+/// Starts a Core while another Core still owns the runtime root. The generation markers of the
+/// live owner (its `core-runtime.json` identity in particular) are left in place, so the duplicate
+/// is judged only by the OS lock it fails to take.
+pub fn spawn_core_beside_live_owner(
+    runtime: &TestRuntime,
+    config: &DaemonConfig,
+    instance: &str,
+) -> io::Result<CoreProcess> {
+    spawn_core_process(runtime, config, instance)
+}
+
+fn spawn_core_process(
+    runtime: &TestRuntime,
+    config: &DaemonConfig,
+    instance: &str,
+) -> io::Result<CoreProcess> {
     static NEXT_STDERR_LOG: AtomicU64 = AtomicU64::new(0);
     let config_path = runtime.root.path().join("core-loop-test-config.json");
     fs::write(&config_path, serde_json::to_vec(config)?)?;

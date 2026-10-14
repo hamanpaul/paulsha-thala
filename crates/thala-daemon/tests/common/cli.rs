@@ -180,6 +180,9 @@ pub fn run(runtime: &TestRuntime, config: &DaemonConfig, args: &[&str]) -> io::R
         .env("HOME", &config.paths.credential_source_home)
         .env("USERPROFILE", &config.paths.credential_source_home)
         .current_dir(runtime.root.path());
+    // The explicit PATH above is the minimal system PATH, which has no Git directory on Windows. The
+    // CLI's live doctor counts run `git`, so the child needs the test process's Git directory too.
+    super::add_git_to_command_path(&mut command);
     command.output()
 }
 

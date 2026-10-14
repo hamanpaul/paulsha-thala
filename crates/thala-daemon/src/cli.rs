@@ -144,6 +144,12 @@ enum CliError {
     Rejected(&'static str),
     Store,
     Io,
+    /// A local read or Git query failed; `stage` names the step and `detail` is its error text,
+    /// printed on stderr so a failing run can be diagnosed from its output alone.
+    IoAt {
+        stage: &'static str,
+        detail: String,
+    },
 }
 
 impl CliError {
@@ -151,7 +157,7 @@ impl CliError {
         match self {
             Self::Input(_) => 2,
             Self::Rejected(_) => 3,
-            Self::Store | Self::Io => 4,
+            Self::Store | Self::Io | Self::IoAt { .. } => 4,
         }
     }
 
@@ -159,7 +165,7 @@ impl CliError {
         match self {
             Self::Input(message) | Self::Rejected(message) => message,
             Self::Store => "資料庫操作失敗",
-            Self::Io => "本機資料讀寫失敗",
+            Self::Io | Self::IoAt { .. } => "本機資料讀寫失敗",
         }
     }
 }
@@ -208,8 +214,19 @@ pub fn run(
         }
         Err(error) => {
             eprintln!("{}", error.message());
+            if let CliError::IoAt { stage, detail } = &error {
+                eprintln!("診斷：{stage}：{detail}");
+            }
             error.exit_code()
         }
+    }
+}
+
+/// Turn a failed local read or Git query into [`CliError::IoAt`] for the named stage.
+fn io_at<E: std::fmt::Display>(stage: &'static str) -> impl FnOnce(E) -> CliError {
+    move |error| CliError::IoAt {
+        stage,
+        detail: error.to_string(),
     }
 }
 
@@ -657,7 +674,7 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
             }
         }
     }
-    let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(|_| CliError::Io)?;
+    let git = thala_git::cli::GitCli::open(&config.repo_dir).map_err(io_at("打開 Git 倉庫"))?;
     let root = Path::new(&config.paths.worktree_root);
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let main_checkout = Path::new(&config.repo_dir)
@@ -665,7 +682,7 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
         .unwrap_or_else(|_| PathBuf::from(&config.repo_dir));
     let main_git_metadata = canonical_or_original(&main_checkout.join(".git"));
     let mut live_worktrees = BTreeSet::new();
-    for record in git.worktree_list().map_err(|_| CliError::Io)? {
+    for record in git.worktree_list().map_err(io_at("列出 worktree"))? {
         let path = PathBuf::from(record.path);
         let canonical = canonical_or_original(&path);
         if canonical != main_checkout
@@ -688,7 +705,9 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
         .iter()
         .filter(|path| !registered_paths.contains(*path))
         .count();
-    let local_branches = git.local_branches("thala/").map_err(|_| CliError::Io)?;
+    let local_branches = git
+        .local_branches("thala/")
+        .map_err(io_at("列出 thala 本地分支"))?;
     let residual_branches = local_branches
         .iter()
         .filter(|branch| !registered_branches.contains(branch.as_ref()))
@@ -746,10 +765,10 @@ fn scan_worktree_directories(
         {
             continue;
         }
-        let entries = fs::read_dir(&directory).map_err(|_| CliError::Io)?;
+        let entries = fs::read_dir(&directory).map_err(io_at("讀取 worktree_root"))?;
         for entry in entries {
-            let entry = entry.map_err(|_| CliError::Io)?;
-            let kind = entry.file_type().map_err(|_| CliError::Io)?;
+            let entry = entry.map_err(io_at("讀取 worktree_root 項目"))?;
+            let kind = entry.file_type().map_err(io_at("讀取項目類型"))?;
             if kind.is_symlink() || !kind.is_dir() {
                 continue;
             }

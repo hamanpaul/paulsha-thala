@@ -26,7 +26,32 @@ pub fn run_cli_with_env(
         .env("HOME", &config.paths.credential_source_home)
         .env("USERPROFILE", &config.paths.credential_source_home)
         .current_dir(runtime.root.path());
+    // The CLI's live doctor counts run `git`; the explicit PATH above has no Git directory on Windows.
+    super::add_git_to_command_path(&mut command);
     command.output()
+}
+
+/// A Core this helper started. Dropping it while the Core still runs (an assertion panicked before
+/// the normal stop) kills the Core, so it cannot keep the runtime's core.lock for the next case.
+struct CoreGuard(Option<super::core_loop::CoreProcess>);
+
+impl Drop for CoreGuard {
+    fn drop(&mut self) {
+        if let Some(core) = self.0.as_mut() {
+            let _ = core.kill();
+        }
+    }
+}
+
+/// Removes a `core-stop` flag left by an earlier Core in the same runtime root. A Windows Core checks
+/// that flag before its first tick, so a stale flag makes the next Core exit before it publishes a
+/// derived view.
+fn clear_stale_core_stop(config: &thala_daemon::config::DaemonConfig) {
+    match fs::remove_file(Path::new(&config.paths.state_dir).join("core-stop")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => panic!("remove stale core-stop flag: {error}"),
+    }
 }
 
 /// Let a real Core tick create the derived view, then verify the CLI projection
@@ -197,19 +222,24 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         );
     }
 
-    let owned_core = if owns_core {
-        let mut core = super::core_loop::spawn_core(
-            runtime,
-            config,
-            &format!("ri-wp13-status-{}", claim.as_ref()),
-        )
-        .expect("start real Core for the status projection fixture");
-        core.wait_for_runtime_identity()
+    let mut owned_core = CoreGuard(None);
+    if owns_core {
+        clear_stale_core_stop(config);
+        owned_core.0 = Some(
+            super::core_loop::spawn_core(
+                runtime,
+                config,
+                &format!("ri-wp13-status-{}", claim.as_ref()),
+            )
+            .expect("start real Core for the status projection fixture"),
+        );
+        owned_core
+            .0
+            .as_mut()
+            .expect("Core was stored above")
+            .wait_for_runtime_identity()
             .expect("Core publishes its runtime identity");
-        Some(core)
-    } else {
-        None
-    };
+    }
     let database = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .expect("open Core output read-only");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -228,9 +258,13 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "Core did not publish a current derived view for {} (watermark {current_seq}, view {:?})",
+            "Core did not publish a current derived view for {} (watermark {current_seq}, view {:?})\n{}",
             claim,
-            thala_store::facts::load_derived_view(&database, claim).unwrap().map(|view| view.facts_seq)
+            thala_store::facts::load_derived_view(&database, claim).unwrap().map(|view| view.facts_seq),
+            owned_core
+                .0
+                .as_ref()
+                .map_or_else(|| "no Core owned by this helper".to_owned(), |core| core.stderr_diagnostics())
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -404,7 +438,7 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         attempt: 1,
     }));
     assert!(thala_domain::projection::admit(&effective, &Ok(Box::new(absent))).is_err());
-    if let Some(mut core) = owned_core {
+    if let Some(mut core) = owned_core.0.take() {
         core.request_stop()
             .expect("stop Core after status assertion");
         let exit = core.wait().expect("Core exits after status assertion");

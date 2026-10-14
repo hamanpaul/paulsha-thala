@@ -385,6 +385,38 @@ fn s7_refresh_skills_uses_injected_temporary_roots() {
     assert!(skills.scanned_unix.is_some());
 }
 
+/// Facts about a refresh whose fake harness left no argv record, for a CI log that cannot be re-run
+/// locally: the refresh output, whether each toolchain and harness path canonicalizes, and the
+/// fallback argv log if the harness wrote there.
+fn fake_harness_refresh_diagnostics(
+    runtime: &common::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    refresh: &std::process::Output,
+) -> String {
+    let toolchain = config
+        .toolchain_executables
+        .iter()
+        .map(|(name, path)| format!("{name}={:?}", Path::new(path).canonicalize().map(|_| ())))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let harnesses = config
+        .harness_executables
+        .iter()
+        .map(|(harness, path)| {
+            format!(
+                "{harness:?}: canonicalize={:?}",
+                Path::new(path).canonicalize().map(|_| ())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let fallback_log = fs::read_to_string(runtime.root.path().join("job-homes/job-test/argv.log"))
+        .unwrap_or_else(|error| format!("unreadable: {error}"));
+    format!(
+        "refresh {refresh:?}\ntoolchain: {toolchain}\nharnesses: {harnesses}\nfallback argv.log: {fallback_log}"
+    )
+}
+
 #[test]
 fn s11_12_refresh_runs_only_free_commands_without_paid_calls() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
@@ -403,6 +435,11 @@ fn s11_12_refresh_runs_only_free_commands_without_paid_calls() {
     assert!(refresh.status.success(), "refresh failed: {refresh:?}");
 
     let tables = common::discovery::harness_tables().expect("load declared free commands");
+    assert!(
+        runtime.root.path().join("refresh-argv").is_dir(),
+        "refresh ran no fake harness\n{}",
+        fake_harness_refresh_diagnostics(&runtime, &config, &refresh)
+    );
     let argv_records = common::discovery::argv_log(&runtime).expect("read fake harness argv log");
     assert!(
         !argv_records.is_empty(),
@@ -1016,7 +1053,11 @@ fn s11_12_credential_removed_reflected_on_rediscover() {
         .iter()
         .filter(|agent| agent["subscription"] == "codex")
         .collect::<Vec<_>>();
-    assert!(!codex_agents.is_empty());
+    assert!(
+        !codex_agents.is_empty(),
+        "no codex agent after refresh\n{}",
+        fake_harness_refresh_diagnostics(&runtime, &config, &refresh)
+    );
     assert!(codex_agents.iter().all(|agent| agent["label"] == "不可用"));
     let discovery = codex_agents[0]["discovery"].clone();
     assert_eq!(discovery["login"], "logged_out");
@@ -1173,7 +1214,11 @@ fn s11_12_status_agents_equal_availability_table() {
             4,
             "all declared dispatch models appear for {state}"
         );
-        assert!(target.iter().all(|agent| agent["label"] == expected_label));
+        assert!(
+            target.iter().all(|agent| agent["label"] == expected_label),
+            "state {state}: expected label {expected_label}, got {target:?}\n{}",
+            fake_harness_refresh_diagnostics(&runtime, &config, &refresh)
+        );
         let expected_decision_value = if expected_decision == "waiting_only" {
             serde_json::json!({"waiting_only": {"retry_after_secs": 30}})
         } else {

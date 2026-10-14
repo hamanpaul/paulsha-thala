@@ -10,7 +10,9 @@ use thala_domain::ids::{
     JobId, LedgerEntryId, NonEmptyString, OperationId, RepoId, ReservationId, Seq, StageId, TreeId,
     WorktreeId,
 };
-use thala_domain::job::{JobRef, JobState, RuntimeEnvelope};
+use thala_domain::job::{
+    JobOutcome, JobRef, JobResult, JobResultBinding, JobState, RuntimeEnvelope,
+};
 use thala_domain::next_step::derive_next_step;
 use thala_domain::ports::{DeterministicFallback, GitHistoryPort};
 use thala_domain::resource::SubscriptionAvailability;
@@ -787,6 +789,107 @@ fn m2_adv_16_sqlite_current_ship_candidate_input_keeps_worktree() {
     )
     .unwrap();
     assert_eq!(parent.children[0].terminal_candidate, None);
+}
+
+#[test]
+fn wp12b_r10_cross_claim_consumer_reference_ends_after_core_collection() {
+    assert_cross_claim_consumer_reference_ends_after_core_collection(false);
+}
+
+#[test]
+fn wp12b_r10_cross_claim_ship_consumer_reference_ends_after_core_collection() {
+    assert_cross_claim_consumer_reference_ends_after_core_collection(true);
+}
+
+fn assert_cross_claim_consumer_reference_ends_after_core_collection(ship_input: bool) {
+    let (connection, claim, worktree, candidate, ship) =
+        cross_claim_worktree_fixture(!ship_input, ship_input);
+    let reference = ship
+        .as_ref()
+        .map(|ship| ship.source.clone())
+        .unwrap_or(candidate);
+
+    let before_collection = check_loaded_worktree_outcome(
+        &connection,
+        &claim,
+        &worktree.intent.id,
+        WorktreeOutcome::Keep {
+            reasons: vec![WorktreeReason::StillReferenced],
+        },
+    );
+    assert!(
+        before_collection
+            .cleanup_candidate_references
+            .contains(&reference),
+        "an uncollected cross-claim consumer keeps its candidate referenced"
+    );
+
+    let parent = load_claim_facts(
+        &connection,
+        &ClaimFactsBuilder::development_m2().build().claim.id,
+    )
+    .unwrap();
+    let consumer = parent
+        .jobs
+        .iter()
+        .find(|job| {
+            job.r#ref.job
+                == JobId::from(if ship_input {
+                    "adv16-parent-ship-integrator"
+                } else {
+                    "adv16-parent-candidate-integrator"
+                })
+        })
+        .expect("cross-claim consumer job");
+    let RuntimeEnvelope {
+        runtime_instance_id,
+        ..
+    } = match &consumer.state {
+        JobState::Launched(envelope) => envelope,
+        state => panic!("consumer must be launched before collection: {state:?}"),
+    };
+    let result = JobResult {
+        binding: JobResultBinding {
+            job: consumer.r#ref.clone(),
+            stage_contract_digest: consumer.stage_contract_digest,
+            input_manifest_digest: consumer.input.digest(),
+            runtime_instance_id: runtime_instance_id.clone(),
+            resolved_agent_model: consumer.agent_model.clone(),
+            actual_build: None,
+        },
+        outcome: JobOutcome::Completed {
+            payload: serde_json::Value::Null,
+        },
+        used_skills: Vec::new(),
+        result_seq: Seq(0),
+        terminal_exit: Some(0),
+    };
+    thala_store::write::harvest_job_result(
+        &connection,
+        &thala_store::write::HarvestRecord {
+            job: consumer.r#ref.clone(),
+            result,
+            isolation: thala_domain::job::JobIsolation::SameUidOptIn,
+            candidate: None,
+            evidence: None,
+            settle: None,
+            release: None,
+            quota: None,
+        },
+        2_000_000_000,
+    )
+    .expect("Core collects the cross-claim consumer");
+
+    let loaded = check_loaded_worktree_outcome(
+        &connection,
+        &claim,
+        &worktree.intent.id,
+        WorktreeOutcome::Delete,
+    );
+    assert!(
+        !loaded.cleanup_candidate_references.contains(&reference),
+        "a collected cross-claim consumer no longer references its consumed candidate"
+    );
 }
 
 #[test]

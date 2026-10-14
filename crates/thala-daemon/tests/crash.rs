@@ -652,7 +652,19 @@ fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
     use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "wp12b-k3-runtime",
+        1_800_000_000,
+    )
+    .expect("record K3 runtime instance before launching");
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
+    let scenario_path = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
+    let mut scenario: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
+    scenario["model"] = serde_json::json!(job.agent_model.model);
+    fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
     let discovery = facts
         .snapshots
         .get(&SnapshotKind::AgentCapability)
@@ -666,11 +678,12 @@ fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
         .unwrap();
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
-    let status = common::launch_recovery::crash_launch_subprocess(
+    let status = common::launch_recovery::crash_launch_subprocess_under_instance(
         &runtime,
         &config,
         &discovery,
         thala_daemon::crash_point::CrashPoint::LaunchAfterLaunchJson,
+        &runtime_instance.runtime_instance_id,
     )
     .unwrap_or_else(|error| {
         panic!(
@@ -688,7 +701,7 @@ fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
     thala_daemon::launch::rediscover_ready_jobs(
         &config,
         &connection,
-        "ri-wp7-launch-crash",
+        &runtime_instance.runtime_instance_id,
         &mut doctor_entries,
         &recovery,
     )
@@ -704,7 +717,7 @@ fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
     thala_daemon::launch::launch_ready_jobs(
         &config,
         &connection,
-        "ri-wp7-launch-crash",
+        &runtime_instance.runtime_instance_id,
         Some(JobIsolation::SameUidOptIn),
         &BTreeMap::from([(HarnessKind::Codex, discovery)]),
         &mut doctor_entries,
@@ -739,7 +752,29 @@ fn run_s11_7_crash_after_launch_json_relaunches_once() -> (
 fn s17f_k3_crash_after_launch_json_relaunches_once() {
     let (runtime, connection, claim, jobs, uncompleted_workspaces) =
         run_s11_7_crash_after_launch_json_relaunches_once();
-    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+    let config = common::daemon_config(&runtime).expect("injected K3 daemon config");
+    let job = thala_store::facts::load_jobs(&connection, &claim)
+        .expect("load relaunched K3 job")
+        .into_iter()
+        .find(|job| job.r#ref == jobs[0])
+        .expect("relaunched K3 job exists");
+    let JobState::Launched(envelope) = &job.state else {
+        panic!("K3 relaunched job must be launched before true Core collection");
+    };
+    common::worktree_cleanup::harvest_with_core_at_cut(
+        &runtime,
+        &config,
+        &connection,
+        &job.r#ref,
+        &envelope.runtime_instance_id,
+    )
+    .expect("K3 real Core collects the relaunched job at the synchronized cut point");
+    let core_identity = Path::new(&runtime.paths.state_dir).join("core-runtime.json");
+    assert!(
+        core_identity.is_file(),
+        "K3 must collect through a real Core process"
+    );
+    common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
         &claim,
@@ -761,7 +796,13 @@ fn s17f_k4_crash_after_spawn_adopts_running_wrapper() {
     let (runtime, connection, claim, jobs) = assert_real_launch_crash_is_adopted(
         thala_daemon::crash_point::CrashPoint::LaunchAfterSpawn,
     );
-    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+    assert!(
+        Path::new(&runtime.paths.state_dir)
+            .join("core-runtime.json")
+            .is_file(),
+        "K4 must collect through a real Core process"
+    );
+    common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
         &claim,
@@ -1340,7 +1381,13 @@ fn s17f_k11_crash_after_sqlite_launch_reattaches_without_redispatch() {
     let (runtime, connection, claim, jobs) = assert_real_launch_crash_is_adopted(
         thala_daemon::crash_point::CrashPoint::LaunchAfterSqliteLaunch,
     );
-    common::worktree_cleanup::assert_no_loss_no_orphan_without_cleanup_zero(
+    assert!(
+        Path::new(&runtime.paths.state_dir)
+            .join("core-runtime.json")
+            .is_file(),
+        "K11 must collect through a real Core process"
+    );
+    common::worktree_cleanup::assert_no_loss_no_orphan(
         &runtime,
         &connection,
         &claim,
@@ -2451,10 +2498,18 @@ fn assert_real_launch_crash_is_adopted(
     use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        thala_domain::job::RuntimeInstanceSource::Injected,
+        "wp12b-k4-runtime",
+        1_800_000_000,
+    )
+    .expect("record launch crash runtime instance before spawning");
     let scenario_path = config.inherited_env.get("THALA_FAKE_SCENARIO").unwrap();
     let mut scenario: serde_json::Value =
         serde_json::from_slice(&fs::read(scenario_path).unwrap()).unwrap();
     scenario["sleep_ms"] = serde_json::json!(2_500);
+    scenario["model"] = serde_json::json!(job.agent_model.model);
     fs::write(scenario_path, serde_json::to_vec(&scenario).unwrap()).unwrap();
     let facts = thala_store::facts::load_claim_facts(&connection, &job.claim).unwrap();
     let discovery = facts
@@ -2470,14 +2525,19 @@ fn assert_real_launch_crash_is_adopted(
         .unwrap();
     let runtime_dir = Path::new(&config.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
-    let status =
-        common::launch_recovery::crash_launch_subprocess(&runtime, &config, &discovery, point)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "launch crash subprocess failed to start at {point:?}: {error}; {}",
-                    common::wp7::runtime_directory_diagnostic(&runtime_dir)
-                )
-            });
+    let status = common::launch_recovery::crash_launch_subprocess_under_instance(
+        &runtime,
+        &config,
+        &discovery,
+        point,
+        &runtime_instance.runtime_instance_id,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "launch crash subprocess failed to start at {point:?}: {error}; {}",
+            common::wp7::runtime_directory_diagnostic(&runtime_dir)
+        )
+    });
     assert!(
         !status.success(),
         "launch subprocess did not abort at {point:?}; {}",
@@ -2510,7 +2570,7 @@ fn assert_real_launch_crash_is_adopted(
     thala_daemon::launch::rediscover_ready_jobs(
         &config,
         &connection,
-        "ri-wp7-launch-crash",
+        &runtime_instance.runtime_instance_id,
         &mut doctor_entries,
         &process_tree,
     )
@@ -2530,14 +2590,14 @@ fn assert_real_launch_crash_is_adopted(
     }
     let count_path = Path::new(config.inherited_env.get("THALA_FAKE_EXEC_COUNT").unwrap());
     assert_eq!(fs::read_to_string(count_path).unwrap().trim(), "1");
-    assert!(matches!(
-        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
-        thala_store::write::HarvestOutcome::Collected(_)
-    ));
-    assert_eq!(
-        common::launch_recovery::stub_core_harvest(&connection, &config, &job).unwrap(),
-        thala_store::write::HarvestOutcome::AlreadyCollected
-    );
+    common::worktree_cleanup::harvest_with_core_at_cut(
+        &runtime,
+        &config,
+        &connection,
+        &job.r#ref,
+        &runtime_record.envelope.runtime_instance_id,
+    )
+    .expect("real Core collects the adopted wrapper at the synchronized cut point");
     (runtime, connection, job.claim, vec![job.r#ref])
 }
 

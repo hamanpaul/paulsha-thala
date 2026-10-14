@@ -78,3 +78,17 @@ fn wp12b_r9_uncollected_gate_still_references_candidate() {
         );
     }
 }
+
+#[test]
+fn wp12b_r10_cross_claim_reference_collection_controls_cleanup() {
+    let (mut facts, record) =
+        facts_with_gate_referencing_candidate(JobState::Terminal { collected: true });
+    let candidate = facts.candidates[0].id.clone();
+
+    // The store supplies only references from consumers that have not been collected.
+    facts.cleanup_candidate_references.insert(candidate.clone());
+    assert!(!worktree_condition(&facts, &record).not_referenced);
+
+    facts.cleanup_candidate_references.remove(&candidate);
+    assert!(worktree_condition(&facts, &record).not_referenced);
+}

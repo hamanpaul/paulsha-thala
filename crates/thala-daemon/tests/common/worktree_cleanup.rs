@@ -1,7 +1,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::TestRuntime;
 use thala_domain::ids::{ClaimId, CommitId, TreeId};
@@ -9,6 +11,195 @@ use thala_domain::job::JobRef;
 use thala_domain::ports::GitHistoryPort;
 use thala_domain::projection::{DoctorEntry, DoctorKind};
 use thala_git::cli::GitCli;
+
+/// Run the real Core against a completed harness job and hold it at the harvest transaction's
+/// pre-commit cut point. The pause marker makes the before/after assertions independent of load.
+pub fn harvest_with_core_at_cut(
+    runtime: &TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &rusqlite::Connection,
+    job: &JobRef,
+    runtime_instance_id: &str,
+) -> io::Result<()> {
+    let existing_instance =
+        thala_store::facts::load_runtime_instance(connection).map_err(io::Error::other)?;
+    match existing_instance {
+        Some(record) if record.runtime_instance_id != runtime_instance_id => {
+            return Err(io::Error::other(format!(
+                "Core runtime instance {} does not match launched job instance {runtime_instance_id}",
+                record.runtime_instance_id
+            )));
+        }
+        Some(_) => {}
+        None => {
+            return Err(io::Error::other(
+                "real Core harvest fixture requires a recorded runtime instance",
+            ));
+        }
+    }
+    let config_path = runtime.root.path().join("wp12b-core-harvest-config.json");
+    fs::write(
+        &config_path,
+        serde_json::to_vec(config).map_err(io::Error::other)?,
+    )?;
+    let pause_dir = runtime.root.path().join("wp12b-core-harvest-pause");
+    let pause_name = "core_harvest_before_commit";
+    let paused_path = pause_dir.join(format!("{pause_name}.paused"));
+    let release_path = pause_dir.join(format!("{pause_name}.release"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thala-core"))
+        .args([
+            "--config",
+            &config_path.to_string_lossy(),
+            "--isolation",
+            "same_uid_opt_in",
+            "--runtime-instance",
+            runtime_instance_id,
+        ])
+        .env_clear()
+        .envs(&config.inherited_env)
+        .env("THALA_CONFIG", &config_path)
+        .env("THALA_TEST_PAUSE_AT", pause_name)
+        .env("THALA_TEST_PAUSE_DIR", &pause_dir)
+        .current_dir(runtime.root.path())
+        .spawn()?;
+
+    let result = (|| {
+        wait_for_child_condition(&mut child, "Core harvest pause marker", || {
+            let paused = paused_path.is_file();
+            Ok((paused, paused))
+        })?;
+        let (state, collected, results): (String, bool, i64) = connection
+            .query_row(
+                "SELECT j.state, j.terminal_collected,
+                    (SELECT count(*) FROM job_results r
+                     WHERE r.job_id = j.job_id AND r.attempt = j.attempt)
+             FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+                rusqlite::params![job.job.as_ref(), job.attempt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(io::Error::other)?;
+        if state != "launched" || collected || results != 0 {
+            return Err(io::Error::other(format!(
+                "Core harvest cut must precede commit; got state={state}, collected={collected}, results={results}"
+            )));
+        }
+        fs::write(&release_path, b"release")?;
+
+        wait_for_child_condition(&mut child, "Core job collection", || {
+            let current: (String, bool, i64) = connection
+                .query_row(
+                    "SELECT j.state, j.terminal_collected,
+                        (SELECT count(*) FROM job_results r
+                         WHERE r.job_id = j.job_id AND r.attempt = j.attempt)
+                 FROM jobs j WHERE j.job_id = ?1 AND j.attempt = ?2",
+                    rusqlite::params![job.job.as_ref(), job.attempt],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(io::Error::other)?;
+            Ok((
+                current.0 == "terminal" && current.1 && current.2 == 1,
+                current,
+            ))
+        })?;
+
+        #[cfg(unix)]
+        {
+            let status = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "failed to request Core shutdown: {status}"
+                )));
+            }
+        }
+        #[cfg(windows)]
+        fs::write(
+            Path::new(&config.paths.state_dir).join("core-stop"),
+            b"stop",
+        )?;
+
+        wait_for_child_exit(&mut child, "Core shutdown")?;
+
+        let runtime_dir =
+            Path::new(&config.paths.runtime_root).join(format!("job-{}@{}", job.job, job.attempt));
+        let runtime_record: thala_domain::job::RuntimeRecord =
+            thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json"))?;
+        #[cfg(unix)]
+        let process_tree =
+            thala_daemon::platform::unix::process_tree_port(config.inherited_env.clone());
+        #[cfg(windows)]
+        let process_tree =
+            thala_daemon::platform::windows::process_tree_port(config.inherited_env.clone());
+        let outcome = thala_daemon::rediscover::inspect_runtime(&process_tree, &runtime_record);
+        if !matches!(
+            outcome,
+            thala_domain::job::InspectOutcome::Exited
+                | thala_domain::job::InspectOutcome::ForeignProcess
+        ) {
+            return Err(io::Error::other(format!(
+                "K fixture runtime tree exit remains unconfirmed: {outcome:?}"
+            )));
+        }
+        thala_daemon::rediscover::record_confirmed_exit(
+            connection,
+            job,
+            &runtime_record,
+            outcome,
+            "tree_exited",
+        )?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn wait_for_child_condition<T: PartialEq>(
+    child: &mut Child,
+    description: &str,
+    mut observe: impl FnMut() -> io::Result<(bool, T)>,
+) -> io::Result<()> {
+    const NO_PROGRESS_LIMIT: Duration = Duration::from_secs(600);
+    let mut last_progress = Instant::now();
+    let mut last_observation = None;
+    loop {
+        let (ready, observation) = observe()?;
+        if ready {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "Core exited before {description}: {status}"
+            )));
+        }
+        if last_observation.as_ref() != Some(&observation) {
+            last_observation = Some(observation);
+            last_progress = Instant::now();
+        }
+        if last_progress.elapsed() >= NO_PROGRESS_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no progress waiting for {description}"),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_child_exit(child: &mut Child, description: &str) -> io::Result<()> {
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "Core exited unsuccessfully during {description}: {status}"
+        )))
+    }
+}
 
 pub fn managed_orphan(runtime: &TestRuntime, name: &str) -> io::Result<PathBuf> {
     let path = PathBuf::from(&runtime.paths.worktree_root)
@@ -375,29 +566,6 @@ pub fn assert_no_loss_no_orphan(
         jobs,
         produced_commits,
         uncompleted_workspaces,
-        true,
-    );
-}
-
-/// Apply the shared K-fixture invariants that remain meaningful while WP10 blocks Cleanup Zero.
-/// Remaining worktrees must still be registered and non-prunable; this does not waive the other
-/// loss, doctor, or exactly-once assertions.
-pub fn assert_no_loss_no_orphan_without_cleanup_zero(
-    runtime: &TestRuntime,
-    connection: &rusqlite::Connection,
-    claim: &ClaimId,
-    jobs: &[JobRef],
-    produced_commits: &[CommitId],
-    uncompleted_workspaces: &[PathBuf],
-) {
-    assert_no_loss_no_orphan_inner(
-        runtime,
-        connection,
-        claim,
-        jobs,
-        produced_commits,
-        uncompleted_workspaces,
-        false,
     );
 }
 
@@ -408,7 +576,6 @@ fn assert_no_loss_no_orphan_inner(
     jobs: &[JobRef],
     produced_commits: &[CommitId],
     uncompleted_workspaces: &[PathBuf],
-    require_cleanup_zero: bool,
 ) {
     let git = GitCli::open(runtime.repo_dir.clone()).expect("open fixture repository");
     let expected_trees = produced_commits
@@ -490,9 +657,7 @@ fn assert_no_loss_no_orphan_inner(
         local_branches,
         temporary_refs,
     });
-    if require_cleanup_zero {
-        assert_eq!(cleanup, Ok(()), "Cleanup Zero must hold after cancellation");
-    }
+    assert_eq!(cleanup, Ok(()), "Cleanup Zero must hold after cancellation");
 
     let managed_root = PathBuf::from(&runtime.paths.worktree_root)
         .canonicalize()
@@ -531,12 +696,10 @@ fn assert_no_loss_no_orphan_inner(
         );
         observed.push(normalized(&path));
     }
-    if require_cleanup_zero {
-        assert!(
-            observed.is_empty(),
-            "unregistered or undeleted managed worktrees remain: {observed:?}"
-        );
-    }
+    assert!(
+        observed.is_empty(),
+        "unregistered or undeleted managed worktrees remain: {observed:?}"
+    );
 
     assert!(
         produced_trees_readable_after_gc(&git, &expected_trees),

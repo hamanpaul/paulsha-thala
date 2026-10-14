@@ -2024,12 +2024,14 @@ fn load_cleanup_candidate_references(
         "SELECT json_extract(j.input_manifest_json, '$.candidate_input')
          FROM jobs j
          WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
            AND json_type(j.input_manifest_json, '$.candidate_input') = 'text'
          UNION
          SELECT s.source_candidate_id
          FROM jobs j JOIN ship_candidates s
            ON s.ship_candidate_id = json_extract(j.input_manifest_json, '$.ship_candidate_input')
          WHERE j.claim_id <> ?1 AND j.is_current = 1
+           AND NOT (j.state = 'terminal' AND j.terminal_collected = 1)
            AND json_type(j.input_manifest_json, '$.ship_candidate_input') = 'text'",
     )?;
     for row in statement.query_map([claim_id.as_ref()], |row| row.get::<_, String>(0))? {

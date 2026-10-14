@@ -268,7 +268,7 @@ fn c6_malformed_snapshot_is_not_persisted_and_projection_survives() {
 #[test]
 fn c6_missing_cli_marks_doctor_other_harness_continues() {
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
     use thala_domain::agent::{DiscoveryRecord, HarnessKind, LoginState, SkillSupport};
     use thala_domain::authorization::AgentModel;
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
@@ -935,3 +935,190 @@ fn c6_local_gate_completes_when_all_subscriptions_unavailable() {
         "an unavailable harness must not run for a local gate"
     );
 }
+
+#[test]
+fn c6_7_ready_local_gate_runs_through_daemon_and_real_core_without_paid_cli_calls() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let mut fixture = common::wp10_core::ready_local_gate_fixture("c6-7-real-local-gate");
+    let scenario = fixture
+        .runtime
+        .write_scenario(&serde_json::json!({"paid_call": false}))
+        .expect("write isolated fake CLI scenario");
+    let fake_env = fixture
+        .runtime
+        .fake_harness_env("codex", &scenario)
+        .expect("build fake CLI counters");
+    let exec_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_EXEC_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI execution counter");
+    let paid_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_PAID_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI paid-call counter");
+    common::launch::add_fake_harness_environment(&mut fixture.config, fake_env);
+    let mut daemon = common::daemon::spawn_daemon(&fixture.runtime, &fixture.config)
+        .expect("spawn real daemon with Core supervision");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate collection state");
+        let evidence_count: i64 = fixture
+            .connection
+            .query_row(
+                "SELECT count(*) FROM evidence WHERE origin_job_id = ?1 AND origin_attempt = ?2
+                   AND producer_kind = 'gate'",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate evidence count");
+        if collected && evidence_count > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon launch and Core harvest did not finish"
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!(
+                "daemon exited before local-gate harvest: {status}\n{}",
+                common::daemon::stderr_text(&daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (outcome, failure): (String, Option<String>) = fixture
+        .connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read local-gate result");
+    assert_eq!(outcome, "completed");
+    assert_eq!(failure, None);
+    assert!(
+        !std::path::Path::new(&exec_count).exists(),
+        "local gate must not launch a harness"
+    );
+    assert!(
+        !std::path::Path::new(&paid_count).exists(),
+        "local gate must not make a paid call"
+    );
+    daemon.kill().expect("stop the guarded daemon");
+    daemon.wait().expect("wait for daemon shutdown");
+}
+
+#[test]
+fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishes() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::{BudgetId, Seq};
+    use thala_domain::projection::{MonitorQuery, MonitorReply};
+    use thala_domain::snapshot::Snapshot;
+    use thala_testkit::builders::{write_claim_facts_fixture, ClaimFactsBuilder};
+
+    let (runtime, config, connection, healthy_job) =
+        common::launch_recovery::ready_launch_fixture();
+    let mut blocked = ClaimFactsBuilder::development_m3().build();
+    blocked.authorization.allowed_agent_models.clear();
+    blocked.authorization.same_uid_opt_in = true;
+    blocked.observed_seq = Seq(blocked.observed_seq.0 + 100);
+    blocked.snapshots = blocked
+        .snapshots
+        .iter()
+        .map(|(kind, snapshot)| {
+            (
+                *kind,
+                Snapshot::new(
+                    *kind,
+                    Seq(snapshot.observed_seq.0 + 100),
+                    snapshot.body.clone(),
+                )
+                .expect("blocked claim gets distinct snapshot identities"),
+            )
+        })
+        .collect();
+    blocked.budgets.push(
+        Budget::new(
+            BudgetId::from("budget-c6-1-no-agent"),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(blocked.claim.id.clone()),
+            Units(100),
+        )
+        .expect("blocked claim has dispatch capacity"),
+    );
+    let blocked_claim = blocked.claim.id.clone();
+    write_claim_facts_fixture(&connection, &blocked).expect("persist unavailable-model claim");
+
+    let mut daemon = common::daemon::spawn_daemon(&runtime, &config)
+        .expect("spawn real daemon with Core and launch manager");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut observed_blocked = false;
+    loop {
+        let collected: bool = connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![healthy_job.r#ref.job.as_ref(), healthy_job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read independent job state");
+        let response = common::wp10_core::request(
+            &runtime.paths.monitor_endpoint,
+            MonitorQuery::NextStep {
+                claim: blocked_claim.clone(),
+            },
+        );
+        if let Ok(MonitorReply::NextStep(view)) = response {
+            observed_blocked =
+                view.rendered.actions == ["目前受阻：沒有可用的 agent model".to_owned()];
+        }
+        if collected && observed_blocked {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "healthy job or exact blocked view did not arrive"
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!("daemon exited before C6 isolation assertions: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (outcome, failure): (String, Option<String>) = connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![healthy_job.r#ref.job.as_ref(), healthy_job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("independent ready job produced a result");
+    assert!(matches!(outcome.as_str(), "completed" | "failed"));
+    assert!(failure.is_none() || failure.as_deref() == Some("output_invalid"));
+    let final_reply = common::wp10_core::request(
+        &runtime.paths.monitor_endpoint,
+        MonitorQuery::NextStep {
+            claim: blocked_claim,
+        },
+    )
+    .expect("monitor answers for the blocked claim");
+    assert!(matches!(
+        final_reply,
+        MonitorReply::NextStep(view)
+            if view.rendered.actions == ["目前受阻：沒有可用的 agent model".to_owned()]
+    ));
+    daemon.kill().expect("stop guarded daemon");
+    daemon.wait().expect("wait for daemon shutdown");
+}
+
+use std::time::{SystemTime, UNIX_EPOCH};

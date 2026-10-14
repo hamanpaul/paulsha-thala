@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use thala_domain::git_operation::{
@@ -6,7 +7,7 @@ use thala_domain::git_operation::{
 };
 use thala_domain::ids::{CandidateId, CommitId, TreeId};
 use thala_domain::ports::{GitHistoryPort, GitOperationPort};
-use thala_domain::ship_candidate::MergeStrategy;
+use thala_domain::ship_candidate::{ConflictHunk, ConflictInfo, MergeStrategy};
 
 use crate::cli::{GitCli, GitCliError};
 use crate::identity::output_text;
@@ -94,6 +95,114 @@ impl GitCli {
                 stderr: format!("git outcome unknown: {error:?}"),
             }),
         }
+    }
+
+    /// Read-only FormShipCandidate preview that also returns the file and line ranges reported
+    /// by Git's merge-tree conflict stages. It does not create refs, commits, or worktree state.
+    pub fn form_ship_candidate_preview_with_conflicts(
+        &self,
+        source_commit: &CommitId,
+        target_commit: &CommitId,
+    ) -> Result<Result<TreeId, ConflictInfo>, GitCliError> {
+        let output = self.run_raw([
+            OsString::from("merge-tree"),
+            OsString::from("--write-tree"),
+            OsString::from("-z"),
+            target_commit.as_ref().into(),
+            source_commit.as_ref().into(),
+        ])?;
+        if output.status.success() {
+            let tree = output
+                .stdout
+                .split(|byte| *byte == 0)
+                .next()
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| GitCliError::Parse("merge-tree returned no tree".into()))?;
+            return Ok(Ok(TreeId::from(tree)));
+        }
+        if output.status.code() != Some(1) {
+            return Err(self.command_error(
+                [
+                    OsString::from("merge-tree"),
+                    OsString::from("--write-tree"),
+                    OsString::from("-z"),
+                    target_commit.as_ref().into(),
+                    source_commit.as_ref().into(),
+                ]
+                .iter(),
+                &output.stderr,
+            ));
+        }
+        let mut stages: BTreeMap<String, [Option<String>; 3]> = BTreeMap::new();
+        for field in output.stdout.split(|byte| *byte == 0).skip(1) {
+            let Ok(field) = std::str::from_utf8(field) else {
+                continue;
+            };
+            let Some((metadata, path)) = field.split_once('\t') else {
+                continue;
+            };
+            let mut parts = metadata.split_whitespace();
+            let (_mode, blob, stage) = (parts.next(), parts.next(), parts.next());
+            let (Some(blob), Some(stage)) = (blob, stage) else {
+                continue;
+            };
+            let Ok(index) = stage.parse::<usize>() else {
+                continue;
+            };
+            if (1..=3).contains(&index) {
+                stages.entry(path.to_owned()).or_insert([None, None, None])[index - 1] =
+                    Some(blob.to_owned());
+            }
+        }
+        if stages.is_empty() {
+            return Err(GitCliError::Parse(
+                "merge-tree reported conflict without file stages".into(),
+            ));
+        }
+        let mut hunks = Vec::new();
+        for (file, blobs) in stages {
+            let mut ranges = Vec::new();
+            for blob in blobs.iter().skip(1).flatten() {
+                ranges.extend(self.blob_diff_added_ranges(&blobs[0], blob)?);
+            }
+            let (start, end) = ranges
+                .iter()
+                .fold(None::<(u32, u32)>, |range, (start, end)| match range {
+                    Some((low, high)) => Some((low.min(*start), high.max(*end))),
+                    None => Some((*start, *end)),
+                })
+                .unwrap_or((1, 1));
+            hunks.push(ConflictHunk { file, start, end });
+        }
+        Ok(Err(ConflictInfo { hunks }))
+    }
+
+    fn blob_diff_added_ranges(
+        &self,
+        base: &Option<String>,
+        changed: &str,
+    ) -> Result<Vec<(u32, u32)>, GitCliError> {
+        let Some(base) = base.as_deref() else {
+            return Ok(vec![(1, 1)]);
+        };
+        let output = self.run_raw([
+            OsString::from("diff"),
+            OsString::from("--unified=0"),
+            OsString::from(base),
+            OsString::from(changed),
+        ])?;
+        if !output.status.success() && output.status.code() != Some(1) {
+            return Err(GitCliError::Parse(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(text
+            .lines()
+            .filter_map(parse_added_range)
+            .collect::<Vec<_>>())
     }
 
     fn unique_merge_base(
@@ -628,6 +737,16 @@ enum MergeTreeOutcome {
     Tree(TreeId),
     Conflict,
     Error(String),
+}
+
+fn parse_added_range(line: &str) -> Option<(u32, u32)> {
+    let hunk = line.strip_prefix("@@ ")?.split(" @@").next()?;
+    let added = hunk.split_whitespace().nth(1)?.strip_prefix('+')?;
+    let (start, count): (u32, u32) = match added.split_once(',') {
+        Some((start, count)) => (start.parse().ok()?, count.parse().ok()?),
+        None => (added.parse().ok()?, 1),
+    };
+    Some((start, start.saturating_add(count.saturating_sub(1))))
 }
 
 fn candidate_ref_name(claim: &str, candidate: &CandidateId) -> String {

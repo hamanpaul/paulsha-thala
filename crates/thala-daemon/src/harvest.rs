@@ -369,6 +369,13 @@ fn builder_candidate_at_harvest(
         record_unretained_builder_output(connection, job, launch, terminal)?;
         return Ok((None, None));
     }
+    let Some(lineage) =
+        builder_candidate_lineage(facts, job.input.ship_candidate_input.as_ref(), &job.r#ref)
+    else {
+        result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
+        record_unretained_builder_output(connection, job, launch, terminal)?;
+        return Ok((None, None));
+    };
     let Some(worktree_path) = launch.worktree_path.as_deref().map(Path::new) else {
         result.outcome = JobOutcome::Failed(FailureClass::BranchMutation);
         record_unretained_builder_output(connection, job, launch, terminal)?;
@@ -480,13 +487,45 @@ fn builder_candidate_at_harvest(
         job.claim.clone(),
         identity,
         facts.latest_spec.as_ref().unwrap_or(&facts.spec).version,
-        Lineage {
-            parent: None,
-            origin: CandidateOrigin::JobOutput(job.r#ref.clone()),
-        },
+        lineage,
         Some(accepted),
     );
     Ok((Some(candidate), Some(touched_paths)))
+}
+
+fn builder_candidate_lineage(
+    facts: &thala_domain::facts::ClaimFacts,
+    ship_candidate_input: Option<&thala_domain::ids::ShipCandidateId>,
+    job: &thala_domain::job::JobRef,
+) -> Option<Lineage> {
+    let Some(ship_candidate_id) = ship_candidate_input else {
+        return Some(Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.clone()),
+        });
+    };
+    let ship = facts
+        .ship_candidates
+        .iter()
+        .find(|ship| &ship.id == ship_candidate_id)?;
+    if ship.conflict.is_some() {
+        facts
+            .candidates
+            .iter()
+            .any(|candidate| candidate.id == ship.source)
+            .then(|| Lineage {
+                parent: Some(ship.source.clone()),
+                origin: CandidateOrigin::ConflictResolution {
+                    from: ship.source.clone(),
+                    ship_candidate: ship.id.clone(),
+                },
+            })
+    } else {
+        Some(Lineage {
+            parent: None,
+            origin: CandidateOrigin::JobOutput(job.clone()),
+        })
+    }
 }
 
 fn record_unretained_builder_output(
@@ -1202,6 +1241,83 @@ mod tests {
     use thala_domain::job::JobRef;
     use thala_domain::persona::Persona;
     use thala_domain::workflow::WorkflowKind;
+
+    #[test]
+    fn m3_wp10_r12_conflict_builder_output_is_accepted_with_conflict_resolution_lineage() {
+        use thala_domain::candidate::{Candidate, CandidateIdentity};
+        use thala_domain::ids::{CommitId, JobId, Seq, TreeId, WorkDiffId};
+        use thala_domain::ship_candidate::{
+            ConflictHunk, ConflictInfo, MergeStrategy, ShipCandidate, TargetTip,
+        };
+        use thala_testkit::builders::ClaimFactsBuilder;
+
+        let mut facts = ClaimFactsBuilder::development_m3()
+            .accepted_candidate("wp10-r12-conflict-source", "T0")
+            .build();
+        let source = facts.candidates[0].clone();
+        let ship = ShipCandidate::new(
+            facts.claim.id.clone(),
+            source.id.clone(),
+            TargetTip {
+                repo: facts.claim.repo.clone(),
+                branch: facts.claim.target_branch.clone(),
+                commit: CommitId::from("T1"),
+            },
+            MergeStrategy::MergeCommit,
+            TreeId::from("conflict-result-tree"),
+            Some(ConflictInfo {
+                hunks: vec![ConflictHunk {
+                    file: "source.rs".into(),
+                    start: 1,
+                    end: 5,
+                }],
+            }),
+            Seq(100),
+        );
+        facts.ship_candidates.push(ship.clone());
+        let job = JobRef {
+            job: JobId::from("wp10-r12-conflict-builder"),
+            attempt: 1,
+        };
+
+        let lineage = builder_candidate_lineage(&facts, Some(&ship.id), &job)
+            .expect("persisted conflicting ship has a source candidate");
+        let candidate = Candidate::new(
+            facts.claim.id.clone(),
+            CandidateIdentity::Git {
+                tree: TreeId::from("resolved-result-tree"),
+                base: CommitId::from("T0"),
+                work_diff: WorkDiffId::from("resolved-work-diff"),
+            },
+            facts.spec.version,
+            lineage,
+            Some(
+                AcceptanceRecord::new(
+                    Some(job.clone()),
+                    None,
+                    Seq(101),
+                    CandidateChecks {
+                        commit_exists: true,
+                        lineage_ok: true,
+                        within_allowed_scope: true,
+                        branch_rules_ok: true,
+                        terminal_collected: true,
+                    },
+                )
+                .expect("accepted conflict builder result has one producer"),
+            ),
+        );
+
+        assert_eq!(candidate.accepted.as_ref().unwrap().by_job, Some(job));
+        assert_eq!(candidate.lineage.parent, Some(source.id.clone()));
+        assert_eq!(
+            candidate.lineage.origin,
+            CandidateOrigin::ConflictResolution {
+                from: source.id,
+                ship_candidate: ship.id,
+            }
+        );
+    }
 
     #[test]
     fn c4_379_gate_nonzero_exit_is_completed_with_fail_verdict() {

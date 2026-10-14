@@ -36,6 +36,28 @@ impl GitOperationPort for GitCli {
 }
 
 impl GitCli {
+    /// Check whether a commit object is readable without touching refs or worktrees.
+    /// `Ok(false)` is reserved for Git's missing-object response; other Git failures stay errors.
+    pub fn commit_object_exists(
+        &self,
+        commit: &thala_domain::ids::CommitId,
+    ) -> Result<bool, GitCliError> {
+        let object = format!("{}^{{commit}}", commit.as_ref());
+        let args = [
+            OsString::from("cat-file"),
+            OsString::from("-e"),
+            object.into(),
+        ];
+        let output = self.run_raw(args.iter())?;
+        if output.status.success() {
+            Ok(true)
+        } else if output.status.code() == Some(128) {
+            Ok(false)
+        } else {
+            Err(self.command_error(args.iter(), &output.stderr))
+        }
+    }
+
     /// Preview the tree and work-diff a Resync would produce without changing refs or a worktree.
     pub fn resync_preview(
         &self,
@@ -760,8 +782,16 @@ enum MergeTreeOutcome {
 }
 
 fn parse_conflict_marker_hunks(file: &str, bytes: &[u8]) -> Result<Vec<ConflictHunk>, GitCliError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| GitCliError::Parse(format!("conflict blob is not UTF-8: {error}")))?;
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Ok(vec![ConflictHunk {
+                file: file.to_owned(),
+                start: 0,
+                end: 0,
+            }]);
+        }
+    };
     let mut start = None;
     let mut separator_seen = false;
     let mut hunks = Vec::new();
@@ -870,6 +900,63 @@ mod tests {
                 .expect("commit id is UTF-8")
                 .trim(),
         )
+    }
+
+    #[test]
+    fn binary_conflict_blob_uses_non_text_conflict_sentinel() {
+        assert_eq!(
+            parse_conflict_marker_hunks("binary.dat", &[0, 0xff, 0, 1])
+                .expect("binary conflicts are represented, not rejected"),
+            vec![ConflictHunk {
+                file: "binary.dat".into(),
+                start: 0,
+                end: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn conflict_preview_reconstructs_resolution_tree_after_gc_prune_now() {
+        use thala_domain::ports::GitHistoryPort;
+
+        let repo = tempfile::tempdir().expect("temporary Git repository");
+        git(repo.path(), &["init", "--quiet", "--initial-branch=main"]);
+        git(repo.path(), &["config", "user.name", "Thala test"]);
+        git(
+            repo.path(),
+            &["config", "user.email", "thala-test@example.invalid"],
+        );
+        fs::write(repo.path().join("conflict.txt"), "base\n").expect("write base");
+        git(repo.path(), &["add", "conflict.txt"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+        git(repo.path(), &["checkout", "--quiet", "-b", "source"]);
+        fs::write(repo.path().join("conflict.txt"), "source\n").expect("write source");
+        git(repo.path(), &["commit", "--quiet", "-am", "source"]);
+        let source = commit_id(repo.path());
+        git(repo.path(), &["checkout", "--quiet", "main"]);
+        fs::write(repo.path().join("conflict.txt"), "target\n").expect("write target");
+        git(repo.path(), &["commit", "--quiet", "-am", "target"]);
+        let target = commit_id(repo.path());
+        let cli = GitCli::open(repo.path()).expect("open Git adapter");
+        let (conflict_tree, conflict) = cli
+            .form_ship_candidate_preview_with_conflicts(&source, &target)
+            .expect("build conflict preview");
+        assert!(conflict.is_some());
+
+        fs::write(repo.path().join("conflict.txt"), "resolved\n").expect("write resolution");
+        git(repo.path(), &["commit", "--quiet", "-am", "resolution"]);
+        let resolved_tree = cli
+            .tree_of(&commit_id(repo.path()))
+            .expect("resolution tree");
+        git(repo.path(), &["gc", "--prune=now", "--quiet"]);
+
+        let (rebuilt_tree, rebuilt_conflict) = cli
+            .form_ship_candidate_preview_with_conflicts(&source, &target)
+            .expect("rebuild conflict preview after pruning");
+        assert_eq!(rebuilt_tree, conflict_tree);
+        assert_eq!(rebuilt_conflict, conflict);
+        GitHistoryPort::resolution_diff_checked(&cli, &rebuilt_tree, &resolved_tree)
+            .expect("reconstructed conflict tree supports resolution diff");
     }
 
     #[test]

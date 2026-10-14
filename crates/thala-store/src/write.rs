@@ -63,6 +63,118 @@ const IMMEDIATE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 const IMMEDIATE_MAX_WAIT: Duration = Duration::from_secs(600);
 static BUSY_RETRY_SEQUENCE: AtomicU64 = AtomicU64::new(0x6a09_e667_f3bc_c909);
 
+/// 目前執行緒上寫入交易的邊界計數與寫鎖等待次數（僅供測試觀測；production 不讀取）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct TxTrace {
+    pub begins: u64,
+    pub commits: u64,
+    pub busy_waits: u64,
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static TX_TRACE: std::cell::Cell<TxTrace> = const {
+        std::cell::Cell::new(TxTrace { begins: 0, commits: 0, busy_waits: 0 })
+    };
+    static BUSY_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(debug_assertions)]
+fn trace_tx(update: fn(&mut TxTrace)) {
+    TX_TRACE.with(|cell| {
+        let mut trace = cell.get();
+        update(&mut trace);
+        cell.set(trace);
+    });
+}
+
+#[cfg(not(debug_assertions))]
+fn trace_tx(_update: fn(&mut TxTrace)) {}
+
+/// 目前執行緒的交易計數快照（測試用；只計算呼叫端執行緒上的寫入交易）。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn thread_tx_trace_for_test() -> TxTrace {
+    TX_TRACE.with(std::cell::Cell::get)
+}
+
+/// busy handler：每次 SQLite 因寫鎖被佔用而回呼即計數，並在與原 busy_timeout 相同的期限內重試。
+#[cfg(debug_assertions)]
+fn counting_busy_handler(_attempts: i32) -> bool {
+    trace_tx(|trace| trace.busy_waits += 1);
+    match BUSY_DEADLINE.with(std::cell::Cell::get) {
+        Some(deadline) if Instant::now() < deadline => {
+            thread::sleep(Duration::from_millis(1));
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn install_counting_busy_handler(
+    connection: &rusqlite::Connection,
+    wait: Duration,
+) -> rusqlite::Result<()> {
+    BUSY_DEADLINE.with(|cell| cell.set(Some(Instant::now() + wait)));
+    connection.busy_handler(Some(counting_busy_handler))
+}
+
+#[cfg(not(debug_assertions))]
+fn install_counting_busy_handler(
+    _connection: &rusqlite::Connection,
+    _wait: Duration,
+) -> rusqlite::Result<()> {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+static WORKTREE_DELETED_TEST_PAUSE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, std::path::PathBuf, std::path::PathBuf)>>,
+> = std::sync::OnceLock::new();
+
+/// 暫停點觀測（僅供測試）：暫停時連線是否仍在交易中，以及暫停與 Deleted 寫入之間的交易邊界計數。
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct WorktreeDeletedTrace {
+    pub in_transaction_at_pause: bool,
+    pub at_pause: TxTrace,
+    pub at_deleted_write: Option<TxTrace>,
+}
+
+#[cfg(debug_assertions)]
+static WORKTREE_DELETED_TEST_OBSERVATION: std::sync::Mutex<Option<(String, WorktreeDeletedTrace)>> =
+    std::sync::Mutex::new(None);
+
+/// 讀取指定 worktree 最近一次暫停點觀測（僅供測試）。
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn worktree_deleted_observation_for_test(
+    worktree: &WorktreeId,
+) -> Option<WorktreeDeletedTrace> {
+    let guard = WORKTREE_DELETED_TEST_OBSERVATION.lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|(id, _)| *id == worktree.0)
+        .map(|(_, observation)| *observation)
+}
+
+#[cfg(debug_assertions)]
+fn record_deleted_write_for_test(worktree: &WorktreeId) {
+    if let Ok(mut guard) = WORKTREE_DELETED_TEST_OBSERVATION.lock() {
+        if let Some((id, observation)) = guard.as_mut() {
+            if *id == worktree.0 {
+                observation.at_deleted_write = Some(thread_tx_trace_for_test());
+            }
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn record_deleted_write_for_test(_worktree: &WorktreeId) {}
+
 /// Store outcome for atomic capacity checked dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchOutcome {
@@ -199,12 +311,16 @@ fn retry_immediate<T>(
         }
 
         let remaining = deadline.saturating_duration_since(now);
-        connection.busy_timeout(configured_timeout.min(remaining))?;
+        let busy_wait = configured_timeout.min(remaining);
+        connection.busy_timeout(busy_wait)?;
+        install_counting_busy_handler(connection, busy_wait)?;
         match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
             Ok(tx) => {
                 connection.busy_timeout(configured_timeout)?;
+                trace_tx(|trace| trace.begins += 1);
                 let result = operation(&tx)?;
                 tx.commit()?;
+                trace_tx(|trace| trace.commits += 1);
                 return Ok(result);
             }
             Err(error) if is_busy_or_locked(&error) => {
@@ -1530,6 +1646,142 @@ pub fn append_worktree_event(
         )?;
         Ok(seq)
     })
+}
+
+/// Recheck live cleanup facts and append Deleted in one immediate transaction. A stale daemon
+/// precheck cannot delete a worktree after a concurrent dispatch starts using its output.
+pub fn append_worktree_deleted_if_deletable(
+    connection: &rusqlite::Connection,
+    worktree: &WorktreeId,
+    now_unix: u64,
+) -> Result<WorktreeOutcome, StoreError> {
+    immediate(connection, |tx| {
+        let claim = ClaimId::from(tx.query_row(
+            "SELECT claim_id FROM worktrees WHERE worktree_id = ?1",
+            [worktree.0.as_str()],
+            |row| row.get::<_, String>(0),
+        )?);
+        let runtime = crate::facts::load_runtime_instance(tx)?.ok_or_else(|| {
+            StoreError::InvalidData("worktree Deleted 缺少 daemon runtime instance".into())
+        })?;
+        let facts = crate::facts::load_claim_facts_with_runtime_in_transaction(
+            tx,
+            &claim,
+            &runtime.runtime_instance_id,
+            now_unix,
+        )?;
+        let record = facts
+            .worktrees
+            .iter()
+            .find(|record| record.intent.id == *worktree)
+            .ok_or_else(|| StoreError::InvalidData(format!("worktree 未登記：{}", worktree.0)))?;
+        let condition = thala_domain::worktree::worktree_condition_with_exit(&facts, record);
+        let outcome = thala_domain::worktree::worktree_cleanup(record, &condition);
+        pause_worktree_deleted_after_check_for_test(worktree, tx)?;
+        if matches!(outcome, WorktreeOutcome::Delete) {
+            let seq_value = allocate_seq(tx)?;
+            let seq = Seq(u64::try_from(seq_value)
+                .map_err(|_| StoreError::InvalidData("worktree seq 為負值".into()))?);
+            record
+                .apply(seq, WorktreeEvent::Deleted)
+                .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+            insert_worktree_event_tx(tx, worktree, &WorktreeEvent::Deleted, seq_value)?;
+            let changed = tx.execute(
+                "UPDATE worktrees SET deleted_seq = ?1 WHERE worktree_id = ?2 AND deleted_seq IS NULL",
+                params![seq_value, worktree.0],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::InvalidData(format!(
+                    "worktree Deleted 狀態競態：{}",
+                    worktree.0
+                )));
+            }
+            record_deleted_write_for_test(worktree);
+            insert_notification_tx(
+                tx,
+                Some(&claim),
+                NotificationKind::NextStepChanged,
+                current_facts_seq(tx)?,
+                current_unix_seconds(),
+            )?;
+        }
+        Ok(outcome)
+    })
+}
+
+/// Arm a one-shot pause after the cleanup recheck and before the Deleted write.
+/// This is available only in debug builds so production behavior is unaffected.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn arm_worktree_deleted_pause_for_test(
+    worktree: WorktreeId,
+    marker: std::path::PathBuf,
+    release: std::path::PathBuf,
+) -> Result<(), String> {
+    let pause = WORKTREE_DELETED_TEST_PAUSE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut pause = pause
+        .lock()
+        .map_err(|_| "worktree Deleted test pause lock poisoned".to_owned())?;
+    if pause.is_some() {
+        return Err("worktree Deleted test pause already armed".into());
+    }
+    *pause = Some((worktree.0, marker, release));
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn pause_worktree_deleted_after_check_for_test(
+    worktree: &WorktreeId,
+    tx: &Transaction<'_>,
+) -> Result<(), StoreError> {
+    let pause = WORKTREE_DELETED_TEST_PAUSE.get_or_init(|| std::sync::Mutex::new(None));
+    let armed = {
+        let mut pause = pause
+            .lock()
+            .map_err(|_| StoreError::InvalidData("worktree Deleted test pause poisoned".into()))?;
+        if pause
+            .as_ref()
+            .is_some_and(|(worktree_id, _, _)| worktree_id == &worktree.0)
+        {
+            pause.take()
+        } else {
+            None
+        }
+    };
+    let Some((_, marker, release)) = armed else {
+        return Ok(());
+    };
+    *WORKTREE_DELETED_TEST_OBSERVATION
+        .lock()
+        .map_err(|_| StoreError::InvalidData("worktree Deleted observation poisoned".into()))? =
+        Some((
+            worktree.0.clone(),
+            WorktreeDeletedTrace {
+                in_transaction_at_pause: !tx.is_autocommit(),
+                at_pause: thread_tx_trace_for_test(),
+                at_deleted_write: None,
+            },
+        ));
+    std::fs::write(&marker, b"paused")
+        .map_err(|error| StoreError::InvalidData(format!("test pause marker: {error}")))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !release.is_file() {
+        if Instant::now() >= deadline {
+            return Err(StoreError::InvalidData(
+                "timed out waiting for worktree Deleted test pause release".into(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn pause_worktree_deleted_after_check_for_test(
+    _worktree: &WorktreeId,
+    _tx: &Transaction<'_>,
+) -> Result<(), StoreError> {
+    Ok(())
 }
 
 /// Classify a directory against this claim's registered worktrees and record the doctor hint for

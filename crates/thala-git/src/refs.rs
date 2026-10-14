@@ -62,6 +62,12 @@ impl GitCli {
             .collect()
     }
 
+    /// Resolve a full ref name to the commit it points at. Read-only: no ref and no working tree is
+    /// changed. `Ok(None)` means the ref does not exist (m3-wp12b-r6-rulings (a)).
+    pub fn resolve_ref(&self, reference: &str) -> Result<Option<CommitId>, GitCliError> {
+        self.ref_target(reference)
+    }
+
     /// Read the commit stored directly at a full ref name.
     pub(crate) fn ref_target(&self, reference: &str) -> Result<Option<CommitId>, GitCliError> {
         validate_full_ref(reference)?;

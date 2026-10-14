@@ -17,7 +17,9 @@ use thala_domain::job::{JobIsolation, RuntimeInstanceSource};
 use thala_domain::projection::{
     MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
 };
-use thala_store::facts::{load_runtime_instance, load_uncollected_launched_jobs};
+use thala_store::facts::{
+    load_launched_jobs_without_exit, load_runtime_instance, load_uncollected_launched_jobs,
+};
 use thala_store::write::record_runtime_instance;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1384,10 +1386,19 @@ fn rediscover_uncollected_jobs(
         RediscoverFacts, RediscoverOutcome, RuntimeEnvelope, RuntimeRecord, TerminalRecord,
     };
 
-    let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
+    // m3-wp12b-r6-rulings (b): a collected job (`terminal`, `terminal_collected = 1`) gets the same exit
+    // record as an uncollected one, whichever of Core and the daemon comes first. Only its runtime.json
+    // is trusted; the launch.json fallback, cancellation, and doctor entries apply to uncollected rows.
+    let jobs = load_launched_jobs_without_exit(connection).map_err(store_io)?;
     for job in jobs {
-        let JobState::Launched(envelope) = &job.state else {
-            continue;
+        let collected = matches!(job.state, JobState::Terminal { collected: true });
+        let envelope = match &job.state {
+            JobState::Launched(envelope) => envelope,
+            JobState::Terminal { collected: true } => match job.last_runtime_envelope.as_ref() {
+                Some(envelope) => envelope,
+                None => continue,
+            },
+            JobState::Ready | JobState::Terminal { collected: false } => continue,
         };
         let runtime_dir = Path::new(&config.paths.runtime_root)
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -1407,6 +1418,9 @@ fn rediscover_uncollected_jobs(
                     })
             })
             .or_else(|| {
+                if collected {
+                    return None;
+                }
                 let launch = launch.as_ref()?;
                 if launch.job != job.r#ref
                     || launch.nonce != envelope.nonce
@@ -1432,6 +1446,10 @@ fn rediscover_uncollected_jobs(
                     launched_unix: 0,
                 })
             });
+        if collected && runtime.is_none() {
+            // runtime.json is gone or does not match the job: there is no tree to probe, so the row is skipped.
+            continue;
+        }
         let inspect = runtime.as_ref().map(|record| {
             #[cfg(unix)]
             let process_tree =
@@ -1443,21 +1461,25 @@ fn rediscover_uncollected_jobs(
         });
 
         let cancel_path = runtime_dir.join("cancel.json");
-        let cancel_request = connection
-            .query_row(
-                "SELECT reason_kind, detail, origin FROM job_cancel_requests
-                 WHERE job_id = ?1 AND attempt = ?2",
-                rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(store_io)?;
+        let cancel_request = if collected {
+            None
+        } else {
+            connection
+                .query_row(
+                    "SELECT reason_kind, detail, origin FROM job_cancel_requests
+                     WHERE job_id = ?1 AND attempt = ?2",
+                    rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(store_io)?
+        };
         if let Some((reason, detail, origin)) = cancel_request {
             let reason = serde_json::from_value::<CancelReason>(serde_json::Value::String(reason))
                 .map_err(|error| invalid_data(error.to_string()))?;
@@ -1527,6 +1549,8 @@ fn rediscover_uncollected_jobs(
                             .as_ref()
                             .is_some_and(|record| terminal.nonce == record.envelope.nonce)
                 });
+        // A collected job is decided as launched: the process-tree decision does not depend on whether
+        // Core has harvested it (`rediscover_decision` returns NoAction for `Terminal`).
         let facts = RediscoverFacts {
             job: job.r#ref.clone(),
             sqlite_state: Some(JobStateKind::Launched),
@@ -1542,7 +1566,7 @@ fn rediscover_uncollected_jobs(
             cancel_requested: cancel_path.is_file(),
         };
         let outcome = rediscover_decision(&facts);
-        if outcome == RediscoverOutcome::KeepForDoctor {
+        if outcome == RediscoverOutcome::KeepForDoctor && !collected {
             eprintln!(
                 "{} warn JobUndetermined {}@{}",
                 unix_now(),
@@ -1550,6 +1574,13 @@ fn rediscover_uncollected_jobs(
                 job.r#ref.attempt
             );
         }
+        // For a collected job only a confirmed exit is written; any other outcome is retried silently.
+        let writes_exit = matches!(
+            outcome,
+            RediscoverOutcome::Harvestable
+                | RediscoverOutcome::ExitedWithoutTerminal
+                | RediscoverOutcome::ConfirmedAbsent
+        );
         // m3-wp7-r12-rulings (d): while the epoch gate is closed, a dead launch of the current (previous)
         // instance is left to the gate, which records it as runtime_instance_changed. Recording
         // tree_exited here would fix the reason first, and the gate's row would never take effect.
@@ -1563,7 +1594,7 @@ fn rediscover_uncollected_jobs(
                 outcome,
                 RediscoverOutcome::Harvestable | RediscoverOutcome::ExitedWithoutTerminal
             );
-        if !defer_exit_record {
+        if !defer_exit_record && (writes_exit || !collected) {
             thala_daemon::rediscover::record_outcome(
                 connection,
                 &job.claim,

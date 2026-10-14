@@ -684,11 +684,11 @@ pub fn terminate_recorded_core(runtime: &TestRuntime) -> io::Result<()> {
     if status.success() {
         return Ok(());
     }
-    // taskkill reports "not found" (exit 128) for a Core that is already exiting: the process is
-    // gone from its enumeration while its kernel object, and so its start time, is still readable.
-    // Wait for that exit to finish before treating the Core as alive.
+    // taskkill reports "not found" (exit 128) for a Core that already exited. Its kernel object
+    // can outlive the exit while any handle to it stays open, so its start time remains readable;
+    // the liveness check must therefore wait on the process handle rather than the start time.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while thala_daemon::platform::process_start_time(pid).ok() == Some(start_time) {
+    while core_is_still_running(pid, start_time)? {
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
                 "failed to terminate test-owned Core process {pid}: {status}"
@@ -697,6 +697,20 @@ pub fn terminate_recorded_core(runtime: &TestRuntime) -> io::Result<()> {
         thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// Whether the recorded Core incarnation (PID plus start time) is still running. On Windows an
+/// exited process signals its handle, which is the authority; its start time alone can still read
+/// back while another handle keeps the process object alive.
+fn core_is_still_running(pid: u32, start_time: u64) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        Ok(thala_daemon::platform::windows_job::live_process_start_time(pid)? == Some(start_time))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(thala_daemon::platform::process_start_time(pid).ok() == Some(start_time))
+    }
 }
 
 pub fn assert_no_loss_no_orphan(

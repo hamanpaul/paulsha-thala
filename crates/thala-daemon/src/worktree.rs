@@ -1575,7 +1575,7 @@ fn reconcile_worktrees(
                 None,
                 format!(
                     "管理範圍外有可清除的 worktree 紀錄，未執行 prune：{}",
-                    record.path
+                    display_path_text(&record.path)
                 ),
             ));
         } else if let Err(error) = git.worktree_prune() {

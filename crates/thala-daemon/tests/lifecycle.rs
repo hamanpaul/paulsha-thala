@@ -4,6 +4,7 @@ mod common;
 
 use common::daemon::{
     passive_core_env, PassiveCore, CORE_LOCK_ACQUIRED_FILE, CORE_LOCK_BARRIER_FILE,
+    CORE_RESTART_RELEASE_PREFIX, CORE_RESTART_SCHEDULE_FILE,
 };
 
 use std::fs;
@@ -409,6 +410,20 @@ fn configure_harness_sleep(config: &thala_daemon::config::DaemonConfig, millisec
     fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
+/// The fake harness blocks at launch until the test creates `release` (the `wait_for_release_file`
+/// synchronization point). Used where a test must control exactly when a job exits.
+fn configure_release_file(config: &thala_daemon::config::DaemonConfig, release: &Path) {
+    let scenario = config
+        .inherited_env
+        .get("THALA_FAKE_SCENARIO")
+        .expect("fixture must point at the fake harness scenario");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(scenario).unwrap()).unwrap();
+    value["wait_for_release_file"] = serde_json::json!(release);
+    value["wait_timeout_ms"] = serde_json::json!(60_000);
+    fs::write(scenario, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
 fn disable_background_discovery(config: &mut thala_daemon::config::DaemonConfig) {
     config.harness_tables.clear();
     config.harness_executables.clear();
@@ -441,7 +456,8 @@ fn wait_for_fake_harness_start(config: &thala_daemon::config::DaemonConfig) {
         .inherited_env
         .get("THALA_FAKE_EXEC_COUNT")
         .expect("fixture injects a fake harness count path");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Waits for a positive event only; Windows pwsh cold starts can take several seconds.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while fs::read_to_string(count)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -592,8 +608,9 @@ fn s11_2_second_daemon_refuses_to_start() {
         // is not read while it is locked: on Windows LockFileEx makes other handles' reads fail with
         // ERROR_LOCK_VIOLATION (m3-wp7-r6-rulings).
         let _ready = wait_for_ready(&mut first.0, &runtime);
-        let mut second = common::daemon::spawn_daemon(&runtime, &config).unwrap();
-        let (status, stderr) = wait_for_exit(&mut second);
+        // Guarded like the first daemon: if the singleton fails, the second process must not outlive the test.
+        let mut second = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+        let (status, stderr) = wait_for_exit(&mut second.0);
         assert!(!status.success());
         assert!(stderr.contains("daemon.lock is held"), "stderr: {stderr}");
         first.0.kill().unwrap();
@@ -635,7 +652,10 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
     use thala_domain::projection::DoctorKind;
 
     let (runtime, config, connection, job) = common::launch_recovery::ready_launch_fixture();
-    configure_harness_sleep(&config, 1_500);
+    // m3-wp7-r12-rulings (e): the job is released by this test, not by a sleep, so the closed gate is
+    // observed for as long as the test needs.
+    let release = runtime.root.path().join("epoch-gate-release");
+    configure_release_file(&config, &release);
     #[cfg(unix)]
     let process_tree = common::launch_recovery::RealBinaryWrapperTree::new(&config);
     #[cfg(windows)]
@@ -706,6 +726,8 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         thala_domain::job::InspectOutcome::Alive,
         "the epoch change must not kill the live job"
     );
+    // Only now does the job exit; the gate reopens on a later tick.
+    fs::write(&release, b"release").unwrap();
 
     let expected_epoch = "ri-wp7-next";
     let ready_deadline = Instant::now() + Duration::from_secs(8);
@@ -731,6 +753,15 @@ fn m3_wp7_runtime_epoch_gate_retries_after_live_job_exits_without_daemon_restart
         .unwrap();
     assert_eq!(instance.epoch, expected_epoch);
     assert_eq!(updated["runtime_instance_id"], instance.runtime_instance_id);
+    // m3-wp7-r12-rulings (d): the gate records the exit it waited for as runtime_instance_changed (§6.8).
+    let exit_reason: String = connection
+        .query_row(
+            "SELECT reason FROM process_tree_exits WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![job.r#ref.job.as_ref(), job.r#ref.attempt],
+            |row| row.get(0),
+        )
+        .expect("the gate records the exit of the job it waited for");
+    assert_eq!(exit_reason, "runtime_instance_changed");
     // The Doctor snapshot is rewritten at the end of the tick that closes the gate, so it can
     // still name the job for one tick after daemon-ready.json has moved to the new instance.
     let settle_deadline = Instant::now() + Duration::from_secs(8);
@@ -1667,6 +1698,75 @@ fn c8_core_lock_stub_process_child() {
     common::daemon::run_passive_core_stub();
 }
 
+/// Releases the long-lived Cores of the restart-schedule test when the test ends, so no stub outlives it.
+struct CoreRestartScheduleGuard(PathBuf);
+
+impl Drop for CoreRestartScheduleGuard {
+    fn drop(&mut self) {
+        for index in [10, 20] {
+            let _ = fs::write(
+                self.0.join(format!("{CORE_RESTART_RELEASE_PREFIX}{index}")),
+                b"release",
+            );
+        }
+    }
+}
+
+/// Fails the test as soon as Doctor reports that the Core restart budget is exhausted.
+fn assert_core_restarts_not_exhausted(
+    config: &thala_daemon::config::DaemonConfig,
+    daemon: &mut std::process::Child,
+) {
+    use thala_domain::projection::DoctorKind;
+    let reply = thala_daemon::monitor::client::request(
+        &config.paths.monitor_endpoint,
+        &MonitorRequest {
+            protocol: MonitorProtocolVersion(1),
+            query: MonitorQuery::Doctor,
+        },
+    )
+    .expect("monitor answers Doctor during the restart schedule");
+    if let MonitorReply::Doctor(doctor) = reply {
+        assert!(
+            !doctor
+                .entries
+                .iter()
+                .any(|entry| entry.kind == DoctorKind::CoreRestartsExhausted),
+            "the Core restart budget was exhausted; daemon stderr:\n{}",
+            common::daemon::stderr_text(daemon)
+        );
+    }
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "daemon exited during the restart schedule"
+    );
+}
+
+/// Waits until at least `target` Core spawns are recorded, checking Doctor on every poll.
+fn wait_for_core_spawns(
+    config: &thala_daemon::config::DaemonConfig,
+    daemon: &mut std::process::Child,
+    spawns: &Path,
+    target: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert_core_restarts_not_exhausted(config, daemon);
+        let count = fs::read_to_string(spawns)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        if count >= target {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core spawn {target} did not start; {count} spawns so far; daemon stderr:\n{}",
+            common::daemon::stderr_text(daemon)
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     use thala_domain::projection::DoctorKind;
@@ -1736,6 +1836,66 @@ fn c8_a_core_restart_backoff_stops_after_ten_fast_deaths() {
     )
     .expect("monitor remains responsive after Core restart exhaustion");
     assert!(matches!(status, MonitorReply::RuntimeStatus(_)));
+}
+
+/// m3-wp7-r12-rulings (f)(1): nine fast deaths, one Core that lives past the restart window, then nine more
+/// fast deaths must not exhaust the restart budget. Without the reset of the fast-death count, the tenth
+/// death of the first run would exhaust it, and this test would fail at Core 10.
+#[test]
+fn c8_a_core_restart_fast_death_count_resets_after_a_long_lived_core() {
+    const WINDOW_MS: u64 = 1_000;
+    let runtime = common::TestRuntime::new().unwrap();
+    let mut config = daemon_config(&runtime);
+    config.same_uid_execution_enabled = false;
+    let test_executable = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let spawns = runtime.root.path().join("core-restart-spawns");
+    let stop = runtime.root.path().join("stop-core-restart-schedule");
+    fs::write(
+        runtime.root.path().join(CORE_RESTART_SCHEDULE_FILE),
+        b"armed",
+    )
+    .unwrap();
+    // Declared before the daemon, so the daemon is stopped first and the stubs are released after it.
+    let _releases = CoreRestartScheduleGuard(runtime.root.path().to_path_buf());
+    let stop = stop.to_string_lossy().into_owned();
+    let spawns_path = spawns.to_string_lossy().into_owned();
+    let window = WINDOW_MS.to_string();
+    let daemon_env = [
+        ("THALA_TEST_CORE_STUB_EXECUTABLE", test_executable.as_str()),
+        ("THALA_TEST_CORE_STUB_STOP_PATH", stop.as_str()),
+        (
+            "THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH",
+            spawns_path.as_str(),
+        ),
+        ("THALA_TEST_CORE_RESTART_WINDOW_MS", window.as_str()),
+        ("THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS", "10"),
+        ("THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS", "20"),
+        ("THALA_TEST_DAEMON_TICK_INTERVAL_MS", "10"),
+    ];
+    let mut daemon = RunningDaemon(
+        common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env).unwrap(),
+    );
+    wait_for_ready(&mut daemon.0, &runtime);
+
+    // Cores 1 to 9 die at once. Core 10 is the first long-lived Core.
+    wait_for_core_spawns(&config, &mut daemon.0, &spawns, 10);
+    // Core 10 stays up for twice the window after its spawn was observed, so its life exceeds the window.
+    thread::sleep(Duration::from_millis(2 * WINDOW_MS));
+    fs::write(
+        runtime
+            .root
+            .path()
+            .join(format!("{CORE_RESTART_RELEASE_PREFIX}10")),
+        b"release",
+    )
+    .unwrap();
+    // Cores 11 to 19 are nine fast deaths after the reset. Core 20 starts only after the ninth of them
+    // has been counted, so the budget has not been exhausted at that point.
+    wait_for_core_spawns(&config, &mut daemon.0, &spawns, 20);
+    assert_core_restarts_not_exhausted(&config, &mut daemon.0);
 }
 
 #[cfg(windows)]
@@ -1823,14 +1983,13 @@ fn s11_2_monitor_serve_error_is_reported_by_daemon() {
 }
 
 /// Test-support Core restart schedule for a fixture whose Core stub exits at once. The production
-/// schedule doubles after every fast death (1, 2, 4 ... s), and the moment this test samples the
-/// Core identity depends on how long the platform takes to launch the job. A constant one-second
-/// backoff keeps the next restart inside the four-second window wherever the sample lands. The
-/// one-millisecond window counts every death as a long-lived Core, so the fast-death counter never
-/// reaches its exhaustion limit.
+/// schedule doubles after every fast death (1, 2, 4 ... s). This schedule keeps a constant 10-second
+/// backoff, far longer than the exit-recording deadline of the test below (3 s), so the wait does not
+/// depend on the machine's speed (m3-wp7-r12-rulings (e)). The one-millisecond window counts every
+/// death as a long-lived Core, so the fast-death counter never reaches its exhaustion limit.
 const PINNED_CORE_RESTART_ENV: [(&str, &str); 3] = [
-    ("THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS", "1000"),
-    ("THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS", "1000"),
+    ("THALA_TEST_CORE_RESTART_INITIAL_BACKOFF_MS", "10000"),
+    ("THALA_TEST_CORE_RESTART_MAX_BACKOFF_MS", "10000"),
     ("THALA_TEST_CORE_RESTART_WINDOW_MS", "1"),
 ];
 
@@ -1880,31 +2039,16 @@ fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
         thread::sleep(Duration::from_millis(10));
     };
     let first_pid = first["pid"].as_u64().unwrap() as u32;
-    let first_nonce = first["nonce"].as_str().unwrap().to_owned();
-    let restart_deadline = Instant::now() + Duration::from_secs(4);
-    let restarted = loop {
-        if let Some(current) = read_core_identity(&core_runtime) {
-            if current["nonce"].as_str() != Some(first_nonce.as_str()) {
-                break current;
-            }
-        }
-        assert!(
-            Instant::now() < restart_deadline,
-            "Core was not restarted; {}",
-            common::daemon::core_restart_diagnostic(&mut daemon.0, &runtime)
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    let restarted_pid = restarted["pid"].as_u64().unwrap() as u32;
+    // The first Core exits at once. Its restart waits out the 10-second backoff, so no Core runs while
+    // the job exits.
     let dead_core_deadline = Instant::now() + Duration::from_secs(2);
-    while thala_daemon::platform::process_start_time(restarted_pid).is_ok() {
+    while thala_daemon::platform::process_start_time(first_pid).is_ok() {
         assert!(
             Instant::now() < dead_core_deadline,
             "stub Core stayed alive"
         );
         thread::sleep(Duration::from_millis(10));
     }
-    assert_ne!(first_pid, restarted_pid);
     let terminal = Path::new(&runtime.paths.runtime_root)
         .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt))
         .join("terminal.json");
@@ -1917,7 +2061,8 @@ fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
     fs::write(&release, b"release").unwrap();
     let connection =
         thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).unwrap();
-    let deadline = released_at + Duration::from_millis(750);
+    // The exit must be recorded within 3 s, a third of the 10-second backoff (m3-wp7-r12-rulings (e)).
+    let deadline = released_at + Duration::from_secs(3);
     loop {
         let exits: i64 = connection
             .query_row(
@@ -1928,7 +2073,7 @@ fn s11_2_core_restart_backoff_does_not_block_exit_recording() {
             .unwrap();
         if exits == 1 {
             assert!(
-                released_at.elapsed() <= Duration::from_millis(750),
+                released_at.elapsed() <= Duration::from_secs(3),
                 "daemon recorded the exit within one tick"
             );
             break;

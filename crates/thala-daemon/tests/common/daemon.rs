@@ -16,6 +16,7 @@ use thala_domain::projection::{MonitorProtocolVersion, MonitorQuery, MonitorRequ
 /// Stderr log file of every child started by [`spawn_with_stderr_log`], keyed by process id.
 static STDERR_LOGS: Mutex<BTreeMap<u32, PathBuf>> = Mutex::new(BTreeMap::new());
 static STDERR_LOG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+static CONFIG_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
 
 /// Spawns `command` with its stderr written to a new file under the test runtime root.
 ///
@@ -144,9 +145,16 @@ pub fn spawn_daemon_with_env(
     config: &thala_daemon::config::DaemonConfig,
     daemon_env: &[(&str, &str)],
 ) -> io::Result<DaemonProcess> {
-    let _connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db))
+    // The database this daemon opens. It is not always the runtime's default one: a second daemon with its
+    // own state_db must not open the first daemon's database.
+    let _connection = thala_store::connection::open_path(Path::new(&config.paths.state_db))
         .map_err(|error| io::Error::other(error.to_string()))?;
-    let config_path = runtime.root.path().join("daemon-test-config.json");
+    // One file per spawn: a second daemon on the same runtime must not overwrite the first one's config.
+    let sequence = CONFIG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let config_path = runtime
+        .root
+        .path()
+        .join(format!("daemon-test-config-{sequence}.json"));
     fs::write(&config_path, serde_json::to_vec(config)?)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_thala-daemon"));
     command
@@ -167,9 +175,10 @@ pub fn spawn_daemon_with_env(
         command.env(&table.executable_env, executable);
     }
     let child = spawn_with_stderr_log(&mut command, runtime)?;
+    // The guard stops the Core of *this* daemon's state directory (a second daemon may use another one).
     Ok(DaemonProcess::new(
         child,
-        Path::new(&runtime.paths.state_dir),
+        Path::new(&config.paths.state_dir),
     ))
 }
 
@@ -344,6 +353,11 @@ pub const FAST_CORE_RESTART_ENV: [(&str, &str); 2] = [
 /// with `--exact`.
 pub const CORE_LOCK_ACQUIRED_FILE: &str = "core-lock-acquired";
 pub const CORE_LOCK_BARRIER_FILE: &str = "core-lock-barrier";
+/// Marker beside the stop file that switches the stub to the restart schedule of
+/// `c8_a_core_restart_fast_death_count_resets_after_a_long_lived_core` (m3-wp7-r12-rulings (f)(1)).
+pub const CORE_RESTART_SCHEDULE_FILE: &str = "core-restart-schedule";
+/// Release file beside the stop file of the long-lived Core with the given spawn number.
+pub const CORE_RESTART_RELEASE_PREFIX: &str = "core-restart-release-";
 
 /// Body of the passive Core stub. It takes core.lock, publishes a Core identity with a fresh nonce,
 /// and then only waits for the stop file. It never derives, dispatches or harvests, so a test that
@@ -364,14 +378,16 @@ pub fn run_passive_core_stub() {
     lock.try_lock().unwrap();
 
     let stop = PathBuf::from(std::env::var_os("THALA_TEST_CORE_STUB_STOP_PATH").unwrap());
+    let mut spawn_index = None;
     if let Some(spawn_path) = std::env::var_os("THALA_TEST_CORE_STUB_SPAWN_COUNT_PATH") {
         use std::io::Write;
         let mut spawns = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(spawn_path)
+            .open(&spawn_path)
             .unwrap();
         spawns.write_all(b"spawn\n").unwrap();
+        spawn_index = Some(fs::read_to_string(&spawn_path).unwrap().lines().count());
     }
 
     let barrier = stop.with_file_name(CORE_LOCK_BARRIER_FILE);
@@ -393,6 +409,21 @@ pub fn run_passive_core_stub() {
     });
     let runtime_path = PathBuf::from(std::env::var_os("THALA_TEST_CORE_RUNTIME_PATH").unwrap());
     thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity).unwrap();
+    // m3-wp7-r12-rulings (f)(1): with the schedule marker beside the stop file, the spawn number decides
+    // how long this Core lives. Cores 10 and 20 live until the test writes their release file; every
+    // other Core dies at once.
+    if let Some(index) =
+        spawn_index.filter(|_| stop.with_file_name(CORE_RESTART_SCHEDULE_FILE).exists())
+    {
+        if matches!(index, 10 | 20) {
+            let release = stop.with_file_name(format!("{CORE_RESTART_RELEASE_PREFIX}{index}"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            while !release.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        return;
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while !stop.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));

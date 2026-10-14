@@ -135,6 +135,18 @@ pub fn launch_ready_jobs_with_runtime_timeout(
                 continue;
             }
         }
+        #[cfg(windows)]
+        if job.shell == thala_domain::job::Shell::Bash {
+            if let Err(error) = resolve_bash_program(config) {
+                doctor_entries.push(DoctorEntry {
+                    kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+                    claim: Some(job.claim.clone()),
+                    job: Some(job.r#ref.clone()),
+                    detail: format!("shell unsupported: {error}"),
+                });
+                continue;
+            }
+        }
         let runtime_dir = runtime_directory(config, &job);
         if path_exists_without_following(&runtime_dir)? {
             continue;
@@ -1393,8 +1405,60 @@ fn shell_program(
         thala_domain::job::Shell::PowerShell => {
             resolve_configured_program(&config.powershell_bin, config)
         }
-        thala_domain::job::Shell::Bash => resolve_configured_program("bash", config),
+        thala_domain::job::Shell::Bash => resolve_bash_program(config),
     }
+}
+
+/// Resolves `Shell::Bash` for a job. On Windows the inherited PATH is not searched: it lists
+/// `System32` first, where `bash.exe` is the WSL launcher, which is not a usable job shell.
+fn resolve_bash_program(config: &crate::config::DaemonConfig) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        let toolchain_directories = config
+            .toolchain_executables
+            .values()
+            .filter_map(|executable| Path::new(executable).parent().map(Path::to_path_buf))
+            .collect::<Vec<_>>();
+        resolve_windows_bash_in(&toolchain_directories)
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_configured_program("bash", config)
+    }
+}
+
+/// True for a path inside a Windows system directory (`System32` or `SysWOW64`). Such a
+/// `bash.exe` is the WSL launcher, never a Git for Windows shell.
+pub(crate) fn is_windows_system_launcher_path(path: &Path) -> bool {
+    // Textual on both separators, so the rule holds for a Windows path on any host.
+    path.to_string_lossy().split(['\\', '/']).any(|component| {
+        component.eq_ignore_ascii_case("System32") || component.eq_ignore_ascii_case("SysWOW64")
+    })
+}
+
+/// Finds the Git for Windows `bash.exe` beside the configured toolchain executables. For each
+/// toolchain directory it checks the directory itself and, walking up four levels, `usr\bin` and
+/// `bin` of each ancestor, which covers the layouts of `cmd\git.exe` and `mingw64\bin\git.exe`.
+/// Without a match this fails with NotFound and never returns a system launcher path.
+#[cfg(any(windows, test))]
+fn resolve_windows_bash_in(toolchain_directories: &[PathBuf]) -> io::Result<String> {
+    for directory in toolchain_directories {
+        let mut candidates = vec![directory.join("bash.exe")];
+        for ancestor in directory.ancestors().take(4) {
+            candidates.push(ancestor.join("usr").join("bin").join("bash.exe"));
+            candidates.push(ancestor.join("bin").join("bash.exe"));
+        }
+        for candidate in candidates {
+            if is_windows_system_launcher_path(&candidate) || !candidate.is_file() {
+                continue;
+            }
+            return canonical_program_text(&candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "Windows 無可用 bash：工具目錄（Git for Windows 的 usr\\bin 或 bin）中找不到 bash.exe；不使用 System32\\bash.exe（WSL 啟動器）",
+    ))
 }
 
 /// Process-wide memo of PowerShell version probes. The probe is a blocking child process of about
@@ -1941,6 +2005,59 @@ mod launch_environment_tests {
             ["THALA_FAKE_AS"]
         );
         assert_eq!(kept.get("THALA_FAKE_AS").map(String::as_str), Some("codex"));
+    }
+}
+
+#[cfg(test)]
+mod windows_bash_resolution_tests {
+    use super::{is_windows_system_launcher_path, resolve_windows_bash_in};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        fs::write(path, b"fixture").expect("write fixture");
+    }
+
+    #[test]
+    fn git_for_windows_bash_is_found_beside_the_git_toolchain() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let git_root = root.path().join("Git");
+        touch(&git_root.join("usr").join("bin").join("bash.exe"));
+        let toolchain = vec![git_root.join("cmd")];
+        let resolved = resolve_windows_bash_in(&toolchain).expect("bash resolves");
+        assert!(resolved.ends_with("bash.exe"), "{resolved}");
+        assert!(resolved.contains("usr"), "{resolved}");
+    }
+
+    #[test]
+    fn missing_bash_in_toolchain_directories_is_refused_without_system_fallback() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let system32 = root.path().join("Windows").join("System32");
+        touch(&system32.join("bash.exe"));
+        let toolchain = vec![system32.clone(), root.path().join("tools").join("cmd")];
+        let error = resolve_windows_bash_in(&toolchain).expect_err("no usable bash");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("Windows 無可用 bash"));
+    }
+
+    #[test]
+    fn empty_toolchain_list_never_returns_a_system_path() {
+        let error = resolve_windows_bash_in(&[]).expect_err("nothing to search");
+        assert!(error.to_string().contains("System32"));
+    }
+
+    #[test]
+    fn system_directory_components_are_recognized_case_insensitively() {
+        assert!(is_windows_system_launcher_path(&PathBuf::from(
+            r"C:\Windows\system32\bash.exe"
+        )));
+        assert!(is_windows_system_launcher_path(&PathBuf::from(
+            r"C:\Windows\SysWOW64\bash.exe"
+        )));
+        assert!(!is_windows_system_launcher_path(&PathBuf::from(
+            r"C:\Program Files\Git\usr\bin\bash.exe"
+        )));
     }
 }
 

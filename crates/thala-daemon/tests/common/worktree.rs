@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use thala_domain::authorization::AgentModel;
 use thala_domain::digest::Digest;
 use thala_domain::ids::{BuildId, ClaimId, CommitId, JobId, ReservationId, StageId, WorktreeId};
-use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+use thala_domain::job::{InputManifest, Job, JobRef, JobState};
 use thala_domain::persona::Persona;
 use thala_domain::worktree::WorktreeIntent;
 use thala_git::cli::GitCli;
@@ -29,7 +29,7 @@ pub fn job(expected_build: Option<BuildId>) -> Job {
             harness: "codex".into(),
             model: "fixture-model".into(),
         },
-        shell: Shell::Bash,
+        shell: super::platform_shell(),
         stage_contract_digest: Digest::of(&"stage-contract"),
         input: InputManifest {
             skill_list_digest: Digest::of(&"skill-list"),

@@ -474,7 +474,7 @@ fn install_ready_builder_fixture_with_seed_inputs(
     use std::collections::BTreeSet;
     use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind, Units};
     use thala_domain::ids::{BudgetId, JobId, LedgerEntryId, ReservationId, Seq};
-    use thala_domain::job::{InputManifest, Job, JobRef, JobState, Shell};
+    use thala_domain::job::{InputManifest, Job, JobRef, JobState};
     use thala_domain::persona::Persona;
     use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
 
@@ -532,7 +532,7 @@ fn install_ready_builder_fixture_with_seed_inputs(
         stage: stage.id.clone(),
         persona: Persona::Builder,
         agent_model: model,
-        shell: Shell::Bash,
+        shell: super::platform_shell(),
         stage_contract_digest: stage.contract_digest(),
         input: InputManifest {
             skill_list_digest: skill_list.list_digest(),

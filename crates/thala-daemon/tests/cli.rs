@@ -386,6 +386,61 @@ fn s7_refresh_skills_uses_injected_temporary_roots() {
 }
 
 #[test]
+fn s11_12_refresh_runs_only_free_commands_without_paid_calls() {
+    let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
+    let mut config = common::cli::config(&runtime).expect("build injected CLI config");
+    let argv_dir = runtime.root.path().join("refresh-argv");
+    let scenario = serde_json::json!({
+        "paid_call": true,
+        "discovery_log_per_invocation": true,
+        "discovery_log_dir": argv_dir,
+    });
+    common::cli::configure_fake_discovery(&runtime, &mut config, &scenario)
+        .expect("configure isolated fake harnesses");
+
+    let refresh = common::cli::run(&runtime, &config, &["refresh", "--agents", "--json"])
+        .expect("refresh agent observations");
+    assert!(refresh.status.success(), "refresh failed: {refresh:?}");
+
+    let tables = common::discovery::harness_tables().expect("load declared free commands");
+    let argv_records = common::discovery::argv_log(&runtime).expect("read fake harness argv log");
+    assert!(
+        !argv_records.is_empty(),
+        "refresh must exercise fake harness commands"
+    );
+    for record in argv_records {
+        let table = tables
+            .iter()
+            .find(|table| {
+                serde_json::to_value(table.harness).expect("serialize harness name")
+                    == record["harness"]
+            })
+            .expect("every logged invocation names a declared harness");
+        let argv = record["argv"]
+            .as_array()
+            .expect("argv journal stores an argument array")
+            .iter()
+            .map(|argument| {
+                argument
+                    .as_str()
+                    .expect("argv elements are strings")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            table.commands.values().any(|declared| declared == &argv),
+            "refresh invoked a command outside the free command table: {} {argv:?}",
+            record["harness"]
+        );
+    }
+    assert_eq!(
+        common::discovery::paid_call_count(&runtime).unwrap(),
+        0,
+        "refresh must not invoke a paid harness command"
+    );
+}
+
+#[test]
 fn s9_6_1_status_skill_list_equals_directory() {
     let runtime = common::TestRuntime::new().expect("isolated CLI runtime");
     let config = common::cli::config(&runtime).expect("build injected CLI config");
@@ -455,10 +510,75 @@ fn s7_status_missing_monitor_falls_back_to_read_only_database() {
     assert!(fs::metadata(common::cli::state_db(&config)).is_ok());
 }
 
+fn seed_wp13_monitor_runtime_files(
+    fixture: &common::monitor::Fixture,
+    config: &thala_daemon::config::DaemonConfig,
+) -> (
+    String,
+    thala_domain::projection::TickStatsView,
+    thala_domain::projection::DoctorEntry,
+) {
+    use thala_domain::job::RuntimeInstanceSource;
+    use thala_domain::projection::{DoctorEntry, DoctorKind, TickStatsView};
+
+    let connection = fixture.open_database();
+    let runtime_instance = thala_store::write::record_runtime_instance(
+        &connection,
+        RuntimeInstanceSource::Injected,
+        "wp13-cli-monitor-runtime-files",
+        1_800_000_000,
+    )
+    .expect("persist a database runtime instance for fallback checks");
+    let tick = TickStatsView {
+        last_tick_ms: 23,
+        slowest_claim_ms: 17,
+        open_claims: 1,
+        live_jobs: 2,
+        live_worktrees: 3,
+        tick_unix: 1_800_000_001,
+        slow_tick_streak: 3,
+    };
+    let daemon_entry = DoctorEntry {
+        kind: DoctorKind::CoreRestartsExhausted,
+        claim: None,
+        job: None,
+        detail: "WP13 測試 daemon 診斷".to_owned(),
+    };
+    let state_dir = Path::new(&config.paths.state_dir);
+    fs::write(
+        state_dir.join("core-tick.json"),
+        serde_json::to_vec(&tick).expect("serialize core tick fixture"),
+    )
+    .expect("write core tick fixture");
+    fs::write(
+        state_dir.join("daemon-doctor.json"),
+        serde_json::to_vec(std::slice::from_ref(&daemon_entry))
+            .expect("serialize daemon doctor fixture"),
+    )
+    .expect("write daemon doctor fixture");
+    fs::write(
+        state_dir.join("daemon-ready.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "runtime_instance_id": runtime_instance.runtime_instance_id.clone(),
+            "daemon_pid": 7,
+            "daemon_start_unix": 1_800_000_000,
+            "monitor_endpoint": config.paths.monitor_endpoint.clone(),
+            "isolation": serde_json::to_value(thala_domain::job::JobIsolation::UidSeparated)
+                .expect("serialize isolation mode")
+        }))
+        .expect("serialize daemon readiness fixture"),
+    )
+    .expect("write valid daemon readiness fixture");
+
+    (runtime_instance.runtime_instance_id, tick, daemon_entry)
+}
+
 #[test]
 fn s15_monitor_and_fallback_status_and_doctor_share_the_same_assembly() {
     let fixture = common::monitor::Fixture::new();
     let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let (runtime_instance_id, tick, daemon_entry) =
+        seed_wp13_monitor_runtime_files(&fixture, &config);
     let _server = fixture.start_server();
     let mut offline_config = config.clone();
     offline_config.paths.monitor_endpoint = fixture
@@ -481,8 +601,30 @@ fn s15_monitor_and_fallback_status_and_doctor_share_the_same_assembly() {
         if command == "status" {
             assert_eq!(online["degraded"], false);
             assert_eq!(offline["degraded"], true);
+            assert_eq!(
+                online["runtime"]["runtime_instance_id"],
+                runtime_instance_id
+            );
+            assert_eq!(
+                offline["runtime"]["runtime_instance_id"],
+                runtime_instance_id
+            );
+            assert_eq!(
+                online["runtime"]["tick"],
+                serde_json::to_value(&tick).unwrap()
+            );
+            assert_eq!(
+                offline["runtime"]["tick"],
+                serde_json::to_value(&tick).unwrap()
+            );
             online["degraded"] = serde_json::json!(false);
             offline["degraded"] = serde_json::json!(false);
+        } else {
+            for value in [&online, &offline] {
+                let entries = value["entries"].as_array().unwrap();
+                assert!(entries.contains(&serde_json::to_value(&daemon_entry).unwrap()));
+                assert!(entries.iter().any(|entry| entry["kind"] == "tick_slow"));
+            }
         }
         assert_eq!(
             online, offline,
@@ -495,7 +637,25 @@ fn s15_monitor_and_fallback_status_and_doctor_share_the_same_assembly() {
 fn s15_fallback_status_treats_empty_daemon_ready_instance_as_unavailable() {
     let fixture = common::monitor::Fixture::new();
     let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let (database_runtime_instance_id, tick, daemon_entry) =
+        seed_wp13_monitor_runtime_files(&fixture, &config);
     let ready = Path::new(&config.paths.state_dir).join("daemon-ready.json");
+    let database = thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let persisted_runtime_instance_id: String = database
+        .query_row(
+            "SELECT runtime_instance_id FROM runtime_instances ORDER BY created_seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("fixture database retains a runtime instance");
+    assert_eq!(persisted_runtime_instance_id, database_runtime_instance_id);
+    drop(database);
+    let valid_ready: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ready).unwrap()).unwrap();
+    assert_eq!(
+        valid_ready["runtime_instance_id"],
+        database_runtime_instance_id
+    );
 
     for bytes in [
         None,
@@ -515,6 +675,18 @@ fn s15_fallback_status_treats_empty_daemon_ready_instance_as_unavailable() {
         assert!(status["degraded"].as_bool().unwrap());
         assert!(status["runtime"]["runtime_instance_id"].is_null());
         assert!(status["runtime"]["isolation"].is_null());
+        assert_eq!(
+            status["runtime"]["tick"],
+            serde_json::to_value(&tick).unwrap()
+        );
+
+        let doctor_output = common::cli::run(&fixture.runtime, &config, &["doctor", "--json"])
+            .expect("run fallback doctor with invalid daemon readiness");
+        assert!(doctor_output.status.success());
+        let doctor: serde_json::Value = serde_json::from_slice(&doctor_output.stdout).unwrap();
+        let entries = doctor["entries"].as_array().unwrap();
+        assert!(entries.contains(&serde_json::to_value(&daemon_entry).unwrap()));
+        assert!(entries.iter().any(|entry| entry["kind"] == "tick_slow"));
     }
 }
 
@@ -1415,6 +1587,11 @@ fn s11_cancel_keeps_worktree_until_process_exit_is_confirmed() {
     }
     let runtime_record: RuntimeRecord =
         thala_daemon::envelope_io::read_json(&runtime_path).unwrap();
+    let exits_before_cancel: i64 = connection
+        .query_row("SELECT count(*) FROM process_tree_exits", [], |row| {
+            row.get(0)
+        })
+        .expect("count process exits before CLI cancellation");
 
     let output = common::cli::run(
         &runtime,
@@ -1442,7 +1619,10 @@ fn s11_cancel_keeps_worktree_until_process_exit_is_confirmed() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(exit_records, 0, "CLI cancel cannot assert process exit");
+    assert_eq!(
+        exit_records, exits_before_cancel,
+        "CLI cancel cannot add process exit rows"
+    );
 
     let intent = CancelIntent {
         job: job.r#ref.clone(),
@@ -1505,6 +1685,91 @@ fn install_current_question(
     thala_store::write::persist_derived_view(&connection, &view)
         .expect("persist current question for CLI input");
     question
+}
+
+#[test]
+fn s7_decide_rejects_answer_shape_before_persisting_request() {
+    let fixture = common::monitor::Fixture::new();
+    let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let question = fixture
+        .view
+        .questions
+        .first()
+        .expect("monitor fixture stores a question")
+        .clone();
+    assert!(
+        matches!(
+            &question,
+            thala_domain::next_step::Question::FinalApproval(_)
+        ),
+        "expected FinalApproval, got {question:?}"
+    );
+    let answer_path = fixture.runtime.root.path().join("wrong-answer-shape.json");
+    fs::write(
+        &answer_path,
+        serde_json::to_vec(&serde_json::json!({
+            "select": {"candidate": "candidate-not-considered"}
+        }))
+        .unwrap(),
+    )
+    .expect("write a Select answer for a FinalApproval question");
+
+    let before = thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let before_requests: i64 = before
+        .query_row(
+            "SELECT count(*) FROM answer_requests WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let before_decisions: i64 = before
+        .query_row(
+            "SELECT count(*) FROM decisions WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(before);
+
+    let rejected = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &[
+            "decide",
+            "--claim",
+            fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            answer_path.to_str().unwrap(),
+        ],
+    )
+    .expect("run shape-incompatible decide command");
+    assert_eq!(rejected.status.code(), Some(3));
+
+    let after = thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let after_requests: i64 = after
+        .query_row(
+            "SELECT count(*) FROM answer_requests WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let after_decisions: i64 = after
+        .query_row(
+            "SELECT count(*) FROM decisions WHERE claim_id = ?1",
+            [fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        after_requests, before_requests,
+        "shape rejection writes no request"
+    );
+    assert_eq!(
+        after_decisions, before_decisions,
+        "shape rejection writes no decision"
+    );
 }
 
 fn wait_for_answer_outcome(

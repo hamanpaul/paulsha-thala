@@ -294,24 +294,26 @@ fn run_daemon() -> io::Result<()> {
         &mut startup_doctor_entries,
         &startup_process_tree,
     )?;
+    // Discovery is deliberately queued before the monitor and does not block startup. A refused pass
+    // queues nothing, keeps the previous availability snapshot, and stays in Doctor until a later
+    // pass is accepted.
+    let mut discovery_refusal: Option<thala_domain::projection::DoctorEntry> = None;
+    let mut discovery_receivers = Vec::new();
+    let mut pending_discovery = BTreeSet::new();
+    match queue_daemon_discovery(&config, config.harness_tables.clone()) {
+        Ok(receiver) => {
+            discovery_receivers.push(receiver);
+            pending_discovery = config
+                .harness_tables
+                .iter()
+                .map(|table| table.harness)
+                .collect::<BTreeSet<_>>();
+        }
+        Err(detail) => discovery_refusal = Some(discovery_unavailable_entry(&detail)),
+    }
+    startup_doctor_entries.extend(discovery_refusal.iter().cloned());
     write_daemon_doctor(&config.paths.state_dir, &startup_doctor_entries)?;
 
-    // Discovery is deliberately queued before the monitor and does not block startup.
-    let startup_discovery = thala_daemon::discovery::queue_discovery(
-        config.harness_tables.clone(),
-        config.harness_executables.clone(),
-        config.inherited_env.clone(),
-        config.paths.credential_source_home.clone(),
-        config.paths.state_dir.clone(),
-        config.toolchain_executables.clone(),
-        config.discovery_concurrency,
-    );
-    let mut discovery_receivers = vec![startup_discovery];
-    let mut pending_discovery = config
-        .harness_tables
-        .iter()
-        .map(|table| table.harness)
-        .collect::<BTreeSet<_>>();
     let mut discovery_records = BTreeMap::new();
     let mut wrapper_children = Vec::new();
 
@@ -524,17 +526,20 @@ fn run_daemon() -> io::Result<()> {
                     pending_discovery.remove(&harness);
                     continue;
                 };
-                discovery_receivers.push(thala_daemon::discovery::queue_discovery(
-                    vec![table.clone()],
-                    config.harness_executables.clone(),
-                    config.inherited_env.clone(),
-                    config.paths.credential_source_home.clone(),
-                    config.paths.state_dir.clone(),
-                    config.toolchain_executables.clone(),
-                    config.discovery_concurrency,
-                ));
+                match queue_daemon_discovery(&config, vec![table.clone()]) {
+                    Ok(receiver) => {
+                        discovery_refusal = None;
+                        discovery_receivers.push(receiver);
+                    }
+                    Err(detail) => {
+                        // Refused: nothing is queued, so the next tick asks again.
+                        pending_discovery.remove(&harness);
+                        discovery_refusal = Some(discovery_unavailable_entry(&detail));
+                    }
+                }
             }
         }
+        doctor_entries.extend(discovery_refusal.iter().cloned());
         write_daemon_doctor(&config.paths.state_dir, &doctor_entries)?;
         if shutdown_requested() {
             break;
@@ -689,6 +694,34 @@ fn write_daemon_doctor(
 ) -> io::Result<()> {
     let path = Path::new(state_dir).join("daemon-doctor.json");
     thala_daemon::envelope_io::write_json_atomic(&path, &entries)
+}
+
+/// Queue discovery for `tables` through the refusal-aware entry point. `Err` carries the refusal
+/// detail; nothing was queued and no availability snapshot is to be written from this pass.
+fn queue_daemon_discovery(
+    config: &DaemonConfig,
+    tables: Vec<thala_daemon::agents::HarnessCommandTable>,
+) -> Result<std::sync::mpsc::Receiver<thala_domain::agent::DiscoveryRecord>, String> {
+    thala_daemon::discovery::try_queue_discovery(
+        tables,
+        config.harness_executables.clone(),
+        config.inherited_env.clone(),
+        config.paths.credential_source_home.clone(),
+        config.paths.state_dir.clone(),
+        config.toolchain_executables.clone(),
+        config.discovery_concurrency,
+    )
+}
+
+/// The Doctor entry for a refused discovery pass. The kind and text match the one `thala refresh`
+/// writes, so both paths report the same condition.
+fn discovery_unavailable_entry(detail: &str) -> thala_domain::projection::DoctorEntry {
+    thala_domain::projection::DoctorEntry {
+        kind: thala_domain::projection::DoctorKind::AgentUnavailable,
+        claim: None,
+        job: None,
+        detail: format!("盤點環境不可用：{detail}"),
+    }
 }
 
 fn config_path_from_args() -> io::Result<PathBuf> {

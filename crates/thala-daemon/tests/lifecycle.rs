@@ -242,6 +242,132 @@ fn s11_12_daemon_startup_inventory_and_launch_quota_reread() {
     assert_eq!(launch.job, job.r#ref);
 }
 
+/// A refused discovery pass (the environment cannot be built) at daemon startup must not overwrite the
+/// previous availability snapshot, must reach Doctor, and must leave the daemon serving.
+#[test]
+fn m3_wp13_daemon_refused_discovery_keeps_previous_snapshot() {
+    use serde_json::json;
+    use thala_domain::projection::{DoctorEntry, DoctorKind};
+
+    let runtime = common::TestRuntime::new().unwrap();
+    let discovery_log_dir = runtime.root.path().join("daemon-refusal-discovery-log");
+    fs::create_dir_all(&discovery_log_dir).unwrap();
+    let scenario = runtime
+        .write_scenario(&json!({
+            "paid_call": false,
+            "discovery_log_dir": discovery_log_dir,
+            "discovery_log_per_invocation": true,
+        }))
+        .unwrap();
+    let mut config = daemon_config(&runtime);
+    common::launch::add_fake_harness_environment(
+        &mut config,
+        runtime.fake_harness_env("codex", &scenario).unwrap(),
+    );
+    drop(common::launch::open_test_store(&runtime).unwrap());
+
+    // First start: the healthy environment inventories the agents and persists a snapshot.
+    let previous = {
+        let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+        wait_for_ready(&mut daemon.0, &runtime);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some((count, seq, body)) = latest_agent_capability_snapshot(&runtime) {
+                if body.to_ascii_lowercase().contains("codex") {
+                    break (count, seq, body);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "first daemon never persisted an agent snapshot: {}",
+                discovery_store_diagnostic(&runtime)
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Second start: the discovery environment cannot be built, because the toolchain path is missing.
+    config.toolchain_executables.insert(
+        "cargo".into(),
+        runtime
+            .root
+            .path()
+            .join("missing-toolchain")
+            .join("cargo")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let mut daemon = RunningDaemon(common::daemon::spawn_daemon(&runtime, &config).unwrap());
+    wait_for_ready(&mut daemon.0, &runtime);
+
+    // The daemon keeps ticking, so a discovery result it would persist late has time to appear.
+    thread::sleep(Duration::from_millis(
+        config.tick_interval_ms.saturating_mul(3),
+    ));
+    let after = latest_agent_capability_snapshot(&runtime).expect("previous snapshot survives");
+    assert_eq!(
+        after, previous,
+        "a refused discovery pass must not persist an empty or replacement agent snapshot"
+    );
+
+    // The refusal reaches Doctor through the daemon's own doctor file.
+    let doctor_path = Path::new(&runtime.paths.state_dir).join("daemon-doctor.json");
+    let is_refusal = |entry: &DoctorEntry| {
+        entry.kind == DoctorKind::AgentUnavailable && entry.detail.starts_with("盤點環境不可用")
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let refused = fs::read(&doctor_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<DoctorEntry>>(&bytes).ok())
+            .is_some_and(|entries| entries.iter().any(is_refusal));
+        if refused {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "refused startup discovery never reached daemon-doctor.json"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let request = MonitorRequest {
+        protocol: MonitorProtocolVersion(1),
+        query: MonitorQuery::Doctor,
+    };
+    match thala_daemon::monitor::client::request(&config.paths.monitor_endpoint, &request)
+        .expect("monitor keeps serving after a refused discovery pass")
+    {
+        MonitorReply::Doctor(doctor) => assert!(
+            doctor.entries.iter().any(is_refusal),
+            "monitor Doctor lacks the discovery refusal: {:?}",
+            doctor.entries
+        ),
+        _ => panic!("monitor answered Doctor with an unexpected reply"),
+    }
+}
+
+/// Row count, newest sequence, and body of the agent_capability snapshots; `None` when unreadable.
+fn latest_agent_capability_snapshot(runtime: &common::TestRuntime) -> Option<(i64, i64, String)> {
+    let connection = thala_store::connection::open_path(Path::new(&runtime.paths.state_db)).ok()?;
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM snapshots WHERE kind = 'agent_capability'",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let (seq, body): (i64, String) = connection
+        .query_row(
+            "SELECT observed_seq, body_json FROM snapshots WHERE kind = 'agent_capability' \
+             ORDER BY observed_seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    Some((count, seq, body))
+}
+
 /// Wall-clock whole seconds, the clock and unit launch uses to judge inventory age.
 fn unix_seconds() -> u64 {
     std::time::SystemTime::now()

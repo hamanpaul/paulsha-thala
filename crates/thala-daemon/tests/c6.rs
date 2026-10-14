@@ -1122,3 +1122,186 @@ fn c6_1_unavailable_claim_is_exactly_blocked_while_independent_ready_job_finishe
 }
 
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[test]
+fn c6_7_r11_argv_log_proves_local_gate_makes_no_harness_invocations() {
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use thala_domain::agent::{HarnessCommandKind, HarnessKind};
+    use thala_domain::snapshot::{SnapshotBody, SnapshotKind};
+
+    let mut fixture = common::wp10_core::ready_local_gate_fixture("c6-7-real-local-gate");
+    let expected_gate_command = if cfg!(windows) { "exit 0" } else { "true" };
+    assert_eq!(
+        fixture.gate_command, expected_gate_command,
+        "the local gate fixture uses a command supported by the platform shell"
+    );
+    let scenario = fixture
+        .runtime
+        .write_scenario(&serde_json::json!({
+            "paid_call": false,
+            "version": "wp10-c6-7-startup-discovery"
+        }))
+        .expect("write isolated fake CLI scenario");
+    let fake_env = fixture
+        .runtime
+        .fake_harness_env("codex", &scenario)
+        .expect("build fake CLI counters");
+    let exec_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_EXEC_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI execution counter");
+    let paid_count = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_PAID_COUNT")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI paid-call counter");
+    let argv_log = fake_env
+        .iter()
+        .find(|(key, _)| key == "THALA_FAKE_ARGV_LOG")
+        .map(|(_, value)| value.clone())
+        .expect("fake CLI argv log");
+    std::fs::create_dir_all(Path::new(&argv_log).parent().unwrap())
+        .expect("create isolated argv log directory");
+    common::launch::add_fake_harness_environment(&mut fixture.config, fake_env);
+    let expected_startup_invocations = fixture
+        .config
+        .harness_tables
+        .iter()
+        .filter(|table| {
+            fixture
+                .config
+                .harness_executables
+                .contains_key(&table.harness)
+        })
+        .map(|table| {
+            table
+                .commands
+                .keys()
+                .filter(|kind| {
+                    matches!(
+                        **kind,
+                        HarnessCommandKind::Version
+                            | HarnessCommandKind::LoginStatus
+                            | HarnessCommandKind::FreeQuota
+                    )
+                })
+                .count()
+        })
+        .sum::<usize>();
+    assert!(
+        expected_startup_invocations > 0,
+        "fixture must exercise discovery"
+    );
+    let pause_path = fixture
+        .runtime
+        .root
+        .path()
+        .join("c6-7-pause-before-harvest");
+    fs::write(&pause_path, b"pause").expect("pause Core before harvesting the gate");
+    let pause_path = pause_path.to_string_lossy().into_owned();
+    fixture.config.inherited_env.insert(
+        "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+        pause_path.clone(),
+    );
+    let mut daemon = common::daemon::spawn_daemon(&fixture.runtime, &fixture.config)
+        .expect("spawn real daemon with Core supervision");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let invocations = fs::read_to_string(&argv_log).unwrap_or_default();
+        let invocation_count = invocations.lines().count();
+        let facts = thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+            .expect("read startup discovery snapshot");
+        let startup_discovery_persisted = facts
+            .snapshots
+            .get(&SnapshotKind::AgentCapability)
+            .and_then(|snapshot| match &snapshot.body {
+                SnapshotBody::AgentCapability { discovered, .. } => discovered
+                    .iter()
+                    .find(|record| record.harness == HarnessKind::Codex)
+                    .and_then(|record| record.version.as_deref()),
+                _ => None,
+            })
+            == Some("wp10-c6-7-startup-discovery");
+        if invocation_count == expected_startup_invocations && startup_discovery_persisted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "startup discovery did not finish before the local-gate check; {}",
+            common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!(
+                "daemon exited before startup discovery completed: {status}\n{}",
+                common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Startup discovery is complete. Clear its recorded calls and release the Core so only
+    // invocations caused by the local-gate path remain in this log.
+    fs::write(&argv_log, b"").expect("clear startup discovery argv records");
+    fs::remove_file(&pause_path).expect("release Core to harvest the local gate");
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate collection state");
+        let evidence_count: i64 = fixture
+            .connection
+            .query_row(
+                "SELECT count(*) FROM evidence WHERE origin_job_id = ?1 AND origin_attempt = ?2
+                   AND producer_kind = 'gate'",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read gate evidence count");
+        if collected && evidence_count > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon launch and Core harvest did not finish; {}",
+            common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+        );
+        if let Some(status) = daemon.try_wait().expect("poll real daemon") {
+            panic!(
+                "daemon exited before local-gate harvest: {status}\n{}",
+                common::wp10_core::core_diagnostics(&fixture.runtime, &mut daemon)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (outcome, failure): (String, Option<String>) = fixture
+        .connection
+        .query_row(
+            "SELECT outcome, failure_class FROM job_results WHERE job_id = ?1 AND attempt = ?2",
+            rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read local-gate result");
+    assert_eq!(outcome, "completed");
+    assert_eq!(failure, None);
+    assert!(
+        !std::path::Path::new(&exec_count).exists(),
+        "local gate must not launch a harness"
+    );
+    assert!(
+        !std::path::Path::new(&paid_count).exists(),
+        "local gate must not make a paid call"
+    );
+    let invocations = fs::read_to_string(&argv_log).unwrap_or_default();
+    assert!(
+        invocations.trim().is_empty(),
+        "local gate must not invoke launch, quota, or discovery commands: {invocations}"
+    );
+    daemon.kill().expect("stop the guarded daemon");
+    daemon.wait().expect("wait for daemon shutdown");
+}

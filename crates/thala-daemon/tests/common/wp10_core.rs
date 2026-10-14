@@ -93,11 +93,86 @@ pub fn request(endpoint: &str, query: MonitorQuery) -> io::Result<MonitorReply> 
     )
 }
 
+/// Report both daemon and Core progress at integration-test timeouts. The daemon log also receives
+/// stderr from its Core child; the identity and tick files distinguish startup, a live but stalled
+/// Core, and a Core that stopped publishing ticks.
+pub fn core_diagnostics(runtime: &super::TestRuntime, daemon: &mut std::process::Child) -> String {
+    let state_dir = std::path::Path::new(&runtime.paths.state_dir);
+    let core_tick_path = state_dir.join("core-tick.json");
+    let core_tick = match std::fs::metadata(&core_tick_path) {
+        Ok(metadata) => {
+            let age = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.elapsed().ok());
+            let body = std::fs::read_to_string(&core_tick_path)
+                .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+            format!("written {age:?} ago: {body}")
+        }
+        Err(error) => format!("<missing: {error}>"),
+    };
+    format!(
+        "core-tick.json {core_tick}; {}",
+        super::daemon::core_restart_diagnostic(daemon, runtime)
+    )
+}
+
+/// Collect a CoreHarvestFixture with the guarded CoreProcess so an assertion panic cannot orphan
+/// the directly spawned Core. Returns its stderr after an orderly stop for fixture assertions.
+pub fn collect_with_real_core_capturing_stderr(
+    fixture: &super::harvest::CoreHarvestFixture,
+) -> String {
+    let runtime_dir = std::path::Path::new(&fixture.config.paths.runtime_root).join(format!(
+        "job-{}@{}",
+        fixture.job.r#ref.job, fixture.job.r#ref.attempt
+    ));
+    let runtime: thala_domain::job::RuntimeRecord =
+        thala_daemon::envelope_io::read_json(runtime_dir.join("runtime.json"))
+            .expect("read isolated fixture runtime identity");
+    let mut core = super::core_loop::spawn_core(
+        &fixture.runtime,
+        &fixture.config,
+        &runtime.envelope.runtime_instance_id,
+    )
+    .expect("spawn guarded real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let collected: bool = fixture
+            .connection
+            .query_row(
+                "SELECT terminal_collected FROM jobs WHERE job_id = ?1 AND attempt = ?2",
+                rusqlite::params![fixture.job.r#ref.job.as_ref(), fixture.job.r#ref.attempt],
+                |row| row.get(0),
+            )
+            .expect("read terminal collection state");
+        if collected {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not collect wrapper terminal\n{}",
+            core.stderr_diagnostics()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("request Core shutdown");
+    let status = core.wait().expect("wait for Core shutdown");
+    let diagnostics = core.stderr_diagnostics();
+    assert!(
+        status.success(),
+        "Core shutdown failed: {status}\n{diagnostics}"
+    );
+    diagnostics
+}
+
 pub struct ReadyLocalGateFixture {
     pub runtime: super::TestRuntime,
     pub config: thala_daemon::config::DaemonConfig,
     pub connection: thala_store::connection::Connection,
     pub job: thala_domain::job::Job,
+    pub gate_command: String,
 }
 
 pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
@@ -158,12 +233,13 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
         )
         .expect("updated target-tip snapshot"),
     );
+    let gate_command = if cfg!(windows) { "exit 0" } else { "true" };
     facts
         .gates
         .iter_mut()
         .find(|gate| gate.id.as_ref() == "unit")
         .expect("unit gate")
-        .how_to_execute = "true".into();
+        .how_to_execute = gate_command.into();
 
     let candidate = facts.candidates[0].clone();
     let reference = format!("refs/thala/candidates/{}/{}", facts.claim.id, candidate.id);
@@ -303,5 +379,6 @@ pub fn ready_local_gate_fixture(name: &str) -> ReadyLocalGateFixture {
         config,
         connection,
         job,
+        gate_command: gate_command.into(),
     }
 }

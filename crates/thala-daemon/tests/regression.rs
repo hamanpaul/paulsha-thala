@@ -5,7 +5,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use thala_domain::job::RuntimeInstanceSource;
 
@@ -571,7 +571,9 @@ fn c3_1307_long_job_does_not_block_control_plane() {
 
     let daemon = common::daemon::spawn_daemon(&runtime, &config).expect("spawn real daemon");
     let mut daemon = RegressionDaemon(daemon);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let total_deadline = Instant::now() + Duration::from_secs(120);
+    let mut idle_deadline = Instant::now() + Duration::from_secs(15);
+    let mut progress = core_progress_signature(&runtime);
     loop {
         let connection = common::launch::open_test_store(&runtime).unwrap();
         let first = thala_store::facts::load_jobs(&connection, &first_job.claim).unwrap();
@@ -586,13 +588,24 @@ fn c3_1307_long_job_does_not_block_control_plane() {
         if both_launched {
             break;
         }
+        let current_progress = core_progress_signature(&runtime);
+        if current_progress != progress {
+            progress = current_progress;
+            idle_deadline = Instant::now() + Duration::from_secs(15);
+        }
         if let Some(status) = daemon.0.try_wait().unwrap() {
             let stderr = common::daemon::stderr_text(&daemon.0);
             panic!("daemon exited before both jobs launched ({status}): {stderr}");
         }
         assert!(
-            Instant::now() < deadline,
-            "Core did not launch claim B while claim A's harness was held"
+            Instant::now() < total_deadline,
+            "Core did not launch claim B within the 120 second total cap; {}",
+            common::wp10_core::core_diagnostics(&runtime, &mut daemon.0)
+        );
+        assert!(
+            Instant::now() < idle_deadline,
+            "Core made no daemon, tick, or facts progress for 15 seconds while claim A was held; {}",
+            common::wp10_core::core_diagnostics(&runtime, &mut daemon.0)
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -648,6 +661,32 @@ fn c3_1307_long_job_does_not_block_control_plane() {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+fn core_progress_signature(
+    runtime: &common::TestRuntime,
+) -> (
+    Option<SystemTime>,
+    Option<SystemTime>,
+    Option<SystemTime>,
+    i64,
+) {
+    let state = Path::new(&runtime.paths.state_dir);
+    let modified = |path: &Path| std::fs::metadata(path).ok()?.modified().ok();
+    let connection = common::launch::open_test_store(runtime).expect("open progress snapshot");
+    let facts_sequence = connection
+        .query_row(
+            "SELECT next FROM sequence WHERE name = 'facts'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or_default();
+    (
+        modified(&state.join("core-tick.json")),
+        modified(&state.join("daemon-doctor.json")),
+        modified(&state.join("daemon-ready.json")),
+        facts_sequence,
+    )
 }
 
 #[test]

@@ -858,7 +858,7 @@ fn s11_6_same_uid_ship_required_gate_evidence_not_accepted() {
 
     let ship_required = common::harvest::CoreHarvestFixture::ship_required_gate("u10-ship-gate");
     common::wp10_harvest::confirm_synthetic_exit(&ship_required);
-    let diagnostics = ship_required.collect_with_real_core_capturing_stderr();
+    let diagnostics = common::wp10_core::collect_with_real_core_capturing_stderr(&ship_required);
     let result = ship_required.result();
     assert!(matches!(
         result.outcome,

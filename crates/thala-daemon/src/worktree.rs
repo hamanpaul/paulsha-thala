@@ -19,9 +19,9 @@ use thala_git::cli::{GitCli, GitCliError};
 use thala_store::connection::StoreError;
 use thala_store::write::{append_worktree_event, insert_worktree_intent, record_launch_refusals};
 
-const MAX_CONSECUTIVE_ADD_FAILURES: u8 = 3;
+pub(crate) const MAX_CONSECUTIVE_ADD_FAILURES: u8 = 3;
 const WORKTREE_ADD_TIMEOUT: Duration = Duration::from_secs(600);
-static ADD_FAILURES: OnceLock<Mutex<BTreeMap<String, u8>>> = OnceLock::new();
+pub(crate) static ADD_FAILURES: OnceLock<Mutex<BTreeMap<String, u8>>> = OnceLock::new();
 static ISOLATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "test-support")]
 static REMOVE_FAILURE_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -893,7 +893,7 @@ fn isolate_partial_directory(root: &Path, target: &Path, id: &str) -> io::Result
     Ok(())
 }
 
-fn add_failure_count(id: &str) -> u8 {
+pub(crate) fn add_failure_count(id: &str) -> u8 {
     ADD_FAILURES
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
@@ -903,7 +903,7 @@ fn add_failure_count(id: &str) -> u8 {
         .unwrap_or_default()
 }
 
-fn note_add_failure(id: &str) {
+pub(crate) fn note_add_failure(id: &str) {
     let mut failures = ADD_FAILURES
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()

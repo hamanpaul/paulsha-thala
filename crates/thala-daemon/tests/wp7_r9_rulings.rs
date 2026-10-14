@@ -59,7 +59,8 @@ fn builder_fixture(claim: &str, job_id: &str) -> Fixture {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = common::launch::open_test_store(&runtime).unwrap();

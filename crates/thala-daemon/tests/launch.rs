@@ -681,7 +681,7 @@ fn s11_7_linux_launch_runs_fake_harness_with_prompt_stdin_and_absolute_argv_zero
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        observed_unix: now,
+        observed_unix: now.saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = common::launch::open_test_store(&runtime).unwrap();
@@ -816,7 +816,7 @@ fn m3_wp10_r2_planning_ready_job_launches_without_plan_with_spec_prompt() {
         quota_readable: false,
         skill_support: SkillSupport::MaterializedDirectory,
         signals: Default::default(),
-        observed_unix: now,
+        observed_unix: now.saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let stage =
@@ -1067,7 +1067,8 @@ fn assert_k2_launch_rejects_incomplete_index(corruption: &str) {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = common::launch::open_test_store(&runtime).unwrap();
@@ -1345,7 +1346,8 @@ fn s7_2_capacity_global_one_two_ready_claims_launch_one_at_a_time() {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = common::launch::open_test_store(&runtime).unwrap();
@@ -1507,7 +1509,8 @@ fn s7_2_capacity_tightened_existing_ready_advance_one_by_one() {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = common::launch::open_test_store(&runtime).unwrap();
@@ -1755,7 +1758,8 @@ fn wp9_gap_05_tighten_without_flag_keeps_running_job() {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         available_models: vec![model],
         ..discovery.clone()
     };
@@ -1962,7 +1966,8 @@ fn s12_6_windows_powershell_5_refused_for_gate() {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let head = thala_git::cli::GitCli::open(runtime.repo_dir.clone())
@@ -2083,7 +2088,8 @@ fn s11_7_gitlink_baseline_error_is_doctor_and_does_not_spawn() {
         observed_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs(),
+            .as_secs()
+            .saturating_sub(60),
         login_failure_valid_until_unix: None,
     };
     let connection = common::launch::open_test_store(&runtime).unwrap();

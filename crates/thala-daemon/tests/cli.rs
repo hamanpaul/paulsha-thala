@@ -532,6 +532,47 @@ fn s10_7_doctor_does_not_count_main_checkout_nested_in_worktree_root() {
 }
 
 #[test]
+fn s10_7_doctor_counts_orphan_under_worktree_root_nested_in_main_checkout() {
+    let fixture = common::monitor::Fixture::new();
+    let mut config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let worktree_root = Path::new(&fixture.runtime.repo_dir).join(".thala/worktrees");
+    let orphan = worktree_root.join("unregistered");
+    fs::create_dir_all(&orphan).expect("create an orphan under the managed root");
+    fs::write(orphan.join(".git"), "gitdir: missing-admin-dir\n")
+        .expect("mark the orphan as a worktree");
+    config.paths.worktree_root = worktree_root.to_string_lossy().into_owned();
+
+    let output = common::cli::run(&fixture.runtime, &config, &["doctor", "--json"])
+        .expect("run doctor with a managed root inside the main checkout");
+    assert!(output.status.success(), "doctor failed: {output:?}");
+    let doctor: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["orphan_worktrees"], 1, "{doctor}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_s10_7_doctor_canonicalizes_main_checkout_symlink_alias() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = common::monitor::Fixture::new();
+    let mut config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    let repo_alias = fixture.runtime.root.path().join("repo-alias");
+    symlink(&fixture.runtime.repo_dir, &repo_alias).expect("create a symlink alias to the repo");
+    config.repo_dir = repo_alias.to_string_lossy().into_owned();
+    config.paths.worktree_root = fixture.runtime.root.path().to_string_lossy().into_owned();
+    let orphan = fixture.runtime.root.path().join("orphan-worktree");
+    fs::create_dir_all(&orphan).expect("create an orphan under the managed root");
+    fs::write(orphan.join(".git"), "gitdir: missing-admin-dir\n")
+        .expect("mark the orphan as a worktree");
+
+    let output = common::cli::run(&fixture.runtime, &config, &["doctor", "--json"])
+        .expect("run doctor through the repo symlink alias");
+    assert!(output.status.success(), "doctor failed: {output:?}");
+    let doctor: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doctor["orphan_worktrees"], 1, "{doctor}");
+}
+
+#[test]
 fn s7_status_reports_stale_view_instead_of_deriving() {
     use thala_domain::authorization::AgentModel;
     use thala_domain::resource::SubscriptionAvailability;
@@ -1434,10 +1475,75 @@ fn s11_cancel_keeps_worktree_until_process_exit_is_confirmed() {
     let _ = wrappers[0].wait();
 }
 
+fn install_current_question(
+    fixture: &common::monitor::Fixture,
+) -> thala_domain::next_step::Question {
+    use thala_domain::next_step::{Derivation, NextAction};
+    use thala_domain::ports::DeterministicFallback;
+    use thala_domain::projection::derived_view_for;
+
+    let connection = fixture.open_database();
+    let facts = thala_store::facts::load_claim_facts(&connection, &fixture.claim)
+        .expect("load isolated claim facts");
+    let git =
+        thala_git::cli::GitCli::open(&fixture.runtime.repo_dir).expect("open isolated repository");
+    let Derivation::Continue(step) =
+        thala_domain::next_step::derive_next_step(&facts, &git, &DeterministicFallback)
+    else {
+        panic!("current approval question must keep the claim open");
+    };
+    let question = step
+        .actions()
+        .iter()
+        .find_map(|action| match action {
+            NextAction::AskMainAgent(question) => Some(question.clone()),
+            _ => None,
+        })
+        .expect("fixture derives a current question");
+    let view = derived_view_for(&step, &facts, &facts.workflow, 0);
+    assert_eq!(view.questions.as_slice(), std::slice::from_ref(&question));
+    thala_store::write::persist_derived_view(&connection, &view)
+        .expect("persist current question for CLI input");
+    question
+}
+
+fn wait_for_answer_outcome(
+    config: &thala_daemon::config::DaemonConfig,
+    claim: &str,
+    expected: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let connection = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
+            .expect("open answer request state read-only");
+        let outcome = connection
+            .query_row(
+                "SELECT outcome FROM answer_requests WHERE claim_id = ?1 ORDER BY requested_seq DESC LIMIT 1",
+                [claim],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .expect("read latest answer outcome");
+        if outcome.as_deref() == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not set answer outcome {expected:?}; got {outcome:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn s7_decide_only_answers_current_question_and_records_origin() {
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, Units};
+    use thala_domain::ids::BudgetId;
+    use thala_domain::next_step::{Derivation, NextAction};
+    use thala_domain::ports::DeterministicFallback;
+
     let fixture = common::monitor::Fixture::new();
     let config = common::cli::config(&fixture.runtime).expect("build injected CLI config");
+    install_current_question(&fixture);
     let answer_path = fixture.runtime.root.path().join("answer.json");
     fs::write(
         &answer_path,
@@ -1486,6 +1592,8 @@ fn s7_decide_only_answers_current_question_and_records_origin() {
     )
     .unwrap();
     assert!(valid.status.success());
+    let request: serde_json::Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(request["訊息"], "待處理");
     let connection =
         thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
     let (origin, outcome): (String, Option<String>) = connection
@@ -1508,4 +1616,156 @@ fn s7_decide_only_answers_current_question_and_records_origin() {
         )
         .unwrap();
     assert_eq!(decisions, 0, "CLI does not write decisions directly");
+
+    let mut core =
+        common::core_loop::spawn_core(&fixture.runtime, &config, "ri-cli-decide-applied")
+            .expect("start the real Core to consume the answer request");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    wait_for_answer_outcome(&config, fixture.claim.as_ref(), "applied");
+    let connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+    let decision_origin: String = connection
+        .query_row(
+            "SELECT origin FROM decisions WHERE claim_id = ?1 AND kind = 'reject'",
+            [fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .expect("Core records applied decision origin");
+    assert_eq!(decision_origin, "main_agent_cli");
+    let status = common::cli::run(
+        &fixture.runtime,
+        &config,
+        &["status", "--claim", fixture.claim.as_ref(), "--json"],
+    )
+    .expect("check applied outcome through status");
+    assert!(status.status.success(), "status failed: {status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["claims"][0]["recent_answer_outcomes"][0], "applied");
+    core.request_stop().expect("stop Core after applied case");
+    assert!(core
+        .wait()
+        .expect("Core exits after applied case")
+        .success());
+
+    let stale_fixture = common::monitor::Fixture::new();
+    let stale_config =
+        common::cli::config(&stale_fixture.runtime).expect("build stale-case CLI config");
+    let stale_question = install_current_question(&stale_fixture);
+    let stale_answer_path = stale_fixture.runtime.root.path().join("stale-answer.json");
+    fs::write(
+        &stale_answer_path,
+        serde_json::to_vec(&serde_json::json!({"reject": {"reason": "the question expired"}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let stale_request = common::cli::run(
+        &stale_fixture.runtime,
+        &stale_config,
+        &[
+            "decide",
+            "--claim",
+            stale_fixture.claim.as_ref(),
+            "--question",
+            "0",
+            "--answer",
+            stale_answer_path.to_str().unwrap(),
+        ],
+    )
+    .expect("submit answer for current question");
+    assert!(stale_request.status.success());
+    let stale_connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&stale_config)).unwrap();
+    let (stale_origin, stale_outcome): (String, Option<String>) = stale_connection
+        .query_row(
+            "SELECT origin, outcome FROM answer_requests WHERE claim_id = ?1",
+            [stale_fixture.claim.as_ref()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stale_origin, "main_agent_cli");
+    assert_eq!(
+        stale_outcome, None,
+        "CLI returns before Core processes request"
+    );
+    let decisions: i64 = stale_connection
+        .query_row(
+            "SELECT count(*) FROM decisions WHERE claim_id = ?1",
+            [stale_fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(decisions, 0);
+    drop(stale_connection);
+
+    let stale_connection = stale_fixture.open_database();
+    let resolved_budget = Budget::new(
+        BudgetId::from("wp13-decide-question-resolved"),
+        BudgetScope::Claim,
+        BudgetOwner::Claim(stale_fixture.claim.clone()),
+        Units(1_000_000),
+    )
+    .expect("create a budget that resolves the current blocker");
+    thala_store::write::insert_budget(&stale_connection, &resolved_budget)
+        .expect("record budget change that expires the old question");
+    let fresh_facts = thala_store::facts::load_claim_facts(&stale_connection, &stale_fixture.claim)
+        .expect("reload facts after resolving the budget blocker");
+    let git = thala_git::cli::GitCli::open(&stale_fixture.runtime.repo_dir)
+        .expect("open stale-case repository");
+    let Derivation::Continue(fresh_step) =
+        thala_domain::next_step::derive_next_step(&fresh_facts, &git, &DeterministicFallback)
+    else {
+        panic!("resolving the budget blocker leaves the claim open");
+    };
+    assert!(!fresh_step
+        .actions()
+        .contains(&NextAction::AskMainAgent(stale_question)));
+    drop(stale_connection);
+
+    let mut stale_core =
+        common::core_loop::spawn_core(&stale_fixture.runtime, &stale_config, "ri-cli-decide-stale")
+            .expect("start the real Core to reject the expired question");
+    stale_core
+        .wait_for_runtime_identity()
+        .expect("Core publishes its runtime identity");
+    wait_for_answer_outcome(
+        &stale_config,
+        stale_fixture.claim.as_ref(),
+        "question_not_open",
+    );
+    let stale_status = common::cli::run(
+        &stale_fixture.runtime,
+        &stale_config,
+        &["status", "--claim", stale_fixture.claim.as_ref(), "--json"],
+    )
+    .expect("check stale outcome through status");
+    assert!(
+        stale_status.status.success(),
+        "status failed: {stale_status:?}"
+    );
+    let stale_status: serde_json::Value = serde_json::from_slice(&stale_status.stdout).unwrap();
+    assert_eq!(
+        stale_status["claims"][0]["recent_answer_outcomes"][0],
+        "question_not_open"
+    );
+    let stale_connection =
+        thala_store::connection::open_read_only(common::cli::state_db(&stale_config)).unwrap();
+    let stale_decisions: i64 = stale_connection
+        .query_row(
+            "SELECT count(*) FROM decisions WHERE claim_id = ?1",
+            [stale_fixture.claim.as_ref()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stale_decisions, 0,
+        "expired question cannot record a decision"
+    );
+    stale_core
+        .request_stop()
+        .expect("stop Core after stale case");
+    assert!(stale_core
+        .wait()
+        .expect("Core exits after stale case")
+        .success());
 }

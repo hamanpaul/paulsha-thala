@@ -663,18 +663,27 @@ fn add_live_doctor_counts(config: &DaemonConfig, doctor: &mut DoctorView) -> Res
     let main_checkout = Path::new(&config.repo_dir)
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&config.repo_dir));
+    let main_git_metadata = canonical_or_original(&main_checkout.join(".git"));
     let mut live_worktrees = BTreeSet::new();
     for record in git.worktree_list().map_err(|_| CliError::Io)? {
         let path = PathBuf::from(record.path);
-        let canonical = path.canonicalize().unwrap_or(path);
+        let canonical = canonical_or_original(&path);
         if canonical != main_checkout
+            && !path_is_within(&main_checkout, &canonical)
+            && !path_is_within(&canonical, &main_git_metadata)
             && canonical.is_dir()
             && path_is_within(&canonical, &canonical_root)
         {
             live_worktrees.insert(path_key(&canonical));
         }
     }
-    scan_worktree_directories(root, &canonical_root, &main_checkout, &mut live_worktrees)?;
+    scan_worktree_directories(
+        root,
+        &canonical_root,
+        &main_checkout,
+        &main_git_metadata,
+        &mut live_worktrees,
+    )?;
     let orphan_worktrees = live_worktrees
         .iter()
         .filter(|path| !registered_paths.contains(*path))
@@ -719,16 +728,21 @@ fn scan_worktree_directories(
     root: &Path,
     canonical_root: &Path,
     main_checkout: &Path,
+    main_git_metadata: &Path,
     live_worktrees: &mut BTreeSet<String>,
 ) -> Result<(), CliError> {
     if !root.is_dir() {
+        return Ok(());
+    }
+    if path_is_within(canonical_root, main_git_metadata) {
         return Ok(());
     }
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let canonical_directory = canonical_or_original(&directory);
         if !path_is_within(&canonical_directory, canonical_root)
-            || path_is_within(&canonical_directory, main_checkout)
+            || canonical_directory == main_checkout
+            || path_is_within(&canonical_directory, main_git_metadata)
         {
             continue;
         }
@@ -742,15 +756,16 @@ fn scan_worktree_directories(
             let path = entry.path();
             let canonical = canonical_or_original(&path);
             if !path_is_within(&canonical, canonical_root)
-                || path_is_within(&canonical, main_checkout)
+                || canonical == main_checkout
+                || path_is_within(&canonical, main_git_metadata)
             {
                 continue;
             }
-            if path.join(".git").exists() {
+            if path.join(".git").exists() && !path_is_within(main_checkout, &canonical) {
                 live_worktrees.insert(path_key(&canonical));
-            } else {
-                pending.push(path);
+                continue;
             }
+            pending.push(path);
         }
     }
     Ok(())

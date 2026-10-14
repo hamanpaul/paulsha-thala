@@ -393,6 +393,7 @@ pub(crate) mod tests {
                 work_diff: source_work_diff.clone(),
                 spec_version: facts.spec.version,
                 source_candidate: source.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(10),
         };

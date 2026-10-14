@@ -2,7 +2,7 @@ use crate::digest::Digest;
 use crate::evidence::FindingDisposition;
 use crate::ids::{
     CandidateId, ChildName, ClaimId, CommitId, DecisionId, EvidenceId, JudgmentId, NonEmptyString,
-    PlanId, Seq, SpecVersionRef,
+    PlanId, Seq, ShipCandidateId, SpecVersionRef,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -14,6 +14,8 @@ pub struct FinalApproval {
     pub work_diff: crate::ids::WorkDiffId,
     pub spec_version: u32,
     pub source_candidate: CandidateId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ship_candidate_id: Option<ShipCandidateId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +130,7 @@ pub fn decision_for_answer(
         });
     }
     match (question, answer) {
-        (Q::FinalApproval(id) | Q::ConflictScopeNeedsApproval(id), AnswerRecord::Approve) => {
+        (Q::FinalApproval(id), AnswerRecord::Approve) => {
             let ship = facts
                 .ship_candidates
                 .iter()
@@ -139,77 +141,123 @@ pub fn decision_for_answer(
                 .iter()
                 .find(|candidate| candidate.id == ship.source)
                 .ok_or(AnswerError::AnswerNotApplicable)?;
-            let crate::candidate::CandidateIdentity::Git { work_diff, .. } = &candidate.identity
-            else {
-                return Err(AnswerError::AnswerNotApplicable);
-            };
-            Ok(DecisionKind::FinalApproval(FinalApproval {
-                work_diff: work_diff.clone(),
-                spec_version: facts.spec.version,
-                source_candidate: candidate.id.clone(),
-            }))
+            final_approval(candidate, None, facts)
         }
-        (Q::SelectCandidate { considered }, AnswerRecord::Select { candidate }) => {
-            if !considered.contains(candidate)
-                || !facts
-                    .candidates
-                    .iter()
-                    .any(|value| &value.id == candidate && value.accepted.is_some())
-            {
-                return Err(AnswerError::AnswerNotApplicable);
-            }
-            let selection_evidence = facts
-                .evidence
+        (Q::ConflictScopeNeedsApproval(id), AnswerRecord::Approve) => {
+            let ship = facts
+                .ship_candidates
                 .iter()
-                .filter(|evidence| {
-                    evidence.accepted
-                        && match (&evidence.subject, &evidence.verdict) {
-                            (
-                                crate::evidence::EvidenceSubject::CandidatePair { left, right },
-                                crate::evidence::EvidenceVerdict::Preferred { winner },
-                            ) => {
-                                considered.contains(left)
-                                    && considered.contains(right)
-                                    && considered.contains(winner)
-                            }
-                            _ => false,
-                        }
+                .find(|ship| &ship.id == id && ship.conflict.is_some())
+                .filter(|ship| ship.expected_target.commit == facts.merge_queue.current_tip)
+                .ok_or(AnswerError::AnswerNotApplicable)?;
+            let candidate = facts
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.claim == facts.claim.id)
+                .filter(|candidate| candidate.accepted.is_some())
+                .filter(|candidate| {
+                    matches!(
+                        &candidate.lineage.origin,
+                        crate::candidate::CandidateOrigin::ConflictResolution {
+                            from,
+                            ship_candidate,
+                        } if from == &ship.source && ship_candidate == &ship.id
+                    )
                 })
-                .map(|evidence| evidence.id.clone())
-                .collect();
-            Ok(DecisionKind::CandidateSelected {
-                selected: candidate.clone(),
-                considered: considered.clone(),
-                selection_evidence,
-                spec_version: facts.spec.version,
-            })
+                .max_by(|left, right| {
+                    (
+                        left.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
+                        &left.id,
+                    )
+                        .cmp(&(
+                            right.accepted.as_ref().map_or(0, |accepted| accepted.seq.0),
+                            &right.id,
+                        ))
+                })
+                .ok_or(AnswerError::AnswerNotApplicable)?;
+            final_approval(candidate, Some(ship.id.clone()), facts)
         }
-        (Q::ApproveChildClaim(name), AnswerRecord::Approve) => {
-            Ok(DecisionKind::ChildClaimAuthorized {
-                child: ClaimId::from(name.as_ref()),
-                name: name.clone(),
-            })
-        }
-        (Q::ResolveBlocked(reason), AnswerRecord::Approve) => Ok(DecisionKind::BlockedResolved {
-            reason_resolved: blocked_reason_resolution(reason),
-        }),
-        (
-            Q::FindingDisposition { evidence, finding },
-            AnswerRecord::Disposition { disposition },
-        ) => Ok(DecisionKind::FindingDispositionOverride {
-            evidence: evidence.clone(),
-            finding: finding.clone(),
-            disposition: disposition.clone(),
-        }),
-        (
-            Q::ApproveSpecChange { .. }
-            | Q::RejectOrAdjustAuthorization(_)
-            | Q::ApproveGateChange { .. }
-            | Q::JudgmentFallback(_),
-            AnswerRecord::Approve,
-        ) => Err(AnswerError::Unsupported),
-        _ => Err(AnswerError::AnswerNotApplicable),
+        _ => match (question, answer) {
+            (Q::SelectCandidate { considered }, AnswerRecord::Select { candidate }) => {
+                if !considered.contains(candidate)
+                    || !facts
+                        .candidates
+                        .iter()
+                        .any(|value| &value.id == candidate && value.accepted.is_some())
+                {
+                    return Err(AnswerError::AnswerNotApplicable);
+                }
+                let selection_evidence = facts
+                    .evidence
+                    .iter()
+                    .filter(|evidence| {
+                        evidence.accepted
+                            && match (&evidence.subject, &evidence.verdict) {
+                                (
+                                    crate::evidence::EvidenceSubject::CandidatePair { left, right },
+                                    crate::evidence::EvidenceVerdict::Preferred { winner },
+                                ) => {
+                                    considered.contains(left)
+                                        && considered.contains(right)
+                                        && considered.contains(winner)
+                                }
+                                _ => false,
+                            }
+                    })
+                    .map(|evidence| evidence.id.clone())
+                    .collect();
+                Ok(DecisionKind::CandidateSelected {
+                    selected: candidate.clone(),
+                    considered: considered.clone(),
+                    selection_evidence,
+                    spec_version: facts.spec.version,
+                })
+            }
+            (Q::ApproveChildClaim(name), AnswerRecord::Approve) => {
+                Ok(DecisionKind::ChildClaimAuthorized {
+                    child: ClaimId::from(name.as_ref()),
+                    name: name.clone(),
+                })
+            }
+            (Q::ResolveBlocked(reason), AnswerRecord::Approve) => {
+                Ok(DecisionKind::BlockedResolved {
+                    reason_resolved: blocked_reason_resolution(reason),
+                })
+            }
+            (
+                Q::FindingDisposition { evidence, finding },
+                AnswerRecord::Disposition { disposition },
+            ) => Ok(DecisionKind::FindingDispositionOverride {
+                evidence: evidence.clone(),
+                finding: finding.clone(),
+                disposition: disposition.clone(),
+            }),
+            (
+                Q::ApproveSpecChange { .. }
+                | Q::RejectOrAdjustAuthorization(_)
+                | Q::ApproveGateChange { .. }
+                | Q::JudgmentFallback(_),
+                AnswerRecord::Approve,
+            ) => Err(AnswerError::Unsupported),
+            _ => Err(AnswerError::AnswerNotApplicable),
+        },
     }
+}
+
+fn final_approval(
+    candidate: &crate::candidate::Candidate,
+    ship_candidate_id: Option<ShipCandidateId>,
+    facts: &crate::facts::ClaimFacts,
+) -> Result<DecisionKind, AnswerError> {
+    let crate::candidate::CandidateIdentity::Git { work_diff, .. } = &candidate.identity else {
+        return Err(AnswerError::AnswerNotApplicable);
+    };
+    Ok(DecisionKind::FinalApproval(FinalApproval {
+        work_diff: work_diff.clone(),
+        spec_version: facts.spec.version,
+        source_candidate: candidate.id.clone(),
+        ship_candidate_id,
+    }))
 }
 
 fn blocked_reason_resolution(reason: &crate::next_step::BlockedReason) -> String {
@@ -230,6 +278,7 @@ mod tests {
                 work_diff: crate::ids::WorkDiffId::from("diff"),
                 spec_version: 1,
                 source_candidate: candidate.clone(),
+                ship_candidate_id: None,
             }),
             DecisionKind::DerivedApproval {
                 original: DecisionId("d0".into()),

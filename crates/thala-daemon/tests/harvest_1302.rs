@@ -594,7 +594,12 @@ fn c4_1302_measured_with_isolated_git_env() {
 
 #[test]
 fn c4_1302_reviewer_result_measured_and_applied() {
-    let fixture = common::harvest::CoreHarvestFixture::reviewer("c4-1302-reviewer-measured");
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let fixture = common::harvest::CoreHarvestFixture::reviewer_for_core_confirm4(
+        "c4-1302-reviewer-measured",
+    );
     common::wp10_harvest::confirm_synthetic_exit(&fixture);
     fixture.collect_with_real_core();
 
@@ -605,11 +610,89 @@ fn c4_1302_reviewer_result_measured_and_applied() {
     assert_eq!(persisted_acceptance(&fixture).0, "applied");
     let evidence = fixture.evidence().expect("reviewer evidence is persisted");
     assert!(evidence.accepted);
+    assert!(matches!(
+        evidence.verdict,
+        thala_domain::evidence::EvidenceVerdict::Pass
+    ));
     assert_eq!(
         evidence.criteria,
         BTreeSet::from([AcceptanceCriterionId::from("AC-2")]),
         "review evidence must name the criterion mapped to its reviewer stage"
     );
+
+    let reviewer_attempts_before =
+        thala_store::facts::load_jobs(&fixture.connection, &fixture.job.claim)
+            .expect("load reviewer attempts after harvest")
+            .into_iter()
+            .filter(|job| job.stage == fixture.job.stage)
+            .count();
+    let tick_path = Path::new(&fixture.config.paths.state_dir).join("core-tick.json");
+    let tick_before = std::fs::metadata(&tick_path)
+        .and_then(|metadata| metadata.modified())
+        .expect("read tick timestamp after first Core collection");
+    let mut core = common::core_loop::spawn_core(
+        &fixture.runtime,
+        &fixture.config,
+        "ri-1302-review-follow-up-tick",
+    )
+    .expect("spawn another real Core for the next tick");
+    core.wait_for_runtime_identity()
+        .expect("follow-up Core publishes runtime identity");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::fs::metadata(&tick_path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified > tick_before)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not publish its next tick"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    core.request_stop().expect("stop follow-up Core");
+    assert!(core.wait().expect("follow-up Core shutdown").success());
+
+    let facts = thala_store::facts::load_claim_facts(&fixture.connection, &fixture.job.claim)
+        .expect("load facts after follow-up Core tick");
+    let git = thala_git::cli::GitCli::open(&fixture.runtime.repo_dir)
+        .expect("open isolated Git repository");
+    let step = match thala_domain::next_step::derive_next_step(
+        &facts,
+        &git,
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(_) => panic!("claim remains open"),
+    };
+    assert!(
+        step.trace.criteria.iter().any(|evaluation| {
+            evaluation.id == AcceptanceCriterionId::from("AC-2")
+                && matches!(
+                    &evaluation.verdict,
+                    thala_domain::next_step::CriterionVerdict::Satisfied { evidence: id }
+                        if id == &evidence.id
+                )
+        }),
+        "accepted reviewer evidence must satisfy AC-2; evaluations: {:#?}",
+        step.trace.criteria,
+    );
+    assert!(
+        !step.actions().iter().any(|action| matches!(
+            action,
+            NextAction::ReadyJob(ready) if ready.stage == fixture.job.stage
+        )),
+        "Satisfied review must not be dispatched again on the next Core tick"
+    );
+    let reviewer_attempts_after =
+        thala_store::facts::load_jobs(&fixture.connection, &fixture.job.claim)
+            .expect("load reviewer attempts after follow-up tick")
+            .into_iter()
+            .filter(|job| job.stage == fixture.job.stage)
+            .count();
+    assert_eq!(reviewer_attempts_after, reviewer_attempts_before);
 }
 
 #[test]

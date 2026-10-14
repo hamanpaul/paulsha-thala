@@ -2600,6 +2600,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: source.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });
@@ -3876,6 +3877,7 @@ mod tests {
                 work_diff: work_diff.clone(),
                 spec_version: facts.spec.version,
                 source_candidate: parent.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 2),
         });
@@ -4107,6 +4109,7 @@ mod tests {
                 work_diff,
                 spec_version: facts.spec.version,
                 source_candidate: parent.id.clone(),
+                ship_candidate_id: None,
             }),
             seq: Seq(facts.observed_seq.0 + 1),
         });

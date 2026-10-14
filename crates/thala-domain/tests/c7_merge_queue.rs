@@ -208,6 +208,7 @@ fn add_final_approval(facts: &mut ClaimFacts) -> DecisionId {
             work_diff,
             spec_version: facts.spec.version,
             source_candidate: source.id.clone(),
+            ship_candidate_id: None,
         }),
         seq: Seq(facts.observed_seq.0 + 1),
     });

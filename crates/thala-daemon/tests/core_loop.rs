@@ -1018,6 +1018,18 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
     };
     git_output(&["config", "user.name", "WP10 conflict fixture"]);
     git_output(&["config", "user.email", "wp10@example.invalid"]);
+    fs::write(
+        runtime.repo_dir.join(".gitattributes"),
+        "conflict.txt merge=binary\n",
+    )
+    .expect("write binary merge attribute");
+    git_output(&["add", ".gitattributes"]);
+    git_output(&[
+        "commit",
+        "--quiet",
+        "-m",
+        "configure binary conflict handling",
+    ]);
     let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture Git repo");
     let base = git
         .head_commit(&runtime.repo_dir)
@@ -1031,8 +1043,11 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
     let source_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
     let source_tree = TreeId::from(git_output(&["rev-parse", "HEAD^{tree}"]));
     git_output(&["checkout", "main"]);
-    fs::write(runtime.repo_dir.join("conflict.txt"), "target version\n")
-        .expect("write target side");
+    fs::write(
+        runtime.repo_dir.join("conflict.txt"),
+        "<<<<<<< incomplete marker\n",
+    )
+    .expect("write target side");
     git_output(&["add", "--all"]);
     git_output(&["commit", "--quiet", "-m", "target side"]);
     let target_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
@@ -1042,6 +1057,15 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
     assert!(
         conflict.is_some(),
         "fixture creates an actual merge conflict"
+    );
+    assert_eq!(
+        conflict.as_ref().unwrap().hunks,
+        vec![thala_domain::ship_candidate::ConflictHunk {
+            file: "conflict.txt".into(),
+            start: 0,
+            end: 0,
+        }],
+        "Git's merge=binary conflict type takes precedence over the incomplete UTF-8 marker"
     );
 
     let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
@@ -1345,6 +1369,619 @@ fn m3_wp10_r11_real_daemon_launches_conflict_builder_from_ship_candidate_ref() {
         "conflict builder checks out the source commit held by the ShipCandidate ref"
     );
     fs::write(&release_path, b"release").expect("release fake builder before daemon shutdown");
+}
+
+#[test]
+fn m3_wp10_r15_real_core_applies_resolution_approval_forms_ship_and_dispatches_gate() {
+    use rusqlite::OptionalExtension;
+    use std::process::Command;
+    use thala_domain::budget::{Budget, BudgetOwner, BudgetScope, LedgerEntry, LedgerKind};
+    use thala_domain::candidate::{
+        AcceptanceRecord, Candidate, CandidateChecks, CandidateIdentity, CandidateOrigin,
+        CandidateRefRecord, Lineage,
+    };
+    use thala_domain::decision::{
+        AnswerRecord, AnswerRequest, Decision, DecisionKind, DecisionOrigin,
+    };
+    use thala_domain::evidence::{EvidenceProducer, EvidenceSubject, EvidenceVerdict};
+    use thala_domain::git_operation::{
+        ExpectedResult, GitOperation, GitOperationFailure, GitOperationKind, GitOperationResult,
+    };
+    use thala_domain::ids::{
+        AcceptanceCriterionId, BudgetId, DecisionId, EvidenceId, JobId, LedgerEntryId, OperationId,
+        ReservationId, Seq, TreeId, WorkDiffId,
+    };
+    use thala_domain::job::{JobRef, JobState};
+    use thala_domain::ship_candidate::{MergeStrategy, ShipCandidate, TargetTip};
+    use thala_domain::snapshot::{Snapshot, SnapshotBody, SnapshotKind};
+
+    let runtime = common::TestRuntime::new().expect("isolated conflict approval runtime");
+    let mut config = common::daemon_config(&runtime).expect("injected daemon config");
+    config.tick_interval_ms = 10;
+    let git_output = |arguments: &[&str]| {
+        let output = Command::new("git")
+            .args(arguments)
+            .current_dir(&runtime.repo_dir)
+            .output()
+            .expect("Git is available to prepare the conflict approval fixture");
+        assert!(
+            output.status.success(),
+            "git {arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("Git output is UTF-8")
+            .trim()
+            .to_owned()
+    };
+    git_output(&["config", "user.name", "WP10 r15 fixture"]);
+    git_output(&["config", "user.email", "wp10-r15@example.invalid"]);
+    let git = thala_git::cli::GitCli::open(&runtime.repo_dir).expect("open fixture Git repo");
+    let base = git
+        .head_commit(&runtime.repo_dir)
+        .expect("read fixture base")
+        .expect("fixture repository has an initial commit");
+
+    git_output(&["checkout", "-b", "wp10-r15-source"]);
+    fs::write(runtime.repo_dir.join("conflict.txt"), "source side\n").expect("write source side");
+    git_output(&["add", "--all"]);
+    git_output(&["commit", "--quiet", "-m", "source side"]);
+    let source_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
+    let source_tree = TreeId::from(git_output(&["rev-parse", "HEAD^{tree}"]));
+
+    git_output(&["checkout", "main"]);
+    fs::write(runtime.repo_dir.join("conflict.txt"), "target side\n").expect("write target side");
+    git_output(&["add", "--all"]);
+    git_output(&["commit", "--quiet", "-m", "target side"]);
+    let target_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
+
+    git_output(&["checkout", "-b", "wp10-r15-resolution"]);
+    fs::write(runtime.repo_dir.join("conflict.txt"), "resolved side\n")
+        .expect("write conflict resolution");
+    git_output(&["add", "--all"]);
+    git_output(&["commit", "--quiet", "-m", "resolve conflict"]);
+    let resolution_commit = thala_domain::ids::CommitId::from(git_output(&["rev-parse", "HEAD"]));
+    let resolution_tree = TreeId::from(git_output(&["rev-parse", "HEAD^{tree}"]));
+    git_output(&["checkout", "main"]);
+
+    let (conflict_tree, conflict) = git
+        .form_ship_candidate_preview_with_conflicts(&source_commit, &target_commit)
+        .expect("preview the initial source and target conflict");
+    let conflict = conflict.expect("fixture contains a merge conflict");
+    assert!(!conflict.hunks.is_empty());
+    let mut facts = thala_testkit::builders::ClaimFactsBuilder::development_m3()
+        .accepted_candidate_identity(CandidateIdentity::Git {
+            tree: source_tree.clone(),
+            base: base.clone(),
+            work_diff: WorkDiffId::from("placeholder-before-git-identity"),
+        })
+        .build();
+    facts.candidates[0].identity = git
+        .candidate_identity_of(&facts.claim.id, &source_commit, &base)
+        .expect("compute source candidate identity from its real Git commit");
+    facts.claim.target_branch = thala_domain::ids::BranchName::from("main");
+    facts.merge_queue.current_tip = target_commit.clone();
+    facts.merge_queue.position = Some(0);
+    facts.merge_queue.is_head = true;
+    facts.merge_queue.ahead.clear();
+    facts
+        .authorization
+        .allowed_git_operations
+        .insert(GitOperationKind::FormShipCandidate);
+    facts
+        .gate_sources
+        .values_mut()
+        .for_each(|source| *source = target_commit.clone());
+    let target_snapshot = facts.snapshots[&SnapshotKind::GitTargetTip].clone();
+    let SnapshotBody::GitTargetTip(mut target_snapshot_body) = target_snapshot.body else {
+        panic!("fixture target-tip snapshot has Git body");
+    };
+    target_snapshot_body.commit = target_commit.clone();
+    facts.snapshots.insert(
+        SnapshotKind::GitTargetTip,
+        Snapshot::new(
+            SnapshotKind::GitTargetTip,
+            target_snapshot.observed_seq,
+            SnapshotBody::GitTargetTip(target_snapshot_body),
+        )
+        .expect("updated target-tip snapshot"),
+    );
+    common::launch_recovery::make_gate_configuration_valid(&mut facts, &runtime, &target_commit)
+        .expect("conflict approval fixture has valid gate configuration");
+    for gate in &mut facts.gates {
+        gate.how_to_execute = "echo gate fixture".into();
+    }
+
+    let connection = common::launch::open_test_store(&runtime).expect("open fixture store");
+    let source = facts.candidates[0].clone();
+    let unit_gate = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id.as_ref() == "unit")
+        .expect("fixture unit gate");
+    let source_surfaces = source.surfaces(facts.spec.content_digest()).surfaces;
+    let mut source_unit_evidence = facts.evidence[0].clone();
+    source_unit_evidence.id = EvidenceId::from("wp10-r15-source-unit-pass");
+    source_unit_evidence.subject = EvidenceSubject::Candidate(source.id.clone());
+    source_unit_evidence.producer = EvidenceProducer::Gate {
+        identity: unit_gate.identity(),
+    };
+    source_unit_evidence.criteria =
+        std::collections::BTreeSet::from([AcceptanceCriterionId::from("AC-1")]);
+    source_unit_evidence.origin = JobRef {
+        job: JobId::from("wp10-r15-source-unit-job"),
+        attempt: 1,
+    };
+    source_unit_evidence.required_surfaces = unit_gate
+        .evidence_surfaces
+        .iter()
+        .map(|surface| {
+            (
+                *surface,
+                *source_surfaces.get(surface).expect("source surface"),
+            )
+        })
+        .collect();
+    source_unit_evidence.verdict = EvidenceVerdict::Pass;
+    source_unit_evidence.accepted = true;
+    facts
+        .evidence_seq
+        .insert(source_unit_evidence.id.clone(), Seq(30_013));
+    facts.evidence.push(source_unit_evidence);
+    let source_ref_operation = OperationId::from("wp10-r15-source-candidate-ref");
+    facts.git_operations.push(GitOperation {
+        id: source_ref_operation.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(source_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(source_tree.clone())),
+        ship_candidate: None,
+        candidate: Some(source.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(30_000),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(30_001),
+        }),
+    });
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: source.id.clone(),
+        ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, source.id),
+        created_by: source_ref_operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+    git_output(&[
+        "update-ref",
+        &format!("refs/thala/candidates/{}/{}", facts.claim.id, source.id),
+        source_commit.as_ref(),
+    ]);
+
+    facts.candidate_touched_paths.insert(
+        source.id.clone(),
+        std::collections::BTreeSet::from(["conflict.txt".to_owned()]),
+    );
+    let target = TargetTip {
+        repo: facts.claim.repo.clone(),
+        branch: facts.claim.target_branch.clone(),
+        commit: target_commit.clone(),
+    };
+    let conflict_ship = ShipCandidate::new(
+        facts.claim.id.clone(),
+        source.id.clone(),
+        target.clone(),
+        MergeStrategy::MergeCommit,
+        conflict_tree,
+        Some(conflict),
+        Seq(30_002),
+    );
+    facts.ship_candidates.push(conflict_ship.clone());
+    facts.git_operations.push(GitOperation {
+        id: OperationId::from("wp10-r15-initial-conflict"),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::FormShipCandidate,
+        expected_source: Some(source_commit.clone()),
+        expected_target: Some(target.clone()),
+        strategy: Some(MergeStrategy::MergeCommit),
+        expected_result: Some(ExpectedResult::ResultTree(
+            conflict_ship.result_tree.clone(),
+        )),
+        ship_candidate: Some(conflict_ship.id.clone()),
+        candidate: Some(source.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(30_003),
+        result: Some(GitOperationResult::Failed {
+            failure: GitOperationFailure::Conflict,
+            completed_seq: Seq(30_004),
+        }),
+    });
+
+    let resolution_job_ref = JobRef {
+        job: JobId::from("wp10-r15-resolution-builder"),
+        attempt: 1,
+    };
+    let mut resolution_job = facts
+        .jobs
+        .iter()
+        .find(|job| job.stage.as_ref() == "build")
+        .expect("fixture has a builder job")
+        .clone();
+    resolution_job.r#ref = resolution_job_ref.clone();
+    resolution_job.input.candidate_input = Some(source.id.clone());
+    resolution_job.input.ship_candidate_input = Some(conflict_ship.id.clone());
+    resolution_job.input.expected_build =
+        Some(thala_domain::ids::BuildId::of_candidate(&source.identity));
+    resolution_job.reservation = ReservationId::from("wp10-r15-resolution-reservation");
+    resolution_job.state = JobState::Terminal { collected: true };
+    facts.jobs.push(resolution_job);
+    let resolution_identity = git
+        .candidate_identity_of(&facts.claim.id, &resolution_commit, &target_commit)
+        .expect("compute resolution candidate identity from its real Git commit");
+    let resolution = Candidate::new(
+        facts.claim.id.clone(),
+        resolution_identity,
+        facts.spec.version,
+        Lineage {
+            parent: Some(source.id.clone()),
+            origin: CandidateOrigin::ConflictResolution {
+                from: source.id.clone(),
+                ship_candidate: conflict_ship.id.clone(),
+            },
+        },
+        Some(
+            AcceptanceRecord::new(
+                Some(resolution_job_ref),
+                None,
+                Seq(30_005),
+                CandidateChecks {
+                    commit_exists: true,
+                    lineage_ok: true,
+                    within_allowed_scope: true,
+                    branch_rules_ok: true,
+                    terminal_collected: true,
+                },
+            )
+            .expect("collected conflict resolution has valid acceptance checks"),
+        ),
+    );
+    facts.candidate_touched_paths.insert(
+        resolution.id.clone(),
+        std::collections::BTreeSet::from(["conflict.txt".to_owned()]),
+    );
+    facts.candidates.push(resolution.clone());
+
+    let resolution_ref_operation = OperationId::from("wp10-r15-resolution-candidate-ref");
+    facts.git_operations.push(GitOperation {
+        id: resolution_ref_operation.clone(),
+        claim: facts.claim.id.clone(),
+        kind: GitOperationKind::CreateCandidateRef,
+        expected_source: Some(resolution_commit.clone()),
+        expected_target: None,
+        strategy: None,
+        expected_result: Some(ExpectedResult::ResultTree(resolution_tree)),
+        ship_candidate: None,
+        candidate: Some(resolution.id.clone()),
+        child_candidate: None,
+        requested_seq: Seq(30_006),
+        result: Some(GitOperationResult::Succeeded {
+            receipt: None,
+            ship_candidate: None,
+            pr_number: None,
+            resync: None,
+            archive: None,
+            completed_seq: Seq(30_007),
+        }),
+    });
+    facts.candidate_refs.push(CandidateRefRecord {
+        claim: facts.claim.id.clone(),
+        candidate: resolution.id.clone(),
+        ref_name: format!("refs/thala/candidates/{}/{}", facts.claim.id, resolution.id),
+        created_by: resolution_ref_operation,
+        recycled_by: None,
+        retain_until_unix: None,
+    });
+    git_output(&[
+        "update-ref",
+        &format!("refs/thala/candidates/{}/{}", facts.claim.id, resolution.id),
+        resolution_commit.as_ref(),
+    ]);
+
+    let resolution_surfaces = resolution.surfaces(facts.spec.content_digest()).surfaces;
+    let mut resolution_unit_evidence = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence.subject == EvidenceSubject::Candidate(source.id.clone())
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-1"))
+                && matches!(evidence.producer, EvidenceProducer::Gate { .. })
+        })
+        .expect("fixture has unit-gate evidence for its source")
+        .clone();
+    resolution_unit_evidence.id = EvidenceId::from("wp10-r15-resolution-unit-pass");
+    resolution_unit_evidence.subject = EvidenceSubject::Candidate(resolution.id.clone());
+    resolution_unit_evidence.origin = JobRef {
+        job: JobId::from("wp10-r15-resolution-unit-job"),
+        attempt: 1,
+    };
+    resolution_unit_evidence.required_surfaces = facts
+        .gates
+        .iter()
+        .find(|gate| gate.id.as_ref() == "unit")
+        .expect("fixture unit gate")
+        .evidence_surfaces
+        .iter()
+        .map(|surface| {
+            (
+                *surface,
+                *resolution_surfaces
+                    .get(surface)
+                    .expect("resolution candidate has unit-gate surface"),
+            )
+        })
+        .collect();
+    facts
+        .evidence_seq
+        .insert(resolution_unit_evidence.id.clone(), Seq(30_012));
+    facts.evidence.push(resolution_unit_evidence);
+    let mut review = facts
+        .evidence
+        .iter()
+        .find(|evidence| {
+            evidence.subject == EvidenceSubject::Candidate(source.id.clone())
+                && evidence
+                    .criteria
+                    .contains(&AcceptanceCriterionId::from("AC-2"))
+                && matches!(evidence.producer, EvidenceProducer::Reviewer { .. })
+        })
+        .expect("fixture has a passing review evidence")
+        .clone();
+    review.id = EvidenceId::from("wp10-r15-resolution-review-pass");
+    review.subject = EvidenceSubject::Candidate(resolution.id.clone());
+    review.required_surfaces = resolution_surfaces;
+    review.verdict = EvidenceVerdict::Pass;
+    review.accepted = true;
+    facts.evidence_seq.insert(review.id.clone(), Seq(30_008));
+    facts.evidence.push(review);
+
+    let spec_digest = facts.spec.content_digest();
+    let ship_surfaces = conflict_ship.surfaces(&source, spec_digest).surfaces;
+    for (gate_id, criterion_id) in [
+        ("integration", "AC-3"),
+        ("conventions", "AC-4"),
+        ("preflight-ci", "AC-5"),
+    ] {
+        let gate = facts
+            .gates
+            .iter()
+            .find(|gate| gate.id.as_ref() == gate_id)
+            .expect("fixture has the ship gate");
+        let mut evidence = facts.evidence[0].clone();
+        evidence.id = EvidenceId::from(format!("wp10-r15-s0-gate-{gate_id}"));
+        evidence.subject = EvidenceSubject::ShipCandidate(conflict_ship.id.clone());
+        evidence.origin = JobRef {
+            job: JobId::from(format!("wp10-r15-s0-gate-job-{gate_id}")),
+            attempt: 1,
+        };
+        evidence.producer = EvidenceProducer::Gate {
+            identity: gate.identity(),
+        };
+        evidence.criteria =
+            std::collections::BTreeSet::from([AcceptanceCriterionId::from(criterion_id)]);
+        evidence.required_surfaces = gate
+            .evidence_surfaces
+            .iter()
+            .map(|surface| (*surface, *ship_surfaces.get(surface).expect("ship surface")))
+            .collect();
+        evidence.verdict = EvidenceVerdict::Pass;
+        evidence.accepted = true;
+        facts.evidence.push(evidence);
+    }
+
+    let budget_id = BudgetId::from("wp10-r15-budget");
+    let reservation = ReservationId::from("wp10-r15-budget-reservation");
+    facts.budgets.push(
+        Budget::new(
+            budget_id.clone(),
+            BudgetScope::Claim,
+            BudgetOwner::Claim(facts.claim.id.clone()),
+            thala_domain::budget::Units(100),
+        )
+        .expect("fixture budget is valid"),
+    );
+    facts.ledger.extend([
+        LedgerEntry {
+            id: LedgerEntryId::from("wp10-r15-estimate"),
+            budget: budget_id.clone(),
+            reservation: reservation.clone(),
+            kind: LedgerKind::Estimate,
+            amount: thala_domain::budget::Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(30_009),
+        },
+        LedgerEntry {
+            id: LedgerEntryId::from("wp10-r15-reserve"),
+            budget: budget_id,
+            reservation,
+            kind: LedgerKind::Reserve,
+            amount: thala_domain::budget::Units(1),
+            job: None,
+            settlement_key: None,
+            seq: Seq(30_010),
+        },
+    ]);
+
+    let plan = facts.plan.as_ref().expect("fixture plan");
+    let adopted = Decision {
+        id: DecisionId::from("wp10-r15-plan-adopted"),
+        claim: Some(facts.claim.id.clone()),
+        kind: DecisionKind::PlanAdopted {
+            plan: plan.id.clone(),
+            revision: plan.revision,
+            plan_review: None,
+        },
+        seq: Seq(30_011),
+    };
+    facts.decisions.push(adopted.clone());
+    thala_testkit::builders::write_claim_facts_fixture(&connection, &facts)
+        .expect("persist conflict, collected resolution, review, and gate facts");
+    thala_store::write::adopt_plan(&connection, &plan.id, plan.revision, &adopted.id, &|_| true)
+        .expect("adopt fixture plan");
+    let question =
+        thala_domain::next_step::Question::ConflictScopeNeedsApproval(conflict_ship.id.clone());
+    let initial_facts = thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+        .expect("read initial conflict approval facts");
+    let initial_step = match thala_domain::next_step::derive_next_step(
+        &initial_facts,
+        &git,
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(_) => panic!("claim remains open"),
+    };
+    assert!(
+        initial_step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::AskMainAgent(open) if open == &question
+        )),
+        "fixture must expose the current conflict-scope question before approval: actions={:#?}; criteria={:#?}; definitions={:#?}; producers={:#?}; diagnostics={:#?}",
+        initial_step.actions(),
+        initial_step.trace.criteria,
+        initial_step.trace.definitions,
+        initial_step.trace.producers,
+        initial_step.diagnostics
+    );
+    let request_id = thala_store::write::request_answer(
+        &connection,
+        &AnswerRequest {
+            claim: facts.claim.id.clone(),
+            question: question.clone(),
+            answer: AnswerRecord::Approve,
+            origin: DecisionOrigin::MainAgentCli,
+        },
+    )
+    .expect("persist approval request for the open conflict question");
+
+    let runtime_instance_id = "ri-wp10-r15-conflict-approval";
+    let mut core = common::core_loop::spawn_core(&runtime, &config, runtime_instance_id)
+        .expect("spawn real Core");
+    core.wait_for_runtime_identity()
+        .expect("Core publishes identity after acquiring its lock");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let resolved_ship_id = loop {
+        let outcome = connection
+            .query_row(
+                "SELECT outcome FROM answer_requests WHERE request_id = ?1",
+                [&request_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .expect("read approval request outcome")
+            .flatten();
+        let current = thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+            .expect("read Core conflict approval facts");
+        let resolved_ship = current.ship_candidates.iter().find(|ship| {
+            ship.source == resolution.id
+                && ship.expected_target.commit == target_commit
+                && ship.conflict.is_none()
+        });
+        let integration_dispatched = resolved_ship.is_some_and(|ship| {
+            current.jobs.iter().any(|job| {
+                job.stage.as_ref() == "integration-gate"
+                    && job.input.ship_candidate_input.as_ref() == Some(&ship.id)
+            })
+        });
+        if outcome.as_deref() == Some("applied") && integration_dispatched {
+            break resolved_ship.expect("ship was formed").id.clone();
+        }
+        if outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome != "applied")
+        {
+            let current_step = thala_domain::next_step::derive_next_step(
+                &current,
+                &git,
+                &thala_domain::ports::DeterministicFallback,
+            );
+            let current_actions = match &current_step {
+                thala_domain::next_step::Derivation::Continue(step) => step.actions(),
+                thala_domain::next_step::Derivation::Close(_) => &[],
+            };
+            let request_question = connection
+                .query_row(
+                    "SELECT question_json FROM answer_requests WHERE request_id = ?1",
+                    [&request_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("read requested question");
+            panic!(
+                "Core rejected conflict-scope approval: outcome={outcome:?}; requested_question={request_question}; core_actions_seen_in_stderr={:?}; current_actions={current_actions:?}; ships={:#?}; operations={:#?}; decisions={:#?}; {}",
+                core.stderr_diagnostics().lines().filter(|line| line.contains("pending answer")).collect::<Vec<_>>(),
+                current.ship_candidates.iter().map(|ship| (&ship.id, &ship.source, &ship.conflict, ship.created_seq)).collect::<Vec<_>>(),
+                current.git_operations.iter().map(|operation| (&operation.kind, &operation.expected_source, &operation.expected_target, &operation.result)).collect::<Vec<_>>(),
+                current.decisions,
+                core.stderr_diagnostics()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Core did not apply approval, form S1, and dispatch its integration gate; outcome={outcome:?}; resolved_ship={resolved_ship:?}; jobs={:#?}; {}",
+            current.jobs.iter().map(|job| (&job.stage, &job.state, &job.input)).collect::<Vec<_>>(),
+            core.stderr_diagnostics()
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    core.request_stop().expect("stop real Core");
+    assert!(core.wait().expect("Core shutdown").success());
+
+    let current = thala_store::facts::load_claim_facts(&connection, &facts.claim.id)
+        .expect("read final Core facts");
+    let decision = current
+        .decisions
+        .iter()
+        .find_map(|decision| match &decision.kind {
+            DecisionKind::FinalApproval(approval) => Some(approval),
+            _ => None,
+        })
+        .expect("Core applied a final approval");
+    assert_eq!(decision.source_candidate, resolution.id);
+    assert_eq!(decision.ship_candidate_id.as_ref(), Some(&conflict_ship.id));
+    assert!(current.ship_candidates.iter().any(|ship| {
+        ship.id == resolved_ship_id
+            && ship.source == resolution.id
+            && ship.expected_target.commit == target_commit
+            && ship.conflict.is_none()
+    }));
+    assert!(current.jobs.iter().any(|job| {
+        job.stage.as_ref() == "integration-gate"
+            && job.input.ship_candidate_input.as_ref() == Some(&resolved_ship_id)
+    }));
+    let step = match thala_domain::next_step::derive_next_step(
+        &current,
+        &git,
+        &thala_domain::ports::DeterministicFallback,
+    ) {
+        thala_domain::next_step::Derivation::Continue(step) => step,
+        thala_domain::next_step::Derivation::Close(_) => panic!("claim remains open"),
+    };
+    assert!(
+        !step.actions().iter().any(|action| matches!(
+            action,
+            thala_domain::next_step::NextAction::AskMainAgent(
+                thala_domain::next_step::Question::ConflictScopeNeedsApproval(_)
+            )
+        )),
+        "the conflict-scope question must not reappear after S1 is formed"
+    );
 }
 
 #[test]

@@ -403,6 +403,7 @@ fn s9_5_ship_gate_evidence_is_authority_not_skill() {
             work_diff,
             spec_version: authorized.spec.version,
             source_candidate: source.id,
+            ship_candidate_id: None,
         }),
         seq: Seq(authorized.observed_seq.0 + 1),
     });

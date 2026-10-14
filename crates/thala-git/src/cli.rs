@@ -329,15 +329,23 @@ impl GitCli {
             command: self.command_label(&args),
             stderr: error.to_string(),
         })?;
-        child
+        let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| GitCliError::Parse("git 子程序沒有 stdin pipe".into()))?
-            .write_all(input)
-            .map_err(|error| GitCliError::Command {
-                command: self.command_label(&args),
-                stderr: error.to_string(),
-            })?;
+            .ok_or_else(|| GitCliError::Parse("git 子程序沒有 stdin pipe".into()))?;
+        match stdin.write_all(input) {
+            Ok(()) => {}
+            // 子程序可能在讀完 stdin 前就退出；此時 EPIPE 只是結果，真正原因在其 stderr 與退出碼，
+            // 交由下面的 wait_with_output 取回，不能讓 Broken pipe 遮蔽子程序的錯誤。
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(error) => {
+                return Err(GitCliError::Command {
+                    command: self.command_label(&args),
+                    stderr: error.to_string(),
+                })
+            }
+        }
+        drop(stdin);
         child
             .wait_with_output()
             .map_err(|error| GitCliError::Command {

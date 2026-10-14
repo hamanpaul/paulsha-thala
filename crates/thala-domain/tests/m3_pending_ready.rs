@@ -600,6 +600,28 @@ proptest! {
 }
 
 #[test]
+fn m3_wp10_r12_reconciliation_leaves_at_most_one_current_attempt() {
+    let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
+    facts.jobs = vec![ready_job(1), ready_job(2)];
+    let actions = [NextAction::ReadyJob(ready(2))];
+
+    let outcome = reconcile_pending_ready(&facts, &actions, &actions);
+
+    assert_eq!(outcome.keep_pending.len(), 1);
+    assert_eq!(outcome.supersede.len(), 1);
+    assert_eq!(
+        facts
+            .jobs
+            .iter()
+            .filter(|job| job.current && !outcome.supersede.contains(&job.r#ref))
+            .count(),
+        1,
+        "at most one current attempt of the same job may survive reconciliation"
+    );
+    assert!(outcome.dispatch.is_empty());
+}
+
+#[test]
 fn s7_2_stage_dispatch_holds_table() {
     let mut facts = ClaimFactsBuilder::new("claim-capacity").build();
     facts.current_runtime_instance_id = "runtime".into();

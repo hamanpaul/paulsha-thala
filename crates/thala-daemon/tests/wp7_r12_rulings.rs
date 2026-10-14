@@ -41,7 +41,7 @@ use thala_domain::projection::{
 };
 
 #[cfg(unix)]
-struct RunningDaemon(Child);
+struct RunningDaemon(common::daemon::DaemonProcess);
 
 #[cfg(unix)]
 impl Drop for RunningDaemon {

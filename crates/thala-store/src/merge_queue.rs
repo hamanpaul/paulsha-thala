@@ -104,11 +104,7 @@ pub fn apply_event(
     key: &MergeQueueKey,
     event: &MergeQueueEvent,
 ) -> Result<(MergeQueue, bool), StoreError> {
-    let tx =
-        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
-    let queue = apply(&tx, key, event)?;
-    tx.commit()?;
-    Ok(queue)
+    crate::write::with_immediate_retry(connection, |tx| apply(tx, key, event))
 }
 
 /// Build a key from the claim's repository and branch identity.

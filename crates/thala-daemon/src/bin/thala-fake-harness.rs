@@ -46,7 +46,7 @@ fn run() -> io::Result<i32> {
     }
 
     let harness = std::env::var("THALA_FAKE_AS").unwrap_or_else(|_| "codex".into());
-    let scenario = read_scenario()?;
+    let mut scenario = read_scenario()?;
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
     if scenario
         .get("discovery_log_per_invocation")
@@ -60,6 +60,9 @@ fn run() -> io::Result<i32> {
 
     let command = argv.first().map(String::as_str).unwrap_or_default();
     let launch = is_launch_invocation(&harness, &argv);
+    if launch {
+        apply_launch_sequence(&mut scenario)?;
+    }
     if launch {
         if let Some(path) = scenario.get("stdin_capture_path").and_then(Value::as_str) {
             let mut input = Vec::new();
@@ -178,6 +181,9 @@ fn run() -> io::Result<i32> {
             }
         }
         run_git_actions(&scenario)?;
+        if let Some(target) = scenario.get("merge_target").and_then(Value::as_str) {
+            commit_with_second_parent(target)?;
+        }
         rewrite_skill_mount(&scenario)?;
     }
 
@@ -426,6 +432,36 @@ fn run_git_actions(scenario: &Value) -> io::Result<()> {
     Ok(())
 }
 
+fn commit_with_second_parent(target: &str) -> io::Result<()> {
+    let run = |args: &[&str]| -> io::Result<String> {
+        let output = Command::new("git").args(args).output()?;
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "fake harness git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(String::from_utf8(output.stdout)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .trim()
+            .to_owned())
+    };
+    run(&["add", "--all"])?;
+    let tree = run(&["write-tree"])?;
+    let commit = run(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        "HEAD",
+        "-p",
+        target,
+        "-m",
+        "fake harness merged target resolution",
+    ])?;
+    run(&["update-ref", "HEAD", &commit])?;
+    Ok(())
+}
+
 fn rewrite_skill_mount(scenario: &Value) -> io::Result<()> {
     let Some(rewrite) = scenario.get("rewrite_skill_mount") else {
         return Ok(());
@@ -478,6 +514,68 @@ fn read_scenario() -> io::Result<Value> {
         ));
     }
     Ok(value)
+}
+
+fn apply_launch_sequence(scenario: &mut Value) -> io::Result<()> {
+    let Some(sequence) = scenario.get("launch_sequence").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let state_path = scenario
+        .get("launch_sequence_state")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("THALA_FAKE_SEQUENCE_STATE").map(PathBuf::from))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "launch_sequence_state is required when launch_sequence is configured",
+            )
+        })?;
+    let index = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let entry = sequence.get(index).cloned().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "fake launch sequence is exhausted",
+        )
+    })?;
+    let status = entry
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "sequence status is required"))?
+        .to_owned();
+    let object = scenario
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "scenario must be an object"))?;
+    object.remove("model");
+    for key in [
+        "stdout",
+        "stderr",
+        "exit_code",
+        "sleep_ms",
+        "payload",
+        "model",
+        "write_file",
+        "write_content",
+        "git_actions",
+        "merge_target",
+        "used_skills",
+        "skill_usage_reported",
+    ] {
+        if let Some(value) = entry.get(key) {
+            object.insert(key.to_owned(), value.clone());
+        }
+    }
+    object.insert(
+        "stdout".to_owned(),
+        entry
+            .get("stdout")
+            .cloned()
+            .unwrap_or_else(|| Value::String(status.replace('_', " "))),
+    );
+    fs::write(state_path, (index + 1).to_string())
 }
 
 fn append_argv_log(argv: &[String], harness: &str) -> io::Result<()> {

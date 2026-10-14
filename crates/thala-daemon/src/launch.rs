@@ -1333,7 +1333,13 @@ fn canonical_program_text(path: &Path) -> io::Result<String> {
 /// rejects reserved keys that arrive in launch.env (m3-wp6-r3-rulings (b), m3-wp6-r4-rulings-2 (b)).
 /// THALA_* keys stay, so the wrapper still rejects them on every platform.
 fn job_launch_environment(inherited_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    environment_without(inherited_env, platform_reserved_environment_key)
+    let environment = environment_without(inherited_env, platform_reserved_environment_key);
+    // Core-only test hooks (for example THALA_TEST_CORE_PAUSE_BEFORE_HARVEST) ride along in the
+    // inherited environment, but the wrapper rejects every THALA_* key in launch.env, so they must
+    // not reach a job; otherwise the wrapper exits config_invalid before writing runtime.json.
+    #[cfg(feature = "test-support")]
+    let environment = environment_without(&environment, |key| key.starts_with("THALA_TEST_CORE_"));
+    environment
 }
 
 /// Environment of the wrapper process itself (m3-wp7-r10-rulings): `inherited_env` with `launch.env`

@@ -18,7 +18,7 @@ use thala_domain::projection::{
     MonitorProtocolVersion, MonitorQuery, MonitorReply, MonitorRequest,
 };
 use thala_store::facts::{
-    load_launched_jobs_without_exit, load_runtime_instance, load_uncollected_launched_jobs,
+    load_launched_jobs_awaiting_exit, load_launched_jobs_without_exit, load_runtime_instance,
 };
 use thala_store::write::record_runtime_instance;
 
@@ -936,6 +936,28 @@ fn ensure_db_sidecar_ownership(_config: &DaemonConfig, _trust: TrustMode) -> io:
     Ok(())
 }
 
+/// Test-only pause (m3-wp10 round 15). While the file named by `THALA_TEST_DAEMON_EPOCH_GATE_PAUSE`
+/// exists, a gate pass that is blocked holds here before it returns, so a test can move a blocked job
+/// to collected before the next pass scans. The pass writes `<path>.entered` when it starts holding.
+/// The hold is bounded so a failing test cannot hang the daemon forever.
+#[cfg(feature = "test-support")]
+fn pause_epoch_gate_before_retry() {
+    let Some(path) = std::env::var_os("THALA_TEST_DAEMON_EPOCH_GATE_PAUSE") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let entered = {
+        let mut name = path.clone().into_os_string();
+        name.push(".entered");
+        PathBuf::from(name)
+    };
+    let started = std::time::Instant::now();
+    while path.exists() && started.elapsed() < Duration::from_secs(30) {
+        let _ = fs::write(&entered, b"entered");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn runtime_epoch() -> io::Result<(RuntimeInstanceSource, String)> {
     #[cfg(feature = "test-support")]
     if let Some(path) = std::env::var_os("THALA_TEST_RUNTIME_EPOCH_FILE") {
@@ -1019,11 +1041,28 @@ fn old_instance_jobs_exited(
         doctor_entries,
         &adoption_tree,
     )?;
-    let jobs = load_uncollected_launched_jobs(connection).map_err(store_io)?;
+    // m3-wp10 round 15: the set is every launched job with no exit row, whether or not Core has
+    // collected it. Harvest can move a job that was blocked on an earlier pass to `terminal`
+    // (`terminal_collected = 1`) before the next pass. An uncollected-only set would then drop it
+    // and open the gate without its exit row.
+    let jobs = load_launched_jobs_awaiting_exit(connection).map_err(store_io)?;
     let mut launched_blocked = false;
     for job in jobs {
-        let JobState::Launched(envelope) = &job.state else {
-            continue;
+        let envelope = match &job.state {
+            JobState::Launched(envelope) => envelope,
+            JobState::Terminal { collected: true } => match job.last_runtime_envelope.as_ref() {
+                Some(envelope) => envelope,
+                None => {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "collected job has no runtime identity during runtime instance change",
+                    ));
+                    launched_blocked = true;
+                    continue;
+                }
+            },
+            JobState::Ready | JobState::Terminal { collected: false } => continue,
         };
         let directory = Path::new(&config.paths.runtime_root)
             .join(format!("job-{}@{}", job.r#ref.job, job.r#ref.attempt));
@@ -1036,6 +1075,24 @@ fn old_instance_jobs_exited(
             let Ok(launch) = thala_daemon::envelope_io::read_json::<thala_domain::job::LaunchRecord>(
                 directory.join("launch.json"),
             ) else {
+                // m3-wp10 round 16: a collected job has no tree to probe without its records. Collection
+                // already confirmed the tree gone (Harvestable, exit row, or liveness Impossible), so the
+                // gate records the exit from the collection state instead of waiting forever.
+                if matches!(job.state, JobState::Terminal { collected: true })
+                    && envelope.runtime_instance_id == current
+                {
+                    doctor_entries.push(undetermined_job(
+                        &job.claim,
+                        &job.r#ref,
+                        "collected job's runtime and launch records are missing; exit recorded from collection state",
+                    ));
+                    thala_daemon::rediscover::record_exit_from_collection(
+                        connection,
+                        &job.r#ref,
+                        &envelope.runtime_instance_id,
+                    )?;
+                    continue;
+                }
                 doctor_entries.push(undetermined_job(
                     &job.claim,
                     &job.r#ref,
@@ -1108,6 +1165,8 @@ fn old_instance_jobs_exited(
         }
     }
     if launched_blocked {
+        #[cfg(feature = "test-support")]
+        pause_epoch_gate_before_retry();
         return Ok(false);
     }
 
@@ -1819,7 +1878,7 @@ fn normalize_monitor_endpoint(state_dir: &str, configured: &str, windows: bool) 
 }
 
 fn read_process_identity(path: &Path) -> io::Result<ProcessIdentity> {
-    let bytes = fs::read(path)?;
+    let bytes = thala_daemon::envelope_io::read_runtime_document(path)?;
     serde_json::from_slice(&bytes).map_err(|error| invalid_data(error.to_string()))
 }
 
@@ -1881,27 +1940,9 @@ fn spawn_core(
             .ok_or_else(|| invalid_data("core_uid is required"))?;
         command.uid(uid).gid(gid);
     }
-    let mut child = command.spawn()?;
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce).map_err(|error| io::Error::other(error.to_string()))?;
-    let identity = ProcessIdentity {
-        pid: child.id(),
-        process_start_time: process_start_time(child.id())?,
-        nonce: nonce.iter().map(|byte| format!("{byte:02x}")).collect(),
-        runtime_instance_id: Some(instance.to_owned()),
-        process_group_id: None,
-    };
-    let runtime_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-    if test_core.is_none() {
-        // Until WP10 gives Core this responsibility, the daemon publishes the
-        // spawned child's identity. Test Core stubs publish their own file.
-        if let Err(error) = thala_daemon::envelope_io::write_json_atomic(&runtime_path, &identity) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    }
-    Ok(child)
+    // The real Core publishes core-runtime.json itself after it takes core.lock; the daemon only
+    // reads that identity (m3-wp10-int-rulings (b)). Test Core stubs publish their own file too.
+    command.spawn()
 }
 
 fn wait_for_monitor(

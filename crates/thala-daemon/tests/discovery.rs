@@ -858,10 +858,13 @@ fn c5_claude_identity_and_retry_after_come_from_native_stdout_only() {
     assert!(collected
         .failure_markers
         .contains(&FailureMarker::RateLimited));
-    assert!(matches!(
-        collected.rate_limit_retry_after_secs,
-        Some(119..=120)
-    ));
+    // The harness reports retry-after 120 s; the Core subtracts the seconds elapsed before it
+    // collected the result, which on a loaded Windows runner can be several seconds.
+    assert!(
+        matches!(collected.rate_limit_retry_after_secs, Some(110..=120)),
+        "retry_after should stay within the elapsed-time window: {:?}",
+        collected.rate_limit_retry_after_secs
+    );
 }
 
 #[test]

@@ -72,6 +72,14 @@ fn create_unique_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
+/// Whether a failed `MoveFileExW` replacement is worth retrying on Windows. ACCESS_DENIED (5)
+/// is what a replacement reports while another replacement or deletion of the same target is in
+/// flight; SHARING_VIOLATION (32) and LOCK_VIOLATION (33) are a reader or scanner holding a file
+/// open. Other codes are not transient and fail at once.
+pub fn is_transient_replace_error(code: i32) -> bool {
+    matches!(code, 5 | 32 | 33)
+}
+
 pub fn rename_json_temporary(temporary: &Path, target: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -112,6 +120,19 @@ fn remove_stale_temporary_file(path: &Path) -> io::Result<()> {
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Reads a runtime document that Core replaces atomically. On Windows the read shares delete access
+/// so an open reader never blocks Core's rename; Unix keeps the plain read it always used.
+pub fn read_runtime_document(path: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        read_limited_nofollow(path, MAX_ENVELOPE_BYTES)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
     }
 }
 
@@ -180,8 +201,14 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
 fn open_nofollow(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    // Without FILE_SHARE_DELETE, a reader that is open when Core renames a new document onto the
+    // path makes the rename fail with a sharing violation (see platform::windows::replace_file_atomic).
     let file = OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     use std::os::windows::fs::MetadataExt;

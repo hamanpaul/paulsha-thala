@@ -1098,6 +1098,7 @@ fn c7_git_identity_target_advance_extra_change_renews_review() {
         work_diff: identity_work_diff(&s0.identity).clone(),
         spec_version: facts.spec.version,
         source_candidate: s0.id.clone(),
+        ship_candidate_id: None,
     };
     assert_eq!(
         approval_applicability(

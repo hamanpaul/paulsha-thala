@@ -81,6 +81,15 @@ struct CandidateFixture {
 
 /// `store_ref`：candidate 的 live ref 是否登記在 store；`git_ref`：Git 中是否真的存在該 ref。
 fn candidate_reviewer_fixture(store_ref: bool, git_ref: bool) -> CandidateFixture {
+    candidate_reviewer_fixture_with(store_ref, git_ref, false)
+}
+
+/// `recycled`：candidate 的 ref 記錄是否已標記 `recycled_by`（已回收，不再是 live ref）。
+fn candidate_reviewer_fixture_with(
+    store_ref: bool,
+    git_ref: bool,
+    recycled: bool,
+) -> CandidateFixture {
     // The worktree add-failure counter is process-wide and keyed by `job@attempt`, so each fixture
     // needs its own job id; otherwise failures recorded by one test leak into another.
     static FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -152,6 +161,29 @@ fn candidate_reviewer_fixture(store_ref: bool, git_ref: bool) -> CandidateFixtur
                 completed_seq: Seq(facts.observed_seq.0 + 21),
             }),
         });
+        if recycled {
+            facts.git_operations.push(GitOperation {
+                id: OperationId::from("op-wp12b-r6-recycle-candidate-ref"),
+                claim: facts.claim.id.clone(),
+                kind: GitOperationKind::RecycleCandidateRef,
+                expected_source: Some(candidate_commit.clone()),
+                expected_target: None,
+                strategy: None,
+                expected_result: None,
+                ship_candidate: None,
+                candidate: Some(candidate.clone()),
+                child_candidate: None,
+                requested_seq: Seq(facts.observed_seq.0 + 30),
+                result: Some(GitOperationResult::Succeeded {
+                    receipt: None,
+                    ship_candidate: None,
+                    pr_number: None,
+                    resync: None,
+                    archive: None,
+                    completed_seq: Seq(facts.observed_seq.0 + 31),
+                }),
+            });
+        }
         facts.candidate_refs.push(CandidateRefRecord {
             claim: facts.claim.id.clone(),
             candidate: candidate.clone(),
@@ -270,6 +302,21 @@ fn candidate_reviewer_fixture(store_ref: bool, git_ref: bool) -> CandidateFixtur
     facts.jobs.push(job.clone());
     let connection = common::launch::open_test_store(&runtime).unwrap();
     thala_testkit::builders::write_claim_facts_fixture(&connection, &facts).unwrap();
+    if recycled {
+        // The store only accepts a recycle after the claim closes, which this launch fixture never does.
+        // Mark the ref recycled directly: the launch path only reads the column.
+        for record in &facts.candidate_refs {
+            connection
+                .execute(
+                    "UPDATE candidate_refs SET recycled_by = ?1 WHERE ref_name = ?2",
+                    rusqlite::params![
+                        "op-wp12b-r6-recycle-candidate-ref",
+                        record.ref_name.as_str()
+                    ],
+                )
+                .unwrap();
+        }
+    }
 
     let worktree = PathBuf::from(
         thala_domain::worktree::worktree_intent_for(
@@ -349,6 +396,33 @@ fn m3_wp12b_r6_a_candidate_without_live_ref_is_doctor_and_not_launched() {
     let (spawns, doctor) = launch_candidate_job(&fixture);
 
     assert_eq!(spawns, 0, "an unresolvable candidate ref must not launch");
+    let entry = doctor
+        .iter()
+        .find(|entry| {
+            entry.kind == DoctorKind::WorktreeAddFailed
+                && entry.job.as_ref() == Some(&fixture.job.r#ref)
+        })
+        .unwrap_or_else(|| panic!("no WorktreeAddFailed entry: {doctor:?}"));
+    assert!(
+        entry.detail.contains("candidate ref 無法解析"),
+        "{}",
+        entry.detail
+    );
+    assert!(matches!(
+        job_state(&fixture.connection, &fixture.job),
+        JobState::Ready
+    ));
+    assert!(!fixture.worktree.exists(), "no worktree may be created");
+}
+
+#[test]
+fn m3_wp12b_r6_a_recycled_candidate_ref_is_doctor_and_not_launched() {
+    // The ref exists in Git and the store record exists, but it is recycled: it is not a live ref,
+    // so the candidate must not resolve and the job must not launch.
+    let fixture = candidate_reviewer_fixture_with(true, true, true);
+    let (spawns, doctor) = launch_candidate_job(&fixture);
+
+    assert_eq!(spawns, 0, "a recycled candidate ref must not launch");
     let entry = doctor
         .iter()
         .find(|entry| {

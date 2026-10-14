@@ -143,25 +143,30 @@ pub fn decision_for_answer(
                 .ok_or(AnswerError::AnswerNotApplicable)?;
             final_approval(candidate, None, facts)
         }
-        (Q::ConflictScopeNeedsApproval(id), AnswerRecord::Approve) => {
+        (
+            Q::ConflictScopeNeedsApproval {
+                ship_candidate_id,
+                resolution_candidate,
+            },
+            AnswerRecord::Approve,
+        ) => {
             let ship = facts
                 .ship_candidates
                 .iter()
-                .find(|ship| &ship.id == id && ship.conflict.is_some())
+                .find(|ship| ship.id == *ship_candidate_id && ship.conflict.is_some())
                 .filter(|ship| ship.expected_target.commit == facts.merge_queue.current_tip)
                 .ok_or(AnswerError::AnswerNotApplicable)?;
             let candidate = facts
                 .candidates
                 .iter()
                 .filter(|candidate| candidate.claim == facts.claim.id)
-                .filter(|candidate| candidate.accepted.is_some())
                 .filter(|candidate| {
                     matches!(
                         &candidate.lineage.origin,
                         crate::candidate::CandidateOrigin::ConflictResolution {
-                            from,
                             ship_candidate,
-                        } if from == &ship.source && ship_candidate == &ship.id
+                            ..
+                        } if ship_candidate == &ship.id
                     )
                 })
                 .max_by(|left, right| {
@@ -175,6 +180,9 @@ pub fn decision_for_answer(
                         ))
                 })
                 .ok_or(AnswerError::AnswerNotApplicable)?;
+            if candidate.id != *resolution_candidate || candidate.accepted.is_none() {
+                return Err(AnswerError::AnswerNotApplicable);
+            }
             final_approval(candidate, Some(ship.id.clone()), facts)
         }
         _ => match (question, answer) {

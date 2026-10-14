@@ -717,6 +717,27 @@ fn s9_6_required_skill_omitted_is_contract_violation() {
 }
 
 #[test]
+fn s9_6_required_skill_runtime_unreported_is_contract_violation() {
+    let fixture = common::harvest::CoreHarvestFixture::reviewer("s9-required-skill-unreported");
+    assert!(!fixture.job.input.required_skill_digests.is_empty());
+    fixture.update_terminal(|terminal| {
+        terminal.skill_usage_reported = false;
+        terminal.used_skills.clear();
+    });
+
+    common::wp10_harvest::confirm_synthetic_exit(&fixture);
+
+    fixture.collect_with_real_core();
+
+    let result = fixture.result();
+    assert_eq!(
+        result.outcome,
+        thala_domain::job::JobOutcome::Failed(thala_domain::job::FailureClass::ContractViolation)
+    );
+    assert!(fixture.evidence().is_none());
+}
+
+#[test]
 fn s9_6_1_every_job_records_list_digest_and_used_skills() {
     let reported = common::harvest::CoreHarvestFixture::reviewer("wp10-s6-reported");
     let runtime_dir = Path::new(&reported.config.paths.runtime_root).join(format!(

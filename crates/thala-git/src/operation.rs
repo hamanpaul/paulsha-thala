@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
 use thala_domain::git_operation::{
@@ -160,6 +160,7 @@ impl GitCli {
         if output.status.code() != Some(1) {
             return Err(self.command_error(args.iter(), &output.stderr));
         }
+        let binary_conflicts = merge_tree_binary_conflict_paths(&output.stdout);
         let mut stages: BTreeMap<String, [Option<(String, String)>; 3]> = BTreeMap::new();
         for field in output.stdout.split(|byte| *byte == 0).skip(1) {
             let Ok(field) = std::str::from_utf8(field) else {
@@ -188,12 +189,29 @@ impl GitCli {
         }
         let mut hunks = Vec::new();
         for (file, file_stages) in &stages {
+            if binary_conflicts.contains(file) {
+                hunks.push(ConflictHunk {
+                    file: file.clone(),
+                    start: 0,
+                    end: 0,
+                });
+                continue;
+            }
             let non_text_mode = file_stages
                 .iter()
                 .flatten()
                 .any(|(mode, _)| !matches!(mode.as_str(), "100644" | "100755"));
-            let non_text_attribute = self.conflict_has_non_text_attributes(file)?;
-            if non_text_mode || non_text_attribute {
+            let binary_input = self.conflict_has_binary_input(file_stages)?;
+            if non_text_mode || binary_input {
+                hunks.push(ConflictHunk {
+                    file: file.clone(),
+                    start: 0,
+                    end: 0,
+                });
+                continue;
+            }
+            let non_text_attribute = self.conflict_has_non_text_attributes(target_commit, file)?;
+            if non_text_attribute {
                 hunks.push(ConflictHunk {
                     file: file.clone(),
                     start: 0,
@@ -225,15 +243,70 @@ impl GitCli {
         Ok((tree, Some(ConflictInfo { hunks })))
     }
 
-    fn conflict_has_non_text_attributes(&self, file: &str) -> Result<bool, GitCliError> {
-        let output = self.run([
-            OsString::from("check-attr"),
-            OsString::from("-z"),
-            OsString::from("merge"),
-            OsString::from("text"),
-            OsString::from("--"),
-            OsString::from(file),
-        ])?;
+    fn conflict_has_binary_input(
+        &self,
+        file_stages: &[Option<(String, String)>; 3],
+    ) -> Result<bool, GitCliError> {
+        for (_, object) in file_stages.iter().flatten() {
+            let blob = self.run([
+                OsString::from("cat-file"),
+                OsString::from("blob"),
+                OsString::from(object),
+            ])?;
+            let sample = &blob.stdout[..blob.stdout.len().min(8_000)];
+            if sample.contains(&0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn conflict_has_non_text_attributes(
+        &self,
+        target: &CommitId,
+        file: &str,
+    ) -> Result<bool, GitCliError> {
+        let index = tempfile::Builder::new()
+            .prefix("thala-git-target-attributes-")
+            .tempfile()
+            .map_err(|error| {
+                GitCliError::Parse(format!("create target attribute index: {error}"))
+            })?;
+        let env = [("GIT_INDEX_FILE", index.path().as_os_str().to_os_string())];
+        let read_tree =
+            self.run_raw_with_env([OsString::from("read-tree"), target.as_ref().into()], &env)?;
+        if !read_tree.status.success() {
+            return Err(self.command_error(
+                [OsString::from("read-tree"), target.as_ref().into()],
+                &read_tree.stderr,
+            ));
+        }
+        let output = self.run_raw_with_env(
+            [
+                OsString::from("check-attr"),
+                OsString::from("--cached"),
+                OsString::from("-z"),
+                OsString::from("merge"),
+                OsString::from("text"),
+                OsString::from("--"),
+                OsString::from(file),
+            ],
+            &env,
+        )?;
+        if !output.status.success() {
+            return Err(self.command_error(
+                [
+                    OsString::from("check-attr"),
+                    OsString::from("--cached"),
+                    OsString::from("-z"),
+                    OsString::from("merge"),
+                    OsString::from("text"),
+                    OsString::from("--"),
+                    OsString::from(file),
+                ],
+                &output.stderr,
+            ));
+        }
         let fields = output
             .stdout
             .split(|byte| *byte == 0)
@@ -244,7 +317,7 @@ impl GitCli {
                 .map_err(|error| GitCliError::Parse(format!("check-attr attribute: {error}")))?;
             let value = std::str::from_utf8(attributes[2])
                 .map_err(|error| GitCliError::Parse(format!("check-attr value: {error}")))?;
-            if (attribute == "merge" && value == "binary")
+            if (attribute == "merge" && matches!(value, "binary" | "unset"))
                 || (attribute == "text" && value == "unset")
             {
                 return Ok(true);
@@ -831,6 +904,39 @@ enum MergeTreeOutcome {
     Error(String),
 }
 
+fn merge_tree_binary_conflict_paths(output: &[u8]) -> BTreeSet<String> {
+    let fields = output.split(|byte| *byte == 0).collect::<Vec<_>>();
+    let mut files = BTreeSet::new();
+    for (index, field) in fields.iter().enumerate() {
+        if field
+            .windows(b"CONFLICT (binary)".len())
+            .any(|window| window == b"CONFLICT (binary)")
+        {
+            if let Some(path) = index
+                .checked_sub(1)
+                .and_then(|previous| fields.get(previous))
+                .and_then(|path| std::str::from_utf8(path).ok())
+                .filter(|path| !path.is_empty() && path.parse::<u32>().is_err())
+            {
+                files.insert(path.to_owned());
+            }
+        }
+        if let Ok(message) = std::str::from_utf8(field) {
+            if let Some((_, detail)) = message.split_once("Cannot merge binary files: ") {
+                if let Some(path) = detail
+                    .split_once(" (")
+                    .map_or(Some(detail), |(path, _)| Some(path))
+                {
+                    if !path.is_empty() {
+                        files.insert(path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
 fn parse_conflict_marker_hunks(file: &str, bytes: &[u8]) -> Result<Vec<ConflictHunk>, GitCliError> {
     // Git treats a NUL byte in the first 8 KiB as a binary blob, even when the
     // surrounding bytes happen to form valid UTF-8.
@@ -1022,6 +1128,154 @@ mod tests {
             }],
             "merge=binary must be classified before parsing the legal UTF-8 marker-like content"
         );
+    }
+
+    struct ConflictPreviewFixture {
+        _worktree_repo: crate::fixture::RepoFixture,
+        _bare_dir: Option<tempfile::TempDir>,
+        cli: GitCli,
+        source: CommitId,
+        target: CommitId,
+    }
+
+    fn conflict_preview_fixture(input_has_nul: bool, bare: bool) -> ConflictPreviewFixture {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        let base_attributes = b"marker.txt text\n";
+        fixture.commit_file(".gitattributes", base_attributes, "base attributes");
+        let base = fixture.commit_file("marker.txt", b"base\n", "base file");
+        let switched = git(
+            fixture.dir.path(),
+            &["switch", "--quiet", "-c", "source", base.as_ref()],
+        );
+        assert!(switched.status.success());
+        fixture.commit_file(".gitattributes", base_attributes, "source attributes");
+        let source_bytes: &[u8] = if input_has_nul {
+            b"source\0binary payload\n"
+        } else {
+            b"source side\n"
+        };
+        let source = fixture.commit_file("marker.txt", source_bytes, "source change");
+
+        let switched = git(fixture.dir.path(), &["switch", "--quiet", "main"]);
+        assert!(switched.status.success());
+        let target_attributes: &[u8] = if input_has_nul {
+            base_attributes
+        } else {
+            b"marker.txt -merge\n"
+        };
+        fixture.commit_file(".gitattributes", target_attributes, "target attributes");
+        let target = fixture.commit_file(
+            "marker.txt",
+            b"<<<<<<< incomplete marker\n",
+            "target change",
+        );
+        let switched = git(fixture.dir.path(), &["switch", "--quiet", "source"]);
+        assert!(switched.status.success());
+
+        if bare {
+            let bare_dir = tempfile::tempdir().expect("create bare repository parent");
+            let bare_path = bare_dir.path().join("repository.git");
+            let bare_path = bare_path.to_string_lossy().into_owned();
+            let cloned = git(
+                fixture.dir.path(),
+                &["clone", "--quiet", "--bare", ".", &bare_path],
+            );
+            assert!(cloned.status.success());
+            let cli = GitCli::open(&bare_path).expect("open bare fixture repository");
+            ConflictPreviewFixture {
+                _worktree_repo: fixture,
+                _bare_dir: Some(bare_dir),
+                cli,
+                source,
+                target,
+            }
+        } else {
+            ConflictPreviewFixture {
+                cli: fixture.cli.clone(),
+                _worktree_repo: fixture,
+                _bare_dir: None,
+                source,
+                target,
+            }
+        }
+    }
+
+    fn assert_conflict_sentinel(fixture: &ConflictPreviewFixture) {
+        let (_, conflict) = fixture
+            .cli
+            .form_ship_candidate_preview_with_conflicts(&fixture.source, &fixture.target)
+            .expect("preview should classify non-text conflict instead of parsing markers");
+        assert_eq!(
+            conflict.expect("Git reports a merge conflict").hunks,
+            vec![ConflictHunk {
+                file: "marker.txt".into(),
+                start: 0,
+                end: 0,
+            }]
+        );
+    }
+
+    fn binary_driver_message_fixture() -> ConflictPreviewFixture {
+        let fixture = crate::fixture::RepoFixture::init(false);
+        fixture.commit_file(".gitattributes", b"marker.txt text\n", "base attributes");
+        let base = fixture.commit_file("marker.txt", b"base\n", "base file");
+        let switched = git(
+            fixture.dir.path(),
+            &["switch", "--quiet", "-c", "source", base.as_ref()],
+        );
+        assert!(switched.status.success());
+        fixture.commit_file(
+            ".gitattributes",
+            b"marker.txt merge=binary\n",
+            "source binary driver",
+        );
+        let source = fixture.commit_file("marker.txt", b"source side\n", "source change");
+        let switched = git(fixture.dir.path(), &["switch", "--quiet", "main"]);
+        assert!(switched.status.success());
+        fixture.commit_file(
+            ".gitattributes",
+            b"marker.txt text\n",
+            "target text attributes",
+        );
+        let target = fixture.commit_file(
+            "marker.txt",
+            b"<<<<<<< incomplete marker\n",
+            "target change",
+        );
+        let switched = git(fixture.dir.path(), &["switch", "--quiet", "source"]);
+        assert!(switched.status.success());
+        ConflictPreviewFixture {
+            cli: fixture.cli.clone(),
+            _worktree_repo: fixture,
+            _bare_dir: None,
+            source,
+            target,
+        }
+    }
+
+    #[test]
+    fn wp10_r16_merge_tree_binary_conflict_message_precedes_target_text_attributes() {
+        assert_conflict_sentinel(&binary_driver_message_fixture());
+    }
+
+    #[test]
+    fn wp10_r16_minus_merge_attribute_uses_target_tree_in_worktree_layout() {
+        assert_conflict_sentinel(&conflict_preview_fixture(false, false));
+    }
+
+    #[test]
+    fn wp10_r16_minus_merge_attribute_uses_target_tree_in_bare_layout() {
+        assert_conflict_sentinel(&conflict_preview_fixture(false, true));
+    }
+
+    #[test]
+    fn wp10_r16_input_side_nul_is_binary_in_worktree_layout() {
+        assert_conflict_sentinel(&conflict_preview_fixture(true, false));
+    }
+
+    #[test]
+    fn wp10_r16_input_side_nul_is_binary_in_bare_layout() {
+        assert_conflict_sentinel(&conflict_preview_fixture(true, true));
     }
 
     #[test]

@@ -1243,6 +1243,64 @@ fn count_job_groups(
     Ok((total, by_subscription))
 }
 
+/// Load the latest non-isolated discovery and quota observations without applying expiry. Core
+/// uses the original failure deadlines to schedule the free re-inventory even after status has
+/// projected an expired failure as unknown.
+pub fn load_runtime_agent_observations(
+    connection: &Connection,
+) -> Result<(Vec<DiscoveryRecord>, Vec<SubscriptionAvailability>), StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'agent_capability' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut discoveries = BTreeMap::<HarnessKind, DiscoveryRecord>::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::AgentCapability { discovered, .. } = snapshot.body {
+            for record in discovered {
+                discoveries.insert(record.harness, record);
+            }
+        }
+    }
+
+    let mut statement = connection.prepare(
+        "SELECT s.snapshot_id FROM snapshots s
+         WHERE s.kind = 'quota' AND NOT EXISTS (
+           SELECT 1 FROM isolated_snapshots i WHERE i.snapshot_id = s.snapshot_id
+         )
+         ORDER BY s.observed_seq, s.snapshot_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+
+    let mut quotas = BTreeMap::<(String, AgentModel), SubscriptionAvailability>::new();
+    for id in ids {
+        let snapshot = load_snapshot(connection, &SnapshotId::from(id.clone()))
+            .map_err(|error| StoreError::InvalidData(format!("snapshot {id} 無法載入：{error}")))?;
+        if let SnapshotBody::Quota(value) = snapshot.body {
+            quotas.insert(
+                (value.subscription.clone(), value.agent_model.clone()),
+                value,
+            );
+        }
+    }
+    Ok((
+        discoveries.into_values().collect(),
+        quotas.into_values().collect(),
+    ))
+}
+
 fn load_runtime_subscriptions(
     connection: &Connection,
     now_unix: u64,

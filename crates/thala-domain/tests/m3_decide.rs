@@ -50,7 +50,10 @@ fn s7_decide_supported_mapping_rows() {
     );
     assert_eq!(
         decision_for_answer(
-            &Question::ConflictScopeNeedsApproval(ship.id.clone()),
+            &Question::ConflictScopeNeedsApproval {
+                ship_candidate_id: ship.id.clone(),
+                resolution_candidate: candidate.id.clone(),
+            },
             &AnswerRecord::Approve,
             &facts,
         ),

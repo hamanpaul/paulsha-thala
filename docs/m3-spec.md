@@ -3153,7 +3153,7 @@ daemon 啟動與每輪 `worktree_reconcile`（自動處理的管理範圍只有 
 |---|---|---|---|
 | 任何問題 | `Reject{reason}` → `Reject{reason}`＋結案（主 agent 永遠可 reject，m1 §6.8 L1476） | — | 支援 |
 | `FinalApproval(sc)` | `Approve` → `FinalApproval` | claim-diff＋spec＋source candidate 由 ship candidate 機械組出（§12.3 L1134） | 支援 |
-| `ConflictScopeNeedsApproval(sc)` | `Approve` → `FinalApproval`（P4 L2693 唯一例外路徑沿 M1） | 同上 | 支援 |
+| `ConflictScopeNeedsApproval` | `Approve` → `FinalApproval`；subject＝解決候選 R，記錄 `ship_candidate_id`＝S0，回答綁定 R（依 m3-wp10-r16-rulings） | `FinalApproval.source_candidate`＝R；`ship_candidate_id`＝S0 | 支援 |
 | `SelectCandidate{considered}` | `Select{candidate}`（∈ considered）→ `CandidateSelected` | `considered`、`selection_evidence`（已接受的 comparison evidence）、`spec_version` | 支援 |
 | `ApproveChildClaim(name)` | `Approve` → `ChildClaimAuthorized{child, name}` | `child` 依 m2 child id 規則導出；`name` 取自問題 | 支援 |
 | `ResolveBlocked(reason)` | `Approve` → `BlockedResolved{reason_resolved}`（操作者已排除外部原因，例如補裝 CLI、重新登入；不得把 blocked 改寫成通用人工狀態） | `reason_resolved` 取問題中 reason 的固定文字 | 支援 |

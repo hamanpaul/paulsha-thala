@@ -1654,7 +1654,8 @@ fn run_k6_core_crash_mid_harvest(kill_daemon_at_cut: bool) {
                     )
                     .unwrap_or(false)
             }),
-            "restarted daemon did not collect the K6 terminal result"
+            "restarted daemon did not collect the K6 terminal result; {}",
+            common::daemon::core_restart_diagnostic(&mut restarted, &runtime)
         );
         restarted.kill().expect("stop restarted test daemon");
         let _ = wait_for_child_with_timeout(

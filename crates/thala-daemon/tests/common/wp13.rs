@@ -37,7 +37,22 @@ pub fn assert_status_actions_admitted(
     connection: &thala_store::connection::Connection,
     claim: &ClaimId,
 ) {
-    assert_status_actions_admitted_with_pending_rewrite(runtime, config, connection, claim, false);
+    assert_status_actions_admitted_with_pending_rewrite(
+        runtime, config, connection, claim, false, true,
+    );
+}
+
+/// Checks status admission against a Core the caller already runs and keeps running. No second Core is
+/// spawned: a Core holds core.lock for its state directory, so a second one would exit at once.
+pub fn assert_status_actions_admitted_against_live_core(
+    runtime: &super::TestRuntime,
+    config: &thala_daemon::config::DaemonConfig,
+    connection: &thala_store::connection::Connection,
+    claim: &ClaimId,
+) {
+    assert_status_actions_admitted_with_pending_rewrite(
+        runtime, config, connection, claim, false, false,
+    );
 }
 
 pub fn assert_pending_ready_status_actions_admitted(
@@ -46,7 +61,9 @@ pub fn assert_pending_ready_status_actions_admitted(
     connection: &thala_store::connection::Connection,
     claim: &ClaimId,
 ) {
-    assert_status_actions_admitted_with_pending_rewrite(runtime, config, connection, claim, true);
+    assert_status_actions_admitted_with_pending_rewrite(
+        runtime, config, connection, claim, true, true,
+    );
 }
 
 /// A Core-valid pending Ready builder whose gate sources match the temporary repository HEAD.
@@ -151,6 +168,7 @@ fn assert_status_actions_admitted_with_pending_rewrite(
     connection: &thala_store::connection::Connection,
     claim: &ClaimId,
     require_pending_rewrite: bool,
+    owns_core: bool,
 ) {
     use thala_domain::next_step::{
         BlockedReason, Derivation, NextAction, NextStep, WaitingCondition,
@@ -179,14 +197,19 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         );
     }
 
-    let mut core = super::core_loop::spawn_core(
-        runtime,
-        config,
-        &format!("ri-wp13-status-{}", claim.as_ref()),
-    )
-    .expect("start real Core for the status projection fixture");
-    core.wait_for_runtime_identity()
-        .expect("Core publishes its runtime identity");
+    let owned_core = if owns_core {
+        let mut core = super::core_loop::spawn_core(
+            runtime,
+            config,
+            &format!("ri-wp13-status-{}", claim.as_ref()),
+        )
+        .expect("start real Core for the status projection fixture");
+        core.wait_for_runtime_identity()
+            .expect("Core publishes its runtime identity");
+        Some(core)
+    } else {
+        None
+    };
     let database = thala_store::connection::open_read_only(Path::new(&config.paths.state_db))
         .expect("open Core output read-only");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -205,8 +228,9 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "Core did not publish a current derived view for {}",
-            claim
+            "Core did not publish a current derived view for {} (watermark {current_seq}, view {:?})",
+            claim,
+            thala_store::facts::load_derived_view(&database, claim).unwrap().map(|view| view.facts_seq)
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -380,12 +404,16 @@ fn assert_status_actions_admitted_with_pending_rewrite(
         attempt: 1,
     }));
     assert!(thala_domain::projection::admit(&effective, &Ok(Box::new(absent))).is_err());
-    core.request_stop()
-        .expect("stop Core after status assertion");
-    assert!(core
-        .wait()
-        .expect("Core exits after status assertion")
-        .success());
+    if let Some(mut core) = owned_core {
+        core.request_stop()
+            .expect("stop Core after status assertion");
+        let exit = core.wait().expect("Core exits after status assertion");
+        assert!(
+            exit.success(),
+            "Core exited with {exit} after status assertion\n{}",
+            core.stderr_diagnostics()
+        );
+    }
 }
 
 fn continue_step(

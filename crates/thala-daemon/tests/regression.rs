@@ -1193,6 +1193,31 @@ fn c3_1338_live_restart_always_has_exit() {
         }
     }
 
+    // Waits while the observed progress keeps changing; the limit applies to a stall, not to total time.
+    fn wait_with_progress<T, P: PartialEq>(
+        stall: Duration,
+        what: &str,
+        mut probe: impl FnMut() -> (Option<T>, P),
+    ) -> T {
+        let mut last: Option<P> = None;
+        let mut deadline = Instant::now() + stall;
+        loop {
+            let (value, progress) = probe();
+            if let Some(value) = value {
+                return value;
+            }
+            if last.as_ref() != Some(&progress) {
+                last = Some(progress);
+                deadline = Instant::now() + stall;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} made no progress for {stall:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     let (runtime, mut config, connection, job) = common::launch_recovery::ready_launch_fixture();
     config.tick_interval_ms = 10;
     config.worktree_capacity = 8;
@@ -1358,50 +1383,62 @@ fn c3_1338_live_restart_always_has_exit() {
     let running_tree = RunningTree(runtime_record.clone());
     drop(connection);
     let tick_path = Path::new(&config.paths.state_dir).join("core-tick.json");
-    let wait_for_three_claim_tick = || {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(bytes) = fs::read(&tick_path) {
-                if let Ok(stats) =
-                    serde_json::from_slice::<thala_domain::projection::TickStatsView>(&bytes)
-                {
-                    if stats.open_claims == 3 {
-                        return stats;
-                    }
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Core did not project all three claims"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+    // Core stops at the harvest boundary of every tick while this marker exists. The first Core and the
+    // restarted Core both inherit it, so each waits before harvest until the test releases it. This hook
+    // is the cross-platform barrier; SIGSTOP is not used.
+    let harvest_pause = runtime.root.path().join("c3-1338-harvest-pause");
+    fs::write(&harvest_pause, b"pause Core before harvest").unwrap();
+    let mut paused_config = config.clone();
+    paused_config.inherited_env.insert(
+        "THALA_TEST_CORE_PAUSE_BEFORE_HARVEST".into(),
+        harvest_pause.to_string_lossy().into_owned(),
+    );
+    let core_identity_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
+    // A paused Core writes no tick stats. The fixture already holds the three claims, so readiness means a
+    // new Core identity (not the previous one) and a derived view for every open claim written by Core.
+    let wait_for_core_projection = |previous_pid: Option<u32>| -> u32 {
+        wait_with_progress(
+            Duration::from_secs(30),
+            "Core identity and projection of the three open claims",
+            || {
+                let pid = fs::read(&core_identity_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|identity| identity["pid"].as_u64())
+                    .map(|pid| pid as u32);
+                let connection =
+                    thala_store::connection::open_read_only(common::cli::state_db(&config))
+                        .unwrap();
+                let claims = thala_store::facts::load_open_claims(&connection).unwrap();
+                let projected = claims
+                    .iter()
+                    .filter(|claim| {
+                        thala_store::facts::load_derived_view(&connection, &claim.id)
+                            .unwrap()
+                            .is_some()
+                    })
+                    .count();
+                let fresh = pid.is_some_and(|pid| Some(pid) != previous_pid);
+                let ready = fresh && claims.len() == 3 && projected == 3;
+                (if ready { pid } else { None }, (pid, projected))
+            },
+        )
     };
     let daemon_env = [("THALA_TEST_DAEMON_TICK_INTERVAL_MS", "10")];
-    let mut daemon = common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env)
+    let mut daemon = common::daemon::spawn_daemon_with_env(&runtime, &paused_config, &daemon_env)
         .expect("start daemon and Core with running, waiting-harvest, and AskMainAgent claims");
-    let first_tick = wait_for_three_claim_tick();
+    let first_core_pid = wait_for_core_projection(None);
+    let launched_jobs = {
+        let connection =
+            thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+        thala_store::facts::load_uncollected_launched_jobs(&connection)
+            .unwrap()
+            .len()
+    };
     assert!(
-        first_tick.live_jobs >= 2,
+        launched_jobs >= 2,
         "running and waiting-harvest jobs are live or awaiting collection"
     );
-
-    // Freeze the real Core before the harvest job exits. A running Core re-ticks after every database
-    // write and would collect the exit at once; a stopped Core leaves the exit as the daemon's only
-    // durable change, which is the waiting-for-harvest state. The kill below still stops both together.
-    // Only unix can suspend a process here (SIGSTOP); on Windows this precondition is not held.
-    let core_identity_path = Path::new(&config.paths.state_dir).join("core-runtime.json");
-    let first_core_identity: serde_json::Value =
-        serde_json::from_slice(&fs::read(&core_identity_path).unwrap()).unwrap();
-    let first_core_pid = first_core_identity["pid"].as_u64().unwrap() as u32;
-    #[cfg(unix)]
-    {
-        let frozen = std::process::Command::new("kill")
-            .args(["-STOP", &first_core_pid.to_string()])
-            .status()
-            .unwrap();
-        assert!(frozen.success(), "the first Core must be frozen");
-    }
 
     fs::write(
         runtime.root.path().join("c3-1338-harvest-release"),
@@ -1410,24 +1447,20 @@ fn c3_1338_live_restart_always_has_exit() {
     .unwrap();
     let connection =
         thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let exits: i64 = connection
-            .query_row(
-                "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = 1",
-                [harvest_job.r#ref.job.as_ref()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        if exits == 1 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon did not durably observe the exited harvest job"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_with_progress(
+        Duration::from_secs(30),
+        "daemon observing the exited harvest job",
+        || {
+            let exits: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM process_tree_exits WHERE job_id = ?1 AND attempt = 1",
+                    [harvest_job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (if exits == 1 { Some(()) } else { None }, exits)
+        },
+    );
     let harvested_before_restart: i64 = connection
         .query_row(
             "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = 1",
@@ -1457,10 +1490,9 @@ fn c3_1338_live_restart_always_has_exit() {
     #[cfg(unix)]
     let _ = fs::remove_file(&config.paths.monitor_endpoint);
     let mut restarted_daemon =
-        common::daemon::spawn_daemon_with_env(&runtime, &config, &daemon_env)
+        common::daemon::spawn_daemon_with_env(&runtime, &paused_config, &daemon_env)
             .expect("restart daemon and Core over the same durable store");
-    let second_tick = wait_for_three_claim_tick();
-    assert_eq!(second_tick.open_claims, 3);
+    wait_for_core_projection(Some(first_core_pid));
     let second_identity: serde_json::Value =
         serde_json::from_slice(&fs::read(&core_identity_path).unwrap()).unwrap();
     assert_ne!(
@@ -1481,13 +1513,6 @@ fn c3_1338_live_restart_always_has_exit() {
         assert!(
             !actions.is_empty(),
             "every claim has a recovery action: {claim_status}"
-        );
-        let claim = thala_domain::ids::ClaimId::from(claim_status["claim"].as_str().unwrap());
-        common::wp13::assert_status_actions_admitted(
-            &runtime,
-            &config,
-            &thala_store::connection::open_path(common::cli::state_db(&config)).unwrap(),
-            &claim,
         );
     }
     assert!(
@@ -1511,6 +1536,40 @@ fn c3_1338_live_restart_always_has_exit() {
         thala_domain::job::InspectOutcome::Alive,
         "restart must leave the unrelated running job alive"
     );
+    fs::remove_file(&harvest_pause).unwrap();
+    wait_with_progress(
+        Duration::from_secs(30),
+        "restarted Core collecting the exited harvest job",
+        || {
+            let connection =
+                thala_store::connection::open_read_only(common::cli::state_db(&config)).unwrap();
+            let collected: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM job_results WHERE job_id = ?1 AND attempt = 1",
+                    [harvest_job.r#ref.job.as_ref()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (if collected == 1 { Some(()) } else { None }, collected)
+        },
+    );
+    // Admission compares status with Core's persisted projection. A paused Core cannot refresh that
+    // projection after the daemon's exit row, so the check runs once the released Core is ticking again.
+    let status: serde_json::Value = serde_json::from_slice(
+        &common::cli::run(&runtime, &config, &["status", "--json"])
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    for claim_status in status["claims"].as_array().unwrap() {
+        let claim = thala_domain::ids::ClaimId::from(claim_status["claim"].as_str().unwrap());
+        common::wp13::assert_status_actions_admitted_against_live_core(
+            &runtime,
+            &config,
+            &thala_store::connection::open_path(common::cli::state_db(&config)).unwrap(),
+            &claim,
+        );
+    }
     let restarted_core_pid = second_identity["pid"].as_u64().unwrap() as u32;
     common::wp13::kill_daemon_and_core(&mut restarted_daemon, restarted_core_pid)
         .expect("stop restarted daemon and Core");
